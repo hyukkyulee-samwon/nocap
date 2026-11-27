@@ -289,7 +289,7 @@ async fn fetch_text_for_client(
     }
     let persisted = store.snapshot().await;
     let news_snap = news::fetch_news(&http).await;
-    let dash = advisor::build_dashboard(&persisted, news_snap);
+    let dash = advisor::build_dashboard(&persisted, news_snap, "en");
     if full {
         Ok(format_full_status_text(&dash))
     } else {

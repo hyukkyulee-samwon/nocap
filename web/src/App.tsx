@@ -62,14 +62,14 @@ export default function App() {
 
   const loadDashboard = useCallback(async () => {
     try {
-      const res = await api.getDashboard();
+      const res = await api.getDashboard(lang);
       setData(res);
     } catch (e) {
       console.error(e);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   useEffect(() => {
     loadDashboard();
@@ -90,7 +90,7 @@ export default function App() {
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
     try {
-      const res = await api.refreshAll();
+      const res = await api.refreshAll(lang);
       setData(res);
       showToast(lang === 'ko' ? '모든 계정과 피드를 갱신했습니다.' : 'All accounts & feeds refreshed.');
     } finally {
@@ -101,7 +101,7 @@ export default function App() {
   const handleDiscover = async () => {
     setDiscovering(true);
     try {
-      const res = await api.discoverLocal(true);
+      const res = await api.discoverLocal(true, lang);
       setData(res.dashboard);
       showToast(
         lang === 'ko'
@@ -118,7 +118,7 @@ export default function App() {
   const handleRefreshOne = async (id: string) => {
     setRefreshingId(id);
     try {
-      const res = await api.refreshOne(id);
+      const res = await api.refreshOne(id, lang);
       setData(res);
     } finally {
       setRefreshingId(null);

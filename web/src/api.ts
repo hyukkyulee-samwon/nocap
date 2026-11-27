@@ -8,6 +8,7 @@ import type {
   OpenNativeAppResp,
   PromoEvent,
   ProviderKind,
+  SendSessionPromptResp,
   SessionDetail,
   SessionSummary,
   SetupStatus,
@@ -33,17 +34,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getDashboard: () => request<DashboardResponse>('/api/dashboard'),
-  refreshAll: () => request<DashboardResponse>('/api/refresh', { method: 'POST' }),
-  refreshOne: (id: string) =>
-    request<DashboardResponse>(`/api/accounts/${encodeURIComponent(id)}/refresh`, {
+  getDashboard: (lang: 'en' | 'ko' = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
+  refreshAll: (lang: 'en' | 'ko' = 'en') =>
+    request<DashboardResponse>(`/api/refresh?lang=${lang}`, { method: 'POST' }),
+  refreshOne: (id: string, lang: 'en' | 'ko' = 'en') =>
+    request<DashboardResponse>(`/api/accounts/${encodeURIComponent(id)}/refresh?lang=${lang}`, {
       method: 'POST',
     }),
-  discoverLocal: (includeKeychain = true) =>
-    request<{ added: number; updated: number; dashboard: DashboardResponse }>('/api/discover', {
-      method: 'POST',
-      body: JSON.stringify({ include_keychain: includeKeychain }),
-    }),
+  discoverLocal: (includeKeychain = true, lang: 'en' | 'ko' = 'en') =>
+    request<{ added: number; updated: number; dashboard: DashboardResponse }>(
+      `/api/discover?lang=${lang}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ include_keychain: includeKeychain, lang }),
+      },
+    ),
   createManualAccount: (payload: {
     provider: ProviderKind;
     label: string;
@@ -127,6 +132,18 @@ export const api = {
     auto_send?: boolean;
   }) =>
     request<OpenNativeAppResp>('/api/sessions/open', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendSessionPrompt: (payload: {
+    provider: ProviderKind;
+    session_id: string;
+    resume_id?: string | null;
+    cwd?: string | null;
+    prompt: string;
+    auto_send?: boolean;
+  }) =>
+    request<SendSessionPromptResp>('/api/sessions/send', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

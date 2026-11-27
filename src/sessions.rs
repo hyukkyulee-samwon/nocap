@@ -3,16 +3,30 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 use tokio::process::Command;
 
+#[derive(Debug, Default)]
+struct RunTracker {
+    running: HashMap<String, bool>,
+    last_error: HashMap<String, String>,
+}
+
+fn run_tracker() -> &'static Mutex<RunTracker> {
+    static TRACKER: OnceLock<Mutex<RunTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(RunTracker::default()))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSummary {
     pub id: String,
+    pub resume_id: Option<String>,
     pub provider: ProviderKind,
     pub provider_name: String,
     pub title: String,
@@ -39,6 +53,30 @@ pub struct SessionMessage {
 pub struct SessionDetail {
     pub summary: SessionSummary,
     pub messages: Vec<SessionMessage>,
+    pub active_run: bool,
+    pub last_run_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendSessionPromptReq {
+    pub provider: ProviderKind,
+    pub session_id: String,
+    #[serde(default)]
+    pub resume_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub auto_send: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendSessionPromptResp {
+    pub ok: bool,
+    pub mode: String, // "native_cli" | "native_app"
+    pub target: String,
+    pub auto_sent: bool,
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,6 +380,7 @@ fn codex_session_id_from_path(path: &Path) -> String {
 
 fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
     let mut cwd: Option<String> = None;
+    let mut resume_id: Option<String> = None;
     let mut originator: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
@@ -369,6 +408,13 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             if kind == "session_meta" {
                 if cwd.is_none() {
                     cwd = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
+                }
+                if resume_id.is_none() {
+                    resume_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("session_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
                 }
                 if originator.is_none() {
                     originator = payload
@@ -458,9 +504,22 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         messages = messages.split_off(messages.len() - 80);
     }
 
+    let file_id = codex_session_id_from_path(path);
+    let tracker_key = format!("codex:{file_id}");
+    let (active_run, last_run_error) = run_tracker()
+        .lock()
+        .map(|g| {
+            (
+                *g.running.get(&tracker_key).unwrap_or(&false),
+                g.last_error.get(&tracker_key).cloned(),
+            )
+        })
+        .unwrap_or((false, None));
+
     Some(SessionDetail {
         summary: SessionSummary {
-            id: codex_session_id_from_path(path),
+            id: file_id,
+            resume_id,
             provider: ProviderKind::Codex,
             provider_name: "OpenAI Codex".into(),
             title,
@@ -469,12 +528,18 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             last_user_message: last_user,
             last_assistant_message: last_assistant,
             updated_at,
-            status: compute_status(updated_at),
+            status: if active_run {
+                "active".into()
+            } else {
+                compute_status(updated_at)
+            },
             message_count: msg_count,
             model: None,
             native_app,
         },
         messages,
+        active_run,
+        last_run_error,
     })
 }
 
@@ -599,8 +664,20 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         messages = messages.split_off(messages.len() - 80);
     }
 
+    let tracker_key = format!("claude:{id}");
+    let (active_run, last_run_error) = run_tracker()
+        .lock()
+        .map(|g| {
+            (
+                *g.running.get(&tracker_key).unwrap_or(&false),
+                g.last_error.get(&tracker_key).cloned(),
+            )
+        })
+        .unwrap_or((false, None));
+
     Some(SessionDetail {
         summary: SessionSummary {
+            resume_id: Some(id.clone()),
             id,
             provider: ProviderKind::Claude,
             provider_name: "Claude".into(),
@@ -610,12 +687,18 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             last_user_message: last_user,
             last_assistant_message: last_assistant,
             updated_at,
-            status: compute_status(updated_at),
+            status: if active_run {
+                "active".into()
+            } else {
+                compute_status(updated_at)
+            },
             message_count: msg_count,
             model,
             native_app: "Claude".into(),
         },
         messages,
+        active_run,
+        last_run_error,
     })
 }
 
@@ -736,6 +819,7 @@ fn parse_antigravity_file(
     Some(SessionDetail {
         summary: SessionSummary {
             id: id.to_owned(),
+            resume_id: Some(id.to_owned()),
             provider: ProviderKind::Antigravity,
             provider_name: "Antigravity".into(),
             title,
@@ -750,6 +834,8 @@ fn parse_antigravity_file(
             native_app: "Antigravity".into(),
         },
         messages,
+        active_run: false,
+        last_run_error: None,
     })
 }
 
@@ -914,4 +1000,150 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
     }
 
     Err(format!("Could not open any app from {:?}", candidates))
+}
+
+fn find_cli_binary(name: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/bin").join(name));
+        candidates.push(home.join(".bun/bin").join(name));
+        candidates.push(home.join(".npm-global/bin").join(name));
+        candidates.push(home.join(".cargo/bin").join(name));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
+    candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn enriched_path() -> String {
+    let mut parts = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        parts.push(home.join(".local/bin").display().to_string());
+        parts.push(home.join(".bun/bin").display().to_string());
+        parts.push(home.join(".cargo/bin").display().to_string());
+    }
+    parts.push("/opt/homebrew/bin".into());
+    parts.push("/usr/local/bin".into());
+    parts.push("/usr/bin".into());
+    parts.push("/bin".into());
+    if let Ok(existing) = std::env::var("PATH") {
+        if !existing.is_empty() {
+            parts.push(existing);
+        }
+    }
+    parts.join(":")
+}
+
+/// Send a follow-up prompt directly into the EXACT session & project via the official native CLI
+/// (`codex exec resume <UUID>` / `claude --resume <UUID> -p`) — zero focus bugs, zero wrong-project paste!
+/// Falls back to native GUI app activation + auto-paste for GUI-only apps (Antigravity).
+pub async fn send_prompt_to_session(
+    req: SendSessionPromptReq,
+) -> Result<SendSessionPromptResp, String> {
+    let prompt = req.prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Err("Prompt is empty".into());
+    }
+
+    let prov_key = match req.provider {
+        ProviderKind::Codex => "codex",
+        ProviderKind::Claude => "claude",
+        ProviderKind::Antigravity => "antigravity",
+    };
+
+    if matches!(req.provider, ProviderKind::Codex | ProviderKind::Claude) {
+        let bin_name = match req.provider {
+            ProviderKind::Codex => "codex",
+            ProviderKind::Claude => "claude",
+            ProviderKind::Antigravity => unreachable!(),
+        };
+        if let (Some(bin), Some(resume_id)) = (
+            find_cli_binary(bin_name),
+            req.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let tracker_key = format!("{prov_key}:{}", req.session_id);
+            if let Ok(mut g) = run_tracker().lock() {
+                g.running.insert(tracker_key.clone(), true);
+                g.last_error.remove(&tracker_key);
+            }
+
+            let resume_owned = resume_id.to_owned();
+            let cwd = req.cwd.clone().filter(|c| Path::new(c).is_dir());
+            let provider = req.provider;
+            let path_env = enriched_path();
+
+            tokio::spawn(async move {
+                let mut cmd = Command::new(&bin);
+                cmd.env("PATH", &path_env)
+                    .env("LANG", "en_US.UTF-8")
+                    .env("LC_ALL", "en_US.UTF-8");
+                if let Some(dir) = cwd {
+                    cmd.current_dir(dir);
+                }
+                match provider {
+                    ProviderKind::Codex => {
+                        cmd.args([
+                            "exec",
+                            "resume",
+                            "--skip-git-repo-check",
+                            &resume_owned,
+                            &prompt,
+                        ]);
+                    }
+                    ProviderKind::Claude => {
+                        cmd.args(["--resume", &resume_owned, "-p", &prompt]);
+                    }
+                    ProviderKind::Antigravity => unreachable!(),
+                }
+
+                let res = cmd.output().await;
+                if let Ok(mut g) = run_tracker().lock() {
+                    g.running.insert(tracker_key.clone(), false);
+                    match res {
+                        Ok(out) if out.status.success() => {
+                            g.last_error.remove(&tracker_key);
+                        }
+                        Ok(out) => {
+                            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                            let msg = if err_txt.is_empty() {
+                                format!("{} exited with status {}", bin_name, out.status)
+                            } else {
+                                err_txt.lines().take(3).collect::<Vec<_>>().join(" ")
+                            };
+                            g.last_error.insert(tracker_key, msg);
+                        }
+                        Err(e) => {
+                            g.last_error.insert(tracker_key, format!("spawn failed: {e}"));
+                        }
+                    }
+                }
+            });
+
+            return Ok(SendSessionPromptResp {
+                ok: true,
+                mode: "native_cli".into(),
+                target: req.provider.display_name().to_owned(),
+                auto_sent: true,
+                hint: None,
+            });
+        }
+    }
+
+    // Fallback for Antigravity (GUI IDE) or when CLI binary isn't installed
+    let resp = open_native_app(OpenNativeAppReq {
+        provider: req.provider,
+        prompt: Some(prompt),
+        app_override: None,
+        auto_paste: true,
+        auto_send: req.auto_send,
+    })
+    .await?;
+
+    Ok(SendSessionPromptResp {
+        ok: resp.ok,
+        mode: "native_app".into(),
+        target: resp.app_opened,
+        auto_sent: resp.auto_sent,
+        hint: resp.paste_hint,
+    })
 }
