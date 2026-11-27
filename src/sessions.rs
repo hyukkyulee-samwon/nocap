@@ -1415,7 +1415,9 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             let mut auto_sent = false;
             let mut paste_hint = None;
 
-            if copied_prompt && req.auto_paste {
+            // Safety guard: NEVER blindly auto-paste/send into Antigravity because Antigravity Desktop
+            // has no external conversation deep-link — pasting blindly would pollute whichever other chat is focused!
+            if copied_prompt && req.auto_paste && req.provider != ProviderKind::Antigravity {
                 let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
                 // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs)
                 let send_part = if req.auto_send {
@@ -1635,15 +1637,16 @@ pub async fn send_prompt_to_session(
         }
     }
 
-    // Fallback for Antigravity (GUI IDE) or when CLI binary isn't installed
+    // Safe fallback for Antigravity (no external conversation deep-link): copy to clipboard & focus app ONLY.
+    // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
     let resp = open_native_app(OpenNativeAppReq {
         provider: req.provider,
         prompt: Some(prompt),
         app_override: None,
         resume_id: req.resume_id,
         cwd: req.cwd,
-        auto_paste: true,
-        auto_send: req.auto_send,
+        auto_paste: false,
+        auto_send: false,
     })
     .await?;
 
@@ -1651,8 +1654,11 @@ pub async fn send_prompt_to_session(
         ok: resp.ok,
         mode: "native_app".into(),
         target: resp.app_opened,
-        auto_sent: resp.auto_sent,
-        hint: resp.paste_hint,
+        auto_sent: false,
+        hint: Some(
+            "Copied safely to clipboard — select the matching conversation in Antigravity, then press ⌘V."
+                .into(),
+        ),
     })
 }
 

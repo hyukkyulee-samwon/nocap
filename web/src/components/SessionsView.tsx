@@ -59,7 +59,7 @@ function groupBucket(iso: string, ko: boolean): string {
   return ko ? '이전' : 'Earlier';
 }
 
-export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: Props) {
+export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -69,9 +69,6 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   );
   const [sortMode, setSortMode] = useState<'priority' | 'recent'>(() =>
     localStorage.getItem('nocap-sessions-sort') === 'recent' ? 'recent' : 'priority',
-  );
-  const [autoSend, setAutoSend] = useState<boolean>(
-    () => localStorage.getItem('nocap-auto-send') !== '0',
   );
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>(() => {
     const saved = localStorage.getItem('nocap-sessions-provider');
@@ -145,10 +142,6 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
   }, [draftPrompt]);
-
-  useEffect(() => {
-    localStorage.setItem('nocap-auto-send', autoSend ? '1' : '0');
-  }, [autoSend]);
 
   useEffect(() => {
     localStorage.setItem('nocap-sessions-sidebar', sidebarOpen ? '1' : '0');
@@ -391,16 +384,16 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
       !appOverride &&
       sessionCtx != null &&
       sessionCtx.provider === provider;
+    const isCliDirect = provider === 'codex' || provider === 'claude';
 
-    // Instant 0ms optimistic render in the open thread
-    if (isDirectThreadSend && selectedSummary) {
+    // Instant 0ms optimistic render ONLY for Codex/Claude where CLI delivers directly to exact UUID
+    if (isDirectThreadSend && selectedSummary && isCliDirect) {
       setDraftPrompt('');
       setDetail((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
-          active_run:
-            provider === 'codex' || provider === 'claude' ? true : prev.active_run,
+          active_run: true,
           last_run_error: null,
           messages: [
             ...prev.messages,
@@ -425,7 +418,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
           resume_id: selectedSummary.resume_id,
           cwd: selectedSummary.cwd,
           prompt: trimmedPrompt,
-          auto_send: autoSend,
+          auto_send: false,
         });
         if (res.mode === 'native_cli') {
           onToast(
@@ -433,29 +426,23 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
               ? `${res.target} 해당 세션(${selectedSummary.project || '원본 프로젝트'})으로 직접 실행 중...`
               : `Resumed exact ${res.target} thread${selectedSummary.project ? ` (${selectedSummary.project})` : ''}...`,
           );
-        } else if (res.auto_sent) {
-          onToast(
-            ko
-              ? `${res.target}에 바로 전송했습니다.`
-              : `Sent straight to ${res.target}.`,
-          );
         } else {
+          setDraftPrompt('');
           onToast(
             ko
-              ? `복사 완료 · 자동 전송은 상단 [설정 안내]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
-              : res.hint || `Prompt copied — press ⌘V in ${res.target}`,
+              ? '프롬프트를 안전하게 복사하고 Antigravity를 열었습니다. 해당 대화를 선택한 뒤 ⌘V로 붙여넣어 주세요.'
+              : res.hint || 'Copied safely — select the matching chat in Antigravity, then press ⌘V.',
           );
-          if (res.hint?.toLowerCase().includes('accessibility')) {
-            onOpenSetup();
-          }
         }
         const p = selectedSummary.provider;
         const sid = selectedSummary.id;
-        setTimeout(() => {
-          loadSessions(false);
-          loadDetail(p, sid, false);
-        }, 1200);
-        setTimeout(() => loadDetail(p, sid, false), 3000);
+        if (isCliDirect) {
+          setTimeout(() => {
+            loadSessions(false);
+            loadDetail(p, sid, false);
+          }, 1200);
+          setTimeout(() => loadDetail(p, sid, false), 3000);
+        }
         return;
       }
 
@@ -465,8 +452,8 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
         app_override: appOverride,
         resume_id: !appOverride ? sessionCtx?.resume_id : undefined,
         cwd: !appOverride ? sessionCtx?.cwd : undefined,
-        auto_paste: true,
-        auto_send: autoSend,
+        auto_paste: false,
+        auto_send: false,
       });
       onToast(
         res.deep_linked
@@ -1156,9 +1143,13 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 }}
               >
                 <span>
-                  {ko
-                    ? `${selectedSummary.provider_name}에서 열기`
-                    : `Open ${selectedSummary.provider_name}`}
+                  {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
+                    ? ko
+                      ? `${selectedSummary.provider_name} 스레드 열기`
+                      : `Open ${selectedSummary.provider_name} Thread`
+                    : ko
+                      ? 'Antigravity 앱 열기'
+                      : 'Open Antigravity App'}
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </button>
@@ -1401,8 +1392,8 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                         ? `${selectedSummary.provider_name} 스레드에 이어서 보낼 프롬프트 입력...`
                         : `Message ${selectedSummary.provider_name} (resumes exact thread)...`
                       : ko
-                        ? `${selectedSummary.provider_name}에 이어서 보낼 프롬프트 입력...`
-                        : `Message ${selectedSummary.provider_name} (auto-pastes in native app)...`
+                        ? 'Antigravity로 안전 복사할 프롬프트 입력 (다른 대화 오염 방지를 위해 자동 전송 안 함)...'
+                        : 'Draft prompt for Antigravity (copies safely — never auto-pastes into wrong chat)...'
                   }
                   className="max-h-36 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed outline-none"
                   style={{ color: 'var(--ink)' }}
@@ -1458,13 +1449,9 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                     ? ko
                       ? `네이티브 ${selectedSummary.provider_name} CLI로 이 대화·프로젝트(${privacy ? 'workspace' : selectedSummary.project || '원본'})에 직접 전송됩니다`
                       : `Resumes this exact ${selectedSummary.provider_name} thread & project (${privacy ? 'workspace' : selectedSummary.project || 'original'}) directly via native CLI`
-                    : autoSend
-                      ? ko
-                        ? `Enter 한 번으로 ${selectedSummary.provider_name}에 붙여넣기 + 즉시 전송`
-                        : `Press Enter once to paste & send directly in ${selectedSummary.provider_name}`
-                      : ko
-                        ? `Enter로 ${selectedSummary.provider_name}에 붙여넣기만 실행 (확인 후 직접 전송)`
-                        : `Press Enter to paste only in ${selectedSummary.provider_name} (review before sending)`}
+                    : ko
+                      ? '안전 복사 모드: 다른 대화 오염 방지를 위해 복사 후 Antigravity만 엽니다 (해당 대화 선택 후 ⌘V)'
+                      : 'Safe copy mode: copies prompt & focuses Antigravity without auto-pasting into the wrong chat (select chat then ⌘V)'}
                 </span>
                 {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude' ? (
                   <span
@@ -1478,22 +1465,20 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                     <span>{ko ? '네이티브 CLI 직접 전송' : 'Direct CLI'}</span>
                   </span>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => setAutoSend((v) => !v)}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer"
-                    style={
-                      autoSend
-                        ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)', borderColor: 'transparent' }
-                        : { backgroundColor: 'var(--surface)', color: 'var(--ink-muted)', borderColor: 'var(--border)' }
-                    }
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      color: 'var(--ink-secondary)',
+                      borderColor: 'var(--border)',
+                    }}
                   >
                     <span
                       className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: autoSend ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
+                      style={{ backgroundColor: '#2563eb' }}
                     />
-                    <span>{ko ? (autoSend ? '자동 전송 ON' : '붙여넣기만') : autoSend ? 'Auto-send ON' : 'Paste only'}</span>
-                  </button>
+                    <span>{ko ? '안전 복사 (오염 방지)' : 'Safe Copy'}</span>
+                  </span>
                 )}
               </div>
             </form>
