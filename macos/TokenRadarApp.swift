@@ -114,12 +114,85 @@ final class RadarStore: ObservableObject {
                     self.errorText = nil
                     let totalStr = formatTokensShort(decoded.summary.total_available_tokens)
                     let alertDot = decoded.summary.expiring_banked_resets_7d > 0 ? "● " : ""
-                    self.onStatusChange?("\(alertDot)nocap \(totalStr)")
+                    self.onStatusChange?(" \(alertDot)\(totalStr)")
                 } catch {
                     self.errorText = "Parse error"
                 }
             }
         }.resume()
+    }
+}
+
+// MARK: - Brand Icon Drawing
+
+func makeMenuBarIcon() -> NSImage {
+    let size = NSSize(width: 16, height: 16)
+    let img = NSImage(size: size, flipped: true) { _ in
+        let color = NSColor.black
+
+        // Split ceiling ("cap" broken open)
+        color.withAlphaComponent(0.55).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 1.0, y: 4.5, width: 3.6, height: 1.25), xRadius: 0.6, yRadius: 0.6).fill()
+        NSBezierPath(roundedRect: NSRect(x: 11.4, y: 4.5, width: 3.6, height: 1.25), xRadius: 0.6, yRadius: 0.6).fill()
+
+        // Left quota bar
+        color.withAlphaComponent(0.78).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 1.6, y: 7.4, width: 2.8, height: 6.6), xRadius: 0.8, yRadius: 0.8).fill()
+
+        // Center uncapped pillar breaking through the ceiling
+        color.setFill()
+        let center = NSBezierPath()
+        center.move(to: NSPoint(x: 6.6, y: 14.0))
+        center.line(to: NSPoint(x: 6.6, y: 3.2))
+        center.line(to: NSPoint(x: 9.4, y: 1.7))
+        center.line(to: NSPoint(x: 9.4, y: 14.0))
+        center.close()
+        center.fill()
+
+        // Right quota bar
+        color.withAlphaComponent(0.52).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 11.6, y: 9.2, width: 2.8, height: 4.8), xRadius: 0.8, yRadius: 0.8).fill()
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
+struct NocapLogoBadge: View {
+    var size: CGFloat = 18
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 64.0
+            let bg = RoundedRectangle(cornerRadius: 14.5 * s)
+                .path(in: CGRect(x: 2 * s, y: 2 * s, width: 60 * s, height: 60 * s))
+            context.fill(bg, with: .color(.primary))
+
+            let fg = Color(NSColor.windowBackgroundColor)
+            let capL = RoundedRectangle(cornerRadius: 1.5 * s)
+                .path(in: CGRect(x: 12.5 * s, y: 23 * s, width: 11 * s, height: 3 * s))
+            let capR = RoundedRectangle(cornerRadius: 1.5 * s)
+                .path(in: CGRect(x: 40.5 * s, y: 23 * s, width: 11 * s, height: 3 * s))
+            context.fill(capL, with: .color(fg.opacity(0.45)))
+            context.fill(capR, with: .color(fg.opacity(0.45)))
+
+            let leftBar = RoundedRectangle(cornerRadius: 2.2 * s)
+                .path(in: CGRect(x: 14 * s, y: 30.5 * s, width: 8 * s, height: 18.5 * s))
+            context.fill(leftBar, with: .color(fg.opacity(0.8)))
+
+            var center = Path()
+            center.move(to: CGPoint(x: 28 * s, y: 49 * s))
+            center.addLine(to: CGPoint(x: 28 * s, y: 17.5 * s))
+            center.addLine(to: CGPoint(x: 36 * s, y: 13.5 * s))
+            center.addLine(to: CGPoint(x: 36 * s, y: 49 * s))
+            center.closeSubpath()
+            context.fill(center, with: .color(fg))
+
+            let rightBar = RoundedRectangle(cornerRadius: 2.2 * s)
+                .path(in: CGRect(x: 42 * s, y: 35.5 * s, width: 8 * s, height: 13.5 * s))
+            context.fill(rightBar, with: .color(fg.opacity(0.55)))
+        }
+        .frame(width: size, height: size)
     }
 }
 
@@ -134,7 +207,8 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
-            HStack {
+            HStack(spacing: 6) {
+                NocapLogoBadge(size: 18)
                 Text("nocap")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
@@ -149,7 +223,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(store.loading)
-                .help("전체 새로고침")
+                .help("Refresh all")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -232,7 +306,7 @@ struct MenuBarPopoverView: View {
             } else {
                 VStack(spacing: 6) {
                     ProgressView().scaleEffect(0.7)
-                    Text(store.errorText ?? "서버 연결 중...")
+                    Text(store.errorText ?? "Connecting...")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
@@ -244,19 +318,19 @@ struct MenuBarPopoverView: View {
 
             // Footer Actions
             HStack(spacing: 8) {
-                Button("대시보드 앱 열기", action: onOpenWindow)
+                Button("Open Dashboard", action: onOpenWindow)
                     .font(.system(size: 11, weight: .semibold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
-                Button("브라우저", action: onOpenBrowser)
+                Button("Browser", action: onOpenBrowser)
                     .font(.system(size: 11))
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
                 Spacer()
 
-                Button("종료", action: onQuit)
+                Button("Quit", action: onQuit)
                     .font(.system(size: 11))
                     .buttonStyle(.plain)
                     .foregroundColor(.secondary)
@@ -335,7 +409,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "nocap"
+        statusItem.button?.image = makeMenuBarIcon()
+        statusItem.button?.imagePosition = .imageLeading
+        statusItem.button?.title = " nocap"
         statusItem.button?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         statusItem.button?.action = #selector(togglePopover)
         statusItem.button?.target = self

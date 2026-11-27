@@ -202,7 +202,7 @@ export function AdvisorHero({
                   className="rounded border px-2 py-0.5 font-semibold"
                   style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
                 >
-                  총 ~{formatTokens(top.total_available_tokens)} tok
+                  {lang === 'ko' ? '총 ' : 'Total '}~{formatTokens(top.total_available_tokens)} tok
                 </span>
               )}
               {top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (

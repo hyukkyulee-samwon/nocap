@@ -395,7 +395,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
         let has_usable_quota = !is_session_empty && !is_weekly_empty;
 
         if !acc.enabled {
-            reasons.push("비활성화됨".into());
+            reasons.push("Disabled".into());
         } else {
             // 1. Value-weighted remaining capacity / daily burn pressure (Core insight: $500 78% > $200 90%!)
             if let (Some(rem_val), Some(rem_tok)) = (
@@ -408,7 +408,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                     let value_pts = (daily_usd * 1.1).min(30.0);
                     score += value_pts;
                     reasons.push(format!(
-                        "{} · 예상 잔여 ~{} tok (주간 가치 ≈ ${:.0}, 일 ${:.0} 소진 필요)",
+                        "{} · ~{} tok left (≈ ${:.0}/wk, burn ${:.0}/d)",
                         token_est.tier_label,
                         format_tokens_short(rem_tok),
                         rem_val,
@@ -423,16 +423,16 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                     if hrs <= 24.0 {
                         score += 42.0 * tier_weight.min(1.3);
                         reasons.push(format!(
-                            "Banked Reset {}개 보유 — {:.0}시간 뒤 만료 임박! (증발 위험 ~{} tok · ≈ ${:.0})",
+                            "{} Banked Resets — expires in {:.0}h (~{} tok · ≈ ${:.0} at risk)",
                             banked.len(),
                             hrs.max(0.5),
                             format_tokens_short(token_est.expiring_banked_7d_tokens.max(token_est.weekly_capacity_tokens)),
                             token_est.expiring_banked_7d_value_usd.max(token_est.effective_monthly_usd / 4.33)
                         ));
                         primary_action = Some((
-                            format!("{} 만료 임박 리셋권 먼저 소진하세요", token_est.tier_label),
+                            format!("{} — Banked Reset expires in {:.0}h, burn now", token_est.tier_label, hrs.max(1.0)),
                             format!(
-                                "현재 한도를 끝까지 태운 뒤 만료({:.0}h) 전 Banked Reset을 써야 손해가 없습니다.",
+                                "Exhaust your current quota first, then trigger your Banked Reset before it evaporates in ~{:.0}h.",
                                 hrs.max(1.0)
                             ),
                         ));
@@ -441,23 +441,27 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                         // Weight by actual dollars at risk from expiring banked resets within 7d
                         let risk_bonus = (token_est.expiring_banked_7d_value_usd * 0.12).min(18.0);
                         score += (18.0 + risk_bonus) * tier_weight.min(1.25);
+                        let reset_word = if token_est.expiring_banked_7d_count == 1 { "reset" } else { "resets" };
+                        let cap_word = if token_est.expiring_banked_7d_count == 1 { "Banked Reset" } else { "Banked Resets" };
                         reasons.push(format!(
-                            "7일 내 만료 리셋권 {}개 (최단 D-{:.0} · 증발 위험 ~{} tok / ≈ ${:.0})",
+                            "{} {} expiring <7d (soonest D-{:.0} · ~{} tok / ≈ ${:.0} at risk)",
                             token_est.expiring_banked_7d_count,
+                            reset_word,
                             days,
                             format_tokens_short(token_est.expiring_banked_7d_tokens),
                             token_est.expiring_banked_7d_value_usd
                         ));
                         primary_action = Some((
                             format!(
-                                "{} 리셋권 {}개 만료 D-{:.0} — 증발 전 선소진 추천 (~{} tok)",
+                                "{} — {} {} expiring D-{:.0} (~{} tok)",
                                 token_est.tier_label,
                                 token_est.expiring_banked_7d_count,
+                                cap_word,
                                 days,
                                 format_tokens_short(token_est.total_available_tokens.unwrap_or(token_est.banked_reset_tokens))
                             ),
                             format!(
-                                "만료 전 현재 잔여량(~{} tok)을 먼저 소진하고 Banked Reset을 발동해야 ≈ ${:.0} 가치 손실을 막을 수 있습니다.",
+                                "Cook your remaining ~{} tok first so you can trigger Banked Resets before ≈ ${:.0} in value evaporates.",
                                 format_tokens_short(token_est.remaining_weekly_tokens.unwrap_or(0)),
                                 token_est.expiring_banked_7d_value_usd
                             ),
@@ -466,7 +470,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                         score += (12.0 + banked.len().min(3) as f64 * 2.5) * tier_weight.min(1.25);
                         let days = (hrs / 24.0).floor();
                         reasons.push(format!(
-                            "Banked Reset {}개 (+~{} tok · 최단 만료 {:.0}일)",
+                            "{} Banked Resets (+~{} tok · soonest {:.0}d)",
                             banked.len(),
                             format_tokens_short(token_est.banked_reset_tokens),
                             days
@@ -475,7 +479,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                 } else {
                     score += 14.0 * tier_weight.min(1.25);
                     reasons.push(format!(
-                        "Banked Reset {}개 (+~{} tok)",
+                        "{} Banked Resets (+~{} tok)",
                         banked.len(),
                         format_tokens_short(token_est.banked_reset_tokens)
                     ));
@@ -495,22 +499,22 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                             let pts = (rem / 100.0) * 38.0 * tier_weight.min(1.35);
                             score += pts;
                             reasons.push(format!(
-                                "주간 리셋 {:.1}시간 남음 · {} 증발 예정",
+                                "Weekly reset in {:.1}h · {} expiring",
                                 hrs_left, rem_tok_str
                             ));
                             if primary_action.is_none() {
                                 primary_action = Some((
                                     format!(
-                                        "{} 잔여 {}가 {:.0}시간 뒤 초기화됩니다",
+                                        "{} — {} resets in {:.0}h",
                                         token_est.tier_label, rem_tok_str, hrs_left
                                     ),
-                                    "초기화 전 남은 주간 용량을 최우선으로 소진하세요.".into(),
+                                    "Burn your remaining weekly quota before it resets to zero.".into(),
                                 ));
                             }
                         } else if hrs_left > 24.0 && hrs_left <= 72.0 && rem >= 35.0 {
                             score += (rem / 100.0) * 20.0 * tier_weight.min(1.3);
                             reasons.push(format!(
-                                "주간 리셋 {:.1}일 남음 · {}",
+                                "Weekly reset in {:.1}d · {}",
                                 hrs_left / 24.0,
                                 rem_tok_str
                             ));
@@ -527,18 +531,18 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                         if hrs_left > 0.0 && hrs_left <= 2.5 {
                             score += (rem / 100.0) * 20.0;
                             reasons.push(format!(
-                                "진행 중인 5h 창 {:.1}h 남음 (잔여 {:.0}%)",
+                                "Active 5h window ({:.1}h left · {:.0}% remaining)",
                                 hrs_left, rem
                             ));
                             if primary_action.is_none() {
                                 primary_action = Some((
-                                    format!("이미 열린 5시간 창({:.0}% 남음) 먼저 소진", rem),
-                                    "진행 중인 5시간 세션 잔여량을 마무리한 뒤 다음 계정으로 넘어가세요.".into(),
+                                    format!("Finish open 5h window ({:.0}% left)", rem),
+                                    "Finish burning your active 5-hour session window before switching accounts.".into(),
                                 ));
                             }
                         } else if hrs_left > 2.5 {
                             score += 8.0;
-                            reasons.push(format!("5h 세션 진행 중 (잔여 {:.0}%)", rem));
+                            reasons.push(format!("5h session active ({:.0}% left)", rem));
                         }
                     }
                 }
@@ -549,16 +553,16 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                 let effective_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
                 if days <= 3 && effective_rem >= 20.0 {
                     score += 20.0 * tier_weight.min(1.3);
-                    reasons.push(format!("재결제 D-{} · 결제 전 잔여 회수 구간", days));
+                    reasons.push(format!("Renewal D-{} · pre-billing burn window", days));
                     if primary_action.is_none() {
                         primary_action = Some((
-                            format!("재결제 D-{} — 결제 전 잔여 토큰 소진 추천", days),
-                            "곧 다음 달 결제가 진행됩니다. 남은 한도를 털거나 저사용 시 해지를 검토하세요.".into(),
+                            format!("Renewal D-{} — burn remaining quota before billing", days),
+                            "Next billing cycle is around the corner. Use remaining tokens or review whether to renew.".into(),
                         ));
                     }
                 } else if days <= 7 && effective_rem >= 40.0 {
                     score += 10.0;
-                    reasons.push(format!("재결제 D-{} 다가옴", days));
+                    reasons.push(format!("Renewal D-{} approaching", days));
                 }
             }
 
@@ -566,16 +570,16 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
             if acc.provider == ProviderKind::Codex {
                 if codex_prob_24h >= 40 {
                     score += 20.0;
-                    reasons.push(format!("codex-reset.com 24h 리셋 확률 {}%", codex_prob_24h));
+                    reasons.push(format!("codex-reset.com 24h reset odds {}%", codex_prob_24h));
                     if primary_action.is_none() && has_usable_quota {
                         primary_action = Some((
-                            format!("글로벌 리셋 확률 {}% — Codex 선소진 유리", codex_prob_24h),
-                            "무료 리셋 가능성이 높으므로 현재 남은 Codex 용량을 아끼지 말고 소진하세요.".into(),
+                            format!("Global reset odds {}% — cook Codex first", codex_prob_24h),
+                            "High probability of a free global reset soon — burn your current Codex quota aggressively.".into(),
                         ));
                     }
                 } else if codex_prob_48h >= 55 {
                     score += 10.0;
-                    reasons.push(format!("codex-reset.com 48h 리셋 확률 {}%", codex_prob_48h));
+                    reasons.push(format!("codex-reset.com 48h reset odds {}%", codex_prob_48h));
                 } else if has_recent_codex_banked_news && !banked.is_empty() {
                     score += 4.0;
                 }
@@ -587,10 +591,10 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                 }
                 if promo.provider.is_none() || promo.provider == Some(acc.provider) {
                     score += 18.0;
-                    reasons.push(format!("이벤트: {}", promo.title));
+                    reasons.push(format!("Event: {}", promo.title));
                     if primary_action.is_none() && has_usable_quota {
                         primary_action = Some((
-                            format!("프로모션 연동: {}", promo.title),
+                            format!("Active promo: {}", promo.title),
                             promo.description.clone(),
                         ));
                     }
@@ -600,12 +604,12 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
             // Exhausted handling
             if !has_usable_quota && banked.is_empty() {
                 score = (score * 0.1).min(5.0);
-                reasons.insert(0, "현재 한도 소진됨 (리셋 대기)".into());
+                reasons.insert(0, "Quota exhausted (waiting for reset)".into());
             } else if !has_usable_quota && !banked.is_empty() {
                 score += 15.0 * tier_weight.min(1.3);
                 reasons.insert(
                     0,
-                    format!("한도 소진 → Banked Reset {}개 즉시 발동 가능", banked.len()),
+                    format!("Quota empty — {} Banked Resets ready to trigger", banked.len()),
                 );
             }
 
@@ -617,22 +621,25 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
 
         score = score.clamp(0.0, 100.0);
 
-        let native_app_note = acc
-            .native_app_note
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| acc.provider.default_native_app().to_owned());
+        let native_app_note = match acc.native_app_note.as_deref().map(str::trim) {
+            None
+            | Some("")
+            | Some("Codex 앱 / CLI")
+            | Some("Antigravity 앱 (Neon / Claude)")
+            | Some("Claude Code / 웹") => acc.provider.default_native_app().to_owned(),
+            Some(custom) => custom.to_owned(),
+        };
 
         let (headline, action_tip) = primary_action.unwrap_or_else(|| {
             if !has_usable_quota && !banked.is_empty() {
                 (
-                    format!("{} Banked Reset 발동 가능 ({}개)", token_est.tier_label, banked.len()),
-                    format!("{} 설정에서 Banked Reset을 사용해 즉시 한도를 복구하세요.", acc.provider.display_name()),
+                    format!("{} — {} Banked Resets ready to trigger", token_est.tier_label, banked.len()),
+                    format!("Trigger a Banked Reset in {} settings to restore full weekly quota immediately.", acc.provider.display_name()),
                 )
             } else if !has_usable_quota {
                 (
-                    "리셋 대기 중".into(),
-                    "다음 리셋까지 다른 계정을 먼저 사용하세요.".into(),
+                    "Waiting for quota reset".into(),
+                    "Switch to another account until the next reset window.".into(),
                 )
             } else if let (Some(rem_tok), Some(rem_val)) = (
                 token_est.remaining_weekly_tokens,
@@ -640,20 +647,20 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
             ) {
                 (
                     format!(
-                        "{} — 예상 잔여 ~{} tok (주간 가치 ≈ ${:.0})",
+                        "{} — ~{} tok remaining (≈ ${:.0}/wk)",
                         token_est.tier_label,
                         format_tokens_short(rem_tok),
                         rem_val
                     ),
                     format!(
-                        "{}에서 우선 사용하는 것이 토큰 가치 손실을 가장 줄입니다.",
+                        "Cook this first in {} to maximize paid quota value.",
                         native_app_note
                     ),
                 )
             } else {
                 (
-                    format!("{} 여유 한도 활용 가능", token_est.tier_label),
-                    format!("{}에서 바로 작업을 시작하세요.", native_app_note),
+                    format!("{} — fresh quota available", token_est.tier_label),
+                    format!("Ready to cook in {}.", native_app_note),
                 )
             }
         });
@@ -689,7 +696,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                             provider: Some(acc.provider),
                             account_id: Some(acc.id.clone()),
                             account_label: acc.label.clone(),
-                            title: format!("{} 만료", b.label),
+                            title: format!("{} expires", b.label),
                             detail: format!(
                                 "~{} tok · ≈ ${:.0}",
                                 format_tokens_short(token_est.weekly_capacity_tokens),
@@ -706,8 +713,8 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                     if days >= 0.0 && days <= 14.5 {
                         let rem_str = token_est
                             .remaining_weekly_tokens
-                            .map(|t| format!("잔여 ~{} tok", format_tokens_short(t)))
-                            .unwrap_or_else(|| format!("잔여 {:.0}%", w.remaining_percent.unwrap_or(0.0)));
+                            .map(|t| format!("~{} tok left", format_tokens_short(t)))
+                            .unwrap_or_else(|| format!("{:.0}% left", w.remaining_percent.unwrap_or(0.0)));
                         timeline.push(TimelineEvent {
                             id: format!("tl-wk-{}", acc.id),
                             kind: "weekly_reset".into(),
@@ -716,7 +723,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                             provider: Some(acc.provider),
                             account_id: Some(acc.id.clone()),
                             account_label: acc.label.clone(),
-                            title: "주간 쿼터 초기화".into(),
+                            title: "Weekly quota reset".into(),
                             detail: rem_str,
                             urgent: days <= 1.5 && w.remaining_percent.unwrap_or(0.0) >= 25.0,
                         });
@@ -736,7 +743,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                                 provider: Some(acc.provider),
                                 account_id: Some(acc.id.clone()),
                                 account_label: acc.label.clone(),
-                                title: "구독 재결제".into(),
+                                title: "Subscription renewal".into(),
                                 detail: token_est.tier_label.clone(),
                                 urgent: days <= 3,
                             });
@@ -834,7 +841,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot) -> DashboardR
                     account_label: promo
                         .provider
                         .map(|p| p.display_name().to_owned())
-                        .unwrap_or_else(|| "전체".into()),
+                        .unwrap_or_else(|| "All".into()),
                     title: promo.title.clone(),
                     detail: promo.description.clone(),
                     urgent: days <= 2.0,

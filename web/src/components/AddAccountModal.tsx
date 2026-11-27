@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2, X } from 'lucide-react';
 import { api } from '../api';
+import type { Lang } from '../i18n';
 import type { BankedResetCredit, OAuthSessionView, ProviderKind } from '../types';
 
 interface Props {
   open: boolean;
+  lang: Lang;
   onClose: () => void;
   onSuccess: () => void;
 }
@@ -15,7 +17,8 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function AddAccountModal({ open, onClose, onSuccess }: Props) {
+export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
+  const ko = lang === 'ko';
   const [tab, setTab] = useState<'oauth' | 'local' | 'manual'>('oauth');
   const [provider, setProvider] = useState<ProviderKind>('codex');
   const [label, setLabel] = useState('');
@@ -56,14 +59,14 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
           }, 800);
         } else if (latest.status === 'failed') {
           clearInterval(timer);
-          setError(latest.error || 'OAuth 로그인 실패');
+          setError(latest.error || (ko ? 'OAuth 로그인 실패' : 'OAuth sign-in failed'));
         }
       } catch {
         // ignore transient poll error
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [session, onSuccess, onClose]);
+  }, [session, onSuccess, onClose, ko]);
 
   if (!open) return null;
 
@@ -76,12 +79,16 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
       setSession(s);
       if (target === 'copy') {
         await navigator.clipboard.writeText(s.auth_url);
-        setInfo('로그인 링크를 복사했습니다. 원하는 브라우저에 붙여넣어 로그인하세요.');
+        setInfo(
+          ko
+            ? '로그인 링크를 복사했습니다. 원하는 브라우저에 붙여넣어 로그인하세요.'
+            : 'Sign-in URL copied. Paste it into any browser or profile to authenticate.',
+        );
       } else {
         await api.openOAuthInBrowser(s.id, target);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'OAuth 시작 실패');
+      setError(e instanceof Error ? e.message : ko ? 'OAuth 시작 실패' : 'Failed to start OAuth');
     } finally {
       setBusy(false);
     }
@@ -99,7 +106,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
       onSuccess();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '인증 코드 교환 실패');
+      setError(err instanceof Error ? err.message : ko ? '인증 코드 교환 실패' : 'Code exchange failed');
     } finally {
       setBusy(false);
     }
@@ -111,10 +118,14 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
     setInfo(null);
     try {
       const res = await api.discoverLocal(includeKeychain);
-      setInfo(`로컬 스캔 완료: 신규 ${res.added}건 추가, 기존 ${res.updated}건 업데이트됨`);
+      setInfo(
+        ko
+          ? `로컬 스캔 완료: 신규 ${res.added}건 추가, 기존 ${res.updated}건 업데이트됨`
+          : `Local scan complete: +${res.added} added, ${res.updated} updated`,
+      );
       onSuccess();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '로컬 스캔 실패');
+      setError(err instanceof Error ? err.message : ko ? '로컬 스캔 실패' : 'Local scan failed');
     } finally {
       setBusy(false);
     }
@@ -156,7 +167,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
       onSuccess();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '계정 생성 실패');
+      setError(err instanceof Error ? err.message : ko ? '계정 생성 실패' : 'Failed to add account');
     } finally {
       setBusy(false);
     }
@@ -169,7 +180,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">계정 추가</h2>
+          <h2 className="text-base font-semibold">{ko ? '계정 추가' : 'Add Account'}</h2>
           <button
             onClick={onClose}
             className="rounded-md p-1 transition hover:opacity-70 cursor-pointer"
@@ -185,9 +196,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
           style={{ backgroundColor: 'var(--surface-subtle)' }}
         >
           {[
-            { id: 'oauth', label: 'OAuth 멀티로그인' },
-            { id: 'local', label: '로컬 감지' },
-            { id: 'manual', label: '수동 등록' },
+            { id: 'oauth', label: ko ? 'OAuth 멀티로그인' : 'Multi-Account OAuth' },
+            { id: 'local', label: ko ? '로컬 감지' : 'Local Discovery' },
+            { id: 'manual', label: ko ? '수동 등록' : 'Manual' },
           ].map((t) => (
             <button
               key={t.id}
@@ -232,15 +243,17 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
         {tab === 'oauth' && (
           <div className="mt-4 space-y-4">
             <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-              기존 네이티브 앱 로그인을 덮어쓰지 않고 같은 서비스의 계정을 여러 개 연결합니다.
+              {ko
+                ? '기존 네이티브 앱 로그인을 덮어쓰지 않고 같은 서비스의 계정을 여러 개 연결합니다.'
+                : 'Connect multiple accounts from the same provider without touching your native CLI or desktop sessions.'}
             </p>
 
             <div className="grid grid-cols-3 gap-2">
               {(
                 [
-                  { id: 'codex', name: 'OpenAI Codex', sub: '쿼터 + 리셋권', dot: '#10b981' },
+                  { id: 'codex', name: 'OpenAI Codex', sub: ko ? '쿼터 + 리셋권' : 'Quotas + Resets', dot: '#10b981' },
                   { id: 'antigravity', name: 'Antigravity', sub: 'Google OAuth', dot: '#2563eb' },
-                  { id: 'claude', name: 'Claude', sub: '코드 붙여넣기', dot: '#d97706' },
+                  { id: 'claude', name: 'Claude', sub: ko ? '코드 붙여넣기' : 'Paste Code', dot: '#d97706' },
                 ] as const
               ).map((p) => (
                 <button
@@ -269,11 +282,11 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
 
             <div>
               <label className="text-xs font-medium" style={{ color: 'var(--ink-secondary)' }}>
-                계정 별칭 (선택)
+                {ko ? '계정 별칭 (선택)' : 'Account Label (optional)'}
               </label>
               <input
                 type="text"
-                placeholder="비워두면 이메일로 표시됩니다"
+                placeholder={ko ? '비워두면 이메일로 표시됩니다' : 'e.g. Codex Pro #2 (defaults to email)'}
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 className="mt-1 w-full rounded-lg border px-3 py-2 text-xs"
@@ -294,7 +307,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                     }}
                   >
                     {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
-                    Firefox에서 열기
+                    {ko ? 'Firefox에서 열기' : 'Open in Firefox'}
                   </button>
                   <button
                     onClick={() => handleStartOAuth('chrome')}
@@ -307,7 +320,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                     }}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Chrome에서 열기
+                    {ko ? 'Chrome에서 열기' : 'Open in Chrome'}
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -320,7 +333,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                       color: 'var(--ink-secondary)',
                     }}
                   >
-                    기본 브라우저로 열기
+                    {ko ? '기본 브라우저로 열기' : 'Open Default Browser'}
                   </button>
                   <button
                     onClick={() => handleStartOAuth('copy')}
@@ -332,7 +345,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                     }}
                   >
                     <Copy className="h-3.5 w-3.5" />
-                    로그인 링크만 복사
+                    {ko ? '로그인 링크만 복사' : 'Copy Sign-in URL'}
                   </button>
                 </div>
               </div>
@@ -344,7 +357,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 {session.status === 'completed' ? (
                   <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: '#16a34a' }}>
                     <CheckCircle2 className="h-4 w-4" />
-                    계정이 연결되었습니다.
+                    {ko ? '계정이 연결되었습니다.' : 'Account connected.'}
                   </div>
                 ) : (
                   <>
@@ -352,8 +365,12 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                       <span className="inline-flex items-center gap-2 font-medium">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         {session.workflow === 'manual_code'
-                          ? '인증 코드를 아래에 붙여넣어 주세요'
-                          : '로그인 완료 대기 중...'}
+                          ? ko
+                            ? '인증 코드를 아래에 붙여넣어 주세요'
+                            : 'Paste the auth code below'
+                          : ko
+                            ? '로그인 완료 대기 중...'
+                            : 'Waiting for browser sign-in...'}
                       </span>
                       <a
                         href={session.auth_url}
@@ -362,7 +379,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                         className="underline"
                         style={{ color: 'var(--ink-secondary)' }}
                       >
-                        다시 열기
+                        {ko ? '다시 열기' : 'Reopen'}
                       </a>
                     </div>
 
@@ -374,8 +391,12 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                           onChange={(e) => setManualCode(e.target.value)}
                           placeholder={
                             session.provider === 'claude'
-                              ? 'Anthropic 화면의 code#state 붙여넣기'
-                              : '(자동 완료 안 될 때) 콜백 URL 붙여넣기'
+                              ? ko
+                                ? 'Anthropic 화면의 code#state 붙여넣기'
+                                : 'Paste code#state shown by Anthropic'
+                              : ko
+                                ? '(자동 완료 안 될 때) 콜백 URL 붙여넣기'
+                                : '(Optional) Paste callback URL if needed'
                           }
                           className="w-full rounded-lg border px-3 py-2 text-xs"
                           style={inputStyle}
@@ -390,7 +411,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                               color: 'var(--btn-primary-ink)',
                             }}
                           >
-                            연결 완료
+                            {ko ? '연결 완료' : 'Complete Connection'}
                           </button>
                         )}
                       </form>
@@ -405,7 +426,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
         {tab === 'local' && (
           <div className="mt-4 space-y-4">
             <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-              현재 Mac에 로그인된 CLI/앱 정보를 읽기 전용으로 불러옵니다.
+              {ko
+                ? '현재 Mac에 로그인된 CLI/앱 정보를 읽기 전용으로 불러옵니다.'
+                : 'Read-only scan of existing local CLI & desktop sessions on this Mac.'}
             </p>
             <div
               className="space-y-1.5 rounded-lg border p-3 text-xs"
@@ -416,8 +439,8 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
               }}
             >
               <div>· OpenAI Codex: ~/.codex/auth.json</div>
-              <div>· Claude: ~/.claude/.credentials.json 또는 macOS 키체인</div>
-              <div>· Antigravity: 로컬 실행 앱 또는 macOS 키체인</div>
+              <div>· Claude: ~/.claude/.credentials.json {ko ? '또는 macOS 키체인' : 'or macOS Keychain'}</div>
+              <div>· Antigravity: {ko ? '로컬 실행 앱 또는 macOS 키체인' : 'Running app or macOS Keychain'}</div>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -426,7 +449,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 className="rounded-lg border py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
                 style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
               >
-                파일만 스캔
+                {ko ? '파일만 스캔' : 'Scan Files Only'}
               </button>
               <button
                 onClick={() => handleDiscover(true)}
@@ -437,7 +460,13 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                   color: 'var(--btn-primary-ink)',
                 }}
               >
-                {busy ? '스캔 중...' : '키체인 포함 전체 스캔'}
+                {busy
+                  ? ko
+                    ? '스캔 중...'
+                    : 'Scanning...'
+                  : ko
+                    ? '키체인 포함 전체 스캔'
+                    : 'Full Scan (incl. Keychain)'}
               </button>
             </div>
           </div>
@@ -447,7 +476,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
           <form onSubmit={handleCreateManual} className="mt-4 space-y-3">
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>서비스</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '서비스' : 'Provider'}
+                </label>
                 <select
                   value={mProvider}
                   onChange={(e) => setMProvider(e.target.value as ProviderKind)}
@@ -460,12 +491,14 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 </select>
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>계정 별칭 *</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '계정 별칭 *' : 'Account Label *'}
+                </label>
                 <input
                   required
                   value={mLabel}
                   onChange={(e) => setMLabel(e.target.value)}
-                  placeholder="예: Antigravity 서브 #2"
+                  placeholder={ko ? '예: Antigravity 서브 #2' : 'e.g. Antigravity Alt #2'}
                   className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
                   style={inputStyle}
                 />
@@ -474,7 +507,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
 
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>이메일</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '이메일' : 'Email'}
+                </label>
                 <input
                   value={mEmail}
                   onChange={(e) => setMEmail(e.target.value)}
@@ -483,7 +518,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>플랜명</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '플랜명' : 'Plan'}
+                </label>
                 <input
                   value={mPlan}
                   onChange={(e) => setMPlan(e.target.value)}
@@ -495,11 +532,13 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
             </div>
 
             <div>
-              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>선호 네이티브 앱 / 메모</label>
+              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '선호 네이티브 앱 / 메모' : 'Preferred Native App / Note'}
+              </label>
               <input
                 value={mNativeNote}
                 onChange={(e) => setMNativeNote(e.target.value)}
-                placeholder="예: Antigravity에서 Neon 코딩용"
+                placeholder={ko ? '예: Antigravity에서 Neon 코딩용' : 'e.g. Antigravity IDE (Gemini / Neon)'}
                 className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
                 style={inputStyle}
               />
@@ -507,7 +546,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
 
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>5h 잔여 %</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '5h 잔여 %' : '5h Left %'}
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -519,7 +560,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>주간 잔여 %</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '주간 잔여 %' : 'Weekly Left %'}
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -531,7 +574,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>주간 리셋</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '주간 리셋' : 'Weekly Reset'}
+                </label>
                 <input
                   type="datetime-local"
                   value={mWeeklyReset}
@@ -544,7 +589,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
 
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>Banked Reset 개수</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? 'Banked Reset 개수' : 'Banked Resets'}
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -556,7 +603,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>리셋권 만료일시</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '리셋권 만료일시' : 'Reset Expiry'}
+                </label>
                 <input
                   type="datetime-local"
                   value={mBankedExp}
@@ -569,7 +618,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
 
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>매월 결제일</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '매월 결제일' : 'Renewal Day'}
+                </label>
                 <input
                   type="number"
                   min={1}
@@ -582,7 +633,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>월 구독료</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '월 구독료' : 'Monthly Cost'}
+                </label>
                 <input
                   type="number"
                   step="any"
@@ -594,7 +647,9 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>통화</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '통화' : 'Currency'}
+                </label>
                 <select
                   value={mCurrency}
                   onChange={(e) => setMCurrency(e.target.value)}
@@ -616,7 +671,7 @@ export function AddAccountModal({ open, onClose, onSuccess }: Props) {
                 color: 'var(--btn-primary-ink)',
               }}
             >
-              저장
+              {ko ? '저장' : 'Save Account'}
             </button>
           </form>
         )}

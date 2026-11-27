@@ -10,11 +10,12 @@ import { AccountCard } from './components/AccountCard';
 import { NewsPanel } from './components/NewsPanel';
 import { AddAccountModal } from './components/AddAccountModal';
 import { EditAccountModal } from './components/EditAccountModal';
+import { LogoMark } from './components/Logo';
 
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('tokenradar-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() =>
-    localStorage.getItem('tokenradar-lang') === 'en' ? 'en' : 'ko',
+    localStorage.getItem('tokenradar-lang') === 'ko' ? 'ko' : 'en',
   );
   const [privacy, setPrivacy] = useState<boolean>(
     () => localStorage.getItem('tokenradar-privacy') === '1',
@@ -109,7 +110,11 @@ export default function App() {
   };
 
   const handleDeleteAccount = async (acc: PublicAccount) => {
-    if (!window.confirm(`"${acc.label}" 계정을 삭제할까요?`)) return;
+    const msg =
+      lang === 'ko'
+        ? `"${acc.label}" 계정을 삭제할까요?`
+        : `Delete account "${acc.label}"?`;
+    if (!window.confirm(msg)) return;
     await api.deleteAccount(acc.id);
     await loadDashboard();
     showToast(`"${acc.label}" deleted`);
@@ -190,6 +195,7 @@ export default function App() {
       >
         <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-2 px-4 sm:px-6">
           <div className="flex items-center gap-2.5 min-w-0">
+            <LogoMark size={22} className="shrink-0" />
             <span className="text-sm font-semibold tracking-tight">nocap</span>
             <span className="hidden truncate text-xs md:inline" style={{ color: 'var(--ink-muted)' }}>
               / {t.subtitle}
@@ -227,7 +233,15 @@ export default function App() {
 
             <button
               onClick={handleToggleNotifications}
-              title={notifEnabled ? 'macOS 알림 ON (클릭해 끄기)' : 'macOS 알림 OFF (클릭해 켜기)'}
+              title={
+                lang === 'ko'
+                  ? notifEnabled
+                    ? 'macOS 알림 ON (클릭해 끄기)'
+                    : 'macOS 알림 OFF (클릭해 켜기)'
+                  : notifEnabled
+                    ? 'macOS Alerts ON (click to mute)'
+                    : 'macOS Alerts OFF (click to enable)'
+              }
               className="rounded-lg border p-1.5 transition hover:opacity-80 cursor-pointer"
               style={{
                 backgroundColor: 'var(--surface)',
@@ -477,12 +491,14 @@ export default function App() {
 
       <AddAccountModal
         open={addOpen}
+        lang={lang}
         onClose={() => setAddOpen(false)}
         onSuccess={() => loadDashboard()}
       />
 
       <EditAccountModal
         account={editing}
+        lang={lang}
         privacy={privacy}
         onClose={() => setEditing(null)}
         onSaved={() => {

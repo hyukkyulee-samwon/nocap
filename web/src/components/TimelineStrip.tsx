@@ -88,7 +88,7 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
               </div>
 
               <div className="mt-1 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                {formatShortDate(ev.at)}
+                {formatShortDate(ev.at, lang)}
               </div>
             </button>
           );

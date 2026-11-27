@@ -25,7 +25,7 @@ const WATCHLIST = [
   { provider: 'codex' as const, label: '@embirico (Codex)', url: 'https://x.com/embirico' },
   { provider: 'claude' as const, label: '@ClaudeDevs', url: 'https://x.com/ClaudeDevs' },
   { provider: 'claude' as const, label: '@bcherny (Claude)', url: 'https://x.com/bcherny' },
-  { provider: 'claude' as const, label: 'Claude Reset 확인', url: 'https://claude.ai/settings/usage' },
+  { provider: 'claude' as const, label: 'Claude Usage & Resets', url: 'https://claude.ai/settings/usage' },
   { provider: 'antigravity' as const, label: '@_mohansolo (AGY)', url: 'https://x.com/_mohansolo' },
   { provider: 'antigravity' as const, label: '@OfficialLoganK', url: 'https://x.com/OfficialLoganK' },
   { provider: 'antigravity' as const, label: 'r/google_antigravity', url: 'https://www.reddit.com/r/google_antigravity/new/' },
@@ -342,7 +342,7 @@ export function NewsPanel({
                     </div>
                     {p.expires_at && (
                       <div className="mt-0.5 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                        {formatShortDate(p.expires_at)}
+                        {formatShortDate(p.expires_at, lang)}
                       </div>
                     )}
                   </div>
@@ -371,7 +371,7 @@ export function NewsPanel({
         >
           <span className="text-xs font-semibold">{t.feedTitle}</span>
           <span className="font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-            {formatRelativeTime(news.fetched_at)}
+            {formatRelativeTime(news.fetched_at, lang)}
           </span>
         </div>
 
@@ -406,7 +406,7 @@ export function NewsPanel({
                       <span className="truncate">{item.author}</span>
                     </span>
                     <span className="font-mono-num shrink-0" style={{ color: 'var(--ink-muted)' }}>
-                      {formatShortDate(item.published_at)}
+                      {formatShortDate(item.published_at, lang)}
                     </span>
                   </div>
                   <p

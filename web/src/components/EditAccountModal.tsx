@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { api } from '../api';
-import { TASK_OPTIONS } from '../i18n';
+import { TASK_OPTIONS, type Lang } from '../i18n';
 import type { BankedResetCredit, PublicAccount } from '../types';
 import { formatShortDate, maskIdentity } from '../utils';
 
 interface Props {
   account: PublicAccount | null;
+  lang: Lang;
   privacy: boolean;
   onClose: () => void;
   onSaved: () => void;
@@ -18,12 +19,13 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function EditAccountModal({ account, privacy, onClose, onSaved }: Props) {
+export function EditAccountModal({ account, lang, privacy, onClose, onSaved }: Props) {
   if (!account) return null;
   return (
     <EditAccountInner
       key={account.id}
       account={account}
+      lang={lang}
       privacy={privacy}
       onClose={onClose}
       onSaved={onSaved}
@@ -33,15 +35,18 @@ export function EditAccountModal({ account, privacy, onClose, onSaved }: Props) 
 
 function EditAccountInner({
   account,
+  lang,
   privacy,
   onClose,
   onSaved,
 }: {
   account: PublicAccount;
+  lang: Lang;
   privacy: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const ko = lang === 'ko';
   const [label, setLabel] = useState(account.label);
   const [plan, setPlan] = useState(account.plan || '');
   const [nativeNote, setNativeNote] = useState(account.native_app_note);
@@ -131,7 +136,7 @@ function EditAccountInner({
       >
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-base font-semibold">계정 설정</h2>
+            <h2 className="text-base font-semibold">{ko ? '계정 설정' : 'Account Settings'}</h2>
             <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
               {account.provider_name} · {maskIdentity(account.email || account.label, privacy)}
             </p>
@@ -148,10 +153,12 @@ function EditAccountInner({
         <form onSubmit={handleSave} className="mt-5 space-y-5">
           {/* Basic */}
           <div className="space-y-3">
-            <h3 className="text-xs font-semibold">기본 정보</h3>
+            <h3 className="text-xs font-semibold">{ko ? '기본 정보' : 'General'}</h3>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>계정 별칭</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '계정 별칭' : 'Label'}
+                </label>
                 <input
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}
@@ -160,7 +167,9 @@ function EditAccountInner({
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>플랜명</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '플랜명' : 'Plan Tier'}
+                </label>
                 <input
                   value={plan}
                   onChange={(e) => setPlan(e.target.value)}
@@ -171,7 +180,9 @@ function EditAccountInner({
               </div>
             </div>
             <div>
-              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>선호 네이티브 앱 / 용도</label>
+              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '선호 네이티브 앱 / 용도' : 'Preferred Native App / Workflow'}
+              </label>
               <input
                 value={nativeNote}
                 onChange={(e) => setNativeNote(e.target.value)}
@@ -180,7 +191,9 @@ function EditAccountInner({
               />
             </div>
             <div>
-              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>적합한 작업 태그</label>
+              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '적합한 작업 태그' : 'Task-Fit Tags'}
+              </label>
               <div className="mt-1.5 flex flex-wrap gap-1.5">
                 {TASK_OPTIONS.filter((o) => o.id !== 'all').map((opt) => {
                   const selected = taskTags.includes(opt.id);
@@ -209,7 +222,7 @@ function EditAccountInner({
                             }
                       }
                     >
-                      {opt.ko}
+                      {opt[lang]}
                     </button>
                   );
                 })}
@@ -221,14 +234,16 @@ function EditAccountInner({
                 checked={enabled}
                 onChange={(e) => setEnabled(e.target.checked)}
               />
-              추천 점수 및 월 구독료 집계에 포함
+              {ko ? '추천 점수 및 월 구독료 집계에 포함' : 'Include in Burn Priority & monthly spend totals'}
             </label>
           </div>
 
           {/* Billing */}
           <div className="space-y-3 border-t pt-4" style={{ borderColor: 'var(--border)' }}>
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold">재결제일 · 플랜 가격 · 주간 용량</h3>
+              <h3 className="text-xs font-semibold">
+                {ko ? '재결제일 · 플랜 가격 · 주간 용량' : 'Renewal · Plan Tier · Weekly Capacity'}
+              </h3>
               <div className="flex items-center gap-1">
                 {[
                   { label: '$20', cost: '20' },
@@ -254,7 +269,9 @@ function EditAccountInner({
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>매월 결제일 (1~31)</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '매월 결제일 (1~31)' : 'Monthly Renewal Day (1–31)'}
+                </label>
                 <input
                   type="number"
                   min={1}
@@ -267,7 +284,9 @@ function EditAccountInner({
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>다음 결제일 지정 (선택)</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '다음 결제일 지정 (선택)' : 'Next Renewal Date (optional)'}
+                </label>
                 <input
                   type="date"
                   value={nextRenewalDate}
@@ -279,11 +298,13 @@ function EditAccountInner({
             </div>
             <div className="grid grid-cols-3 gap-2.5">
               <div className="col-span-2">
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>월 금액</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '월 금액' : 'Monthly Cost'}
+                </label>
                 <input
                   type="number"
                   step="any"
-                  placeholder="20 또는 29000"
+                  placeholder={ko ? '20 또는 29000' : '200'}
                   value={monthlyCost}
                   onChange={(e) => setMonthlyCost(e.target.value)}
                   className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
@@ -291,7 +312,9 @@ function EditAccountInner({
                 />
               </div>
               <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>통화</label>
+                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '통화' : 'Currency'}
+                </label>
                 <select
                   value={currency}
                   onChange={(e) => setCurrency(e.target.value)}
@@ -305,12 +328,14 @@ function EditAccountInner({
             </div>
             <div>
               <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                주간 예상 총 토큰 직접 지정 (단위: B = 10억 토큰, 비워두면 실측/티어 자동 계산)
+                {ko
+                  ? '주간 예상 총 토큰 직접 지정 (단위: B = 10억 토큰, 비워두면 실측/티어 자동 계산)'
+                  : 'Custom Weekly Capacity Override (in Billions of tokens; leave blank for auto)'}
               </label>
               <input
                 type="number"
                 step="0.1"
-                placeholder="예: 18 (= 18B tokens/주)"
+                placeholder={ko ? '예: 18 (= 18B tokens/주)' : 'e.g. 18 (= 18B tokens/wk)'}
                 value={customWeeklyB}
                 onChange={(e) => setCustomWeeklyB(e.target.value)}
                 className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
@@ -323,20 +348,24 @@ function EditAccountInner({
                 checked={autoRenew}
                 onChange={(e) => setAutoRenew(e.target.checked)}
               />
-              자동 재결제 활성
+              {ko ? '자동 재결제 활성' : 'Auto-renew enabled'}
             </label>
           </div>
 
           {/* Banked Resets */}
           <div className="space-y-3 border-t pt-4" style={{ borderColor: 'var(--border)' }}>
-            <h3 className="text-xs font-semibold">Banked Reset (만료일)</h3>
+            <h3 className="text-xs font-semibold">
+              {ko ? 'Banked Reset (만료일)' : 'Banked Resets (Expiry)'}
+            </h3>
 
             {apiResets.length > 0 && (
               <div
                 className="space-y-1 rounded-lg border p-3 text-xs"
                 style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
               >
-                <div className="font-medium">API 자동 감지 ({apiResets.length}개)</div>
+                <div className="font-medium">
+                  {ko ? `API 자동 감지 (${apiResets.length}개)` : `Auto-detected via API (${apiResets.length})`}
+                </div>
                 {apiResets.map((b) => (
                   <div
                     key={b.id}
@@ -345,7 +374,11 @@ function EditAccountInner({
                   >
                     <span>{b.label}</span>
                     <span className="font-mono-num">
-                      {b.expires_at ? `만료 ${formatShortDate(b.expires_at)}` : '만료 없음'}
+                      {b.expires_at
+                        ? `${ko ? '만료 ' : 'Exp '}${formatShortDate(b.expires_at, lang)}`
+                        : ko
+                          ? '만료 없음'
+                          : 'No expiry'}
                     </span>
                   </div>
                 ))}
@@ -362,7 +395,7 @@ function EditAccountInner({
                   <div>
                     <span className="font-medium">{b.label}</span>
                     <span className="ml-2 font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                      {b.expires_at ? formatShortDate(b.expires_at) : '만료 미지정'}
+                      {b.expires_at ? formatShortDate(b.expires_at, lang) : ko ? '만료 미지정' : 'No expiry'}
                     </span>
                   </div>
                   <button
@@ -380,7 +413,7 @@ function EditAccountInner({
             <div className="grid grid-cols-12 gap-2">
               <input
                 type="text"
-                placeholder="리셋권 이름"
+                placeholder={ko ? '리셋권 이름' : 'Reset label'}
                 value={newResetLabel}
                 onChange={(e) => setNewResetLabel(e.target.value)}
                 className="col-span-5 rounded-lg border px-2.5 py-1.5 text-xs"
@@ -399,20 +432,22 @@ function EditAccountInner({
                 className="col-span-2 inline-flex items-center justify-center gap-1 rounded-lg border text-xs font-medium cursor-pointer"
                 style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
               >
-                <Plus className="h-3.5 w-3.5" /> 추가
+                <Plus className="h-3.5 w-3.5" /> {ko ? '추가' : 'Add'}
               </button>
             </div>
           </div>
 
           {/* Manual quota override */}
           <div className="space-y-2 border-t pt-4" style={{ borderColor: 'var(--border)' }}>
-            <h3 className="text-xs font-semibold">쿼터 수동 보정 (선택)</h3>
+            <h3 className="text-xs font-semibold">
+              {ko ? '쿼터 수동 보정 (선택)' : 'Manual Quota Override (optional)'}
+            </h3>
             <div className="grid grid-cols-2 gap-2.5">
               <input
                 type="number"
                 min={0}
                 max={100}
-                placeholder="5h 잔여 %"
+                placeholder={ko ? '5h 잔여 %' : '5h Remaining %'}
                 value={sessionOverride}
                 onChange={(e) => setSessionOverride(e.target.value)}
                 className="rounded-lg border px-2.5 py-2 text-xs"
@@ -422,7 +457,7 @@ function EditAccountInner({
                 type="number"
                 min={0}
                 max={100}
-                placeholder="주간 잔여 %"
+                placeholder={ko ? '주간 잔여 %' : 'Weekly Remaining %'}
                 value={weeklyOverride}
                 onChange={(e) => setWeeklyOverride(e.target.value)}
                 className="rounded-lg border px-2.5 py-2 text-xs"
@@ -438,7 +473,7 @@ function EditAccountInner({
               className="rounded-lg border px-4 py-2 text-xs font-medium cursor-pointer"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }}
             >
-              취소
+              {ko ? '취소' : 'Cancel'}
             </button>
             <button
               type="submit"
@@ -449,7 +484,7 @@ function EditAccountInner({
                 color: 'var(--btn-primary-ink)',
               }}
             >
-              {saving ? '저장 중...' : '저장'}
+              {saving ? (ko ? '저장 중...' : 'Saving...') : ko ? '저장' : 'Save'}
             </button>
           </div>
         </form>

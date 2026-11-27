@@ -1,25 +1,40 @@
 import type { ProviderKind } from './types';
+import type { Lang } from './i18n';
 
-export function formatCountdown(iso: string | null | undefined): string {
+export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en'): string {
   if (!iso) return '—';
   const diffMs = new Date(iso).getTime() - Date.now();
   if (Number.isNaN(diffMs)) return '—';
-  if (diffMs <= 0) return '곧 리셋';
+  if (diffMs <= 0) return lang === 'ko' ? '곧 리셋' : 'Resetting';
   const totalMins = Math.floor(diffMs / 60000);
   const days = Math.floor(totalMins / 1440);
   const hours = Math.floor((totalMins % 1440) / 60);
   const mins = totalMins % 60;
-  if (days > 0) return `${days}일 ${hours}시간`;
-  if (hours > 0) return `${hours}시간 ${mins}분`;
-  return `${mins}분`;
+  if (lang === 'ko') {
+    if (days > 0) return `${days}일 ${hours}시간`;
+    if (hours > 0) return `${hours}시간 ${mins}분`;
+    return `${mins}분`;
+  }
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
 }
 
-export function formatShortDate(iso: string | null | undefined): string {
+export function formatShortDate(iso: string | null | undefined, lang: Lang = 'en'): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('ko-KR', {
-    month: 'numeric',
+  if (lang === 'ko') {
+    return d.toLocaleString('ko-KR', {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+  return d.toLocaleString('en-US', {
+    month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
@@ -27,16 +42,16 @@ export function formatShortDate(iso: string | null | undefined): string {
   });
 }
 
-export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return '미동기화';
+export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 'en'): string {
+  if (!iso) return lang === 'ko' ? '미동기화' : 'Not synced';
   const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (Number.isNaN(diffSec) || diffSec < 0) return '방금';
-  if (diffSec < 60) return '방금 전';
+  if (Number.isNaN(diffSec) || diffSec < 0) return lang === 'ko' ? '방금' : 'just now';
+  if (diffSec < 60) return lang === 'ko' ? '방금 전' : 'just now';
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}분 전`;
+  if (mins < 60) return lang === 'ko' ? `${mins}분 전` : `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}시간 전`;
-  return `${Math.floor(hrs / 24)}일 전`;
+  if (hrs < 24) return lang === 'ko' ? `${hrs}시간 전` : `${hrs}h ago`;
+  return lang === 'ko' ? `${Math.floor(hrs / 24)}일 전` : `${Math.floor(hrs / 24)}d ago`;
 }
 
 export function maskIdentity(text: string | null | undefined, privacy: boolean): string {

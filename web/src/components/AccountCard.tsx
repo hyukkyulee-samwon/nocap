@@ -173,9 +173,9 @@ export function AccountCard({
                       <span
                         className="text-[11px]"
                         style={{ color: 'var(--ink-muted)' }}
-                        title={formatShortDate(w.resets_at)}
+                        title={formatShortDate(w.resets_at, lang)}
                       >
-                        {formatCountdown(w.resets_at)}
+                        {formatCountdown(w.resets_at, lang)}
                       </span>
                     )}
                     <span className="w-9 text-right font-semibold">
@@ -333,7 +333,7 @@ export function AccountCard({
             <div className="flex items-center gap-1.5 font-mono-num text-[11px]">
               <span style={{ color: earliestUrgent ? '#dc2626' : 'var(--ink-muted)' }}>
                 {earliestReset?.expires_at
-                  ? `${lang === 'ko' ? '최단 만료' : 'Soonest'} ${formatCountdown(earliestReset.expires_at)}`
+                  ? `${lang === 'ko' ? '최단 만료' : 'Soonest'} ${formatCountdown(earliestReset.expires_at, lang)}`
                   : lang === 'ko'
                     ? '만료일 미지정'
                     : 'No expiry'}
@@ -357,7 +357,7 @@ export function AccountCard({
                   <span className="truncate">{br.label}</span>
                   <span className="font-mono-num shrink-0" style={{ color: 'var(--ink-muted)' }}>
                     {br.expires_at
-                      ? `${formatCountdown(br.expires_at)} (${formatShortDate(br.expires_at)})`
+                      ? `${formatCountdown(br.expires_at, lang)} (${formatShortDate(br.expires_at, lang)})`
                       : '—'}
                   </span>
                 </div>
@@ -407,7 +407,7 @@ export function AccountCard({
               </span>
             )
           )}
-          <span>{formatRelativeTime(account.last_synced_at)}</span>
+          <span>{formatRelativeTime(account.last_synced_at, lang)}</span>
         </div>
       </div>
     </article>
