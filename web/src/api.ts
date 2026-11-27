@@ -128,6 +128,8 @@ export const api = {
     provider: ProviderKind;
     prompt?: string;
     app_override?: string;
+    resume_id?: string | null;
+    cwd?: string | null;
     auto_paste?: boolean;
     auto_send?: boolean;
   }) =>

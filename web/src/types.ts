@@ -259,6 +259,7 @@ export interface SendSessionPromptResp {
 export interface OpenNativeAppResp {
   ok: boolean;
   app_opened: string;
+  deep_linked?: boolean;
   copied_prompt: boolean;
   auto_pasted: boolean;
   auto_sent: boolean;

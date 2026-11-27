@@ -116,6 +116,10 @@ pub struct OpenNativeAppReq {
     pub prompt: Option<String>,
     #[serde(default)]
     pub app_override: Option<String>,
+    #[serde(default)]
+    pub resume_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
     #[serde(default = "default_true")]
@@ -130,6 +134,7 @@ fn default_true() -> bool {
 pub struct OpenNativeAppResp {
     pub ok: bool,
     pub app_opened: String,
+    pub deep_linked: bool,
     pub copied_prompt: bool,
     pub auto_pasted: bool,
     pub auto_sent: bool,
@@ -942,6 +947,35 @@ fn resolve_native_app_candidates(provider: ProviderKind, app_override: Option<&s
     }
 }
 
+fn build_session_deep_link(
+    provider: ProviderKind,
+    resume_id: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<(String, String)> {
+    let rid = resume_id.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })?;
+
+    match provider {
+        ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
+        ProviderKind::Claude => {
+            let mut url = url::Url::parse("claude://resume").ok()?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("session", rid);
+                if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                    pairs.append_pair("cwd", dir);
+                }
+            }
+            Some((url.to_string(), "Claude".into()))
+        }
+        ProviderKind::Antigravity => None,
+    }
+}
+
 pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp, String> {
     let mut copied_prompt = false;
 
@@ -959,6 +993,31 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
         }
         let status = child.wait().await.map_err(|e| e.to_string())?;
         copied_prompt = status.success();
+    }
+
+    // Direct thread deep-link when opening a specific session (codex://threads/<UUID>, claude://resume?session=<UUID>&cwd=...)
+    if req.app_override.is_none() {
+        if let Some((deep_url, app_label)) = build_session_deep_link(
+            req.provider,
+            req.resume_id.as_deref(),
+            req.cwd.as_deref(),
+        ) {
+            let status = Command::new("/usr/bin/open")
+                .arg(&deep_url)
+                .status()
+                .await;
+            if status.is_ok_and(|s| s.success()) {
+                return Ok(OpenNativeAppResp {
+                    ok: true,
+                    app_opened: app_label,
+                    deep_linked: true,
+                    copied_prompt,
+                    auto_pasted: false,
+                    auto_sent: false,
+                    paste_hint: None,
+                });
+            }
+        }
     }
 
     let candidates = resolve_native_app_candidates(req.provider, req.app_override.as_deref());
@@ -1021,6 +1080,7 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             return Ok(OpenNativeAppResp {
                 ok: true,
                 app_opened: app.clone(),
+                deep_linked: false,
                 copied_prompt,
                 auto_pasted,
                 auto_sent,
@@ -1192,6 +1252,8 @@ pub async fn send_prompt_to_session(
         provider: req.provider,
         prompt: Some(prompt),
         app_override: None,
+        resume_id: req.resume_id,
+        cwd: req.cwd,
         auto_paste: true,
         auto_send: req.auto_send,
     })
