@@ -104,9 +104,18 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
                     {pMeta && (
                       <span
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: pMeta.dotColor }}
-                      />
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold leading-none"
+                        style={{
+                          backgroundColor: `${pMeta.dotColor}18`,
+                          color: pMeta.dotColor,
+                        }}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: pMeta.dotColor }}
+                        />
+                        <span>{pMeta.name}</span>
+                      </span>
                     )}
                     <span className="truncate">{maskIdentity(ev.account_label, privacy)}</span>
                   </div>

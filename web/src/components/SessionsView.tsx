@@ -5,10 +5,14 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  FolderOpen,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
   Search,
+  Square,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
@@ -64,6 +68,12 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatProvider, setNewChatProvider] = useState<'codex' | 'claude'>('codex');
+  const [newChatCwd, setNewChatCwd] = useState('');
+  const [newChatPrompt, setNewChatPrompt] = useState('');
+  const [startingNewChat, setStartingNewChat] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
@@ -426,6 +436,77 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     setTimeout(() => setCopiedIdx((prev) => (prev === idx ? null : prev)), 1500);
   };
 
+  const recentCwds = useMemo(() => {
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    for (const s of sessions) {
+      if (s.cwd && !s.cwd.includes('/scratch-workspaces/') && !seen.has(s.cwd)) {
+        seen.add(s.cwd);
+        dirs.push(s.cwd);
+      }
+    }
+    return dirs;
+  }, [sessions]);
+
+  const handleStopRun = async () => {
+    if (!selectedSummary) return;
+    setStopping(true);
+    try {
+      await api.stopSessionRun({
+        provider: selectedSummary.provider,
+        session_id: selectedSummary.id,
+      });
+      setDetail((prev) => (prev ? { ...prev, active_run: false } : prev));
+      onToast(ko ? '실행을 중단했습니다.' : 'Stopped active run.');
+      setTimeout(() => loadDetail(selectedSummary.provider, selectedSummary.id, false), 500);
+    } catch {
+      onToast(ko ? '중단 요청 실패' : 'Failed to stop run');
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const handleStartNewChat = async () => {
+    const prompt = newChatPrompt.trim();
+    if (!prompt) return;
+    setStartingNewChat(true);
+    try {
+      const res = await api.startNewSession({
+        provider: newChatProvider,
+        cwd: newChatCwd.trim() || null,
+        prompt,
+      });
+      setNewChatPrompt('');
+      setNewChatOpen(false);
+      onToast(
+        ko
+          ? `새 ${newChatProvider === 'codex' ? 'Codex' : 'Claude'} 대화를 시작했습니다 (${privacy ? 'workspace' : res.cwd}). 잠시 후 목록에 표시됩니다.`
+          : `Started a new ${newChatProvider === 'codex' ? 'Codex' : 'Claude'} chat in ${privacy ? 'workspace' : res.cwd}.`,
+      );
+      const beforeIds = new Set(sessions.map((s) => `${s.provider}:${s.id}`));
+      const pollForNew = async () => {
+        try {
+          const list = await api.getSessions(50);
+          setSessions(list);
+          const created = list.find(
+            (s) => s.provider === newChatProvider && !beforeIds.has(`${s.provider}:${s.id}`),
+          );
+          if (created) {
+            setSelectedKey(`${created.provider}:${created.id}`);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      setTimeout(pollForNew, 1800);
+      setTimeout(pollForNew, 4200);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Failed to start new chat');
+    } finally {
+      setStartingNewChat(false);
+    }
+  };
+
   const maskText = (txt: string, fallback: string) => (privacy ? fallback : txt);
 
   return (
@@ -463,6 +544,22 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                   style={{ color: 'var(--ink)' }}
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
+                  setNewChatOpen(true);
+                }}
+                title={ko ? '새 대화 시작 (Codex / Claude)' : 'New Chat (Codex / Claude)'}
+                className="rounded-xl border p-2 transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--btn-primary-bg)',
+                  borderColor: 'transparent',
+                  color: 'var(--btn-primary-ink)',
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={() => loadSessions(true)}
@@ -1024,23 +1121,39 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 })}
 
                 {detail.active_run && (
-                  <div
-                    className="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium"
-                    style={{
-                      backgroundColor: 'var(--surface-subtle)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--ink-secondary)',
-                    }}
-                  >
-                    <span
-                      className="h-2 w-2 animate-pulse rounded-full"
-                      style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
-                    />
-                    <span>
-                      {ko
-                        ? `네이티브 ${selectedSummary.provider_name}에서 실행 중... (자동 동기화)`
-                        : `Cooking in native ${selectedSummary.provider_name}... (live sync)`}
-                    </span>
+                  <div className="flex items-center gap-2">
+                    <div
+                      className="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium"
+                      style={{
+                        backgroundColor: 'var(--surface-subtle)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      <span
+                        className="h-2 w-2 animate-pulse rounded-full"
+                        style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
+                      />
+                      <span>
+                        {ko
+                          ? `네이티브 ${selectedSummary.provider_name}에서 실행 중... (자동 동기화)`
+                          : `Cooking in native ${selectedSummary.provider_name}... (live sync)`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={stopping}
+                      onClick={handleStopRun}
+                      className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--danger-bg)',
+                        borderColor: 'var(--danger-border)',
+                        color: 'var(--danger-ink)',
+                      }}
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>{ko ? '중단' : 'Stop'}</span>
+                    </button>
                   </div>
                 )}
 
@@ -1109,36 +1222,68 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                     }
                   }}
                   placeholder={
-                    ko
-                      ? `${selectedSummary.provider_name}에 이어서 보낼 프롬프트 입력...`
-                      : `Message ${selectedSummary.provider_name} (copies & opens native app)...`
+                    selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
+                      ? ko
+                        ? `${selectedSummary.provider_name} 스레드에 이어서 보낼 프롬프트 입력...`
+                        : `Message ${selectedSummary.provider_name} (resumes exact thread)...`
+                      : ko
+                        ? `${selectedSummary.provider_name}에 이어서 보낼 프롬프트 입력...`
+                        : `Message ${selectedSummary.provider_name} (auto-pastes in native app)...`
                   }
                   className="max-h-36 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed outline-none"
                   style={{ color: 'var(--ink)' }}
                 />
-                <button
-                  type="submit"
-                  disabled={launching}
-                  title={draftPrompt.trim() ? 'Copy & Open App' : 'Open App'}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
-                  style={{
-                    backgroundColor: 'var(--btn-primary-bg)',
-                    color: 'var(--btn-primary-ink)',
-                  }}
-                >
-                  {draftPrompt.trim() ? (
-                    <ArrowUp className="h-4 w-4" />
-                  ) : (
-                    <ArrowUpRight className="h-4 w-4" />
-                  )}
-                </button>
+                {detail?.active_run && !draftPrompt.trim() ? (
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    onClick={handleStopRun}
+                    title={ko ? '실행 중단' : 'Stop run'}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
+                    style={{
+                      backgroundColor: 'var(--danger-ink)',
+                      color: '#ffffff',
+                    }}
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={launching}
+                    title={
+                      draftPrompt.trim()
+                        ? selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
+                          ? ko
+                            ? '이 스레드로 바로 전송'
+                            : 'Send directly to this thread'
+                          : ko
+                            ? '복사 후 앱에서 전송'
+                            : 'Paste & send in native app'
+                        : ko
+                          ? '네이티브 앱 열기'
+                          : 'Open App'
+                    }
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
+                    style={{
+                      backgroundColor: 'var(--btn-primary-bg)',
+                      color: 'var(--btn-primary-ink)',
+                    }}
+                  >
+                    {draftPrompt.trim() ? (
+                      <ArrowUp className="h-4 w-4" />
+                    ) : (
+                      <ArrowUpRight className="h-4 w-4" />
+                    )}
+                  </button>
+                )}
               </div>
               <div className="mt-1.5 flex items-center justify-between px-2 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                 <span>
                   {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
                     ? ko
-                      ? `네이티브 ${selectedSummary.provider_name} CLI로 이 대화·프로젝트(${selectedSummary.project || '원본'})에 직접 전송됩니다`
-                      : `Resumes this exact ${selectedSummary.provider_name} thread & project (${selectedSummary.project || 'original'}) directly via native CLI`
+                      ? `네이티브 ${selectedSummary.provider_name} CLI로 이 대화·프로젝트(${privacy ? 'workspace' : selectedSummary.project || '원본'})에 직접 전송됩니다`
+                      : `Resumes this exact ${selectedSummary.provider_name} thread & project (${privacy ? 'workspace' : selectedSummary.project || 'original'}) directly via native CLI`
                     : autoSend
                       ? ko
                         ? `Enter 한 번으로 ${selectedSummary.provider_name}에 붙여넣기 + 즉시 전송`
@@ -1147,27 +1292,215 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                         ? `Enter로 ${selectedSummary.provider_name}에 붙여넣기만 실행 (확인 후 직접 전송)`
                         : `Press Enter to paste only in ${selectedSummary.provider_name} (review before sending)`}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setAutoSend((v) => !v)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer"
-                  style={
-                    autoSend
-                      ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)', borderColor: 'transparent' }
-                      : { backgroundColor: 'var(--surface)', color: 'var(--ink-muted)', borderColor: 'var(--border)' }
-                  }
-                >
+                {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude' ? (
                   <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{ backgroundColor: autoSend ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
-                  />
-                  <span>{ko ? (autoSend ? '자동 전송 ON' : '붙여넣기만') : autoSend ? 'Auto-send ON' : 'Paste only'}</span>
-                </button>
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                    style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: 'var(--ok-ink)' }}
+                    />
+                    <span>{ko ? '네이티브 CLI 직접 전송' : 'Direct CLI'}</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setAutoSend((v) => !v)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer"
+                    style={
+                      autoSend
+                        ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)', borderColor: 'transparent' }
+                        : { backgroundColor: 'var(--surface)', color: 'var(--ink-muted)', borderColor: 'var(--border)' }
+                    }
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: autoSend ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
+                    />
+                    <span>{ko ? (autoSend ? '자동 전송 ON' : '붙여넣기만') : autoSend ? 'Auto-send ON' : 'Paste only'}</span>
+                  </button>
+                )}
               </div>
             </form>
           </div>
         )}
       </section>
+
+      {/* New Chat Modal (Codex / Claude via Native CLI) */}
+      {newChatOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
+          <div
+            className="w-full max-w-lg rounded-2xl border shadow-2xl"
+            style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <div
+              className="flex items-center justify-between px-5 py-4"
+              style={{ borderBottom: '1px solid var(--border)' }}
+            >
+              <div>
+                <h3 className="text-sm font-bold">
+                  {ko ? '새 대화 시작 (네이티브 CLI)' : 'New Chat (Native CLI)'}
+                </h3>
+                <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko
+                    ? '선택한 프로젝트 폴더에서 Codex 또는 Claude 새 스레드를 바로 시작합니다.'
+                    : 'Starts a fresh Codex or Claude thread directly inside your chosen project directory.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewChatOpen(false)}
+                className="rounded-lg p-1.5 transition hover:opacity-70 cursor-pointer"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleStartNewChat();
+              }}
+              className="space-y-4 p-5"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { id: 'codex', label: 'OpenAI Codex', dot: '#10b981' },
+                    { id: 'claude', label: 'Claude Code', dot: '#d97706' },
+                  ] as const
+                ).map((p) => {
+                  const active = newChatProvider === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setNewChatProvider(p.id)}
+                      className="flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-semibold transition cursor-pointer"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: `${p.dot}16`,
+                              borderColor: p.dot,
+                              color: 'var(--ink)',
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-subtle)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--ink-secondary)',
+                            }
+                      }
+                    >
+                      <span className="h-2 w-2 rounded-full" style={{ backgroundColor: p.dot }} />
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>{ko ? '프로젝트 경로 (선택, 비우면 홈 디렉토리)' : 'Project directory (optional, defaults to ~)'}</span>
+                </label>
+                <input
+                  type="text"
+                  value={newChatCwd}
+                  onChange={(e) => setNewChatCwd(e.target.value)}
+                  placeholder="~/Documents/my-project"
+                  className="w-full rounded-xl border px-3 py-2 font-mono-num text-xs outline-none"
+                  style={{
+                    backgroundColor: 'var(--surface-subtle)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink)',
+                  }}
+                />
+                {recentCwds.length > 0 && !privacy && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {recentCwds.slice(0, 5).map((dir) => {
+                      const base = dir.split('/').filter(Boolean).pop() || dir;
+                      return (
+                        <button
+                          key={dir}
+                          type="button"
+                          onClick={() => setNewChatCwd(dir)}
+                          title={dir}
+                          className="rounded-full border px-2 py-0.5 text-[10.5px] transition hover:opacity-80 cursor-pointer"
+                          style={{
+                            backgroundColor: newChatCwd === dir ? 'var(--btn-primary-bg)' : 'var(--surface)',
+                            color: newChatCwd === dir ? 'var(--btn-primary-ink)' : 'var(--ink-secondary)',
+                            borderColor: newChatCwd === dir ? 'transparent' : 'var(--border)',
+                          }}
+                        >
+                          {base}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko ? '첫 프롬프트' : 'First prompt'}
+                </label>
+                <textarea
+                  rows={3}
+                  value={newChatPrompt}
+                  onChange={(e) => setNewChatPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      handleStartNewChat();
+                    }
+                  }}
+                  placeholder={ko ? '어떤 작업을 시작할까요?' : 'What would you like to cook?'}
+                  className="w-full resize-none rounded-xl border px-3 py-2 text-xs leading-relaxed outline-none"
+                  style={{
+                    backgroundColor: 'var(--surface-subtle)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink)',
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setNewChatOpen(false)}
+                  className="rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--ink-secondary)',
+                  }}
+                >
+                  {ko ? '취소' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={startingNewChat || !newChatPrompt.trim()}
+                  className="rounded-lg px-4 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--btn-primary-bg)',
+                    color: 'var(--btn-primary-ink)',
+                  }}
+                >
+                  {startingNewChat
+                    ? ko
+                      ? '시작 중...'
+                      : 'Starting...'
+                    : ko
+                      ? '대화 시작'
+                      : 'Start Chat'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

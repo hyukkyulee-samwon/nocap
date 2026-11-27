@@ -273,6 +273,7 @@ export interface SetupStatus {
   cli_path: string | null;
   skills_installed: string[];
   notifications_enabled: boolean;
+  launch_at_login: boolean;
   ready_count: number;
   total_steps: number;
 }

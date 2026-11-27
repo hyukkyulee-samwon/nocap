@@ -15,6 +15,8 @@ use tokio::process::Command;
 #[derive(Debug, Default)]
 struct RunTracker {
     running: HashMap<String, bool>,
+    pids: HashMap<String, u32>,
+    cancelled: HashMap<String, bool>,
     last_error: HashMap<String, String>,
 }
 
@@ -76,6 +78,34 @@ pub struct SendSessionPromptResp {
     pub mode: String, // "native_cli" | "native_app"
     pub target: String,
     pub auto_sent: bool,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopSessionRunReq {
+    pub provider: ProviderKind,
+    pub session_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StopSessionRunResp {
+    pub ok: bool,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartNewSessionReq {
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub prompt: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StartNewSessionResp {
+    pub ok: bool,
+    pub provider: ProviderKind,
+    pub cwd: String,
     pub hint: Option<String>,
 }
 
@@ -1064,6 +1094,7 @@ pub async fn send_prompt_to_session(
             let tracker_key = format!("{prov_key}:{}", req.session_id);
             if let Ok(mut g) = run_tracker().lock() {
                 g.running.insert(tracker_key.clone(), true);
+                g.cancelled.remove(&tracker_key);
                 g.last_error.remove(&tracker_key);
             }
 
@@ -1076,7 +1107,9 @@ pub async fn send_prompt_to_session(
                 let mut cmd = Command::new(&bin);
                 cmd.env("PATH", &path_env)
                     .env("LANG", "en_US.UTF-8")
-                    .env("LC_ALL", "en_US.UTF-8");
+                    .env("LC_ALL", "en_US.UTF-8")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
                 if let Some(dir) = cwd {
                     cmd.current_dir(dir);
                 }
@@ -1096,23 +1129,48 @@ pub async fn send_prompt_to_session(
                     ProviderKind::Antigravity => unreachable!(),
                 }
 
-                let res = cmd.output().await;
-                if let Ok(mut g) = run_tracker().lock() {
-                    g.running.insert(tracker_key.clone(), false);
-                    match res {
-                        Ok(out) if out.status.success() => {
-                            g.last_error.remove(&tracker_key);
+                let spawn_res = cmd.spawn();
+                match spawn_res {
+                    Ok(child) => {
+                        if let Some(pid) = child.id() {
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.pids.insert(tracker_key.clone(), pid);
+                            }
                         }
-                        Ok(out) => {
-                            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                            let msg = if err_txt.is_empty() {
-                                format!("{} exited with status {}", bin_name, out.status)
+                        let res = child.wait_with_output().await;
+                        if let Ok(mut g) = run_tracker().lock() {
+                            g.running.insert(tracker_key.clone(), false);
+                            g.pids.remove(&tracker_key);
+                            let was_cancelled = g.cancelled.remove(&tracker_key).unwrap_or(false);
+                            if was_cancelled {
+                                g.last_error.remove(&tracker_key);
                             } else {
-                                err_txt.lines().take(3).collect::<Vec<_>>().join(" ")
-                            };
-                            g.last_error.insert(tracker_key, msg);
+                                match res {
+                                    Ok(out) if out.status.success() => {
+                                        g.last_error.remove(&tracker_key);
+                                    }
+                                    Ok(out) => {
+                                        let err_txt =
+                                            String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                        let msg = if err_txt.is_empty() {
+                                            format!("{} exited with status {}", bin_name, out.status)
+                                        } else {
+                                            err_txt.lines().take(3).collect::<Vec<_>>().join(" ")
+                                        };
+                                        g.last_error.insert(tracker_key, msg);
+                                    }
+                                    Err(e) => {
+                                        g.last_error
+                                            .insert(tracker_key, format!("wait failed: {e}"));
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => {
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = run_tracker().lock() {
+                            g.running.insert(tracker_key.clone(), false);
+                            g.pids.remove(&tracker_key);
                             g.last_error.insert(tracker_key, format!("spawn failed: {e}"));
                         }
                     }
@@ -1145,5 +1203,111 @@ pub async fn send_prompt_to_session(
         target: resp.app_opened,
         auto_sent: resp.auto_sent,
         hint: resp.paste_hint,
+    })
+}
+
+pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
+    let prov_key = match req.provider {
+        ProviderKind::Codex => "codex",
+        ProviderKind::Claude => "claude",
+        ProviderKind::Antigravity => "antigravity",
+    };
+    let tracker_key = format!("{prov_key}:{}", req.session_id);
+    let pid = if let Ok(mut g) = run_tracker().lock() {
+        g.cancelled.insert(tracker_key.clone(), true);
+        g.running.insert(tracker_key.clone(), false);
+        g.last_error.remove(&tracker_key);
+        g.pids.remove(&tracker_key)
+    } else {
+        None
+    };
+
+    if let Some(p) = pid {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &p.to_string()])
+            .status()
+            .await;
+        return StopSessionRunResp {
+            ok: true,
+            stopped: true,
+        };
+    }
+
+    StopSessionRunResp {
+        ok: true,
+        stopped: false,
+    }
+}
+
+fn expand_user_dir(raw: Option<&str>) -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return home;
+    };
+    if s == "~" {
+        return home;
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        let p = home.join(rest);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    let p = PathBuf::from(s);
+    if p.is_dir() { p } else { home }
+}
+
+pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessionResp, String> {
+    let prompt = req.prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Err("Prompt is empty".into());
+    }
+
+    if !matches!(req.provider, ProviderKind::Codex | ProviderKind::Claude) {
+        return Err("New CLI chat is supported for Codex and Claude".into());
+    }
+
+    let bin_name = match req.provider {
+        ProviderKind::Codex => "codex",
+        ProviderKind::Claude => "claude",
+        ProviderKind::Antigravity => unreachable!(),
+    };
+    let bin = find_cli_binary(bin_name)
+        .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this Mac"))?;
+
+    let dir = expand_user_dir(req.cwd.as_deref());
+    let dir_str = dir.display().to_string();
+    let provider = req.provider;
+    let path_env = enriched_path();
+
+    tokio::spawn(async move {
+        let mut cmd = Command::new(&bin);
+        cmd.env("PATH", &path_env)
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        match provider {
+            ProviderKind::Codex => {
+                cmd.args(["exec", "--skip-git-repo-check", &prompt]);
+            }
+            ProviderKind::Claude => {
+                cmd.args(["-p", &prompt]);
+            }
+            ProviderKind::Antigravity => unreachable!(),
+        }
+
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = child.wait().await;
+        }
+    });
+
+    Ok(StartNewSessionResp {
+        ok: true,
+        provider: req.provider,
+        cwd: dir_str,
+        hint: None,
     })
 }

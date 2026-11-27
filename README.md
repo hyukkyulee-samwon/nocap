@@ -42,9 +42,9 @@ The best quota advisor is the one **you never have to switch windows to check**.
 
 | Command / Tool | What It Does |
 | :--- | :--- |
-| `nocap cook [--task coding]` | Instant ranked **#1–#3 Cook Order**, native app to open, remaining tokens/value, and soonest **Banked Reset expiry in your local timezone**. |
-| `nocap status` | Full multi-account quota snapshot, all Banked Reset local-timezone expiry dates, 14-day deadlines, and live `codex-reset.com` 24h/48h reset odds. |
-| `nocap refresh` | Force-syncs live quotas from every connected provider and prints the fresh Cook Order. |
+| `nocap cook [--task coding] [--lang ko\|en]` | Instant ranked **#1–#3 Cook Order**, native app to open, remaining tokens/value, and soonest **Banked Reset expiry in your local timezone**. |
+| `nocap status [--lang ko\|en]` | Full multi-account quota snapshot, all Banked Reset local-timezone expiry dates, 14-day deadlines, and live `codex-reset.com` 24h/48h reset odds. |
+| `nocap refresh [--lang ko\|en]` | Force-syncs live quotas from every connected provider and prints the fresh Cook Order. |
 | `nocap skill` | Prints the bundled `SKILL.md` for quick installation into any agent. |
 | `nocap --mcp` *(optional)* | Built-in zero-dependency stdio MCP server (`nocap_cook_order`, `nocap_status`, `nocap_refresh`) for MCP-only clients like Claude Desktop. |
 
@@ -128,10 +128,10 @@ Most AI quota trackers only show **remaining `%`** for one active login per tool
 | **Same-Service Multi-Account** | Track multiple accounts for **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** side-by-side via read-only local discovery or isolated browser OAuth, each clearly labeled with colored provider app pills. |
 | **Real Token & Dollar Calibration** | Auto-detects `Pro Max ($500)`, `Pro ($200)`, `Max 5x ($100)`, `Max 20x ($200)`, `AI Pro ($20)` and self-calibrates Codex weekly capacity from actual `wham/profiles/me` daily token history. |
 | **Banked Reset Expiry Math** | Fetches Codex Banked Resets (`wham/rate-limit-reset-credits`) with individual `expires_at` timestamps in your local timezone, adds them to total available tokens/value, and flags 7-day expiring value-at-risk. |
-| **Unified Sessions Control Center** | Read-only streaming parser across `~/.codex/sessions`, `~/.claude/projects`, and `~/.gemini/antigravity/brain` (filtering internal subagent rollouts). Shows live `5h` + `Weekly` limits, **Running Now + Burn Priority** sorting, GFM Markdown, `⌘K`/`⌘\` shortcuts, and **Direct CLI Resume** (`codex exec resume` / `claude --resume`) into the exact thread & project folder with 2.5s live sync. |
-| **14-Day Deadlines & 7-Day Sparkline** | Chronological 14-day timeline of Banked Reset expiries, weekly resets, and billing renewals in your local timezone + exact reset dates on every account card + 7-day burn pace sparkline. |
+| **Unified Sessions Control Center** | Read-only streaming parser across `~/.codex/sessions`, `~/.claude/projects`, and `~/.gemini/antigravity/brain` (filtering internal subagent rollouts). Shows live `5h` + `Weekly` limits, **Running Now + Burn Priority** sorting, GFM Markdown, `⌘K`/`⌘\` shortcuts, **Direct CLI Resume** (`codex exec resume` / `claude --resume`) into the exact thread & project folder with 2.5s live sync, active run **Stop**, and **`+ New Chat`** launcher. |
+| **14-Day Deadlines & 7-Day Sparkline** | Chronological 14-day timeline of Banked Reset expiries, weekly resets, and billing renewals in your local timezone with colored provider badges + exact reset dates on every account card + 7-day burn pace sparkline. |
 | **3-Company Live Reset Radar** | Live [codex-reset.com](https://codex-reset.com) 24h/48h probability forecast & Tibo feed, community signals (`r/google_antigravity`, `r/ClaudeAI`), and 1-click official X watchlist (`@thsottiaux`, `@embirico`, `@ClaudeDevs`, `@bcherny`, `@_mohansolo`, `@OfficialLoganK`). |
-| **Native macOS Menu Bar + App** | Self-contained `nocap.app` (SwiftUI Menu Bar showing clean capacity-weighted remaining `%`, per-account progress bars in the popover, and native `WKWebView` window) bundling the Rust server — **~13 MB backend RAM**, zero Electron. |
+| **Native macOS Menu Bar + Launch at Login** | Self-contained `nocap.app` (SwiftUI Menu Bar showing clean capacity-weighted remaining `%`, per-account progress bars, 1-click **Launch at Login** toggle, instant `<10ms` backend startup with auto-recovery across reboots, and native `WKWebView` window) — **~13 MB backend RAM**, zero Electron. |
 | **Full EN / KO Localization & Privacy** | Instant `EN / KO` switch covering both UI and backend Burn Priority recommendations/timeline, optional native macOS notifications, and 1-click Privacy Mode masking emails, prompts, and responses for safe screenshots. |
 
 ---

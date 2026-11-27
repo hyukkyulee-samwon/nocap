@@ -51,15 +51,25 @@ async fn main() {
                 mcp::print_skill_guide();
                 return;
             }
-            "cook" => {
+            "cook" | "status" | "refresh" => {
                 let mut task = None;
-                let mut refresh = false;
+                let mut refresh = first == "refresh";
+                let full = first == "status";
+                let mut lang = std::env::var("NOCAP_LANG").unwrap_or_else(|_| "en".to_owned());
                 let mut i = 1;
                 while i < args.len() {
                     match args[i].as_str() {
                         "--task" | "-t" if i + 1 < args.len() => {
                             task = Some(args[i + 1].clone());
                             i += 2;
+                        }
+                        "--lang" | "-l" if i + 1 < args.len() => {
+                            lang = args[i + 1].clone();
+                            i += 2;
+                        }
+                        "--ko" => {
+                            lang = "ko".into();
+                            i += 1;
                         }
                         "--refresh" | "-r" => {
                             refresh = true;
@@ -68,16 +78,7 @@ async fn main() {
                         _ => i += 1,
                     }
                 }
-                mcp::run_cli_cook(task, false, refresh).await;
-                return;
-            }
-            "status" => {
-                let refresh = args.iter().any(|a| a == "--refresh" || a == "-r");
-                mcp::run_cli_cook(None, true, refresh).await;
-                return;
-            }
-            "refresh" => {
-                mcp::run_cli_cook(None, false, true).await;
+                mcp::run_cli_cook(task, full, refresh, &lang).await;
                 return;
             }
             "open" => {
@@ -104,21 +105,22 @@ async fn main() {
 
     tracing::info!("Vault path: {}", store.store_path().display());
 
-    // Initial news fetch + silent local discovery (no keychain prompt on boot)
-    let initial_news = news::fetch_news(&http).await;
-
+    // Bind port 4747 IMMEDIATELY (0ms) so cold reboots / slow Wi-Fi never block the UI or menu bar!
     let state = Arc::new(AppState {
         store,
         http,
-        news: RwLock::new(initial_news),
+        news: RwLock::new(NewsSnapshot::default()),
         oauth,
         notifier: Arc::new(Notifier::new()),
     });
 
-    // Background startup local discovery (non-intrusive: ~/.codex/auth.json, ~/.claude/.credentials.json, running Antigravity RPC)
+    // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
+            let initial_news = news::fetch_news(&st.http).await;
+            *st.news.write().await = initial_news;
+
             let discovered = providers::discover_local_accounts(&st.http, false).await;
             let existing = st.store.snapshot().await;
             for acc in discovered {
@@ -181,19 +183,22 @@ async fn main() {
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/send", post(post_send_session_prompt))
+        .route("/sessions/stop", post(post_stop_session_run))
+        .route("/sessions/new", post(post_start_new_session))
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
-        .route("/setup/install-cli", post(post_install_cli));
+        .route("/setup/install-cli", post(post_install_cli))
+        .route("/setup/autostart", post(post_set_launch_at_login));
 
-    let web_dist = PathBuf::from("web/dist");
+    let web_dist = resolve_web_dist();
     let mut app = Router::new()
         .nest("/api", api)
         .layer(cors)
         .with_state(state);
 
-    if web_dist.exists() {
-        let serve = ServeDir::new(&web_dist)
-            .not_found_service(ServeFile::new(web_dist.join("index.html")));
+    if let Some(dist) = web_dist {
+        let serve = ServeDir::new(&dist)
+            .not_found_service(ServeFile::new(dist.join("index.html")));
         app = app.fallback_service(serve);
     }
 
@@ -203,6 +208,30 @@ async fn main() {
         .await
         .expect("failed to bind 127.0.0.1:4747");
     axum::serve(listener, app).await.expect("server error");
+}
+
+fn resolve_web_dist() -> Option<PathBuf> {
+    let cwd_dist = PathBuf::from("web/dist");
+    if cwd_dist.is_dir() {
+        return Some(cwd_dist);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // Inside nocap.app/Contents/Resources/nocap-server -> Contents/Resources/web/dist
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("web/dist");
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+            // Inside target/release/nocap -> repo/web/dist
+            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                let repo_dist = root.join("web/dist");
+                if repo_dist.is_dir() {
+                    return Some(repo_dist);
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn refresh_all_accounts(state: &AppState) {
@@ -253,9 +282,9 @@ async fn get_cook_order(
     let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
     let is_full = matches!(q.full.as_deref(), Some("1") | Some("true") | Some("yes"));
     if is_full {
-        mcp::format_full_status_text(&dashboard)
+        mcp::format_full_status_text(&dashboard, lang)
     } else {
-        mcp::format_cook_order_text(&dashboard, q.task.as_deref())
+        mcp::format_cook_order_text(&dashboard, q.task.as_deref(), lang)
     }
 }
 
@@ -801,6 +830,25 @@ async fn post_send_session_prompt(
     }
 }
 
+async fn post_stop_session_run(
+    Json(req): Json<sessions::StopSessionRunReq>,
+) -> impl IntoResponse {
+    Json(sessions::stop_session_run(req).await)
+}
+
+async fn post_start_new_session(
+    Json(req): Json<sessions::StartNewSessionReq>,
+) -> impl IntoResponse {
+    match sessions::start_new_session(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_setup_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let persisted = state.store.snapshot().await;
     Json(setup::build_setup_status(&persisted))
@@ -825,6 +873,28 @@ async fn post_install_cli(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 "ok": true,
                 "cli_path": cli_path,
                 "skills_installed": skills_installed,
+                "status": setup::build_setup_status(&persisted),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_set_launch_at_login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<setup::LaunchAtLoginReq>,
+) -> impl IntoResponse {
+    match setup::set_launch_at_login(req.enabled) {
+        Ok(enabled) => {
+            let persisted = state.store.snapshot().await;
+            Json(serde_json::json!({
+                "ok": true,
+                "launch_at_login": enabled,
                 "status": setup::build_setup_status(&persisted),
             }))
             .into_response()
