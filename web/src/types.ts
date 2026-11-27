@@ -216,3 +216,37 @@ export interface OAuthSessionView {
   account_id: string | null;
   error: string | null;
 }
+
+export interface SessionSummary {
+  id: string;
+  provider: ProviderKind;
+  provider_name: string;
+  title: string;
+  project: string | null;
+  cwd: string | null;
+  last_user_message: string | null;
+  last_assistant_message: string | null;
+  updated_at: string;
+  status: 'active' | 'recent' | 'idle';
+  message_count: number;
+  model: string | null;
+  native_app: string;
+}
+
+export interface SessionMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string | null;
+  model: string | null;
+}
+
+export interface SessionDetail {
+  summary: SessionSummary;
+  messages: SessionMessage[];
+}
+
+export interface OpenNativeAppResp {
+  ok: boolean;
+  app_opened: string;
+  copied_prompt: boolean;
+}
