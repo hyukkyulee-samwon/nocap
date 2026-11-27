@@ -1,0 +1,629 @@
+mod advisor;
+mod models;
+mod news;
+mod notifier;
+mod oauth;
+mod providers;
+mod store;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{Method, StatusCode},
+    response::{Html, IntoResponse},
+    routing::{delete, get, patch, post},
+};
+use chrono::{DateTime, Utc};
+use models::*;
+use notifier::Notifier;
+use oauth::OAuthManager;
+use reqwest::Client;
+use serde::Deserialize;
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use store::Store;
+use tokio::sync::RwLock;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::{ServeDir, ServeFile},
+};
+
+struct AppState {
+    store: Arc<Store>,
+    http: Client,
+    news: RwLock<NewsSnapshot>,
+    oauth: Arc<OAuthManager>,
+    notifier: Arc<Notifier>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "token_radar=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let store = Arc::new(Store::load());
+    let http = providers::build_http_client();
+    let oauth = Arc::new(OAuthManager::new());
+
+    tracing::info!("Vault path: {}", store.store_path().display());
+
+    // Initial news fetch + silent local discovery (no keychain prompt on boot)
+    let initial_news = news::fetch_news(&http).await;
+
+    let state = Arc::new(AppState {
+        store,
+        http,
+        news: RwLock::new(initial_news),
+        oauth,
+        notifier: Arc::new(Notifier::new()),
+    });
+
+    // Background startup local discovery (non-intrusive: ~/.codex/auth.json, ~/.claude/.credentials.json, running Antigravity RPC)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let discovered = providers::discover_local_accounts(&st.http, false).await;
+            let existing = st.store.snapshot().await;
+            for acc in discovered {
+                if !existing.accounts.iter().any(|a| a.id == acc.id) {
+                    let _ = st.store.upsert_account(acc).await;
+                }
+            }
+            // Refresh all existing accounts once
+            refresh_all_accounts(&st).await;
+        });
+    }
+
+    // Periodic background refresh (every 3 min for quotas, every 10 min for news)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut ticks: u64 = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+                ticks += 1;
+                refresh_all_accounts(&st).await;
+                if ticks % 3 == 0 {
+                    let latest = news::fetch_news(&st.http).await;
+                    *st.news.write().await = latest;
+                }
+                let persisted = st.store.snapshot().await;
+                let news_snap = st.news.read().await.clone();
+                let dash = advisor::build_dashboard(&persisted, news_snap);
+                st.notifier.evaluate(&dash, &persisted.notifications).await;
+            }
+        });
+    }
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_headers(Any);
+
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/dashboard", get(get_dashboard))
+        .route("/refresh", post(post_refresh_all))
+        .route("/discover", post(post_discover))
+        .route("/accounts", post(post_manual_account))
+        .route("/accounts/{id}", patch(patch_account))
+        .route("/accounts/{id}", delete(delete_account))
+        .route("/accounts/{id}/refresh", post(post_refresh_one))
+        .route("/news/refresh", post(post_refresh_news))
+        .route("/promos", post(post_promo))
+        .route("/promos/{id}", delete(delete_promo))
+        .route("/notifications", patch(patch_notifications))
+        .route("/notifications/test", post(post_test_notification))
+        .route("/oauth/start", post(post_oauth_start))
+        .route("/oauth/sessions/{id}", get(get_oauth_session))
+        .route("/oauth/sessions/{id}/code", post(post_oauth_code))
+        .route("/oauth/sessions/{id}/open", post(post_oauth_open_browser))
+        .route("/oauth/google/callback", get(get_google_callback));
+
+    let web_dist = PathBuf::from("web/dist");
+    let mut app = Router::new()
+        .nest("/api", api)
+        .layer(cors)
+        .with_state(state);
+
+    if web_dist.exists() {
+        let serve = ServeDir::new(&web_dist)
+            .not_found_service(ServeFile::new(web_dist.join("index.html")));
+        app = app.fallback_service(serve);
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 4747));
+    tracing::info!("TokenRadar running at http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("failed to bind 127.0.0.1:4747");
+    axum::serve(listener, app).await.expect("server error");
+}
+
+async fn refresh_all_accounts(state: &AppState) {
+    let snapshot = state.store.snapshot().await;
+    for mut acc in snapshot.accounts {
+        if !acc.enabled {
+            continue;
+        }
+        providers::sync_account(&state.http, &mut acc).await;
+        let _ = state.store.upsert_account(acc).await;
+    }
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true, "app": "nocap", "version": "1.0.0" }))
+}
+
+async fn get_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let dashboard = advisor::build_dashboard(&persisted, news_snap);
+    Json(dashboard)
+}
+
+async fn post_refresh_all(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    refresh_all_accounts(&state).await;
+    let latest_news = news::fetch_news(&state.http).await;
+    *state.news.write().await = latest_news;
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(advisor::build_dashboard(&persisted, news_snap))
+}
+
+#[derive(Deserialize, Default)]
+struct DiscoverReq {
+    #[serde(default)]
+    include_keychain: bool,
+}
+
+async fn post_discover(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<DiscoverReq>>,
+) -> impl IntoResponse {
+    let include_keychain = body.map(|b| b.include_keychain).unwrap_or(true);
+    let discovered = providers::discover_local_accounts(&state.http, include_keychain).await;
+    let existing = state.store.snapshot().await;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    for mut acc in discovered {
+        if let Some(prev) = existing.accounts.iter().find(|a| a.id == acc.id) {
+            // Preserve user billing, label, native note, manual banked resets
+            acc.billing = prev.billing.clone();
+            acc.manual_banked_resets = prev.manual_banked_resets.clone();
+            if !prev.label.is_empty() && prev.label != "Claude 로컬 계정" {
+                acc.label = prev.label.clone();
+            }
+            if prev.native_app_note.is_some() {
+                acc.native_app_note = prev.native_app_note.clone();
+            }
+            let _ = state.store.upsert_account(acc).await;
+            updated += 1;
+        } else {
+            let _ = state.store.upsert_account(acc).await;
+            added += 1;
+        }
+    }
+
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(serde_json::json!({
+        "added": added,
+        "updated": updated,
+        "dashboard": advisor::build_dashboard(&persisted, news_snap),
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateManualAccountReq {
+    provider: ProviderKind,
+    label: String,
+    email: Option<String>,
+    plan: Option<String>,
+    native_app_note: Option<String>,
+    #[serde(default)]
+    task_tags: Vec<String>,
+    #[serde(default)]
+    billing: BillingInfo,
+    session_remaining: Option<f64>,
+    session_resets_at: Option<DateTime<Utc>>,
+    weekly_remaining: Option<f64>,
+    weekly_resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    manual_banked_resets: Vec<BankedResetCredit>,
+}
+
+async fn post_manual_account(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateManualAccountReq>,
+) -> impl IntoResponse {
+    let mut windows = Vec::new();
+    if let Some(rem) = req.session_remaining {
+        let r = rem.clamp(0.0, 100.0);
+        windows.push(QuotaWindow {
+            id: "manual-session".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(r),
+            used_percent: Some(100.0 - r),
+            window_seconds: Some(5 * 3600),
+            resets_at: req.session_resets_at,
+            extra_note: None,
+        });
+    }
+    if let Some(rem) = req.weekly_remaining {
+        let r = rem.clamp(0.0, 100.0);
+        windows.push(QuotaWindow {
+            id: "manual-weekly".into(),
+            label: "Weekly (7d)".into(),
+            remaining_percent: Some(r),
+            used_percent: Some(100.0 - r),
+            window_seconds: Some(7 * 86400),
+            resets_at: req.weekly_resets_at,
+            extra_note: None,
+        });
+    }
+
+    let account = AccountRecord {
+        id: format!("manual-{}", uuid::Uuid::new_v4()),
+        provider: req.provider,
+        source: AccountSource::Manual,
+        label: req.label,
+        email: req.email,
+        plan: req.plan,
+        native_app_note: req.native_app_note,
+        task_tags: if req.task_tags.is_empty() {
+            req.provider.default_task_tags()
+        } else {
+            req.task_tags
+        },
+        billing: req.billing,
+        manual_banked_resets: req.manual_banked_resets,
+        api_banked_resets: vec![],
+        windows,
+        extra_credits_balance: None,
+        profile_stats: None,
+        last_synced_at: Some(Utc::now()),
+        last_error: None,
+        enabled: true,
+        credentials: None,
+    };
+
+    match state.store.upsert_account(account).await {
+        Ok(saved) => (StatusCode::CREATED, Json(serde_json::json!({ "id": saved.id }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchAccountReq {
+    label: Option<String>,
+    plan: Option<String>,
+    native_app_note: Option<String>,
+    task_tags: Option<Vec<String>>,
+    enabled: Option<bool>,
+    billing: Option<BillingInfo>,
+    manual_banked_resets: Option<Vec<BankedResetCredit>>,
+    /// Optional quick manual override for session/weekly remaining %
+    session_remaining: Option<f64>,
+    session_resets_at: Option<DateTime<Utc>>,
+    weekly_remaining: Option<f64>,
+    weekly_resets_at: Option<DateTime<Utc>>,
+}
+
+async fn patch_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchAccountReq>,
+) -> impl IntoResponse {
+    let res = state
+        .store
+        .update_account(&id, |acc| {
+            if let Some(l) = req.label {
+                acc.label = l;
+            }
+            if let Some(p) = req.plan {
+                acc.plan = if p.trim().is_empty() { None } else { Some(p) };
+            }
+            if let Some(n) = req.native_app_note {
+                acc.native_app_note = if n.trim().is_empty() { None } else { Some(n) };
+            }
+            if let Some(tags) = req.task_tags {
+                acc.task_tags = tags;
+            }
+            if let Some(e) = req.enabled {
+                acc.enabled = e;
+            }
+            if let Some(b) = req.billing {
+                acc.billing = b;
+            }
+            if let Some(br) = req.manual_banked_resets {
+                acc.manual_banked_resets = br;
+            }
+            if let Some(rem) = req.session_remaining {
+                let r = rem.clamp(0.0, 100.0);
+                if let Some(w) = acc
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.label.to_lowercase().contains("session") || w.window_seconds == Some(18000))
+                {
+                    w.remaining_percent = Some(r);
+                    w.used_percent = Some(100.0 - r);
+                    if req.session_resets_at.is_some() {
+                        w.resets_at = req.session_resets_at;
+                    }
+                } else {
+                    acc.windows.push(QuotaWindow {
+                        id: "manual-session".into(),
+                        label: "Session (5h)".into(),
+                        remaining_percent: Some(r),
+                        used_percent: Some(100.0 - r),
+                        window_seconds: Some(18000),
+                        resets_at: req.session_resets_at,
+                        extra_note: None,
+                    });
+                }
+                acc.last_synced_at = Some(Utc::now());
+            }
+            if let Some(rem) = req.weekly_remaining {
+                let r = rem.clamp(0.0, 100.0);
+                if let Some(w) = acc
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.label.to_lowercase().contains("weekly") || w.window_seconds == Some(604800))
+                {
+                    w.remaining_percent = Some(r);
+                    w.used_percent = Some(100.0 - r);
+                    if req.weekly_resets_at.is_some() {
+                        w.resets_at = req.weekly_resets_at;
+                    }
+                } else {
+                    acc.windows.push(QuotaWindow {
+                        id: "manual-weekly".into(),
+                        label: "Weekly (7d)".into(),
+                        remaining_percent: Some(r),
+                        used_percent: Some(100.0 - r),
+                        window_seconds: Some(604800),
+                        resets_at: req.weekly_resets_at,
+                        extra_note: None,
+                    });
+                }
+                acc.last_synced_at = Some(Utc::now());
+            }
+        })
+        .await;
+
+    match res {
+        Ok(Some(_)) => StatusCode::OK.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.delete_account(&id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn post_refresh_one(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let snap = state.store.snapshot().await;
+    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    providers::sync_account(&state.http, &mut acc).await;
+    let _ = state.store.upsert_account(acc).await;
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(advisor::build_dashboard(&persisted, news_snap)).into_response()
+}
+
+async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let latest = news::fetch_news(&state.http).await;
+    *state.news.write().await = latest.clone();
+    Json(latest)
+}
+
+#[derive(Deserialize)]
+struct CreatePromoReq {
+    provider: Option<ProviderKind>,
+    title: String,
+    description: String,
+    event_type: String,
+    expires_at: Option<DateTime<Utc>>,
+    url: Option<String>,
+}
+
+async fn post_promo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreatePromoReq>,
+) -> impl IntoResponse {
+    let event = PromoEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        provider: req.provider,
+        title: req.title,
+        description: req.description,
+        event_type: req.event_type,
+        starts_at: Some(Utc::now()),
+        expires_at: req.expires_at,
+        url: req.url,
+        active: true,
+    };
+    match state.store.add_promo_event(event).await {
+        Ok(ev) => (StatusCode::CREATED, Json(ev)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn delete_promo(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.delete_promo_event(&id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn patch_notifications(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NotificationSettings>,
+) -> impl IntoResponse {
+    match state.store.update_notifications(req).await {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn post_test_notification(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.notifier.send_test().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct StartOAuthReq {
+    provider: ProviderKind,
+    label: Option<String>,
+}
+
+async fn post_oauth_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartOAuthReq>,
+) -> impl IntoResponse {
+    match state
+        .oauth
+        .start(
+            req.provider,
+            req.label,
+            Arc::clone(&state.store),
+            state.http.clone(),
+        )
+        .await
+    {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn get_oauth_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.oauth.get(&id).await {
+        Some(view) => (StatusCode::OK, Json(view)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SubmitCodeReq {
+    code: String,
+}
+
+async fn post_oauth_code(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SubmitCodeReq>,
+) -> impl IntoResponse {
+    match state
+        .oauth
+        .submit_manual_code(&id, &req.code, &state.store, &state.http)
+        .await
+    {
+        Ok(acc) => (StatusCode::OK, Json(serde_json::json!({ "account_id": acc.id, "label": acc.label }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenBrowserReq {
+    browser: String, // "firefox" | "chrome" | "default"
+}
+
+async fn post_oauth_open_browser(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenBrowserReq>,
+) -> impl IntoResponse {
+    let Some(session) = state.oauth.get(&id).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "OAuth 세션 없음" }))).into_response();
+    };
+    let mut cmd = tokio::process::Command::new("/usr/bin/open");
+    match req.browser.as_str() {
+        "firefox" => {
+            cmd.args(["-a", "Firefox", &session.auth_url]);
+        }
+        "chrome" => {
+            cmd.args(["-a", "Google Chrome", &session.auth_url]);
+        }
+        _ => {
+            cmd.arg(&session.auth_url);
+        }
+    }
+    match cmd.status().await {
+        Ok(s) if s.success() => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(s) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("브라우저 실행 실패 (exit {s})") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("브라우저 실행 오류: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_google_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(code) = params.get("code") else {
+        let err = params
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| "인증 코드가 없습니다".into());
+        return Html(strip_http_header(&oauth::callback_html(false, &err)));
+    };
+    let Some(st) = params.get("state") else {
+        return Html(strip_http_header(&oauth::callback_html(
+            false,
+            "state 파라미터가 누락되었습니다",
+        )));
+    };
+    match state
+        .oauth
+        .complete_google_callback(code, st, &state.store, &state.http)
+        .await
+    {
+        Ok(acc) => Html(strip_http_header(&oauth::callback_html(
+            true,
+            &format!("Antigravity 계정({})이 연결되었습니다! 대시보드로 돌아가세요.", acc.label),
+        ))),
+        Err(e) => Html(strip_http_header(&oauth::callback_html(
+            false,
+            &format!("Antigravity 연결 실패: {e}"),
+        ))),
+    }
+}
+
+fn strip_http_header(raw: &str) -> String {
+    raw.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_else(|| raw.to_owned())
+}

@@ -1,0 +1,115 @@
+import type {
+  BankedResetCredit,
+  BillingInfo,
+  DashboardResponse,
+  NewsSnapshot,
+  NotificationSettings,
+  OAuthSessionView,
+  PromoEvent,
+  ProviderKind,
+} from './types';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.error) msg = body.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const text = await res.text();
+  return text ? (JSON.parse(text) as T) : (undefined as T);
+}
+
+export const api = {
+  getDashboard: () => request<DashboardResponse>('/api/dashboard'),
+  refreshAll: () => request<DashboardResponse>('/api/refresh', { method: 'POST' }),
+  refreshOne: (id: string) =>
+    request<DashboardResponse>(`/api/accounts/${encodeURIComponent(id)}/refresh`, {
+      method: 'POST',
+    }),
+  discoverLocal: (includeKeychain = true) =>
+    request<{ added: number; updated: number; dashboard: DashboardResponse }>('/api/discover', {
+      method: 'POST',
+      body: JSON.stringify({ include_keychain: includeKeychain }),
+    }),
+  createManualAccount: (payload: {
+    provider: ProviderKind;
+    label: string;
+    email?: string;
+    plan?: string;
+    native_app_note?: string;
+    billing: BillingInfo;
+    session_remaining?: number | null;
+    session_resets_at?: string | null;
+    weekly_remaining?: number | null;
+    weekly_resets_at?: string | null;
+    manual_banked_resets: BankedResetCredit[];
+  }) => request<{ id: string }>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  patchAccount: (
+    id: string,
+    payload: {
+      label?: string;
+      plan?: string;
+      native_app_note?: string;
+      task_tags?: string[];
+      enabled?: boolean;
+      billing?: BillingInfo;
+      manual_banked_resets?: BankedResetCredit[];
+      session_remaining?: number | null;
+      session_resets_at?: string | null;
+      weekly_remaining?: number | null;
+      weekly_resets_at?: string | null;
+    },
+  ) =>
+    request<void>(`/api/accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteAccount: (id: string) =>
+    request<void>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  refreshNews: () => request<NewsSnapshot>('/api/news/refresh', { method: 'POST' }),
+  addPromo: (payload: {
+    provider: ProviderKind | null;
+    title: string;
+    description: string;
+    event_type: string;
+    expires_at?: string | null;
+    url?: string | null;
+  }) => request<PromoEvent>('/api/promos', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePromo: (id: string) =>
+    request<void>(`/api/promos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  startOAuth: (provider: ProviderKind, label?: string) =>
+    request<OAuthSessionView>('/api/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify({ provider, label: label?.trim() || null }),
+    }),
+  pollOAuth: (id: string) =>
+    request<OAuthSessionView>(`/api/oauth/sessions/${encodeURIComponent(id)}`),
+  submitOAuthCode: (id: string, code: string) =>
+    request<{ account_id: string; label: string }>(
+      `/api/oauth/sessions/${encodeURIComponent(id)}/code`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      },
+    ),
+  openOAuthInBrowser: (id: string, browser: 'firefox' | 'chrome' | 'default') =>
+    request<{ ok: boolean }>(`/api/oauth/sessions/${encodeURIComponent(id)}/open`, {
+      method: 'POST',
+      body: JSON.stringify({ browser }),
+    }),
+  updateNotifications: (settings: NotificationSettings) =>
+    request<NotificationSettings>('/api/notifications', {
+      method: 'PATCH',
+      body: JSON.stringify(settings),
+    }),
+  testNotification: () => request<{ ok: boolean }>('/api/notifications/test', { method: 'POST' }),
+};

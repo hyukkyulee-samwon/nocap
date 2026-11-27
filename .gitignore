@@ -1,0 +1,19 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# macOS app bundle build output
+TokenRadar.app/
+nocap.app/
+
+# Local secrets & OS artifacts
+.DS_Store
+*.env
+*.env.local
+store.json
+data/
