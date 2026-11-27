@@ -48,6 +48,12 @@ pub struct OpenNativeAppReq {
     pub prompt: Option<String>,
     #[serde(default)]
     pub app_override: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_paste: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +61,8 @@ pub struct OpenNativeAppResp {
     pub ok: bool,
     pub app_opened: String,
     pub copied_prompt: bool,
+    pub auto_pasted: bool,
+    pub paste_hint: Option<String>,
 }
 
 /// Fast streaming line visitor:
@@ -789,10 +797,44 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             .status()
             .await;
         if status.is_ok_and(|s| s.success()) {
+            let mut auto_pasted = false;
+            let mut paste_hint = None;
+
+            if copied_prompt && req.auto_paste {
+                let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!(
+                    "tell application \"{escaped_app}\" to activate\ndelay 0.28\ntell application \"System Events\" to keystroke \"v\" using command down"
+                );
+                match Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .output()
+                    .await
+                {
+                    Ok(out) if out.status.success() => {
+                        auto_pasted = true;
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        if stderr.contains("not allowed") || stderr.contains("1002") || stderr.contains("assistive") {
+                            paste_hint = Some(
+                                "macOS Accessibility permission needed for auto-paste (System Settings → Privacy & Security → Accessibility → enable nocap). Prompt is copied — press ⌘V.".into(),
+                            );
+                        } else {
+                            paste_hint = Some("Prompt copied — press ⌘V to paste.".into());
+                        }
+                    }
+                    Err(_) => {
+                        paste_hint = Some("Prompt copied — press ⌘V to paste.".into());
+                    }
+                }
+            }
+
             return Ok(OpenNativeAppResp {
                 ok: true,
                 app_opened: app.clone(),
                 copied_prompt,
+                auto_pasted,
+                paste_hint,
             });
         }
     }

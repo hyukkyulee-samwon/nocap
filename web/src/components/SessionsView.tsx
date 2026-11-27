@@ -222,14 +222,23 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
         provider,
         prompt: prompt?.trim() || undefined,
         app_override: appOverride,
+        auto_paste: true,
       });
       if (res.copied_prompt) {
         setDraftPrompt('');
-        onToast(
-          ko
-            ? `프롬프트 복사 완료 · ${res.app_opened}에서 ⌘V로 바로 붙여넣으세요`
-            : `Prompt copied — press ⌘V in ${res.app_opened}`,
-        );
+        if (res.auto_pasted) {
+          onToast(
+            ko
+              ? `${res.app_opened}에 자동 붙여넣기 완료 · Enter만 눌러 전송하세요`
+              : `Auto-pasted into ${res.app_opened} — press Enter to send`,
+          );
+        } else {
+          onToast(
+            ko
+              ? `복사 완료 (자동 붙여넣기: 시스템 설정 → 개인정보 보호 → 손쉬운 사용에서 nocap 허용 필요)`
+              : res.paste_hint || `Prompt copied — press ⌘V in ${res.app_opened}`,
+          );
+        }
       } else {
         onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
       }
@@ -742,8 +751,8 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                 style={{ color: 'var(--ink-muted)' }}
               >
                 {ko
-                  ? `Enter로 프롬프트 복사 후 ${selectedSummary.provider_name} 앱 자동 실행 · ⌘V로 바로 전송 (읽기 전용 통합 뷰)`
-                  : `Press Enter to copy prompt & jump to ${selectedSummary.provider_name} · Paste with ⌘V in native harness`}
+                  ? `Enter로 ${selectedSummary.provider_name} 앱 자동 실행 + 자동 붙여넣기 (⌘V) · 확인 후 전송`
+                  : `Press Enter to open ${selectedSummary.provider_name} & auto-paste (⌘V) into the native input`}
               </p>
             </form>
           </div>
