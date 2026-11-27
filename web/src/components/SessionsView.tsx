@@ -991,6 +991,15 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 type="button"
                 disabled={launching}
                 onClick={() => handleOpenApp(selectedSummary.provider, undefined, undefined, selectedSummary)}
+                title={
+                  selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
+                    ? ko
+                      ? '딥링크로 이 대화 스레드로 바로 이동'
+                      : 'Jump directly to this thread via deep link'
+                    : ko
+                      ? 'Antigravity 앱으로 이동 (앱에서 대화 선택)'
+                      : 'Focus Antigravity app'
+                }
                 className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--surface-subtle)',
