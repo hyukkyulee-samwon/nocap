@@ -58,7 +58,7 @@ export const TEXT = {
     bankedResets: 'Banked Resets',
     renewals7d: 'Renewals (7d)',
     monthlyCost: 'Monthly Spend (est.)',
-    nextToBurn: 'Recommended Account to Burn First',
+    nextToBurn: 'Cook Order · What to Burn First',
     advisorBasis: 'Expiry · Reset · Renewal · Live Signals',
     timelineTitle: 'Next 14 Days — Expiries, Resets & Renewals',
     timelineEmpty: 'No upcoming expiries or resets in the next 14 days.',

@@ -20,9 +20,9 @@ impl ProviderKind {
 
     pub fn default_native_app(&self) -> &'static str {
         match self {
-            Self::Antigravity => "Antigravity 앱 (Neon / Claude)",
-            Self::Codex => "Codex 앱 / CLI",
-            Self::Claude => "Claude Code / 웹",
+            Self::Antigravity => "Antigravity App (Gemini / Claude)",
+            Self::Codex => "Codex App / CLI",
+            Self::Claude => "Claude Code / Web",
         }
     }
 

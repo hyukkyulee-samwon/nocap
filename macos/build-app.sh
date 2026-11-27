@@ -16,6 +16,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
 
 cp "$ROOT/target/release/token-radar" "$APP/Contents/Resources/token-radar"
 cp -R "$ROOT/web/dist" "$APP/Contents/Resources/web/dist"
+if [ -f "$ROOT/macos/AppIcon.icns" ]; then
+  cp "$ROOT/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 swiftc \
   -O \
@@ -42,6 +45,8 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <string>1.0.0</string>
   <key>CFBundleExecutable</key>
   <string>nocap</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>

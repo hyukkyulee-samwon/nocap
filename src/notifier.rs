@@ -20,8 +20,8 @@ impl Notifier {
 
     pub async fn send_test(&self) -> Result<(), String> {
         send_macos_notification(
-            "nocap 알림 테스트",
-            "Banked Reset 만료, 재결제 D-3, 리셋 확률 급등 시 이 방식으로 알려드립니다.",
+            "nocap Alert Test",
+            "You'll receive alerts like this for expiring Banked Resets, D-3 renewals, and global reset spikes.",
         )
         .await
     }
@@ -44,9 +44,9 @@ impl Notifier {
                         let key = format!("banked-24h-{}", acc.id);
                         if self.should_fire(&key, now, 12).await {
                             let _ = send_macos_notification(
-                                &format!("Banked Reset 만료 임박 · {}", acc.label),
+                                &format!("Banked Reset Expiring · {}", acc.label),
                                 &format!(
-                                    "{} 리셋권이 약 {:.0}시간 뒤 만료됩니다. 지금 한도를 소진하고 리셋권을 사용하세요.",
+                                    "{} Banked Reset expires in ~{:.0}h. Burn your current quota and trigger it before it evaporates.",
                                     acc.token_estimate.tier_label,
                                     hrs.max(1.0)
                                 ),
@@ -64,9 +64,9 @@ impl Notifier {
                         let key = format!("renewal-{}-{}", acc.id, acc.next_renewal_iso.as_deref().unwrap_or(""));
                         if self.should_fire(&key, now, 24).await {
                             let _ = send_macos_notification(
-                                &format!("재결제 D-{} · {}", days, acc.label),
+                                &format!("Renewal D-{} · {}", days, acc.label),
                                 &format!(
-                                    "{} ({}) 재결제가 {}일 남았습니다. 남은 쿼터를 확인하세요.",
+                                    "{} ({}) renews in {}d. Check your remaining quota before billing.",
                                     acc.provider_name, acc.token_estimate.tier_label, days
                                 ),
                             )
@@ -92,8 +92,8 @@ impl Notifier {
                             let key = format!("recovery-{}", acc.id);
                             if self.should_fire(&key, now, 3).await {
                                 let _ = send_macos_notification(
-                                    &format!("5시간 한도 복구 완료 · {}", acc.label),
-                                    &format!("{} 세션 한도가 {:.0}%로 복구되었습니다.", acc.provider_name, curr),
+                                    &format!("5h Quota Recovered · {}", acc.label),
+                                    &format!("{} session window is back to {:.0}%.", acc.provider_name, curr),
                                 )
                                 .await;
                             }
@@ -115,8 +115,8 @@ impl Notifier {
                     let key = "codex-prob-50".to_owned();
                     if self.should_fire(&key, now, 12).await {
                         let _ = send_macos_notification(
-                            &format!("Codex 글로벌 리셋 확률 {}%", prob),
-                            "codex-reset.com 24시간 리셋 확률이 높습니다. 기존 Codex 잔여량을 먼저 소진하세요.",
+                            &format!("Codex Global Reset Odds {}%", prob),
+                            "codex-reset.com 24h odds are elevated — cook your remaining Codex quota now.",
                         )
                         .await;
                     }

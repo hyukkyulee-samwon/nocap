@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.svg" alt="nocap logo" width="76" />
+
 # nocap
 
 **Know which AI account to cook first — before your $500 banked resets get cooked.**
@@ -16,7 +18,7 @@
 
 <img src="docs/assets/promo.gif" alt="nocap Live Demo" width="900" />
 
-<sub>Full-resolution demo: <a href="docs/assets/promo.mp4">promo.mp4 (1280×800 H.264)</a> · Bilingual UI (EN / 한국어) · 1-Click Privacy Mode</sub>
+<sub>Full-resolution demo: <a href="docs/assets/promo.mp4">promo.mp4 (1280×800 H.264)</a> · Light &amp; Dark Mode · 1-Click Privacy Mode · EN / KO Toggle</sub>
 
 </div>
 
@@ -24,16 +26,10 @@
 
 ## Install & Connect with Your AI Agent (1 Copy-Paste)
 
-Already using **Claude Code**, **OpenAI Codex**, or **Antigravity**? Don't set this up by hand — just paste this prompt into your agent. This repo ships with an [`AGENTS.md`](AGENTS.md) runbook so your agent handles prerequisites, builds the macOS app, and connects all your accounts automatically:
+Already using **Claude Code**, **OpenAI Codex**, or **Antigravity**? Don't set this up by hand — just paste this prompt into your agent. This repo ships with an [`AGENTS.md`](AGENTS.md) runbook so your agent checks prerequisites, builds the native macOS menu bar app, and connects all your accounts automatically:
 
-**English**
 ```text
 Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AGENTS.md to build & launch the macOS menu bar app, auto-discover my local Codex / Claude / Antigravity logins, and open OAuth login for any extra accounts I have.
-```
-
-**한국어**
-```text
-https://github.com/hyukkyulee-samwon/nocap 를 ~/apps/nocap 에 클론해서 AGENTS.md 대로 macOS 메뉴바 앱까지 빌드·실행하고, 내 로컬 Codex / Claude / Antigravity 계정 자동 감지 + 추가 멀티 계정 OAuth 연결까지 다 해줘.
 ```
 
 ---
@@ -68,14 +64,14 @@ Most AI quota trackers only show **remaining `%`** for one active login per tool
   </tr>
 </table>
 
-### Korean UI & Task-Fit Recommendations
-> Toggle **KO / EN** in one click, or filter the advisor by what you're about to cook (`Coding`, `Agent`, `Refactoring`, `Reasoning`, `Writing`).
+### Priority-Sorted View & Task-Fit Recommendations
+> Sort all connected accounts by live **Burn Priority score**, or filter the advisor by what you're about to cook (`Coding`, `Agent`, `Refactoring`, `Reasoning`, `Writing`).
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/03-dashboard-korean.png" alt="Korean UI" />
-      <p align="center"><sub><b>한국어 UI</b> — 14일 만료·리셋 타임라인 &amp; 3사 공식 워치리스트</sub></p>
+      <img src="docs/assets/03-priority-dark-en.png" alt="Priority-Sorted Dark View" />
+      <p align="center"><sub><b>Cook Order (By Priority)</b> — Ranked across all providers by expiry &amp; value at risk</sub></p>
     </td>
     <td width="50%">
       <img src="docs/assets/04-task-filter.png" alt="Task-Fit Filter" />
