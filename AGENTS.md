@@ -18,7 +18,7 @@ open nocap.app
 ```bash
 cd web && bun install && bun run build && cd ..
 cargo build --release
-./target/release/token-radar
+./target/release/nocap
 ```
 
 ## 3. Connect the User's Accounts Automatically
@@ -63,9 +63,9 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
 1. **Install the `nocap` CLI symlink on `PATH`:**
    ```bash
    mkdir -p "$HOME/.local/bin"
-   ln -sf "$(pwd)/target/release/token-radar" "$HOME/.local/bin/nocap"
+   ln -sf "$(pwd)/target/release/nocap" "$HOME/.local/bin/nocap"
    # If /opt/homebrew/bin exists and is writable, also symlink there so non-login shells find it immediately:
-   [ -w /opt/homebrew/bin ] && ln -sf "$(pwd)/target/release/token-radar" /opt/homebrew/bin/nocap || true
+   [ -w /opt/homebrew/bin ] && ln -sf "$(pwd)/target/release/nocap" /opt/homebrew/bin/nocap || true
    ```
 
 2. **Install the thin `nocap` Skill into the user's agent(s):**
@@ -85,10 +85,10 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
 
 4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
    ```bash
-   claude mcp add nocap -- "$(pwd)/target/release/token-radar" --mcp
+   claude mcp add nocap -- "$(pwd)/target/release/nocap" --mcp
    ```
    Exposes `nocap_cook_order`, `nocap_status`, and `nocap_refresh`.
 
 ## Security Rules for Agents
-- Never read, print, or upload `~/Library/Application Support/token-radar/store.json`.
+- Never read, print, or upload `~/Library/Application Support/nocap/store.json`.
 - Never ask users to paste raw API tokens or cookies into chat; always use the local discovery or OAuth endpoints above.

@@ -49,7 +49,7 @@ The best quota advisor is the one **you never have to switch windows to check**.
 
 ```bash
 # Symlink the CLI + copy the thin bootstrap Skill
-ln -sf ~/apps/nocap/target/release/token-radar /opt/homebrew/bin/nocap
+ln -sf ~/apps/nocap/target/release/nocap /opt/homebrew/bin/nocap
 mkdir -p ~/.claude/skills/nocap && cp ~/apps/nocap/skills/nocap/SKILL.md ~/.claude/skills/nocap/
 nocap cook
 ```
@@ -170,7 +170,7 @@ cd web && bun install && cd ..
 │   ├── oauth.rs                # Multi-account OAuth flows (Codex, Antigravity, Claude)
 │   ├── news.rs                 # codex-reset.com API + Reddit community reset signals
 │   ├── notifier.rs             # macOS native notification engine with cooldown dedup
-│   ├── store.rs                # Local 0600 JSON vault (~/Library/Application Support/token-radar/)
+│   ├── store.rs                # Local 0600 JSON vault (~/Library/Application Support/nocap/)
 │   └── providers/              # Codex (usage + reset-credits + profiles), Claude, Antigravity
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4
 ├── macos/                      # Native SwiftUI Menu Bar popover + WKWebView window wrapper
@@ -179,7 +179,7 @@ cd web && bun install && cd ..
 
 ## Security & Privacy
 
-- **100% Local:** Credentials, quotas, and billing metadata never leave your machine (stored in `~/Library/Application Support/token-radar/store.json` with `0600` permissions).
+- **100% Local:** Credentials, quotas, and billing metadata never leave your machine (stored in `~/Library/Application Support/nocap/store.json` with `0600` permissions).
 - **Read-Only Discovery:** Local CLI/app detection never modifies or rotates your native app credentials.
 - **Loopback Only:** Binds strictly to `127.0.0.1:4747`.
 

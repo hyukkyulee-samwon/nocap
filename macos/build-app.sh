@@ -14,7 +14,7 @@ echo "[3/3] Packaging nocap.app (native macOS Menu Bar + App Window)..."
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
 
-cp "$ROOT/target/release/token-radar" "$APP/Contents/Resources/token-radar"
+cp "$ROOT/target/release/nocap" "$APP/Contents/Resources/nocap-server"
 cp -R "$ROOT/web/dist" "$APP/Contents/Resources/web/dist"
 if [ -f "$ROOT/macos/AppIcon.icns" ]; then
   cp "$ROOT/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
@@ -25,7 +25,7 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -framework WebKit \
-  "$ROOT/macos/TokenRadarApp.swift" \
+  "$ROOT/macos/NocapApp.swift" \
   -o "$APP/Contents/MacOS/nocap"
 
 cat > "$APP/Contents/Info.plist" << 'EOF'

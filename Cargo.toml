@@ -1,8 +1,8 @@
 [package]
-name = "token-radar"
+name = "nocap"
 version = "0.1.0"
 edition = "2024"
-description = "Multi-account AI token & quota radar with Banked Reset expiry, renewal tracking, codex-reset news, and burn priority advisor"
+description = "Local-first multi-account AI quota, Banked Reset expiry, and burn-priority advisor"
 
 [dependencies]
 axum = "0.8"
