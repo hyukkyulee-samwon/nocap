@@ -123,6 +123,13 @@ struct TRSetupStatus: Decodable {
     let launch_at_login: Bool
 }
 
+struct TRUpdateStatus: Decodable {
+    let current_version: String
+    let latest_version: String?
+    let update_available: Bool
+    let updating: Bool
+}
+
 // MARK: - Store
 
 final class RadarStore: ObservableObject {
@@ -130,6 +137,9 @@ final class RadarStore: ObservableObject {
     @Published var loading = false
     @Published var errorText: String?
     @Published var launchAtLogin = false
+    @Published var updateAvailable = false
+    @Published var latestVersion: String?
+    @Published var isUpdating = false
     var onStatusChange: ((String) -> Void)?
     var onConnectionLost: (() -> Void)?
 
@@ -138,9 +148,35 @@ final class RadarStore: ObservableObject {
     func startPolling() {
         refresh(forceBackend: false)
         fetchSetupStatus()
+        fetchUpdateStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh(forceBackend: false)
         }
+    }
+
+    func fetchUpdateStatus() {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/update/status") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data = data,
+                  let decoded = try? JSONDecoder().decode(TRUpdateStatus.self, from: data) else { return }
+            DispatchQueue.main.async {
+                self?.updateAvailable = decoded.update_available
+                self?.latestVersion = decoded.latest_version
+                self?.isUpdating = decoded.updating
+            }
+        }.resume()
+    }
+
+    func applyUpdate() {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/update/apply") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        DispatchQueue.main.async { self.isUpdating = true }
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                self?.fetchUpdateStatus()
+            }
+        }.resume()
     }
 
     func fetchSetupStatus() {
@@ -312,6 +348,33 @@ struct MenuBarPopoverView: View {
             .padding(.vertical, 10)
 
             Divider()
+
+            if store.updateAvailable {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(red: 0.09, green: 0.64, blue: 0.29))
+                    Text(store.isUpdating
+                         ? "Updating nocap..."
+                         : "Update available\(store.latestVersion.map { " (v\($0))" } ?? "")")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    if !store.isUpdating {
+                        Button("Update") {
+                            store.applyUpdate()
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.09, green: 0.64, blue: 0.29).opacity(0.10))
+
+                Divider()
+            }
 
             if let dash = store.dashboard {
                 // #1 Recommendation
@@ -666,6 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             store.refresh(forceBackend: false)
             store.fetchSetupStatus()
+            store.fetchUpdateStatus()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }

@@ -137,7 +137,7 @@ impl Notifier {
     }
 }
 
-async fn send_macos_notification(title: &str, message: &str) -> Result<(), String> {
+pub async fn send_macos_notification(title: &str, message: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");

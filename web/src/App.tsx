@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
+import { ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { DashboardResponse, ProviderKind, PublicAccount, SetupStatus } from './types';
+import type { DashboardResponse, ProviderKind, PublicAccount, SetupStatus, UpdateStatus } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
@@ -46,6 +46,7 @@ export default function App() {
   const [addOpen, setAddOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -115,6 +116,13 @@ export default function App() {
         }
       })
       .catch(() => {});
+    const tmr = setTimeout(() => {
+      api
+        .checkUpdates(false)
+        .then(setUpdateStatus)
+        .catch(() => {});
+    }, 1500);
+    return () => clearTimeout(tmr);
   }, []);
 
   const handleRefreshAll = async () => {
@@ -281,6 +289,32 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {updateStatus?.update_available && (
+              <button
+                onClick={() => setSetupOpen(true)}
+                title={
+                  lang === 'ko'
+                    ? '새 버전이 있습니다 — 클릭해서 바로 업데이트'
+                    : 'New nocap update available — click to update'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition hover:opacity-85 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--ok-bg)',
+                  borderColor: 'transparent',
+                  color: 'var(--ok-ink)',
+                }}
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                <span>
+                  {updateStatus.update_kind === 'release' && updateStatus.latest_version
+                    ? `v${updateStatus.latest_version}`
+                    : lang === 'ko'
+                      ? '업데이트'
+                      : 'Update'}
+                </span>
+              </button>
+            )}
+
             <button
               onClick={() => setSetupOpen(true)}
               title={lang === 'ko' ? 'macOS 권한 및 초기 설정' : 'macOS Setup & Permissions'}
@@ -643,6 +677,8 @@ export default function App() {
       <SetupGuideModal
         open={setupOpen}
         lang={lang}
+        updateStatus={updateStatus}
+        onUpdateStatusChange={setUpdateStatus}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');
           setSetupOpen(false);

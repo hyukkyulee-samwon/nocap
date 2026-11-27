@@ -278,3 +278,26 @@ export interface SetupStatus {
   ready_count: number;
   total_steps: number;
 }
+
+export interface UpdateStatus {
+  current_version: string;
+  current_commit: string;
+  latest_version: string | null;
+  latest_commit: string | null;
+  update_available: boolean;
+  update_kind: 'release' | 'commit' | null;
+  release_notes: string | null;
+  release_url: string | null;
+  download_url: string | null;
+  install_mode: 'app_bundle' | 'git_repo' | 'binary';
+  can_self_update: boolean;
+  repo_dir: string | null;
+  prefs: {
+    auto_check: boolean;
+    auto_install_releases: boolean;
+  };
+  updating: boolean;
+  progress: string | null;
+  last_error: string | null;
+  checked_at: string | null;
+}

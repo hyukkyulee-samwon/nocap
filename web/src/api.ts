@@ -12,6 +12,7 @@ import type {
   SessionDetail,
   SessionSummary,
   SetupStatus,
+  UpdateStatus,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -177,5 +178,14 @@ export const api = {
     request<{ ok: boolean; launch_at_login: boolean; status: SetupStatus }>('/api/setup/autostart', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
+    }),
+  getUpdateStatus: () => request<UpdateStatus>('/api/update/status'),
+  checkUpdates: (force = false) =>
+    request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`),
+  applyUpdate: () => request<UpdateStatus>('/api/update/apply', { method: 'POST' }),
+  setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) =>
+    request<UpdateStatus>('/api/update/prefs', {
+      method: 'PATCH',
+      body: JSON.stringify(prefs),
     }),
 };

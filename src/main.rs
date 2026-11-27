@@ -8,6 +8,7 @@ mod providers;
 mod sessions;
 mod setup;
 mod store;
+mod updater;
 
 use axum::{
     Json, Router,
@@ -36,6 +37,7 @@ struct AppState {
     news: RwLock<NewsSnapshot>,
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
+    updater: Arc<updater::UpdateManager>,
 }
 
 #[tokio::main]
@@ -88,6 +90,19 @@ async fn main() {
                     .await;
                 return;
             }
+            "update" => {
+                let check_only = args.iter().any(|a| a == "--check" || a == "-c");
+                updater::run_cli_update(check_only).await;
+                return;
+            }
+            "--version" | "-V" | "version" => {
+                println!(
+                    "nocap {} ({})",
+                    updater::CURRENT_VERSION,
+                    updater::CURRENT_COMMIT
+                );
+                return;
+            }
             _ => {}
         }
     }
@@ -112,7 +127,21 @@ async fn main() {
         news: RwLock::new(NewsSnapshot::default()),
         oauth,
         notifier: Arc::new(Notifier::new()),
+        updater: Arc::new(updater::UpdateManager::new()),
     });
+
+    // Background auto-update check (15s after boot, then every 6 hours)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            loop {
+                let notify_on = st.store.snapshot().await.notifications.enabled;
+                st.updater.run_background_check(&st.http, notify_on).await;
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
 
     // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
@@ -189,7 +218,11 @@ async fn main() {
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli))
         .route("/setup/autostart", post(post_set_launch_at_login))
-        .route("/setup/app-ax", post(post_parent_app_ax));
+        .route("/setup/app-ax", post(post_parent_app_ax))
+        .route("/update/status", get(get_update_status))
+        .route("/update/check", get(get_update_check))
+        .route("/update/apply", post(post_update_apply))
+        .route("/update/prefs", patch(patch_update_prefs));
 
     let web_dist = resolve_web_dist();
     let mut app = Router::new()
@@ -247,7 +280,12 @@ async fn refresh_all_accounts(state: &AppState) {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "app": "nocap", "version": "1.0.0" }))
+    Json(serde_json::json!({
+        "ok": true,
+        "app": "nocap",
+        "version": updater::CURRENT_VERSION,
+        "commit": updater::CURRENT_COMMIT,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -911,4 +949,39 @@ async fn post_set_launch_at_login(
 async fn post_parent_app_ax(Json(req): Json<setup::ParentAxReq>) -> impl IntoResponse {
     setup::set_parent_app_accessibility(req.trusted);
     Json(serde_json::json!({ "ok": true, "trusted": req.trusted }))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateCheckQuery {
+    force: Option<String>,
+}
+
+async fn get_update_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.updater.status().await)
+}
+
+async fn get_update_check(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UpdateCheckQuery>,
+) -> impl IntoResponse {
+    let force = matches!(q.force.as_deref(), Some("1") | Some("true") | Some("yes"));
+    Json(state.updater.check_for_updates(&state.http, force).await)
+}
+
+async fn post_update_apply(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.updater.apply_update(&state.http).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn patch_update_prefs(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<updater::UpdatePrefsReq>,
+) -> impl IntoResponse {
+    Json(state.updater.set_prefs(req).await)
 }
