@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f7f7f8;
+  --surface: #ffffff;
+  --surface-subtle: #f2f2f4;
+  --surface-hover: #ebebee;
+  --border: #e5e5e8;
+  --border-strong: #d1d1d6;
+  --ink: #111113;
+  --ink-secondary: #52525b;
+  --ink-muted: #8a8a93;
+  --btn-primary-bg: #111113;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #27272a;
+}
+
+.dark {
+  --bg: #0b0b0c;
+  --surface: #121214;
+  --surface-subtle: #18181b;
+  --surface-hover: #202024;
+  --border: #232327;
+  --border-strong: #323238;
+  --ink: #f4f4f5;
+  --ink-secondary: #b4b4bc;
+  --ink-muted: #8c8c96;
+  --btn-primary-bg: #f4f4f5;
+  --btn-primary-ink: #09090b;
+  --btn-primary-hover: #e4e4e7;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .font-mono-num {
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}

@@ -1,0 +1,218 @@
+export type ProviderKind = 'antigravity' | 'codex' | 'claude';
+export type AccountSource = 'local_auto' | 'oauth' | 'manual';
+
+export interface BankedResetCredit {
+  id: string;
+  label: string;
+  expires_at: string | null;
+  source: string;
+}
+
+export interface QuotaWindow {
+  id: string;
+  label: string;
+  remaining_percent: number | null;
+  used_percent: number | null;
+  window_seconds: number | null;
+  resets_at: string | null;
+  extra_note: string | null;
+}
+
+export interface BillingInfo {
+  renewal_day: number | null;
+  next_renewal_date: string | null;
+  monthly_cost: number | null;
+  currency: string | null;
+  plan_name: string | null;
+  custom_weekly_tokens?: number | null;
+  auto_renew: boolean;
+}
+
+export interface DailyTokenBucket {
+  date: string;
+  tokens: number;
+}
+
+export interface BurnPace {
+  avg_daily_tokens: number;
+  required_daily_tokens: number;
+  projected_waste_tokens: number;
+  projected_days_to_empty: number | null;
+  status: 'under_burning' | 'on_track' | 'over_burning' | string;
+  daily_history: DailyTokenBucket[];
+}
+
+export interface NotificationSettings {
+  enabled: boolean;
+  banked_expiry_24h: boolean;
+  renewal_d3: boolean;
+  codex_reset_signal: boolean;
+  session_recovery: boolean;
+}
+
+export interface TimelineEvent {
+  id: string;
+  kind: 'banked_expiry' | 'weekly_reset' | 'renewal' | 'promo_expiry' | string;
+  at: string;
+  days_from_now: number;
+  provider: ProviderKind | null;
+  account_id: string | null;
+  account_label: string;
+  title: string;
+  detail: string;
+  urgent: boolean;
+}
+
+export interface TokenEstimate {
+  tier_label: string;
+  effective_monthly_usd: number;
+  price_inferred: boolean;
+  weekly_capacity_tokens: number;
+  remaining_weekly_tokens: number | null;
+  banked_reset_tokens: number;
+  total_available_tokens: number | null;
+  remaining_weekly_value_usd: number | null;
+  banked_reset_value_usd: number;
+  total_available_value_usd: number | null;
+  expiring_banked_7d_count: number;
+  expiring_banked_7d_tokens: number;
+  expiring_banked_7d_value_usd: number;
+  daily_burn_target_usd: number | null;
+  actual_7d_tokens: number | null;
+  estimation_source: 'calibrated' | 'custom' | 'tier_baseline' | string;
+  burn_pace: BurnPace | null;
+}
+
+export interface PublicAccount {
+  id: string;
+  provider: ProviderKind;
+  provider_name: string;
+  source: AccountSource;
+  label: string;
+  email: string | null;
+  plan: string | null;
+  native_app_note: string;
+  task_tags: string[];
+  billing: BillingInfo;
+  next_renewal_iso: string | null;
+  renewal_days_left: number | null;
+  banked_resets: BankedResetCredit[];
+  earliest_banked_expiry_hours: number | null;
+  windows: QuotaWindow[];
+  extra_credits_balance: number | null;
+  token_estimate: TokenEstimate;
+  last_synced_at: string | null;
+  last_error: string | null;
+  has_credentials: boolean;
+  enabled: boolean;
+  burn_score: number;
+  burn_reasons: string[];
+}
+
+export interface PromoEvent {
+  id: string;
+  provider: ProviderKind | null;
+  title: string;
+  description: string;
+  event_type: string;
+  starts_at: string | null;
+  expires_at: string | null;
+  url: string | null;
+  active: boolean;
+}
+
+export interface CodexResetForecast {
+  updated_at: string | null;
+  prob_24h: number | null;
+  prob_48h: number | null;
+  last_reset_at: string | null;
+  age_days: number | null;
+  recent_median_days: number | null;
+  accelerating: boolean | null;
+  state: string | null;
+  time_window_label: string | null;
+  context_summary: string | null;
+  official_signal: string | null;
+}
+
+export interface NewsFeedItem {
+  id: string;
+  source: string;
+  provider: ProviderKind | null;
+  author: string;
+  title: string;
+  text: string;
+  url: string | null;
+  published_at: string | null;
+  kind: string;
+  is_reset_signal: boolean;
+}
+
+export interface NewsSnapshot {
+  fetched_at: string | null;
+  codex_forecast: CodexResetForecast | null;
+  feed_items: NewsFeedItem[];
+  fetch_error: string | null;
+}
+
+export interface BurnRecommendation {
+  rank: number;
+  account_id: string;
+  provider: ProviderKind;
+  provider_name: string;
+  label: string;
+  email: string | null;
+  tier_label: string;
+  native_app_note: string;
+  task_tags: string[];
+  score: number;
+  urgency: 'critical' | 'high' | 'medium' | 'low';
+  headline: string;
+  action_tip: string;
+  reasons: string[];
+  session_remaining: number | null;
+  weekly_remaining: number | null;
+  remaining_weekly_tokens: number | null;
+  total_available_tokens: number | null;
+  remaining_weekly_value_usd: number | null;
+  total_available_value_usd: number | null;
+  banked_count: number;
+  earliest_banked_expiry_hours: number | null;
+  renewal_days_left: number | null;
+}
+
+export interface DashboardSummary {
+  total_accounts: number;
+  total_banked_resets: number;
+  expiring_banked_resets_72h: number;
+  expiring_banked_resets_7d: number;
+  upcoming_renewals_7d: number;
+  total_remaining_tokens: number;
+  total_banked_tokens: number;
+  total_available_tokens: number;
+  total_remaining_weekly_value_usd: number;
+  total_available_value_usd: number;
+  monthly_cost_krw: number;
+  monthly_cost_usd: number;
+}
+
+export interface DashboardResponse {
+  generated_at: string;
+  summary: DashboardSummary;
+  recommendations: BurnRecommendation[];
+  timeline: TimelineEvent[];
+  accounts: PublicAccount[];
+  news: NewsSnapshot;
+  promo_events: PromoEvent[];
+  notifications: NotificationSettings;
+}
+
+export interface OAuthSessionView {
+  id: string;
+  provider: ProviderKind;
+  workflow: 'browser_callback' | 'manual_code';
+  auth_url: string;
+  status: 'waiting' | 'completed' | 'failed';
+  account_id: string | null;
+  error: string | null;
+}

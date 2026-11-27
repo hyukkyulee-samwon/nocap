@@ -1,0 +1,488 @@
+use crate::models::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
+
+pub fn discover_local() -> Option<AccountRecord> {
+    let home = dirs::home_dir()?;
+    let path = home.join(".codex").join("auth.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let tokens = v.get("tokens")?;
+    let access_token = tokens.get("access_token")?.as_str()?.trim().to_owned();
+    if access_token.is_empty() {
+        return None;
+    }
+
+    let claims = tokens
+        .get("id_token")
+        .and_then(Value::as_str)
+        .and_then(decode_jwt_claims);
+
+    let account_id = tokens
+        .get("account_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            claims
+                .as_ref()?
+                .get("https://api.openai.com/auth")?
+                .get("chatgpt_account_id")?
+                .as_str()
+        })?
+        .trim()
+        .to_owned();
+
+    let email = claims
+        .as_ref()
+        .and_then(|c| c.get("email"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let label = email
+        .clone()
+        .unwrap_or_else(|| "Codex 로컬 계정".to_owned());
+
+    Some(AccountRecord {
+        id: format!("codex-local-{account_id}"),
+        provider: ProviderKind::Codex,
+        source: AccountSource::LocalAuto,
+        label,
+        email,
+        plan: None,
+        native_app_note: Some("Codex 앱 / CLI".into()),
+        task_tags: ProviderKind::Codex.default_task_tags(),
+        billing: BillingInfo::default(),
+        manual_banked_resets: vec![],
+        api_banked_resets: vec![],
+        windows: vec![],
+        extra_credits_balance: None,
+        profile_stats: None,
+        last_synced_at: None,
+        last_error: None,
+        enabled: true,
+        credentials: Some(AccountCredentials {
+            access_token: Some(access_token),
+            refresh_token: None, // Never take ownership of native refresh token
+            id_token: None,
+            external_account_id: Some(account_id),
+            expires_at: None,
+            project_id: None,
+        }),
+    })
+}
+
+pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(parts[1]).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+    // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
+    if account.source == AccountSource::LocalAuto {
+        if let Some(fresh) = discover_local() {
+            if fresh.credentials.as_ref().and_then(|c| c.external_account_id.as_ref())
+                == account
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.external_account_id.as_ref())
+            {
+                account.credentials = fresh.credentials;
+            }
+        }
+    }
+
+    // Refresh OAuth-owned token if expired or expiring within 2 minutes
+    if account.source == AccountSource::OAuth {
+        let needs_refresh = account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.expires_at)
+            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
+        if needs_refresh {
+            refresh_oauth_token(client, account).await?;
+        }
+    }
+
+    let (access_token, account_id) = {
+        let creds = account
+            .credentials
+            .as_ref()
+            .ok_or_else(|| "Codex 인증 정보가 없습니다".to_owned())?;
+        let at = creds
+            .access_token
+            .clone()
+            .ok_or_else(|| "Access token 없음".to_owned())?;
+        let aid = creds
+            .external_account_id
+            .clone()
+            .ok_or_else(|| "ChatGPT Account ID 없음".to_owned())?;
+        (at, aid)
+    };
+
+    let (usage_res, credits_res, profile_res) = tokio::join!(
+        fetch_usage(client, &access_token, &account_id),
+        fetch_reset_credits(client, &access_token, &account_id),
+        fetch_profile_stats(client, &access_token, &account_id),
+    );
+
+    let usage_val = match usage_res {
+        Ok(v) => v,
+        Err(e) if e.contains("401") && account.source == AccountSource::OAuth => {
+            refresh_oauth_token(client, account).await?;
+            let creds = account.credentials.as_ref().unwrap();
+            let at = creds.access_token.as_ref().unwrap();
+            let aid = creds.external_account_id.as_ref().unwrap();
+            fetch_usage(client, at, aid).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    parse_usage(&usage_val, account)?;
+
+    if let Ok(credits_val) = credits_res {
+        account.api_banked_resets = parse_reset_credits(&credits_val);
+    }
+
+    if let Ok(profile_val) = profile_res {
+        account.profile_stats = parse_profile_stats(&profile_val, account);
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    expires_in: i64,
+}
+
+async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+    let refresh_token = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.refresh_token.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Refresh token이 없어 재로그인이 필요합니다".to_owned())?;
+
+    let resp = client
+        .post(CODEX_TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CODEX_CLIENT_ID),
+            ("refresh_token", refresh_token.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Codex 토큰 갱신 실패: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Codex 토큰 갱신 거부 (HTTP {})", resp.status()));
+    }
+
+    let body: RefreshResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("토큰 응답 파싱 오류: {e}"))?;
+
+    if let Some(creds) = account.credentials.as_mut() {
+        creds.access_token = Some(body.access_token);
+        if let Some(rt) = body.refresh_token {
+            creds.refresh_token = Some(rt);
+        }
+        if let Some(idt) = body.id_token {
+            creds.id_token = Some(idt);
+        }
+        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+    }
+    Ok(())
+}
+
+async fn fetch_usage(client: &Client, token: &str, account_id: &str) -> Result<Value, String> {
+    let resp = client
+        .get(USAGE_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("ChatGPT-Account-Id", account_id)
+        .header("Accept", "application/json")
+        .header("Originator", "Codex Desktop")
+        .send()
+        .await
+        .map_err(|e| format!("Codex 사용량 조회 실패: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Codex API HTTP {}", resp.status()));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Codex 응답 파싱 실패: {e}"))
+}
+
+async fn fetch_reset_credits(
+    client: &Client,
+    token: &str,
+    account_id: &str,
+) -> Result<Value, String> {
+    let resp = client
+        .get(RESET_CREDITS_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("ChatGPT-Account-Id", account_id)
+        .header("Accept", "application/json")
+        .header("Originator", "Codex Desktop")
+        .header("OpenAI-Beta", "codex-1")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
+    if w.is_null() || !w.is_object() {
+        return None;
+    }
+    let used = w.get("used_percent").and_then(Value::as_f64);
+    let remaining = used.map(|u| (100.0 - u).clamp(0.0, 100.0));
+    let window_seconds = w.get("limit_window_seconds").and_then(Value::as_u64);
+    let resets_at = w
+        .get("reset_at")
+        .and_then(Value::as_i64)
+        .and_then(|ts| DateTime::from_timestamp(ts, 0));
+
+    Some(QuotaWindow {
+        id,
+        label,
+        remaining_percent: remaining,
+        used_percent: used,
+        window_seconds,
+        resets_at,
+        extra_note: None,
+    })
+}
+
+fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
+    if let Some(plan) = value.get("plan_type").and_then(Value::as_str) {
+        account.plan = Some(plan.to_owned());
+    }
+
+    let mut windows = Vec::new();
+    if let Some(rate) = value.get("rate_limit") {
+        if let Some(p) = rate.get("primary_window") {
+            let secs = p.get("limit_window_seconds").and_then(Value::as_u64);
+            let label = if secs == Some(604800) {
+                "Weekly"
+            } else {
+                "Session (5h)"
+            };
+            if let Some(w) = parse_window(p, "codex-primary".into(), label.into()) {
+                windows.push(w);
+            }
+        }
+        if let Some(s) = rate.get("secondary_window") {
+            let secs = s.get("limit_window_seconds").and_then(Value::as_u64);
+            let label = if secs == Some(18000) {
+                "Session (5h)"
+            } else {
+                "Weekly (7d)"
+            };
+            if let Some(w) = parse_window(s, "codex-secondary".into(), label.into()) {
+                windows.push(w);
+            }
+        }
+    }
+
+    if let Some(additional) = value.get("additional_rate_limits").and_then(Value::as_array) {
+        for (idx, item) in additional.iter().enumerate() {
+            let raw_name = item
+                .get("limit_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Extra");
+            let name = if raw_name.to_lowercase().contains("spark") {
+                "Codex Spark"
+            } else {
+                raw_name
+            };
+            if let Some(rate) = item.get("rate_limit") {
+                if let Some(p) = rate.get("primary_window") {
+                    if let Some(w) =
+                        parse_window(p, format!("codex-add-{idx}-p"), format!("{name} Session"))
+                    {
+                        windows.push(w);
+                    }
+                }
+                if let Some(s) = rate.get("secondary_window") {
+                    if let Some(w) =
+                        parse_window(s, format!("codex-add-{idx}-s"), format!("{name} Weekly"))
+                    {
+                        windows.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(credits) = value.get("credits").and_then(Value::as_object) {
+        let balance = match credits.get("balance") {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => s.parse::<f64>().ok(),
+            _ => None,
+        };
+        account.extra_credits_balance = balance;
+    }
+
+    account.windows = windows;
+    Ok(())
+}
+
+async fn fetch_profile_stats(
+    client: &Client,
+    token: &str,
+    account_id: &str,
+) -> Result<Value, String> {
+    let resp = client
+        .get(PROFILE_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("ChatGPT-Account-Id", account_id)
+        .header("Accept", "application/json")
+        .header("Originator", "Codex Desktop")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsageProfileStats> {
+    let stats = value.get("stats")?.as_object()?;
+    let peak_daily_tokens = stats.get("peak_daily_tokens").and_then(Value::as_u64);
+
+    let buckets = stats
+        .get("daily_usage_buckets")
+        .or_else(|| stats.get("dailyUsageBuckets"))
+        .and_then(Value::as_array)?;
+
+    // Parse (YYYY-MM-DD, tokens)
+    let mut daily: Vec<(chrono::NaiveDate, u64)> = Vec::new();
+    for b in buckets {
+        let Some(date_str) = b
+            .get("start_date")
+            .or_else(|| b.get("date"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(date) = chrono::NaiveDate::parse_from_str(&date_str[..date_str.len().min(10)], "%Y-%m-%d").ok() else {
+            continue;
+        };
+        let tok = b
+            .get("tokens")
+            .or_else(|| b.get("total_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        daily.push((date, tok));
+    }
+
+    let today = Utc::now().date_naive();
+    let last_7d_cutoff = today - chrono::Duration::days(6);
+    let mut daily_7d: Vec<DailyTokenBucket> = daily
+        .iter()
+        .filter(|(d, _)| *d >= last_7d_cutoff)
+        .map(|(d, t)| DailyTokenBucket {
+            date: d.format("%Y-%m-%d").to_string(),
+            tokens: *t,
+        })
+        .collect();
+    daily_7d.sort_by(|a, b| a.date.cmp(&b.date));
+
+    let last_7d_tokens: u64 = daily_7d.iter().map(|b| b.tokens).sum();
+
+    // Find current weekly window to compute tokens used since window start
+    let weekly_win = account.windows.iter().find(|w| {
+        w.window_seconds == Some(604800) || w.label.to_lowercase().contains("weekly")
+    });
+
+    let mut current_window_tokens: Option<u64> = None;
+    let mut calibrated_weekly_capacity: Option<u64> = None;
+
+    if let Some(w) = weekly_win {
+        if let Some(reset_at) = w.resets_at {
+            let win_start = (reset_at - chrono::Duration::days(7)).date_naive();
+            let sum_in_window: u64 = daily
+                .iter()
+                .filter(|(d, _)| *d >= win_start)
+                .map(|(_, t)| *t)
+                .sum();
+            if sum_in_window > 0 {
+                current_window_tokens = Some(sum_in_window);
+                if let Some(used_pct) = w.used_percent {
+                    if used_pct >= 5.0 {
+                        let est = (sum_in_window as f64 / (used_pct / 100.0)).round() as u64;
+                        calibrated_weekly_capacity = Some(est);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(UsageProfileStats {
+        current_window_tokens,
+        last_7d_tokens: (last_7d_tokens > 0).then_some(last_7d_tokens),
+        peak_daily_tokens,
+        calibrated_weekly_capacity,
+        daily_tokens_7d: daily_7d,
+    })
+}
+
+fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
+    let now = Utc::now();
+    let Some(credits) = value.get("credits").and_then(Value::as_array) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for (idx, item) in credits.iter().enumerate() {
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "available" {
+            continue;
+        }
+        let expires_at = item
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        if expires_at.is_some_and(|exp| exp <= now) {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("codex-br-{idx}"));
+        out.push(BankedResetCredit {
+            id,
+            label: format!("Codex Banked Reset #{}", out.len() + 1),
+            expires_at,
+            source: "codex_api".into(),
+        });
+    }
+    out.sort_by_key(|c| c.expires_at);
+    out
+}

@@ -1,0 +1,426 @@
+import { useState } from 'react';
+import { ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import type { NewsSnapshot, PromoEvent, ProviderKind } from '../types';
+import { TEXT, type Lang } from '../i18n';
+import { formatRelativeTime, formatShortDate, providerMeta } from '../utils';
+
+interface Props {
+  news: NewsSnapshot;
+  promos: PromoEvent[];
+  lang: Lang;
+  refreshing: boolean;
+  onRefreshNews: () => void;
+  onAddPromo: (payload: {
+    provider: ProviderKind | null;
+    title: string;
+    description: string;
+    event_type: string;
+    expires_at: string | null;
+  }) => Promise<void>;
+  onDeletePromo: (id: string) => Promise<void>;
+}
+
+const WATCHLIST = [
+  { provider: 'codex' as const, label: '@thsottiaux (Codex)', url: 'https://x.com/thsottiaux' },
+  { provider: 'codex' as const, label: '@embirico (Codex)', url: 'https://x.com/embirico' },
+  { provider: 'claude' as const, label: '@ClaudeDevs', url: 'https://x.com/ClaudeDevs' },
+  { provider: 'claude' as const, label: '@bcherny (Claude)', url: 'https://x.com/bcherny' },
+  { provider: 'claude' as const, label: 'Claude Reset 확인', url: 'https://claude.ai/settings/usage' },
+  { provider: 'antigravity' as const, label: '@_mohansolo (AGY)', url: 'https://x.com/_mohansolo' },
+  { provider: 'antigravity' as const, label: '@OfficialLoganK', url: 'https://x.com/OfficialLoganK' },
+  { provider: 'antigravity' as const, label: 'r/google_antigravity', url: 'https://www.reddit.com/r/google_antigravity/new/' },
+];
+
+export function NewsPanel({
+  news,
+  promos,
+  lang,
+  refreshing,
+  onRefreshNews,
+  onAddPromo,
+  onDeletePromo,
+}: Props) {
+  const t = TEXT[lang];
+  const [addingPromo, setAddingPromo] = useState(false);
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [provider, setProvider] = useState<string>('all');
+  const [eventType, setEventType] = useState('free_reset');
+  const [expiresAt, setExpiresAt] = useState('');
+
+  const fc = news.codex_forecast;
+
+  const handleSubmitPromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    await onAddPromo({
+      provider: provider === 'all' ? null : (provider as ProviderKind),
+      title: title.trim(),
+      description: description.trim() || title.trim(),
+      event_type: eventType,
+      expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+    });
+    setTitle('');
+    setDescription('');
+    setExpiresAt('');
+    setAddingPromo(false);
+  };
+
+  return (
+    <aside className="space-y-4">
+      {/* codex-reset.com Forecast */}
+      <div
+        className="overflow-hidden rounded-xl border"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <div
+          className="flex items-center justify-between border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+        >
+          <span className="text-xs font-semibold">{t.forecastTitle}</span>
+          <div className="flex items-center gap-2">
+            <a
+              href="https://codex-reset.com"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[11px] hover:underline"
+              style={{ color: 'var(--ink-secondary)' }}
+            >
+              codex-reset.com
+              <ExternalLink className="h-3 w-3" />
+            </a>
+            <button
+              onClick={onRefreshNews}
+              disabled={refreshing}
+              className="rounded p-1 transition hover:opacity-75 cursor-pointer"
+              style={{ color: 'var(--ink-muted)' }}
+              title={t.refresh}
+            >
+              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4">
+          {fc ? (
+            <div className="space-y-3">
+              <div
+                className="grid grid-cols-2 divide-x rounded-lg border"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <div className="px-3 py-2.5">
+                  <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {lang === 'ko' ? '24시간 내' : 'Next 24h'}
+                  </div>
+                  <div className="mt-0.5 font-mono-num text-xl font-semibold">
+                    {fc.prob_24h ?? '—'}%
+                  </div>
+                  <div
+                    className="mt-1.5 h-1 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: 'var(--surface-subtle)' }}
+                  >
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.min(100, fc.prob_24h ?? 0)}%`,
+                        backgroundColor: (fc.prob_24h ?? 0) >= 40 ? '#16a34a' : 'var(--ink)',
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="px-3 py-2.5" style={{ borderColor: 'var(--border)' }}>
+                  <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {lang === 'ko' ? '48시간 내' : 'Next 48h'}
+                  </div>
+                  <div className="mt-0.5 font-mono-num text-xl font-semibold">
+                    {fc.prob_48h ?? '—'}%
+                  </div>
+                  <div
+                    className="mt-1.5 h-1 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: 'var(--surface-subtle)' }}
+                  >
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.min(100, fc.prob_48h ?? 0)}%`,
+                        backgroundColor: 'var(--ink-secondary)',
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono-num"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {fc.age_days !== null && (
+                  <span>
+                    {lang === 'ko' ? '경과' : 'Age'} {fc.age_days.toFixed(1)}d
+                  </span>
+                )}
+                {fc.time_window_label && <span>· {fc.time_window_label}</span>}
+                {fc.state && <span>· {fc.state}</span>}
+              </div>
+
+              {fc.context_summary && (
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {fc.context_summary}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+              {news.fetch_error || t.loading}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Official X / Reset Watchlist */}
+      <div
+        className="overflow-hidden rounded-xl border"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <div
+          className="flex items-center justify-between border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+        >
+          <span className="text-xs font-semibold">{t.watchlistTitle}</span>
+        </div>
+        <div className="flex flex-wrap gap-1.5 p-3">
+          {WATCHLIST.map((w) => {
+            const pm = providerMeta(w.provider);
+            return (
+              <a
+                key={w.url}
+                href={w.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition hover:opacity-75"
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor: 'var(--surface)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: pm.dotColor }} />
+                {w.label}
+              </a>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Custom Promos */}
+      <div
+        className="overflow-hidden rounded-xl border"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <div
+          className="flex items-center justify-between border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+        >
+          <span className="text-xs font-semibold">{t.promoTitle}</span>
+          <button
+            onClick={() => setAddingPromo((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline cursor-pointer"
+            style={{ color: 'var(--ink)' }}
+          >
+            <Plus className="h-3 w-3" /> {t.add}
+          </button>
+        </div>
+
+        <div className="p-4">
+          {addingPromo && (
+            <form
+              onSubmit={handleSubmitPromo}
+              className="mb-3 space-y-2 rounded-lg border p-3"
+              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={provider}
+                  onChange={(e) => setProvider(e.target.value)}
+                  className="rounded-md border px-2 py-1.5 text-xs"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink)',
+                  }}
+                >
+                  <option value="all">{t.all}</option>
+                  <option value="codex">OpenAI Codex</option>
+                  <option value="antigravity">Antigravity</option>
+                  <option value="claude">Claude</option>
+                </select>
+                <select
+                  value={eventType}
+                  onChange={(e) => setEventType(e.target.value)}
+                  className="rounded-md border px-2 py-1.5 text-xs"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink)',
+                  }}
+                >
+                  <option value="free_reset">Free Reset</option>
+                  <option value="double_quota">2x Promo</option>
+                  <option value="off_peak">Off-Peak</option>
+                  <option value="policy_change">Policy</option>
+                </select>
+              </div>
+              <input
+                type="text"
+                required
+                placeholder="Claude 2x Weekend Promo"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink)',
+                }}
+              />
+              <input
+                type="text"
+                placeholder="Note (optional)"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink)',
+                }}
+              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="datetime-local"
+                  value={expiresAt}
+                  onChange={(e) => setExpiresAt(e.target.value)}
+                  className="flex-1 rounded-md border px-2 py-1.5 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink)',
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--btn-primary-bg)',
+                    color: 'var(--btn-primary-ink)',
+                  }}
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          )}
+
+          {promos.length === 0 ? (
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+              {lang === 'ko'
+                ? '2x 보너스나 무료 리셋 일정을 등록하면 해당 서비스의 추천 우선순위가 자동으로 올라갑니다.'
+                : 'Add 2x bonuses or free resets to automatically boost burn priority.'}
+            </p>
+          ) : (
+            <div className="divide-y" style={{ borderColor: 'var(--border)' }}>
+              {promos.map((p) => (
+                <div
+                  key={p.id}
+                  className="flex items-start justify-between gap-2 py-2 first:pt-0 last:pb-0"
+                  style={{ borderColor: 'var(--border)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium">{p.title}</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                      {p.description}
+                    </div>
+                    {p.expires_at && (
+                      <div className="mt-0.5 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                        {formatShortDate(p.expires_at)}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => onDeletePromo(p.id)}
+                    className="rounded p-1 transition hover:text-red-500 cursor-pointer"
+                    style={{ color: 'var(--ink-muted)' }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Live 3-Company Feed */}
+      <div
+        className="overflow-hidden rounded-xl border"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <div
+          className="flex items-center justify-between border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+        >
+          <span className="text-xs font-semibold">{t.feedTitle}</span>
+          <span className="font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+            {formatRelativeTime(news.fetched_at)}
+          </span>
+        </div>
+
+        <div
+          className="max-h-[420px] divide-y overflow-y-auto"
+          style={{ borderColor: 'var(--border)' }}
+        >
+          {news.feed_items.length === 0 ? (
+            <div className="p-4 text-xs" style={{ color: 'var(--ink-muted)' }}>
+              {lang === 'ko' ? '피드가 없습니다.' : 'No feed items.'}
+            </div>
+          ) : (
+            news.feed_items.map((item) => {
+              const pm = item.provider ? providerMeta(item.provider) : null;
+              return (
+                <a
+                  key={item.id}
+                  href={item.url || '#'}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block px-4 py-3 transition hover:opacity-80"
+                  style={{ borderColor: 'var(--border)' }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                      {pm && (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: pm.dotColor }}
+                        />
+                      )}
+                      <span className="truncate">{item.author}</span>
+                    </span>
+                    <span className="font-mono-num shrink-0" style={{ color: 'var(--ink-muted)' }}>
+                      {formatShortDate(item.published_at)}
+                    </span>
+                  </div>
+                  <p
+                    className="mt-1 whitespace-pre-line text-xs leading-relaxed line-clamp-3"
+                    style={{ color: 'var(--ink-secondary)' }}
+                  >
+                    {item.text}
+                  </p>
+                </a>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}
