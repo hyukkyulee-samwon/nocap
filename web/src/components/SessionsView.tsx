@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
+  Check,
+  Copy,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -55,7 +58,58 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
-  const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const isNearBottomRef = useRef(true);
+
+  const scrollToBottom = useCallback((smooth = true) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto',
+    });
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+  }, []);
+
+  const handleThreadScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distanceFromBottom < 120;
+    isNearBottomRef.current = near;
+    setShowScrollBottom(distanceFromBottom > 160);
+  }, []);
+
+  // Global ChatGPT-like keyboard shortcuts (Cmd+K search, Cmd+\ sidebar toggle)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSidebarOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 20);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Auto-resize composer textarea cleanly
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [draftPrompt]);
 
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
@@ -85,34 +139,42 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
     return sessions.find((s) => `${s.provider}:${s.id}` === selectedKey) ?? null;
   }, [sessions, selectedKey]);
 
+  const loadDetail = useCallback(
+    async (provider: ProviderKind, id: string, showLoader: boolean) => {
+      if (showLoader) setLoadingDetail(true);
+      try {
+        const res = await api.getSessionDetail(provider, id);
+        setDetail(res);
+      } catch {
+        setDetail(null);
+      } finally {
+        if (showLoader) setLoadingDetail(false);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!selectedSummary) {
       setDetail(null);
       return;
     }
-    let cancelled = false;
-    setLoadingDetail(true);
-    api
-      .getSessionDetail(selectedSummary.provider, selectedSummary.id)
-      .then((res) => {
-        if (!cancelled) setDetail(res);
-      })
-      .catch(() => {
-        if (!cancelled) setDetail(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetail(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSummary?.provider, selectedSummary?.id, selectedSummary?.updated_at]);
+    const switchingThread = lastSessionIdRef.current !== `${selectedSummary.provider}:${selectedSummary.id}`;
+    loadDetail(selectedSummary.provider, selectedSummary.id, switchingThread);
+  }, [selectedSummary?.provider, selectedSummary?.id, selectedSummary?.updated_at, loadDetail]);
 
+  // Smart scroll: always jump to bottom when switching sessions; only auto-follow if already near bottom
   useEffect(() => {
-    if (detail && threadEndRef.current) {
-      threadEndRef.current.scrollIntoView({ behavior: 'auto', block: 'end' });
+    if (!detail) return;
+    const key = `${detail.summary.provider}:${detail.summary.id}`;
+    const isNewThread = lastSessionIdRef.current !== key;
+    lastSessionIdRef.current = key;
+    if (isNewThread || isNearBottomRef.current) {
+      requestAnimationFrame(() => scrollToBottom(false));
+    } else {
+      handleThreadScroll();
     }
-  }, [detail?.summary.id, detail?.messages.length]);
+  }, [detail, scrollToBottom, handleThreadScroll]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -178,6 +240,12 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
     }
   };
 
+  const handleCopyMessage = (idx: number, text: string) => {
+    navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedIdx(idx);
+    setTimeout(() => setCopiedIdx((prev) => (prev === idx ? null : prev)), 1500);
+  };
+
   const maskText = (txt: string, fallback: string) => (privacy ? fallback : txt);
 
   return (
@@ -206,10 +274,11 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
               >
                 <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
                 <input
+                  ref={searchInputRef}
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder={ko ? '대화 검색...' : 'Search chats...'}
+                  placeholder={ko ? '대화 검색 (⌘K)...' : 'Search chats (⌘K)...'}
                   className="w-full bg-transparent text-xs outline-none"
                   style={{ color: 'var(--ink)' }}
                 />
@@ -271,7 +340,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
             </div>
           </div>
 
-          {/* Date-Grouped Chat List (ChatGPT signature!) */}
+          {/* Date-Grouped Chat List */}
           <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
             {loading ? (
               <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
@@ -372,7 +441,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
       )}
 
       {/* Right Main ChatGPT-style Conversation Canvas */}
-      <section className="flex min-w-0 flex-1 flex-col">
+      <section className="relative flex min-w-0 flex-1 flex-col">
         {/* Minimal Airy Header */}
         <div
           className="flex h-12 shrink-0 items-center justify-between gap-3 px-4"
@@ -382,7 +451,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
             <button
               type="button"
               onClick={() => setSidebarOpen((v) => !v)}
-              title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+              title={sidebarOpen ? 'Hide sidebar (⌘\\)' : 'Show sidebar (⌘\\)'}
               className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
               style={{ color: 'var(--ink-secondary)' }}
             >
@@ -423,13 +492,25 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
           </div>
 
           {selectedSummary && (
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5">
               <span
                 className="hidden font-mono-num text-[11px] sm:inline"
                 style={{ color: 'var(--ink-muted)' }}
               >
                 {formatShortDate(selectedSummary.updated_at, lang, true)}
               </span>
+              <button
+                type="button"
+                onClick={() => {
+                  loadSessions(false);
+                  loadDetail(selectedSummary.provider, selectedSummary.id, false);
+                }}
+                title={ko ? '이 대화 새로고침' : 'Sync this conversation'}
+                className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
+                style={{ color: 'var(--ink-secondary)' }}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
               <button
                 type="button"
                 disabled={launching}
@@ -453,8 +534,12 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
         </div>
 
         {/* Centered Editorial Chat Thread */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6">
-          <div className="mx-auto max-w-[740px] py-6">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleThreadScroll}
+          className="flex-1 overflow-y-auto px-4 sm:px-6"
+        >
+          <div className="mx-auto max-w-[740px] py-6 pb-10">
             {!selectedSummary ? (
               <div
                 className="py-24 text-center text-sm"
@@ -477,13 +562,12 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                 {ko ? '표시할 메시지가 없습니다.' : 'No messages found in this session.'}
               </div>
             ) : (
-              <div className="space-y-6">
+              <div className="space-y-7">
                 {detail.messages.map((msg, i) => {
                   const isUser = msg.role === 'user';
                   if (isUser) {
-                    // ChatGPT signature right-aligned soft neutral pill bubble
                     return (
-                      <div key={i} className="flex justify-end">
+                      <div key={i} className="group flex flex-col items-end gap-1">
                         <div
                           className="max-w-[78%] whitespace-pre-wrap break-words rounded-3xl px-5 py-3 text-[14.5px] leading-relaxed"
                           style={{
@@ -497,14 +581,34 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                               ? `${msg.text.slice(0, 4000)}\n…`
                               : msg.text}
                         </div>
+                        {!privacy && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessage(i, msg.text)}
+                            className="mr-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] opacity-0 transition group-hover:opacity-100 cursor-pointer"
+                            style={{ color: 'var(--ink-muted)' }}
+                          >
+                            {copiedIdx === i ? (
+                              <>
+                                <Check className="h-3 w-3" /> {ko ? '복사됨' : 'Copied'}
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" /> {ko ? '복사' : 'Copy'}
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     );
                   }
 
-                  // ChatGPT signature borderless editorial assistant response
                   return (
-                    <div key={i} className="space-y-1.5">
-                      <div className="flex items-center gap-2 text-[11px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                    <div key={i} className="group space-y-1.5">
+                      <div
+                        className="flex items-center gap-2 text-[11px] font-medium"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
                         <span
                           className="h-2 w-2 rounded-full"
                           style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
@@ -531,14 +635,54 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                           />
                         )}
                       </div>
+                      {!privacy && (
+                        <div className="flex items-center gap-1 pt-0.5 opacity-0 transition group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessage(i, msg.text)}
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition hover:opacity-80 cursor-pointer"
+                            style={{ color: 'var(--ink-muted)' }}
+                          >
+                            {copiedIdx === i ? (
+                              <>
+                                <Check className="h-3.5 w-3.5" />
+                                <span>{ko ? '복사됨' : 'Copied'}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                <span>{ko ? '복사' : 'Copy'}</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
-                <div ref={threadEndRef} />
               </div>
             )}
           </div>
         </div>
+
+        {/* Floating ChatGPT-style Scroll-to-Bottom Button */}
+        {showScrollBottom && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-[106px] z-20 flex justify-center">
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              title={ko ? '맨 아래로 스크롤' : 'Scroll to bottom'}
+              className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full border shadow-md transition hover:scale-105 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--ink)',
+              }}
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
         {/* Iconic ChatGPT Floating Pill Composer */}
         {selectedSummary && (
@@ -558,6 +702,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                 }}
               >
                 <textarea
+                  ref={textareaRef}
                   rows={1}
                   value={draftPrompt}
                   onChange={(e) => setDraftPrompt(e.target.value)}
