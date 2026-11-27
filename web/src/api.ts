@@ -124,6 +124,7 @@ export const api = {
     prompt?: string;
     app_override?: string;
     auto_paste?: boolean;
+    auto_send?: boolean;
   }) =>
     request<OpenNativeAppResp>('/api/sessions/open', {
       method: 'POST',

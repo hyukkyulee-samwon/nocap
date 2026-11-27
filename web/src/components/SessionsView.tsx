@@ -13,7 +13,7 @@ import {
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type { ProviderKind, PublicAccount, SessionDetail, SessionSummary } from '../types';
-import { formatShortDate, formatTokens, providerMeta, quotaFillColor } from '../utils';
+import { formatCountdown, formatShortDate, formatTokens, providerMeta, quotaFillColor } from '../utils';
 import { MarkdownContent } from './MarkdownContent';
 
 interface Props {
@@ -52,6 +52,10 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sortMode, setSortMode] = useState<'priority' | 'recent'>('priority');
+  const [autoSend, setAutoSend] = useState<boolean>(
+    () => localStorage.getItem('nocap-auto-send') !== '0',
+  );
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>('all');
   const [query, setQuery] = useState('');
 
@@ -113,6 +117,21 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
   }, [draftPrompt]);
 
+  useEffect(() => {
+    localStorage.setItem('nocap-auto-send', autoSend ? '1' : '0');
+  }, [autoSend]);
+
+  // Provider burn-priority score map (highest enabled account score per provider)
+  const providerPriorityScore = useMemo(() => {
+    const map: Record<ProviderKind, number> = { codex: 0, claude: 0, antigravity: 0 };
+    for (const a of accounts) {
+      if (a.enabled && a.burn_score > map[a.provider]) {
+        map[a.provider] = a.burn_score;
+      }
+    }
+    return map;
+  }, [accounts]);
+
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
     try {
@@ -120,7 +139,9 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
       setSessions(list);
       setSelectedKey((prev) => {
         if (prev && list.some((s) => `${s.provider}:${s.id}` === prev)) return prev;
-        return list[0] ? `${list[0].provider}:${list[0].id}` : null;
+        // Default selection: prefer actively running session first
+        const running = list.find((s) => s.status === 'active') ?? list[0];
+        return running ? `${running.provider}:${running.id}` : null;
       });
     } catch (e) {
       console.error(e);
@@ -132,8 +153,13 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
 
   useEffect(() => {
     loadSessions(false);
-    const id = setInterval(() => loadSessions(false), 15000);
-    return () => clearInterval(id);
+    const id = setInterval(() => loadSessions(false), 5000);
+    const onFocus = () => loadSessions(false);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [loadSessions]);
 
   const selectedSummary = useMemo(() => {
@@ -161,9 +187,20 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
       setDetail(null);
       return;
     }
-    const switchingThread = lastSessionIdRef.current !== `${selectedSummary.provider}:${selectedSummary.id}`;
-    loadDetail(selectedSummary.provider, selectedSummary.id, switchingThread);
-  }, [selectedSummary?.provider, selectedSummary?.id, selectedSummary?.updated_at, loadDetail]);
+    const prov = selectedSummary.provider;
+    const sid = selectedSummary.id;
+    const switchingThread = lastSessionIdRef.current !== `${prov}:${sid}`;
+    loadDetail(prov, sid, switchingThread);
+
+    // Fast 2.5s live sync for the open conversation + immediate sync on window focus
+    const timer = setInterval(() => loadDetail(prov, sid, false), 2500);
+    const onFocus = () => loadDetail(prov, sid, false);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [selectedSummary?.provider, selectedSummary?.id, loadDetail]);
 
   // Smart scroll: always jump to bottom when switching sessions; only auto-follow if already near bottom
   useEffect(() => {
@@ -193,6 +230,35 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   }, [sessions, providerFilter, query]);
 
   const groupedSessions = useMemo(() => {
+    if (sortMode === 'priority') {
+      const rankWeight = (s: SessionSummary) =>
+        s.status === 'active' ? 2 : s.status === 'recent' ? 1 : 0;
+      const sorted = [...filtered].sort((a, b) => {
+        const rw = rankWeight(b) - rankWeight(a);
+        if (rw !== 0) return rw;
+        if (a.status === 'idle' && b.status === 'idle') {
+          const ps = providerPriorityScore[b.provider] - providerPriorityScore[a.provider];
+          if (Math.abs(ps) >= 5) return ps;
+        }
+        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+      });
+
+      const running = sorted.filter((s) => s.status === 'active');
+      const recent = sorted.filter((s) => s.status === 'recent');
+      const rest = sorted.filter((s) => s.status === 'idle');
+      const groups: [string, SessionSummary[]][] = [];
+      if (running.length > 0) {
+        groups.push([ko ? `실행 중 (${running.length})` : `Running Now (${running.length})`, running]);
+      }
+      if (recent.length > 0) {
+        groups.push([ko ? '최근 활동 (<30분)' : 'Active Recently', recent]);
+      }
+      if (rest.length > 0) {
+        groups.push([ko ? '소진 우선순위순' : 'By Burn Priority', rest]);
+      }
+      return groups;
+    }
+
     const map = new Map<string, SessionSummary[]>();
     for (const s of filtered) {
       const bucket = groupBucket(s.updated_at, ko);
@@ -201,7 +267,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
       map.set(bucket, arr);
     }
     return Array.from(map.entries());
-  }, [filtered, ko]);
+  }, [filtered, ko, sortMode, providerPriorityScore]);
 
   const counts = useMemo(
     () => ({
@@ -229,6 +295,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
         let capTok = 0;
         let totalAvail = 0;
         let banked = 0;
+        let minSession5h: number | null = null;
         for (const a of list) {
           if (a.token_estimate.remaining_weekly_tokens != null && a.token_estimate.weekly_capacity_tokens > 0) {
             remTok += a.token_estimate.remaining_weekly_tokens;
@@ -236,6 +303,16 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
           }
           totalAvail += a.token_estimate.total_available_tokens ?? 0;
           banked += a.banked_resets.length;
+          const s5 = a.windows.find(
+            (w) =>
+              w.window_seconds === 18000 ||
+              w.label.toLowerCase().includes('5h') ||
+              w.label.toLowerCase().includes('session'),
+          );
+          if (s5?.remaining_percent != null) {
+            const val = Math.round(s5.remaining_percent);
+            minSession5h = minSession5h === null ? val : Math.min(minSession5h, val);
+          }
         }
         const pct =
           capTok > 0
@@ -244,7 +321,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 const p = list[0].windows[0]?.remaining_percent;
                 return p != null ? Math.round(p) : null;
               })();
-        return { prov, meta: providerMeta(prov), pct, totalAvail, banked };
+        return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [accounts]);
@@ -254,31 +331,69 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     prompt?: string,
     appOverride?: string,
   ) => {
+    const trimmedPrompt = prompt?.trim() || '';
+    // Instant 0ms optimistic render in the open thread so the user sees their message immediately
+    if (trimmedPrompt && selectedSummary && selectedSummary.provider === provider) {
+      setDraftPrompt('');
+      setDetail((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          messages: [
+            ...prev.messages,
+            {
+              role: 'user',
+              text: trimmedPrompt,
+              timestamp: new Date().toISOString(),
+              model: null,
+            },
+          ],
+        };
+      });
+      requestAnimationFrame(() => scrollToBottom(true));
+    }
+
     setLaunching(true);
     try {
       const res = await api.openNativeApp({
         provider,
-        prompt: prompt?.trim() || undefined,
+        prompt: trimmedPrompt || undefined,
         app_override: appOverride,
         auto_paste: true,
+        auto_send: autoSend,
       });
       if (res.copied_prompt) {
-        setDraftPrompt('');
-        if (res.auto_pasted) {
+        if (res.auto_sent) {
           onToast(
             ko
-              ? `${res.app_opened}에 자동 붙여넣기 완료 · Enter만 눌러 전송하세요`
+              ? `${res.app_opened}에 바로 전송했습니다.`
+              : `Sent straight to ${res.app_opened}.`,
+          );
+        } else if (res.auto_pasted) {
+          onToast(
+            ko
+              ? `${res.app_opened}에 자동 붙여넣기 완료 · Enter로 전송하세요`
               : `Auto-pasted into ${res.app_opened} — press Enter to send`,
           );
         } else {
           onToast(
             ko
-              ? `복사 완료 · 자동 붙여넣기는 상단 [설정]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
-              : res.paste_hint || `Prompt copied — enable Accessibility in Setup for auto-paste (⌘V now)`,
+              ? `복사 완료 · 자동 전송은 상단 [설정]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
+              : res.paste_hint || `Prompt copied — enable Accessibility in Setup for auto-send (⌘V now)`,
           );
           if (res.paste_hint?.toLowerCase().includes('accessibility')) {
             onOpenSetup();
           }
+        }
+        // Trigger fast follow-up refreshes so live response streams back in quickly
+        if (selectedSummary) {
+          const p = selectedSummary.provider;
+          const sid = selectedSummary.id;
+          setTimeout(() => {
+            loadSessions(false);
+            loadDetail(p, sid, false);
+          }, 1400);
+          setTimeout(() => loadDetail(p, sid, false), 3500);
         }
       } else {
         onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
@@ -388,9 +503,42 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 );
               })}
             </div>
+            {/* Sort Toggle (Priority default: Running Now first) */}
+            <div
+              className="grid grid-cols-2 gap-0.5 rounded-lg p-0.5 text-[11px]"
+              style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
+            >
+              {(
+                [
+                  { id: 'priority', label: ko ? '실행 중 · 우선순위' : 'Priority' },
+                  { id: 'recent', label: ko ? '최신순' : 'Recent' },
+                ] as const
+              ).map((m) => {
+                const active = sortMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSortMode(m.id)}
+                    className="rounded-md py-1 font-semibold transition cursor-pointer"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--surface)',
+                            color: 'var(--ink)',
+                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                          }
+                        : { color: 'var(--ink-muted)' }
+                    }
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Date-Grouped Chat List */}
+          {/* Grouped Chat List */}
           <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
             {loading ? (
               <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
@@ -401,57 +549,74 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 {ko ? '표시할 대화가 없습니다.' : 'No sessions found.'}
               </div>
             ) : (
-              groupedSessions.map(([bucket, items]) => (
-                <div key={bucket}>
-                  <div
-                    className="px-2.5 pb-1 text-[11px] font-semibold"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    {bucket}
-                  </div>
-                  <div className="space-y-0.5">
-                    {items.map((s) => {
-                      const key = `${s.provider}:${s.id}`;
-                      const isSelected = key === selectedKey;
-                      const meta = providerMeta(s.provider);
-                      return (
-                        <div
-                          key={key}
-                          onClick={() => setSelectedKey(key)}
-                          className="group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition"
-                          style={{
-                            backgroundColor: isSelected ? 'var(--surface-hover)' : 'transparent',
-                            color: 'var(--ink)',
-                          }}
-                        >
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' ? 'animate-pulse' : ''}`}
-                            style={{ backgroundColor: meta.dotColor }}
-                            title={meta.name}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[13px] leading-snug">
-                              {maskText(stripMarkdownPreview(s.title), `${meta.name} Session`)}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleOpenApp(s.provider);
+              groupedSessions.map(([bucket, items]) => {
+                const isRunningBucket = bucket.startsWith('Running') || bucket.startsWith('실행 중');
+                return (
+                  <div key={bucket}>
+                    <div
+                      className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold"
+                      style={{ color: isRunningBucket ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
+                    >
+                      {isRunningBucket && (
+                        <span
+                          className="h-1.5 w-1.5 animate-pulse rounded-full"
+                          style={{ backgroundColor: 'var(--ok-ink)' }}
+                        />
+                      )}
+                      <span>{bucket}</span>
+                    </div>
+                    <div className="space-y-0.5">
+                      {items.map((s) => {
+                        const key = `${s.provider}:${s.id}`;
+                        const isSelected = key === selectedKey;
+                        const meta = providerMeta(s.provider);
+                        return (
+                          <div
+                            key={key}
+                            onClick={() => setSelectedKey(key)}
+                            className="group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition"
+                            style={{
+                              backgroundColor: isSelected ? 'var(--surface-hover)' : 'transparent',
+                              color: 'var(--ink)',
                             }}
-                            title={`Open ${meta.name}`}
-                            className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
-                            style={{ color: 'var(--ink-muted)' }}
                           >
-                            <ArrowUpRight className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      );
-                    })}
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' ? 'animate-pulse' : ''}`}
+                              style={{ backgroundColor: meta.dotColor }}
+                              title={meta.name}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] leading-snug">
+                                {maskText(stripMarkdownPreview(s.title), `${meta.name} Session`)}
+                              </div>
+                            </div>
+                            {s.status === 'active' && (
+                              <span
+                                className="shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-semibold"
+                                style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                              >
+                                Live
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenApp(s.provider);
+                              }}
+                              title={`Open ${meta.name}`}
+                              className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
+                              style={{ color: 'var(--ink-muted)' }}
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -470,8 +635,20 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                         <span>{item.meta.name}</span>
                       </span>
                       <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
-                        {item.totalAvail > 0 ? `~${formatTokens(item.totalAvail)}` : ''}
-                        {item.pct !== null ? ` · ${item.pct}%` : ''}
+                        {item.minSession5h !== null && (
+                          <span
+                            className="mr-1 font-semibold"
+                            style={{
+                              color:
+                                item.minSession5h <= 20
+                                  ? 'var(--danger-ink)'
+                                  : 'var(--ink)',
+                            }}
+                          >
+                            5h {item.minSession5h}%
+                          </span>
+                        )}
+                        {item.pct !== null ? `Wk ${item.pct}%` : ''}
                         {item.banked > 0 ? ` · +${item.banked}BR` : ''}
                       </span>
                     </div>
@@ -581,33 +758,70 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
               {selectedProviderAccounts.length > 0 && (
                 <div className="hidden items-center gap-1.5 lg:flex">
                   {selectedProviderAccounts.slice(0, 2).map((acc) => {
+                    const s5 = acc.windows.find(
+                      (w) =>
+                        w.window_seconds === 18000 ||
+                        w.label.toLowerCase().includes('5h') ||
+                        w.label.toLowerCase().includes('session'),
+                    );
                     const wk =
                       acc.windows.find(
                         (w) =>
+                          w.window_seconds === 604800 ||
                           w.label.toLowerCase().includes('weekly') ||
                           w.label.toLowerCase().includes('7d'),
                       ) ?? acc.windows[0];
-                    const pct = wk?.remaining_percent != null ? Math.round(wk.remaining_percent) : null;
+                    const s5Pct = s5?.remaining_percent != null ? Math.round(s5.remaining_percent) : null;
+                    const wkPct = wk?.remaining_percent != null ? Math.round(wk.remaining_percent) : null;
+                    const tightestPct =
+                      s5Pct !== null && wkPct !== null
+                        ? Math.min(s5Pct, wkPct)
+                        : (s5Pct ?? wkPct);
                     return (
                       <div
                         key={acc.id}
                         className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px]"
                         style={{
                           backgroundColor: 'var(--surface-subtle)',
-                          borderColor: 'var(--border)',
+                          borderColor:
+                            s5Pct !== null && s5Pct <= 15 ? 'var(--danger-border)' : 'var(--border)',
                           color: 'var(--ink)',
                         }}
-                        title={`${acc.token_estimate.tier_label} · ${wk?.label ?? ''}`}
+                        title={`${acc.token_estimate.tier_label}${s5 ? ` · 5h ${s5Pct ?? '—'}% (${formatCountdown(s5.resets_at, lang)})` : ''}${wk ? ` · Wk ${wkPct ?? '—'}%` : ''}`}
                       >
                         <span
                           className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: quotaFillColor(pct) }}
+                          style={{ backgroundColor: quotaFillColor(tightestPct) }}
                         />
                         <span style={{ color: 'var(--ink-secondary)' }}>
                           {acc.token_estimate.tier_label.split('·')[0].trim()}
                         </span>
-                        {pct !== null && <span className="font-bold">{pct}%</span>}
-                        {acc.token_estimate.total_available_tokens != null && (
+                        {s5Pct !== null && (
+                          <span
+                            className="font-bold"
+                            style={{
+                              color:
+                                s5Pct <= 15
+                                  ? 'var(--danger-ink)'
+                                  : s5Pct <= 35
+                                    ? 'var(--warn-ink)'
+                                    : 'var(--ink)',
+                            }}
+                          >
+                            5h {s5Pct}%
+                            {s5?.resets_at && (
+                              <span className="ml-0.5 font-normal opacity-70">
+                                ({formatCountdown(s5.resets_at, lang)})
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        {wkPct !== null && (
+                          <span style={{ color: s5Pct !== null ? 'var(--ink-secondary)' : 'var(--ink)' }} className={s5Pct === null ? 'font-bold' : ''}>
+                            Wk {wkPct}%
+                          </span>
+                        )}
+                        {s5Pct === null && acc.token_estimate.total_available_tokens != null && (
                           <span style={{ color: 'var(--ink-muted)' }}>
                             ~{formatTokens(acc.token_estimate.total_available_tokens)}
                           </span>
@@ -870,14 +1084,33 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                   )}
                 </button>
               </div>
-              <p
-                className="mt-1.5 text-center text-[11px]"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                {ko
-                  ? `Enter로 ${selectedSummary.provider_name} 앱 자동 실행 + 자동 붙여넣기 (⌘V) · 확인 후 전송`
-                  : `Press Enter to open ${selectedSummary.provider_name} & auto-paste (⌘V) into the native input`}
-              </p>
+              <div className="mt-1.5 flex items-center justify-between px-2 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                <span>
+                  {autoSend
+                    ? ko
+                      ? `Enter 한 번으로 ${selectedSummary.provider_name}에 붙여넣기 + 즉시 전송`
+                      : `Press Enter once to paste & send directly in ${selectedSummary.provider_name}`
+                    : ko
+                      ? `Enter로 ${selectedSummary.provider_name}에 붙여넣기만 실행 (확인 후 직접 전송)`
+                      : `Press Enter to paste only in ${selectedSummary.provider_name} (review before sending)`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAutoSend((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer"
+                  style={
+                    autoSend
+                      ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)', borderColor: 'transparent' }
+                      : { backgroundColor: 'var(--surface)', color: 'var(--ink-muted)', borderColor: 'var(--border)' }
+                  }
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: autoSend ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
+                  />
+                  <span>{ko ? (autoSend ? '자동 전송 ON' : '붙여넣기만') : autoSend ? 'Auto-send ON' : 'Paste only'}</span>
+                </button>
+              </div>
             </form>
           </div>
         )}
