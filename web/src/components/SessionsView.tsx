@@ -55,15 +55,24 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sortMode, setSortMode] = useState<'priority' | 'recent'>('priority');
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(
+    () => localStorage.getItem('nocap-sessions-sidebar') !== '0',
+  );
+  const [sortMode, setSortMode] = useState<'priority' | 'recent'>(() =>
+    localStorage.getItem('nocap-sessions-sort') === 'recent' ? 'recent' : 'priority',
+  );
   const [autoSend, setAutoSend] = useState<boolean>(
     () => localStorage.getItem('nocap-auto-send') !== '0',
   );
-  const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>('all');
+  const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>(() => {
+    const saved = localStorage.getItem('nocap-sessions-provider');
+    return saved === 'codex' || saved === 'claude' || saved === 'antigravity' ? saved : 'all';
+  });
   const [query, setQuery] = useState('');
 
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(
+    () => localStorage.getItem('nocap-sessions-selected') || null,
+  );
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
@@ -130,6 +139,24 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   useEffect(() => {
     localStorage.setItem('nocap-auto-send', autoSend ? '1' : '0');
   }, [autoSend]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-sessions-sidebar', sidebarOpen ? '1' : '0');
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-sessions-sort', sortMode);
+  }, [sortMode]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-sessions-provider', providerFilter);
+  }, [providerFilter]);
+
+  useEffect(() => {
+    if (selectedKey) {
+      localStorage.setItem('nocap-sessions-selected', selectedKey);
+    }
+  }, [selectedKey]);
 
   // Provider burn-priority score map (highest enabled account score per provider)
   const providerPriorityScore = useMemo(() => {
@@ -436,9 +463,13 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
           ? ko
             ? `${res.app_opened}의 해당 대화로 바로 이동했습니다.`
             : `Opened exact thread in ${res.app_opened}.`
-          : ko
-            ? `${res.app_opened} 앱을 열었습니다.`
-            : `Opened ${res.app_opened}`,
+          : provider === 'antigravity'
+            ? ko
+              ? 'Antigravity 앱을 열었습니다. (외부 대화 딥링크 미지원 — 앱에서 대화를 선택해 주세요)'
+              : 'Focused Antigravity app (Antigravity has no external thread deep link yet).'
+            : ko
+              ? `${res.app_opened} 앱을 열었습니다.`
+              : `Opened ${res.app_opened}`,
       );
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to send prompt');
