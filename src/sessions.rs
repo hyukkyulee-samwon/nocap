@@ -68,6 +68,7 @@ pub struct SendSessionPromptReq {
     #[serde(default)]
     pub cwd: Option<String>,
     pub prompt: String,
+    #[allow(dead_code)]
     #[serde(default = "default_true")]
     pub auto_send: bool,
 }

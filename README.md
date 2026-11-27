@@ -88,7 +88,13 @@ Most AI quota trackers only show **remaining `%`** for one active login per tool
 </table>
 
 ### Unified Sessions Control Center (Direct Native Thread Resume)
-> Browse all local **OpenAI Codex**, **Claude Code**, and **Google Antigravity** sessions in a full-bleed ChatGPT-style 2-pane UI — sorted by **Running Now + Burn Priority** with live `5h` and `Weekly` quota pills right in the header and sidebar. Press **Enter once** on any Codex or Claude thread to resume that exact session UUID inside its original project directory via native CLI (`codex exec resume` / `claude --resume`), or hand off straight into Antigravity.
+> Browse all local **OpenAI Codex**, **Claude Code**, and **Google Antigravity** sessions in a full-bleed ChatGPT-style 2-pane UI — sorted by **Running Now + Burn Priority** with live `5h` and `Weekly` quota pills and clickable per-account details in the sidebar.
+
+| Provider | Open Exact Thread | Send Prompt from `nocap` |
+| :--- | :--- | :--- |
+| **OpenAI Codex** | Direct deep link (`codex://threads/<id>`) | **Direct Native CLI** (`codex exec resume`) in the exact thread & project `cwd` |
+| **Claude Code / Desktop** | Direct deep link (`claude://code/continue` / `claude://resume`) | **Direct Native CLI** (`claude --resume`) in the exact thread & project `cwd` |
+| **Google Antigravity** | Focuses Antigravity app *(no public thread deep-link URL yet)* | **Safe Copy Mode** — copies prompt & focuses app (never auto-pastes into the wrong chat to prevent context pollution) |
 
 <table>
   <tr>
