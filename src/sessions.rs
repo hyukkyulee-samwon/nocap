@@ -253,12 +253,31 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<INSTRUCTIONS>")
         || t.starts_with("<CONTEXT_SUMMARY>")
         || t.starts_with("<local-command-caveat>")
+        || t.starts_with("<local-command-stdout>")
         || t.starts_with("<command-name>")
+        || t.starts_with("<command-message>")
         || t.starts_with("<system-reminder>")
+        || t.starts_with("<task-notification>")
         || t.starts_with("<send_user_message_question_reply>")
         || t.starts_with("<codex_internal_context")
+        || t.starts_with("<external_codex_apps_open_page")
+        || t.starts_with("<recommended_plugins")
         || t.starts_with("Base directory for this skill:")
         || t.starts_with("The following is a <SYSTEM_MESSAGE>")
+}
+
+fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut s = input.to_owned();
+    while let Some(start) = s.find(open_prefix) {
+        if let Some(rel_end) = s[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            s.replace_range(start..end, " ");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s
 }
 
 fn strip_user_request_tags(raw: &str) -> String {
@@ -274,11 +293,33 @@ fn strip_user_request_tags(raw: &str) -> String {
     if let Some(idx) = s.find("<ADDITIONAL_METADATA>") {
         s = s[..idx].trim().to_owned();
     }
-    s
+    // Strip Codex / Claude injected XML blocks
+    s = strip_tag_block(
+        &s,
+        "<external_codex_apps_open_page",
+        "</external_codex_apps_open_page>",
+    );
+    s = strip_tag_block(&s, "<recommended_plugins", "</recommended_plugins>");
+    s = strip_tag_block(&s, "<system-reminder>", "</system-reminder>");
+    s = strip_tag_block(&s, "<command-message>", "</command-message>");
+    s = strip_tag_block(&s, "<command-name>", "</command-name>");
+    // Unwrap <pasted_content ...>...</pasted_content> keeping the real user text inside
+    while let Some(start) = s.find("<pasted_content") {
+        if let Some(gt) = s[start..].find('>') {
+            s.replace_range(start..start + gt + 1, "");
+        } else {
+            break;
+        }
+    }
+    s = s.replace("</pasted_content>", "");
+    s.trim().to_owned()
 }
 
 fn project_basename(cwd: Option<&str>) -> Option<String> {
     cwd.and_then(|c| {
+        if c.contains("/scratch-workspaces/") {
+            return Some("Claude Scratch".to_owned());
+        }
         Path::new(c)
             .file_name()
             .and_then(|n| n.to_str())
@@ -582,6 +623,70 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
 // 2. Claude Code (~/.claude/projects/<dir>/*.jsonl)
 // ============================================================
 
+#[derive(Debug, Clone)]
+struct ClaudeDesktopMeta {
+    desktop_session_id: String, // e.g. "local_048cfbc8-..."
+    title: Option<String>,
+}
+
+/// Fast read-only index of Claude Desktop's `claude-code-sessions/*/*/local_*.json`
+/// mapping `cliSessionId` -> (`local_<id>`, official clean title).
+fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
+    let mut map = HashMap::new();
+    let Some(home) = dirs::home_dir() else {
+        return map;
+    };
+    let root = home.join("Library/Application Support/Claude/claude-code-sessions");
+    let Ok(orgs) = fs::read_dir(&root) else {
+        return map;
+    };
+    for org in orgs.flatten() {
+        let Ok(spaces) = fs::read_dir(org.path()) else {
+            continue;
+        };
+        for space in spaces.flatten() {
+            let Ok(entries) = fs::read_dir(space.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !fname.starts_with("local_") || !fname.ends_with(".json") {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(obj) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(cli_id) = obj.get("cliSessionId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let desktop_id = obj
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| fname.trim_end_matches(".json").to_owned());
+                let title = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clean_snippet(s, 72));
+                map.insert(
+                    cli_id.to_owned(),
+                    ClaudeDesktopMeta {
+                        desktop_session_id: desktop_id,
+                        title,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
 fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -682,17 +787,20 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             .and_then(|n| n.to_str())
             .map(|s| s.trim_start_matches('-').to_owned())
     });
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
-        .or_else(|| project.clone())
-        .unwrap_or_else(|| "Claude Session".into());
-
     let updated_at = system_time_to_utc(mtime);
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_owned();
+
+    let desktop_title = load_claude_desktop_index()
+        .get(&id)
+        .and_then(|m| m.title.clone());
+    let title = desktop_title
+        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
+        .or_else(|| project.clone())
+        .unwrap_or_else(|| "Claude Session".into());
 
     let msg_count = messages.len();
     if detail_mode && messages.len() > 80 {
@@ -962,6 +1070,13 @@ fn build_session_deep_link(
     match provider {
         ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
         ProviderKind::Claude => {
+            // If this session already exists in Claude Desktop, jump straight to its `local_<id>` Code tab
+            if let Some(meta) = load_claude_desktop_index().get(rid) {
+                return Some((
+                    format!("claude://claude.ai/code/{}", meta.desktop_session_id),
+                    "Claude".into(),
+                ));
+            }
             let mut url = url::Url::parse("claude://resume").ok()?;
             {
                 let mut pairs = url.query_pairs_mut();
