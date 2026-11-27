@@ -340,13 +340,20 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     provider: ProviderKind,
     prompt?: string,
     appOverride?: string,
+    targetSession?: SessionSummary | null,
   ) => {
     const trimmedPrompt = prompt?.trim() || '';
+    const sessionCtx =
+      targetSession !== undefined
+        ? targetSession
+        : selectedSummary && selectedSummary.provider === provider
+          ? selectedSummary
+          : null;
     const isDirectThreadSend =
       Boolean(trimmedPrompt) &&
       !appOverride &&
-      selectedSummary != null &&
-      selectedSummary.provider === provider;
+      sessionCtx != null &&
+      sessionCtx.provider === provider;
 
     // Instant 0ms optimistic render in the open thread
     if (isDirectThreadSend && selectedSummary) {
@@ -419,10 +426,20 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
         provider,
         prompt: trimmedPrompt || undefined,
         app_override: appOverride,
+        resume_id: !appOverride ? sessionCtx?.resume_id : undefined,
+        cwd: !appOverride ? sessionCtx?.cwd : undefined,
         auto_paste: true,
         auto_send: autoSend,
       });
-      onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
+      onToast(
+        res.deep_linked
+          ? ko
+            ? `${res.app_opened}의 해당 대화로 바로 이동했습니다.`
+            : `Opened exact thread in ${res.app_opened}.`
+          : ko
+            ? `${res.app_opened} 앱을 열었습니다.`
+            : `Opened ${res.app_opened}`,
+      );
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to send prompt');
     } finally {
@@ -714,7 +731,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleOpenApp(s.provider);
+                                handleOpenApp(s.provider, undefined, undefined, s);
                               }}
                               title={`Open ${meta.name}`}
                               className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
@@ -973,7 +990,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
               <button
                 type="button"
                 disabled={launching}
-                onClick={() => handleOpenApp(selectedSummary.provider)}
+                onClick={() => handleOpenApp(selectedSummary.provider, undefined, undefined, selectedSummary)}
                 className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--surface-subtle)',
