@@ -89,3 +89,79 @@
   background: var(--border-strong);
   border-radius: 999px;
 }
+
+/* Native-grade Markdown prose inside ChatGPT-style Unified Sessions Reader */
+.md-prose {
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  word-break: break-word;
+}
+.md-prose > *:first-child {
+  margin-top: 0;
+}
+.md-prose > *:last-child {
+  margin-bottom: 0;
+}
+.md-prose p {
+  margin: 0.65rem 0;
+}
+.md-prose h1,
+.md-prose h2,
+.md-prose h3,
+.md-prose h4 {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  margin: 1.25rem 0 0.5rem;
+  line-height: 1.35;
+}
+.md-prose h1 { font-size: 18px; }
+.md-prose h2 { font-size: 16px; }
+.md-prose h3 { font-size: 15px; }
+.md-prose ul,
+.md-prose ol {
+  margin: 0.45rem 0;
+  padding-left: 1.25rem;
+}
+.md-prose ul {
+  list-style-type: disc;
+}
+.md-prose ol {
+  list-style-type: decimal;
+}
+.md-prose li {
+  margin: 0.2rem 0;
+}
+.md-prose li > p {
+  margin: 0.15rem 0;
+}
+.md-prose strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+.md-prose blockquote {
+  margin: 0.55rem 0;
+  padding: 0.2rem 0 0.2rem 0.75rem;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+.md-prose hr {
+  margin: 0.85rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.md-prose th,
+.md-prose td {
+  padding: 0.4rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.md-prose th {
+  font-weight: 600;
+  background-color: var(--surface);
+  color: var(--ink);
+}
+.md-prose tr:last-child td {
+  border-bottom: 0;
+}
