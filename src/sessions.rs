@@ -624,6 +624,57 @@ fn codex_session_id_from_path(path: &Path) -> String {
         .to_owned()
 }
 
+/// Fast read-only index of Codex Desktop's official thread titles (`threads.name`) from `~/.codex/state_5.sqlite`
+/// (cached for 15s so `/api/sessions` never spawns `sqlite3` repeatedly in a loop).
+fn load_codex_desktop_titles() -> HashMap<String, String> {
+    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, String>)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(60),
+            HashMap::new(),
+        ))
+    });
+    if let Ok(g) = lock.lock() {
+        if g.0.elapsed() < std::time::Duration::from_secs(15) && !g.1.is_empty() {
+            return g.1.clone();
+        }
+    }
+
+    let mut map = HashMap::new();
+    let Some(home) = dirs::home_dir() else {
+        return map;
+    };
+    let db = home.join(".codex/state_5.sqlite");
+    if !db.is_file() {
+        return map;
+    }
+    let out = std::process::Command::new("/usr/bin/sqlite3")
+        .args([
+            "-readonly",
+            "-separator",
+            "\t",
+            &db.display().to_string(),
+            "SELECT id, name FROM threads WHERE name IS NOT NULL AND length(trim(name)) > 0;",
+        ])
+        .output();
+    if let Ok(out) = out {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some((id, name)) = line.split_once('\t') {
+                    let clean = clean_snippet(name, 72);
+                    if !clean.is_empty() {
+                        map.insert(id.trim().to_owned(), clean);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = (std::time::Instant::now(), map.clone());
+    }
+    map
+}
+
 fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
     let mut cwd: Option<String> = None;
     let mut resume_id: Option<String> = None;
@@ -730,8 +781,11 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .map(|m| clean_snippet(&m.text, 160));
 
     let project = project_basename(cwd.as_deref());
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
+    let desktop_title = resume_id
+        .as_deref()
+        .and_then(|rid| load_codex_desktop_titles().get(rid).cloned());
+    let title = desktop_title
+        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Codex Session".into());
 
@@ -794,12 +848,28 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
 struct ClaudeDesktopMeta {
     desktop_session_id: String, // e.g. "local_048cfbc8-..."
     title: Option<String>,
+    is_archived: bool,
+    last_activity_at: i64,
 }
 
 /// Fast read-only index of Claude Desktop's `claude-code-sessions/*/*/local_*.json`
-/// mapping `cliSessionId` -> (`local_<id>`, official clean title).
+/// mapping `cliSessionId` -> (`local_<id>`, official clean title, archive state), cached for 10s.
 fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
-    let mut map = HashMap::new();
+    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, ClaudeDesktopMeta>)>> =
+        OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(60),
+            HashMap::new(),
+        ))
+    });
+    if let Ok(g) = lock.lock() {
+        if g.0.elapsed() < std::time::Duration::from_secs(10) && !g.1.is_empty() {
+            return g.1.clone();
+        }
+    }
+
+    let mut map: HashMap<String, ClaudeDesktopMeta> = HashMap::new();
     let Some(home) = dirs::home_dir() else {
         return map;
     };
@@ -841,15 +911,40 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| clean_snippet(s, 72));
-                map.insert(
-                    cli_id.to_owned(),
-                    ClaudeDesktopMeta {
-                        desktop_session_id: desktop_id,
-                        title,
-                    },
-                );
+                let is_archived = obj
+                    .get("isArchived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let last_activity_at = obj
+                    .get("lastActivityAt")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+
+                // Prefer non-archived & most recently active desktop entry when multiple exist
+                let replace = match map.get(cli_id) {
+                    None => true,
+                    Some(prev) => {
+                        (prev.is_archived && !is_archived)
+                            || (prev.is_archived == is_archived
+                                && last_activity_at >= prev.last_activity_at)
+                    }
+                };
+                if replace {
+                    map.insert(
+                        cli_id.to_owned(),
+                        ClaudeDesktopMeta {
+                            desktop_session_id: desktop_id,
+                            title,
+                            is_archived,
+                            last_activity_at,
+                        },
+                    );
+                }
             }
         }
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = (std::time::Instant::now(), map.clone());
     }
     map
 }
@@ -1236,13 +1331,15 @@ fn build_session_deep_link(
         ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
         ProviderKind::Claude => {
             // Verified empirically against Claude.app main.log:
-            // - Existing Claude Desktop session -> `claude://code/continue?session=local_<id>` sets focused session directly!
-            // - Pure CLI session -> `claude://resume?session=<cli_uuid>` imports & focuses it directly!
+            // - Non-archived Claude Desktop session -> `claude://code/continue?session=local_<id>` focuses it directly
+            // - Archived or pure CLI session -> `claude://resume?session=<cli_uuid>` imports/unarchives & focuses it directly
             if let Some(meta) = load_claude_desktop_index().get(rid) {
-                return Some((
-                    format!("claude://code/continue?session={}", meta.desktop_session_id),
-                    "Claude".into(),
-                ));
+                if !meta.is_archived {
+                    return Some((
+                        format!("claude://code/continue?session={}", meta.desktop_session_id),
+                        "Claude".into(),
+                    ));
+                }
             }
             let mut url = url::Url::parse("claude://resume").ok()?;
             {
@@ -1284,12 +1381,11 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             req.resume_id.as_deref(),
             req.cwd.as_deref(),
         ) {
-            // Target the active Codex/ChatGPT bundle explicitly if installed in /Applications so macOS never routes to a trashed app copy
+            // Use bundle ID (`-b com.openai.codex`) for Codex so macOS sends the proper `open-url` (GURL)
+            // AppleEvent to the active ChatGPT/Codex app (never a trashed app copy).
             let mut cmd = Command::new("/usr/bin/open");
-            if req.provider == ProviderKind::Codex
-                && Path::new("/Applications/ChatGPT.app").is_dir()
-            {
-                cmd.args(["-a", "/Applications/ChatGPT.app", &deep_url]);
+            if req.provider == ProviderKind::Codex {
+                cmd.args(["-b", "com.openai.codex", &deep_url]);
             } else {
                 cmd.arg(&deep_url);
             }

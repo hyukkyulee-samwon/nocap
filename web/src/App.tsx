@@ -15,7 +15,9 @@ import { SessionsView } from './components/SessionsView';
 import { SetupGuideModal } from './components/SetupGuideModal';
 
 export default function App() {
-  const [view, setView] = useState<'quotas' | 'sessions'>('quotas');
+  const [view, setView] = useState<'quotas' | 'sessions'>(() =>
+    localStorage.getItem('nocap-view') === 'sessions' ? 'sessions' : 'quotas',
+  );
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('nocap-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() =>
     localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en',
@@ -30,10 +32,17 @@ export default function App() {
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
 
-  const [filter, setFilter] = useState<'all' | ProviderKind>('all');
-  const [taskFilter, setTaskFilter] = useState<string>('all');
+  const [filter, setFilter] = useState<'all' | ProviderKind>(() => {
+    const saved = localStorage.getItem('nocap-quotas-filter');
+    return saved === 'codex' || saved === 'claude' || saved === 'antigravity' ? saved : 'all';
+  });
+  const [taskFilter, setTaskFilter] = useState<string>(
+    () => localStorage.getItem('nocap-quotas-task') || 'all',
+  );
   // Default to Burn Order so the 2x2 Bento Grid has zero dead whitespace and top priority is always top-left
-  const [groupByProvider, setGroupByProvider] = useState(false);
+  const [groupByProvider, setGroupByProvider] = useState<boolean>(
+    () => localStorage.getItem('nocap-quotas-group') === '1',
+  );
   const [addOpen, setAddOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
@@ -54,6 +63,22 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('nocap-privacy', privacy ? '1' : '0');
   }, [privacy]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-view', view);
+  }, [view]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-quotas-filter', filter);
+  }, [filter]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-quotas-task', taskFilter);
+  }, [taskFilter]);
+
+  useEffect(() => {
+    localStorage.setItem('nocap-quotas-group', groupByProvider ? '1' : '0');
+  }, [groupByProvider]);
 
   const showToast = (msg: string) => {
     setToast(msg);

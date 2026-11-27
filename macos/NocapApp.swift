@@ -675,7 +675,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let win = mainWindow {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            webView?.reload()
+            if webView?.url == nil, let url = URL(string: "http://127.0.0.1:4747") {
+                webView?.load(URLRequest(url: url))
+            }
             return
         }
 
