@@ -219,6 +219,7 @@ export interface OAuthSessionView {
 
 export interface SessionSummary {
   id: string;
+  resume_id: string | null;
   provider: ProviderKind;
   provider_name: string;
   title: string;
@@ -243,6 +244,16 @@ export interface SessionMessage {
 export interface SessionDetail {
   summary: SessionSummary;
   messages: SessionMessage[];
+  active_run: boolean;
+  last_run_error: string | null;
+}
+
+export interface SendSessionPromptResp {
+  ok: boolean;
+  mode: 'native_cli' | 'native_app';
+  target: string;
+  auto_sent: boolean;
+  hint: string | null;
 }
 
 export interface OpenNativeAppResp {

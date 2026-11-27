@@ -142,9 +142,18 @@ export function AdvisorHero({
           {/* Identity line */}
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className="h-2.5 w-2.5 shrink-0 rounded-full"
-              style={{ backgroundColor: topMeta.dotColor }}
-            />
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold"
+              style={{
+                backgroundColor: `${topMeta.dotColor}18`,
+                color: topMeta.dotColor,
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: topMeta.dotColor }}
+              />
+              {topMeta.name}
+            </span>
             <span className="text-lg font-bold tracking-tight">
               {maskIdentity(top.label, privacy)}
             </span>
@@ -248,9 +257,18 @@ export function AdvisorHero({
                     #{idx + 2}
                   </span>
                   <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: meta.dotColor }}
-                  />
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: `${meta.dotColor}18`,
+                      color: meta.dotColor,
+                    }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: meta.dotColor }}
+                    />
+                    {meta.name}
+                  </span>
                   <span className="truncate font-medium">
                     {maskIdentity(rec.label, privacy)}
                   </span>

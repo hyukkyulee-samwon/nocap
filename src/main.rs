@@ -146,7 +146,7 @@ async fn main() {
                 }
                 let persisted = st.store.snapshot().await;
                 let news_snap = st.news.read().await.clone();
-                let dash = advisor::build_dashboard(&persisted, news_snap);
+                let dash = advisor::build_dashboard(&persisted, news_snap, "en");
                 st.notifier.evaluate(&dash, &persisted.notifications).await;
             }
         });
@@ -180,6 +180,7 @@ async fn main() {
         .route("/sessions", get(get_sessions))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/sessions/open", post(post_open_native_app))
+        .route("/sessions/send", post(post_send_session_prompt))
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli));
@@ -219,10 +220,19 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "app": "nocap", "version": "1.0.0" }))
 }
 
-async fn get_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct LangQuery {
+    lang: Option<String>,
+}
+
+async fn get_dashboard(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
-    let dashboard = advisor::build_dashboard(&persisted, news_snap);
+    let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
     Json(dashboard)
 }
 
@@ -230,15 +240,17 @@ async fn get_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 struct CookQuery {
     task: Option<String>,
     full: Option<String>,
+    lang: Option<String>,
 }
 
 async fn get_cook_order(
     State(state): State<Arc<AppState>>,
     Query(q): Query<CookQuery>,
 ) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
-    let dashboard = advisor::build_dashboard(&persisted, news_snap);
+    let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
     let is_full = matches!(q.full.as_deref(), Some("1") | Some("true") | Some("yes"));
     if is_full {
         mcp::format_full_status_text(&dashboard)
@@ -247,26 +259,37 @@ async fn get_cook_order(
     }
 }
 
-async fn post_refresh_all(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn post_refresh_all(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
     refresh_all_accounts(&state).await;
     let latest_news = news::fetch_news(&state.http).await;
     *state.news.write().await = latest_news;
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
-    Json(advisor::build_dashboard(&persisted, news_snap))
+    Json(advisor::build_dashboard(&persisted, news_snap, lang))
 }
 
 #[derive(Deserialize, Default)]
 struct DiscoverReq {
     #[serde(default)]
     include_keychain: bool,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 async fn post_discover(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
     body: Option<Json<DiscoverReq>>,
 ) -> impl IntoResponse {
-    let include_keychain = body.map(|b| b.include_keychain).unwrap_or(true);
+    let (include_keychain, body_lang) = match body {
+        Some(Json(b)) => (b.include_keychain, b.lang),
+        None => (true, None),
+    };
+    let lang = body_lang.as_deref().or(q.lang.as_deref()).unwrap_or("en");
     let discovered = providers::discover_local_accounts(&state.http, include_keychain).await;
     let existing = state.store.snapshot().await;
     let mut added = 0usize;
@@ -296,7 +319,7 @@ async fn post_discover(
     Json(serde_json::json!({
         "added": added,
         "updated": updated,
-        "dashboard": advisor::build_dashboard(&persisted, news_snap),
+        "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
     }))
 }
 
@@ -499,7 +522,9 @@ async fn delete_account(
 async fn post_refresh_one(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
     let snap = state.store.snapshot().await;
     let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -508,7 +533,7 @@ async fn post_refresh_one(
     let _ = state.store.upsert_account(acc).await;
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
-    Json(advisor::build_dashboard(&persisted, news_snap)).into_response()
+    Json(advisor::build_dashboard(&persisted, news_snap, lang)).into_response()
 }
 
 async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -754,6 +779,19 @@ async fn get_session_detail(
 
 async fn post_open_native_app(Json(req): Json<sessions::OpenNativeAppReq>) -> impl IntoResponse {
     match sessions::open_native_app(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_send_session_prompt(
+    Json(req): Json<sessions::SendSessionPromptReq>,
+) -> impl IntoResponse {
+    match sessions::send_prompt_to_session(req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

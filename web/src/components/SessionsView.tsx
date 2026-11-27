@@ -332,13 +332,22 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
     appOverride?: string,
   ) => {
     const trimmedPrompt = prompt?.trim() || '';
-    // Instant 0ms optimistic render in the open thread so the user sees their message immediately
-    if (trimmedPrompt && selectedSummary && selectedSummary.provider === provider) {
+    const isDirectThreadSend =
+      Boolean(trimmedPrompt) &&
+      !appOverride &&
+      selectedSummary != null &&
+      selectedSummary.provider === provider;
+
+    // Instant 0ms optimistic render in the open thread
+    if (isDirectThreadSend && selectedSummary) {
       setDraftPrompt('');
       setDetail((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
+          active_run:
+            provider === 'codex' || provider === 'claude' ? true : prev.active_run,
+          last_run_error: null,
           messages: [
             ...prev.messages,
             {
@@ -355,6 +364,47 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
 
     setLaunching(true);
     try {
+      if (isDirectThreadSend && selectedSummary) {
+        const res = await api.sendSessionPrompt({
+          provider,
+          session_id: selectedSummary.id,
+          resume_id: selectedSummary.resume_id,
+          cwd: selectedSummary.cwd,
+          prompt: trimmedPrompt,
+          auto_send: autoSend,
+        });
+        if (res.mode === 'native_cli') {
+          onToast(
+            ko
+              ? `${res.target} 해당 세션(${selectedSummary.project || '원본 프로젝트'})으로 직접 실행 중...`
+              : `Resumed exact ${res.target} thread${selectedSummary.project ? ` (${selectedSummary.project})` : ''}...`,
+          );
+        } else if (res.auto_sent) {
+          onToast(
+            ko
+              ? `${res.target}에 바로 전송했습니다.`
+              : `Sent straight to ${res.target}.`,
+          );
+        } else {
+          onToast(
+            ko
+              ? `복사 완료 · 자동 전송은 상단 [설정 안내]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
+              : res.hint || `Prompt copied — press ⌘V in ${res.target}`,
+          );
+          if (res.hint?.toLowerCase().includes('accessibility')) {
+            onOpenSetup();
+          }
+        }
+        const p = selectedSummary.provider;
+        const sid = selectedSummary.id;
+        setTimeout(() => {
+          loadSessions(false);
+          loadDetail(p, sid, false);
+        }, 1200);
+        setTimeout(() => loadDetail(p, sid, false), 3000);
+        return;
+      }
+
       const res = await api.openNativeApp({
         provider,
         prompt: trimmedPrompt || undefined,
@@ -362,44 +412,9 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
         auto_paste: true,
         auto_send: autoSend,
       });
-      if (res.copied_prompt) {
-        if (res.auto_sent) {
-          onToast(
-            ko
-              ? `${res.app_opened}에 바로 전송했습니다.`
-              : `Sent straight to ${res.app_opened}.`,
-          );
-        } else if (res.auto_pasted) {
-          onToast(
-            ko
-              ? `${res.app_opened}에 자동 붙여넣기 완료 · Enter로 전송하세요`
-              : `Auto-pasted into ${res.app_opened} — press Enter to send`,
-          );
-        } else {
-          onToast(
-            ko
-              ? `복사 완료 · 자동 전송은 상단 [설정]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
-              : res.paste_hint || `Prompt copied — enable Accessibility in Setup for auto-send (⌘V now)`,
-          );
-          if (res.paste_hint?.toLowerCase().includes('accessibility')) {
-            onOpenSetup();
-          }
-        }
-        // Trigger fast follow-up refreshes so live response streams back in quickly
-        if (selectedSummary) {
-          const p = selectedSummary.provider;
-          const sid = selectedSummary.id;
-          setTimeout(() => {
-            loadSessions(false);
-            loadDetail(p, sid, false);
-          }, 1400);
-          setTimeout(() => loadDetail(p, sid, false), 3500);
-        }
-      } else {
-        onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
-      }
+      onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Failed to open app');
+      onToast(e instanceof Error ? e.message : 'Failed to send prompt');
     } finally {
       setLaunching(false);
     }
@@ -1007,6 +1022,40 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                     </div>
                   );
                 })}
+
+                {detail.active_run && (
+                  <div
+                    className="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <span
+                      className="h-2 w-2 animate-pulse rounded-full"
+                      style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
+                    />
+                    <span>
+                      {ko
+                        ? `네이티브 ${selectedSummary.provider_name}에서 실행 중... (자동 동기화)`
+                        : `Cooking in native ${selectedSummary.provider_name}... (live sync)`}
+                    </span>
+                  </div>
+                )}
+
+                {detail.last_run_error && (
+                  <div
+                    className="rounded-xl border px-3.5 py-2 text-xs"
+                    style={{
+                      backgroundColor: 'var(--danger-bg)',
+                      borderColor: 'var(--danger-border)',
+                      color: 'var(--danger-ink)',
+                    }}
+                  >
+                    {detail.last_run_error}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1086,13 +1135,17 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
               </div>
               <div className="mt-1.5 flex items-center justify-between px-2 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                 <span>
-                  {autoSend
+                  {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
                     ? ko
-                      ? `Enter 한 번으로 ${selectedSummary.provider_name}에 붙여넣기 + 즉시 전송`
-                      : `Press Enter once to paste & send directly in ${selectedSummary.provider_name}`
-                    : ko
-                      ? `Enter로 ${selectedSummary.provider_name}에 붙여넣기만 실행 (확인 후 직접 전송)`
-                      : `Press Enter to paste only in ${selectedSummary.provider_name} (review before sending)`}
+                      ? `네이티브 ${selectedSummary.provider_name} CLI로 이 대화·프로젝트(${selectedSummary.project || '원본'})에 직접 전송됩니다`
+                      : `Resumes this exact ${selectedSummary.provider_name} thread & project (${selectedSummary.project || 'original'}) directly via native CLI`
+                    : autoSend
+                      ? ko
+                        ? `Enter 한 번으로 ${selectedSummary.provider_name}에 붙여넣기 + 즉시 전송`
+                        : `Press Enter once to paste & send directly in ${selectedSummary.provider_name}`
+                      : ko
+                        ? `Enter로 ${selectedSummary.provider_name}에 붙여넣기만 실행 (확인 후 직접 전송)`
+                        : `Press Enter to paste only in ${selectedSummary.provider_name} (review before sending)`}
                 </span>
                 <button
                   type="button"

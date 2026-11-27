@@ -54,33 +54,40 @@ export function AccountCard({
         {/* Row 1: Identity & Actions */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               {rank !== undefined && (
                 <span
-                  className="font-mono-num text-[11px] font-semibold"
+                  className="font-mono-num text-[11px] font-bold"
                   style={{ color: 'var(--ink-muted)' }}
                 >
                   #{rank}
                 </span>
               )}
               <span
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: meta.dotColor }}
-              />
-              <h3 className="truncate text-sm font-semibold tracking-tight">
-                {maskIdentity(account.label, privacy)}
-              </h3>
-            </div>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                style={{
+                  backgroundColor: `${meta.dotColor}18`,
+                  color: meta.dotColor,
+                }}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: meta.dotColor }}
+                />
+                {meta.name}
+              </span>
               <span
                 className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-semibold"
                 style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink)' }}
               >
                 {account.token_estimate.tier_label}
               </span>
-              <span className="truncate" style={{ color: 'var(--ink-muted)' }}>
-                {account.native_app_note}
-              </span>
+            </div>
+            <h3 className="mt-1.5 truncate text-sm font-semibold tracking-tight">
+              {maskIdentity(account.label, privacy)}
+            </h3>
+            <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+              {account.native_app_note}
             </div>
           </div>
 
@@ -233,8 +240,8 @@ export function AccountCard({
                     </span>
                     <div className="flex items-baseline gap-2 font-mono-num">
                       {w.resets_at && (
-                        <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                          {formatCountdown(w.resets_at, lang)}
+                        <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                          {formatCountdown(w.resets_at, lang)} · {formatShortDate(w.resets_at, lang)}
                         </span>
                       )}
                       <span className="w-9 text-right text-xs font-bold">
@@ -290,7 +297,7 @@ export function AccountCard({
                   style={{ color: earliestUrgent ? 'var(--danger-ink)' : 'var(--ink-secondary)' }}
                 >
                   {earliestReset?.expires_at
-                    ? `${lang === 'ko' ? '최단' : 'Next'} ${formatCountdown(earliestReset.expires_at, lang)}`
+                    ? `${lang === 'ko' ? '최단' : 'Next'} ${formatCountdown(earliestReset.expires_at, lang)} (${formatShortDate(earliestReset.expires_at, lang)})`
                     : lang === 'ko'
                       ? '만료 미지정'
                       : 'No expiry'}
