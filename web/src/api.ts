@@ -10,6 +10,7 @@ import type {
   ProviderKind,
   SessionDetail,
   SessionSummary,
+  SetupStatus,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -128,4 +129,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getSetupStatus: () => request<SetupStatus>('/api/setup/status'),
+  openMacSettings: (pane: 'accessibility' | 'notifications') =>
+    request<{ ok: boolean }>('/api/setup/open-settings', {
+      method: 'POST',
+      body: JSON.stringify({ pane }),
+    }),
+  installCliAndSkills: () =>
+    request<{ ok: boolean; cli_path: string; skills_installed: string[]; status: SetupStatus }>(
+      '/api/setup/install-cli',
+      { method: 'POST' },
+    ),
 };

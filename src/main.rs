@@ -6,6 +6,7 @@ mod notifier;
 mod oauth;
 mod providers;
 mod sessions;
+mod setup;
 mod store;
 
 use axum::{
@@ -178,7 +179,10 @@ async fn main() {
         .route("/oauth/google/callback", get(get_google_callback))
         .route("/sessions", get(get_sessions))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
-        .route("/sessions/open", post(post_open_native_app));
+        .route("/sessions/open", post(post_open_native_app))
+        .route("/setup/status", get(get_setup_status))
+        .route("/setup/open-settings", post(post_open_settings))
+        .route("/setup/install-cli", post(post_install_cli));
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = Router::new()
@@ -753,6 +757,42 @@ async fn post_open_native_app(Json(req): Json<sessions::OpenNativeAppReq>) -> im
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_setup_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let persisted = state.store.snapshot().await;
+    Json(setup::build_setup_status(&persisted))
+}
+
+async fn post_open_settings(Json(req): Json<setup::OpenSettingsReq>) -> impl IntoResponse {
+    match setup::open_macos_settings(&req.pane).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_install_cli(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match setup::install_cli_and_skills() {
+        Ok((cli_path, skills_installed)) => {
+            let persisted = state.store.snapshot().await;
+            Json(serde_json::json!({
+                "ok": true,
+                "cli_path": cli_path,
+                "skills_installed": skills_installed,
+                "status": setup::build_setup_status(&persisted),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),

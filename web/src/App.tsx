@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Sun } from 'lucide-react';
+import { Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { DashboardResponse, ProviderKind, PublicAccount } from './types';
+import type { DashboardResponse, ProviderKind, PublicAccount, SetupStatus } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
@@ -12,6 +12,7 @@ import { AddAccountModal } from './components/AddAccountModal';
 import { EditAccountModal } from './components/EditAccountModal';
 import { LogoMark } from './components/Logo';
 import { SessionsView } from './components/SessionsView';
+import { SetupGuideModal } from './components/SetupGuideModal';
 
 export default function App() {
   const [view, setView] = useState<'quotas' | 'sessions'>('quotas');
@@ -34,6 +35,8 @@ export default function App() {
   // Default to Burn Order so the 2x2 Bento Grid has zero dead whitespace and top priority is always top-left
   const [groupByProvider, setGroupByProvider] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -70,6 +73,16 @@ export default function App() {
 
   useEffect(() => {
     loadDashboard();
+    api
+      .getSetupStatus()
+      .then((s) => {
+        setSetupStatus(s);
+        // Friendly macOS first-run onboarding: auto-open once if setup steps remain
+        if (!localStorage.getItem('nocap-onboarding-done') && s.ready_count < s.total_steps) {
+          setSetupOpen(true);
+        }
+      })
+      .catch(() => {});
     const interval = setInterval(loadDashboard, 30000);
     return () => clearInterval(interval);
   }, [loadDashboard]);
@@ -239,6 +252,26 @@ export default function App() {
 
           <div className="flex items-center gap-1.5">
             <button
+              onClick={() => setSetupOpen(true)}
+              title={lang === 'ko' ? 'macOS 권한 및 초기 설정' : 'macOS Setup & Permissions'}
+              className="relative inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--border)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">{lang === 'ko' ? '설정 안내' : 'Setup'}</span>
+              {setupStatus && setupStatus.ready_count < setupStatus.total_steps && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: 'var(--warn-ink)' }}
+                />
+              )}
+            </button>
+
+            <button
               onClick={handleDiscover}
               disabled={discovering}
               title={t.discover}
@@ -352,7 +385,13 @@ export default function App() {
 
       {/* Main Workspace */}
       {view === 'sessions' ? (
-        <SessionsView lang={lang} privacy={privacy} onToast={showToast} />
+        <SessionsView
+          lang={lang}
+          privacy={privacy}
+          accounts={data?.accounts ?? []}
+          onOpenSetup={() => setSetupOpen(true)}
+          onToast={showToast}
+        />
       ) : (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading || !data ? (
@@ -569,6 +608,19 @@ export default function App() {
           loadDashboard();
           showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
         }}
+      />
+
+      <SetupGuideModal
+        open={setupOpen}
+        lang={lang}
+        onClose={() => {
+          localStorage.setItem('nocap-onboarding-done', '1');
+          setSetupOpen(false);
+        }}
+        onDiscover={handleDiscover}
+        onOpenAddAccount={() => setAddOpen(true)}
+        onStatusUpdated={setSetupStatus}
+        onToast={showToast}
       />
     </div>
   );
