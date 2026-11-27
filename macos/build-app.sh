@@ -53,6 +53,8 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>nocap uses Apple Events to focus AI desktop apps and paste drafted prompts when you press Enter in Unified Sessions.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -62,6 +64,17 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# Sign with a stable local Apple Development identity if available so macOS Accessibility
+# trust persists across rebuilds; fall back to ad-hoc signing otherwise.
+SIGN_ID="${NOCAP_CODESIGN_ID:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}')"
+fi
+if [ -n "$SIGN_ID" ]; then
+  echo "Signing nocap.app with stable identity $SIGN_ID..."
+  codesign --force --deep --sign "$SIGN_ID" "$APP" || codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+else
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+fi
 
 echo "Done! Built: $APP"
