@@ -252,3 +252,15 @@ export interface OpenNativeAppResp {
   auto_pasted: boolean;
   paste_hint: string | null;
 }
+
+export interface SetupStatus {
+  is_macos: boolean;
+  accessibility_granted: boolean;
+  accounts_count: number;
+  cli_installed: boolean;
+  cli_path: string | null;
+  skills_installed: string[];
+  notifications_enabled: boolean;
+  ready_count: number;
+  total_steps: number;
+}

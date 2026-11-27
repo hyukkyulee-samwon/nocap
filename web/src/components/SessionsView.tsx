@@ -12,13 +12,15 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { ProviderKind, SessionDetail, SessionSummary } from '../types';
-import { formatShortDate, providerMeta } from '../utils';
+import type { ProviderKind, PublicAccount, SessionDetail, SessionSummary } from '../types';
+import { formatShortDate, formatTokens, providerMeta, quotaFillColor } from '../utils';
 import { MarkdownContent } from './MarkdownContent';
 
 interface Props {
   lang: Lang;
   privacy: boolean;
+  accounts: PublicAccount[];
+  onOpenSetup: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -44,7 +46,7 @@ function groupBucket(iso: string, ko: boolean): string {
   return ko ? '이전' : 'Earlier';
 }
 
-export function SessionsView({ lang, privacy, onToast }: Props) {
+export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: Props) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -211,6 +213,42 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
     [sessions],
   );
 
+  // Provider-level live quota pills for the thread header & sidebar strip
+  const selectedProviderAccounts = useMemo(() => {
+    if (!selectedSummary) return [];
+    return accounts.filter((a) => a.enabled && a.provider === selectedSummary.provider);
+  }, [accounts, selectedSummary]);
+
+  const providerQuotaSummary = useMemo(() => {
+    const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
+    return providers
+      .map((prov) => {
+        const list = accounts.filter((a) => a.enabled && a.provider === prov);
+        if (list.length === 0) return null;
+        let remTok = 0;
+        let capTok = 0;
+        let totalAvail = 0;
+        let banked = 0;
+        for (const a of list) {
+          if (a.token_estimate.remaining_weekly_tokens != null && a.token_estimate.weekly_capacity_tokens > 0) {
+            remTok += a.token_estimate.remaining_weekly_tokens;
+            capTok += a.token_estimate.weekly_capacity_tokens;
+          }
+          totalAvail += a.token_estimate.total_available_tokens ?? 0;
+          banked += a.banked_resets.length;
+        }
+        const pct =
+          capTok > 0
+            ? Math.round((remTok / capTok) * 100)
+            : (() => {
+                const p = list[0].windows[0]?.remaining_percent;
+                return p != null ? Math.round(p) : null;
+              })();
+        return { prov, meta: providerMeta(prov), pct, totalAvail, banked };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [accounts]);
+
   const handleOpenApp = async (
     provider: ProviderKind,
     prompt?: string,
@@ -235,9 +273,12 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
         } else {
           onToast(
             ko
-              ? `복사 완료 (자동 붙여넣기: 시스템 설정 → 개인정보 보호 → 손쉬운 사용에서 nocap 허용 필요)`
-              : res.paste_hint || `Prompt copied — press ⌘V in ${res.app_opened}`,
+              ? `복사 완료 · 자동 붙여넣기는 상단 [설정]에서 손쉬운 사용 권한을 켜주세요 (지금은 ⌘V)`
+              : res.paste_hint || `Prompt copied — enable Accessibility in Setup for auto-paste (⌘V now)`,
           );
+          if (res.paste_hint?.toLowerCase().includes('accessibility')) {
+            onOpenSetup();
+          }
         }
       } else {
         onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
@@ -414,37 +455,71 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
             )}
           </div>
 
-          {/* Compact Bottom Native App Dock */}
-          <div
-            className="grid grid-cols-2 gap-1.5 border-t p-2.5"
-            style={{ borderColor: 'var(--border)' }}
-          >
-            {(
-              [
-                { provider: 'antigravity' as const, label: 'Antigravity', app: 'Antigravity', dot: '#2563eb' },
-                { provider: 'claude' as const, label: 'Claude', app: 'Claude', dot: '#d97706' },
-                { provider: 'codex' as const, label: 'ChatGPT', app: 'ChatGPT', dot: '#10b981' },
-                { provider: 'codex' as const, label: 'Terminal', app: 'Terminal', dot: '#71717a' },
-              ] as const
-            ).map((btn) => (
-              <button
-                key={btn.label}
-                type="button"
-                onClick={() => handleOpenApp(btn.provider, undefined, btn.app)}
-                className="inline-flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--surface)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--ink-secondary)',
-                }}
-              >
-                <span className="inline-flex items-center gap-1.5 truncate">
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: btn.dot }} />
-                  <span className="truncate">{btn.label}</span>
-                </span>
-                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
-              </button>
-            ))}
+          {/* Live Quota Mini-Strip + Compact Bottom Native App Dock */}
+          <div className="border-t p-2.5 space-y-2" style={{ borderColor: 'var(--border)' }}>
+            {providerQuotaSummary.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border p-2.5" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+                {providerQuotaSummary.map((item) => (
+                  <div key={item.prov} className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: item.meta.dotColor }}
+                        />
+                        <span>{item.meta.name}</span>
+                      </span>
+                      <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
+                        {item.totalAvail > 0 ? `~${formatTokens(item.totalAvail)}` : ''}
+                        {item.pct !== null ? ` · ${item.pct}%` : ''}
+                        {item.banked > 0 ? ` · +${item.banked}BR` : ''}
+                      </span>
+                    </div>
+                    <div
+                      className="h-1 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: 'var(--surface-subtle)' }}
+                    >
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${item.pct ?? 0}%`,
+                          backgroundColor: quotaFillColor(item.pct),
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { provider: 'antigravity' as const, label: 'Antigravity', app: 'Antigravity', dot: '#2563eb' },
+                  { provider: 'claude' as const, label: 'Claude', app: 'Claude', dot: '#d97706' },
+                  { provider: 'codex' as const, label: 'ChatGPT', app: 'ChatGPT', dot: '#10b981' },
+                  { provider: 'codex' as const, label: 'Terminal', app: 'Terminal', dot: '#71717a' },
+                ] as const
+              ).map((btn) => (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onClick={() => handleOpenApp(btn.provider, undefined, btn.app)}
+                  className="inline-flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--ink-secondary)',
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: btn.dot }} />
+                    <span className="truncate">{btn.label}</span>
+                  </span>
+                  <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
+                </button>
+              ))}
+            </div>
           </div>
         </aside>
       )}
@@ -501,13 +576,62 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
           </div>
 
           {selectedSummary && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <span
-                className="hidden font-mono-num text-[11px] sm:inline"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                {formatShortDate(selectedSummary.updated_at, lang, true)}
-              </span>
+            <div className="flex shrink-0 items-center gap-2">
+              {/* Live Token / Quota Pills for this provider right in the spacious header */}
+              {selectedProviderAccounts.length > 0 && (
+                <div className="hidden items-center gap-1.5 lg:flex">
+                  {selectedProviderAccounts.slice(0, 2).map((acc) => {
+                    const wk =
+                      acc.windows.find(
+                        (w) =>
+                          w.label.toLowerCase().includes('weekly') ||
+                          w.label.toLowerCase().includes('7d'),
+                      ) ?? acc.windows[0];
+                    const pct = wk?.remaining_percent != null ? Math.round(wk.remaining_percent) : null;
+                    return (
+                      <div
+                        key={acc.id}
+                        className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--surface-subtle)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink)',
+                        }}
+                        title={`${acc.token_estimate.tier_label} · ${wk?.label ?? ''}`}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: quotaFillColor(pct) }}
+                        />
+                        <span style={{ color: 'var(--ink-secondary)' }}>
+                          {acc.token_estimate.tier_label.split('·')[0].trim()}
+                        </span>
+                        {pct !== null && <span className="font-bold">{pct}%</span>}
+                        {acc.token_estimate.total_available_tokens != null && (
+                          <span style={{ color: 'var(--ink-muted)' }}>
+                            ~{formatTokens(acc.token_estimate.total_available_tokens)}
+                          </span>
+                        )}
+                        {acc.banked_resets.length > 0 && (
+                          <span
+                            className="font-semibold"
+                            style={{
+                              color:
+                                acc.earliest_banked_expiry_hours != null &&
+                                acc.earliest_banked_expiry_hours <= 120
+                                  ? 'var(--danger-ink)'
+                                  : 'var(--ink-secondary)',
+                            }}
+                          >
+                            +{acc.banked_resets.length}BR
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => {

@@ -180,6 +180,7 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<command-name>")
         || t.starts_with("<system-reminder>")
         || t.starts_with("<send_user_message_question_reply>")
+        || t.starts_with("<codex_internal_context")
         || t.starts_with("Base directory for this skill:")
         || t.starts_with("The following is a <SYSTEM_MESSAGE>")
 }
@@ -254,6 +255,38 @@ fn extract_content_text(val: &Value, is_user: bool) -> Option<String> {
 // 1. OpenAI Codex (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
 // ============================================================
 
+/// Fast 1-line peek to exclude Codex internal subagent worker rollouts (thread_source == "subagent")
+fn is_codex_subagent_file(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+        return false;
+    }
+    let Ok(obj) = serde_json::from_str::<Value>(&first_line) else {
+        return false;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        return false;
+    }
+    let Some(payload) = obj.get("payload") else {
+        return false;
+    };
+    if payload.get("thread_source").and_then(|v| v.as_str()) == Some("subagent") {
+        return true;
+    }
+    if payload
+        .get("source")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.contains_key("subagent"))
+    {
+        return true;
+    }
+    false
+}
+
 fn collect_codex_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -262,8 +295,18 @@ fn collect_codex_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let mut files = Vec::new();
     collect_jsonl_recursive(&root, 4, &mut files);
     files.sort_by(|a, b| b.1.cmp(&a.1));
-    files.truncate(limit);
-    files
+
+    let mut user_threads = Vec::new();
+    for (path, mtime) in files {
+        if is_codex_subagent_file(&path) {
+            continue;
+        }
+        user_threads.push((path, mtime));
+        if user_threads.len() >= limit {
+            break;
+        }
+    }
+    user_threads
 }
 
 fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
@@ -373,7 +416,9 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         },
     );
 
-    if messages.is_empty() && cwd.is_none() {
+    // Skip sessions with zero real human prompts
+    let has_user = messages.iter().any(|m| m.role == "user");
+    if messages.is_empty() || !has_user {
         return None;
     }
 
@@ -510,7 +555,9 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         },
     );
 
-    if messages.is_empty() {
+    // Skip subagent-only brains that have zero real human prompts
+    let has_user = messages.iter().any(|m| m.role == "user");
+    if messages.is_empty() || !has_user {
         return None;
     }
 
@@ -655,7 +702,9 @@ fn parse_antigravity_file(
         },
     );
 
-    if messages.is_empty() {
+    // Skip subagent-only brains that have zero real human prompts
+    let has_user = messages.iter().any(|m| m.role == "user");
+    if messages.is_empty() || !has_user {
         return None;
     }
 
@@ -778,7 +827,10 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
     let mut copied_prompt = false;
 
     if let Some(prompt) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Explicit UTF-8 locale prevents pbcopy from mangling Korean/Unicode when launched from macOS .app
         let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("pbcopy failed: {e}"))?;
@@ -802,8 +854,17 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
 
             if copied_prompt && req.auto_paste {
                 let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
+                // Use physical `key code 9` (V) instead of `keystroke "v"` so Cmd+V works
+                // reliably even when a Korean / Japanese / non-Latin IME is active!
                 let script = format!(
-                    "tell application \"{escaped_app}\" to activate\ndelay 0.28\ntell application \"System Events\" to keystroke \"v\" using command down"
+                    concat!(
+                        "tell application \"{}\" to activate\n",
+                        "delay 0.45\n",
+                        "tell application \"System Events\"\n",
+                        "  key code 9 using command down\n",
+                        "end tell"
+                    ),
+                    escaped_app
                 );
                 match Command::new("/usr/bin/osascript")
                     .args(["-e", &script])
@@ -815,9 +876,12 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                     }
                     Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                        if stderr.contains("not allowed") || stderr.contains("1002") || stderr.contains("assistive") {
+                        if stderr.contains("not allowed")
+                            || stderr.contains("1002")
+                            || stderr.contains("assistive")
+                        {
                             paste_hint = Some(
-                                "macOS Accessibility permission needed for auto-paste (System Settings → Privacy & Security → Accessibility → enable nocap). Prompt is copied — press ⌘V.".into(),
+                                "Accessibility permission required for auto-paste. Open Setup → Accessibility to enable nocap, or press ⌘V now.".into(),
                             );
                         } else {
                             paste_hint = Some("Prompt copied — press ⌘V to paste.".into());

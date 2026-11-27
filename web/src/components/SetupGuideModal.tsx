@@ -1,0 +1,522 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Bell,
+  CheckCircle2,
+  ExternalLink,
+  Keyboard,
+  RefreshCw,
+  ShieldCheck,
+  Terminal,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import type { Lang } from '../i18n';
+import type { SetupStatus } from '../types';
+import { LogoMark } from './Logo';
+
+interface Props {
+  open: boolean;
+  lang: Lang;
+  onClose: () => void;
+  onDiscover: () => Promise<void>;
+  onOpenAddAccount: () => void;
+  onStatusUpdated: (s: SetupStatus) => void;
+  onToast: (msg: string) => void;
+}
+
+export function SetupGuideModal({
+  open,
+  lang,
+  onClose,
+  onDiscover,
+  onOpenAddAccount,
+  onStatusUpdated,
+  onToast,
+}: Props) {
+  const ko = lang === 'ko';
+  const [status, setStatus] = useState<SetupStatus | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [installingCli, setInstallingCli] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+
+  const checkStatus = useCallback(async () => {
+    setChecking(true);
+    try {
+      const s = await api.getSetupStatus();
+      setStatus(s);
+      onStatusUpdated(s);
+    } catch {
+      // ignore
+    } finally {
+      setChecking(false);
+    }
+  }, [onStatusUpdated]);
+
+  useEffect(() => {
+    if (!open) return;
+    checkStatus();
+    // Auto-recheck when user comes back from macOS System Settings
+    const onFocus = () => checkStatus();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [open, checkStatus]);
+
+  if (!open) return null;
+
+  const handleOpenSettings = async (pane: 'accessibility' | 'notifications') => {
+    try {
+      await api.openMacSettings(pane);
+    } catch {
+      onToast(ko ? '시스템 설정을 열지 못했습니다.' : 'Failed to open System Settings');
+    }
+  };
+
+  const handleInstallCli = async () => {
+    setInstallingCli(true);
+    try {
+      const res = await api.installCliAndSkills();
+      setStatus(res.status);
+      onStatusUpdated(res.status);
+      onToast(
+        ko
+          ? `nocap CLI 및 채팅 Skill 설치 완료 (${res.skills_installed.join(', ') || 'CLI'})`
+          : `Installed nocap CLI & Skills (${res.skills_installed.join(', ') || 'CLI'})`,
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Install failed');
+    } finally {
+      setInstallingCli(false);
+    }
+  };
+
+  const handleDiscoverClick = async () => {
+    setDiscovering(true);
+    try {
+      await onDiscover();
+      await checkStatus();
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleTestAlert = async () => {
+    try {
+      await api.testNotification();
+      onToast(ko ? '테스트 알림을 보냈습니다.' : 'Sent a macOS test notification.');
+    } catch {
+      onToast(ko ? '알림 전송 실패' : 'Notification failed');
+    }
+  };
+
+  const allReady = status && status.ready_count === status.total_steps;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
+      <div
+        className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border shadow-2xl"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        {/* Header */}
+        <div
+          className="flex items-start justify-between gap-3 px-6 py-5"
+          style={{ borderBottom: '1px solid var(--border)' }}
+        >
+          <div className="flex items-center gap-3">
+            <LogoMark size={34} className="shrink-0" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-bold tracking-tight">
+                  {ko ? 'macOS 초기 설정 & 권한 안내' : 'macOS Setup & Permissions'}
+                </h2>
+                {status && (
+                  <span
+                    className="rounded-full px-2 py-0.5 font-mono-num text-[10px] font-semibold"
+                    style={
+                      allReady
+                        ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+                        : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
+                    }
+                  >
+                    {allReady
+                      ? ko
+                        ? '모두 준비됨'
+                        : 'All Ready'
+                      : `${status.ready_count}/${status.total_steps}`}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs" style={{ color: 'var(--ink-secondary)' }}>
+                {ko
+                  ? '자동 붙여넣기·로컬 계정 감지·채팅 내 CLI까지 1분 안에 끝내는 체크리스트입니다.'
+                  : 'Quick 1-minute checklist to unlock auto-paste, local discovery, and in-chat CLI.'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 transition hover:opacity-70 cursor-pointer"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Checklist Body */}
+        <div className="space-y-3 p-6">
+          {/* Step 1: Accessibility Permission (Auto-Paste into Native Apps) */}
+          <div
+            className="rounded-xl border p-4"
+            style={{
+              borderColor: status?.accessibility_granted ? 'var(--border)' : 'var(--warn-border)',
+              backgroundColor: status?.accessibility_granted
+                ? 'var(--surface-subtle)'
+                : 'var(--warn-bg)',
+            }}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div
+                  className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                  style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+                >
+                  <Keyboard className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold">
+                      {ko
+                        ? '1. 손쉬운 사용 권한 (자동 붙여넣기 ⌘V)'
+                        : '1. Accessibility Permission (Auto-Paste ⌘V)'}
+                    </span>
+                    <StatusPill
+                      ok={Boolean(status?.accessibility_granted)}
+                      okLabel={ko ? '허용됨' : 'Granted'}
+                      todoLabel={ko ? '설정 필요' : 'Action needed'}
+                    />
+                  </div>
+                  <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                    {ko
+                      ? 'Sessions에서 Enter를 누르면 Claude · ChatGPT · Antigravity 입력창에 프롬프트를 자동 붙여넣기(⌘V)할 때 필요합니다.'
+                      : 'Lets nocap auto-paste (⌘V) drafted prompts straight into Claude, ChatGPT, or Antigravity when you press Enter.'}
+                  </p>
+                  {!status?.accessibility_granted && (
+                    <ol
+                      className="mt-2 list-decimal space-y-0.5 pl-4 text-[11px]"
+                      style={{ color: 'var(--ink-secondary)' }}
+                    >
+                      <li>
+                        {ko
+                          ? '아래 [손쉬운 사용 열기] 클릭 → 시스템 설정이 바로 열립니다.'
+                          : 'Click Open Accessibility below to jump directly to System Settings.'}
+                      </li>
+                      <li>
+                        {ko
+                          ? '목록에서 nocap (또는 + 버튼으로 nocap.app 추가) 스위치를 ON으로 켜세요.'
+                          : 'Toggle nocap ON (or click + and add nocap.app if it is not listed yet).'}
+                      </li>
+                      <li>
+                        {ko
+                          ? '이 창으로 돌아오면 자동으로 상태가 갱신됩니다.'
+                          : 'Return to this window — status updates automatically.'}
+                      </li>
+                    </ol>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2 pl-11">
+              <button
+                type="button"
+                onClick={() => handleOpenSettings('accessibility')}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--btn-primary-bg)',
+                  color: 'var(--btn-primary-ink)',
+                }}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {ko ? '손쉬운 사용 열기' : 'Open Accessibility'}
+              </button>
+              <button
+                type="button"
+                onClick={checkStatus}
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <RefreshCw className={`h-3 w-3 ${checking ? 'animate-spin' : ''}`} />
+                {ko ? '다시 확인' : 'Re-check'}
+              </button>
+            </div>
+          </div>
+
+          {/* Step 2: Connected Accounts + Keychain Guidance */}
+          <div
+            className="rounded-xl border p-4"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+              >
+                <UserPlus className="h-4 w-4" />
+              </div>
+              <div className="flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold">
+                    {ko ? '2. AI 계정 연결 & 키체인 허용' : '2. Connect AI Accounts & Keychain'}
+                  </span>
+                  <StatusPill
+                    ok={(status?.accounts_count ?? 0) > 0}
+                    okLabel={ko ? `${status?.accounts_count ?? 0}개 연결됨` : `${status?.accounts_count ?? 0} connected`}
+                    todoLabel={ko ? '계정 없음' : 'Not connected'}
+                  />
+                </div>
+                <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko
+                    ? '로컬 감지 시 macOS 키체인 팝업이 뜨면 "항상 허용"을 한 번만 눌러주세요. 추가 멀티 계정은 Firefox/Chrome OAuth로 연결합니다.'
+                    : 'Click "Always Allow" once if macOS asks for Keychain access during local scan. Add extra accounts via isolated browser OAuth.'}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={discovering}
+                    onClick={handleDiscoverClick}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    {discovering
+                      ? ko
+                        ? '감지 중...'
+                        : 'Scanning...'
+                      : ko
+                        ? '로컬 계정 자동 감지'
+                        : 'Discover Local Logins'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAddAccount();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    {ko ? 'OAuth 멀티계정 추가' : 'Add OAuth Account'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Step 3: In-Chat CLI + Agent Skill */}
+          <div
+            className="rounded-xl border p-4"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+              >
+                <Terminal className="h-4 w-4" />
+              </div>
+              <div className="flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold">
+                    {ko ? '3. 채팅 안 바로 실행 (nocap CLI + Skill)' : '3. In-Chat CLI & Agent Skill'}
+                  </span>
+                  <StatusPill
+                    ok={Boolean(status?.cli_installed && (status?.skills_installed.length ?? 0) > 0)}
+                    okLabel={
+                      status?.skills_installed.length
+                        ? status.skills_installed.join(' · ')
+                        : ko
+                          ? '설치됨'
+                          : 'Installed'
+                    }
+                    todoLabel={ko ? '미설치' : 'Not installed'}
+                  />
+                </div>
+                <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko
+                    ? 'Claude Code · Codex · Antigravity 채팅창에서 "뭐부터 쓸까?"만 쳐도 즉시 잔여량과 만료 임박 리셋권을 알려줍니다.'
+                    : 'Ask "what should I cook?" inside Claude Code, Codex, or Antigravity chat with zero MCP token overhead.'}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={installingCli}
+                    onClick={handleInstallCli}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    {installingCli
+                      ? ko
+                        ? '설치 중...'
+                        : 'Installing...'
+                      : status?.cli_installed
+                        ? ko
+                          ? 'CLI + Skill 다시 동기화'
+                          : 'Re-sync CLI & Skills'
+                        : ko
+                          ? '원클릭 CLI + Skill 설치'
+                          : '1-Click Install CLI & Skills'}
+                  </button>
+                  {status?.cli_path && (
+                    <span className="font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                      {status.cli_path}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Step 4: macOS Notifications */}
+          <div
+            className="rounded-xl border p-4"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+              >
+                <Bell className="h-4 w-4" />
+              </div>
+              <div className="flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold">
+                    {ko ? '4. 만료 임박 macOS 알림' : '4. macOS Expiry & Reset Alerts'}
+                  </span>
+                  <StatusPill
+                    ok={Boolean(status?.notifications_enabled)}
+                    okLabel={ko ? '켜짐' : 'Enabled'}
+                    todoLabel={ko ? '꺼짐' : 'Muted'}
+                  />
+                </div>
+                <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko
+                    ? 'Banked Reset 24시간 내 만료, 재결제 D-3, 5시간 한도 복구 시 macOS 배너로 알려드립니다.'
+                    : 'Notifies you on <24h Banked Reset expiry, D-3 renewals, and 5h window recovery.'}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleTestAlert}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    {ko ? '테스트 알림 보내기' : 'Send Test Alert'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenSettings('notifications')}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    {ko ? '알림 설정 열기' : 'Notification Settings'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Privacy Assurance Strip */}
+          <div
+            className="flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-[11px]"
+            style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-muted)' }}
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>
+              {ko
+                ? '100% 로컬 전용 — 자격 증명과 대화 기록은 외부 서버로 전송되지 않습니다.'
+                : '100% local-first — credentials and session logs never leave your Mac.'}
+            </span>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div
+          className="flex items-center justify-between px-6 py-4"
+          style={{ borderTop: '1px solid var(--border)' }}
+        >
+          <button
+            type="button"
+            onClick={checkStatus}
+            className="inline-flex items-center gap-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+            style={{ color: 'var(--ink-secondary)' }}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
+            {ko ? '전체 상태 다시 확인' : 'Re-check All'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg px-4 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--btn-primary-bg)',
+              color: 'var(--btn-primary-ink)',
+            }}
+          >
+            {ko ? '완료' : 'Done'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StatusPill({
+  ok,
+  okLabel,
+  todoLabel,
+}: {
+  ok: boolean;
+  okLabel: string;
+  todoLabel: string;
+}) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+      style={
+        ok
+          ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+          : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
+      }
+    >
+      {ok && <CheckCircle2 className="h-3 w-3" />}
+      <span>{ok ? okLabel : todoLabel}</span>
+    </span>
+  );
+}
