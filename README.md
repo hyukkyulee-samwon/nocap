@@ -12,13 +12,13 @@
 [![RAM](https://img.shields.io/badge/Backend%20RAM-~13%20MB-16a34a?style=flat-square)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-*Keep using every model in its **native app** (Antigravity for Gemini/Neon, Codex CLI/App for OpenAI Codex, Claude Code for Claude) — no proxy lock-in, no Electron bloat, **no cap**.*
+*Track real token capacity & expiring Banked Resets across **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** — and continue any native session in one keystroke. No proxy lock-in, no Electron bloat, **no cap**.*
 
 <br />
 
 <img src="docs/assets/promo.gif" alt="nocap Live Demo" width="900" />
 
-<sub>Full-resolution demo: <a href="docs/assets/promo.mp4">promo.mp4 (1280×800 H.264)</a> · Light &amp; Dark Mode · 1-Click Privacy Mode · EN / KO Toggle</sub>
+<sub>Full-resolution demo: <a href="docs/assets/promo.mp4">promo.mp4 (1280×800 H.264)</a> · Light &amp; Dark Mode · 1-Click Privacy Mode · Full EN / KO Localization</sub>
 
 </div>
 
@@ -38,17 +38,18 @@ Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AG
 
 The best quota advisor is the one **you never have to switch windows to check**. Following the lightweight **CLI + thin Skill** pattern (zero permanent MCP schema bloat, works across **Claude Code**, **OpenAI Codex**, **Antigravity**, and **Cursor** with no restart), you can just ask right inside chat:
 
-> *"What should I cook right now?"* / *"Which account has resets expiring soonest?"*
+> *"What should I cook right now?"* / *"Which account has resets expiring soonest?"* / *"어느 계정부터 쓸까?"*
 
 | Command / Tool | What It Does |
 | :--- | :--- |
 | `nocap cook [--task coding]` | Instant ranked **#1–#3 Cook Order**, native app to open, remaining tokens/value, and soonest **Banked Reset expiry in your local timezone**. |
 | `nocap status` | Full multi-account quota snapshot, all Banked Reset local-timezone expiry dates, 14-day deadlines, and live `codex-reset.com` 24h/48h reset odds. |
 | `nocap refresh` | Force-syncs live quotas from every connected provider and prints the fresh Cook Order. |
+| `nocap skill` | Prints the bundled `SKILL.md` for quick installation into any agent. |
 | `nocap --mcp` *(optional)* | Built-in zero-dependency stdio MCP server (`nocap_cook_order`, `nocap_status`, `nocap_refresh`) for MCP-only clients like Claude Desktop. |
 
 ```bash
-# Symlink the CLI + copy the thin bootstrap Skill
+# Symlink the CLI + copy the thin bootstrap Skill (or use the in-app Setup Guide 1-click button)
 ln -sf ~/apps/nocap/target/release/nocap /opt/homebrew/bin/nocap
 mkdir -p ~/.claude/skills/nocap && cp ~/apps/nocap/skills/nocap/SKILL.md ~/.claude/skills/nocap/
 nocap cook
@@ -62,58 +63,58 @@ Most AI quota trackers only show **remaining `%`** for one active login per tool
 
 - **58% left on a $500 Pro Max plan** is worth far more real tokens than **82% left on a $200 Pro plan**.
 - **Expiring Banked Resets** represent entire full weekly refreshes that silently evaporate if you don't burn your current window first.
-- **Forcing every model through a unified proxy** throws away each native harness's strengths.
+- **Forcing every model through a unified proxy** throws away each native harness's strengths — and hopping across 3 apps to find which thread is running burns your focus.
 
-`nocap` is a **local-first decision engine & command center** (~13 MB Rust binary + native macOS Menu Bar app) that calculates **real estimated remaining tokens, dollar value at risk, 7-day burn pace, and a ranked #1–#3 Burn Priority**.
+`nocap` is a **local-first quota advisor & Unified Sessions control center** (~13 MB Rust binary + native macOS Menu Bar app) that calculates **real estimated remaining tokens, dollar value at risk, exact local reset dates, and a ranked #1–#3 Burn Priority**, while letting you inspect and continue threads across Codex, Claude Code, and Antigravity from one place.
 
 ---
 
 ## Visual Tour
 
-### Light & Dark Mode (Full Overview)
-> Unified KPI strip (Total Available Tokens incl. Banked Resets), #1–#3 Burn Priority Advisor, 14-day Expiry/Reset/Renewal Timeline, 7-day Burn Pace Sparklines, and 3-Company Reset Radar.
+### Single-Glance Bento Dashboard (Light & Dark)
+> Explicit colored provider badges (`● Codex`, `● Claude`, `● Antigravity`), exact local reset date/time on every quota bar (`4d 20h · Dec 2, 13:43`), local-timezone 14-day deadlines (`GMT+9`, `PST`, etc.), 7-day burn sparklines, and live 3-company Reset Radar.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/01-dashboard-light-en.png" alt="Dashboard Light Mode" />
-      <p align="center"><sub><b>Light Mode (EN)</b> — Expanded Banked Resets &amp; 7d Burn Pace Sparklines</sub></p>
+      <img src="docs/assets/01-dashboard-light-en.png" alt="Bento Dashboard Light Mode" />
+      <p align="center"><sub><b>Light Mode</b> — Cook-First Hero, App Badges, Exact Reset Dates &amp; Local TZ Deadlines</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/assets/02-dashboard-dark-en.png" alt="Dashboard Dark Mode" />
-      <p align="center"><sub><b>Dark Mode (EN)</b> — True neutral monochrome zinc palette</sub></p>
+      <img src="docs/assets/02-dashboard-dark-en.png" alt="Bento Dashboard Dark Mode" />
+      <p align="center"><sub><b>Dark Mode</b> — True neutral monochrome zinc palette</sub></p>
     </td>
   </tr>
 </table>
 
-### Priority-Sorted View & Task-Fit Recommendations
-> Sort all connected accounts by live **Burn Priority score**, or filter the advisor by what you're about to cook (`Coding`, `Agent`, `Refactoring`, `Reasoning`, `Writing`).
+### Unified Sessions Control Center (Direct Native Thread Resume)
+> Browse all local **OpenAI Codex**, **Claude Code**, and **Google Antigravity** sessions in a full-bleed ChatGPT-style 2-pane UI — sorted by **Running Now + Burn Priority** with live `5h` and `Weekly` quota pills right in the header and sidebar. Press **Enter once** on any Codex or Claude thread to resume that exact session UUID inside its original project directory via native CLI (`codex exec resume` / `claude --resume`), or hand off straight into Antigravity.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/03-priority-dark-en.png" alt="Priority-Sorted Dark View" />
-      <p align="center"><sub><b>Cook Order (By Priority)</b> — Ranked across all providers by expiry &amp; value at risk</sub></p>
+      <img src="docs/assets/07-sessions-light-en.png" alt="Unified Sessions Light Mode" />
+      <p align="center"><sub><b>Sessions (Light, Privacy Mode)</b> — Running Now pinned top + live 5h &amp; Weekly limits</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/assets/04-task-filter.png" alt="Task-Fit Filter" />
-      <p align="center"><sub><b>Task-Fit Filter</b> — Instant re-ranking for Reasoning / Agent / Coding</sub></p>
+      <img src="docs/assets/08-sessions-dark-en.png" alt="Unified Sessions Dark Mode" />
+      <p align="center"><sub><b>Sessions (Dark, Privacy Mode)</b> — Direct Codex / Claude CLI thread resume &amp; 2.5s live sync</sub></p>
     </td>
   </tr>
 </table>
 
-### Same-Service Multi-Account OAuth & Tier / Billing Settings
-> Connect 2nd/3rd accounts from **Firefox**, **Chrome**, or copy the OAuth link without overwriting your native CLI logins. Customize plan tiers (`$20 / $100 / $200 / $250 / $500`), renewal dates, and manual Banked Resets.
+### Guided macOS Setup, Multi-Account OAuth & Tier Settings
+> 1-minute macOS Setup & Permissions checklist with live Accessibility (`AXIsProcessTrusted`) status and 1-click CLI + Skill sync. Connect 2nd/3rd accounts from **Firefox**, **Chrome**, or copy the OAuth link without overwriting native CLI logins.
 
 <table>
   <tr>
+    <td width="50%">
+      <img src="docs/assets/09-setup-modal.png" alt="macOS Setup and Permissions Modal" />
+      <p align="center"><sub><b>macOS Setup &amp; Permissions</b> — Accessibility, Keychain, 1-click CLI + Skill &amp; Alerts</sub></p>
+    </td>
     <td width="50%">
       <img src="docs/assets/05-oauth-modal.png" alt="Multi-Account OAuth Modal" />
       <p align="center"><sub><b>Multi-Account OAuth</b> — Direct Firefox / Chrome / Copy-Link launch</sub></p>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/06-settings-modal.png" alt="Account Settings Modal" />
-      <p align="center"><sub><b>Tier &amp; Renewal Settings</b> — Price presets, task tags, API + manual Banked Resets</sub></p>
     </td>
   </tr>
 </table>
@@ -124,13 +125,14 @@ Most AI quota trackers only show **remaining `%`** for one active login per tool
 
 | Feature | Details |
 | :--- | :--- |
-| **Same-Service Multi-Account** | Track multiple accounts for **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** side-by-side via read-only local discovery or isolated browser OAuth. |
+| **Same-Service Multi-Account** | Track multiple accounts for **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** side-by-side via read-only local discovery or isolated browser OAuth, each clearly labeled with colored provider app pills. |
 | **Real Token & Dollar Calibration** | Auto-detects `Pro Max ($500)`, `Pro ($200)`, `Max 5x ($100)`, `Max 20x ($200)`, `AI Pro ($20)` and self-calibrates Codex weekly capacity from actual `wham/profiles/me` daily token history. |
-| **Banked Reset Expiry Math** | Fetches Codex Banked Resets (`wham/rate-limit-reset-credits`) with individual `expires_at` timestamps, adds them to total available tokens/value, and flags 7-day expiring value-at-risk. |
-| **14-Day Timeline & 7-Day Sparkline** | Chronological 14-day strip of Banked Reset expiries, weekly resets, and billing renewals + 7-day daily usage sparkline (`On-track` / `Projected waste` / `May deplete early`). |
+| **Banked Reset Expiry Math** | Fetches Codex Banked Resets (`wham/rate-limit-reset-credits`) with individual `expires_at` timestamps in your local timezone, adds them to total available tokens/value, and flags 7-day expiring value-at-risk. |
+| **Unified Sessions Control Center** | Read-only streaming parser across `~/.codex/sessions`, `~/.claude/projects`, and `~/.gemini/antigravity/brain` (filtering internal subagent rollouts). Shows live `5h` + `Weekly` limits, **Running Now + Burn Priority** sorting, GFM Markdown, `⌘K`/`⌘\` shortcuts, and **Direct CLI Resume** (`codex exec resume` / `claude --resume`) into the exact thread & project folder with 2.5s live sync. |
+| **14-Day Deadlines & 7-Day Sparkline** | Chronological 14-day timeline of Banked Reset expiries, weekly resets, and billing renewals in your local timezone + exact reset dates on every account card + 7-day burn pace sparkline. |
 | **3-Company Live Reset Radar** | Live [codex-reset.com](https://codex-reset.com) 24h/48h probability forecast & Tibo feed, community signals (`r/google_antigravity`, `r/ClaudeAI`), and 1-click official X watchlist (`@thsottiaux`, `@embirico`, `@ClaudeDevs`, `@bcherny`, `@_mohansolo`, `@OfficialLoganK`). |
-| **Native macOS Menu Bar + App** | Self-contained `nocap.app` (SwiftUI Menu Bar popover + `WKWebView` window) bundling the Rust server — **~13 MB backend RAM**, zero Electron. |
-| **macOS Notifications & Privacy** | Optional native alerts for `<24h` Banked Reset expiry, `D-3` billing renewal, 5h recovery, and high global reset probability, plus 1-click email masking for screenshots. |
+| **Native macOS Menu Bar + App** | Self-contained `nocap.app` (SwiftUI Menu Bar showing clean capacity-weighted remaining `%`, per-account progress bars in the popover, and native `WKWebView` window) bundling the Rust server — **~13 MB backend RAM**, zero Electron. |
+| **Full EN / KO Localization & Privacy** | Instant `EN / KO` switch covering both UI and backend Burn Priority recommendations/timeline, optional native macOS notifications, and 1-click Privacy Mode masking emails, prompts, and responses for safe screenshots. |
 
 ---
 
@@ -149,7 +151,7 @@ cd web && bun install && cd ..
 ./macos/build-app.sh
 open nocap.app
 ```
-Drag `nocap.app` into `/Applications` to run it anytime — it automatically starts the bundled Rust backend on `127.0.0.1:4747` and lives cleanly in your macOS menu bar.
+Drag `nocap.app` into `/Applications` to run it anytime — it automatically starts the bundled Rust backend on `127.0.0.1:4747` and shows your overall remaining quota `%` cleanly in your macOS menu bar.
 
 ### Option 2: Local Web Server Only
 ```bash
@@ -164,23 +166,28 @@ cd web && bun install && cd ..
 
 ```text
 ├── AGENTS.md                   # Runbook for AI agents to install & connect accounts automatically
+├── skills/nocap/SKILL.md       # Thin agent skill for Claude Code, Codex, Antigravity & Cursor
 ├── src/                        # Rust (Axum) backend (~13 MB RSS)
-│   ├── main.rs                 # Loopback HTTP API (127.0.0.1:4747) & static UI server
-│   ├── advisor.rs              # Value-weighted Burn Priority engine, 14d timeline & burn pace
+│   ├── main.rs                 # Loopback HTTP API (127.0.0.1:4747), CLI subcommands & static UI
+│   ├── advisor.rs              # Value-weighted Burn Priority engine (EN/KO), 14d timeline & burn pace
+│   ├── sessions.rs             # Read-only Codex/Claude/Antigravity session scanner & native CLI resume
+│   ├── setup.rs                # macOS Accessibility check, CLI/Skill installer & System Settings links
+│   ├── mcp.rs                  # Zero-dependency stdio MCP server & `nocap` CLI subcommands
 │   ├── oauth.rs                # Multi-account OAuth flows (Codex, Antigravity, Claude)
 │   ├── news.rs                 # codex-reset.com API + Reddit community reset signals
 │   ├── notifier.rs             # macOS native notification engine with cooldown dedup
 │   ├── store.rs                # Local 0600 JSON vault (~/Library/Application Support/nocap/)
 │   └── providers/              # Codex (usage + reset-credits + profiles), Claude, Antigravity
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4
-├── macos/                      # Native SwiftUI Menu Bar popover + WKWebView window wrapper
+├── macos/                      # Native SwiftUI Menu Bar popover + WKWebView window (NocapApp.swift)
 └── docs/assets/                # Retina screenshots & H.264 / GIF promo demo
 ```
 
 ## Security & Privacy
 
-- **100% Local:** Credentials, quotas, and billing metadata never leave your machine (stored in `~/Library/Application Support/nocap/store.json` with `0600` permissions).
-- **Read-Only Discovery:** Local CLI/app detection never modifies or rotates your native app credentials.
+- **100% Local:** Credentials, quotas, billing metadata, and local session logs never leave your machine (`~/Library/Application Support/nocap/store.json` with `0600` permissions).
+- **Read-Only Discovery & Session Parsing:** Local CLI/app detection never modifies or rotates your native app credentials, and session reading is strictly read-only.
+- **Official Native CLIs Only:** Resuming a Codex or Claude thread from Unified Sessions invokes your locally installed `codex` / `claude` CLI directly inside that session's original working directory.
 - **Loopback Only:** Binds strictly to `127.0.0.1:4747`.
 
 ## Attribution
