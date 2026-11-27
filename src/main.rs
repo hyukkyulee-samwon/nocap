@@ -188,7 +188,8 @@ async fn main() {
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli))
-        .route("/setup/autostart", post(post_set_launch_at_login));
+        .route("/setup/autostart", post(post_set_launch_at_login))
+        .route("/setup/app-ax", post(post_parent_app_ax));
 
     let web_dist = resolve_web_dist();
     let mut app = Router::new()
@@ -905,4 +906,9 @@ async fn post_set_launch_at_login(
         )
             .into_response(),
     }
+}
+
+async fn post_parent_app_ax(Json(req): Json<setup::ParentAxReq>) -> impl IntoResponse {
+    setup::set_parent_app_accessibility(req.trusted);
+    Json(serde_json::json!({ "ok": true, "trusted": req.trusted }))
 }
