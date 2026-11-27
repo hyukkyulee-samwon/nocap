@@ -22,15 +22,23 @@ fn fmt_local_time(dt: DateTime<Utc>) -> String {
     local.format("%b %d, %H:%M %Z").to_string()
 }
 
-fn fmt_countdown(dt: DateTime<Utc>) -> String {
+fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
     let mins = (dt - Utc::now()).num_minutes();
     if mins <= 0 {
-        return "resetting".into();
+        return if ko { "초기화 중".into() } else { "resetting".into() };
     }
     let days = mins / 1440;
     let hours = (mins % 1440) / 60;
     let rem_mins = mins % 60;
-    if days > 0 {
+    if ko {
+        if days > 0 {
+            format!("{days}일 {hours}시간")
+        } else if hours > 0 {
+            format!("{hours}시간 {rem_mins}분")
+        } else {
+            format!("{rem_mins}분")
+        }
+    } else if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
         format!("{hours}h {rem_mins}m")
@@ -39,7 +47,8 @@ fn fmt_countdown(dt: DateTime<Utc>) -> String {
     }
 }
 
-pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>) -> String {
+pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
     let tz_label = Local::now().format("%Z").to_string();
     let task_clean = task
         .map(|s| s.trim().to_ascii_lowercase())
@@ -55,29 +64,53 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>) -> S
     };
 
     if recs.is_empty() {
-        return "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.".into();
+        return if ko {
+            "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.".into()
+        } else {
+            "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.".into()
+        };
     }
 
     let mut out = String::new();
     let header_task = task_clean
         .as_deref()
-        .map(|t| format!(" (task: {t})"))
+        .map(|t| if ko { format!(" (작업: {t})") } else { format!(" (task: {t})") })
         .unwrap_or_default();
 
-    out.push_str(&format!(
-        "nocap Cook Order{header_task} · Local TZ: {tz_label}\n"
-    ));
-    out.push_str(&format!(
-        "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d) · ${:.0}/mo\n\n",
-        fmt_tokens(dash.summary.total_available_tokens),
-        dash.summary.total_available_value_usd,
-        dash.summary.total_banked_resets,
-        dash.summary.expiring_banked_resets_7d,
-        dash.summary.monthly_cost_usd
-    ));
+    if ko {
+        out.push_str(&format!(
+            "nocap 소진 우선순위{header_task} · 시간대: {tz_label}\n"
+        ));
+        out.push_str(&format!(
+            "전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개) · 월 ${:.0}\n\n",
+            fmt_tokens(dash.summary.total_available_tokens),
+            dash.summary.total_available_value_usd,
+            dash.summary.total_banked_resets,
+            dash.summary.expiring_banked_resets_7d,
+            dash.summary.monthly_cost_usd
+        ));
+    } else {
+        out.push_str(&format!(
+            "nocap Cook Order{header_task} · Local TZ: {tz_label}\n"
+        ));
+        out.push_str(&format!(
+            "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d) · ${:.0}/mo\n\n",
+            fmt_tokens(dash.summary.total_available_tokens),
+            dash.summary.total_available_value_usd,
+            dash.summary.total_banked_resets,
+            dash.summary.expiring_banked_resets_7d,
+            dash.summary.monthly_cost_usd
+        ));
+    }
 
     for (idx, rec) in recs.iter().take(3).enumerate() {
-        let rank_tag = if idx == 0 {
+        let rank_tag = if ko {
+            if idx == 0 {
+                "지금 먼저 소진 (#1)".to_owned()
+            } else {
+                format!("다음 순위 (#{})", idx + 1)
+            }
+        } else if idx == 0 {
             "COOK FIRST (#1)".to_owned()
         } else {
             format!("NEXT (#{})", idx + 1)
@@ -93,44 +126,72 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>) -> S
             .unwrap_or_default();
         let wk_str = rec
             .weekly_remaining
-            .map(|w| format!(" · Wk {:.0}%", w))
+            .map(|w| if ko { format!(" · 주간 {:.0}%", w) } else { format!(" · Wk {:.0}%", w) })
             .unwrap_or_default();
         let br_str = if rec.banked_count > 0 {
-            format!(
-                " · {} {}",
-                rec.banked_count,
-                if rec.banked_count == 1 {
-                    "Banked Reset"
-                } else {
-                    "Banked Resets"
-                }
-            )
+            if ko {
+                format!(" · 리셋권 {}개", rec.banked_count)
+            } else {
+                format!(
+                    " · {} {}",
+                    rec.banked_count,
+                    if rec.banked_count == 1 {
+                        "Banked Reset"
+                    } else {
+                        "Banked Resets"
+                    }
+                )
+            }
         } else {
             String::new()
         };
 
-        out.push_str(&format!(
-            "{rank_tag}: {} [{} · {}] — Score {:.0}\n",
-            rec.label, rec.provider_name, rec.tier_label, rec.score
-        ));
-        out.push_str(&format!(
-            "  Open in: {} · {}{}{}{}\n",
-            rec.native_app_note, tok_str, val_str, wk_str, br_str
-        ));
-        if idx == 0 {
-            out.push_str(&format!("  Why: {}\n", rec.headline));
-            out.push_str(&format!("  Tip: {}\n", rec.action_tip));
+        if ko {
+            out.push_str(&format!(
+                "{rank_tag}: {} [{} · {}] — 점수 {:.0}\n",
+                rec.label, rec.provider_name, rec.tier_label, rec.score
+            ));
+            out.push_str(&format!(
+                "  실행 앱: {} · {}{}{}{}\n",
+                rec.native_app_note, tok_str, val_str, wk_str, br_str
+            ));
+            if idx == 0 {
+                out.push_str(&format!("  이유: {}\n", rec.headline));
+                out.push_str(&format!("  팁: {}\n", rec.action_tip));
+            }
+        } else {
+            out.push_str(&format!(
+                "{rank_tag}: {} [{} · {}] — Score {:.0}\n",
+                rec.label, rec.provider_name, rec.tier_label, rec.score
+            ));
+            out.push_str(&format!(
+                "  Open in: {} · {}{}{}{}\n",
+                rec.native_app_note, tok_str, val_str, wk_str, br_str
+            ));
+            if idx == 0 {
+                out.push_str(&format!("  Why: {}\n", rec.headline));
+                out.push_str(&format!("  Tip: {}\n", rec.action_tip));
+            }
         }
 
         if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id) {
             if let Some(first_br) = acc.banked_resets.first() {
                 if let Some(exp) = first_br.expires_at {
-                    out.push_str(&format!(
-                        "  Soonest expiry: {} in {} ({})\n",
-                        first_br.label,
-                        fmt_countdown(exp),
-                        fmt_local_time(exp)
-                    ));
+                    if ko {
+                        out.push_str(&format!(
+                            "  최단 만료: {} · {} 남음 ({})\n",
+                            first_br.label,
+                            fmt_countdown(exp, true),
+                            fmt_local_time(exp)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "  Soonest expiry: {} in {} ({})\n",
+                            first_br.label,
+                            fmt_countdown(exp, false),
+                            fmt_local_time(exp)
+                        ));
+                    }
                 }
             }
         }
@@ -139,19 +200,30 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>) -> S
 
     if let Some(fc) = &dash.news.codex_forecast {
         if let (Some(p24), Some(p48)) = (fc.prob_24h, fc.prob_48h) {
-            out.push_str(&format!(
-                "Codex Reset Radar (codex-reset.com): 24h {p24}% · 48h {p48}%\n"
-            ));
+            if ko {
+                out.push_str(&format!(
+                    "Codex 리셋 레이더 (codex-reset.com): 24시간 {p24}% · 48시간 {p48}%\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "Codex Reset Radar (codex-reset.com): 24h {p24}% · 48h {p48}%\n"
+                ));
+            }
         }
     }
 
     out.trim_end().to_owned()
 }
 
-pub fn format_full_status_text(dash: &DashboardResponse) -> String {
+pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
     let tz_label = Local::now().format("%Z").to_string();
-    let mut out = format_cook_order_text(dash, None);
-    out.push_str(&format!("\n\n--- All Accounts (Local TZ: {tz_label}) ---\n"));
+    let mut out = format_cook_order_text(dash, None, lang);
+    if ko {
+        out.push_str(&format!("\n\n--- 전체 계정 현황 (시간대: {tz_label}) ---\n"));
+    } else {
+        out.push_str(&format!("\n\n--- All Accounts (Local TZ: {tz_label}) ---\n"));
+    }
 
     for acc in &dash.accounts {
         let tok = acc
@@ -165,8 +237,9 @@ pub fn format_full_status_text(dash: &DashboardResponse) -> String {
             .filter(|v| *v > 0.0)
             .map(|v| format!(" ≈ ${:.0}", v))
             .unwrap_or_default();
+        let score_lbl = if ko { "점수" } else { "Score" };
         out.push_str(&format!(
-            "\n• {} ({} · {}) — Score {:.0} · {}{}\n",
+            "\n• {} ({} · {}) — {score_lbl} {:.0} · {}{}\n",
             acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score, tok, val
         ));
         for w in &acc.windows {
@@ -176,21 +249,37 @@ pub fn format_full_status_text(dash: &DashboardResponse) -> String {
                 .unwrap_or_else(|| "—".into());
             let rst = w
                 .resets_at
-                .map(|dt| format!(" (resets in {} · {})", fmt_countdown(dt), fmt_local_time(dt)))
+                .map(|dt| {
+                    if ko {
+                        format!(" ({} 후 초기화 · {})", fmt_countdown(dt, true), fmt_local_time(dt))
+                    } else {
+                        format!(" (resets in {} · {})", fmt_countdown(dt, false), fmt_local_time(dt))
+                    }
+                })
                 .unwrap_or_default();
             out.push_str(&format!("    - {}: {pct}{rst}\n", w.label));
         }
         for br in &acc.banked_resets {
             let exp = br
                 .expires_at
-                .map(|dt| format!("expires in {} ({})", fmt_countdown(dt), fmt_local_time(dt)))
-                .unwrap_or_else(|| "no expiry".into());
+                .map(|dt| {
+                    if ko {
+                        format!("{} 후 만료 ({})", fmt_countdown(dt, true), fmt_local_time(dt))
+                    } else {
+                        format!("expires in {} ({})", fmt_countdown(dt, false), fmt_local_time(dt))
+                    }
+                })
+                .unwrap_or_else(|| if ko { "만료 없음".into() } else { "no expiry".into() });
             out.push_str(&format!("    - {}: {exp}\n", br.label));
         }
     }
 
     if !dash.timeline.is_empty() {
-        out.push_str(&format!("\n--- Upcoming 14d Deadlines ({tz_label}) ---\n"));
+        if ko {
+            out.push_str(&format!("\n--- 임박한 14일 마감 ({tz_label}) ---\n"));
+        } else {
+            out.push_str(&format!("\n--- Upcoming 14d Deadlines ({tz_label}) ---\n"));
+        }
         for ev in dash.timeline.iter().take(8) {
             let d_str = if ev.days_from_now < 1.0 {
                 "D-0".into()
@@ -219,10 +308,10 @@ pub fn print_skill_guide() {
 Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex, Claude, Antigravity) to burn first — with all Banked Reset & quota expiry times automatically formatted in the user's local timezone.
 
 ## Commands
-- `nocap cook` — Instant #1–#3 Cook Order with remaining tokens, dollar value at risk, native app to open, and soonest local-TZ expiry.
-- `nocap cook --task <coding|agent|refactoring|reasoning|writing>` — Filter Cook Order by the user's current task.
-- `nocap status` — Full quota breakdown for every connected account + 14-day local-TZ deadline agenda + codex-reset.com odds.
-- `nocap refresh` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
+- `nocap cook [--lang ko|en]` — Instant #1–#3 Cook Order with remaining tokens, dollar value at risk, native app to open, and soonest local-TZ expiry.
+- `nocap cook --task <coding|agent|refactoring|reasoning|writing> [--lang ko|en]` — Filter Cook Order by the user's current task.
+- `nocap status [--lang ko|en]` — Full quota breakdown for every connected account + 14-day local-TZ deadline agenda + codex-reset.com odds.
+- `nocap refresh [--lang ko|en]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
 - `nocap open` — Open the visual dashboard (http://127.0.0.1:4747).
 
 ## Response Style
@@ -239,19 +328,21 @@ async fn fetch_text_for_client(
     task: Option<&str>,
     full: bool,
     force_refresh: bool,
+    lang: &str,
 ) -> Result<String, String> {
     let http = providers::build_http_client();
+    let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
 
     // Fast path: talk to local running nocap daemon (5ms response, warm cache)
     if force_refresh {
         let _ = http
-            .post(format!("{SERVER_URL}/api/refresh"))
+            .post(format!("{SERVER_URL}/api/refresh?lang={norm_lang}"))
             .timeout(std::time::Duration::from_secs(12))
             .send()
             .await;
     }
 
-    let mut query_params: Vec<(&str, &str)> = Vec::new();
+    let mut query_params: Vec<(&str, &str)> = vec![("lang", norm_lang)];
     if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
         query_params.push(("task", t.trim()));
     }
@@ -289,16 +380,16 @@ async fn fetch_text_for_client(
     }
     let persisted = store.snapshot().await;
     let news_snap = news::fetch_news(&http).await;
-    let dash = advisor::build_dashboard(&persisted, news_snap, "en");
+    let dash = advisor::build_dashboard(&persisted, news_snap, norm_lang);
     if full {
-        Ok(format_full_status_text(&dash))
+        Ok(format_full_status_text(&dash, norm_lang))
     } else {
-        Ok(format_cook_order_text(&dash, task))
+        Ok(format_cook_order_text(&dash, task, norm_lang))
     }
 }
 
-pub async fn run_cli_cook(task: Option<String>, full: bool, force_refresh: bool) {
-    match fetch_text_for_client(task.as_deref(), full, force_refresh).await {
+pub async fn run_cli_cook(task: Option<String>, full: bool, force_refresh: bool, lang: &str) {
+    match fetch_text_for_client(task.as_deref(), full, force_refresh, lang).await {
         Ok(text) => println!("{text}"),
         Err(e) => {
             eprintln!("nocap error: {e}");
@@ -400,13 +491,18 @@ pub async fn run_mcp_stdio() {
                     "nocap_cook_order" => {
                         let task = args.get("task").and_then(|t| t.as_str());
                         let refresh = args.get("refresh").and_then(|r| r.as_bool()).unwrap_or(false);
-                        fetch_text_for_client(task, false, refresh).await
+                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                        fetch_text_for_client(task, false, refresh, lang).await
                     }
                     "nocap_status" => {
                         let refresh = args.get("refresh").and_then(|r| r.as_bool()).unwrap_or(false);
-                        fetch_text_for_client(None, true, refresh).await
+                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                        fetch_text_for_client(None, true, refresh, lang).await
                     }
-                    "nocap_refresh" => fetch_text_for_client(None, false, true).await,
+                    "nocap_refresh" => {
+                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                        fetch_text_for_client(None, false, true, lang).await
+                    }
                     other => Err(format!("Unknown tool: {other}")),
                 };
 

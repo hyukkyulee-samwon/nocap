@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Keyboard,
+  Power,
   RefreshCw,
   ShieldCheck,
   Terminal,
@@ -39,6 +40,7 @@ export function SetupGuideModal({
   const [checking, setChecking] = useState(false);
   const [installingCli, setInstallingCli] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [togglingAutostart, setTogglingAutostart] = useState(false);
 
   const checkStatus = useCallback(async () => {
     setChecking(true);
@@ -106,6 +108,30 @@ export function SetupGuideModal({
       onToast(ko ? '테스트 알림을 보냈습니다.' : 'Sent a macOS test notification.');
     } catch {
       onToast(ko ? '알림 전송 실패' : 'Notification failed');
+    }
+  };
+
+  const handleToggleAutostart = async () => {
+    if (!status) return;
+    setTogglingAutostart(true);
+    try {
+      const next = !status.launch_at_login;
+      const res = await api.setLaunchAtLogin(next);
+      setStatus(res.status);
+      onStatusUpdated(res.status);
+      onToast(
+        res.launch_at_login
+          ? ko
+            ? 'macOS 로그인 시 자동 실행이 켜졌습니다.'
+            : 'Launch at Login enabled.'
+          : ko
+            ? 'macOS 로그인 시 자동 실행이 꺼졌습니다.'
+            : 'Launch at Login disabled.',
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Failed to update Launch at Login');
+    } finally {
+      setTogglingAutostart(false);
     }
   };
 
@@ -450,6 +476,67 @@ export function SetupGuideModal({
               </div>
             </div>
           </div>
+
+          {/* Step 5: Launch at Login (macOS) */}
+          {status?.is_macos && (
+            <div
+              className="flex items-center justify-between gap-3 rounded-xl border p-4"
+              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                  style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+                >
+                  <Power className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold">
+                      {ko ? '5. macOS 로그인 시 자동 실행' : '5. Launch at Login (Menu Bar)'}
+                    </span>
+                    <StatusPill
+                      ok={Boolean(status?.launch_at_login)}
+                      okLabel={ko ? '켜짐' : 'Enabled'}
+                      todoLabel={ko ? '선택' : 'Optional'}
+                    />
+                  </div>
+                  <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                    {ko
+                      ? 'Mac을 재부팅해도 nocap이 자동으로 메뉴바에서 실행됩니다.'
+                      : 'Automatically starts nocap in your macOS menu bar whenever you log in.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={togglingAutostart}
+                onClick={handleToggleAutostart}
+                className="shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
+                style={
+                  status?.launch_at_login
+                    ? {
+                        backgroundColor: 'var(--btn-primary-bg)',
+                        color: 'var(--btn-primary-ink)',
+                        borderColor: 'transparent',
+                      }
+                    : {
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--ink)',
+                        borderColor: 'var(--border-strong)',
+                      }
+                }
+              >
+                {status?.launch_at_login
+                  ? ko
+                    ? '자동 실행 끄기'
+                    : 'Turn Off'
+                  : ko
+                    ? '자동 실행 켜기'
+                    : 'Enable'}
+              </button>
+            </div>
+          )}
 
           {/* Privacy Assurance Strip */}
           <div

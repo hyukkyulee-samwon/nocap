@@ -118,21 +118,55 @@ func providerColor(_ provider: String) -> Color {
     }
 }
 
+struct TRSetupStatus: Decodable {
+    let launch_at_login: Bool
+}
+
 // MARK: - Store
 
 final class RadarStore: ObservableObject {
     @Published var dashboard: TRDashboard?
     @Published var loading = false
     @Published var errorText: String?
+    @Published var launchAtLogin = false
     var onStatusChange: ((String) -> Void)?
+    var onConnectionLost: (() -> Void)?
 
     private var timer: Timer?
 
     func startPolling() {
         refresh(forceBackend: false)
+        fetchSetupStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh(forceBackend: false)
         }
+    }
+
+    func fetchSetupStatus() {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/setup/status") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data = data,
+                  let decoded = try? JSONDecoder().decode(TRSetupStatus.self, from: data) else { return }
+            DispatchQueue.main.async {
+                self?.launchAtLogin = decoded.launch_at_login
+            }
+        }.resume()
+    }
+
+    func toggleLaunchAtLogin() {
+        let next = !launchAtLogin
+        guard let url = URL(string: "http://127.0.0.1:4747/api/setup/autostart") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["enabled": next])
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                DispatchQueue.main.async {
+                    self?.launchAtLogin = next
+                }
+            }
+        }.resume()
     }
 
     func refresh(forceBackend: Bool) {
@@ -150,6 +184,7 @@ final class RadarStore: ObservableObject {
                 if let err = err {
                     self.errorText = err.localizedDescription
                     self.onStatusChange?("--%")
+                    self.onConnectionLost?()
                     return
                 }
                 guard let data = data else { return }
@@ -371,6 +406,28 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            // Launch at Login toggle row
+            HStack {
+                Image(systemName: "power")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Text("Launch at Login")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { store.launchAtLogin },
+                    set: { _ in store.toggleLaunchAtLogin() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+
+            Divider()
+
             // Footer Actions
             HStack(spacing: 8) {
                 Button("Open Dashboard", action: onOpenWindow)
@@ -400,6 +457,8 @@ struct MenuBarPopoverView: View {
 // MARK: - WKWebView Window Delegate
 
 final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private var retryCount = 0
+
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
@@ -426,6 +485,28 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         decisionHandler(.allow)
     }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        retryCount = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        scheduleRetry(webView)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        scheduleRetry(webView)
+    }
+
+    private func scheduleRetry(_ webView: WKWebView) {
+        guard retryCount < 15 else { return }
+        retryCount += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if let url = URL(string: "http://127.0.0.1:4747") {
+                webView.load(URLRequest(url: url))
+            }
+        }
+    }
 }
 
 // MARK: - AppDelegate
@@ -438,17 +519,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let webDelegate = WebNavigationDelegate()
     private let store = RadarStore()
     private var backendProcess: Process?
+    private var lastBackendRestart = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchInBackground = CommandLine.arguments.contains("--background")
         ensureBackendRunning()
         setupStatusBar()
         store.onStatusChange = { [weak self] title in
             self?.statusItem.button?.title = title
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+        store.onConnectionLost = { [weak self] in
+            guard let self = self else { return }
+            if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 {
+                self.lastBackendRestart = Date()
+                DispatchQueue.global(qos: .utility).async {
+                    self.ensureBackendRunning()
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.store.startPolling()
         }
-        openDashboardWindow()
+        if !launchInBackground {
+            openDashboardWindow()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -500,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             popover.performClose(nil)
         } else {
             store.refresh(forceBackend: false)
+            store.fetchSetupStatus()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -544,20 +639,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    private func ensureBackendRunning() {
-        guard let url = URL(string: "http://127.0.0.1:4747/api/health") else { return }
+    private func isBackendHealthy(timeout: TimeInterval = 0.6) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/health") else { return false }
         let sem = DispatchSemaphore(value: 0)
         var alive = false
         var req = URLRequest(url: url)
-        req.timeoutInterval = 1.0
+        req.timeoutInterval = timeout
         URLSession.shared.dataTask(with: req) { _, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 alive = true
             }
             sem.signal()
         }.resume()
-        _ = sem.wait(timeout: .now() + 1.2)
-        if alive { return }
+        _ = sem.wait(timeout: .now() + timeout + 0.2)
+        return alive
+    }
+
+    private func ensureBackendRunning() {
+        if isBackendHealthy(timeout: 0.5) { return }
 
         guard let resDir = Bundle.main.resourceURL else { return }
         let bin = resDir.appendingPathComponent("nocap-server")
@@ -568,6 +667,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         proc.currentDirectoryURL = resDir
         try? proc.run()
         backendProcess = proc
+
+        // Wait briefly for 127.0.0.1:4747 to bind (usually <50ms now) so WKWebView never hits Connection Refused
+        for _ in 0..<25 {
+            if isBackendHealthy(timeout: 0.2) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
     }
 }
 

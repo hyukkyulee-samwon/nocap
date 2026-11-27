@@ -29,6 +29,7 @@ pub struct SetupStatus {
     pub cli_path: Option<String>,
     pub skills_installed: Vec<String>,
     pub notifications_enabled: bool,
+    pub launch_at_login: bool,
     pub ready_count: usize,
     pub total_steps: usize,
 }
@@ -36,6 +37,126 @@ pub struct SetupStatus {
 #[derive(Debug, Deserialize)]
 pub struct OpenSettingsReq {
     pub pane: String, // "accessibility" | "notifications"
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LaunchAtLoginReq {
+    pub enabled: bool,
+}
+
+fn launch_agent_plist_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join("Library/LaunchAgents/com.nocap.app.plist"))
+}
+
+pub fn is_launch_at_login_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        launch_agent_plist_path().is_some_and(|p| p.exists())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn resolve_app_bundle_for_autostart() -> Option<PathBuf> {
+    let applications = PathBuf::from("/Applications/nocap.app");
+    if applications.is_dir() {
+        return Some(applications);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+        // Fallback: check sibling nocap.app next to target/release/nocap
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let local_app = root.join("nocap.app");
+            if local_app.is_dir() {
+                return Some(local_app);
+            }
+        }
+        return Some(exe);
+    }
+    None
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = launch_agent_plist_path()
+            .ok_or_else(|| "cannot resolve home directory".to_owned())?;
+        if !enabled {
+            if plist_path.exists() {
+                std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
+            }
+            return Ok(false);
+        }
+
+        let target = resolve_app_bundle_for_autostart()
+            .ok_or_else(|| "cannot resolve nocap.app path".to_owned())?;
+        let target_str = target
+            .display()
+            .to_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+
+        let program_args = if target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            let bin = target.join("Contents/MacOS/nocap");
+            let bin_str = bin
+                .display()
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!(
+                "        <string>{bin_str}</string>\n        <string>--background</string>"
+            )
+        } else {
+            format!("        <string>{target_str}</string>")
+        };
+
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nocap.app</string>
+    <key>ProgramArguments</key>
+    <array>
+{program_args}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+        );
+
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
 }
 
 const EMBEDDED_SKILL_MD: &str = include_str!("../skills/nocap/SKILL.md");
@@ -101,6 +222,7 @@ pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
         cli_path,
         skills_installed,
         notifications_enabled,
+        launch_at_login: is_launch_at_login_enabled(),
         ready_count,
         total_steps: 4,
     }

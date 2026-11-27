@@ -12,6 +12,8 @@ Run the CLI directly (zero MCP overhead — instant local answer in the user's t
 
 ```bash
 nocap cook
+# Or in Korean:
+nocap cook --lang ko
 ```
 
 Or filter by task (`coding`, `agent`, `refactoring`, `reasoning`, `writing`):
@@ -21,11 +23,13 @@ nocap cook --task coding
 ```
 
 Other commands:
-- `nocap status` — full quota breakdown across every connected account + 14-day local-TZ deadline agenda + `codex-reset.com` odds
-- `nocap refresh` — force-sync live provider quotas first, then print updated Cook Order
+- `nocap status [--lang ko|en]` — full quota breakdown across every connected account + 14-day local-TZ deadline agenda + `codex-reset.com` odds
+- `nocap refresh [--lang ko|en]` — force-sync live provider quotas first, then print updated Cook Order
 - `nocap skill` — print the full CLI usage guide matching the installed version
 
 If `nocap` is not on `PATH` yet, query the local daemon directly:
 ```bash
 curl -s "http://127.0.0.1:4747/api/cook"
+# Korean:
+curl -s "http://127.0.0.1:4747/api/cook?lang=ko"
 ```

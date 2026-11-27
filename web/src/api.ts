@@ -147,6 +147,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) =>
+    request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startNewSession: (payload: { provider: ProviderKind; cwd?: string | null; prompt: string }) =>
+    request<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
+      '/api/sessions/new',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   getSetupStatus: () => request<SetupStatus>('/api/setup/status'),
   openMacSettings: (pane: 'accessibility' | 'notifications') =>
     request<{ ok: boolean }>('/api/setup/open-settings', {
@@ -158,4 +171,9 @@ export const api = {
       '/api/setup/install-cli',
       { method: 'POST' },
     ),
+  setLaunchAtLogin: (enabled: boolean) =>
+    request<{ ok: boolean; launch_at_login: boolean; status: SetupStatus }>('/api/setup/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
 };
