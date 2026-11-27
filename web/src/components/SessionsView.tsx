@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUp,
   ArrowUpRight,
-  Folder,
-  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
-  Send,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type { ProviderKind, SessionDetail, SessionSummary } from '../types';
-import { formatRelativeTime, formatShortDate, providerMeta } from '../utils';
+import { formatShortDate, providerMeta } from '../utils';
+import { MarkdownContent } from './MarkdownContent';
 
 interface Props {
   lang: Lang;
@@ -18,11 +19,34 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`#>~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function groupBucket(iso: string, ko: boolean): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86400_000;
+  const startOf7d = startOfToday - 7 * 86400_000;
+  const t = d.getTime();
+  if (t >= startOfToday) return ko ? '오늘' : 'Today';
+  if (t >= startOfYesterday) return ko ? '어제' : 'Yesterday';
+  if (t >= startOf7d) return ko ? '지난 7일' : 'Previous 7 Days';
+  return ko ? '이전' : 'Earlier';
+}
+
 export function SessionsView({ lang, privacy, onToast }: Props) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>('all');
   const [query, setQuery] = useState('');
 
@@ -36,7 +60,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
     try {
-      const list = await api.getSessions(45);
+      const list = await api.getSessions(50);
       setSessions(list);
       setSelectedKey((prev) => {
         if (prev && list.some((s) => `${s.provider}:${s.id}` === prev)) return prev;
@@ -104,6 +128,17 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
     });
   }, [sessions, providerFilter, query]);
 
+  const groupedSessions = useMemo(() => {
+    const map = new Map<string, SessionSummary[]>();
+    for (const s of filtered) {
+      const bucket = groupBucket(s.updated_at, ko);
+      const arr = map.get(bucket) ?? [];
+      arr.push(s);
+      map.set(bucket, arr);
+    }
+    return Array.from(map.entries());
+  }, [filtered, ko]);
+
   const counts = useMemo(
     () => ({
       all: sessions.length,
@@ -134,7 +169,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
             : `Prompt copied — press ⌘V in ${res.app_opened}`,
         );
       } else {
-        onToast(ko ? `${res.app_opened} 앱으로 전환했습니다.` : `Opened ${res.app_opened}`);
+        onToast(ko ? `${res.app_opened} 앱을 열었습니다.` : `Opened ${res.app_opened}`);
       }
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to open app');
@@ -146,58 +181,26 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
   const maskText = (txt: string, fallback: string) => (privacy ? fallback : txt);
 
   return (
-    <div className="space-y-4">
-      {/* Top Action Strip: Quick App Launchers + Read-Only Notice */}
-      <div className="bento-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-semibold">
-            {ko ? '3사 통합 세션 관제 (읽기 전용)' : 'Unified Sessions Feed (Read-Only)'}
-          </span>
-          <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-            {ko
-              ? '· 실행과 저장은 각 네이티브 앱에서 유지되고, 여기선 한눈에 보고 바로 점프합니다.'
-              : '· Each native app keeps its own harness & history; monitor here and jump in 1 click.'}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { provider: 'antigravity' as const, label: 'Antigravity', app: 'Antigravity', dot: '#2563eb' },
-              { provider: 'claude' as const, label: 'Claude', app: 'Claude', dot: '#d97706' },
-              { provider: 'codex' as const, label: 'ChatGPT', app: 'ChatGPT', dot: '#10b981' },
-              { provider: 'codex' as const, label: 'Terminal', app: 'Terminal', dot: '#71717a' },
-            ] as const
-          ).map((btn) => (
-            <button
-              key={btn.label}
-              type="button"
-              onClick={() => handleOpenApp(btn.provider, undefined, btn.app)}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface-subtle)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink)',
-              }}
-            >
-              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: btn.dot }} />
-              <span>{btn.label}</span>
-              <ArrowUpRight className="h-3 w-3 opacity-60" />
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Main Split View: Unified Chronological Feed (5 cols) + Thread Reader & Handoff Composer (7 cols) */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: Unified Session List */}
-        <section className="bento-card flex h-[calc(100vh-205px)] min-h-[540px] flex-col overflow-hidden lg:col-span-5">
-          <div className="space-y-2.5 p-3.5" style={{ borderBottom: '1px solid var(--border)' }}>
-            <div className="flex items-center gap-2">
+    <div
+      className="flex h-[calc(100vh-53px)] w-full overflow-hidden"
+      style={{ backgroundColor: 'var(--surface)' }}
+    >
+      {/* Left ChatGPT-style Sidebar */}
+      {sidebarOpen && (
+        <aside
+          className="flex w-[276px] shrink-0 flex-col border-r"
+          style={{
+            backgroundColor: 'var(--bg)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          {/* Search + Refresh */}
+          <div className="space-y-2.5 p-3">
+            <div className="flex items-center gap-1.5">
               <div
-                className="flex flex-1 items-center gap-2 rounded-lg border px-2.5 py-1.5"
+                className="flex flex-1 items-center gap-2 rounded-xl border px-2.5 py-1.5"
                 style={{
-                  backgroundColor: 'var(--surface-subtle)',
+                  backgroundColor: 'var(--surface)',
                   borderColor: 'var(--border)',
                 }}
               >
@@ -206,7 +209,7 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder={ko ? '대화·프로젝트 검색...' : 'Search sessions & projects...'}
+                  placeholder={ko ? '대화 검색...' : 'Search chats...'}
                   className="w-full bg-transparent text-xs outline-none"
                   style={{ color: 'var(--ink)' }}
                 />
@@ -215,8 +218,8 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                 type="button"
                 onClick={() => loadSessions(true)}
                 disabled={refreshing}
-                title={ko ? '세션 새로고침' : 'Refresh sessions'}
-                className="rounded-lg border p-2 transition hover:opacity-80 cursor-pointer"
+                title={ko ? '새로고침' : 'Refresh'}
+                className="rounded-xl border p-2 transition hover:opacity-75 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--surface)',
                   borderColor: 'var(--border)',
@@ -227,13 +230,14 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1">
+            {/* Compact Provider Filter Pills */}
+            <div className="flex items-center gap-1">
               {(
                 [
                   { id: 'all', label: ko ? '전체' : 'All', count: counts.all },
                   { id: 'codex', label: 'Codex', count: counts.codex, dot: '#10b981' },
                   { id: 'claude', label: 'Claude', count: counts.claude, dot: '#d97706' },
-                  { id: 'antigravity', label: 'Antigravity', count: counts.antigravity, dot: '#2563eb' },
+                  { id: 'antigravity', label: 'AGY', count: counts.antigravity, dot: '#2563eb' },
                 ] as const
               ).map((tab) => {
                 const active = providerFilter === tab.id;
@@ -242,17 +246,16 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                     key={tab.id}
                     type="button"
                     onClick={() => setProviderFilter(tab.id)}
-                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer"
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition cursor-pointer"
                     style={
                       active
                         ? {
-                            backgroundColor: 'var(--btn-primary-bg)',
-                            color: 'var(--btn-primary-ink)',
+                            backgroundColor: 'var(--surface)',
+                            color: 'var(--ink)',
+                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                            border: '1px solid var(--border)',
                           }
-                        : {
-                            backgroundColor: 'var(--surface-subtle)',
-                            color: 'var(--ink-secondary)',
-                          }
+                        : { color: 'var(--ink-muted)' }
                     }
                   >
                     {'dot' in tab && (
@@ -262,306 +265,345 @@ export function SessionsView({ lang, privacy, onToast }: Props) {
                       />
                     )}
                     <span>{tab.label}</span>
-                    <span className="font-mono-num text-[10px] opacity-70">{tab.count}</span>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="flex-1 divide-y overflow-y-auto" style={{ borderColor: 'var(--border)' }}>
+          {/* Date-Grouped Chat List (ChatGPT signature!) */}
+          <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
             {loading ? (
-              <div className="p-8 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                {ko ? '로컬 세션을 불러오는 중...' : 'Scanning local sessions...'}
+              <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '세션 불러오는 중...' : 'Loading sessions...'}
               </div>
-            ) : filtered.length === 0 ? (
-              <div className="p-8 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                {ko ? '표시할 세션이 없습니다.' : 'No matching sessions found.'}
+            ) : groupedSessions.length === 0 ? (
+              <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '표시할 대화가 없습니다.' : 'No sessions found.'}
               </div>
             ) : (
-              filtered.map((s) => {
-                const key = `${s.provider}:${s.id}`;
-                const isSelected = key === selectedKey;
-                const meta = providerMeta(s.provider);
-                const preview = s.last_assistant_message || s.last_user_message || '';
-
-                return (
+              groupedSessions.map(([bucket, items]) => (
+                <div key={bucket}>
                   <div
-                    key={key}
-                    onClick={() => setSelectedKey(key)}
-                    className="group cursor-pointer px-4 py-3 transition"
-                    style={{
-                      borderColor: 'var(--border)',
-                      backgroundColor: isSelected ? 'var(--surface-subtle)' : 'transparent',
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: meta.dotColor }}
-                        />
-                        <span className="font-semibold">{meta.name}</span>
-                        {s.status === 'active' && (
-                          <span
-                            className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
-                            style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
-                          >
-                            <span
-                              className="h-1.5 w-1.5 animate-pulse rounded-full"
-                              style={{ backgroundColor: 'var(--ok-ink)' }}
-                            />
-                            Live
-                          </span>
-                        )}
-                        {s.project && (
-                          <span
-                            className="inline-flex max-w-[130px] items-center gap-1 truncate rounded px-1.5 py-0.2 font-mono-num text-[10px]"
-                            style={{
-                              backgroundColor: 'var(--surface)',
-                              color: 'var(--ink-muted)',
-                              border: '1px solid var(--border)',
-                            }}
-                          >
-                            <Folder className="h-2.5 w-2.5 shrink-0" />
-                            <span className="truncate">{maskText(s.project, 'workspace')}</span>
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <span
-                          className="font-mono-num text-[10px]"
-                          style={{ color: 'var(--ink-muted)' }}
-                        >
-                          {formatRelativeTime(s.updated_at, lang)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenApp(s.provider);
-                          }}
-                          title={`Open ${meta.name}`}
-                          className="rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
-                          style={{ color: 'var(--ink-secondary)' }}
-                        >
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="mt-1 truncate text-xs font-semibold">
-                      {maskText(s.title, `${meta.name} Session`)}
-                    </div>
-                    {preview && (
-                      <p
-                        className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed"
-                        style={{ color: 'var(--ink-secondary)' }}
-                      >
-                        {maskText(preview, 'Conversation preview hidden in privacy mode.')}
-                      </p>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </section>
-
-        {/* Right: Read-Only Thread Reader + Quick Handoff Composer */}
-        <section className="bento-card flex h-[calc(100vh-205px)] min-h-[540px] flex-col overflow-hidden lg:col-span-7">
-          {!selectedSummary ? (
-            <div
-              className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-xs"
-              style={{ color: 'var(--ink-muted)' }}
-            >
-              <MessageSquare className="h-6 w-6 opacity-40" />
-              <span>
-                {ko ? '좌측에서 대화를 선택하면 여기서 바로 볼 수 있습니다.' : 'Select a session to read its thread.'}
-              </span>
-            </div>
-          ) : (
-            <>
-              {/* Thread Header */}
-              <div
-                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-                style={{ borderBottom: '1px solid var(--border)' }}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full"
-                      style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
-                    />
-                    <h2 className="truncate text-sm font-bold tracking-tight">
-                      {maskText(selectedSummary.title, `${selectedSummary.provider_name} Session`)}
-                    </h2>
-                  </div>
-                  <div
-                    className="mt-1 flex flex-wrap items-center gap-2 font-mono-num text-[11px]"
+                    className="px-2.5 pb-1 text-[11px] font-semibold"
                     style={{ color: 'var(--ink-muted)' }}
                   >
-                    <span>{selectedSummary.provider_name}</span>
-                    {selectedSummary.project && (
-                      <>
-                        <span>·</span>
-                        <span>{maskText(selectedSummary.project, 'workspace')}</span>
-                      </>
-                    )}
-                    {selectedSummary.model && (
-                      <>
-                        <span>·</span>
-                        <span>{selectedSummary.model}</span>
-                      </>
-                    )}
-                    <span>·</span>
-                    <span>{formatShortDate(selectedSummary.updated_at, lang, true)}</span>
+                    {bucket}
                   </div>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={launching}
-                    onClick={() => handleOpenApp(selectedSummary.provider)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: 'var(--btn-primary-bg)',
-                      color: 'var(--btn-primary-ink)',
-                    }}
-                  >
-                    <span>
-                      {ko
-                        ? `${selectedSummary.provider_name} 열기`
-                        : `Open ${selectedSummary.provider_name}`}
-                    </span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Messages Body */}
-              <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
-                {loadingDetail ? (
-                  <div className="py-12 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                    {ko ? '대화 내용을 불러오는 중...' : 'Loading messages...'}
-                  </div>
-                ) : !detail || detail.messages.length === 0 ? (
-                  <div className="py-12 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                    {ko ? '표시할 메시지가 없습니다.' : 'No text messages in this session.'}
-                  </div>
-                ) : (
-                  detail.messages.map((msg, i) => {
-                    const isUser = msg.role === 'user';
-                    return (
-                      <div
-                        key={i}
-                        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
-                      >
+                  <div className="space-y-0.5">
+                    {items.map((s) => {
+                      const key = `${s.provider}:${s.id}`;
+                      const isSelected = key === selectedKey;
+                      const meta = providerMeta(s.provider);
+                      return (
                         <div
-                          className="mb-1 flex items-center gap-1.5 px-1 text-[10px] font-medium"
-                          style={{ color: 'var(--ink-muted)' }}
+                          key={key}
+                          onClick={() => setSelectedKey(key)}
+                          className="group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition"
+                          style={{
+                            backgroundColor: isSelected ? 'var(--surface-hover)' : 'transparent',
+                            color: 'var(--ink)',
+                          }}
                         >
-                          <span>{isUser ? (ko ? '나' : 'You') : selectedSummary.provider_name}</span>
-                          {msg.timestamp && (
-                            <span className="font-mono-num">
-                              · {formatShortDate(msg.timestamp, lang)}
-                            </span>
-                          )}
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' ? 'animate-pulse' : ''}`}
+                            style={{ backgroundColor: meta.dotColor }}
+                            title={meta.name}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13px] leading-snug">
+                              {maskText(stripMarkdownPreview(s.title), `${meta.name} Session`)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenApp(s.provider);
+                            }}
+                            title={`Open ${meta.name}`}
+                            className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
+                            style={{ color: 'var(--ink-muted)' }}
+                          >
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </button>
                         </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Compact Bottom Native App Dock */}
+          <div
+            className="grid grid-cols-2 gap-1.5 border-t p-2.5"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            {(
+              [
+                { provider: 'antigravity' as const, label: 'Antigravity', app: 'Antigravity', dot: '#2563eb' },
+                { provider: 'claude' as const, label: 'Claude', app: 'Claude', dot: '#d97706' },
+                { provider: 'codex' as const, label: 'ChatGPT', app: 'ChatGPT', dot: '#10b981' },
+                { provider: 'codex' as const, label: 'Terminal', app: 'Terminal', dot: '#71717a' },
+              ] as const
+            ).map((btn) => (
+              <button
+                key={btn.label}
+                type="button"
+                onClick={() => handleOpenApp(btn.provider, undefined, btn.app)}
+                className="inline-flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: btn.dot }} />
+                  <span className="truncate">{btn.label}</span>
+                </span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
+              </button>
+            ))}
+          </div>
+        </aside>
+      )}
+
+      {/* Right Main ChatGPT-style Conversation Canvas */}
+      <section className="flex min-w-0 flex-1 flex-col">
+        {/* Minimal Airy Header */}
+        <div
+          className="flex h-12 shrink-0 items-center justify-between gap-3 px-4"
+          style={{ borderBottom: '1px solid var(--border)' }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((v) => !v)}
+              title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
+              style={{ color: 'var(--ink-secondary)' }}
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="h-4 w-4" />
+              ) : (
+                <PanelLeftOpen className="h-4 w-4" />
+              )}
+            </button>
+
+            {selectedSummary && (
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
+                />
+                <span className="truncate text-sm font-semibold">
+                  {selectedSummary.provider_name}
+                </span>
+                {selectedSummary.project && (
+                  <span
+                    className="hidden truncate rounded-md px-1.5 py-0.5 font-mono-num text-[11px] sm:inline"
+                    style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
+                  >
+                    {maskText(selectedSummary.project, 'workspace')}
+                  </span>
+                )}
+                {selectedSummary.model && (
+                  <span
+                    className="hidden font-mono-num text-[11px] md:inline"
+                    style={{ color: 'var(--ink-muted)' }}
+                  >
+                    {selectedSummary.model}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {selectedSummary && (
+            <div className="flex shrink-0 items-center gap-2">
+              <span
+                className="hidden font-mono-num text-[11px] sm:inline"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {formatShortDate(selectedSummary.updated_at, lang, true)}
+              </span>
+              <button
+                type="button"
+                disabled={launching}
+                onClick={() => handleOpenApp(selectedSummary.provider)}
+                className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface-subtle)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink)',
+                }}
+              >
+                <span>
+                  {ko
+                    ? `${selectedSummary.provider_name}에서 열기`
+                    : `Open ${selectedSummary.provider_name}`}
+                </span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Centered Editorial Chat Thread */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6">
+          <div className="mx-auto max-w-[740px] py-6">
+            {!selectedSummary ? (
+              <div
+                className="py-24 text-center text-sm"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {ko ? '좌측에서 대화를 선택하세요.' : 'Select a conversation from the sidebar.'}
+              </div>
+            ) : loadingDetail ? (
+              <div
+                className="py-24 text-center text-xs"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {ko ? '대화 불러오는 중...' : 'Loading conversation...'}
+              </div>
+            ) : !detail || detail.messages.length === 0 ? (
+              <div
+                className="py-24 text-center text-xs"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {ko ? '표시할 메시지가 없습니다.' : 'No messages found in this session.'}
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {detail.messages.map((msg, i) => {
+                  const isUser = msg.role === 'user';
+                  if (isUser) {
+                    // ChatGPT signature right-aligned soft neutral pill bubble
+                    return (
+                      <div key={i} className="flex justify-end">
                         <div
-                          className="max-w-[88%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
-                          style={
-                            isUser
-                              ? {
-                                  backgroundColor: 'var(--btn-primary-bg)',
-                                  color: 'var(--btn-primary-ink)',
-                                }
-                              : {
-                                  backgroundColor: 'var(--surface-subtle)',
-                                  color: 'var(--ink)',
-                                  border: '1px solid var(--border)',
-                                }
-                          }
+                          className="max-w-[78%] whitespace-pre-wrap break-words rounded-3xl px-5 py-3 text-[14.5px] leading-relaxed"
+                          style={{
+                            backgroundColor: 'var(--surface-subtle)',
+                            color: 'var(--ink)',
+                          }}
                         >
-                          {maskText(
-                            msg.text.length > 2400 ? `${msg.text.slice(0, 2400)}\n…` : msg.text,
-                            isUser
-                              ? '[Prompt hidden in privacy mode]'
-                              : '[Assistant response hidden in privacy mode]',
-                          )}
+                          {privacy
+                            ? '[Prompt hidden in privacy mode]'
+                            : msg.text.length > 4000
+                              ? `${msg.text.slice(0, 4000)}\n…`
+                              : msg.text}
                         </div>
                       </div>
                     );
-                  })
-                )}
+                  }
+
+                  // ChatGPT signature borderless editorial assistant response
+                  return (
+                    <div key={i} className="space-y-1.5">
+                      <div className="flex items-center gap-2 text-[11px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
+                        />
+                        <span>{selectedSummary.provider_name}</span>
+                        {msg.timestamp && (
+                          <span className="font-mono-num">
+                            · {formatShortDate(msg.timestamp, lang)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="pl-0.5">
+                        {privacy ? (
+                          <p className="text-sm" style={{ color: 'var(--ink-secondary)' }}>
+                            [Assistant response hidden in privacy mode]
+                          </p>
+                        ) : (
+                          <MarkdownContent
+                            text={
+                              msg.text.length > 16000
+                                ? `${msg.text.slice(0, 16000)}\n\n…`
+                                : msg.text
+                            }
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
                 <div ref={threadEndRef} />
               </div>
+            )}
+          </div>
+        </div>
 
-              {/* Quick Handoff Composer: Draft here -> Copy & Focus Native App */}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleOpenApp(selectedSummary.provider, draftPrompt);
-                }}
-                className="p-3.5"
+        {/* Iconic ChatGPT Floating Pill Composer */}
+        {selectedSummary && (
+          <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleOpenApp(selectedSummary.provider, draftPrompt);
+              }}
+              className="mx-auto max-w-[740px]"
+            >
+              <div
+                className="flex items-end gap-2 rounded-[26px] border px-4 py-2.5 shadow-sm transition"
                 style={{
-                  borderTop: '1px solid var(--border)',
                   backgroundColor: 'var(--surface-subtle)',
+                  borderColor: 'var(--border-strong)',
                 }}
               >
-                <div
-                  className="flex items-end gap-2 rounded-xl border p-2"
+                <textarea
+                  rows={1}
+                  value={draftPrompt}
+                  onChange={(e) => setDraftPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      handleOpenApp(selectedSummary.provider, draftPrompt);
+                    }
+                  }}
+                  placeholder={
+                    ko
+                      ? `${selectedSummary.provider_name}에 이어서 보낼 프롬프트 입력...`
+                      : `Message ${selectedSummary.provider_name} (copies & opens native app)...`
+                  }
+                  className="max-h-36 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed outline-none"
+                  style={{ color: 'var(--ink)' }}
+                />
+                <button
+                  type="submit"
+                  disabled={launching}
+                  title={draftPrompt.trim() ? 'Copy & Open App' : 'Open App'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
                   style={{
-                    backgroundColor: 'var(--surface)',
-                    borderColor: 'var(--border-strong)',
+                    backgroundColor: 'var(--btn-primary-bg)',
+                    color: 'var(--btn-primary-ink)',
                   }}
                 >
-                  <textarea
-                    rows={2}
-                    value={draftPrompt}
-                    onChange={(e) => setDraftPrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault();
-                        handleOpenApp(selectedSummary.provider, draftPrompt);
-                      }
-                    }}
-                    placeholder={
-                      ko
-                        ? `여기서 이어서 쓸 프롬프트를 입력하면 복사 후 바로 ${selectedSummary.provider_name} 앱을 띄워줍니다 (⌘Enter)...`
-                        : `Draft a follow-up prompt — copies & jumps straight to ${selectedSummary.provider_name} (⌘Enter)...`
-                    }
-                    className="max-h-28 flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none"
-                    style={{ color: 'var(--ink)' }}
-                  />
-                  <button
-                    type="submit"
-                    disabled={launching}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: 'var(--btn-primary-bg)',
-                      color: 'var(--btn-primary-ink)',
-                    }}
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span>
-                      {draftPrompt.trim()
-                        ? ko
-                          ? '복사 & 앱 열기'
-                          : 'Copy & Open'
-                        : ko
-                          ? '앱 열기'
-                          : 'Open App'}
-                    </span>
-                  </button>
-                </div>
-              </form>
-            </>
-          )}
-        </section>
-      </div>
+                  {draftPrompt.trim() ? (
+                    <ArrowUp className="h-4 w-4" />
+                  ) : (
+                    <ArrowUpRight className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+              <p
+                className="mt-1.5 text-center text-[11px]"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {ko
+                  ? `Enter로 프롬프트 복사 후 ${selectedSummary.provider_name} 앱 자동 실행 · ⌘V로 바로 전송 (읽기 전용 통합 뷰)`
+                  : `Press Enter to copy prompt & jump to ${selectedSummary.provider_name} · Paste with ⌘V in native harness`}
+              </p>
+            </form>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

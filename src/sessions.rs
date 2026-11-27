@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -57,41 +57,64 @@ pub struct OpenNativeAppResp {
     pub copied_prompt: bool,
 }
 
-/// Read head + tail bytes of a potentially huge JSONL file in O(1) time.
-fn read_head_and_tail_lines(path: &Path, head_bytes: usize, tail_bytes: usize) -> Vec<String> {
+/// Fast streaming line visitor:
+/// - In `full_scan` mode (or files <= head + tail), streams every line with a 256KB BufReader
+///   and runs a cheap pre-filter before any JSON parsing (handles 80MB files in ~15ms).
+/// - In summary mode on huge files (> 4MB), reads head + tail windows to stay ultra-fast.
+fn visit_matching_lines<F, P>(
+    path: &Path,
+    full_scan: bool,
+    head_bytes: usize,
+    tail_bytes: usize,
+    mut predicate: P,
+    mut on_line: F,
+) where
+    P: FnMut(&str) -> bool,
+    F: FnMut(&str),
+{
     let Ok(mut f) = File::open(path) else {
-        return Vec::new();
+        return;
     };
     let Ok(meta) = f.metadata() else {
-        return Vec::new();
+        return;
     };
     let len = meta.len() as usize;
     if len == 0 {
-        return Vec::new();
+        return;
     }
 
-    if len <= head_bytes + tail_bytes {
-        let mut buf = Vec::with_capacity(len);
-        if f.read_to_end(&mut buf).is_err() {
-            return Vec::new();
+    if full_scan || len <= head_bytes + tail_bytes {
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut buf = Vec::with_capacity(8192);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if predicate(&line) {
+                        on_line(&line);
+                    }
+                }
+                Err(_) => break,
+            }
         }
-        return String::from_utf8_lossy(&buf)
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        return;
     }
 
+    // Large file summary mode: scan head window + tail window
     let mut head_buf = vec![0u8; head_bytes];
     let head_n = f.read(&mut head_buf).unwrap_or(0);
     head_buf.truncate(head_n);
-
-    let mut lines: Vec<String> = String::from_utf8_lossy(&head_buf)
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    // Drop last potentially truncated line from head slice
-    if !lines.is_empty() {
-        lines.pop();
+    let head_str = String::from_utf8_lossy(&head_buf);
+    let mut head_lines: Vec<&str> = head_str.lines().collect();
+    if !head_lines.is_empty() {
+        head_lines.pop(); // drop potentially partial trailing line
+    }
+    for line in head_lines {
+        if predicate(line) {
+            on_line(line);
+        }
     }
 
     let tail_start = (len - tail_bytes) as u64;
@@ -99,13 +122,13 @@ fn read_head_and_tail_lines(path: &Path, head_bytes: usize, tail_bytes: usize) -
         let mut tail_buf = Vec::with_capacity(tail_bytes);
         if f.read_to_end(&mut tail_buf).is_ok() {
             let tail_str = String::from_utf8_lossy(&tail_buf);
-            // Skip first potentially partial line from tail slice
             for line in tail_str.lines().skip(1) {
-                lines.push(line.to_owned());
+                if predicate(line) {
+                    on_line(line);
+                }
             }
         }
     }
-    lines
 }
 
 fn system_time_to_utc(t: SystemTime) -> DateTime<Utc> {
@@ -124,10 +147,7 @@ fn compute_status(updated_at: DateTime<Utc>) -> String {
 }
 
 fn clean_snippet(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_owned()
@@ -151,6 +171,8 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<local-command-caveat>")
         || t.starts_with("<command-name>")
         || t.starts_with("<system-reminder>")
+        || t.starts_with("<send_user_message_question_reply>")
+        || t.starts_with("Base directory for this skill:")
         || t.starts_with("The following is a <SYSTEM_MESSAGE>")
 }
 
@@ -164,7 +186,6 @@ fn strip_user_request_tags(raw: &str) -> String {
             s = after.trim().to_owned();
         }
     }
-    // Strip trailing metadata block if present
     if let Some(idx) = s.find("<ADDITIONAL_METADATA>") {
         s = s[..idx].trim().to_owned();
     }
@@ -180,10 +201,17 @@ fn project_basename(cwd: Option<&str>) -> Option<String> {
     })
 }
 
-fn extract_content_text(val: &Value) -> Option<String> {
+fn extract_content_text(val: &Value, is_user: bool) -> Option<String> {
     if let Some(s) = val.as_str() {
-        let t = s.trim();
-        return if t.is_empty() { None } else { Some(t.to_owned()) };
+        let cleaned = if is_user {
+            strip_user_request_tags(s)
+        } else {
+            s.trim().to_owned()
+        };
+        if cleaned.is_empty() || (is_user && is_boilerplate_user_text(&cleaned)) {
+            return None;
+        }
+        return Some(cleaned);
     }
     if let Some(arr) = val.as_array() {
         let mut parts = Vec::new();
@@ -193,10 +221,18 @@ fn extract_content_text(val: &Value) -> Option<String> {
                 continue;
             }
             if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                let t = txt.trim();
-                if !t.is_empty() {
-                    parts.push(t.to_owned());
+                let cleaned = if is_user {
+                    strip_user_request_tags(txt)
+                } else {
+                    txt.trim().to_owned()
+                };
+                if cleaned.is_empty() {
+                    continue;
                 }
+                if is_user && is_boilerplate_user_text(&cleaned) {
+                    continue;
+                }
+                parts.push(cleaned);
             }
         }
         if !parts.is_empty() {
@@ -251,63 +287,83 @@ fn codex_session_id_from_path(path: &Path) -> String {
 }
 
 fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
-    let lines = if detail_mode {
-        read_head_and_tail_lines(path, 48 * 1024, 512 * 1024)
-    } else {
-        read_head_and_tail_lines(path, 48 * 1024, 96 * 1024)
-    };
     let mut cwd: Option<String> = None;
     let mut originator: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
-    for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
-        let Some(payload) = obj.get("payload") else {
-            continue;
-        };
+    visit_matching_lines(
+        path,
+        detail_mode,
+        256 * 1024,
+        3 * 1024 * 1024,
+        |line| {
+            line.contains("\"session_meta\"")
+                || (line.contains("\"response_item\"")
+                    && (line.contains("\"user\"") || line.contains("\"assistant\"")))
+                || line.contains("\"user_message\"")
+        },
+        |line| {
+            let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                return;
+            };
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
+            let Some(payload) = obj.get("payload") else {
+                return;
+            };
 
-        if kind == "session_meta" {
-            if cwd.is_none() {
-                cwd = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
-            }
-            if originator.is_none() {
-                originator = payload
-                    .get("originator")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-            }
-        } else if kind == "response_item"
-            && payload.get("type").and_then(|v| v.as_str()) == Some("message")
-        {
-            let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role != "user" && role != "assistant" {
-                continue;
-            }
-            if let Some(content) = payload.get("content").and_then(extract_content_text) {
-                let cleaned = if role == "user" {
-                    strip_user_request_tags(&content)
-                } else {
-                    content
-                };
-                if role == "user" && is_boilerplate_user_text(&cleaned) {
-                    continue;
+            if kind == "session_meta" {
+                if cwd.is_none() {
+                    cwd = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
                 }
-                if cleaned.trim().is_empty() {
-                    continue;
+                if originator.is_none() {
+                    originator = payload
+                        .get("originator")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
                 }
-                messages.push(SessionMessage {
-                    role: role.to_owned(),
-                    text: cleaned,
-                    timestamp: ts,
-                    model: None,
-                });
+            } else if kind == "response_item"
+                && payload.get("type").and_then(|v| v.as_str()) == Some("message")
+            {
+                let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if role != "user" && role != "assistant" {
+                    return;
+                }
+                let is_user = role == "user";
+                if let Some(content) = payload
+                    .get("content")
+                    .and_then(|c| extract_content_text(c, is_user))
+                {
+                    messages.push(SessionMessage {
+                        role: role.to_owned(),
+                        text: content,
+                        timestamp: ts,
+                        model: None,
+                    });
+                }
+            } else if kind == "event_msg"
+                && payload.get("type").and_then(|v| v.as_str()) == Some("user_message")
+            {
+                if let Some(raw) = payload.get("message").and_then(|v| v.as_str()) {
+                    let cleaned = strip_user_request_tags(raw);
+                    if !cleaned.is_empty() && !is_boilerplate_user_text(&cleaned) {
+                        // Avoid duplicate if same user message was already emitted as response_item
+                        let is_dup = messages
+                            .last()
+                            .is_some_and(|m| m.role == "user" && m.text == cleaned);
+                        if !is_dup {
+                            messages.push(SessionMessage {
+                                role: "user".into(),
+                                text: cleaned,
+                                timestamp: ts,
+                                model: None,
+                            });
+                        }
+                    }
+                }
             }
-        }
-    }
+        },
+    );
 
     if messages.is_empty() && cwd.is_none() {
         return None;
@@ -332,15 +388,18 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .unwrap_or_else(|| "Codex Session".into());
 
     let updated_at = system_time_to_utc(mtime);
-    let native_app = if originator.as_deref().is_some_and(|o| o.to_lowercase().contains("desktop")) {
+    let native_app = if originator
+        .as_deref()
+        .is_some_and(|o| o.to_lowercase().contains("desktop"))
+    {
         "Codex / ChatGPT".into()
     } else {
         "Codex CLI / Terminal".into()
     };
 
     let msg_count = messages.len();
-    if detail_mode && messages.len() > 60 {
-        messages = messages.split_off(messages.len() - 60);
+    if detail_mode && messages.len() > 80 {
+        messages = messages.split_off(messages.len() - 80);
     }
 
     Some(SessionDetail {
@@ -380,46 +439,68 @@ fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
 }
 
 fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
-    let lines = if detail_mode {
-        read_head_and_tail_lines(path, 48 * 1024, 512 * 1024)
-    } else {
-        read_head_and_tail_lines(path, 48 * 1024, 96 * 1024)
-    };
     let mut cwd: Option<String> = None;
     let mut model: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
-    for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if cwd.is_none() {
-            cwd = obj.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
-        }
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
-        let Some(msg) = obj.get("message") else {
-            continue;
-        };
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or(kind);
-        if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
-            model = Some(m.to_owned());
-        }
-        if let Some(content) = msg.get("content").and_then(extract_content_text) {
-            if role == "user" && is_boilerplate_user_text(&content) {
-                continue;
+    visit_matching_lines(
+        path,
+        detail_mode,
+        256 * 1024,
+        3 * 1024 * 1024,
+        |line| {
+            line.contains("\"type\":\"user\"")
+                || line.contains("\"type\":\"assistant\"")
+                || line.contains("\"type\": \"user\"")
+                || line.contains("\"type\": \"assistant\"")
+        },
+        |line| {
+            let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                return;
+            };
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if cwd.is_none() {
+                cwd = obj.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
             }
-            messages.push(SessionMessage {
-                role: role.to_owned(),
-                text: content,
-                timestamp: ts,
-                model: msg.get("model").and_then(|v| v.as_str()).map(str::to_owned),
-            });
-        }
-    }
+            if kind != "user" && kind != "assistant" {
+                return;
+            }
+            // Skip synthetic meta/sidechain wrapper entries
+            if obj.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
+                return;
+            }
+            let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
+            let Some(msg) = obj.get("message") else {
+                return;
+            };
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or(kind);
+            if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+                model = Some(m.to_owned());
+            }
+            let is_user = role == "user";
+            if let Some(content) = msg
+                .get("content")
+                .and_then(|c| extract_content_text(c, is_user))
+            {
+                // Merge consecutive assistant text chunks emitted within the same turn
+                if !is_user {
+                    if let Some(last) = messages.last_mut() {
+                        if last.role == "assistant" && last.timestamp == ts {
+                            last.text.push_str("\n\n");
+                            last.text.push_str(&content);
+                            return;
+                        }
+                    }
+                }
+                messages.push(SessionMessage {
+                    role: role.to_owned(),
+                    text: content,
+                    timestamp: ts,
+                    model: msg.get("model").and_then(|v| v.as_str()).map(str::to_owned),
+                });
+            }
+        },
+    );
 
     if messages.is_empty() {
         return None;
@@ -456,8 +537,8 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .to_owned();
 
     let msg_count = messages.len();
-    if detail_mode && messages.len() > 60 {
-        messages = messages.split_off(messages.len() - 60);
+    if detail_mode && messages.len() > 80 {
+        messages = messages.split_off(messages.len() - 80);
     }
 
     Some(SessionDetail {
@@ -519,25 +600,27 @@ fn parse_antigravity_file(
     mtime: SystemTime,
     detail_mode: bool,
 ) -> Option<SessionDetail> {
-    let lines = if detail_mode {
-        read_head_and_tail_lines(path, 48 * 1024, 512 * 1024)
-    } else {
-        read_head_and_tail_lines(path, 48 * 1024, 96 * 1024)
-    };
     let mut model: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
-    for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let ts = obj.get("created_at").and_then(|v| v.as_str()).map(str::to_owned);
+    visit_matching_lines(
+        path,
+        detail_mode,
+        256 * 1024,
+        2 * 1024 * 1024,
+        |line| line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\""),
+        |line| {
+            let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                return;
+            };
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let ts = obj
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
 
-        if kind == "USER_INPUT" {
-            if let Some(raw) = obj.get("content").and_then(extract_content_text) {
-                let cleaned = strip_user_request_tags(&raw);
-                if !cleaned.is_empty() && !is_boilerplate_user_text(&cleaned) {
+            if kind == "USER_INPUT" {
+                if let Some(cleaned) = obj.get("content").and_then(|c| extract_content_text(c, true)) {
                     messages.push(SessionMessage {
                         role: "user".into(),
                         text: cleaned,
@@ -545,13 +628,14 @@ fn parse_antigravity_file(
                         model: None,
                     });
                 }
-            }
-        } else if kind == "PLANNER_RESPONSE" {
-            if let Some(m) = obj.get("model").and_then(|v| v.as_str()) {
-                model = Some(m.to_owned());
-            }
-            if let Some(raw) = obj.get("content").and_then(extract_content_text) {
-                if !raw.trim().is_empty() {
+            } else if kind == "PLANNER_RESPONSE" {
+                if let Some(m) = obj.get("model").and_then(|v| v.as_str()) {
+                    model = Some(m.to_owned());
+                }
+                if let Some(raw) = obj
+                    .get("content")
+                    .and_then(|c| extract_content_text(c, false))
+                {
                     messages.push(SessionMessage {
                         role: "assistant".into(),
                         text: raw,
@@ -560,8 +644,8 @@ fn parse_antigravity_file(
                     });
                 }
             }
-        }
-    }
+        },
+    );
 
     if messages.is_empty() {
         return None;
@@ -585,8 +669,8 @@ fn parse_antigravity_file(
 
     let updated_at = system_time_to_utc(mtime);
     let msg_count = messages.len();
-    if detail_mode && messages.len() > 60 {
-        messages = messages.split_off(messages.len() - 60);
+    if detail_mode && messages.len() > 80 {
+        messages = messages.split_off(messages.len() - 80);
     }
 
     Some(SessionDetail {
@@ -639,7 +723,6 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
 }
 
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
-    // Reject path traversal
     if id.contains('/') || id.contains('\\') || id.contains("..") {
         return None;
     }

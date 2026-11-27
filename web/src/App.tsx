@@ -190,7 +190,7 @@ export default function App() {
   const notifEnabled = data?.notifications?.enabled ?? true;
 
   return (
-    <div className="min-h-screen pb-12">
+    <div className={view === 'sessions' ? 'min-h-screen' : 'min-h-screen pb-12'}>
       {/* Frosted Minimal Topbar */}
       <header
         className="sticky top-0 z-30 border-b backdrop-blur-md"
@@ -350,11 +350,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Single-Glance Bento Workspace */}
-      <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
-        {view === 'sessions' ? (
-          <SessionsView lang={lang} privacy={privacy} onToast={showToast} />
-        ) : loading || !data ? (
+      {/* Main Workspace */}
+      {view === 'sessions' ? (
+        <SessionsView lang={lang} privacy={privacy} onToast={showToast} />
+      ) : (
+        <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
+          {loading || !data ? (
           <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
             {t.loading}
           </div>
@@ -548,8 +549,9 @@ export default function App() {
               </aside>
             </div>
           </>
-        )}
-      </main>
+          )}
+        </main>
+      )}
 
       <AddAccountModal
         open={addOpen}
