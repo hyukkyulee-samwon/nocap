@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   Check,
+  ChevronDown,
   Copy,
   FolderOpen,
   PanelLeftClose,
@@ -12,12 +13,20 @@ import {
   RefreshCw,
   Search,
   Square,
+  Terminal,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type { ProviderKind, PublicAccount, SessionDetail, SessionSummary } from '../types';
-import { formatCountdown, formatShortDate, formatTokens, providerMeta, quotaFillColor } from '../utils';
+import {
+  formatCountdown,
+  formatShortDate,
+  formatTokens,
+  maskIdentity,
+  providerMeta,
+  quotaFillColor,
+} from '../utils';
 import { MarkdownContent } from './MarkdownContent';
 
 interface Props {
@@ -85,6 +94,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
   const [startingNewChat, setStartingNewChat] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [expandedQuotaProv, setExpandedQuotaProv] = useState<ProviderKind | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -358,7 +368,7 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
                 const p = list[0].windows[0]?.remaining_percent;
                 return p != null ? Math.round(p) : null;
               })();
-        return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked };
+        return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked, list };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [accounts]);
@@ -780,83 +790,190 @@ export function SessionsView({ lang, privacy, accounts, onOpenSetup, onToast }: 
             )}
           </div>
 
-          {/* Live Quota Mini-Strip + Compact Bottom Native App Dock */}
+          {/* Expandable Live Quota Mini-Strip + Terminal-Only Dock */}
           <div className="border-t p-2.5 space-y-2" style={{ borderColor: 'var(--border)' }}>
             {providerQuotaSummary.length > 0 && (
-              <div className="space-y-1.5 rounded-xl border p-2.5" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
-                {providerQuotaSummary.map((item) => (
-                  <div key={item.prov} className="space-y-1">
-                    <div className="flex items-center justify-between text-[10.5px]">
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: item.meta.dotColor }}
-                        />
-                        <span>{item.meta.name}</span>
-                      </span>
-                      <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
-                        {item.minSession5h !== null && (
-                          <span
-                            className="mr-1 font-semibold"
-                            style={{
-                              color:
-                                item.minSession5h <= 20
-                                  ? 'var(--danger-ink)'
-                                  : 'var(--ink)',
-                            }}
-                          >
-                            5h {item.minSession5h}%
-                          </span>
-                        )}
-                        {item.pct !== null ? `Wk ${item.pct}%` : ''}
-                        {item.banked > 0 ? ` · +${item.banked}BR` : ''}
-                      </span>
-                    </div>
+              <div
+                className="max-h-[260px] space-y-1 overflow-y-auto rounded-xl border p-2"
+                style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+              >
+                {providerQuotaSummary.map((item) => {
+                  const isOpen = expandedQuotaProv === item.prov;
+                  return (
                     <div
-                      className="h-1 w-full overflow-hidden rounded-full"
-                      style={{ backgroundColor: 'var(--surface-subtle)' }}
+                      key={item.prov}
+                      className="rounded-lg transition"
+                      style={{
+                        backgroundColor: isOpen ? 'var(--surface-subtle)' : 'transparent',
+                      }}
                     >
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${item.pct ?? 0}%`,
-                          backgroundColor: quotaFillColor(item.pct),
-                        }}
-                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedQuotaProv((prev) => (prev === item.prov ? null : item.prov))
+                        }
+                        className="w-full space-y-1 rounded-lg px-1.5 py-1 text-left transition hover:opacity-85 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="inline-flex items-center gap-1.5 font-medium">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: item.meta.dotColor }}
+                            />
+                            <span>{item.meta.name}</span>
+                            <ChevronDown
+                              className={`h-3 w-3 opacity-50 transition-transform ${isOpen ? 'rotate-180' : ''}`}
+                            />
+                          </span>
+                          <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
+                            {item.minSession5h !== null && (
+                              <span
+                                className="mr-1 font-semibold"
+                                style={{
+                                  color:
+                                    item.minSession5h <= 20
+                                      ? 'var(--danger-ink)'
+                                      : 'var(--ink)',
+                                }}
+                              >
+                                5h {item.minSession5h}%
+                              </span>
+                            )}
+                            {item.pct !== null ? `Wk ${item.pct}%` : ''}
+                            {item.banked > 0 ? ` · +${item.banked}BR` : ''}
+                          </span>
+                        </div>
+                        <div
+                          className="h-1 w-full overflow-hidden rounded-full"
+                          style={{ backgroundColor: isOpen ? 'var(--border)' : 'var(--surface-subtle)' }}
+                        >
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${item.pct ?? 0}%`,
+                              backgroundColor: quotaFillColor(item.pct),
+                            }}
+                          />
+                        </div>
+                      </button>
+
+                      {isOpen && (
+                        <div
+                          className="space-y-2 border-t px-2 pb-2 pt-1.5 text-[10px]"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          {item.list.map((acc) => {
+                            const earliestBr = acc.banked_resets[0];
+                            return (
+                              <div key={acc.id} className="space-y-1">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span
+                                    className="truncate font-semibold"
+                                    style={{ color: 'var(--ink)' }}
+                                    title={maskIdentity(acc.label, privacy)}
+                                  >
+                                    {maskIdentity(acc.label, privacy)}
+                                  </span>
+                                  <span
+                                    className="shrink-0 font-mono-num"
+                                    style={{ color: 'var(--ink-muted)' }}
+                                  >
+                                    {acc.token_estimate.tier_label.split('·')[0].trim()}
+                                  </span>
+                                </div>
+                                <div
+                                  className="flex items-center justify-between font-mono-num"
+                                  style={{ color: 'var(--ink-secondary)' }}
+                                >
+                                  <span>
+                                    {acc.token_estimate.total_available_tokens != null
+                                      ? `~${formatTokens(acc.token_estimate.total_available_tokens)} tok`
+                                      : '—'}
+                                    {acc.token_estimate.total_available_value_usd != null &&
+                                    acc.token_estimate.total_available_value_usd > 0
+                                      ? ` · ≈$${Math.round(acc.token_estimate.total_available_value_usd)}`
+                                      : ''}
+                                  </span>
+                                  {acc.banked_resets.length > 0 && (
+                                    <span
+                                      className="font-semibold"
+                                      style={{
+                                        color:
+                                          acc.earliest_banked_expiry_hours != null &&
+                                          acc.earliest_banked_expiry_hours <= 120
+                                            ? 'var(--danger-ink)'
+                                            : 'var(--ink-secondary)',
+                                      }}
+                                    >
+                                      +{acc.banked_resets.length}BR
+                                      {earliestBr?.expires_at
+                                        ? ` (${formatCountdown(earliestBr.expires_at, lang)})`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="space-y-0.5">
+                                  {acc.windows.slice(0, 3).map((w) => {
+                                    const p =
+                                      w.remaining_percent != null
+                                        ? Math.round(w.remaining_percent)
+                                        : null;
+                                    return (
+                                      <div
+                                        key={w.label}
+                                        className="flex items-center justify-between gap-1 font-mono-num"
+                                        style={{ color: 'var(--ink-muted)' }}
+                                      >
+                                        <span className="truncate">{w.label}</span>
+                                        <span className="shrink-0">
+                                          {w.resets_at && (
+                                            <span className="mr-1 opacity-80">
+                                              {formatCountdown(w.resets_at, lang)} ·{' '}
+                                              {formatShortDate(w.resets_at, lang)}
+                                            </span>
+                                          )}
+                                          <strong
+                                            style={{
+                                              color:
+                                                p !== null && p <= 15
+                                                  ? 'var(--danger-ink)'
+                                                  : 'var(--ink)',
+                                            }}
+                                          >
+                                            {p !== null ? `${p}%` : '—'}
+                                          </strong>
+                                        </span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-1.5">
-              {(
-                [
-                  { provider: 'antigravity' as const, label: 'Antigravity', app: 'Antigravity', dot: '#2563eb' },
-                  { provider: 'claude' as const, label: 'Claude', app: 'Claude', dot: '#d97706' },
-                  { provider: 'codex' as const, label: 'ChatGPT', app: 'ChatGPT', dot: '#10b981' },
-                  { provider: 'codex' as const, label: 'Terminal', app: 'Terminal', dot: '#71717a' },
-                ] as const
-              ).map((btn) => (
-                <button
-                  key={btn.label}
-                  type="button"
-                  onClick={() => handleOpenApp(btn.provider, undefined, btn.app)}
-                  className="inline-flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--surface)',
-                    borderColor: 'var(--border)',
-                    color: 'var(--ink-secondary)',
-                  }}
-                >
-                  <span className="inline-flex items-center gap-1.5 truncate">
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: btn.dot }} />
-                    <span className="truncate">{btn.label}</span>
-                  </span>
-                  <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
-                </button>
-              ))}
-            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenApp('codex', undefined, 'Terminal')}
+              className="inline-flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--border)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Terminal className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                <span className="truncate">Terminal</span>
+              </span>
+              <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
+            </button>
           </div>
         </aside>
       )}

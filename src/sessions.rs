@@ -1419,14 +1419,14 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                 let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
                 // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs)
                 let send_part = if req.auto_send {
-                    "\n  delay 0.18\n  key code 36"
+                    "\n  delay 0.22\n  key code 36"
                 } else {
                     ""
                 };
                 let script = format!(
                     concat!(
                         "tell application \"{}\" to activate\n",
-                        "delay 0.45\n",
+                        "delay 0.55\n",
                         "tell application \"System Events\"\n",
                         "  key code 9 using command down{}\n",
                         "end tell"
@@ -1444,7 +1444,11 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                     }
                     Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                        if stderr.contains("not allowed")
+                        if stderr.contains("-1743") || stderr.contains("Not authorized to send Apple events") {
+                            paste_hint = Some(
+                                "Automation permission required (System Settings → Privacy & Security → Automation → allow nocap → System Events), or press ⌘V now.".into(),
+                            );
+                        } else if stderr.contains("not allowed")
                             || stderr.contains("1002")
                             || stderr.contains("assistive")
                         {
