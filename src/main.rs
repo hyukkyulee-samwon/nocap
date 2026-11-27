@@ -5,6 +5,7 @@ mod news;
 mod notifier;
 mod oauth;
 mod providers;
+mod sessions;
 mod store;
 
 use axum::{
@@ -174,7 +175,10 @@ async fn main() {
         .route("/oauth/sessions/{id}", get(get_oauth_session))
         .route("/oauth/sessions/{id}/code", post(post_oauth_code))
         .route("/oauth/sessions/{id}/open", post(post_oauth_open_browser))
-        .route("/oauth/google/callback", get(get_google_callback));
+        .route("/oauth/google/callback", get(get_google_callback))
+        .route("/sessions", get(get_sessions))
+        .route("/sessions/{provider}/{id}", get(get_session_detail))
+        .route("/sessions/open", post(post_open_native_app));
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = Router::new()
@@ -700,4 +704,57 @@ fn strip_http_header(raw: &str) -> String {
     raw.split_once("\r\n\r\n")
         .map(|(_, body)| body.to_owned())
         .unwrap_or_else(|| raw.to_owned())
+}
+
+#[derive(Deserialize, Default)]
+struct SessionsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(40).clamp(1, 100);
+    let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions(limit))
+        .await
+        .unwrap_or_default();
+    Json(list)
+}
+
+async fn get_session_detail(
+    Path((provider_str, id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let provider = match provider_str.to_lowercase().as_str() {
+        "codex" => ProviderKind::Codex,
+        "claude" => ProviderKind::Claude,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid provider" })),
+            )
+                .into_response();
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || sessions::get_session_detail(provider, &id))
+        .await
+        .ok()
+        .flatten();
+    match res {
+        Some(detail) => Json(detail).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_open_native_app(Json(req): Json<sessions::OpenNativeAppReq>) -> impl IntoResponse {
+    match sessions::open_native_app(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }

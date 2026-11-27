@@ -5,8 +5,11 @@ import type {
   NewsSnapshot,
   NotificationSettings,
   OAuthSessionView,
+  OpenNativeAppResp,
   PromoEvent,
   ProviderKind,
+  SessionDetail,
+  SessionSummary,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -112,4 +115,16 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', { method: 'POST' }),
+  getSessions: (limit = 40) => request<SessionSummary[]>(`/api/sessions?limit=${limit}`),
+  getSessionDetail: (provider: ProviderKind, id: string) =>
+    request<SessionDetail>(`/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`),
+  openNativeApp: (payload: {
+    provider: ProviderKind;
+    prompt?: string;
+    app_override?: string;
+  }) =>
+    request<OpenNativeAppResp>('/api/sessions/open', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

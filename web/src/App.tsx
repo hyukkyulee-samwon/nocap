@@ -11,8 +11,10 @@ import { NewsPanel } from './components/NewsPanel';
 import { AddAccountModal } from './components/AddAccountModal';
 import { EditAccountModal } from './components/EditAccountModal';
 import { LogoMark } from './components/Logo';
+import { SessionsView } from './components/SessionsView';
 
 export default function App() {
+  const [view, setView] = useState<'quotas' | 'sessions'>('quotas');
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('nocap-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() =>
     localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en',
@@ -195,16 +197,44 @@ export default function App() {
         style={{ backgroundColor: 'var(--topbar-bg)', borderColor: 'var(--border)' }}
       >
         <div className="mx-auto flex h-13 max-w-[1320px] items-center justify-between gap-2 px-4 sm:px-6">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <LogoMark size={24} className="shrink-0" />
-            <span className="text-[15px] font-bold tracking-tight">nocap</span>
-            <span
-              className="hidden h-3.5 w-px md:inline-block"
-              style={{ backgroundColor: 'var(--border-strong)' }}
-            />
-            <span className="hidden truncate text-xs md:inline" style={{ color: 'var(--ink-muted)' }}>
-              {t.subtitle}
-            </span>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <LogoMark size={24} className="shrink-0" />
+              <span className="text-[15px] font-bold tracking-tight">nocap</span>
+            </div>
+
+            <nav
+              className="flex items-center gap-0.5 rounded-lg p-0.5 text-xs"
+              style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
+            >
+              {(
+                [
+                  { id: 'quotas', label: lang === 'ko' ? '쿼터' : 'Quotas' },
+                  { id: 'sessions', label: lang === 'ko' ? '통합 세션' : 'Sessions' },
+                ] as const
+              ).map((tab) => {
+                const active = view === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setView(tab.id)}
+                    className="rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--surface)',
+                            color: 'var(--ink)',
+                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                          }
+                        : { color: 'var(--ink-muted)' }
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </nav>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -322,7 +352,9 @@ export default function App() {
 
       {/* Main Single-Glance Bento Workspace */}
       <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
-        {loading || !data ? (
+        {view === 'sessions' ? (
+          <SessionsView lang={lang} privacy={privacy} onToast={showToast} />
+        ) : loading || !data ? (
           <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
             {t.loading}
           </div>
