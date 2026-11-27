@@ -214,19 +214,19 @@ export function SetupGuideModal({
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold">
                       {ko
-                        ? '1. 손쉬운 사용 권한 (자동 붙여넣기 ⌘V)'
-                        : '1. Accessibility Permission (Auto-Paste ⌘V)'}
+                        ? '1. 세션 전송 방식 & 손쉬운 사용 권한 (선택)'
+                        : '1. Thread Handoff & Accessibility (Optional)'}
                     </span>
                     <StatusPill
                       ok={Boolean(status?.accessibility_granted)}
                       okLabel={ko ? '허용됨' : 'Granted'}
-                      todoLabel={ko ? '설정 필요' : 'Action needed'}
+                      todoLabel={ko ? '선택 사항' : 'Optional'}
                     />
                   </div>
                   <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
                     {ko
-                      ? 'Sessions에서 Enter를 누르면 Claude · ChatGPT · Antigravity 입력창에 프롬프트를 자동 붙여넣기(⌘V)할 때 필요합니다.'
-                      : 'Lets nocap auto-paste (⌘V) drafted prompts straight into Claude, ChatGPT, or Antigravity when you press Enter.'}
+                      ? 'Codex·Claude는 네이티브 CLI와 공식 딥링크로 권한 없이도 정확한 스레드에 바로 이동·전송됩니다. Antigravity는 외부 대화 딥링크 미지원으로 다른 대화 오염을 막기 위해 안전 복사(클립보드 복사 후 직접 ⌘V)로 동작합니다.'
+                      : 'Codex & Claude resume and jump to exact threads directly via native CLI & official deep links (no Accessibility needed). Antigravity uses Safe Copy mode (clipboard + app focus) so it never pastes into the wrong chat.'}
                   </p>
                   {!status?.accessibility_granted && (
                     <ol

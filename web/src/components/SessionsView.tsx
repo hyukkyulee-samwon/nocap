@@ -1368,6 +1368,26 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
               }}
               className="mx-auto max-w-[740px]"
             >
+              {selectedSummary.provider === 'antigravity' && (
+                <div
+                  className="mb-2 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[11px]"
+                  style={{
+                    backgroundColor: '#2563eb0d',
+                    borderColor: '#2563eb2e',
+                    color: 'var(--ink-secondary)',
+                  }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: '#2563eb' }}
+                  />
+                  <span>
+                    {ko
+                      ? 'Antigravity는 외부 대화 딥링크·직접 전송을 아직 미지원합니다. 다른 대화 오염을 막기 위해 Enter 시 프롬프트를 복사하고 앱만 엽니다 — 앱에서 해당 대화를 선택한 뒤 ⌘V 해주세요.'
+                      : 'Antigravity does not expose external thread deep links yet. To prevent pasting into the wrong chat, Enter safely copies your prompt & focuses the app — select the matching chat, then press ⌘V.'}
+                  </span>
+                </div>
+              )}
               <div
                 className="flex items-end gap-2 rounded-[26px] border px-4 py-2.5 shadow-sm transition"
                 style={{
