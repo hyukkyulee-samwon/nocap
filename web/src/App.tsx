@@ -73,19 +73,24 @@ export default function App() {
 
   useEffect(() => {
     loadDashboard();
+    const interval = setInterval(loadDashboard, 30000);
+    return () => clearInterval(interval);
+  }, [loadDashboard]);
+
+  // Check setup status once on mount; only auto-open onboarding when zero accounts are connected yet
+  useEffect(() => {
     api
       .getSetupStatus()
       .then((s) => {
         setSetupStatus(s);
-        // Friendly macOS first-run onboarding: auto-open once if setup steps remain
-        if (!localStorage.getItem('nocap-onboarding-done') && s.ready_count < s.total_steps) {
+        if (s.accounts_count > 0) {
+          localStorage.setItem('nocap-onboarding-done', '1');
+        } else if (!localStorage.getItem('nocap-onboarding-done')) {
           setSetupOpen(true);
         }
       })
       .catch(() => {});
-    const interval = setInterval(loadDashboard, 30000);
-    return () => clearInterval(interval);
-  }, [loadDashboard]);
+  }, []);
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
@@ -263,7 +268,7 @@ export default function App() {
             >
               <ShieldCheck className="h-3.5 w-3.5" />
               <span className="hidden md:inline">{lang === 'ko' ? '설정 안내' : 'Setup'}</span>
-              {setupStatus && setupStatus.ready_count < setupStatus.total_steps && (
+              {setupStatus && setupStatus.accounts_count === 0 && (
                 <span
                   className="h-1.5 w-1.5 rounded-full"
                   style={{ backgroundColor: 'var(--warn-ink)' }}

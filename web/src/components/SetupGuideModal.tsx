@@ -245,6 +245,11 @@ export function SetupGuideModal({
                       </li>
                       <li>
                         {ko
+                          ? '이미 nocap이 켜져 있는데 계속 미승인으로 뜨면(앱 업데이트 후), 목록에서 한 번 껐다가 다시 켜거나 -로 제거 후 /Applications/nocap.app을 다시 추가해 주세요.'
+                          : 'If nocap is already toggled ON after an app update, toggle it OFF then ON once (or remove & re-add /Applications/nocap.app) to refresh macOS signature trust.'}
+                      </li>
+                      <li>
+                        {ko
                           ? '이 창으로 돌아오면 자동으로 상태가 갱신됩니다.'
                           : 'Return to this window — status updates automatically.'}
                       </li>

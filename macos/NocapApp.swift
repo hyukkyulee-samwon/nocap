@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
 import WebKit
 
@@ -538,11 +539,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.syncAccessibilityStatus()
             self?.store.startPolling()
         }
         if !launchInBackground {
             openDashboardWindow()
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        syncAccessibilityStatus()
+    }
+
+    private func syncAccessibilityStatus() {
+        let trusted = AXIsProcessTrusted()
+        guard let url = URL(string: "http://127.0.0.1:4747/api/setup/app-ax") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["trusted": trusted])
+        URLSession.shared.dataTask(with: req).resume()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -665,6 +681,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let proc = Process()
         proc.executableURL = bin
         proc.currentDirectoryURL = resDir
+        var env = ProcessInfo.processInfo.environment
+        if AXIsProcessTrusted() {
+            env["NOCAP_PARENT_AX"] = "1"
+        }
+        proc.environment = env
         try? proc.run()
         backendProcess = proc
 

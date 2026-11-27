@@ -1,7 +1,16 @@
 use crate::models::PersistedStore;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::process::Command;
+
+static PARENT_APP_AX_TRUSTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_parent_app_accessibility(trusted: bool) {
+    PARENT_APP_AX_TRUSTED.store(trusted, Ordering::Relaxed);
+}
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -12,6 +21,12 @@ unsafe extern "C" {
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
+        if PARENT_APP_AX_TRUSTED.load(Ordering::Relaxed) {
+            return true;
+        }
+        if std::env::var("NOCAP_PARENT_AX").as_deref() == Ok("1") {
+            return true;
+        }
         unsafe { AXIsProcessTrusted() }
     }
     #[cfg(not(target_os = "macos"))]
@@ -42,6 +57,11 @@ pub struct OpenSettingsReq {
 #[derive(Debug, Deserialize)]
 pub struct LaunchAtLoginReq {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ParentAxReq {
+    pub trusted: bool,
 }
 
 fn launch_agent_plist_path() -> Option<PathBuf> {
