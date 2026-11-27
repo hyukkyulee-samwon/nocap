@@ -50,6 +50,8 @@ pub struct OpenNativeAppReq {
     pub app_override: Option<String>,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
+    #[serde(default = "default_true")]
+    pub auto_send: bool,
 }
 
 fn default_true() -> bool {
@@ -62,6 +64,7 @@ pub struct OpenNativeAppResp {
     pub app_opened: String,
     pub copied_prompt: bool,
     pub auto_pasted: bool,
+    pub auto_sent: bool,
     pub paste_hint: Option<String>,
 }
 
@@ -850,21 +853,26 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             .await;
         if status.is_ok_and(|s| s.success()) {
             let mut auto_pasted = false;
+            let mut auto_sent = false;
             let mut paste_hint = None;
 
             if copied_prompt && req.auto_paste {
                 let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
-                // Use physical `key code 9` (V) instead of `keystroke "v"` so Cmd+V works
-                // reliably even when a Korean / Japanese / non-Latin IME is active!
+                // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs)
+                let send_part = if req.auto_send {
+                    "\n  delay 0.18\n  key code 36"
+                } else {
+                    ""
+                };
                 let script = format!(
                     concat!(
                         "tell application \"{}\" to activate\n",
                         "delay 0.45\n",
                         "tell application \"System Events\"\n",
-                        "  key code 9 using command down\n",
+                        "  key code 9 using command down{}\n",
                         "end tell"
                     ),
-                    escaped_app
+                    escaped_app, send_part
                 );
                 match Command::new("/usr/bin/osascript")
                     .args(["-e", &script])
@@ -873,6 +881,7 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                 {
                     Ok(out) if out.status.success() => {
                         auto_pasted = true;
+                        auto_sent = req.auto_send;
                     }
                     Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -898,6 +907,7 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                 app_opened: app.clone(),
                 copied_prompt,
                 auto_pasted,
+                auto_sent,
                 paste_hint,
             });
         }

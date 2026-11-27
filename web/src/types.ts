@@ -250,6 +250,7 @@ export interface OpenNativeAppResp {
   app_opened: string;
   copied_prompt: boolean;
   auto_pasted: boolean;
+  auto_sent: boolean;
   paste_hint: string | null;
 }
 
