@@ -1,6 +1,23 @@
 import type { ProviderKind } from './types';
 import type { Lang } from './i18n';
 
+export function getLocalTimeZoneShort(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(
+      new Date(),
+    );
+    const tz = parts.find((p) => p.type === 'timeZoneName')?.value;
+    if (tz) return tz;
+  } catch {
+    // fallback below
+  }
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+  } catch {
+    return 'Local';
+  }
+}
+
 export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en'): string {
   if (!iso) return '—';
   const diffMs = new Date(iso).getTime() - Date.now();
@@ -20,25 +37,34 @@ export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en
   return `${mins}m`;
 }
 
-export function formatShortDate(iso: string | null | undefined, lang: Lang = 'en'): string {
+export function formatShortDate(
+  iso: string | null | undefined,
+  lang: Lang = 'en',
+  showTz = false,
+): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  if (lang === 'ko') {
-    return d.toLocaleString('ko-KR', {
-      month: 'numeric',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-  }
-  return d.toLocaleString('en-US', {
-    month: 'short',
+  const opts: Intl.DateTimeFormatOptions = {
+    month: lang === 'ko' ? 'numeric' : 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
+    ...(showTz ? { timeZoneName: 'short' } : {}),
+  };
+  return d.toLocaleString(lang === 'ko' ? 'ko-KR' : 'en-US', opts);
+}
+
+export function formatCalendarDate(iso: string | null | undefined, lang: Lang = 'en'): string {
+  if (!iso) return '—';
+  const raw = iso.slice(0, 10);
+  const [y, m, d] = raw.split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  const local = new Date(y, m - 1, d);
+  return local.toLocaleDateString(lang === 'ko' ? 'ko-KR' : 'en-US', {
+    month: lang === 'ko' ? 'numeric' : 'short',
+    day: 'numeric',
   });
 }
 
@@ -115,7 +141,7 @@ export function providerMeta(provider: ProviderKind) {
 
 export function quotaFillColor(remaining: number | null): string {
   if (remaining === null) return '#a1a1aa';
-  if (remaining <= 10) return '#dc2626';
-  if (remaining <= 30) return '#d97706';
+  if (remaining <= 15) return '#dc2626';
+  if (remaining <= 35) return '#d97706';
   return '#16a34a';
 }

@@ -57,6 +57,38 @@ Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`:
    curl -s -X POST http://127.0.0.1:4747/api/refresh
    ```
 
+## 4. Connect `nocap` Directly Inside Your Chat (CLI + Skill — Recommended, Zero Context Overhead)
+Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives instant in-chat answers with **zero permanent MCP schema token overhead** and works across Claude Code, OpenAI Codex, Antigravity, and Cursor with zero restart:
+
+1. **Install the `nocap` CLI symlink on `PATH`:**
+   ```bash
+   mkdir -p "$HOME/.local/bin"
+   ln -sf "$(pwd)/target/release/token-radar" "$HOME/.local/bin/nocap"
+   # If /opt/homebrew/bin exists and is writable, also symlink there so non-login shells find it immediately:
+   [ -w /opt/homebrew/bin ] && ln -sf "$(pwd)/target/release/token-radar" /opt/homebrew/bin/nocap || true
+   ```
+
+2. **Install the thin `nocap` Skill into the user's agent(s):**
+   ```bash
+   # Claude Code
+   mkdir -p "$HOME/.claude/skills/nocap" && cp skills/nocap/SKILL.md "$HOME/.claude/skills/nocap/SKILL.md"
+   # OpenAI Codex
+   mkdir -p "$HOME/.codex/skills/nocap" && cp skills/nocap/SKILL.md "$HOME/.codex/skills/nocap/SKILL.md"
+   # Antigravity (if ~/.gemini/config/skills exists)
+   [ -d "$HOME/.gemini/config/skills" ] && mkdir -p "$HOME/.gemini/config/skills/nocap" && cp skills/nocap/SKILL.md "$HOME/.gemini/config/skills/nocap/SKILL.md" || true
+   ```
+
+3. **Verify instant in-chat CLI:**
+   ```bash
+   nocap cook
+   ```
+
+4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
+   ```bash
+   claude mcp add nocap -- "$(pwd)/target/release/token-radar" --mcp
+   ```
+   Exposes `nocap_cook_order`, `nocap_status`, and `nocap_refresh`.
+
 ## Security Rules for Agents
 - Never read, print, or upload `~/Library/Application Support/token-radar/store.json`.
 - Never ask users to paste raw API tokens or cookies into chat; always use the local discovery or OAuth endpoints above.

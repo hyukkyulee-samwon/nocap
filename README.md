@@ -26,10 +26,32 @@
 
 ## Install & Connect with Your AI Agent (1 Copy-Paste)
 
-Already using **Claude Code**, **OpenAI Codex**, or **Antigravity**? Don't set this up by hand — just paste this prompt into your agent. This repo ships with an [`AGENTS.md`](AGENTS.md) runbook so your agent checks prerequisites, builds the native macOS menu bar app, and connects all your accounts automatically:
+Already using **Claude Code**, **OpenAI Codex**, or **Antigravity**? Don't set this up by hand — just paste this prompt into your agent. This repo ships with an [`AGENTS.md`](AGENTS.md) runbook so your agent builds `nocap.app`, connects all your accounts, and installs the `nocap` CLI + Skill straight into your chat:
 
 ```text
-Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AGENTS.md to build & launch the macOS menu bar app, auto-discover my local Codex / Claude / Antigravity logins, and open OAuth login for any extra accounts I have.
+Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AGENTS.md to build & launch nocap.app, auto-discover my local Codex / Claude / Antigravity logins, connect any extra accounts via OAuth, and install the nocap CLI + Skill so I can ask "what should I cook?" right inside chat.
+```
+
+---
+
+## Use Right Inside Your Chat (CLI + Skill — Zero Context Overhead)
+
+The best quota advisor is the one **you never have to switch windows to check**. Following the lightweight **CLI + thin Skill** pattern (zero permanent MCP schema bloat, works across **Claude Code**, **OpenAI Codex**, **Antigravity**, and **Cursor** with no restart), you can just ask right inside chat:
+
+> *"What should I cook right now?"* / *"Which account has resets expiring soonest?"*
+
+| Command / Tool | What It Does |
+| :--- | :--- |
+| `nocap cook [--task coding]` | Instant ranked **#1–#3 Cook Order**, native app to open, remaining tokens/value, and soonest **Banked Reset expiry in your local timezone**. |
+| `nocap status` | Full multi-account quota snapshot, all Banked Reset local-timezone expiry dates, 14-day deadlines, and live `codex-reset.com` 24h/48h reset odds. |
+| `nocap refresh` | Force-syncs live quotas from every connected provider and prints the fresh Cook Order. |
+| `nocap --mcp` *(optional)* | Built-in zero-dependency stdio MCP server (`nocap_cook_order`, `nocap_status`, `nocap_refresh`) for MCP-only clients like Claude Desktop. |
+
+```bash
+# Symlink the CLI + copy the thin bootstrap Skill
+ln -sf ~/apps/nocap/target/release/token-radar /opt/homebrew/bin/nocap
+mkdir -p ~/.claude/skills/nocap && cp ~/apps/nocap/skills/nocap/SKILL.md ~/.claude/skills/nocap/
+nocap cook
 ```
 
 ---

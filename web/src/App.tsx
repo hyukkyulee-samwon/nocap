@@ -29,7 +29,8 @@ export default function App() {
 
   const [filter, setFilter] = useState<'all' | ProviderKind>('all');
   const [taskFilter, setTaskFilter] = useState<string>('all');
-  const [groupByProvider, setGroupByProvider] = useState(true);
+  // Default to Burn Order so the 2x2 Bento Grid has zero dead whitespace and top priority is always top-left
+  const [groupByProvider, setGroupByProvider] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -76,7 +77,7 @@ export default function App() {
     try {
       const res = await api.refreshAll();
       setData(res);
-      showToast(lang === 'ko' ? '모든 계정과 뉴스를 갱신했습니다.' : 'All accounts & feeds refreshed.');
+      showToast(lang === 'ko' ? '모든 계정과 피드를 갱신했습니다.' : 'All accounts & feeds refreshed.');
     } finally {
       setRefreshingAll(false);
     }
@@ -125,7 +126,7 @@ export default function App() {
     try {
       await api.refreshNews();
       await loadDashboard();
-      showToast(lang === 'ko' ? '3사 리셋 뉴스 피드를 갱신했습니다.' : 'Feeds refreshed.');
+      showToast(lang === 'ko' ? '리셋 피드를 갱신했습니다.' : 'Feeds refreshed.');
     } finally {
       setRefreshingNews(false);
     }
@@ -142,7 +143,7 @@ export default function App() {
     showToast(
       next.enabled
         ? lang === 'ko'
-          ? 'macOS 알림 켜짐 (테스트 알림 전송됨)'
+          ? 'macOS 알림 켜짐'
           : 'macOS alerts enabled'
         : lang === 'ko'
           ? 'macOS 알림 꺼짐'
@@ -159,7 +160,7 @@ export default function App() {
   }, [data, filter, taskFilter]);
 
   const groupedAccounts = useMemo(() => {
-    const order: ProviderKind[] = ['antigravity', 'codex', 'claude'];
+    const order: ProviderKind[] = ['codex', 'claude', 'antigravity'];
     return order
       .map((provider) => ({
         provider,
@@ -178,27 +179,31 @@ export default function App() {
     const all = data?.accounts ?? [];
     return {
       all: all.length,
-      antigravity: all.filter((a) => a.provider === 'antigravity').length,
       codex: all.filter((a) => a.provider === 'codex').length,
       claude: all.filter((a) => a.provider === 'claude').length,
+      antigravity: all.filter((a) => a.provider === 'antigravity').length,
     };
   }, [data]);
 
   const notifEnabled = data?.notifications?.enabled ?? true;
 
   return (
-    <div className="min-h-screen pb-16">
-      {/* Minimal Hairline Topbar */}
+    <div className="min-h-screen pb-12">
+      {/* Frosted Minimal Topbar */}
       <header
-        className="sticky top-0 z-30 border-b"
-        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+        className="sticky top-0 z-30 border-b backdrop-blur-md"
+        style={{ backgroundColor: 'var(--topbar-bg)', borderColor: 'var(--border)' }}
       >
-        <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-2 px-4 sm:px-6">
+        <div className="mx-auto flex h-13 max-w-[1320px] items-center justify-between gap-2 px-4 sm:px-6">
           <div className="flex items-center gap-2.5 min-w-0">
-            <LogoMark size={22} className="shrink-0" />
-            <span className="text-sm font-semibold tracking-tight">nocap</span>
+            <LogoMark size={24} className="shrink-0" />
+            <span className="text-[15px] font-bold tracking-tight">nocap</span>
+            <span
+              className="hidden h-3.5 w-px md:inline-block"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+            />
             <span className="hidden truncate text-xs md:inline" style={{ color: 'var(--ink-muted)' }}>
-              / {t.subtitle}
+              {t.subtitle}
             </span>
           </div>
 
@@ -206,6 +211,7 @@ export default function App() {
             <button
               onClick={handleDiscover}
               disabled={discovering}
+              title={t.discover}
               className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--surface)',
@@ -214,12 +220,13 @@ export default function App() {
               }}
             >
               <Radar className={`h-3.5 w-3.5 ${discovering ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{t.discover}</span>
+              <span className="hidden md:inline">{t.discover}</span>
             </button>
 
             <button
               onClick={handleRefreshAll}
               disabled={refreshingAll}
+              title={t.refresh}
               className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--surface)',
@@ -228,68 +235,61 @@ export default function App() {
               }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{t.refresh}</span>
+              <span className="hidden md:inline">{t.refresh}</span>
             </button>
 
-            <button
-              onClick={handleToggleNotifications}
-              title={
-                lang === 'ko'
-                  ? notifEnabled
-                    ? 'macOS 알림 ON (클릭해 끄기)'
-                    : 'macOS 알림 OFF (클릭해 켜기)'
-                  : notifEnabled
-                    ? 'macOS Alerts ON (click to mute)'
-                    : 'macOS Alerts OFF (click to enable)'
-              }
-              className="rounded-lg border p-1.5 transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border)',
-                color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)',
-              }}
+            <div
+              className="flex items-center rounded-lg border p-0.5"
+              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
             >
-              {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
-            </button>
+              <button
+                onClick={handleToggleNotifications}
+                title={
+                  lang === 'ko'
+                    ? notifEnabled
+                      ? 'macOS 알림 ON'
+                      : 'macOS 알림 OFF'
+                    : notifEnabled
+                      ? 'macOS Alerts ON'
+                      : 'macOS Alerts OFF'
+                }
+                className="rounded-md p-1.5 transition hover:opacity-80 cursor-pointer"
+                style={{ color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}
+              >
+                {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+              </button>
 
-            <button
-              onClick={() => setPrivacy((p) => !p)}
-              title={privacy ? t.privacyOn : t.privacyOff}
-              className="rounded-lg border p-1.5 transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: privacy ? 'var(--btn-primary-bg)' : 'var(--surface)',
-                borderColor: privacy ? 'var(--btn-primary-bg)' : 'var(--border)',
-                color: privacy ? 'var(--btn-primary-ink)' : 'var(--ink-secondary)',
-              }}
-            >
-              {privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            </button>
+              <button
+                onClick={() => setPrivacy((p) => !p)}
+                title={privacy ? t.privacyOn : t.privacyOff}
+                className="rounded-md p-1.5 transition hover:opacity-80 cursor-pointer"
+                style={
+                  privacy
+                    ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }
+                    : { color: 'var(--ink-secondary)' }
+                }
+              >
+                {privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
 
-            <button
-              onClick={() => setLang((l) => (l === 'ko' ? 'en' : 'ko'))}
-              title="KO / EN"
-              className="rounded-lg border px-2 py-1.5 font-mono-num text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              {lang.toUpperCase()}
-            </button>
+              <button
+                onClick={() => setLang((l) => (l === 'ko' ? 'en' : 'ko'))}
+                title="KO / EN"
+                className="rounded-md px-2 py-1 font-mono-num text-[11px] font-semibold transition hover:opacity-80 cursor-pointer"
+                style={{ color: 'var(--ink-secondary)' }}
+              >
+                {lang.toUpperCase()}
+              </button>
 
-            <button
-              onClick={() => setDark((d) => !d)}
-              title={dark ? 'Light' : 'Dark'}
-              className="rounded-lg border p-1.5 transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
+              <button
+                onClick={() => setDark((d) => !d)}
+                title={dark ? 'Light' : 'Dark'}
+                className="rounded-md p-1.5 transition hover:opacity-80 cursor-pointer"
+                style={{ color: 'var(--ink-secondary)' }}
+              >
+                {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+            </div>
 
             <button
               onClick={() => setAddOpen(true)}
@@ -309,7 +309,7 @@ export default function App() {
       {/* Toast */}
       {toast && (
         <div
-          className="fixed bottom-5 right-5 z-50 rounded-lg border px-3.5 py-2 text-xs font-medium shadow-lg"
+          className="fixed bottom-5 right-5 z-50 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg"
           style={{
             backgroundColor: 'var(--btn-primary-bg)',
             color: 'var(--btn-primary-ink)',
@@ -320,53 +320,48 @@ export default function App() {
         </div>
       )}
 
-      {/* Main */}
-      <main className="mx-auto max-w-6xl space-y-5 px-4 pt-6 sm:px-6">
+      {/* Main Single-Glance Bento Workspace */}
+      <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
         {loading || !data ? (
-          <div className="flex h-56 items-center justify-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+          <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
             {t.loading}
           </div>
         ) : (
           <>
-            <AlertsStrip summary={data.summary} lang={lang} />
+            {/* Row 1: Cook First Spotlight (8 cols) + Portfolio Pulse 2x2 (4 cols) */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="lg:col-span-8">
+                <AdvisorHero
+                  recommendations={data.recommendations}
+                  taskFilter={taskFilter}
+                  onTaskFilterChange={setTaskFilter}
+                  lang={lang}
+                  privacy={privacy}
+                  onDiscover={handleDiscover}
+                  onAddAccount={() => setAddOpen(true)}
+                  onSelectAccount={(id) => {
+                    const found = data.accounts.find((a) => a.id === id);
+                    if (found) setEditing(found);
+                  }}
+                />
+              </div>
+              <div className="lg:col-span-4">
+                <AlertsStrip summary={data.summary} lang={lang} />
+              </div>
+            </div>
 
-            <AdvisorHero
-              recommendations={data.recommendations}
-              taskFilter={taskFilter}
-              onTaskFilterChange={setTaskFilter}
-              lang={lang}
-              privacy={privacy}
-              onDiscover={handleDiscover}
-              onAddAccount={() => setAddOpen(true)}
-              onSelectAccount={(id) => {
-                const acc = data.accounts.find((a) => a.id === id);
-                if (acc) setEditing(acc);
-              }}
-            />
-
-            <TimelineStrip
-              events={data.timeline}
-              lang={lang}
-              privacy={privacy}
-              onSelectAccount={(id) => {
-                const acc = data.accounts.find((a) => a.id === id);
-                if (acc) setEditing(acc);
-              }}
-            />
-
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              <section className="space-y-4 lg:col-span-8">
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 border-b"
-                  style={{ borderColor: 'var(--border)' }}
-                >
-                  <div className="flex items-center gap-4">
+            {/* Row 2: Accounts Bento Grid (8 cols) + Deadlines & Reset Radar Rail (4 cols) */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <section className="space-y-3 lg:col-span-8">
+                {/* Clean Filter & Sort Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                  <div className="flex flex-wrap items-center gap-1">
                     {(
                       [
                         { id: 'all', label: t.all, count: counts.all },
-                        { id: 'antigravity', label: 'Antigravity', count: counts.antigravity },
-                        { id: 'codex', label: 'Codex', count: counts.codex },
-                        { id: 'claude', label: 'Claude', count: counts.claude },
+                        { id: 'codex', label: 'Codex', count: counts.codex, dot: '#10b981' },
+                        { id: 'claude', label: 'Claude', count: counts.claude, dot: '#d97706' },
+                        { id: 'antigravity', label: 'Antigravity', count: counts.antigravity, dot: '#2563eb' },
                       ] as const
                     ).map((tab) => {
                       const active = filter === tab.id;
@@ -374,64 +369,88 @@ export default function App() {
                         <button
                           key={tab.id}
                           onClick={() => setFilter(tab.id)}
-                          className="relative pb-2.5 text-xs font-medium transition cursor-pointer"
-                          style={{
-                            color: active ? 'var(--ink)' : 'var(--ink-muted)',
-                            borderBottom: active ? '2px solid var(--ink)' : '2px solid transparent',
-                            marginBottom: '-1px',
-                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition cursor-pointer"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--btn-primary-bg)',
+                                  color: 'var(--btn-primary-ink)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--surface)',
+                                  color: 'var(--ink-secondary)',
+                                  border: '1px solid var(--border)',
+                                }
+                          }
                         >
-                          {tab.label}
-                          <span className="ml-1 font-mono-num text-[11px] opacity-70">
-                            {tab.count}
-                          </span>
+                          {'dot' in tab && (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: tab.dot }}
+                            />
+                          )}
+                          <span>{tab.label}</span>
+                          <span className="font-mono-num text-[11px] opacity-70">{tab.count}</span>
                         </button>
                       );
                     })}
                   </div>
 
-                  <div className="flex items-center gap-3 pb-2 text-[11px]">
-                    <button
-                      onClick={() => setGroupByProvider(true)}
-                      className="cursor-pointer transition"
-                      style={{
-                        color: groupByProvider ? 'var(--ink)' : 'var(--ink-muted)',
-                        fontWeight: groupByProvider ? 600 : 400,
-                      }}
-                    >
-                      {t.byService}
-                    </button>
+                  <div
+                    className="flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
+                    style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
+                  >
                     <button
                       onClick={() => setGroupByProvider(false)}
-                      className="cursor-pointer transition"
-                      style={{
-                        color: !groupByProvider ? 'var(--ink)' : 'var(--ink-muted)',
-                        fontWeight: !groupByProvider ? 600 : 400,
-                      }}
+                      className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
+                      style={
+                        !groupByProvider
+                          ? {
+                              backgroundColor: 'var(--surface)',
+                              color: 'var(--ink)',
+                              boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                            }
+                          : { color: 'var(--ink-muted)' }
+                      }
                     >
                       {t.byPriority}
+                    </button>
+                    <button
+                      onClick={() => setGroupByProvider(true)}
+                      className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
+                      style={
+                        groupByProvider
+                          ? {
+                              backgroundColor: 'var(--surface)',
+                              color: 'var(--ink)',
+                              boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                            }
+                          : { color: 'var(--ink-muted)' }
+                      }
+                    >
+                      {t.byService}
                     </button>
                   </div>
                 </div>
 
                 {filteredAccounts.length === 0 ? (
                   <div
-                    className="rounded-xl border border-dashed px-6 py-10 text-center text-xs"
-                    style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-muted)' }}
+                    className="bento-card px-6 py-12 text-center text-xs"
+                    style={{ color: 'var(--ink-muted)' }}
                   >
                     {t.noAccounts}
                   </div>
                 ) : groupByProvider && filter === 'all' ? (
-                  <div className="space-y-5">
+                  <div className="space-y-4">
                     {groupedAccounts.map((group) => (
                       <div key={group.provider} className="space-y-2.5">
-                        <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                        <h3 className="px-0.5 text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>
                           {group.title}{' '}
                           <span className="font-mono-num font-normal" style={{ color: 'var(--ink-muted)' }}>
                             ({group.items.length})
                           </span>
                         </h3>
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
                           {group.items.map((acc) => (
                             <AccountCard
                               key={acc.id}
@@ -449,11 +468,12 @@ export default function App() {
                     ))}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    {filteredAccounts.map((acc) => (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                    {filteredAccounts.map((acc, idx) => (
                       <AccountCard
                         key={acc.id}
                         account={acc}
+                        rank={idx + 1}
                         lang={lang}
                         privacy={privacy}
                         refreshing={refreshingId === acc.id}
@@ -466,7 +486,17 @@ export default function App() {
                 )}
               </section>
 
-              <div className="lg:col-span-4">
+              {/* Right Rail: Vertical Deadlines Agenda + Unified Reset Radar */}
+              <aside className="space-y-4 lg:col-span-4">
+                <TimelineStrip
+                  events={data.timeline}
+                  lang={lang}
+                  privacy={privacy}
+                  onSelectAccount={(id) => {
+                    const found = data.accounts.find((a) => a.id === id);
+                    if (found) setEditing(found);
+                  }}
+                />
                 <NewsPanel
                   news={data.news}
                   promos={data.promo_events}
@@ -483,7 +513,7 @@ export default function App() {
                     await loadDashboard();
                   }}
                 />
-              </div>
+              </aside>
             </div>
           </>
         )}

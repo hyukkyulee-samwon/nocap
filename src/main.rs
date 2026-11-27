@@ -1,4 +1,5 @@
 mod advisor;
+mod mcp;
 mod models;
 mod news;
 mod notifier;
@@ -37,6 +38,57 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(|s| s.as_str()) {
+        match first {
+            "--mcp" | "mcp" => {
+                mcp::run_mcp_stdio().await;
+                return;
+            }
+            "skill" => {
+                mcp::print_skill_guide();
+                return;
+            }
+            "cook" => {
+                let mut task = None;
+                let mut refresh = false;
+                let mut i = 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--task" | "-t" if i + 1 < args.len() => {
+                            task = Some(args[i + 1].clone());
+                            i += 2;
+                        }
+                        "--refresh" | "-r" => {
+                            refresh = true;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                mcp::run_cli_cook(task, false, refresh).await;
+                return;
+            }
+            "status" => {
+                let refresh = args.iter().any(|a| a == "--refresh" || a == "-r");
+                mcp::run_cli_cook(None, true, refresh).await;
+                return;
+            }
+            "refresh" => {
+                mcp::run_cli_cook(None, false, true).await;
+                return;
+            }
+            "open" => {
+                let _ = tokio::process::Command::new("open")
+                    .arg("http://127.0.0.1:4747")
+                    .status()
+                    .await;
+                return;
+            }
+            _ => {}
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -106,6 +158,7 @@ async fn main() {
     let api = Router::new()
         .route("/health", get(health))
         .route("/dashboard", get(get_dashboard))
+        .route("/cook", get(get_cook_order))
         .route("/refresh", post(post_refresh_all))
         .route("/discover", post(post_discover))
         .route("/accounts", post(post_manual_account))
@@ -163,6 +216,27 @@ async fn get_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let news_snap = state.news.read().await.clone();
     let dashboard = advisor::build_dashboard(&persisted, news_snap);
     Json(dashboard)
+}
+
+#[derive(Deserialize, Default)]
+struct CookQuery {
+    task: Option<String>,
+    full: Option<String>,
+}
+
+async fn get_cook_order(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CookQuery>,
+) -> impl IntoResponse {
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let dashboard = advisor::build_dashboard(&persisted, news_snap);
+    let is_full = matches!(q.full.as_deref(), Some("1") | Some("true") | Some("yes"));
+    if is_full {
+        mcp::format_full_status_text(&dashboard)
+    } else {
+        mcp::format_cook_order_text(&dashboard, q.task.as_deref())
+    }
 }
 
 async fn post_refresh_all(State(state): State<Arc<AppState>>) -> impl IntoResponse {
