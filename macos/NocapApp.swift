@@ -37,6 +37,7 @@ struct TRAccount: Decodable, Identifiable {
     let id: String
     let provider: String
     let label: String
+    let enabled: Bool
     let token_estimate: TRTokenEstimate
     let windows: [TRWindow]
     let banked_resets: [TRBanked]
@@ -44,6 +45,8 @@ struct TRAccount: Decodable, Identifiable {
 
 struct TRTokenEstimate: Decodable {
     let tier_label: String
+    let weekly_capacity_tokens: UInt64
+    let remaining_weekly_tokens: UInt64?
     let total_available_tokens: UInt64?
 }
 
@@ -54,6 +57,48 @@ struct TRWindow: Decodable {
 
 struct TRBanked: Decodable {
     let id: String
+}
+
+func primaryWindowPercent(_ acc: TRAccount) -> Double? {
+    if let wk = acc.windows.first(where: {
+        let l = $0.label.lowercased()
+        return l.contains("weekly") || l.contains("7d")
+    })?.remaining_percent {
+        return wk
+    }
+    return acc.windows.first?.remaining_percent
+}
+
+/// Capacity-weighted overall remaining percentage across all enabled accounts.
+func computeOverallRemainingPercent(_ dash: TRDashboard) -> Int? {
+    var totalRem: Double = 0
+    var totalCap: Double = 0
+    for acc in dash.accounts where acc.enabled {
+        if let rem = acc.token_estimate.remaining_weekly_tokens, acc.token_estimate.weekly_capacity_tokens > 0 {
+            totalRem += Double(rem)
+            totalCap += Double(acc.token_estimate.weekly_capacity_tokens)
+        }
+    }
+    if totalCap > 0 {
+        return Int(((totalRem / totalCap) * 100.0).rounded().clamped(to: 0...100))
+    }
+    let pcts = dash.accounts.filter { $0.enabled }.compactMap { primaryWindowPercent($0) }
+    guard !pcts.isEmpty else { return nil }
+    let avg = pcts.reduce(0, +) / Double(pcts.count)
+    return Int(avg.rounded().clamped(to: 0...100))
+}
+
+extension Double {
+    func clamped(to range: ClosedRange<Double>) -> Double {
+        min(max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+func quotaBarColor(_ pct: Double?) -> Color {
+    guard let p = pct else { return .secondary }
+    if p <= 15 { return Color(red: 0.86, green: 0.15, blue: 0.15) }
+    if p <= 35 { return Color(red: 0.85, green: 0.47, blue: 0.02) }
+    return Color(red: 0.09, green: 0.64, blue: 0.29)
 }
 
 func formatTokensShort(_ n: UInt64?) -> String {
@@ -104,7 +149,7 @@ final class RadarStore: ObservableObject {
                 self.loading = false
                 if let err = err {
                     self.errorText = err.localizedDescription
-                    self.onStatusChange?("nocap · offline")
+                    self.onStatusChange?("--%")
                     return
                 }
                 guard let data = data else { return }
@@ -112,9 +157,11 @@ final class RadarStore: ObservableObject {
                     let decoded = try JSONDecoder().decode(TRDashboard.self, from: data)
                     self.dashboard = decoded
                     self.errorText = nil
-                    let totalStr = formatTokensShort(decoded.summary.total_available_tokens)
-                    let alertDot = decoded.summary.expiring_banked_resets_7d > 0 ? "● " : ""
-                    self.onStatusChange?(" \(alertDot)\(totalStr)")
+                    if let pct = computeOverallRemainingPercent(decoded) {
+                        self.onStatusChange?("\(pct)%")
+                    } else {
+                        self.onStatusChange?("--%")
+                    }
                 } catch {
                     self.errorText = "Parse error"
                 }
@@ -212,8 +259,8 @@ struct MenuBarPopoverView: View {
                 Text("nocap")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if let s = store.dashboard?.summary {
-                    Text("~\(formatTokensShort(s.total_available_tokens)) tok")
+                if let dash = store.dashboard, let pct = computeOverallRemainingPercent(dash) {
+                    Text("\(pct)% left")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -265,33 +312,41 @@ struct MenuBarPopoverView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(dash.accounts) { acc in
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(providerColor(acc.provider))
-                                    .frame(width: 6, height: 6)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(acc.label)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .lineLimit(1)
-                                    Text(acc.token_estimate.tier_label)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                VStack(alignment: .trailing, spacing: 1) {
-                                    Text("~\(formatTokensShort(acc.token_estimate.total_available_tokens))")
-                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    HStack(spacing: 4) {
-                                        if let pct = acc.windows.first?.remaining_percent {
-                                            Text("\(Int(pct.rounded()))%")
-                                        }
+                            let pct = primaryWindowPercent(acc)
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(providerColor(acc.provider))
+                                        .frame(width: 6, height: 6)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(acc.label)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(acc.token_estimate.tier_label)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    VStack(alignment: .trailing, spacing: 1) {
+                                        Text(pct != nil ? "\(Int(pct!.rounded()))%" : "—")
+                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
                                         if !acc.banked_resets.isEmpty {
-                                            Text("BR \(acc.banked_resets.count)")
+                                            Text("+\(acc.banked_resets.count) BR")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(.secondary)
                                         }
                                     }
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
                                 }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(Color.primary.opacity(0.08))
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(quotaBarColor(pct))
+                                            .frame(width: geo.size.width * CGFloat((pct ?? 0).clamped(to: 0...100) / 100.0))
+                                    }
+                                }
+                                .frame(height: 4)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
@@ -409,10 +464,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = makeMenuBarIcon()
-        statusItem.button?.imagePosition = .imageLeading
-        statusItem.button?.title = " nocap"
-        statusItem.button?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        statusItem.button?.image = nil
+        statusItem.button?.title = "--%"
+        statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         statusItem.button?.action = #selector(togglePopover)
         statusItem.button?.target = self
 
