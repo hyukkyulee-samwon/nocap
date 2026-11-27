@@ -375,7 +375,7 @@ function EditAccountInner({
                     <span>{b.label}</span>
                     <span className="font-mono-num">
                       {b.expires_at
-                        ? `${ko ? '만료 ' : 'Exp '}${formatShortDate(b.expires_at, lang)}`
+                        ? `${ko ? '만료 ' : 'Exp '}${formatShortDate(b.expires_at, lang, true)}`
                         : ko
                           ? '만료 없음'
                           : 'No expiry'}
@@ -395,7 +395,7 @@ function EditAccountInner({
                   <div>
                     <span className="font-medium">{b.label}</span>
                     <span className="ml-2 font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                      {b.expires_at ? formatShortDate(b.expires_at, lang) : ko ? '만료 미지정' : 'No expiry'}
+                      {b.expires_at ? formatShortDate(b.expires_at, lang, true) : ko ? '만료 미지정' : 'No expiry'}
                     </span>
                   </div>
                   <button

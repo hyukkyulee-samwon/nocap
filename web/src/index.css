@@ -1,33 +1,53 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #f7f7f8;
+  --bg: #f5f5f7;
   --surface: #ffffff;
-  --surface-subtle: #f2f2f4;
-  --surface-hover: #ebebee;
-  --border: #e5e5e8;
-  --border-strong: #d1d1d6;
-  --ink: #111113;
+  --surface-subtle: #f4f4f6;
+  --surface-hover: #ebebef;
+  --border: rgba(17, 17, 19, 0.08);
+  --border-strong: rgba(17, 17, 19, 0.14);
+  --ink: #0f0f12;
   --ink-secondary: #52525b;
-  --ink-muted: #8a8a93;
+  --ink-muted: #868692;
   --btn-primary-bg: #111113;
   --btn-primary-ink: #ffffff;
   --btn-primary-hover: #27272a;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 12px rgba(0, 0, 0, 0.02);
+  --topbar-bg: rgba(255, 255, 255, 0.86);
+  --danger-bg: rgba(220, 38, 38, 0.07);
+  --danger-border: rgba(220, 38, 38, 0.22);
+  --danger-ink: #dc2626;
+  --warn-bg: rgba(217, 119, 6, 0.08);
+  --warn-border: rgba(217, 119, 6, 0.24);
+  --warn-ink: #b45309;
+  --ok-bg: rgba(22, 163, 74, 0.08);
+  --ok-ink: #15803d;
 }
 
 .dark {
-  --bg: #0b0b0c;
-  --surface: #121214;
+  --bg: #09090b;
+  --surface: #111113;
   --surface-subtle: #18181b;
   --surface-hover: #202024;
-  --border: #232327;
-  --border-strong: #323238;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
   --ink: #f4f4f5;
-  --ink-secondary: #b4b4bc;
-  --ink-muted: #8c8c96;
-  --btn-primary-bg: #f4f4f5;
+  --ink-secondary: #b4b4bd;
+  --ink-muted: #7e7e8a;
+  --btn-primary-bg: #fafafa;
   --btn-primary-ink: #09090b;
   --btn-primary-hover: #e4e4e7;
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --topbar-bg: rgba(9, 9, 11, 0.84);
+  --danger-bg: rgba(239, 68, 68, 0.12);
+  --danger-border: rgba(239, 68, 68, 0.28);
+  --danger-ink: #f87171;
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.26);
+  --warn-ink: #fbbf24;
+  --ok-bg: rgba(34, 197, 94, 0.12);
+  --ok-ink: #4ade80;
 }
 
 @layer base {
@@ -35,7 +55,7 @@
   body {
     background-color: var(--bg);
     color: var(--ink);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
@@ -48,6 +68,13 @@
 
   .tabular {
     font-variant-numeric: tabular-nums;
+  }
+
+  .bento-card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--card-shadow);
+    border-radius: 16px;
   }
 }
 
