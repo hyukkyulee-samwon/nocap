@@ -203,6 +203,30 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     };
 
     account.windows = parse_windows(&usage_val)?;
+    // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled on the account
+    if let Some(eu) = usage_val.get("extra_usage").and_then(Value::as_object) {
+        let enabled = eu.get("is_enabled").and_then(Value::as_bool).unwrap_or(false);
+        let used_cents = eu.get("used_credits").and_then(Value::as_f64);
+        let limit_cents = eu.get("monthly_limit").and_then(Value::as_f64);
+        if enabled {
+            if let (Some(used), Some(limit)) = (used_cents, limit_cents) {
+                if limit > 0.0 {
+                    let rem_usd = ((limit - used).max(0.0)) / 100.0;
+                    let used_pct = ((used / limit) * 100.0).clamp(0.0, 100.0);
+                    account.extra_credits_balance = Some(rem_usd);
+                    account.windows.push(QuotaWindow {
+                        id: "claude-extra-usage".into(),
+                        label: format!("Extra Usage (${:.2} left)", rem_usd),
+                        remaining_percent: Some((100.0 - used_pct).clamp(0.0, 100.0)),
+                        used_percent: Some(used_pct),
+                        window_seconds: None,
+                        resets_at: None,
+                        extra_note: Some(format!("${:.2} / ${:.2}", used / 100.0, limit / 100.0)),
+                    });
+                }
+            }
+        }
+    }
 
     // Optional profile enrichment
     let active_token = account
