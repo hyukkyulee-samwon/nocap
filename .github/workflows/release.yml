@@ -1,0 +1,52 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (e.g. v1.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build nocap.app (macOS arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install web dependencies
+        run: cd web && bun install --frozen-lockfile || bun install
+
+      - name: Build nocap.app
+        run: ./macos/build-app.sh
+
+      - name: Package nocap-macos-arm64.zip
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent nocap.app nocap-macos-arm64.zip
+          shasum -a 256 nocap-macos-arm64.zip > nocap-macos-arm64.zip.sha256
+
+      - name: Upload asset to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" nocap-macos-arm64.zip nocap-macos-arm64.zip.sha256 --clobber
+          else
+            gh release create "$TAG" nocap-macos-arm64.zip nocap-macos-arm64.zip.sha256 \
+              --title "nocap $TAG" \
+              --generate-notes
+          fi

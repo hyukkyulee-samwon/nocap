@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowUpCircle,
   Bell,
   CheckCircle2,
   ExternalLink,
@@ -13,12 +14,14 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { SetupStatus } from '../types';
+import type { SetupStatus, UpdateStatus } from '../types';
 import { LogoMark } from './Logo';
 
 interface Props {
   open: boolean;
   lang: Lang;
+  updateStatus: UpdateStatus | null;
+  onUpdateStatusChange: (u: UpdateStatus) => void;
   onClose: () => void;
   onDiscover: () => Promise<void>;
   onOpenAddAccount: () => void;
@@ -29,6 +32,8 @@ interface Props {
 export function SetupGuideModal({
   open,
   lang,
+  updateStatus,
+  onUpdateStatusChange,
   onClose,
   onDiscover,
   onOpenAddAccount,
@@ -41,6 +46,8 @@ export function SetupGuideModal({
   const [installingCli, setInstallingCli] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   const checkStatus = useCallback(async () => {
     setChecking(true);
@@ -58,11 +65,33 @@ export function SetupGuideModal({
   useEffect(() => {
     if (!open) return;
     checkStatus();
+    if (!updateStatus) {
+      api
+        .checkUpdates(false)
+        .then(onUpdateStatusChange)
+        .catch(() => {});
+    }
     // Auto-recheck when user comes back from macOS System Settings
     const onFocus = () => checkStatus();
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [open, checkStatus]);
+  }, [open, checkStatus, updateStatus, onUpdateStatusChange]);
+
+  useEffect(() => {
+    if (!open || !updateStatus?.updating) return;
+    const id = setInterval(() => {
+      api
+        .getUpdateStatus()
+        .then((u) => {
+          onUpdateStatusChange(u);
+          if (!u.updating) {
+            setApplyingUpdate(false);
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => clearInterval(id);
+  }, [open, updateStatus?.updating, onUpdateStatusChange]);
 
   if (!open) return null;
 
@@ -132,6 +161,63 @@ export function SetupGuideModal({
       onToast(e instanceof Error ? e.message : 'Failed to update Launch at Login');
     } finally {
       setTogglingAutostart(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const u = await api.checkUpdates(true);
+      onUpdateStatusChange(u);
+      onToast(
+        u.update_available
+          ? ko
+            ? `새 버전(${u.latest_version ? `v${u.latest_version}` : u.latest_commit})이 있습니다!`
+            : `Update available (${u.latest_version ? `v${u.latest_version}` : u.latest_commit})!`
+          : ko
+            ? `최신 버전(v${u.current_version})을 사용 중입니다.`
+            : `You are on the latest version (v${u.current_version}).`,
+      );
+    } catch {
+      onToast(ko ? '업데이트 확인 실패' : 'Update check failed');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setApplyingUpdate(true);
+    try {
+      const u = await api.applyUpdate();
+      onUpdateStatusChange(u);
+      onToast(
+        ko
+          ? '업데이트를 설치 중입니다. 완료되면 앱이 자동으로 재시작됩니다.'
+          : 'Installing update — nocap will restart automatically when ready.',
+      );
+    } catch (e) {
+      setApplyingUpdate(false);
+      onToast(e instanceof Error ? e.message : 'Update failed');
+    }
+  };
+
+  const handleToggleAutoInstall = async () => {
+    if (!updateStatus) return;
+    try {
+      const next = !updateStatus.prefs.auto_install_releases;
+      const u = await api.setUpdatePrefs({ auto_install_releases: next });
+      onUpdateStatusChange(u);
+      onToast(
+        next
+          ? ko
+            ? '새 릴리즈 자동 업데이트가 켜졌습니다.'
+            : 'Automatic release updates enabled.'
+          : ko
+            ? '자동 업데이트가 꺼졌습니다 (알림만 표시).'
+            : 'Automatic updates paused (notify only).',
+      );
+    } catch {
+      onToast(ko ? '설정 저장 실패' : 'Failed to save preference');
     }
   };
 
@@ -542,6 +628,123 @@ export function SetupGuideModal({
               </button>
             </div>
           )}
+
+          {/* Step 6: Automatic Updates (GitHub Releases + Source) */}
+          <div
+            className="rounded-xl border p-4"
+            style={{
+              borderColor: updateStatus?.update_available ? 'var(--ok-ink)' : 'var(--border)',
+              backgroundColor: 'var(--surface-subtle)',
+            }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}
+              >
+                <ArrowUpCircle className="h-4 w-4" />
+              </div>
+              <div className="flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold">
+                    {ko ? '6. 자동 업데이트' : '6. Automatic Updates'}
+                  </span>
+                  {updateStatus && (
+                    <span className="font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                      v{updateStatus.current_version} ({updateStatus.current_commit})
+                    </span>
+                  )}
+                  {updateStatus && (
+                    <StatusPill
+                      ok={!updateStatus.update_available}
+                      okLabel={ko ? '최신 버전' : 'Up to date'}
+                      todoLabel={
+                        updateStatus.update_kind === 'release' && updateStatus.latest_version
+                          ? ko
+                            ? `v${updateStatus.latest_version} 업데이트 가능`
+                            : `v${updateStatus.latest_version} available`
+                          : ko
+                            ? '새 커밋 있음'
+                            : 'New commit'
+                      }
+                    />
+                  )}
+                </div>
+                <p className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {ko
+                    ? '6시간마다 GitHub Releases를 자동 확인하며, 앱 안에서 원클릭으로 최신 버전을 받아 자동 재시작합니다.'
+                    : 'Checks GitHub Releases every 6h and updates nocap.app + CLI in one click with automatic restart.'}
+                </p>
+                {updateStatus?.progress && (
+                  <p className="mt-1.5 font-mono-num text-[11px] font-medium" style={{ color: 'var(--ok-ink)' }}>
+                    {updateStatus.progress}
+                  </p>
+                )}
+                {updateStatus?.last_error && (
+                  <p className="mt-1.5 text-[11px]" style={{ color: 'var(--danger-ink)' }}>
+                    {updateStatus.last_error}
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {updateStatus?.update_available && updateStatus.can_self_update && (
+                    <button
+                      type="button"
+                      disabled={applyingUpdate || updateStatus.updating}
+                      onClick={handleApplyUpdate}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--btn-primary-bg)',
+                        color: 'var(--btn-primary-ink)',
+                      }}
+                    >
+                      <ArrowUpCircle className="h-3.5 w-3.5" />
+                      {applyingUpdate || updateStatus.updating
+                        ? ko
+                          ? '업데이트 중...'
+                          : 'Updating...'
+                        : ko
+                          ? '지금 업데이트 & 재시작'
+                          : 'Update & Restart'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={checkingUpdate || Boolean(updateStatus?.updating)}
+                    onClick={handleCheckUpdate}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                    {ko ? '업데이트 확인' : 'Check Now'}
+                  </button>
+                  {updateStatus && (
+                    <button
+                      type="button"
+                      onClick={handleToggleAutoInstall}
+                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      {updateStatus.prefs.auto_install_releases
+                        ? ko
+                          ? '자동 설치 ON'
+                          : 'Auto-install ON'
+                        : ko
+                          ? '자동 설치 OFF'
+                          : 'Auto-install OFF'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
 
           {/* Privacy Assurance Strip */}
           <div

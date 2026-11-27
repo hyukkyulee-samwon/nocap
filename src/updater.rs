@@ -1,0 +1,696 @@
+use crate::{notifier, setup};
+use chrono::{DateTime, Utc};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{process::Command, sync::RwLock};
+
+pub const GITHUB_REPO: &str = "hyukkyulee-samwon/nocap";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_COMMIT: &str = env!("NOCAP_GIT_SHA");
+const BUILD_REPO_DIR: &str = env!("NOCAP_BUILD_REPO_DIR");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterPrefs {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default = "default_true")]
+    pub auto_install_releases: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdaterPrefs {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_install_releases: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub current_commit: String,
+    pub latest_version: Option<String>,
+    pub latest_commit: Option<String>,
+    pub update_available: bool,
+    pub update_kind: Option<String>, // "release" | "commit"
+    pub release_notes: Option<String>,
+    pub release_url: Option<String>,
+    pub download_url: Option<String>,
+    pub install_mode: String, // "app_bundle" | "git_repo" | "binary"
+    pub can_self_update: bool,
+    pub repo_dir: Option<String>,
+    pub prefs: UpdaterPrefs,
+    pub updating: bool,
+    pub progress: Option<String>,
+    pub last_error: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePrefsReq {
+    pub auto_check: Option<bool>,
+    pub auto_install_releases: Option<bool>,
+}
+
+pub struct UpdateManager {
+    inner: RwLock<UpdateStatus>,
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .or_else(dirs::home_dir)
+        .map(|d| d.join("nocap/updater.json"))
+}
+
+fn load_prefs() -> UpdaterPrefs {
+    let Some(p) = prefs_path() else {
+        return UpdaterPrefs::default();
+    };
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_prefs(prefs: &UpdaterPrefs) {
+    let Some(p) = prefs_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(p, raw);
+    }
+}
+
+fn detect_repo_dir() -> Option<PathBuf> {
+    if !BUILD_REPO_DIR.is_empty() {
+        let p = PathBuf::from(BUILD_REPO_DIR);
+        if p.join(".git").exists() && p.join("Cargo.toml").exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join(".git").exists() && cwd.join("Cargo.toml").exists() {
+            return Some(cwd);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join(".git").exists() && anc.join("Cargo.toml").exists() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn detect_app_bundle() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    let apps = PathBuf::from("/Applications/nocap.app");
+    if apps.is_dir() {
+        return Some(apps);
+    }
+    None
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
+    let arch_pref = if cfg!(target_arch = "aarch64") {
+        ["nocap-macos-arm64.zip", "nocap-macos-universal.zip", "nocap-macos.zip"]
+    } else {
+        ["nocap-macos-x86_64.zip", "nocap-macos-universal.zip", "nocap-macos.zip"]
+    };
+    for wanted in arch_pref {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.eq_ignore_ascii_case(wanted) {
+                if let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) {
+                    return Some(url.to_owned());
+                }
+            }
+        }
+    }
+    // Fallback: any macos .zip
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if name.contains("macos") && name.ends_with(".zip") {
+            if let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn enriched_path() -> String {
+    let mut parts = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        parts.push(home.join(".cargo/bin").display().to_string());
+        parts.push(home.join(".bun/bin").display().to_string());
+        parts.push(home.join(".local/bin").display().to_string());
+    }
+    parts.push("/opt/homebrew/bin".into());
+    parts.push("/usr/local/bin".into());
+    parts.push("/usr/bin".into());
+    parts.push("/bin".into());
+    if let Ok(existing) = std::env::var("PATH") {
+        if !existing.is_empty() {
+            parts.push(existing);
+        }
+    }
+    parts.join(":")
+}
+
+impl UpdateManager {
+    pub fn new() -> Self {
+        let repo = detect_repo_dir();
+        let app = detect_app_bundle();
+        let install_mode = if app.is_some() {
+            "app_bundle"
+        } else if repo.is_some() {
+            "git_repo"
+        } else {
+            "binary"
+        };
+        let can_self_update = cfg!(target_os = "macos") && (app.is_some() || repo.is_some());
+        let prefs = load_prefs();
+
+        Self {
+            inner: RwLock::new(UpdateStatus {
+                current_version: CURRENT_VERSION.to_owned(),
+                current_commit: CURRENT_COMMIT.to_owned(),
+                latest_version: None,
+                latest_commit: None,
+                update_available: false,
+                update_kind: None,
+                release_notes: None,
+                release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
+                download_url: None,
+                install_mode: install_mode.to_owned(),
+                can_self_update,
+                repo_dir: repo.map(|p| p.display().to_string()),
+                prefs,
+                updating: false,
+                progress: None,
+                last_error: None,
+                checked_at: None,
+            }),
+        }
+    }
+
+    pub async fn status(&self) -> UpdateStatus {
+        self.inner.read().await.clone()
+    }
+
+    pub async fn set_prefs(&self, req: UpdatePrefsReq) -> UpdateStatus {
+        let mut g = self.inner.write().await;
+        if let Some(v) = req.auto_check {
+            g.prefs.auto_check = v;
+        }
+        if let Some(v) = req.auto_install_releases {
+            g.prefs.auto_install_releases = v;
+        }
+        save_prefs(&g.prefs);
+        g.clone()
+    }
+
+    /// Check GitHub Releases (and latest `main` commit for git-cloned installs).
+    pub async fn check_for_updates(&self, http: &Client, force: bool) -> UpdateStatus {
+        {
+            let cur = self.inner.read().await;
+            if !force {
+                if let Some(checked) = cur.checked_at {
+                    if (Utc::now() - checked).num_minutes() < 30 {
+                        return cur.clone();
+                    }
+                }
+            }
+        }
+
+        let ua = format!("nocap/{CURRENT_VERSION}");
+        let mut latest_version: Option<String> = None;
+        let mut release_notes: Option<String> = None;
+        let mut release_url: Option<String> =
+            Some(format!("https://github.com/{GITHUB_REPO}/releases"));
+        let mut download_url: Option<String> = None;
+        let mut last_error: Option<String> = None;
+
+        // 1. Check latest GitHub Release
+        let rel_api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+        match http
+            .get(&rel_api)
+            .header("User-Agent", &ua)
+            .header("Accept", "application/vnd.github+json")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<Value>().await {
+                    latest_version = val
+                        .get("tag_name")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned());
+                    release_notes = val
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    if let Some(url) = val.get("html_url").and_then(Value::as_str) {
+                        release_url = Some(url.to_owned());
+                    }
+                    if let Some(assets) = val.get("assets").and_then(Value::as_array) {
+                        download_url = select_macos_asset_url(assets);
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_error = Some(format!("GitHub API HTTP {}", resp.status()));
+            }
+            Err(e) => {
+                last_error = Some(format!("Update check failed: {e}"));
+            }
+        }
+
+        let has_release_update = latest_version
+            .as_deref()
+            .is_some_and(|lv| is_newer_version(lv, CURRENT_VERSION));
+
+        // 2. For git-repo installs (no newer semver release yet), also check if `main` has new commits
+        let repo_dir_opt = self.inner.read().await.repo_dir.clone();
+        let mut latest_commit: Option<String> = None;
+        let mut has_commit_update = false;
+        if !has_release_update && repo_dir_opt.is_some() && CURRENT_COMMIT != "unknown" {
+            let commit_api = format!("https://api.github.com/repos/{GITHUB_REPO}/commits/main");
+            if let Ok(resp) = http
+                .get(&commit_api)
+                .header("User-Agent", &ua)
+                .header("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(sha) = val.get("sha").and_then(Value::as_str) {
+                            let short = sha.chars().take(7).collect::<String>();
+                            if !short.is_empty() && short != CURRENT_COMMIT {
+                                has_commit_update = true;
+                                if release_notes.is_none() {
+                                    release_notes = val
+                                        .pointer("/commit/message")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.lines().next().unwrap_or(s).to_owned());
+                                }
+                                release_url = val
+                                    .get("html_url")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or(release_url);
+                            }
+                            latest_commit = Some(short);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only mark release update available if we either have a downloadable binary zip OR a local git repo to build from
+        let can_apply_release = download_url.is_some() || repo_dir_opt.is_some();
+        let update_available =
+            (has_release_update && can_apply_release) || has_commit_update;
+        let update_kind = if has_release_update && can_apply_release {
+            Some("release".into())
+        } else if has_commit_update {
+            Some("commit".into())
+        } else {
+            None
+        };
+
+        let mut g = self.inner.write().await;
+        g.latest_version = latest_version;
+        g.latest_commit = latest_commit;
+        g.update_available = update_available;
+        g.update_kind = update_kind;
+        g.release_notes = release_notes;
+        g.release_url = release_url;
+        g.download_url = download_url;
+        g.last_error = last_error;
+        g.checked_at = Some(Utc::now());
+        g.clone()
+    }
+
+    /// Background auto-update check (called after boot & periodically every 6h).
+    /// - Always checks if `prefs.auto_check` is enabled.
+    /// - If a newer official GitHub Release with a prebuilt `.zip` asset exists AND
+    ///   `prefs.auto_install_releases` is ON AND the user isn't inside a dirty local dev repo,
+    ///   automatically downloads, swaps `/Applications/nocap.app`, and relaunches!
+    /// - Otherwise sends a friendly macOS notification banner so the user can update in 1 click.
+    pub async fn run_background_check(self: &Arc<Self>, http: &Client, notify_enabled: bool) {
+        if !self.inner.read().await.prefs.auto_check {
+            return;
+        }
+        let st = self.check_for_updates(http, true).await;
+        if !st.update_available {
+            return;
+        }
+
+        let is_clean_release_zip = st.update_kind.as_deref() == Some("release")
+            && st.download_url.is_some()
+            && st.repo_dir.is_none();
+
+        if st.prefs.auto_install_releases && is_clean_release_zip {
+            tracing::info!(
+                "Auto-installing new nocap release v{}...",
+                st.latest_version.as_deref().unwrap_or("latest")
+            );
+            let _ = self.apply_update(http).await;
+            return;
+        }
+
+        if notify_enabled {
+            let ver = st
+                .latest_version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .or_else(|| st.latest_commit.clone())
+                .unwrap_or_else(|| "latest".into());
+            let _ = notifier::send_macos_notification(
+                &format!("nocap {ver} available"),
+                "Open nocap and click Update to install the latest version.",
+            )
+            .await;
+        }
+    }
+
+    /// Apply the latest update (prefers prebuilt GitHub Release `.zip`; falls back to `git pull` + `build-app.sh`).
+    pub async fn apply_update(self: &Arc<Self>, http: &Client) -> Result<UpdateStatus, String> {
+        // Ensure we have fresh metadata
+        let st = self.check_for_updates(http, true).await;
+        if st.updating {
+            return Err("Update is already in progress".into());
+        }
+
+        {
+            let mut g = self.inner.write().await;
+            g.updating = true;
+            g.last_error = None;
+            g.progress = Some("Preparing update...".into());
+        }
+
+        let mgr = Arc::clone(self);
+        let http_cloned = http.clone();
+        let download_url = st.download_url.clone();
+        let repo_dir = st.repo_dir.clone();
+        let update_kind = st.update_kind.clone();
+
+        tokio::spawn(async move {
+            let res = if let (Some(url), Some("release")) = (download_url, update_kind.as_deref()) {
+                mgr.install_from_release_zip(&http_cloned, &url).await
+            } else if let Some(repo) = repo_dir {
+                mgr.install_from_git_repo(&repo).await
+            } else {
+                Err("No downloadable release asset or local git repository found".into())
+            };
+
+            let mut g = mgr.inner.write().await;
+            g.updating = false;
+            match res {
+                Ok(msg) => {
+                    g.progress = Some(msg);
+                    g.last_error = None;
+                    g.update_available = false;
+                }
+                Err(e) => {
+                    g.progress = None;
+                    g.last_error = Some(e);
+                }
+            }
+        });
+
+        Ok(self.status().await)
+    }
+
+    async fn set_progress(&self, msg: &str) {
+        let mut g = self.inner.write().await;
+        g.progress = Some(msg.to_owned());
+    }
+
+    async fn install_from_release_zip(&self, http: &Client, url: &str) -> Result<String, String> {
+        if !url.starts_with("https://github.com/hyukkyulee-samwon/nocap/")
+            && !url.starts_with("https://objects.githubusercontent.com/")
+        {
+            return Err("Refusing update from untrusted URL".into());
+        }
+
+        self.set_progress("Downloading latest nocap.app...").await;
+        let tmp_dir = std::env::temp_dir().join(format!("nocap-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let zip_path = tmp_dir.join("nocap.zip");
+
+        let resp = http
+            .get(url)
+            .header("User-Agent", format!("nocap/{CURRENT_VERSION}"))
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if !resp.status().is_success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!("Download HTTP {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Read download failed: {e}"))?;
+        std::fs::write(&zip_path, &bytes).map_err(|e| e.to_string())?;
+
+        self.set_progress("Extracting update...").await;
+        let extract_dir = tmp_dir.join("extracted");
+        std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+        let unzip = Command::new("/usr/bin/ditto")
+            .args([
+                "-xk",
+                &zip_path.display().to_string(),
+                &extract_dir.display().to_string(),
+            ])
+            .status()
+            .await
+            .map_err(|e| format!("Extract failed: {e}"))?;
+        if !unzip.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("Failed to unzip release archive".into());
+        }
+
+        let new_app = extract_dir.join("nocap.app");
+        if !new_app.join("Contents/MacOS/nocap").is_file()
+            || !new_app.join("Contents/Resources/nocap-server").is_file()
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("Invalid release archive: nocap.app missing expected binaries".into());
+        }
+
+        // Remove quarantine attribute on freshly downloaded archive so macOS relaunches smoothly
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine", &new_app.display().to_string()])
+            .status()
+            .await;
+
+        let target_app = detect_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/nocap.app"));
+        self.set_progress("Installing update & restarting...").await;
+        swap_app_bundle(&new_app, &target_app)?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Re-sync CLI symlink to the updated binary inside the .app bundle
+        let _ = setup::install_cli_and_skills();
+        schedule_relaunch(&target_app)?;
+        Ok("Updated! Restarting nocap...".into())
+    }
+
+    async fn install_from_git_repo(&self, repo_dir: &str) -> Result<String, String> {
+        let repo = Path::new(repo_dir);
+        let path_env = enriched_path();
+
+        // Safety: refuse to clobber uncommitted local modifications
+        let dirty = Command::new("/usr/bin/git")
+            .args(["status", "--porcelain"])
+            .current_dir(repo)
+            .output()
+            .await
+            .map_err(|e| format!("git status failed: {e}"))?;
+        if !dirty.stdout.is_empty() {
+            return Err(
+                "Local repo has uncommitted changes — commit or stash them before auto-updating."
+                    .into(),
+            );
+        }
+
+        self.set_progress("Pulling latest changes from GitHub...").await;
+        let pull = Command::new("/usr/bin/git")
+            .args(["pull", "--ff-only", "origin", "main"])
+            .current_dir(repo)
+            .output()
+            .await
+            .map_err(|e| format!("git pull failed: {e}"))?;
+        if !pull.status.success() {
+            let err = String::from_utf8_lossy(&pull.stderr).trim().to_owned();
+            return Err(format!("git pull failed: {err}"));
+        }
+
+        self.set_progress("Rebuilding nocap.app...").await;
+        let build = Command::new("/bin/bash")
+            .arg(repo.join("macos/build-app.sh"))
+            .env("PATH", &path_env)
+            .current_dir(repo)
+            .output()
+            .await
+            .map_err(|e| format!("build failed: {e}"))?;
+        if !build.status.success() {
+            let err = String::from_utf8_lossy(&build.stderr);
+            let tail = err.lines().rev().take(4).collect::<Vec<_>>().join(" | ");
+            return Err(format!("Build failed: {tail}"));
+        }
+
+        let built_app = repo.join("nocap.app");
+        let target_app = if Path::new("/Applications/nocap.app").is_dir() {
+            PathBuf::from("/Applications/nocap.app")
+        } else {
+            built_app.clone()
+        };
+
+        if target_app != built_app {
+            self.set_progress("Updating /Applications/nocap.app...").await;
+            swap_app_bundle(&built_app, &target_app)?;
+        }
+
+        let _ = setup::install_cli_and_skills();
+        self.set_progress("Restarting nocap...").await;
+        schedule_relaunch(&target_app)?;
+        Ok("Updated from GitHub! Restarting nocap...".into())
+    }
+}
+
+fn swap_app_bundle(src: &Path, dest: &Path) -> Result<(), String> {
+    let bak = dest.with_extension("app.bak");
+    if bak.exists() {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+    if dest.exists() {
+        std::fs::rename(dest, &bak).map_err(|e| format!("Cannot backup existing app: {e}"))?;
+    }
+    let copy_status = std::process::Command::new("/usr/bin/ditto")
+        .args([&src.display().to_string(), &dest.display().to_string()])
+        .status()
+        .map_err(|e| format!("Install copy failed: {e}"))?;
+    if !copy_status.success() {
+        // Restore backup on failure
+        if bak.exists() {
+            let _ = std::fs::rename(&bak, dest);
+        }
+        return Err("Failed to copy new nocap.app into place".into());
+    }
+    if bak.exists() {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+    Ok(())
+}
+
+fn schedule_relaunch(app_path: &Path) -> Result<(), String> {
+    let escaped = app_path.display().to_string().replace('\'', "'\\''");
+    let script = format!(
+        "sleep 1.0; pkill -x nocap 2>/dev/null || true; pkill -x nocap-server 2>/dev/null || true; sleep 0.5; /usr/bin/open '{escaped}'"
+    );
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to schedule relaunch: {e}"))?;
+    Ok(())
+}
+
+/// CLI helper: `nocap update [--check]`
+pub async fn run_cli_update(check_only: bool) {
+    let http = crate::providers::build_http_client();
+    let mgr = Arc::new(UpdateManager::new());
+    let st = mgr.check_for_updates(&http, true).await;
+
+    println!(
+        "nocap v{} ({}) — latest: {} ({})",
+        st.current_version,
+        st.current_commit,
+        st.latest_version.as_deref().unwrap_or("unknown"),
+        st.latest_commit.as_deref().unwrap_or("—")
+    );
+    if !st.update_available {
+        println!("Already up to date!");
+        return;
+    }
+    if let Some(notes) = &st.release_notes {
+        println!("\nRelease notes:\n{}", notes.lines().take(8).collect::<Vec<_>>().join("\n"));
+    }
+    if check_only {
+        println!("\nRun `nocap update` to install the latest version.");
+        return;
+    }
+
+    println!("\nInstalling update...");
+    let res = if let (Some(url), Some("release")) = (st.download_url, st.update_kind.as_deref()) {
+        mgr.install_from_release_zip(&http, &url).await
+    } else if let Some(repo) = st.repo_dir {
+        mgr.install_from_git_repo(&repo).await
+    } else {
+        Err("No downloadable release asset or local git repository found".into())
+    };
+
+    match res {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => {
+            eprintln!("Update failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
