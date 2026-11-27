@@ -219,11 +219,181 @@ fn system_time_to_utc(t: SystemTime) -> DateTime<Utc> {
     DateTime::<Utc>::from(t)
 }
 
-fn compute_status(updated_at: DateTime<Utc>) -> String {
+fn last_message_timestamp(messages: &[SessionMessage], fallback: SystemTime) -> DateTime<Utc> {
+    for msg in messages.iter().rev() {
+        if let Some(ts) = msg.timestamp.as_deref() {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
+                return dt.with_timezone(&Utc);
+            }
+        }
+    }
+    system_time_to_utc(fallback)
+}
+
+fn read_tail_lines(path: &Path, tail_bytes: usize) -> Vec<String> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len() as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(tail_bytes) as u64;
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(len.min(tail_bytes));
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0); // drop potentially split first line
+    }
+    lines
+}
+
+/// Accurate Live detection: checks the actual JSONL turn lifecycle tail (not blind file mtime!)
+/// so metadata writes (`relocated`, `cost-state`, `thread_settings_applied`) or completed turns
+/// (`end_turn`, `stop_hook_summary`, `task_complete`, `ERROR_MESSAGE`) are NEVER falsely marked Live.
+fn detect_is_live(
+    provider: ProviderKind,
+    path: &Path,
+    mtime: SystemTime,
+    last_msg_at: DateTime<Utc>,
+    active_run: bool,
+) -> bool {
+    if active_run {
+        return true;
+    }
+    let now = Utc::now();
+    let mtime_age_secs = (now - system_time_to_utc(mtime)).num_seconds();
+    let msg_age_secs = (now - last_msg_at).num_seconds();
+
+    // Fast path: if the file hasn't been touched in >2m, or last real chat message was >5m ago, it's not live.
+    if mtime_age_secs > 120 || msg_age_secs > 300 {
+        return false;
+    }
+
+    let tail = read_tail_lines(path, 16 * 1024);
+    match provider {
+        ProviderKind::Claude => {
+            // Walk backwards skipping housekeeping metadata entries
+            for line in tail.iter().rev() {
+                let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(
+                    kind,
+                    "" | "relocated"
+                        | "cost-state"
+                        | "last-prompt"
+                        | "atis-latch"
+                        | "tools-used"
+                        | "data-flow-records"
+                        | "file-history-snapshot"
+                        | "attachment"
+                        | "api-request-blob"
+                ) {
+                    continue;
+                }
+                if kind == "system" {
+                    let sub = obj.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(sub, "stop_hook_summary" | "turn_duration") {
+                        return false;
+                    }
+                    continue;
+                }
+                if kind == "assistant" {
+                    let stop = obj
+                        .get("message")
+                        .and_then(|m| m.get("stop_reason"))
+                        .and_then(|v| v.as_str());
+                    if matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) {
+                        return false;
+                    }
+                    // tool_use or streaming (None) -> active if very recent
+                    return mtime_age_secs <= 90;
+                }
+                if matches!(kind, "api-request" | "user" | "progress") {
+                    return mtime_age_secs <= 90;
+                }
+            }
+            false
+        }
+        ProviderKind::Codex => {
+            for line in tail.iter().rev() {
+                let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let ptype = obj
+                    .get("payload")
+                    .and_then(|p| p.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if matches!(
+                    kind,
+                    "token_usage_record" | "turn_context" | "session_meta"
+                ) || matches!(
+                    ptype,
+                    "token_count" | "thread_settings_applied" | "rate_limits"
+                ) {
+                    continue;
+                }
+                if matches!(ptype, "task_complete" | "turn_aborted") {
+                    return false;
+                }
+                if kind == "response_item"
+                    && ptype == "message"
+                    && obj
+                        .get("payload")
+                        .and_then(|p| p.get("phase"))
+                        .and_then(|v| v.as_str())
+                        == Some("final_answer")
+                {
+                    return false;
+                }
+                return mtime_age_secs <= 90;
+            }
+            false
+        }
+        ProviderKind::Antigravity => {
+            for line in tail.iter().rev() {
+                let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind.is_empty() {
+                    continue;
+                }
+                if kind == "ERROR_MESSAGE" {
+                    return false;
+                }
+                if matches!(kind, "USER_INPUT" | "GENERIC") {
+                    return mtime_age_secs <= 60;
+                }
+                if kind == "PLANNER_RESPONSE" {
+                    // Only considered live while actively writing (<=15s)
+                    return mtime_age_secs <= 15;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn compute_status(updated_at: DateTime<Utc>, is_live: bool) -> String {
+    if is_live {
+        return "active".into();
+    }
     let mins = (Utc::now() - updated_at).num_minutes();
-    if mins <= 3 {
-        "active".into()
-    } else if mins <= 30 {
+    if mins <= 30 {
         "recent".into()
     } else {
         "idle".into()
@@ -565,7 +735,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Codex Session".into());
 
-    let updated_at = system_time_to_utc(mtime);
+    let updated_at = last_message_timestamp(&messages, mtime);
     let native_app = if originator
         .as_deref()
         .is_some_and(|o| o.to_lowercase().contains("desktop"))
@@ -591,6 +761,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             )
         })
         .unwrap_or((false, None));
+    let is_live = detect_is_live(ProviderKind::Codex, path, mtime, updated_at, active_run);
 
     Some(SessionDetail {
         summary: SessionSummary {
@@ -604,11 +775,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             last_user_message: last_user,
             last_assistant_message: last_assistant,
             updated_at,
-            status: if active_run {
-                "active".into()
-            } else {
-                compute_status(updated_at)
-            },
+            status: compute_status(updated_at, is_live),
             message_count: msg_count,
             model: None,
             native_app,
@@ -787,7 +954,7 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             .and_then(|n| n.to_str())
             .map(|s| s.trim_start_matches('-').to_owned())
     });
-    let updated_at = system_time_to_utc(mtime);
+    let updated_at = last_message_timestamp(&messages, mtime);
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -817,6 +984,7 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             )
         })
         .unwrap_or((false, None));
+    let is_live = detect_is_live(ProviderKind::Claude, path, mtime, updated_at, active_run);
 
     Some(SessionDetail {
         summary: SessionSummary {
@@ -830,11 +998,7 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             last_user_message: last_user,
             last_assistant_message: last_assistant,
             updated_at,
-            status: if active_run {
-                "active".into()
-            } else {
-                compute_status(updated_at)
-            },
+            status: compute_status(updated_at, is_live),
             message_count: msg_count,
             model,
             native_app: "Claude".into(),
@@ -953,7 +1117,8 @@ fn parse_antigravity_file(
         .map(|s| clean_snippet(s, 72))
         .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
 
-    let updated_at = system_time_to_utc(mtime);
+    let updated_at = last_message_timestamp(&messages, mtime);
+    let is_live = detect_is_live(ProviderKind::Antigravity, path, mtime, updated_at, false);
     let msg_count = messages.len();
     if detail_mode && messages.len() > 80 {
         messages = messages.split_off(messages.len() - 80);
@@ -971,7 +1136,7 @@ fn parse_antigravity_file(
             last_user_message: last_user,
             last_assistant_message: last_assistant,
             updated_at,
-            status: compute_status(updated_at),
+            status: compute_status(updated_at, is_live),
             message_count: msg_count,
             model,
             native_app: "Antigravity".into(),
@@ -1070,10 +1235,12 @@ fn build_session_deep_link(
     match provider {
         ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
         ProviderKind::Claude => {
-            // If this session already exists in Claude Desktop, jump straight to its `local_<id>` Code tab
+            // Verified empirically against Claude.app main.log:
+            // - Existing Claude Desktop session -> `claude://code/continue?session=local_<id>` sets focused session directly!
+            // - Pure CLI session -> `claude://resume?session=<cli_uuid>` imports & focuses it directly!
             if let Some(meta) = load_claude_desktop_index().get(rid) {
                 return Some((
-                    format!("claude://claude.ai/code/{}", meta.desktop_session_id),
+                    format!("claude://code/continue?session={}", meta.desktop_session_id),
                     "Claude".into(),
                 ));
             }
@@ -1110,17 +1277,23 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
         copied_prompt = status.success();
     }
 
-    // Direct thread deep-link when opening a specific session (codex://threads/<UUID>, claude://resume?session=<UUID>&cwd=...)
+    // Direct thread deep-link when opening a specific session (codex://threads/<UUID>, claude://code/continue?session=local_..., claude://resume?session=<UUID>)
     if req.app_override.is_none() {
         if let Some((deep_url, app_label)) = build_session_deep_link(
             req.provider,
             req.resume_id.as_deref(),
             req.cwd.as_deref(),
         ) {
-            let status = Command::new("/usr/bin/open")
-                .arg(&deep_url)
-                .status()
-                .await;
+            // Target the active Codex/ChatGPT bundle explicitly if installed in /Applications so macOS never routes to a trashed app copy
+            let mut cmd = Command::new("/usr/bin/open");
+            if req.provider == ProviderKind::Codex
+                && Path::new("/Applications/ChatGPT.app").is_dir()
+            {
+                cmd.args(["-a", "/Applications/ChatGPT.app", &deep_url]);
+            } else {
+                cmd.arg(&deep_url);
+            }
+            let status = cmd.status().await;
             if status.is_ok_and(|s| s.success()) {
                 return Ok(OpenNativeAppResp {
                     ok: true,
