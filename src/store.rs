@@ -9,11 +9,24 @@ pub struct Store {
 
 impl Store {
     pub fn load() -> Self {
-        let dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("token-radar");
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("nocap");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("store.json");
+
+        // Seamless one-time migration from legacy directory if needed
+        if !path.exists() {
+            let legacy = base.join("token-radar").join("store.json");
+            if legacy.exists() {
+                if std::fs::copy(&legacy, &path).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
 
         let data = if path.exists() {
             match std::fs::read_to_string(&path) {

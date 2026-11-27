@@ -60,7 +60,7 @@ async fn fetch_reddit_signals(
     let url = format!("https://www.reddit.com/r/{subreddit}/new.json?limit=25");
     let resp = client
         .get(&url)
-        .header("User-Agent", "TokenRadar/1.0 (macos; personal quota monitor)")
+        .header("User-Agent", "nocap/1.0 (macos; personal quota monitor)")
         .header("Accept", "application/json")
         .timeout(std::time::Duration::from_secs(6))
         .send()

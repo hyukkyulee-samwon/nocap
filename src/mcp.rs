@@ -228,7 +228,7 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
 ## Response Style
 - Lead with **#1 COOK FIRST**: account name, plan tier, which native app to open, remaining tokens/value, and soonest local-TZ expiry.
 - Mention #2 and #3 in one short line each.
-- Never read or expose `~/Library/Application Support/token-radar/store.json`.
+- Never read or expose `~/Library/Application Support/nocap/store.json`.
 
 [nocap:skill] end of guide"#,
         env!("CARGO_PKG_VERSION")

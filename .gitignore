@@ -8,7 +8,6 @@ web/dist/
 *.tsbuildinfo
 
 # macOS app bundle build output
-TokenRadar.app/
 nocap.app/
 
 # Local secrets & OS artifacts

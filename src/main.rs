@@ -92,7 +92,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "token_radar=info,tower_http=warn".into()),
+                .unwrap_or_else(|_| "nocap=info,tower_http=warn".into()),
         )
         .init();
 
@@ -189,7 +189,7 @@ async fn main() {
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 4747));
-    tracing::info!("TokenRadar running at http://{addr}");
+    tracing::info!("nocap running at http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind 127.0.0.1:4747");

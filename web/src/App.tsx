@@ -13,12 +13,12 @@ import { EditAccountModal } from './components/EditAccountModal';
 import { LogoMark } from './components/Logo';
 
 export default function App() {
-  const [dark, setDark] = useState<boolean>(() => localStorage.getItem('tokenradar-theme') === 'dark');
+  const [dark, setDark] = useState<boolean>(() => localStorage.getItem('nocap-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() =>
-    localStorage.getItem('tokenradar-lang') === 'ko' ? 'ko' : 'en',
+    localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en',
   );
   const [privacy, setPrivacy] = useState<boolean>(
-    () => localStorage.getItem('tokenradar-privacy') === '1',
+    () => localStorage.getItem('nocap-privacy') === '1',
   );
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -39,15 +39,15 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem('tokenradar-theme', dark ? 'dark' : 'light');
+    localStorage.setItem('nocap-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
   useEffect(() => {
-    localStorage.setItem('tokenradar-lang', lang);
+    localStorage.setItem('nocap-lang', lang);
   }, [lang]);
 
   useEffect(() => {
-    localStorage.setItem('tokenradar-privacy', privacy ? '1' : '0');
+    localStorage.setItem('nocap-privacy', privacy ? '1' : '0');
   }, [privacy]);
 
   const showToast = (msg: string) => {

@@ -506,7 +506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if alive { return }
 
         guard let resDir = Bundle.main.resourceURL else { return }
-        let bin = resDir.appendingPathComponent("token-radar")
+        let bin = resDir.appendingPathComponent("nocap-server")
         guard FileManager.default.isExecutableFile(atPath: bin.path) else { return }
 
         let proc = Process()
