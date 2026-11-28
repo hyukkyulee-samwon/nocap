@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
+import { ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { DashboardResponse, ProviderKind, PublicAccount, SetupStatus, UpdateStatus } from './types';
+import type { DashboardResponse, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
@@ -12,7 +12,13 @@ import { AddAccountModal } from './components/AddAccountModal';
 import { EditAccountModal } from './components/EditAccountModal';
 import { LogoMark } from './components/Logo';
 import { SessionsView } from './components/SessionsView';
-import { SetupGuideModal } from './components/SetupGuideModal';
+import { SetupGuideModal, type SettingsTab } from './components/SetupGuideModal';
+
+declare global {
+  interface Window {
+    __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
+  }
+}
 
 export default function App() {
   const [view, setView] = useState<'quotas' | 'sessions'>(() =>
@@ -45,10 +51,25 @@ export default function App() {
   );
   const [addOpen, setAddOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [autoCheckUpdateSeq, setAutoCheckUpdateSeq] = useState(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const openSettings = useCallback(
+    (tab?: SettingsTab, checkUpdate = false) => {
+      const targetTab: SettingsTab =
+        tab ?? (setupStatus && setupStatus.accounts_count === 0 ? 'setup' : 'general');
+      setSettingsTab(targetTab);
+      if (checkUpdate) {
+        setAutoCheckUpdateSeq((n) => n + 1);
+      }
+      setSetupOpen(true);
+    },
+    [setupStatus],
+  );
 
   const t = TEXT[lang];
 
@@ -112,6 +133,7 @@ export default function App() {
         if (s.accounts_count > 0) {
           localStorage.setItem('nocap-onboarding-done', '1');
         } else if (!localStorage.getItem('nocap-onboarding-done')) {
+          setSettingsTab('setup');
           setSetupOpen(true);
         }
       })
@@ -124,6 +146,24 @@ export default function App() {
     }, 1500);
     return () => clearTimeout(tmr);
   }, []);
+
+  // Global Cmd+, shortcut + native macOS menu bridge
+  useEffect(() => {
+    window.__nocapOpenSettings = (tab?: SettingsTab, checkUpdate?: boolean) => {
+      openSettings(tab ?? 'general', Boolean(checkUpdate));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        openSettings('general', false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      delete window.__nocapOpenSettings;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openSettings]);
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
@@ -183,6 +223,12 @@ export default function App() {
     } finally {
       setRefreshingNews(false);
     }
+  };
+
+  const handleUpdateNotifications = async (next: NotificationSettings) => {
+    const saved = await api.updateNotifications(next);
+    setData((prev) => (prev ? { ...prev, notifications: saved } : prev));
+    showToast(lang === 'ko' ? '알림 설정을 저장했습니다.' : 'Notification preferences saved.');
   };
 
   const handleToggleNotifications = async () => {
@@ -291,7 +337,7 @@ export default function App() {
           <div className="flex items-center gap-1.5">
             {updateStatus?.update_available && (
               <button
-                onClick={() => setSetupOpen(true)}
+                onClick={() => openSettings('general', false)}
                 title={
                   lang === 'ko'
                     ? '새 버전이 있습니다 — 클릭해서 바로 업데이트'
@@ -316,8 +362,8 @@ export default function App() {
             )}
 
             <button
-              onClick={() => setSetupOpen(true)}
-              title={lang === 'ko' ? 'macOS 권한 및 초기 설정' : 'macOS Setup & Permissions'}
+              onClick={() => openSettings()}
+              title={lang === 'ko' ? '설정 (⌘,)' : 'Settings (⌘,)'}
               className="relative inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
               style={{
                 backgroundColor: 'var(--surface)',
@@ -325,13 +371,21 @@ export default function App() {
                 color: 'var(--ink-secondary)',
               }}
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">{lang === 'ko' ? '설정 안내' : 'Setup'}</span>
-              {setupStatus && setupStatus.accounts_count === 0 && (
+              <Settings className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">{lang === 'ko' ? '설정' : 'Settings'}</span>
+              {updateStatus?.update_available ? (
                 <span
                   className="h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: 'var(--warn-ink)' }}
+                  style={{ backgroundColor: 'var(--ok-ink)' }}
                 />
+              ) : (
+                setupStatus &&
+                setupStatus.accounts_count === 0 && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--warn-ink)' }}
+                  />
+                )
               )}
             </button>
 
@@ -453,7 +507,7 @@ export default function App() {
           lang={lang}
           privacy={privacy}
           accounts={data?.accounts ?? []}
-          onOpenSetup={() => setSetupOpen(true)}
+          onOpenSetup={() => openSettings('setup', false)}
           onToast={showToast}
         />
       ) : (
@@ -676,9 +730,18 @@ export default function App() {
 
       <SetupGuideModal
         open={setupOpen}
+        initialTab={settingsTab}
+        autoCheckUpdateSeq={autoCheckUpdateSeq}
         lang={lang}
+        dark={dark}
+        privacy={privacy}
+        notifications={data?.notifications ?? null}
         updateStatus={updateStatus}
         onUpdateStatusChange={setUpdateStatus}
+        onChangeLang={setLang}
+        onToggleDark={setDark}
+        onTogglePrivacy={setPrivacy}
+        onUpdateNotifications={handleUpdateNotifications}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');
           setSetupOpen(false);
