@@ -320,6 +320,7 @@ struct NocapLogoBadge: View {
 struct MenuBarPopoverView: View {
     @ObservedObject var store: RadarStore
     let onOpenWindow: () -> Void
+    let onOpenSettings: () -> Void
     let onOpenBrowser: () -> Void
     let onQuit: () -> Void
 
@@ -336,6 +337,12 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .help("Settings & Updates (⌘,)")
                 Button(action: { store.refresh(forceBackend: true) }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))
@@ -639,10 +646,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
-        // App menu (Cmd+Q, Cmd+H)
+        // App menu (Settings, Check for Updates, Cmd+Q, Cmd+H)
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About nocap", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide nocap", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -690,6 +700,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         webView?.reload()
     }
 
+    @objc private func openSettingsFromMenu() {
+        openSettingsInWindow(tab: "general", checkUpdate: false)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        openSettingsInWindow(tab: "general", checkUpdate: true)
+    }
+
+    private func openSettingsInWindow(tab: String, checkUpdate: Bool, attempt: Int = 0) {
+        openDashboardWindow()
+        let flag = checkUpdate ? "true" : "false"
+        let js = "typeof window.__nocapOpenSettings === 'function' ? (window.__nocapOpenSettings('\(tab)', \(flag)), true) : false"
+        webView?.evaluateJavaScript(js) { [weak self] result, _ in
+            let handled = (result as? Bool) ?? false
+            if !handled && attempt < 10 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self?.openSettingsInWindow(tab: tab, checkUpdate: checkUpdate, attempt: attempt + 1)
+                }
+            }
+        }
+    }
+
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = nil
@@ -707,6 +739,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 onOpenWindow: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.openDashboardWindow()
+                },
+                onOpenSettings: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.openSettingsInWindow(tab: "general", checkUpdate: false)
                 },
                 onOpenBrowser: { [weak self] in
                     self?.popover.performClose(nil)
