@@ -250,7 +250,7 @@ export interface SessionDetail {
 
 export interface SendSessionPromptResp {
   ok: boolean;
-  mode: 'native_cli' | 'native_app';
+  mode: 'native_cli' | 'native_cli_queued' | 'native_app';
   target: string;
   auto_sent: boolean;
   hint: string | null;
