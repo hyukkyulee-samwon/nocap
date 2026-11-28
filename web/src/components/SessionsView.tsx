@@ -420,7 +420,14 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
           prompt: trimmedPrompt,
           auto_send: false,
         });
-        if (res.mode === 'native_cli') {
+        if (res.mode === 'native_cli_queued') {
+          setDetail((prev) => (prev ? { ...prev, active_run: false, last_run_error: null } : prev));
+          onToast(
+            ko
+              ? 'Codex 앱에서 열려 있는 스레드라 대기열(queue)로 안전하게 전달했습니다 — Codex 앱이 이어서 실행합니다.'
+              : res.hint || 'Thread is open in Codex Desktop — queued your prompt directly into that live thread.',
+          );
+        } else if (res.mode === 'native_cli') {
           onToast(
             ko
               ? `${res.target} 해당 세션(${selectedSummary.project || '원본 프로젝트'})으로 직접 실행 중...`
@@ -469,7 +476,22 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
               : `Opened ${res.app_opened}`,
       );
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Failed to send prompt');
+      if (isDirectThreadSend && isCliDirect && trimmedPrompt) {
+        setDraftPrompt(trimmedPrompt);
+        if (selectedSummary) {
+          loadDetail(selectedSummary.provider, selectedSummary.id, false);
+        }
+      }
+      const rawMsg = e instanceof Error ? e.message : 'Failed to send prompt';
+      if (rawMsg.startsWith('CODEX_ACTIVE_WRITER:') || rawMsg.includes('already has an active writer')) {
+        onToast(
+          ko
+            ? '이 스레드가 Codex 앱에서 이미 열려 있어 충돌했습니다. 아래 [Codex 해당 스레드 열기]로 바로 이어서 보내세요.'
+            : 'This thread is already active in Codex Desktop. Click "Open Thread in Codex" to continue directly.',
+        );
+      } else {
+        onToast(rawMsg);
+      }
     } finally {
       setLaunching(false);
     }
@@ -1324,14 +1346,60 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
 
                 {detail.last_run_error && (
                   <div
-                    className="rounded-xl border px-3.5 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
                     style={{
                       backgroundColor: 'var(--danger-bg)',
                       borderColor: 'var(--danger-border)',
                       color: 'var(--danger-ink)',
                     }}
                   >
-                    {detail.last_run_error}
+                    <span className="min-w-0 flex-1 leading-relaxed">
+                      {detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') ||
+                      detail.last_run_error.includes('already has an active writer')
+                        ? ko
+                          ? '이 스레드가 Codex 앱(또는 다른 터미널)에서 이미 열려 있어 직접 쓰기가 충돌했습니다. Codex 앱에서 해당 스레드를 열어 바로 보내시거나, 앱에서 스레드를 닫은 뒤 다시 시도해 주세요.'
+                          : 'This thread is already active in Codex Desktop (or another CLI). Open this thread in Codex Desktop to continue directly, or close it there first.'
+                        : detail.last_run_error}
+                    </span>
+                    {selectedSummary.provider === 'codex' &&
+                      (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') ||
+                        detail.last_run_error.includes('already has an active writer')) && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await api.openNativeApp({
+                                provider: 'codex',
+                                prompt: draftPrompt.trim() || undefined,
+                                resume_id: selectedSummary.resume_id,
+                                cwd: selectedSummary.cwd,
+                                auto_paste: false,
+                                auto_send: false,
+                              });
+                              onToast(
+                                res.copied_prompt
+                                  ? ko
+                                    ? '프롬프트를 복사하고 Codex 해당 스레드로 바로 이동했습니다 (⌘V로 붙여넣기).'
+                                    : 'Copied prompt & opened exact thread in Codex (press ⌘V).'
+                                  : ko
+                                    ? 'Codex 해당 스레드로 바로 이동했습니다.'
+                                    : 'Opened exact thread in Codex.',
+                              );
+                            } catch {
+                              onToast(ko ? 'Codex 열기 실패' : 'Failed to open Codex');
+                            }
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--danger-border)',
+                            color: 'var(--ink)',
+                          }}
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                          <span>{ko ? 'Codex 해당 스레드 열기' : 'Open Thread in Codex'}</span>
+                        </button>
+                      )}
                   </div>
                 )}
               </div>

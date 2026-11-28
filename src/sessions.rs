@@ -1515,9 +1515,72 @@ fn enriched_path() -> String {
     parts.join(":")
 }
 
+fn is_codex_writer_conflict(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("already has an active writer") || lower.contains("thread-store conflict")
+}
+
+fn format_cli_error(
+    provider: ProviderKind,
+    bin_name: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    if provider == ProviderKind::Codex && is_codex_writer_conflict(stderr) {
+        return "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop (or another CLI), so direct CLI resume conflicted with the active writer.".into();
+    }
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return format!("{bin_name} exited with status {status}");
+    }
+    if let Some(err_line) = trimmed
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with("Error:") || l.contains("error:"))
+    {
+        return err_line.trim().to_owned();
+    }
+    trimmed.lines().take(3).collect::<Vec<_>>().join(" ")
+}
+
+async fn try_codex_queue_fallback(
+    bin: &Path,
+    path_env: &str,
+    cwd: Option<&str>,
+    resume_id: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let mut qcmd = Command::new(bin);
+    qcmd.env("PATH", path_env)
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd.filter(|c| Path::new(c).is_dir()) {
+        qcmd.current_dir(dir);
+    }
+    qcmd.args(["queue", "--thread", resume_id, "--message", prompt]);
+    let out = qcmd
+        .output()
+        .await
+        .map_err(|e| format!("codex queue spawn failed: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if err.is_empty() {
+            format!("codex queue exited with status {}", out.status)
+        } else {
+            err.lines().take(2).collect::<Vec<_>>().join(" ")
+        })
+    }
+}
+
 /// Send a follow-up prompt directly into the EXACT session & project via the official native CLI
 /// (`codex exec resume <UUID>` / `claude --resume <UUID> -p`) — zero focus bugs, zero wrong-project paste!
-/// Falls back to native GUI app activation + auto-paste for GUI-only apps (Antigravity).
+/// When a Codex thread already has an active writer (e.g., open in Codex Desktop), automatically falls back
+/// to `codex queue --thread <UUID> --message <PROMPT>` so the active writer receives it seamlessly.
+/// Falls back to native GUI app activation + safe copy for GUI-only apps (Antigravity).
 pub async fn send_prompt_to_session(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
@@ -1543,98 +1606,292 @@ pub async fn send_prompt_to_session(
             req.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         ) {
             let tracker_key = format!("{prov_key}:{}", req.session_id);
+            let resume_owned = resume_id.to_owned();
+            let cwd = req.cwd.clone().filter(|c| Path::new(c).is_dir());
+            let provider = req.provider;
+            let path_env = enriched_path();
+
+            // If nocap itself already has a live Codex run on this thread, queue directly instead of conflicting.
+            let already_running = run_tracker()
+                .lock()
+                .map(|g| *g.running.get(&tracker_key).unwrap_or(&false))
+                .unwrap_or(false);
+            if provider == ProviderKind::Codex && already_running {
+                match try_codex_queue_fallback(
+                    &bin,
+                    &path_env,
+                    cwd.as_deref(),
+                    &resume_owned,
+                    &prompt,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        if let Ok(mut g) = run_tracker().lock() {
+                            g.last_error.remove(&tracker_key);
+                        }
+                        return Ok(SendSessionPromptResp {
+                            ok: true,
+                            mode: "native_cli_queued".into(),
+                            target: req.provider.display_name().to_owned(),
+                            auto_sent: true,
+                            hint: Some(
+                                "Thread already has an active run — queued your prompt directly into this Codex thread."
+                                    .into(),
+                            ),
+                        });
+                    }
+                    Err(qerr) => {
+                        let msg = format!(
+                            "CODEX_ACTIVE_WRITER: This Codex thread already has an active run and queueing failed ({qerr})."
+                        );
+                        if let Ok(mut g) = run_tracker().lock() {
+                            g.last_error.insert(tracker_key, msg.clone());
+                        }
+                        return Err(msg);
+                    }
+                }
+            }
+
             if let Ok(mut g) = run_tracker().lock() {
                 g.running.insert(tracker_key.clone(), true);
                 g.cancelled.remove(&tracker_key);
                 g.last_error.remove(&tracker_key);
             }
 
-            let resume_owned = resume_id.to_owned();
-            let cwd = req.cwd.clone().filter(|c| Path::new(c).is_dir());
-            let provider = req.provider;
-            let path_env = enriched_path();
-
-            tokio::spawn(async move {
-                let mut cmd = Command::new(&bin);
-                cmd.env("PATH", &path_env)
-                    .env("LANG", "en_US.UTF-8")
-                    .env("LC_ALL", "en_US.UTF-8")
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                if let Some(dir) = cwd {
-                    cmd.current_dir(dir);
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &path_env)
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_ALL", "en_US.UTF-8")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            if let Some(dir) = cwd.as_deref() {
+                cmd.current_dir(dir);
+            }
+            match provider {
+                ProviderKind::Codex => {
+                    cmd.args([
+                        "exec",
+                        "resume",
+                        "--skip-git-repo-check",
+                        &resume_owned,
+                        &prompt,
+                    ]);
                 }
-                match provider {
-                    ProviderKind::Codex => {
-                        cmd.args([
-                            "exec",
-                            "resume",
-                            "--skip-git-repo-check",
-                            &resume_owned,
-                            &prompt,
-                        ]);
-                    }
-                    ProviderKind::Claude => {
-                        cmd.args(["--resume", &resume_owned, "-p", &prompt]);
-                    }
-                    ProviderKind::Antigravity => unreachable!(),
+                ProviderKind::Claude => {
+                    cmd.args(["--resume", &resume_owned, "-p", &prompt]);
                 }
+                ProviderKind::Antigravity => unreachable!(),
+            }
 
-                let spawn_res = cmd.spawn();
-                match spawn_res {
-                    Ok(child) => {
-                        if let Some(pid) = child.id() {
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.pids.insert(tracker_key.clone(), pid);
-                            }
-                        }
-                        let res = child.wait_with_output().await;
-                        if let Ok(mut g) = run_tracker().lock() {
-                            g.running.insert(tracker_key.clone(), false);
-                            g.pids.remove(&tracker_key);
-                            let was_cancelled = g.cancelled.remove(&tracker_key).unwrap_or(false);
-                            if was_cancelled {
-                                g.last_error.remove(&tracker_key);
-                            } else {
-                                match res {
-                                    Ok(out) if out.status.success() => {
-                                        g.last_error.remove(&tracker_key);
-                                    }
-                                    Ok(out) => {
-                                        let err_txt =
-                                            String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                                        let msg = if err_txt.is_empty() {
-                                            format!("{} exited with status {}", bin_name, out.status)
-                                        } else {
-                                            err_txt.lines().take(3).collect::<Vec<_>>().join(" ")
-                                        };
-                                        g.last_error.insert(tracker_key, msg);
-                                    }
-                                    Err(e) => {
-                                        g.last_error
-                                            .insert(tracker_key, format!("wait failed: {e}"));
-                                    }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("spawn failed: {e}");
+                    if let Ok(mut g) = run_tracker().lock() {
+                        g.running.insert(tracker_key.clone(), false);
+                        g.pids.remove(&tracker_key);
+                        g.last_error.insert(tracker_key, msg.clone());
+                    }
+                    return Err(msg);
+                }
+            };
+
+            if let Some(pid) = child.id() {
+                if let Ok(mut g) = run_tracker().lock() {
+                    g.pids.insert(tracker_key.clone(), pid);
+                }
+            }
+
+            // Continuously drain stderr (bounded to 64 KB) so long runs never block on pipe buffer.
+            let stderr_handle = child.stderr.take().map(|mut s| {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match s.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if buf.len() < 64 * 1024 {
+                                    let take = n.min(64 * 1024 - buf.len());
+                                    buf.extend_from_slice(&chunk[..take]);
                                 }
                             }
                         }
                     }
-                    Err(e) => {
+                    String::from_utf8_lossy(&buf).trim().to_owned()
+                })
+            });
+
+            // Fast early check (900ms): catches immediate Codex active-writer lock conflicts synchronously
+            // so we can seamlessly route via `codex queue` and return an accurate toast without a red error.
+            let early = tokio::time::timeout(
+                std::time::Duration::from_millis(900),
+                child.wait(),
+            )
+            .await;
+
+            match early {
+                Ok(wait_res) => {
+                    let err_txt = match stderr_handle {
+                        Some(h) => h.await.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let was_cancelled = if let Ok(mut g) = run_tracker().lock() {
+                        g.running.insert(tracker_key.clone(), false);
+                        g.pids.remove(&tracker_key);
+                        g.cancelled.remove(&tracker_key).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if was_cancelled {
                         if let Ok(mut g) = run_tracker().lock() {
-                            g.running.insert(tracker_key.clone(), false);
-                            g.pids.remove(&tracker_key);
-                            g.last_error.insert(tracker_key, format!("spawn failed: {e}"));
+                            g.last_error.remove(&tracker_key);
+                        }
+                        return Ok(SendSessionPromptResp {
+                            ok: true,
+                            mode: "native_cli".into(),
+                            target: req.provider.display_name().to_owned(),
+                            auto_sent: true,
+                            hint: None,
+                        });
+                    }
+                    match wait_res {
+                        Ok(status) if status.success() => {
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.remove(&tracker_key);
+                            }
+                            return Ok(SendSessionPromptResp {
+                                ok: true,
+                                mode: "native_cli".into(),
+                                target: req.provider.display_name().to_owned(),
+                                auto_sent: true,
+                                hint: None,
+                            });
+                        }
+                        Ok(status) => {
+                            if provider == ProviderKind::Codex && is_codex_writer_conflict(&err_txt) {
+                                match try_codex_queue_fallback(
+                                    &bin,
+                                    &path_env,
+                                    cwd.as_deref(),
+                                    &resume_owned,
+                                    &prompt,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        if let Ok(mut g) = run_tracker().lock() {
+                                            g.last_error.remove(&tracker_key);
+                                        }
+                                        return Ok(SendSessionPromptResp {
+                                            ok: true,
+                                            mode: "native_cli_queued".into(),
+                                            target: req.provider.display_name().to_owned(),
+                                            auto_sent: true,
+                                            hint: Some(
+                                                "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread."
+                                                    .into(),
+                                            ),
+                                        });
+                                    }
+                                    Err(qerr) => {
+                                        let msg = format!(
+                                            "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop (queue fallback failed: {qerr})."
+                                        );
+                                        if let Ok(mut g) = run_tracker().lock() {
+                                            g.last_error.insert(tracker_key, msg.clone());
+                                        }
+                                        return Err(msg);
+                                    }
+                                }
+                            }
+                            let msg = format_cli_error(provider, bin_name, status, &err_txt);
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.insert(tracker_key, msg.clone());
+                            }
+                            return Err(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("wait failed: {e}");
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.insert(tracker_key, msg.clone());
+                            }
+                            return Err(msg);
                         }
                     }
                 }
-            });
+                Err(_elapsed) => {
+                    // Process is actively running — monitor completion in the background.
+                    tokio::spawn(async move {
+                        let res = child.wait().await;
+                        let err_txt = match stderr_handle {
+                            Some(h) => h.await.unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        let was_cancelled = if let Ok(mut g) = run_tracker().lock() {
+                            g.running.insert(tracker_key.clone(), false);
+                            g.pids.remove(&tracker_key);
+                            g.cancelled.remove(&tracker_key).unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if was_cancelled {
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.remove(&tracker_key);
+                            }
+                            return;
+                        }
+                        match res {
+                            Ok(status) if status.success() => {
+                                if let Ok(mut g) = run_tracker().lock() {
+                                    g.last_error.remove(&tracker_key);
+                                }
+                            }
+                            Ok(status) => {
+                                if provider == ProviderKind::Codex
+                                    && is_codex_writer_conflict(&err_txt)
+                                {
+                                    if try_codex_queue_fallback(
+                                        &bin,
+                                        &path_env,
+                                        cwd.as_deref(),
+                                        &resume_owned,
+                                        &prompt,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        if let Ok(mut g) = run_tracker().lock() {
+                                            g.last_error.remove(&tracker_key);
+                                        }
+                                        return;
+                                    }
+                                }
+                                let msg = format_cli_error(provider, bin_name, status, &err_txt);
+                                if let Ok(mut g) = run_tracker().lock() {
+                                    g.last_error.insert(tracker_key, msg);
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut g) = run_tracker().lock() {
+                                    g.last_error
+                                        .insert(tracker_key, format!("wait failed: {e}"));
+                                }
+                            }
+                        }
+                    });
 
-            return Ok(SendSessionPromptResp {
-                ok: true,
-                mode: "native_cli".into(),
-                target: req.provider.display_name().to_owned(),
-                auto_sent: true,
-                hint: None,
-            });
+                    return Ok(SendSessionPromptResp {
+                        ok: true,
+                        mode: "native_cli".into(),
+                        target: req.provider.display_name().to_owned(),
+                        auto_sent: true,
+                        hint: None,
+                    });
+                }
+            }
         }
     }
 
@@ -1767,4 +2024,16 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         cwd: dir_str,
         hint: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_codex_active_writer_conflict() {
+        let sample = "2026-11-28T07:00:57.765673Z ERROR codex_core::session::session: failed to initialize thread persistence: thread-store conflict: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer\nError: thread/resume: thread/resume failed: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer (code -32600)";
+        assert!(is_codex_writer_conflict(sample));
+        assert!(!is_codex_writer_conflict("Error: network timeout"));
+    }
 }
