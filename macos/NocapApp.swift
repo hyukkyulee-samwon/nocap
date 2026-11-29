@@ -1,7 +1,15 @@
 import AppKit
 import ApplicationServices
 import SwiftUI
+import UserNotifications
 import WebKit
+
+struct TRPendingNotification: Decodable {
+    let id: String
+    let title: String
+    let body: String
+    let action: String
+}
 
 // MARK: - API Models
 
@@ -755,7 +763,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var mainWindow: NSWindow?
@@ -764,11 +772,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = RadarStore()
     private var backendProcess: Process?
     private var lastBackendRestart = Date.distantPast
+    private var notificationTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchInBackground = CommandLine.arguments.contains("--background")
         terminateDuplicateInstances()
         setupMainMenu()
+        setupNativeNotifications()
         ensureBackendRunning()
         setupStatusBar()
         store.onStatusChange = { [weak self] title in
@@ -786,10 +796,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.syncAccessibilityStatus()
             self?.store.startPolling()
+            self?.drainPendingNotifications()
+        }
+        notificationTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.drainPendingNotifications()
         }
         if !launchInBackground {
             openDashboardWindow()
         }
+    }
+
+    private func setupNativeNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let updateBtn = UNNotificationAction(
+            identifier: "OPEN_UPDATE",
+            title: "Open Update Settings",
+            options: [.foreground]
+        )
+        let updateCategory = UNNotificationCategory(
+            identifier: "NOCAP_UPDATE",
+            actions: [updateBtn],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([updateCategory])
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    private func drainPendingNotifications() {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/notifications/drain") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
+        req.timeoutInterval = 2.0
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            guard let http = resp as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data),
+                  !items.isEmpty else { return }
+
+            let center = UNUserNotificationCenter.current()
+            for item in items {
+                let content = UNMutableNotificationContent()
+                content.title = item.title
+                content.body = item.body
+                content.sound = .default
+                content.userInfo = ["action": item.action]
+                if item.action == "open_update" {
+                    content.categoryIdentifier = "NOCAP_UPDATE"
+                }
+                let req = UNNotificationRequest(
+                    identifier: item.id,
+                    content: content,
+                    trigger: nil
+                )
+                center.add(req, withCompletionHandler: nil)
+            }
+        }.resume()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let action = response.notification.request.content.userInfo["action"] as? String ?? "open_dashboard"
+        DispatchQueue.main.async { [weak self] in
+            if response.actionIdentifier == "OPEN_UPDATE" || action == "open_update" {
+                self?.openSettingsInWindow(tab: "general", checkUpdate: true)
+            } else {
+                self?.openDashboardWindow()
+            }
+        }
+        completionHandler()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -959,6 +1046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         config.userContentController.add(webDelegate, name: "nocapSync")
         webDelegate.onSyncRequested = { [weak self] in
             self?.store.refresh(forceBackend: false)
+            self?.drainPendingNotifications()
         }
         webDelegate.onBackendBroken = { [weak self] done in
             DispatchQueue.global(qos: .userInitiated).async {

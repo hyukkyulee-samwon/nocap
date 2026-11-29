@@ -417,11 +417,11 @@ impl UpdateManager {
                 .map(|v| format!("v{v}"))
                 .or_else(|| st.latest_commit.clone())
                 .unwrap_or_else(|| "latest".into());
-            let _ = notifier::send_macos_notification(
+            notifier::enqueue_notification(
                 &format!("nocap {ver} available"),
-                "Open nocap and click Update to install the latest version.",
-            )
-            .await;
+                "Click to open Settings and install the latest version.",
+                "open_update",
+            );
         }
     }
 

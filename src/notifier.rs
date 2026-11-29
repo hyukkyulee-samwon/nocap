@@ -1,7 +1,50 @@
 use crate::models::{DashboardResponse, NotificationSettings};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use std::collections::HashMap;
-use tokio::{process::Command, sync::Mutex};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingNotification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    /// Action routed by native macOS NocapApp when the user clicks the notification:
+    /// - "open_update" -> opens Settings -> General & Updates
+    /// - "open_dashboard" -> brings nocap window to front
+    pub action: String,
+}
+
+fn pending_queue() -> &'static StdMutex<Vec<PendingNotification>> {
+    static QUEUE: OnceLock<StdMutex<Vec<PendingNotification>>> = OnceLock::new();
+    QUEUE.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+/// Enqueue a native macOS notification to be delivered by `nocap.app` via `UNUserNotificationCenter`
+/// (with nocap's own app icon and click-to-open routing — never Script Editor / osascript!).
+pub fn enqueue_notification(title: &str, body: &str, action: &str) {
+    if let Ok(mut q) = pending_queue().lock() {
+        // Bound queue size in case nocap is running headless without the macOS app wrapper
+        if q.len() >= 20 {
+            q.remove(0);
+        }
+        q.push(PendingNotification {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            action: action.to_owned(),
+        });
+    }
+}
+
+pub fn drain_pending_notifications() -> Vec<PendingNotification> {
+    if let Ok(mut q) = pending_queue().lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
 
 pub struct Notifier {
     /// Dedup map: alert_key -> last_sent_at
@@ -19,11 +62,12 @@ impl Notifier {
     }
 
     pub async fn send_test(&self) -> Result<(), String> {
-        send_macos_notification(
+        enqueue_notification(
             "nocap Alert Test",
-            "You'll receive alerts like this for expiring Banked Resets, D-3 renewals, and global reset spikes.",
-        )
-        .await
+            "Click any alert to jump straight into nocap — for expiring Banked Resets, D-3 renewals, and updates.",
+            "open_dashboard",
+        );
+        Ok(())
     }
 
     pub async fn evaluate(&self, dashboard: &DashboardResponse, settings: &NotificationSettings) {
@@ -43,15 +87,15 @@ impl Notifier {
                     if hrs > 0.0 && hrs <= 24.0 {
                         let key = format!("banked-24h-{}", acc.id);
                         if self.should_fire(&key, now, 12).await {
-                            let _ = send_macos_notification(
+                            enqueue_notification(
                                 &format!("Banked Reset Expiring · {}", acc.label),
                                 &format!(
                                     "{} Banked Reset expires in ~{:.0}h. Burn your current quota and trigger it before it evaporates.",
                                     acc.token_estimate.tier_label,
                                     hrs.max(1.0)
                                 ),
-                            )
-                            .await;
+                                "open_dashboard",
+                            );
                         }
                     }
                 }
@@ -61,16 +105,20 @@ impl Notifier {
             if settings.renewal_d3 {
                 if let Some(days) = acc.renewal_days_left {
                     if (0..=3).contains(&days) {
-                        let key = format!("renewal-{}-{}", acc.id, acc.next_renewal_iso.as_deref().unwrap_or(""));
+                        let key = format!(
+                            "renewal-{}-{}",
+                            acc.id,
+                            acc.next_renewal_iso.as_deref().unwrap_or("")
+                        );
                         if self.should_fire(&key, now, 24).await {
-                            let _ = send_macos_notification(
+                            enqueue_notification(
                                 &format!("Renewal D-{} · {}", days, acc.label),
                                 &format!(
                                     "{} ({}) renews in {}d. Check your remaining quota before billing.",
                                     acc.provider_name, acc.token_estimate.tier_label, days
                                 ),
-                            )
-                            .await;
+                                "open_dashboard",
+                            );
                         }
                     }
                 }
@@ -91,11 +139,14 @@ impl Notifier {
                         if p <= 15.0 && curr >= 95.0 {
                             let key = format!("recovery-{}", acc.id);
                             if self.should_fire(&key, now, 3).await {
-                                let _ = send_macos_notification(
+                                enqueue_notification(
                                     &format!("5h Quota Recovered · {}", acc.label),
-                                    &format!("{} session window is back to {:.0}%.", acc.provider_name, curr),
-                                )
-                                .await;
+                                    &format!(
+                                        "{} session window is back to {:.0}%.",
+                                        acc.provider_name, curr
+                                    ),
+                                    "open_dashboard",
+                                );
                             }
                         }
                     }
@@ -114,11 +165,11 @@ impl Notifier {
                 if prob >= 50 {
                     let key = "codex-prob-50".to_owned();
                     if self.should_fire(&key, now, 12).await {
-                        let _ = send_macos_notification(
+                        enqueue_notification(
                             &format!("Codex Global Reset Odds {}%", prob),
                             "codex-reset.com 24h odds are elevated — cook your remaining Codex quota now.",
-                        )
-                        .await;
+                            "open_dashboard",
+                        );
                     }
                 }
             }
@@ -134,32 +185,5 @@ impl Notifier {
         }
         guard.insert(key.to_owned(), now);
         true
-    }
-}
-
-pub async fn send_macos_notification(title: &str, message: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(message),
-            esc(title)
-        );
-        let status = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .status()
-            .await
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("osascript exit {status}"))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (title, message);
-        Ok(())
     }
 }

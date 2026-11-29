@@ -229,6 +229,7 @@ async fn main() {
         .route("/promos/{id}", delete(delete_promo))
         .route("/notifications", patch(patch_notifications))
         .route("/notifications/test", post(post_test_notification))
+        .route("/notifications/drain", get(get_drain_notifications))
         .route("/oauth/start", post(post_oauth_start))
         .route("/oauth/sessions/{id}", get(get_oauth_session))
         .route("/oauth/sessions/{id}/code", post(post_oauth_code))
@@ -733,6 +734,11 @@ async fn post_test_notification(State(state): State<Arc<AppState>>) -> impl Into
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
+}
+
+async fn get_drain_notifications() -> impl IntoResponse {
+    let items = notifier::drain_pending_notifications();
+    Json(items)
 }
 
 #[derive(Deserialize)]
