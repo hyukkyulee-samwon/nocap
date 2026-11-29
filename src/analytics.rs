@@ -21,6 +21,9 @@ pub struct ProviderSpendRow {
     pub roi_multiplier: Option<f64>,
     pub net_savings_usd: f64,
     pub sessions: usize,
+    /// Unlogged cross-device (web/mobile/other-PC) tokens inferred from server quota-delta tracking
+    pub remote_tokens: u64,
+    pub remote_api_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +60,8 @@ pub struct UsageAnalytics {
     pub roi_multiplier: Option<f64>,
     pub net_savings_usd: f64,
     pub total_sessions_30d: usize,
+    pub remote_tokens_30d: u64,
+    pub remote_api_usd_30d: f64,
     pub by_provider: Vec<ProviderSpendRow>,
     pub top_projects: Vec<ProjectSpendRow>,
     pub top_models: Vec<ModelSpendRow>,
@@ -179,18 +184,38 @@ fn collect_recent_jsonl(root: &Path, max_depth: usize, cutoff_secs: u64, out: &m
     }
 }
 
+fn blended_provider_cost_usd(provider: ProviderKind, total_tokens: u64) -> f64 {
+    // Realistic cache-adjusted agent token mix (~85% cache_read, ~11% fresh input, ~4% output)
+    let (in_p, out_p, cr_p, _) = match provider {
+        ProviderKind::Codex => (2.0, 10.0, 0.25, 2.0),
+        ProviderKind::Claude => (3.0, 15.0, 0.30, 3.75),
+        ProviderKind::Antigravity => (1.25, 10.0, 0.31, 1.25),
+    };
+    let blended_per_m = in_p * 0.11 + cr_p * 0.85 + out_p * 0.04;
+    (total_tokens as f64 / 1_000_000.0) * blended_per_m
+}
+
 pub fn compute_usage_analytics(
     store: &PersistedStore,
     monthly_sub_usd: f64,
     provider_subs: &HashMap<ProviderKind, f64>,
+    account_weekly_caps: &HashMap<String, (ProviderKind, u64)>,
 ) -> UsageAnalytics {
+    let ledger_total_x10: i64 = store
+        .usage_ledger
+        .values()
+        .flat_map(|l| l.daily_deltas.iter())
+        .map(|d| (d.used_pct_delta * 10.0).round() as i64)
+        .sum();
     let sub_sig = (
         (monthly_sub_usd * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Codex).copied().unwrap_or(0.0) * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Claude).copied().unwrap_or(0.0) * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Antigravity).copied().unwrap_or(0.0) * 10.0).round() as i64,
+        ledger_total_x10,
     );
-    static CACHE: OnceLock<Mutex<(Instant, (i64, i64, i64, i64), UsageAnalytics)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Instant, (i64, i64, i64, i64, i64), UsageAnalytics)>> =
+        OnceLock::new();
     if let Some(lock) = CACHE.get() {
         if let Ok(g) = lock.lock() {
             if g.0.elapsed().as_secs() < 45 && g.1 == sub_sig {
@@ -586,6 +611,39 @@ pub fn compute_usage_analytics(
         }
     }
 
+    // Reconcile server-side cross-device quota-delta ledger (web / mobile / other PCs) over the last 30 days.
+    // Whenever server-wide consumption exceeds local Mac logs, add the unlogged remote gap.
+    let cutoff_str = cutoff_30d.format("%Y-%m-%d").to_string();
+    let mut server_tokens_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
+    for (acc_id, ledger) in &store.usage_ledger {
+        if let Some(&(prov, weekly_cap)) = account_weekly_caps.get(acc_id) {
+            let sum_pct: f64 = ledger
+                .daily_deltas
+                .iter()
+                .filter(|d| d.date >= cutoff_str)
+                .map(|d| d.used_pct_delta)
+                .sum();
+            if sum_pct > 0.0 && weekly_cap > 0 {
+                let est_tok = ((sum_pct / 100.0) * weekly_cap as f64).round() as u64;
+                let e = server_tokens_by_provider.entry(prov).or_insert(0);
+                *e = e.saturating_add(est_tok);
+            }
+        }
+    }
+
+    let mut remote_by_provider: HashMap<ProviderKind, (u64, f64)> = HashMap::new();
+    for (prov, server_tok) in server_tokens_by_provider {
+        let local_tok = provider_totals.get(&prov).map(|t| t.0).unwrap_or(0);
+        if server_tok > local_tok {
+            let gap = server_tok - local_tok;
+            let gap_usd = blended_provider_cost_usd(prov, gap);
+            let p_entry = provider_totals.entry(prov).or_insert((0, 0.0, 0));
+            p_entry.0 = p_entry.0.saturating_add(gap);
+            p_entry.1 += gap_usd;
+            remote_by_provider.insert(prov, (gap, (gap_usd * 10.0).round() / 10.0));
+        }
+    }
+
     let mut by_provider: Vec<ProviderSpendRow> = provider_totals
         .into_iter()
         .map(|(provider, (tokens, raw_usd, sessions))| {
@@ -597,6 +655,8 @@ pub fn compute_usage_analytics(
                 None
             };
             let net_savings_usd = ((api_usd - sub_usd) * 10.0).round() / 10.0;
+            let (remote_tokens, remote_api_usd) =
+                remote_by_provider.get(&provider).copied().unwrap_or((0, 0.0));
             ProviderSpendRow {
                 provider,
                 provider_name: provider.display_name().to_owned(),
@@ -606,6 +666,8 @@ pub fn compute_usage_analytics(
                 roi_multiplier,
                 net_savings_usd,
                 sessions,
+                remote_tokens,
+                remote_api_usd,
             }
         })
         .collect();
@@ -653,6 +715,9 @@ pub fn compute_usage_analytics(
     let api_equivalent_usd_30d: f64 =
         (by_provider.iter().map(|p| p.api_usd).sum::<f64>() * 10.0).round() / 10.0;
     let total_sessions_30d: usize = by_provider.iter().map(|p| p.sessions).sum();
+    let remote_tokens_30d: u64 = by_provider.iter().map(|p| p.remote_tokens).sum();
+    let remote_api_usd_30d: f64 =
+        (by_provider.iter().map(|p| p.remote_api_usd).sum::<f64>() * 10.0).round() / 10.0;
     let roi_multiplier = if monthly_sub_usd > 0.0 && api_equivalent_usd_30d > 0.0 {
         Some(((api_equivalent_usd_30d / monthly_sub_usd) * 10.0).round() / 10.0)
     } else {
@@ -669,6 +734,8 @@ pub fn compute_usage_analytics(
         roi_multiplier,
         net_savings_usd,
         total_sessions_30d,
+        remote_tokens_30d,
+        remote_api_usd_30d,
         by_provider,
         top_projects,
         top_models,

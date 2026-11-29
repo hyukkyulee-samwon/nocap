@@ -1,5 +1,9 @@
-use crate::models::{AccountRecord, NotificationSettings, PersistedStore, PromoEvent};
-use std::path::PathBuf;
+use crate::models::{
+    AccountRecord, AccountUsageLedger, DailyQuotaDelta, NotificationSettings, PersistedStore,
+    PromoEvent,
+};
+use chrono::{DateTime, Duration, Utc};
+use std::{collections::HashMap, path::PathBuf};
 use tokio::sync::RwLock;
 
 pub struct Store {
@@ -66,6 +70,7 @@ impl Store {
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
         let mut guard = self.data.write().await;
+        record_account_usage_delta(&mut guard.usage_ledger, &account, Utc::now());
         if let Some(existing) = guard.accounts.iter_mut().find(|a| a.id == account.id) {
             *existing = account.clone();
         } else {
@@ -140,5 +145,140 @@ impl Store {
         guard.menu_bar_mode = normalized.clone();
         Self::persist_locked(&self.path, &guard).await?;
         Ok(normalized)
+    }
+}
+
+/// Track server-side cross-device weekly quota consumption by recording positive `used_percent`
+/// increments across syncs (including across weekly window resets) into a rolling 31-day ledger.
+pub fn record_account_usage_delta(
+    ledgers: &mut HashMap<String, AccountUsageLedger>,
+    account: &AccountRecord,
+    now: DateTime<Utc>,
+) {
+    if !account.enabled {
+        return;
+    }
+    let weekly = account
+        .windows
+        .iter()
+        .find(|w| w.window_seconds.is_some_and(|s| s >= 86_400))
+        .or_else(|| {
+            account.windows.iter().find(|w| {
+                let l = w.label.to_ascii_lowercase();
+                l.contains("weekly") || l.contains("7d")
+            })
+        });
+    let Some(win) = weekly else {
+        return;
+    };
+    let Some(curr_used) = win
+        .used_percent
+        .or_else(|| win.remaining_percent.map(|r| (100.0 - r).clamp(0.0, 100.0)))
+    else {
+        return;
+    };
+    let curr_used = curr_used.clamp(0.0, 100.0);
+
+    let entry = ledgers
+        .entry(account.id.clone())
+        .or_insert_with(|| AccountUsageLedger {
+            provider: account.provider,
+            last_weekly_used_pct: None,
+            last_weekly_resets_at: None,
+            daily_deltas: Vec::new(),
+        });
+    entry.provider = account.provider;
+
+    let delta = match entry.last_weekly_used_pct {
+        None => curr_used,
+        Some(prev_used) => {
+            let reset_rolled_over = match (entry.last_weekly_resets_at, win.resets_at) {
+                (Some(prev_r), Some(curr_r)) => (curr_r - prev_r).num_minutes().abs() > 120,
+                _ => false,
+            };
+            if reset_rolled_over || curr_used + 5.0 < prev_used {
+                curr_used
+            } else if curr_used > prev_used + 0.05 {
+                curr_used - prev_used
+            } else {
+                0.0
+            }
+        }
+    };
+
+    entry.last_weekly_used_pct = Some(curr_used);
+    if win.resets_at.is_some() {
+        entry.last_weekly_resets_at = win.resets_at;
+    }
+
+    if delta > 0.05 {
+        let today_key = now.format("%Y-%m-%d").to_string();
+        if let Some(bucket) = entry.daily_deltas.iter_mut().find(|d| d.date == today_key) {
+            bucket.used_pct_delta = ((bucket.used_pct_delta + delta) * 100.0).round() / 100.0;
+        } else {
+            entry.daily_deltas.push(DailyQuotaDelta {
+                date: today_key,
+                used_pct_delta: (delta * 100.0).round() / 100.0,
+            });
+        }
+    }
+
+    let cutoff = (now - Duration::days(31)).format("%Y-%m-%d").to_string();
+    entry.daily_deltas.retain(|d| d.date >= cutoff);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AccountSource, BillingInfo, ProviderKind, QuotaWindow};
+
+    fn make_acc(used: f64, resets_at: DateTime<Utc>) -> AccountRecord {
+        AccountRecord {
+            id: "test-claude".into(),
+            provider: ProviderKind::Claude,
+            source: AccountSource::LocalAuto,
+            label: "Claude".into(),
+            email: None,
+            plan: None,
+            native_app_note: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: vec![],
+            windows: vec![QuotaWindow {
+                id: "weekly".into(),
+                label: "Weekly (7d)".into(),
+                remaining_percent: Some(100.0 - used),
+                used_percent: Some(used),
+                window_seconds: Some(604_800),
+                resets_at: Some(resets_at),
+                extra_note: None,
+            }],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: None,
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn quota_delta_tracks_increments_and_weekly_resets() {
+        let now = Utc::now();
+        let r1 = now + Duration::days(3);
+        let r2 = now + Duration::days(10);
+        let mut ledgers = HashMap::new();
+
+        record_account_usage_delta(&mut ledgers, &make_acc(20.0, r1), now);
+        record_account_usage_delta(&mut ledgers, &make_acc(35.0, r1), now);
+        record_account_usage_delta(&mut ledgers, &make_acc(8.0, r2), now);
+
+        let total_pct: f64 = ledgers["test-claude"]
+            .daily_deltas
+            .iter()
+            .map(|d| d.used_pct_delta)
+            .sum();
+        assert!((total_pct - 43.0).abs() < 0.01);
     }
 }
