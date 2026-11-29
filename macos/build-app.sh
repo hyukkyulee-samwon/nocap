@@ -24,6 +24,7 @@ swiftc \
   -O \
   -framework AppKit \
   -framework SwiftUI \
+  -framework UserNotifications \
   -framework WebKit \
   "$ROOT/macos/NocapApp.swift" \
   -o "$APP/Contents/MacOS/nocap"
