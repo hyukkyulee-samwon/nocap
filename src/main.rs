@@ -1089,10 +1089,15 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
     let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
     let mut provider_subs: HashMap<ProviderKind, f64> = HashMap::new();
+    let mut account_weekly_caps: HashMap<String, (ProviderKind, u64)> = HashMap::new();
     for acc in &dash.accounts {
         if !acc.enabled {
             continue;
         }
+        account_weekly_caps.insert(
+            acc.id.clone(),
+            (acc.provider, acc.token_estimate.weekly_capacity_tokens),
+        );
         let acc_usd = if let Some(cost) = acc.billing.monthly_cost {
             match acc.billing.currency.as_deref().unwrap_or("USD") {
                 "KRW" | "₩" => cost / 1400.0,
@@ -1106,7 +1111,12 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         }
     }
     let data = tokio::task::spawn_blocking(move || {
-        analytics::compute_usage_analytics(&persisted, monthly_usd, &provider_subs)
+        analytics::compute_usage_analytics(
+            &persisted,
+            monthly_usd,
+            &provider_subs,
+            &account_weekly_caps,
+        )
     })
     .await
     .unwrap_or_else(|_| analytics::UsageAnalytics {
@@ -1118,6 +1128,8 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         roi_multiplier: None,
         net_savings_usd: -monthly_usd,
         total_sessions_30d: 0,
+        remote_tokens_30d: 0,
+        remote_api_usd_30d: 0.0,
         by_provider: vec![],
         top_projects: vec![],
         top_models: vec![],

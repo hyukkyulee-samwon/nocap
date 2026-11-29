@@ -215,7 +215,13 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                 ))}
               </div>
               <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-                {ko ? '로컬 로그 기준 · 캐시 할인 반영' : 'Local logs · cache-adjusted API rates'}
+                {analytics.remote_tokens_30d > 0
+                  ? ko
+                    ? `로컬 + 타기기/웹 서버 보정 (+~${formatTokens(analytics.remote_tokens_30d)} tok) · 캐시 할인 반영`
+                    : `Local + cross-device server delta (+~${formatTokens(analytics.remote_tokens_30d)} tok)`
+                  : ko
+                    ? '이 맥 로컬 기준 (최소 ROI) · 타기기/웹은 동기화 시 자동 누적'
+                    : 'This Mac local logs (min ROI) · web/other devices tracked via server deltas'}
               </span>
             </div>
 
@@ -368,6 +374,12 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                         <span className="shrink-0 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
                           {formatTokens(p.tokens)} · {p.sessions}
                           {ko ? '세션' : ' sess'}
+                          {p.remote_tokens > 0 && (
+                            <span className="ml-1 opacity-80">
+                              (+{ko ? '타기기 ' : 'remote '}
+                              {formatTokens(p.remote_tokens)})
+                            </span>
+                          )}
                           {p.monthly_subscription_usd > 0 && (
                             <span
                               className="ml-1.5 font-semibold"

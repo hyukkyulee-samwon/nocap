@@ -217,6 +217,8 @@ export interface ProviderSpendRow {
   roi_multiplier: number | null;
   net_savings_usd: number;
   sessions: number;
+  remote_tokens: number;
+  remote_api_usd: number;
 }
 
 export interface ProjectSpendRow {
@@ -249,6 +251,8 @@ export interface UsageAnalytics {
   roi_multiplier: number | null;
   net_savings_usd: number;
   total_sessions_30d: number;
+  remote_tokens_30d: number;
+  remote_api_usd_30d: number;
   by_provider: ProviderSpendRow[];
   top_projects: ProjectSpendRow[];
   top_models: ModelSpendRow[];

@@ -368,6 +368,23 @@ pub struct DashboardResponse {
     pub service_status: Vec<ServiceStatusItem>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyQuotaDelta {
+    /// YYYY-MM-DD (UTC)
+    pub date: String,
+    /// Accumulated positive weekly-window used_percent deltas observed from server APIs on this date
+    pub used_pct_delta: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountUsageLedger {
+    pub provider: ProviderKind,
+    pub last_weekly_used_pct: Option<f64>,
+    pub last_weekly_resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub daily_deltas: Vec<DailyQuotaDelta>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>,
@@ -376,4 +393,6 @@ pub struct PersistedStore {
     pub notifications: NotificationSettings,
     #[serde(default = "default_menu_bar_mode")]
     pub menu_bar_mode: String,
+    #[serde(default)]
+    pub usage_ledger: std::collections::HashMap<String, AccountUsageLedger>,
 }
