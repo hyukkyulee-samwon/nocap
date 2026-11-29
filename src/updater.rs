@@ -639,11 +639,13 @@ fn swap_app_bundle(src: &Path, dest: &Path) -> Result<(), String> {
 
 fn schedule_relaunch(app_path: &Path) -> Result<(), String> {
     let escaped = app_path.display().to_string().replace('\'', "'\\''");
+    // Detach via nohup so terminating the current nocap-server cannot abort relaunch,
+    // and ensure both GUI and backend processes exit before opening the updated bundle.
     let script = format!(
-        "sleep 1.0; pkill -x nocap 2>/dev/null || true; pkill -x nocap-server 2>/dev/null || true; sleep 0.5; /usr/bin/open '{escaped}'"
+        "sleep 0.8; pkill -f 'nocap\\.app/Contents/MacOS/nocap' 2>/dev/null || true; pkill -f 'nocap-server' 2>/dev/null || true; for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f 'nocap-server' >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -f 'nocap-server' 2>/dev/null || true; sleep 0.3; /usr/bin/open '{escaped}'"
     );
-    std::process::Command::new("/bin/sh")
-        .args(["-c", &script])
+    std::process::Command::new("/usr/bin/nohup")
+        .args(["/bin/sh", "-c", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
