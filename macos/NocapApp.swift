@@ -333,28 +333,40 @@ func makeMenuBarIcon() -> NSImage {
     let img = NSImage(size: size, flipped: true) { _ in
         let color = NSColor.black
 
-        // Split ceiling ("cap" broken open)
-        color.withAlphaComponent(0.55).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 1.0, y: 4.5, width: 3.6, height: 1.25), xRadius: 0.6, yRadius: 0.6).fill()
-        NSBezierPath(roundedRect: NSRect(x: 11.4, y: 4.5, width: 3.6, height: 1.25), xRadius: 0.6, yRadius: 0.6).fill()
+        // Rounded Teenage Engineering / Braun VU meter bezel
+        let frame = NSBezierPath(roundedRect: NSRect(x: 1.25, y: 1.75, width: 13.5, height: 12.5), xRadius: 3.1, yRadius: 3.1)
+        frame.lineWidth = 1.4
+        color.setStroke()
+        frame.stroke()
 
-        // Left quota bar
-        color.withAlphaComponent(0.78).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 1.6, y: 7.4, width: 2.8, height: 6.6), xRadius: 0.8, yRadius: 0.8).fill()
+        // Upper scale arc (upper-left 220° -> upper-right 320° in flipped coords)
+        let arc = NSBezierPath()
+        arc.lineWidth = 1.1
+        arc.lineCapStyle = .round
+        arc.appendArc(withCenter: NSPoint(x: 8.0, y: 11.4), radius: 6.1, startAngle: 222, endAngle: 294, clockwise: false)
+        color.withAlphaComponent(0.75).setStroke()
+        arc.stroke()
 
-        // Center uncapped pillar breaking through the ceiling
+        // Bold redline zone segment on the right end of the arc
+        let redline = NSBezierPath()
+        redline.lineWidth = 2.0
+        redline.lineCapStyle = .butt
+        redline.appendArc(withCenter: NSPoint(x: 8.0, y: 11.4), radius: 6.1, startAngle: 296, endAngle: 322, clockwise: false)
+        color.setStroke()
+        redline.stroke()
+
+        // Needle pushed past redline ("no cap")
+        let needle = NSBezierPath()
+        needle.lineWidth = 1.55
+        needle.lineCapStyle = .round
+        needle.move(to: NSPoint(x: 8.0, y: 11.3))
+        needle.line(to: NSPoint(x: 12.4, y: 5.7))
+        color.setStroke()
+        needle.stroke()
+
+        // Center pivot cap
         color.setFill()
-        let center = NSBezierPath()
-        center.move(to: NSPoint(x: 6.6, y: 14.0))
-        center.line(to: NSPoint(x: 6.6, y: 3.2))
-        center.line(to: NSPoint(x: 9.4, y: 1.7))
-        center.line(to: NSPoint(x: 9.4, y: 14.0))
-        center.close()
-        center.fill()
-
-        // Right quota bar
-        color.withAlphaComponent(0.52).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 11.6, y: 9.2, width: 2.8, height: 4.8), xRadius: 0.8, yRadius: 0.8).fill()
+        NSBezierPath(ovalIn: NSRect(x: 6.55, y: 9.85, width: 2.9, height: 2.9)).fill()
         return true
     }
     img.isTemplate = true
@@ -364,87 +376,25 @@ func makeMenuBarIcon() -> NSImage {
 struct NocapLogoBadge: View {
     var size: CGFloat = 18
 
-    var body: some View {
-        Canvas { context, canvasSize in
-            let s = min(canvasSize.width, canvasSize.height) / 64.0
-
-            // Obsidian glass squircle tile
-            let bgRect = CGRect(x: 2 * s, y: 2 * s, width: 60 * s, height: 60 * s)
-            let bgPath = RoundedRectangle(cornerRadius: 15 * s).path(in: bgRect)
-            context.fill(
-                bgPath,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color(red: 0.14, green: 0.145, blue: 0.17),
-                        Color(red: 0.035, green: 0.035, blue: 0.043),
-                    ]),
-                    startPoint: CGPoint(x: 8 * s, y: 2 * s),
-                    endPoint: CGPoint(x: 56 * s, y: 62 * s)
-                )
-            )
-
-            // Minimalist athletic baseball cap silhouette
-            var cap = Path()
-            cap.move(to: CGPoint(x: 11.5 * s, y: 39.2 * s))
-            cap.addCurve(
-                to: CGPoint(x: 29.5 * s, y: 20.5 * s),
-                control1: CGPoint(x: 11.5 * s, y: 27.6 * s),
-                control2: CGPoint(x: 18.8 * s, y: 20.5 * s)
-            )
-            cap.addCurve(
-                to: CGPoint(x: 43.2 * s, y: 33.4 * s),
-                control1: CGPoint(x: 38.6 * s, y: 20.5 * s),
-                control2: CGPoint(x: 42.6 * s, y: 26.2 * s)
-            )
-            cap.addLine(to: CGPoint(x: 52.8 * s, y: 35.4 * s))
-            cap.addCurve(
-                to: CGPoint(x: 53.6 * s, y: 39.2 * s),
-                control1: CGPoint(x: 54.6 * s, y: 35.8 * s),
-                control2: CGPoint(x: 55.1 * s, y: 38.0 * s)
-            )
-            cap.addCurve(
-                to: CGPoint(x: 38.8 * s, y: 41.8 * s),
-                control1: CGPoint(x: 50.7 * s, y: 41.4 * s),
-                control2: CGPoint(x: 45.2 * s, y: 42.2 * s)
-            )
-            cap.addLine(to: CGPoint(x: 16.2 * s, y: 41.8 * s))
-            cap.addCurve(
-                to: CGPoint(x: 11.5 * s, y: 39.2 * s),
-                control1: CGPoint(x: 13.6 * s, y: 41.8 * s),
-                control2: CGPoint(x: 11.5 * s, y: 40.9 * s)
-            )
-            cap.closeSubpath()
-            context.fill(cap, with: .color(.white))
-
-            // Dark negative-space channel along the slash
-            var cut = Path()
-            cut.move(to: CGPoint(x: 14.5 * s, y: 49.5 * s))
-            cut.addLine(to: CGPoint(x: 49.5 * s, y: 14.5 * s))
-            context.stroke(
-                cut,
-                with: .color(Color(red: 0.055, green: 0.06, blue: 0.075)),
-                style: StrokeStyle(lineWidth: 9.8 * s, lineCap: .round)
-            )
-
-            // Luminous mint-emerald "no cap" diagonal slash
-            var slash = Path()
-            slash.move(to: CGPoint(x: 15.5 * s, y: 48.5 * s))
-            slash.addLine(to: CGPoint(x: 48.5 * s, y: 15.5 * s))
-            context.stroke(
-                slash,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color(red: 0.06, green: 0.725, blue: 0.505),
-                        Color(red: 0.20, green: 0.83, blue: 0.60),
-                        Color(red: 0.655, green: 0.95, blue: 0.815),
-                    ]),
-                    startPoint: CGPoint(x: 15 * s, y: 49 * s),
-                    endPoint: CGPoint(x: 49 * s, y: 15 * s)
-                ),
-                style: StrokeStyle(lineWidth: 5.2 * s, lineCap: .round)
-            )
+    private static let appIconImage: NSImage? = {
+        if let bundled = Bundle.main.image(forResource: NSImage.Name("AppIcon")) {
+            return bundled
         }
-        .frame(width: size, height: size)
+        return NSApp.applicationIconImage
+    }()
+
+    var body: some View {
+        if let nsImage = Self.appIconImage {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+        } else {
+            RoundedRectangle(cornerRadius: size * 0.24)
+                .fill(Color(red: 0.16, green: 0.16, blue: 0.17))
+                .frame(width: size, height: size)
+        }
     }
 }
 
