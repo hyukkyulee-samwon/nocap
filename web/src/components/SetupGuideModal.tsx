@@ -83,6 +83,8 @@ export function SetupGuideModal({
   const [togglingAutostart, setTogglingAutostart] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [waitingForRestart, setWaitingForRestart] = useState(false);
+  const preUpdateCommitRef = useRef<string | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
   const lastAutoCheckSeq = useRef<number>(autoCheckUpdateSeq);
 
@@ -174,12 +176,51 @@ export function SetupGuideModal({
           onUpdateStatusChange(u);
           if (!u.updating) {
             setApplyingUpdate(false);
+            if (!u.last_error && u.progress?.toLowerCase().includes('restarting')) {
+              setWaitingForRestart(true);
+            }
           }
         })
-        .catch(() => {});
-    }, 1200);
+        .catch(() => {
+          // Server dropped during restart — start watching for the new backend to come back
+          setWaitingForRestart(true);
+        });
+    }, 1000);
     return () => clearInterval(id);
   }, [open, updateStatus?.updating, onUpdateStatusChange]);
+
+  // Once the backend enters restart phase, poll /api/health until the new build is live and reload
+  useEffect(() => {
+    if (!waitingForRestart) return;
+    let sawDisconnect = false;
+    let attempts = 0;
+    const id = setInterval(async () => {
+      attempts += 1;
+      if (attempts > 35) {
+        setWaitingForRestart(false);
+        return;
+      }
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (!res.ok) {
+          sawDisconnect = true;
+          return;
+        }
+        const data = (await res.json()) as { commit?: string; version?: string };
+        const changed =
+          preUpdateCommitRef.current != null &&
+          data.commit != null &&
+          data.commit !== preUpdateCommitRef.current;
+        if (sawDisconnect || changed) {
+          clearInterval(id);
+          window.location.reload();
+        }
+      } catch {
+        sawDisconnect = true;
+      }
+    }, 800);
+    return () => clearInterval(id);
+  }, [waitingForRestart]);
 
   if (!open) return null;
 
@@ -253,6 +294,7 @@ export function SetupGuideModal({
   };
 
   const handleApplyUpdate = async () => {
+    preUpdateCommitRef.current = updateStatus?.current_commit ?? null;
     setApplyingUpdate(true);
     try {
       const u = await api.applyUpdate();
