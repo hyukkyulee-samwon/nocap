@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" alt="nocap logo" width="76" />
+<img src="docs/assets/logo.png" alt="nocap logo" width="82" />
 
 # nocap
 

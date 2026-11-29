@@ -1,39 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="nocap-bg" x1="8" y1="2" x2="56" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#23242B"/>
-      <stop offset="100%" stop-color="#09090B"/>
-    </linearGradient>
-    <radialGradient id="nocap-aura" cx="28%" cy="18%" r="72%">
-      <stop offset="0%" stop-color="#34D399" stop-opacity="0.32"/>
-      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.09"/>
-      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="nocap-rim" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.07"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
-    </linearGradient>
-    <linearGradient id="nocap-cap" x1="14" y1="20" x2="44" y2="43" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#E4E4E7"/>
-    </linearGradient>
-    <linearGradient id="nocap-slash" x1="15" y1="49" x2="49" y2="15" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10B981"/>
-      <stop offset="52%" stop-color="#34D399"/>
-      <stop offset="100%" stop-color="#A7F3D0"/>
-    </linearGradient>
-    <mask id="nocap-cut">
-      <rect width="64" height="64" fill="white"/>
-      <path d="M14.5 49.5L49.5 14.5" stroke="black" stroke-width="10.2" stroke-linecap="round"/>
-    </mask>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#nocap-bg)"/>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#nocap-aura)"/>
-  <rect x="2.5" y="2.5" width="59" height="59" rx="14.5" stroke="url(#nocap-rim)" stroke-width="1"/>
-  <g mask="url(#nocap-cut)">
-    <path d="M11.5 39.2C11.5 27.6 18.8 20.5 29.5 20.5C38.6 20.5 42.6 26.2 43.2 33.4L52.8 35.4C54.6 35.8 55.1 38.0 53.6 39.2C50.7 41.4 45.2 42.2 38.8 41.8L16.2 41.8C13.6 41.8 11.5 40.9 11.5 39.2Z" fill="url(#nocap-cap)"/>
-    <path d="M12.5 38.5C21.5 37.8 31.5 37.6 43.2 34.4" stroke="#09090B" stroke-opacity="0.22" stroke-width="1.6" stroke-linecap="round"/>
-  </g>
-  <path d="M15.5 48.5L48.5 15.5" stroke="url(#nocap-slash)" stroke-width="5.2" stroke-linecap="round"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#2A2B2E"/>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14.5" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="9" y="9" width="46" height="35" rx="8" fill="#EFECE1" stroke="#1C1D1F" stroke-width="1.5"/>
+  <path d="M16 26 A20 20 0 0 1 40 19.5" stroke="#1C1D1F" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M41.5 20.2 A20 20 0 0 1 48.5 26" stroke="#FF4D00" stroke-width="3.2" stroke-linecap="butt"/>
+  <line x1="32" y1="38" x2="46.5" y2="23.5" stroke="#18181B" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="32" cy="38" r="3.6" fill="#27272A" stroke="#111113" stroke-width="1.2"/>
 </svg>
