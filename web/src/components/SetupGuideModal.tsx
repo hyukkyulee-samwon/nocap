@@ -678,44 +678,46 @@ export function SetupGuideModal({
               </div>
 
               {/* macOS Startup & Menu Bar Display Mode */}
-              {status?.is_macos && (
+              {status?.is_macos !== false && (
                 <div
                   className="space-y-3 rounded-xl border p-4"
                   style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
                 >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <div
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-                        style={{
-                          backgroundColor: 'var(--surface)',
-                          border: '1px solid var(--border)',
-                        }}
-                      >
-                        <Power className="h-4 w-4" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-bold">
-                          {ko ? 'macOS 로그인 시 자동 실행' : 'Launch at Login'}
+                  {status?.is_macos && (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          <Power className="h-4 w-4" />
                         </div>
-                        <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
-                          {ko
-                            ? 'Mac 재부팅 후에도 nocap이 메뉴바에서 자동으로 시작됩니다.'
-                            : 'Starts nocap automatically in your macOS menu bar on login.'}
-                        </p>
+                        <div>
+                          <div className="text-xs font-bold">
+                            {ko ? 'macOS 로그인 시 자동 실행' : 'Launch at Login'}
+                          </div>
+                          <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                            {ko
+                              ? 'Mac 재부팅 후에도 nocap이 메뉴바에서 자동으로 시작됩니다.'
+                              : 'Starts nocap automatically in your macOS menu bar on login.'}
+                          </p>
+                        </div>
                       </div>
+                      <ToggleSwitch
+                        checked={Boolean(status.launch_at_login)}
+                        disabled={togglingAutostart}
+                        onChange={handleToggleAutostart}
+                        ariaLabel={ko ? 'macOS 로그인 시 자동 실행' : 'Launch at Login'}
+                      />
                     </div>
-                    <ToggleSwitch
-                      checked={Boolean(status.launch_at_login)}
-                      disabled={togglingAutostart}
-                      onChange={handleToggleAutostart}
-                      ariaLabel={ko ? 'macOS 로그인 시 자동 실행' : 'Launch at Login'}
-                    />
-                  </div>
+                  )}
 
                   {/* Menu Bar Display Format */}
                   <div
-                    className="border-t pt-3"
+                    className={status?.is_macos ? 'border-t pt-3' : ''}
                     style={{ borderColor: 'var(--border)' }}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -768,19 +770,29 @@ export function SetupGuideModal({
               )}
 
               {/* Live AI Provider Status Strip */}
-              {serviceStatus.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3"
-                  style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
-                >
-                  <span className="text-xs font-bold">
-                    {ko ? 'AI 서비스 실시간 상태' : 'Live AI Service Status'}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {serviceStatus.map((item) => {
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              >
+                <span className="text-xs font-bold">
+                  {ko ? 'AI 서비스 실시간 상태' : 'Live AI Service Status'}
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {serviceStatus.length === 0 ? (
+                    <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {ko ? '상태 확인 중...' : 'Checking status...'}
+                    </span>
+                  ) : (
+                    serviceStatus.map((item) => {
                       const ok = item.indicator === 'none';
                       const bad = item.indicator === 'major' || item.indicator === 'critical';
-                      const dot = ok ? '#16a34a' : bad ? '#dc2626' : item.indicator === 'minor' ? '#d97706' : '#a1a1aa';
+                      const dot = ok
+                        ? '#16a34a'
+                        : bad
+                          ? '#dc2626'
+                          : item.indicator === 'minor'
+                            ? '#d97706'
+                            : '#a1a1aa';
                       return (
                         <a
                           key={item.name}
@@ -795,14 +807,17 @@ export function SetupGuideModal({
                             color: 'var(--ink-secondary)',
                           }}
                         >
-                          <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: dot }} />
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: dot }}
+                          />
                           <span>{item.name}</span>
                         </a>
                       );
-                    })}
-                  </div>
+                    })
+                  )}
                 </div>
-              )}
+              </div>
 
               {/* Appearance & Preferences */}
               <div

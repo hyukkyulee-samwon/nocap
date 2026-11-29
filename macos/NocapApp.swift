@@ -658,8 +658,17 @@ struct MenuBarPopoverView: View {
 
 // MARK: - WKWebView Window Delegate
 
-final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var retryCount = 0
+    var onSyncRequested: (() -> Void)?
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "nocapSync" {
+            DispatchQueue.main.async { [weak self] in
+                self?.onSyncRequested?()
+            }
+        }
+    }
 
     func webView(
         _ webView: WKWebView,
@@ -913,11 +922,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let config = WKWebViewConfiguration()
+        config.userContentController.add(webDelegate, name: "nocapSync")
+        webDelegate.onSyncRequested = { [weak self] in
+            self?.store.refresh(forceBackend: false)
+        }
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = webDelegate
         wv.uiDelegate = webDelegate
         if let url = URL(string: "http://127.0.0.1:4747") {
-            wv.load(URLRequest(url: url))
+            let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            wv.load(req)
         }
         webView = wv
 
