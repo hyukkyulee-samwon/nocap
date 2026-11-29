@@ -5,10 +5,21 @@ import WebKit
 
 // MARK: - API Models
 
+struct TRServiceStatus: Decodable, Identifiable {
+    var id: String { name }
+    let provider: String
+    let name: String
+    let indicator: String
+    let description: String
+    let url: String
+}
+
 struct TRDashboard: Decodable {
     let summary: TRSummary
     let recommendations: [TRRec]
     let accounts: [TRAccount]
+    let menu_bar_mode: String?
+    let service_status: [TRServiceStatus]?
 }
 
 struct TRSummary: Decodable {
@@ -39,6 +50,9 @@ struct TRAccount: Decodable, Identifiable {
     let provider: String
     let label: String
     let enabled: Bool
+    let is_active_local: Bool?
+    let has_credentials: Bool?
+    let earliest_banked_expiry_hours: Double?
     let token_estimate: TRTokenEstimate
     let windows: [TRWindow]
     let banked_resets: [TRBanked]
@@ -87,6 +101,68 @@ func computeOverallRemainingPercent(_ dash: TRDashboard) -> Int? {
     guard !pcts.isEmpty else { return nil }
     let avg = pcts.reduce(0, +) / Double(pcts.count)
     return Int(avg.rounded().clamped(to: 0...100))
+}
+
+/// Formats the macOS menu bar string according to the user's chosen `menu_bar_mode`
+/// ("overall" | "providers" | "cook_first" | "urgent_reset") and prepends ⚠ if an AI incident is active.
+func formatMenuBarTitle(_ dash: TRDashboard) -> String {
+    let mode = dash.menu_bar_mode ?? "overall"
+    let hasIncident = (dash.service_status ?? []).contains {
+        $0.indicator != "none" && $0.indicator != "unknown"
+    }
+    let prefix = hasIncident ? "⚠ " : ""
+
+    switch mode {
+    case "providers":
+        var parts: [String] = []
+        let order: [(String, String)] = [("codex", "C"), ("claude", "L"), ("antigravity", "A")]
+        for (prov, short) in order {
+            let pcts = dash.accounts
+                .filter { $0.enabled && $0.provider == prov }
+                .compactMap { primaryWindowPercent($0) }
+            if !pcts.isEmpty {
+                let avg = Int((pcts.reduce(0, +) / Double(pcts.count)).rounded().clamped(to: 0...100))
+                parts.append("\(short)\(avg)")
+            }
+        }
+        if !parts.isEmpty {
+            return prefix + parts.joined(separator: " ")
+        }
+    case "cook_first":
+        if let top = dash.recommendations.first {
+            if let wk = top.weekly_remaining {
+                return "\(prefix)#1 \(Int(wk.rounded()))%"
+            }
+            if let acc = dash.accounts.first(where: { $0.id == top.account_id }),
+               let pct = primaryWindowPercent(acc) {
+                return "\(prefix)#1 \(Int(pct.rounded()))%"
+            }
+        }
+    case "urgent_reset":
+        let earliestHours = dash.accounts
+            .filter { $0.enabled }
+            .compactMap { $0.earliest_banked_expiry_hours }
+            .filter { $0 > 0 }
+            .min()
+        if let h = earliestHours {
+            if h >= 24 {
+                let d = Int(h / 24)
+                let remH = Int(h.truncatingRemainder(dividingBy: 24))
+                return "\(prefix)\(d)d\(remH)h"
+            } else {
+                let hrs = Int(h)
+                let mins = Int((h - Double(hrs)) * 60)
+                return "\(prefix)\(hrs)h\(mins)m"
+            }
+        }
+    default:
+        break
+    }
+
+    if let pct = computeOverallRemainingPercent(dash) {
+        return "\(prefix)\(pct)%"
+    }
+    return "\(prefix)--%"
 }
 
 extension Double {
@@ -206,6 +282,18 @@ final class RadarStore: ObservableObject {
         }.resume()
     }
 
+    func activateCodexAccount(id: String) {
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "http://127.0.0.1:4747/api/accounts/\(encoded)/activate-codex") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.refresh(forceBackend: false)
+            }
+        }.resume()
+    }
+
     func refresh(forceBackend: Bool) {
         loading = true
         let endpoint = forceBackend ? "http://127.0.0.1:4747/api/refresh" : "http://127.0.0.1:4747/api/dashboard"
@@ -229,11 +317,7 @@ final class RadarStore: ObservableObject {
                     let decoded = try JSONDecoder().decode(TRDashboard.self, from: data)
                     self.dashboard = decoded
                     self.errorText = nil
-                    if let pct = computeOverallRemainingPercent(decoded) {
-                        self.onStatusChange?("\(pct)%")
-                    } else {
-                        self.onStatusChange?("--%")
-                    }
+                    self.onStatusChange?(formatMenuBarTitle(decoded))
                 } catch {
                     self.errorText = "Parse error"
                 }
@@ -384,6 +468,33 @@ struct MenuBarPopoverView: View {
             }
 
             if let dash = store.dashboard {
+                // Live Service Incident Banner (only visible when OpenAI/Anthropic reports an incident)
+                let incidents = (dash.service_status ?? []).filter {
+                    $0.indicator != "none" && $0.indicator != "unknown"
+                }
+                if !incidents.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.orange)
+                        Text(incidents.map { "\($0.name): \($0.description)" }.joined(separator: " · "))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(0.12))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if let first = incidents.first, let u = URL(string: first.url) {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+
+                    Divider()
+                }
+
                 // #1 Recommendation
                 if let top = dash.recommendations.first {
                     VStack(alignment: .leading, spacing: 4) {
@@ -425,14 +536,34 @@ struct MenuBarPopoverView: View {
                                         .fill(providerColor(acc.provider))
                                         .frame(width: 6, height: 6)
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(acc.label)
-                                            .font(.system(size: 12, weight: .medium))
-                                            .lineLimit(1)
+                                        HStack(spacing: 5) {
+                                            Text(acc.label)
+                                                .font(.system(size: 12, weight: .medium))
+                                                .lineLimit(1)
+                                            if acc.provider == "codex" && acc.is_active_local == true {
+                                                Text("ACTIVE")
+                                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color(red: 0.09, green: 0.64, blue: 0.29).opacity(0.16))
+                                                    .foregroundColor(Color(red: 0.09, green: 0.64, blue: 0.29))
+                                                    .cornerRadius(3)
+                                            }
+                                        }
                                         Text(acc.token_estimate.tier_label)
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
+                                    if acc.provider == "codex" && acc.is_active_local != true && acc.has_credentials == true {
+                                        Button("Switch") {
+                                            store.activateCodexAccount(id: acc.id)
+                                        }
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Switch active ~/.codex/auth.json to this account")
+                                    }
                                     VStack(alignment: .trailing, spacing: 1) {
                                         Text(pct != nil ? "\(Int(pct!.rounded()))%" : "—")
                                             .font(.system(size: 12, weight: .bold, design: .monospaced))

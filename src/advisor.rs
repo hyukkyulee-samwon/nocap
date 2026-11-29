@@ -287,6 +287,7 @@ fn build_token_estimate(
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
     let ko = lang.eq_ignore_ascii_case("ko");
     let now = Utc::now();
+    let active_codex_account_id = crate::providers::codex::read_active_local_account_id();
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
@@ -991,6 +992,14 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             });
         }
 
+        let is_active_local = acc.provider == ProviderKind::Codex
+            && active_codex_account_id.as_deref().is_some_and(|aid| {
+                acc.credentials
+                    .as_ref()
+                    .and_then(|c| c.external_account_id.as_deref())
+                    .is_some_and(|ext| ext == aid)
+            });
+
         public_accounts.push(PublicAccount {
             id: acc.id.clone(),
             provider: acc.provider,
@@ -1012,6 +1021,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             last_synced_at: acc.last_synced_at,
             last_error: acc.last_error.clone(),
             has_credentials: acc.credentials.is_some(),
+            is_active_local,
             enabled: acc.enabled,
             burn_score: (score * 10.0).round() / 10.0,
             burn_reasons: reasons,
@@ -1085,5 +1095,11 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         news,
         promo_events: store.promo_events.clone(),
         notifications: store.notifications.clone(),
+        menu_bar_mode: if store.menu_bar_mode.is_empty() {
+            "overall".into()
+        } else {
+            store.menu_bar_mode.clone()
+        },
+        service_status: Vec::new(),
     }
 }

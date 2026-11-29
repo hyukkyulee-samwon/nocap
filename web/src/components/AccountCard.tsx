@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, ChevronDown, ChevronUp, RefreshCw, Settings2, Trash2, WifiOff } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
 import type { PublicAccount } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
@@ -21,9 +21,13 @@ interface Props {
   lang: Lang;
   privacy: boolean;
   refreshing: boolean;
+  activating?: boolean;
+  redeemingCreditId?: string | null;
   onRefresh: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  onActivateCodex?: () => void;
+  onUseBankedReset?: (creditId: string) => void;
 }
 
 export function AccountCard({
@@ -32,9 +36,13 @@ export function AccountCard({
   lang,
   privacy,
   refreshing,
+  activating = false,
+  redeemingCreditId = null,
   onRefresh,
   onEdit,
   onDelete,
+  onActivateCodex,
+  onUseBankedReset,
 }: Props) {
   const [showResets, setShowResets] = useState(false);
   const t = TEXT[lang];
@@ -83,6 +91,50 @@ export function AccountCard({
               >
                 {account.token_estimate.tier_label}
               </span>
+              {account.provider === 'codex' && account.is_active_local && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                  title={
+                    lang === 'ko'
+                      ? '현재 ~/.codex/auth.json에 활성화된 Codex 계정입니다'
+                      : 'Currently active account in ~/.codex/auth.json'
+                  }
+                >
+                  <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
+                  {lang === 'ko' ? '활성' : 'Active'}
+                </span>
+              )}
+              {account.provider === 'codex' &&
+                !account.is_active_local &&
+                account.has_credentials &&
+                onActivateCodex && (
+                  <button
+                    type="button"
+                    disabled={activating}
+                    onClick={onActivateCodex}
+                    title={
+                      lang === 'ko'
+                        ? '~/.codex/auth.json을 이 계정으로 즉시 전환 (기존 파일 자동 백업)'
+                        : 'Switch active ~/.codex/auth.json to this account (auto-backs up current)'
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <ArrowLeftRight className="h-2.5 w-2.5" />
+                    {activating
+                      ? lang === 'ko'
+                        ? '전환 중...'
+                        : 'Switching...'
+                      : lang === 'ko'
+                        ? '활성 전환'
+                        : 'Switch'}
+                  </button>
+                )}
             </div>
             <h3 className="mt-1.5 truncate text-sm font-semibold tracking-tight">
               {maskIdentity(account.label, privacy)}
@@ -355,11 +407,42 @@ export function AccountCard({
                     style={{ color: 'var(--ink-secondary)' }}
                   >
                     <span className="truncate font-medium">{br.label}</span>
-                    <span className="font-mono-num shrink-0" style={{ color: 'var(--ink-muted)' }}>
-                      {br.expires_at
-                        ? `${formatCountdown(br.expires_at, lang)} · ${formatShortDate(br.expires_at, lang, true)}`
-                        : '—'}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
+                        {br.expires_at
+                          ? `${formatCountdown(br.expires_at, lang)} · ${formatShortDate(br.expires_at, lang, true)}`
+                          : '—'}
+                      </span>
+                      {account.provider === 'codex' &&
+                        br.source === 'codex_api' &&
+                        onUseBankedReset && (
+                          <button
+                            type="button"
+                            disabled={redeemingCreditId === br.id}
+                            onClick={() => onUseBankedReset(br.id)}
+                            title={
+                              lang === 'ko'
+                                ? '이 Banked Reset 크레딧 1개를 즉시 사용하여 현재 한도를 초기화합니다'
+                                : 'Redeem this Banked Reset credit now to reset current quota'
+                            }
+                            className="inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                            style={{
+                              backgroundColor: 'var(--surface-subtle)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--ink)',
+                            }}
+                          >
+                            <Zap className="h-2.5 w-2.5" />
+                            {redeemingCreditId === br.id
+                              ? lang === 'ko'
+                                ? '적용 중...'
+                                : 'Applying...'
+                              : lang === 'ko'
+                                ? '사용'
+                                : 'Redeem'}
+                          </button>
+                        )}
+                    </div>
                   </div>
                 ))}
               </div>

@@ -24,7 +24,17 @@
 
 ---
 
-## Install & Connect with Your AI Agent (1 Copy-Paste)
+## Install (macOS)
+
+### Option 1 — Homebrew (Recommended, 1-line install)
+```bash
+brew install --cask hyukkyulee-samwon/tap/nocap
+```
+
+### Option 2 — Direct Download (No Rust / Bun Required)
+Download the latest [`nocap-macos-arm64.zip`](https://github.com/hyukkyulee-samwon/nocap/releases/latest) from GitHub Releases, unzip, drag `nocap.app` to `/Applications`, and launch. Built-in auto-updates keep you up to date automatically.
+
+### Option 3 — Install & Connect with Your AI Agent (1 Copy-Paste)
 
 Already using **Claude Code**, **OpenAI Codex**, or **Antigravity**? Don't set this up by hand — just paste this prompt into your agent. This repo ships with an [`AGENTS.md`](AGENTS.md) runbook so your agent builds `nocap.app`, connects all your accounts, and installs the `nocap` CLI + Skill straight into your chat:
 

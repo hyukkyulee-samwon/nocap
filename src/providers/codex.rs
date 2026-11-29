@@ -9,7 +9,208 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const RESET_CREDITS_CONSUME_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
+
+/// Returns the `tokens.account_id` currently active in `~/.codex/auth.json` (read-only, no secrets returned).
+pub fn read_active_local_account_id() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let raw = std::fs::read_to_string(home.join(".codex").join("auth.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let tokens = v.get("tokens")?;
+    tokens
+        .get("account_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            let id_tok = tokens.get("id_token")?.as_str()?;
+            let claims = decode_jwt_claims(id_tok)?;
+            claims
+                .get("https://api.openai.com/auth")?
+                .get("chatgpt_account_id")?
+                .as_str()
+                .map(|_| "")
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let id_tok = tokens.get("id_token")?.as_str()?;
+            let claims = decode_jwt_claims(id_tok)?;
+            claims
+                .get("https://api.openai.com/auth")?
+                .get("chatgpt_account_id")?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Reads full credentials from `~/.codex/auth.json` so we can safely preserve the previous active account
+/// inside `nocap`'s vault before switching `~/.codex/auth.json` to another Codex account.
+pub fn read_local_auth_credentials() -> Option<AccountCredentials> {
+    let home = dirs::home_dir()?;
+    let raw = std::fs::read_to_string(home.join(".codex").join("auth.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let tokens = v.get("tokens")?;
+    let access_token = tokens.get("access_token")?.as_str()?.trim().to_owned();
+    if access_token.is_empty() {
+        return None;
+    }
+    let refresh_token = tokens
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let id_token = tokens
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let account_id = read_active_local_account_id();
+
+    Some(AccountCredentials {
+        access_token: Some(access_token),
+        refresh_token,
+        id_token,
+        external_account_id: account_id,
+        expires_at: None,
+        project_id: None,
+    })
+}
+
+/// Atomically switches `~/.codex/auth.json` to the specified Codex account (backing up the prior file
+/// to `~/.codex/auth.json.nocap.bak` with 0600 permissions and preserving all Codex session history).
+pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
+    let creds = account
+        .credentials
+        .as_ref()
+        .ok_or_else(|| "Codex 계정에 저장된 인증 정보가 없습니다".to_owned())?;
+    let access_token = creds
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Access token이 없어 전환할 수 없습니다".to_owned())?;
+    let account_id = creds
+        .external_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "ChatGPT Account ID가 없어 전환할 수 없습니다".to_owned())?;
+
+    let home = dirs::home_dir().ok_or_else(|| "홈 디렉터리를 찾을 수 없습니다".to_owned())?;
+    let codex_dir = home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).map_err(|e| format!("~/.codex 생성 실패: {e}"))?;
+    let auth_path = codex_dir.join("auth.json");
+    let bak_path = codex_dir.join("auth.json.nocap.bak");
+    let tmp_path = codex_dir.join("auth.json.nocap.tmp");
+
+    // Preserve backup of current auth.json before overwriting
+    if auth_path.exists() {
+        let _ = std::fs::copy(&auth_path, &bak_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bak_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    let payload = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": Value::Null,
+        "tokens": {
+            "id_token": creds.id_token.clone().unwrap_or_default(),
+            "access_token": access_token,
+            "refresh_token": creds.refresh_token.clone().unwrap_or_default(),
+            "account_id": account_id,
+        },
+        "last_refresh": Utc::now().to_rfc3339(),
+    });
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp_path, json).map_err(|e| format!("auth.json 임시 파일 쓰기 실패: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, &auth_path).map_err(|e| format!("auth.json 교체 실패: {e}"))?;
+    Ok(())
+}
+
+/// Redeems a single available Codex Banked Reset credit via OpenAI's official consume endpoint.
+pub async fn consume_reset_credit(
+    client: &Client,
+    account: &mut AccountRecord,
+    credit_id: &str,
+) -> Result<String, String> {
+    if account.source == AccountSource::OAuth {
+        let needs_refresh = account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.expires_at)
+            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
+        if needs_refresh {
+            refresh_oauth_token(client, account).await?;
+        }
+    }
+
+    let (access_token, account_id) = {
+        let creds = account
+            .credentials
+            .as_ref()
+            .ok_or_else(|| "Codex 인증 정보가 없습니다".to_owned())?;
+        let at = creds
+            .access_token
+            .clone()
+            .ok_or_else(|| "Access token 없음".to_owned())?;
+        let aid = creds
+            .external_account_id
+            .clone()
+            .ok_or_else(|| "ChatGPT Account ID 없음".to_owned())?;
+        (at, aid)
+    };
+
+    let redeem_request_id = uuid::Uuid::new_v4().to_string();
+    let body = serde_json::json!({
+        "redeem_request_id": redeem_request_id,
+        "credit_id": credit_id,
+    });
+
+    let resp = client
+        .post(RESET_CREDITS_CONSUME_URL)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("ChatGPT-Account-Id", &account_id)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Originator", "Codex Desktop")
+        .header("OpenAI-Beta", "codex-1")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| super::format_network_error("Codex 리셋권 적용", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Codex 리셋권 적용 거부 (HTTP {})", resp.status()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Codex 응답 파싱 실패: {e}"))?;
+    let code = val
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match code {
+        "reset" | "already_redeemed" => Ok(code.to_owned()),
+        "nothing_to_reset" => Err("현재 사용량이 0%이거나 초기화할 한도가 없습니다 (nothing_to_reset)".into()),
+        "no_credit" => Err("해당 리셋권이 이미 만료되었거나 소진되었습니다 (no_credit)".into()),
+        other => Err(format!("예상치 못한 리셋권 응답: {other}")),
+    }
+}
 
 pub fn discover_local() -> Option<AccountRecord> {
     let home = dirs::home_dir()?;

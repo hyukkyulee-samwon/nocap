@@ -6,6 +6,8 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Download,
+  FileText,
   FolderOpen,
   PanelLeftClose,
   PanelLeftOpen,
@@ -501,6 +503,67 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
     navigator.clipboard.writeText(text).catch(() => {});
     setCopiedIdx(idx);
     setTimeout(() => setCopiedIdx((prev) => (prev === idx ? null : prev)), 1500);
+  };
+
+  const buildSessionMarkdown = () => {
+    if (!detail) return '';
+    const s = detail.summary;
+    const title = privacy ? `${s.provider_name} Session` : s.title;
+    const proj = s.project ? (privacy ? 'workspace' : s.project) : null;
+    const lines: string[] = [
+      `# ${title}`,
+      '',
+      `- **Provider**: ${s.provider_name}`,
+      ...(proj ? [`- **Project**: \`${proj}\``] : []),
+      ...(s.model ? [`- **Model**: \`${s.model}\``] : []),
+      `- **Updated**: ${new Date(s.updated_at).toLocaleString()}`,
+      '',
+      '---',
+      '',
+    ];
+    for (const m of detail.messages) {
+      const heading = m.role === 'user' ? '## User' : `## ${s.provider_name}`;
+      lines.push(heading);
+      if (m.timestamp) {
+        lines.push(`*${new Date(m.timestamp).toLocaleString()}*`);
+      }
+      lines.push('');
+      lines.push(privacy ? `[${m.role} message redacted in privacy mode]` : m.text);
+      lines.push('');
+    }
+    return lines.join('\n');
+  };
+
+  const handleCopySessionMarkdown = async () => {
+    const md = buildSessionMarkdown();
+    if (!md) return;
+    try {
+      await navigator.clipboard.writeText(md);
+      onToast(ko ? '대화를 Markdown으로 복사했습니다.' : 'Copied session as Markdown.');
+    } catch {
+      onToast(ko ? '복사 실패' : 'Copy failed');
+    }
+  };
+
+  const handleDownloadSessionMarkdown = () => {
+    if (!detail) return;
+    const md = buildSessionMarkdown();
+    if (!md) return;
+    const safeName = (privacy ? detail.summary.provider : detail.summary.title)
+      .replace(/[^\p{L}\p{N}\-_ ]/gu, '')
+      .trim()
+      .slice(0, 48)
+      .replace(/\s+/g, '-') || 'session';
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onToast(ko ? `${safeName}.md 파일로 저장했습니다.` : `Saved ${safeName}.md`);
   };
 
   const recentCwds = useMemo(() => {
@@ -1129,6 +1192,33 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {detail && detail.messages.length > 0 && (
+                <div
+                  className="hidden items-center rounded-lg border p-0.5 sm:flex"
+                  style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                >
+                  <button
+                    type="button"
+                    onClick={handleCopySessionMarkdown}
+                    title={ko ? '대화 전체 Markdown 복사' : 'Copy full thread as Markdown'}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition hover:opacity-75 cursor-pointer"
+                    style={{ color: 'var(--ink-secondary)' }}
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>MD</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadSessionMarkdown}
+                    title={ko ? '.md 파일로 내보내기' : 'Download .md file'}
+                    className="rounded-md p-1 transition hover:opacity-75 cursor-pointer"
+                    style={{ color: 'var(--ink-secondary)' }}
+                  >
+                    <Download className="h-3 w-3" />
+                  </button>
                 </div>
               )}
 
