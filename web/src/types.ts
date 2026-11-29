@@ -104,6 +104,7 @@ export interface PublicAccount {
   last_synced_at: string | null;
   last_error: string | null;
   has_credentials: boolean;
+  is_active_local?: boolean;
   enabled: boolean;
   burn_score: number;
   burn_reasons: string[];
@@ -196,6 +197,61 @@ export interface DashboardSummary {
   monthly_cost_usd: number;
 }
 
+export type MenuBarMode = 'overall' | 'providers' | 'cook_first' | 'urgent_reset';
+
+export interface ServiceStatusItem {
+  provider: ProviderKind;
+  name: string;
+  indicator: 'none' | 'minor' | 'major' | 'critical' | 'unknown' | string;
+  description: string;
+  url: string;
+  updated_at: string;
+}
+
+export interface ProviderSpendRow {
+  provider: ProviderKind;
+  provider_name: string;
+  tokens: number;
+  api_usd: number;
+  sessions: number;
+}
+
+export interface ProjectSpendRow {
+  project: string;
+  provider: ProviderKind;
+  tokens: number;
+  api_usd: number;
+  sessions: number;
+}
+
+export interface ModelSpendRow {
+  model: string;
+  provider: ProviderKind;
+  tokens: number;
+  api_usd: number;
+}
+
+export interface DailySpendBucket {
+  date: string;
+  tokens: number;
+  api_usd: number;
+}
+
+export interface UsageAnalytics {
+  generated_at: string;
+  period_days: number;
+  total_tokens_30d: number;
+  api_equivalent_usd_30d: number;
+  monthly_subscription_usd: number;
+  roi_multiplier: number | null;
+  net_savings_usd: number;
+  total_sessions_30d: number;
+  by_provider: ProviderSpendRow[];
+  top_projects: ProjectSpendRow[];
+  top_models: ModelSpendRow[];
+  daily_14d: DailySpendBucket[];
+}
+
 export interface DashboardResponse {
   generated_at: string;
   summary: DashboardSummary;
@@ -205,6 +261,8 @@ export interface DashboardResponse {
   news: NewsSnapshot;
   promo_events: PromoEvent[];
   notifications: NotificationSettings;
+  menu_bar_mode: MenuBarMode;
+  service_status: ServiceStatusItem[];
 }
 
 export interface OAuthSessionView {

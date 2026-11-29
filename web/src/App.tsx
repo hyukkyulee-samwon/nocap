@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { DashboardResponse, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus } from './types';
+import type { DashboardResponse, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
+import { AnalyticsPanel } from './components/AnalyticsPanel';
 import { TimelineStrip } from './components/TimelineStrip';
 import { AccountCard } from './components/AccountCard';
 import { NewsPanel } from './components/NewsPanel';
@@ -32,9 +33,12 @@ export default function App() {
     () => localStorage.getItem('nocap-privacy') === '1',
   );
   const [data, setData] = useState<DashboardResponse | null>(null);
+  const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
 
@@ -120,6 +124,7 @@ export default function App() {
 
   useEffect(() => {
     loadDashboard();
+    api.getAnalytics().then(setAnalytics).catch(() => {});
     const interval = setInterval(loadDashboard, 30000);
     return () => clearInterval(interval);
   }, [loadDashboard]);
@@ -200,6 +205,64 @@ export default function App() {
       setData(res);
     } finally {
       setRefreshingId(null);
+    }
+  };
+
+  const handleActivateCodex = async (acc: PublicAccount) => {
+    const msg =
+      lang === 'ko'
+        ? `로컬 Codex 활성 계정(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n(기존 파일은 자동으로 백업되며 세션 기록은 유지됩니다)`
+        : `Switch active local Codex account (~/.codex/auth.json) to "${acc.label}"?\n(Current file is auto-backed up and session history is preserved.)`;
+    if (!window.confirm(msg)) return;
+    setActivatingId(acc.id);
+    try {
+      const res = await api.activateCodexAccount(acc.id, lang);
+      setData(res.dashboard);
+      showToast(
+        lang === 'ko'
+          ? `Codex 활성 계정이 "${res.activated_label}"으로 전환되었습니다.`
+          : `Active Codex account switched to "${res.activated_label}".`,
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Switch failed');
+    } finally {
+      setActivatingId(null);
+    }
+  };
+
+  const handleUseBankedReset = async (acc: PublicAccount, creditId: string) => {
+    const msg =
+      lang === 'ko'
+        ? `"${acc.label}" 계정의 Banked Reset 크레딧 1개를 지금 즉시 사용할까요?\n(사용 시 취소할 수 없으며 현재 한도가 초기화됩니다)`
+        : `Redeem 1 Banked Reset credit on "${acc.label}" right now?\n(This cannot be undone and will reset your current quota.)`;
+    if (!window.confirm(msg)) return;
+    setRedeemingCreditId(creditId);
+    try {
+      const res = await api.useBankedReset(acc.id, creditId, lang);
+      setData(res.dashboard);
+      showToast(
+        lang === 'ko'
+          ? 'Banked Reset 크레딧이 적용되어 한도가 초기화되었습니다!'
+          : 'Banked Reset redeemed — quota reset!',
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Redeem failed');
+    } finally {
+      setRedeemingCreditId(null);
+    }
+  };
+
+  const handleChangeMenuBarMode = async (mode: MenuBarMode) => {
+    try {
+      const res = await api.setMenuBarMode(mode);
+      setData((prev) => (prev ? { ...prev, menu_bar_mode: res.menu_bar_mode } : prev));
+      showToast(
+        lang === 'ko'
+          ? '메뉴바 표시 형식이 변경되었습니다 (최대 30초 내 반영).'
+          : 'Menu bar display format updated.',
+      );
+    } catch {
+      showToast(lang === 'ko' ? '설정 저장 실패' : 'Failed to save menu bar mode');
     }
   };
 
@@ -285,6 +348,13 @@ export default function App() {
   }, [data]);
 
   const notifEnabled = data?.notifications?.enabled ?? true;
+  const activeIncidents = useMemo(
+    () =>
+      (data?.service_status ?? []).filter(
+        (s) => s.indicator !== 'none' && s.indicator !== 'unknown',
+      ),
+    [data?.service_status],
+  );
 
   return (
     <div className={view === 'sessions' ? 'min-h-screen' : 'min-h-screen pb-12'}>
@@ -335,6 +405,27 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {activeIncidents.length > 0 && (
+              <a
+                href={activeIncidents[0].url}
+                target="_blank"
+                rel="noreferrer"
+                title={activeIncidents.map((i) => `${i.name}: ${i.description}`).join('\n')}
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition hover:opacity-85"
+                style={{
+                  backgroundColor: 'var(--warn-bg)',
+                  borderColor: 'var(--warn-border)',
+                  color: 'var(--warn-ink)',
+                }}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">
+                  {activeIncidents.map((i) => i.name.split('/')[0].trim()).join(' · ')}{' '}
+                  {lang === 'ko' ? '장애' : 'Incident'}
+                </span>
+              </a>
+            )}
+
             {updateStatus?.update_available && (
               <button
                 onClick={() => openSettings('general', false)}
@@ -648,9 +739,13 @@ export default function App() {
                               lang={lang}
                               privacy={privacy}
                               refreshing={refreshingId === acc.id}
+                              activating={activatingId === acc.id}
+                              redeemingCreditId={redeemingCreditId}
                               onRefresh={() => handleRefreshOne(acc.id)}
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
+                              onActivateCodex={() => handleActivateCodex(acc)}
+                              onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                             />
                           ))}
                         </div>
@@ -667,13 +762,19 @@ export default function App() {
                         lang={lang}
                         privacy={privacy}
                         refreshing={refreshingId === acc.id}
+                        activating={activatingId === acc.id}
+                        redeemingCreditId={redeemingCreditId}
                         onRefresh={() => handleRefreshOne(acc.id)}
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}
+                        onActivateCodex={() => handleActivateCodex(acc)}
+                        onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                       />
                     ))}
                   </div>
                 )}
+
+                <AnalyticsPanel analytics={analytics} lang={lang} privacy={privacy} />
               </section>
 
               {/* Right Rail: Vertical Deadlines Agenda + Unified Reset Radar */}
@@ -735,12 +836,15 @@ export default function App() {
         lang={lang}
         dark={dark}
         privacy={privacy}
+        menuBarMode={data?.menu_bar_mode ?? 'overall'}
+        serviceStatus={data?.service_status ?? []}
         notifications={data?.notifications ?? null}
         updateStatus={updateStatus}
         onUpdateStatusChange={setUpdateStatus}
         onChangeLang={setLang}
         onToggleDark={setDark}
         onTogglePrivacy={setPrivacy}
+        onChangeMenuBarMode={handleChangeMenuBarMode}
         onUpdateNotifications={handleUpdateNotifications}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');

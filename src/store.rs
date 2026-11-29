@@ -130,4 +130,15 @@ impl Store {
         Self::persist_locked(&self.path, &guard).await?;
         Ok(settings)
     }
+
+    pub async fn set_menu_bar_mode(&self, mode: String) -> Result<String, String> {
+        let normalized = match mode.as_str() {
+            "overall" | "providers" | "cook_first" | "urgent_reset" => mode,
+            _ => "overall".into(),
+        };
+        let mut guard = self.data.write().await;
+        guard.menu_bar_mode = normalized.clone();
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(normalized)
+    }
 }

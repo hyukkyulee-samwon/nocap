@@ -226,6 +226,7 @@ pub struct PublicAccount {
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub has_credentials: bool,
+    pub is_active_local: bool,
     pub enabled: bool,
     pub burn_score: f64,
     pub burn_reasons: Vec<String>,
@@ -338,6 +339,21 @@ pub struct DashboardSummary {
     pub monthly_cost_usd: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatusItem {
+    pub provider: ProviderKind,
+    pub name: String,
+    /// "none" | "minor" | "major" | "critical" | "unknown"
+    pub indicator: String,
+    pub description: String,
+    pub url: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_menu_bar_mode() -> String {
+    "overall".into()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardResponse {
     pub generated_at: DateTime<Utc>,
@@ -348,6 +364,8 @@ pub struct DashboardResponse {
     pub news: NewsSnapshot,
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
+    pub menu_bar_mode: String,
+    pub service_status: Vec<ServiceStatusItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -356,4 +374,6 @@ pub struct PersistedStore {
     pub promo_events: Vec<PromoEvent>,
     #[serde(default)]
     pub notifications: NotificationSettings,
+    #[serde(default = "default_menu_bar_mode")]
+    pub menu_bar_mode: String,
 }

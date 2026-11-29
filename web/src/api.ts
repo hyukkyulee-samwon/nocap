@@ -2,6 +2,7 @@ import type {
   BankedResetCredit,
   BillingInfo,
   DashboardResponse,
+  MenuBarMode,
   NewsSnapshot,
   NotificationSettings,
   OAuthSessionView,
@@ -13,6 +14,7 @@ import type {
   SessionSummary,
   SetupStatus,
   UpdateStatus,
+  UsageAnalytics,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -187,5 +189,21 @@ export const api = {
     request<UpdateStatus>('/api/update/prefs', {
       method: 'PATCH',
       body: JSON.stringify(prefs),
+    }),
+  activateCodexAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
+    request<{ ok: boolean; activated_label: string; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(id)}/activate-codex?lang=${lang}`,
+      { method: 'POST' },
+    ),
+  useBankedReset: (accountId: string, creditId: string, lang: 'en' | 'ko' = 'en') =>
+    request<{ ok: boolean; outcome: string; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/banked-resets/${encodeURIComponent(creditId)}/use?lang=${lang}`,
+      { method: 'POST' },
+    ),
+  getAnalytics: () => request<UsageAnalytics>('/api/analytics'),
+  setMenuBarMode: (menu_bar_mode: MenuBarMode) =>
+    request<{ ok: boolean; menu_bar_mode: MenuBarMode }>('/api/prefs', {
+      method: 'PATCH',
+      body: JSON.stringify({ menu_bar_mode }),
     }),
 };

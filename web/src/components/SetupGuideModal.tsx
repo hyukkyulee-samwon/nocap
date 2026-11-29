@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { NotificationSettings, SetupStatus, UpdateStatus } from '../types';
+import type { MenuBarMode, NotificationSettings, ServiceStatusItem, SetupStatus, UpdateStatus } from '../types';
 import { formatUserFriendlyError } from '../utils';
 import { LogoMark } from './Logo';
 
@@ -34,12 +34,15 @@ interface Props {
   lang: Lang;
   dark: boolean;
   privacy: boolean;
+  menuBarMode: MenuBarMode;
+  serviceStatus: ServiceStatusItem[];
   notifications: NotificationSettings | null;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
   onChangeLang: (lang: Lang) => void;
   onToggleDark: (dark: boolean) => void;
   onTogglePrivacy: (privacy: boolean) => void;
+  onChangeMenuBarMode: (mode: MenuBarMode) => Promise<void>;
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onClose: () => void;
   onDiscover: () => Promise<void>;
@@ -55,12 +58,15 @@ export function SetupGuideModal({
   lang,
   dark,
   privacy,
+  menuBarMode,
+  serviceStatus,
   notifications,
   updateStatus,
   onUpdateStatusChange,
   onChangeLang,
   onToggleDark,
   onTogglePrivacy,
+  onChangeMenuBarMode,
   onUpdateNotifications,
   onClose,
   onDiscover,
@@ -671,10 +677,10 @@ export function SetupGuideModal({
                 )}
               </div>
 
-              {/* macOS Startup */}
+              {/* macOS Startup & Menu Bar Display Mode */}
               {status?.is_macos && (
                 <div
-                  className="rounded-xl border p-4"
+                  className="space-y-3 rounded-xl border p-4"
                   style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
                 >
                   <div className="flex items-center justify-between gap-3">
@@ -705,6 +711,95 @@ export function SetupGuideModal({
                       onChange={handleToggleAutostart}
                       ariaLabel={ko ? 'macOS 로그인 시 자동 실행' : 'Launch at Login'}
                     />
+                  </div>
+
+                  {/* Menu Bar Display Format */}
+                  <div
+                    className="border-t pt-3"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium">
+                          {ko ? '메뉴바 표시 형식' : 'Menu Bar Display'}
+                        </div>
+                        <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                          {ko
+                            ? '상단 macOS 메뉴바에 표시할 지표를 선택합니다.'
+                            : 'Choose what nocap displays in your macOS menu bar.'}
+                        </p>
+                      </div>
+                      <div
+                        className="flex flex-wrap items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          border: '1px solid var(--border)',
+                        }}
+                      >
+                        {(
+                          [
+                            { id: 'overall', label: ko ? '통합 %' : 'Overall %' },
+                            { id: 'providers', label: ko ? '서비스별' : 'C·L·A' },
+                            { id: 'cook_first', label: '#1' },
+                            { id: 'urgent_reset', label: ko ? '리셋 타이머' : 'Timer' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onChangeMenuBarMode(opt.id)}
+                            className="rounded-md px-2 py-1 font-semibold transition cursor-pointer"
+                            style={
+                              menuBarMode === opt.id
+                                ? {
+                                    backgroundColor: 'var(--btn-primary-bg)',
+                                    color: 'var(--btn-primary-ink)',
+                                  }
+                                : { color: 'var(--ink-secondary)' }
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Live AI Provider Status Strip */}
+              {serviceStatus.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3"
+                  style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+                >
+                  <span className="text-xs font-bold">
+                    {ko ? 'AI 서비스 실시간 상태' : 'Live AI Service Status'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {serviceStatus.map((item) => {
+                      const ok = item.indicator === 'none';
+                      const bad = item.indicator === 'major' || item.indicator === 'critical';
+                      const dot = ok ? '#16a34a' : bad ? '#dc2626' : item.indicator === 'minor' ? '#d97706' : '#a1a1aa';
+                      return (
+                        <a
+                          key={item.name}
+                          href={item.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={item.description}
+                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-80"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--ink-secondary)',
+                          }}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: dot }} />
+                          <span>{item.name}</span>
+                        </a>
+                      );
+                    })}
                   </div>
                 </div>
               )}

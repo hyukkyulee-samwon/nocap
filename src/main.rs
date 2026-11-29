@@ -1,4 +1,5 @@
 mod advisor;
+mod analytics;
 mod mcp;
 mod models;
 mod news;
@@ -7,6 +8,7 @@ mod oauth;
 mod providers;
 mod sessions;
 mod setup;
+mod status;
 mod store;
 mod updater;
 
@@ -35,6 +37,7 @@ struct AppState {
     store: Arc<Store>,
     http: Client,
     news: RwLock<NewsSnapshot>,
+    service_status: RwLock<Vec<ServiceStatusItem>>,
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
@@ -125,6 +128,7 @@ async fn main() {
         store,
         http,
         news: RwLock::new(NewsSnapshot::default()),
+        service_status: RwLock::new(Vec::new()),
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
@@ -147,8 +151,12 @@ async fn main() {
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let initial_news = news::fetch_news(&st.http).await;
+            let (initial_news, initial_status) = tokio::join!(
+                news::fetch_news(&st.http),
+                status::fetch_service_statuses(&st.http),
+            );
             *st.news.write().await = initial_news;
+            *st.service_status.write().await = initial_status;
 
             let discovered = providers::discover_local_accounts(&st.http, false).await;
             let existing = st.store.snapshot().await;
@@ -172,8 +180,12 @@ async fn main() {
                 ticks += 1;
                 refresh_all_accounts(&st).await;
                 if ticks % 3 == 0 {
-                    let latest = news::fetch_news(&st.http).await;
+                    let (latest, latest_status) = tokio::join!(
+                        news::fetch_news(&st.http),
+                        status::fetch_service_statuses(&st.http),
+                    );
                     *st.news.write().await = latest;
+                    *st.service_status.write().await = latest_status;
                 }
                 let persisted = st.store.snapshot().await;
                 let news_snap = st.news.read().await.clone();
@@ -198,6 +210,14 @@ async fn main() {
         .route("/accounts/{id}", patch(patch_account))
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/refresh", post(post_refresh_one))
+        .route("/accounts/{id}/activate-codex", post(post_activate_codex))
+        .route(
+            "/accounts/{id}/banked-resets/{credit_id}/use",
+            post(post_use_banked_reset),
+        )
+        .route("/analytics", get(get_analytics))
+        .route("/status", get(get_service_status))
+        .route("/prefs", patch(patch_prefs))
         .route("/news/refresh", post(post_refresh_news))
         .route("/promos", post(post_promo))
         .route("/promos/{id}", delete(delete_promo))
@@ -293,15 +313,20 @@ struct LangQuery {
     lang: Option<String>,
 }
 
+async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardResponse {
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let mut dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
+    dashboard.service_status = state.service_status.read().await.clone();
+    dashboard
+}
+
 async fn get_dashboard(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
-    let persisted = state.store.snapshot().await;
-    let news_snap = state.news.read().await.clone();
-    let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
-    Json(dashboard)
+    Json(build_dashboard_full(&state, lang).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -333,11 +358,13 @@ async fn post_refresh_all(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     refresh_all_accounts(&state).await;
-    let latest_news = news::fetch_news(&state.http).await;
+    let (latest_news, latest_status) = tokio::join!(
+        news::fetch_news(&state.http),
+        status::fetch_service_statuses(&state.http),
+    );
     *state.news.write().await = latest_news;
-    let persisted = state.store.snapshot().await;
-    let news_snap = state.news.read().await.clone();
-    Json(advisor::build_dashboard(&persisted, news_snap, lang))
+    *state.service_status.write().await = latest_status;
+    Json(build_dashboard_full(&state, lang).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -984,4 +1011,173 @@ async fn patch_update_prefs(
     Json(req): Json<updater::UpdatePrefsReq>,
 ) -> impl IntoResponse {
     Json(state.updater.set_prefs(req).await)
+}
+
+#[derive(Deserialize)]
+struct PrefsPatchReq {
+    menu_bar_mode: String,
+}
+
+async fn patch_prefs(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PrefsPatchReq>,
+) -> impl IntoResponse {
+    match state.store.set_menu_bar_mode(req.menu_bar_mode).await {
+        Ok(mode) => Json(serde_json::json!({ "ok": true, "menu_bar_mode": mode })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_service_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let items = status::fetch_service_statuses(&state.http).await;
+    *state.service_status.write().await = items.clone();
+    Json(items)
+}
+
+async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let dash = advisor::build_dashboard(&persisted, news_snap, "en");
+    let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
+    let data = tokio::task::spawn_blocking(move || {
+        analytics::compute_usage_analytics(&persisted, monthly_usd)
+    })
+    .await
+    .unwrap_or_else(|_| analytics::UsageAnalytics {
+        generated_at: Utc::now(),
+        period_days: 30,
+        total_tokens_30d: 0,
+        api_equivalent_usd_30d: 0.0,
+        monthly_subscription_usd: monthly_usd,
+        roi_multiplier: None,
+        net_savings_usd: -monthly_usd,
+        total_sessions_30d: 0,
+        by_provider: vec![],
+        top_projects: vec![],
+        top_models: vec![],
+        daily_14d: vec![],
+    });
+    Json(data)
+}
+
+async fn post_activate_codex(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let snapshot = state.store.snapshot().await;
+
+    // 1. Before overwriting ~/.codex/auth.json, preserve the currently active local account's
+    //    full tokens inside nocap's vault so switching back later always works seamlessly!
+    if let Some(live_creds) = providers::codex::read_local_auth_credentials() {
+        if let Some(live_aid) = live_creds.external_account_id.as_deref() {
+            if let Some(mut cur_acc) = snapshot
+                .accounts
+                .iter()
+                .find(|a| {
+                    a.provider == ProviderKind::Codex
+                        && a.credentials
+                            .as_ref()
+                            .and_then(|c| c.external_account_id.as_deref())
+                            == Some(live_aid)
+                })
+                .cloned()
+            {
+                let mut merged = cur_acc.credentials.clone().unwrap_or(live_creds.clone());
+                if merged.refresh_token.as_deref().unwrap_or("").is_empty() {
+                    merged.refresh_token = live_creds.refresh_token;
+                }
+                if merged.id_token.as_deref().unwrap_or("").is_empty() {
+                    merged.id_token = live_creds.id_token;
+                }
+                if let Some(at) = live_creds.access_token {
+                    merged.access_token = Some(at);
+                }
+                cur_acc.credentials = Some(merged);
+                let _ = state.store.upsert_account(cur_acc).await;
+            }
+        }
+    }
+
+    // 2. Locate target Codex account and ensure its OAuth token is fresh
+    let snapshot = state.store.snapshot().await;
+    let Some(mut target) = snapshot
+        .accounts
+        .into_iter()
+        .find(|a| a.id == id && a.provider == ProviderKind::Codex)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Codex 계정을 찾을 수 없습니다" })),
+        )
+            .into_response();
+    };
+
+    // Sync target first if OAuth so access_token is fresh before writing auth.json
+    if target.source == AccountSource::OAuth {
+        providers::sync_account(&state.http, &mut target).await;
+        let _ = state.store.upsert_account(target.clone()).await;
+    }
+
+    match providers::codex::activate_local_account(&target) {
+        Ok(()) => {
+            let dash = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "activated_label": target.label,
+                "dashboard": dash,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_use_banked_reset(
+    State(state): State<Arc<AppState>>,
+    Path((id, credit_id)): Path<(String, String)>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let snapshot = state.store.snapshot().await;
+    let Some(mut target) = snapshot
+        .accounts
+        .into_iter()
+        .find(|a| a.id == id && a.provider == ProviderKind::Codex)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Codex 계정을 찾을 수 없습니다" })),
+        )
+            .into_response();
+    };
+
+    match providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await {
+        Ok(outcome) => {
+            // Immediately refresh account quotas & remaining credits after redeeming
+            providers::sync_account(&state.http, &mut target).await;
+            let _ = state.store.upsert_account(target).await;
+            let dash = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "outcome": outcome,
+                "dashboard": dash,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
