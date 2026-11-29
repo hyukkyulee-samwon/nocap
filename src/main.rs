@@ -176,16 +176,20 @@ async fn main() {
         });
     }
 
-    // Periodic background refresh (every 3 min for quotas, every 10 min for news)
+    // Periodic background refresh using user-configured interval (default 10m; 5/10/15/30m in Settings)
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             let mut ticks: u64 = 0;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+                let mins = match st.store.snapshot().await.sync_interval_mins {
+                    5 | 10 | 15 | 30 => st.store.snapshot().await.sync_interval_mins,
+                    _ => 10,
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(mins) * 60)).await;
                 ticks += 1;
                 refresh_all_accounts(&st).await;
-                if ticks % 3 == 0 {
+                if ticks % 2 == 0 {
                     let (latest, latest_status) = tokio::join!(
                         news::fetch_news(&st.http),
                         status::fetch_service_statuses(&st.http),
@@ -1060,21 +1064,39 @@ async fn patch_update_prefs(
 
 #[derive(Deserialize)]
 struct PrefsPatchReq {
-    menu_bar_mode: String,
+    menu_bar_mode: Option<String>,
+    sync_interval_mins: Option<u32>,
 }
 
 async fn patch_prefs(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PrefsPatchReq>,
 ) -> impl IntoResponse {
-    match state.store.set_menu_bar_mode(req.menu_bar_mode).await {
-        Ok(mode) => Json(serde_json::json!({ "ok": true, "menu_bar_mode": mode })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    if let Some(mode) = req.menu_bar_mode {
+        if let Err(e) = state.store.set_menu_bar_mode(mode).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
     }
+    if let Some(mins) = req.sync_interval_mins {
+        if let Err(e) = state.store.set_sync_interval_mins(mins).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    }
+    let snap = state.store.snapshot().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "menu_bar_mode": snap.menu_bar_mode,
+        "sync_interval_mins": snap.sync_interval_mins,
+    }))
+    .into_response()
 }
 
 async fn get_service_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {

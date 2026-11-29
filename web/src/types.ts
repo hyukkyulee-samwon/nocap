@@ -269,6 +269,7 @@ export interface DashboardResponse {
   promo_events: PromoEvent[];
   notifications: NotificationSettings;
   menu_bar_mode: MenuBarMode;
+  sync_interval_mins: number;
   service_status: ServiceStatusItem[];
 }
 

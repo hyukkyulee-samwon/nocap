@@ -272,6 +272,20 @@ export default function App() {
     }
   };
 
+  const handleChangeSyncInterval = async (mins: number) => {
+    try {
+      const res = await api.setSyncIntervalMins(mins);
+      setData((prev) => (prev ? { ...prev, sync_interval_mins: res.sync_interval_mins } : prev));
+      showToast(
+        lang === 'ko'
+          ? `자동 동기화 주기가 ${res.sync_interval_mins}분으로 설정되었습니다.`
+          : `Background sync interval set to every ${res.sync_interval_mins}m.`,
+      );
+    } catch {
+      showToast(lang === 'ko' ? '설정 저장 실패' : 'Failed to save sync interval');
+    }
+  };
+
   const handleDeleteAccount = async (acc: PublicAccount) => {
     const msg =
       lang === 'ko'
@@ -843,6 +857,7 @@ export default function App() {
         dark={dark}
         privacy={privacy}
         menuBarMode={data?.menu_bar_mode ?? 'overall'}
+        syncIntervalMins={data?.sync_interval_mins ?? 10}
         serviceStatus={data?.service_status ?? []}
         notifications={data?.notifications ?? null}
         updateStatus={updateStatus}
@@ -851,6 +866,7 @@ export default function App() {
         onToggleDark={setDark}
         onTogglePrivacy={setPrivacy}
         onChangeMenuBarMode={handleChangeMenuBarMode}
+        onChangeSyncInterval={handleChangeSyncInterval}
         onUpdateNotifications={handleUpdateNotifications}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');

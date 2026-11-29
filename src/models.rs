@@ -354,6 +354,10 @@ fn default_menu_bar_mode() -> String {
     "overall".into()
 }
 
+fn default_sync_interval_mins() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardResponse {
     pub generated_at: DateTime<Utc>,
@@ -365,6 +369,7 @@ pub struct DashboardResponse {
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
     pub menu_bar_mode: String,
+    pub sync_interval_mins: u32,
     pub service_status: Vec<ServiceStatusItem>,
 }
 
@@ -381,6 +386,12 @@ pub struct AccountUsageLedger {
     pub provider: ProviderKind,
     pub last_weekly_used_pct: Option<f64>,
     pub last_weekly_resets_at: Option<DateTime<Utc>>,
+    /// Initial seed captured on first observation of an account (represents usage across the
+    /// current 7-day window prior to incremental tracking)
+    #[serde(default)]
+    pub seed_used_pct: f64,
+    #[serde(default)]
+    pub seed_window_resets_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub daily_deltas: Vec<DailyQuotaDelta>,
 }
@@ -393,6 +404,8 @@ pub struct PersistedStore {
     pub notifications: NotificationSettings,
     #[serde(default = "default_menu_bar_mode")]
     pub menu_bar_mode: String,
+    #[serde(default = "default_sync_interval_mins")]
+    pub sync_interval_mins: u32,
     #[serde(default)]
     pub usage_ledger: std::collections::HashMap<String, AccountUsageLedger>,
 }

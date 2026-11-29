@@ -204,8 +204,10 @@ pub fn compute_usage_analytics(
     let ledger_total_x10: i64 = store
         .usage_ledger
         .values()
-        .flat_map(|l| l.daily_deltas.iter())
-        .map(|d| (d.used_pct_delta * 10.0).round() as i64)
+        .map(|l| {
+            let inc: f64 = l.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
+            ((l.seed_used_pct + inc) * 10.0).round() as i64
+        })
         .sum();
     let sub_sig = (
         (monthly_sub_usd * 10.0).round() as i64,
@@ -226,12 +228,15 @@ pub fn compute_usage_analytics(
 
     let now = Utc::now();
     let cutoff_30d = now - Duration::days(30);
+    let cutoff_7d_str = (now - Duration::days(7)).format("%Y-%m-%d").to_string();
     let cutoff_secs = 31 * 86400;
 
     let mut provider_totals: HashMap<ProviderKind, (u64, f64, usize)> = HashMap::new();
     let mut project_totals: HashMap<(String, ProviderKind), (u64, f64, usize)> = HashMap::new();
     let mut model_totals: HashMap<(String, ProviderKind), (u64, f64)> = HashMap::new();
     let mut daily_totals: HashMap<String, (u64, f64)> = HashMap::new();
+    let mut local_daily_by_provider: HashMap<(ProviderKind, String), u64> = HashMap::new();
+    let mut local_7d_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
 
     if let Some(home) = dirs::home_dir() {
         // 1. Scan Claude Code JSONL logs (~/.claude/projects/*/*.jsonl)
@@ -312,9 +317,17 @@ pub fn compute_usage_analytics(
                 sess_usd += usd;
 
                 let day_key = ts_utc.format("%Y-%m-%d").to_string();
-                let d_entry = daily_totals.entry(day_key).or_insert((0, 0.0));
+                let d_entry = daily_totals.entry(day_key.clone()).or_insert((0, 0.0));
                 d_entry.0 = d_entry.0.saturating_add(total);
                 d_entry.1 += usd;
+                if day_key >= cutoff_7d_str {
+                    let w7 = local_7d_by_provider.entry(ProviderKind::Claude).or_insert(0);
+                    *w7 = w7.saturating_add(total);
+                }
+                let lp = local_daily_by_provider
+                    .entry((ProviderKind::Claude, day_key))
+                    .or_insert(0);
+                *lp = lp.saturating_add(total);
 
                 let m_entry = model_totals
                     .entry((model, ProviderKind::Claude))
@@ -450,9 +463,17 @@ pub fn compute_usage_analytics(
                 m_entry.1 += usd;
 
                 let day_key = session_day.unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
-                let d_entry = daily_totals.entry(day_key).or_insert((0, 0.0));
+                let d_entry = daily_totals.entry(day_key.clone()).or_insert((0, 0.0));
                 d_entry.0 = d_entry.0.saturating_add(max_total);
                 d_entry.1 += usd;
+                if day_key >= cutoff_7d_str {
+                    let w7 = local_7d_by_provider.entry(ProviderKind::Codex).or_insert(0);
+                    *w7 = w7.saturating_add(max_total);
+                }
+                let lp = local_daily_by_provider
+                    .entry((ProviderKind::Codex, day_key))
+                    .or_insert(0);
+                *lp = lp.saturating_add(max_total);
             }
         }
 
@@ -566,9 +587,19 @@ pub fn compute_usage_analytics(
                         .unwrap_or(now)
                         .format("%Y-%m-%d")
                         .to_string();
-                    let d_entry = daily_totals.entry(day_key).or_insert((0, 0.0));
+                    let d_entry = daily_totals.entry(day_key.clone()).or_insert((0, 0.0));
                     d_entry.0 = d_entry.0.saturating_add(total);
                     d_entry.1 += usd;
+                    if day_key >= cutoff_7d_str {
+                        let w7 = local_7d_by_provider
+                            .entry(ProviderKind::Antigravity)
+                            .or_insert(0);
+                        *w7 = w7.saturating_add(total);
+                    }
+                    let lp = local_daily_by_provider
+                        .entry((ProviderKind::Antigravity, day_key))
+                        .or_insert(0);
+                    *lp = lp.saturating_add(total);
                 }
 
                 // Fallback only if an older transcript had zero explicit token telemetry
@@ -611,37 +642,81 @@ pub fn compute_usage_analytics(
         }
     }
 
-    // Reconcile server-side cross-device quota-delta ledger (web / mobile / other PCs) over the last 30 days.
-    // Whenever server-wide consumption exceeds local Mac logs, add the unlogged remote gap.
+    // Reconcile server-side cross-device quota deltas (web / mobile / other PCs) PER DAY
+    // + initial current-week seed against the last 7d of local logs — so remote Codex, Claude,
+    // and Antigravity usage is captured IMMEDIATELY without waiting 30 days!
     let cutoff_str = cutoff_30d.format("%Y-%m-%d").to_string();
-    let mut server_tokens_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
+    let mut server_daily_by_provider: HashMap<(ProviderKind, String), u64> = HashMap::new();
+    let mut seed_7d_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
+
     for (acc_id, ledger) in &store.usage_ledger {
-        if let Some(&(prov, weekly_cap)) = account_weekly_caps.get(acc_id) {
-            let sum_pct: f64 = ledger
-                .daily_deltas
-                .iter()
-                .filter(|d| d.date >= cutoff_str)
-                .map(|d| d.used_pct_delta)
-                .sum();
-            if sum_pct > 0.0 && weekly_cap > 0 {
-                let est_tok = ((sum_pct / 100.0) * weekly_cap as f64).round() as u64;
-                let e = server_tokens_by_provider.entry(prov).or_insert(0);
+        let Some(&(prov, weekly_cap)) = account_weekly_caps.get(acc_id) else {
+            continue;
+        };
+        if weekly_cap == 0 {
+            continue;
+        }
+        // 1. Incremental per-day deltas captured since tracking started
+        for d in &ledger.daily_deltas {
+            if d.date >= cutoff_str && d.used_pct_delta > 0.0 {
+                let est_tok = ((d.used_pct_delta / 100.0) * weekly_cap as f64).round() as u64;
+                let e = server_daily_by_provider
+                    .entry((prov, d.date.clone()))
+                    .or_insert(0);
                 *e = e.saturating_add(est_tok);
             }
+        }
+        // 2. Day-1 initial seed (only while its weekly window is still within the 30d window)
+        let seed_in_window = ledger
+            .seed_window_resets_at
+            .map(|r| r >= cutoff_30d)
+            .unwrap_or(true);
+        if ledger.seed_used_pct > 0.0 && seed_in_window {
+            let est_seed = ((ledger.seed_used_pct / 100.0) * weekly_cap as f64).round() as u64;
+            let e = seed_7d_by_provider.entry(prov).or_insert(0);
+            *e = e.saturating_add(est_seed);
+        }
+    }
+
+    let mut remote_gap_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
+
+    // Per-day remote gaps (immediately catches remote burn on any day, even when 30d local total is huge!)
+    for ((prov, day), server_day_tok) in server_daily_by_provider {
+        let local_day_tok = local_daily_by_provider
+            .get(&(prov, day.clone()))
+            .copied()
+            .unwrap_or(0);
+        if server_day_tok > local_day_tok {
+            let gap = server_day_tok - local_day_tok;
+            let gap_usd = blended_provider_cost_usd(prov, gap);
+            let e = remote_gap_by_provider.entry(prov).or_insert(0);
+            *e = e.saturating_add(gap);
+            let d_entry = daily_totals.entry(day).or_insert((0, 0.0));
+            d_entry.0 = d_entry.0.saturating_add(gap);
+            d_entry.1 += gap_usd;
+        }
+    }
+
+    // Current-week initial seed gap (reconciled against last 7d local logs)
+    for (prov, seed_tok) in seed_7d_by_provider {
+        let local_7d = local_7d_by_provider.get(&prov).copied().unwrap_or(0);
+        if seed_tok > local_7d {
+            let gap = seed_tok - local_7d;
+            let e = remote_gap_by_provider.entry(prov).or_insert(0);
+            *e = e.saturating_add(gap);
         }
     }
 
     let mut remote_by_provider: HashMap<ProviderKind, (u64, f64)> = HashMap::new();
-    for (prov, server_tok) in server_tokens_by_provider {
-        let local_tok = provider_totals.get(&prov).map(|t| t.0).unwrap_or(0);
-        if server_tok > local_tok {
-            let gap = server_tok - local_tok;
-            let gap_usd = blended_provider_cost_usd(prov, gap);
-            let p_entry = provider_totals.entry(prov).or_insert((0, 0.0, 0));
-            p_entry.0 = p_entry.0.saturating_add(gap);
-            p_entry.1 += gap_usd;
-            remote_by_provider.insert(prov, (gap, (gap_usd * 10.0).round() / 10.0));
+    for (prov, gap) in remote_gap_by_provider {
+        if gap == 0 {
+            continue;
         }
+        let gap_usd = blended_provider_cost_usd(prov, gap);
+        let p_entry = provider_totals.entry(prov).or_insert((0, 0.0, 0));
+        p_entry.0 = p_entry.0.saturating_add(gap);
+        p_entry.1 += gap_usd;
+        remote_by_provider.insert(prov, (gap, (gap_usd * 10.0).round() / 10.0));
     }
 
     let mut by_provider: Vec<ProviderSpendRow> = provider_totals

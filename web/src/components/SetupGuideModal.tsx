@@ -35,6 +35,7 @@ interface Props {
   dark: boolean;
   privacy: boolean;
   menuBarMode: MenuBarMode;
+  syncIntervalMins: number;
   serviceStatus: ServiceStatusItem[];
   notifications: NotificationSettings | null;
   updateStatus: UpdateStatus | null;
@@ -43,6 +44,7 @@ interface Props {
   onToggleDark: (dark: boolean) => void;
   onTogglePrivacy: (privacy: boolean) => void;
   onChangeMenuBarMode: (mode: MenuBarMode) => Promise<void>;
+  onChangeSyncInterval: (mins: number) => Promise<void>;
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onClose: () => void;
   onDiscover: () => Promise<void>;
@@ -59,6 +61,7 @@ export function SetupGuideModal({
   dark,
   privacy,
   menuBarMode,
+  syncIntervalMins,
   serviceStatus,
   notifications,
   updateStatus,
@@ -67,6 +70,7 @@ export function SetupGuideModal({
   onToggleDark,
   onTogglePrivacy,
   onChangeMenuBarMode,
+  onChangeSyncInterval,
   onUpdateNotifications,
   onClose,
   onDiscover,
@@ -805,6 +809,49 @@ export function SetupGuideModal({
                             }
                           >
                             {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Background Quota Sync Interval (5 / 10 / 15 / 30 min) */}
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
+                      style={{ borderColor: 'var(--border)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold">
+                          {ko ? '자동 동기화 주기' : 'Background Sync Interval'}
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                          {ko
+                            ? 'API 부하를 줄이면서 전 기기 쿼터·ROI 델타를 자동 동기화 (기본 10분 · 수동 새로고침은 언제든 즉시)'
+                            : 'Balances API rate-limit safety and cross-device quota/ROI sync (default 10m; manual Refresh is always instant)'}
+                        </div>
+                      </div>
+                      <div
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          border: '1px solid var(--border)',
+                        }}
+                      >
+                        {([5, 10, 15, 30] as const).map((mins) => (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => onChangeSyncInterval(mins)}
+                            className="rounded-md px-2 py-1 font-mono-num font-semibold transition cursor-pointer"
+                            style={
+                              syncIntervalMins === mins
+                                ? {
+                                    backgroundColor: 'var(--btn-primary-bg)',
+                                    color: 'var(--btn-primary-ink)',
+                                  }
+                                : { color: 'var(--ink-secondary)' }
+                            }
+                          >
+                            {ko ? `${mins}분` : `${mins}m`}
                           </button>
                         ))}
                       </div>

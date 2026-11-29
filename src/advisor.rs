@@ -1100,6 +1100,10 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         } else {
             store.menu_bar_mode.clone()
         },
+        sync_interval_mins: match store.sync_interval_mins {
+            5 | 10 | 15 | 30 => store.sync_interval_mins,
+            _ => 10,
+        },
         service_status: Vec::new(),
     }
 }
