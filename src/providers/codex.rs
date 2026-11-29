@@ -187,7 +187,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         ])
         .send()
         .await
-        .map_err(|e| format!("Codex 토큰 갱신 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Codex 토큰 갱신", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Codex 토큰 갱신 거부 (HTTP {})", resp.status()));
@@ -220,7 +220,7 @@ async fn fetch_usage(client: &Client, token: &str, account_id: &str) -> Result<V
         .header("Originator", "Codex Desktop")
         .send()
         .await
-        .map_err(|e| format!("Codex 사용량 조회 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Codex", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Codex API HTTP {}", resp.status()));

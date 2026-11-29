@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { NewsSnapshot, PromoEvent, ProviderKind } from '../types';
 import { TEXT, type Lang } from '../i18n';
-import { formatRelativeTime, formatShortDate, providerMeta } from '../utils';
+import { formatRelativeTime, formatShortDate, formatUserFriendlyError, providerMeta } from '../utils';
 
 interface Props {
   news: NewsSnapshot;
@@ -172,7 +172,12 @@ export function NewsPanel({
           </div>
         ) : (
           <p className="mt-2 text-xs" style={{ color: 'var(--ink-muted)' }}>
-            {news.fetch_error || t.loading}
+            {news.fetch_error
+              ? (() => {
+                  const fe = formatUserFriendlyError(news.fetch_error, lang);
+                  return fe.hint ? `${fe.title} — ${fe.hint}` : fe.title;
+                })()
+              : t.loading}
           </p>
         )}
       </div>

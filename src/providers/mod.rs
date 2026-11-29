@@ -13,6 +13,17 @@ pub fn build_http_client() -> Client {
         .expect("failed to build HTTP client")
 }
 
+/// Formats reqwest transport errors into clear, human-friendly messages instead of raw URL dumps.
+pub fn format_network_error(service: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{service} 서버 응답 시간이 초과되었습니다 — 인터넷 연결 또는 VPN 상태를 확인해 주세요.")
+    } else if err.is_connect() || err.is_request() {
+        format!("{service} 서버에 연결할 수 없습니다 — 인터넷 연결(Wi-Fi/VPN)을 확인해 주세요.")
+    } else {
+        format!("{service} 조회 실패: {err}")
+    }
+}
+
 /// Refreshes quota & banked resets for a single account record in-place.
 pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     if account.source == AccountSource::Manual && account.credentials.is_none() {
@@ -25,9 +36,9 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
         ProviderKind::Antigravity => antigravity::sync(client, account).await,
     };
 
-    account.last_synced_at = Some(Utc::now());
     match result {
         Ok(()) => {
+            account.last_synced_at = Some(Utc::now());
             account.last_error = None;
         }
         Err(err) => {

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp, RefreshCw, Settings2, Trash2 } from 'lucide-react';
+import { AlertCircle, ChevronDown, ChevronUp, RefreshCw, Settings2, Trash2, WifiOff } from 'lucide-react';
 import type { PublicAccount } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
@@ -9,6 +9,7 @@ import {
   formatRelativeTime,
   formatShortDate,
   formatTokens,
+  formatUserFriendlyError,
   maskIdentity,
   providerMeta,
   quotaFillColor,
@@ -128,18 +129,47 @@ export function AccountCard({
         </div>
 
         {/* Error */}
-        {account.last_error && (
-          <div
-            className="mt-3 rounded-lg border px-2.5 py-1.5 text-[11px]"
-            style={{
-              borderColor: 'var(--danger-border)',
-              backgroundColor: 'var(--danger-bg)',
-              color: 'var(--danger-ink)',
-            }}
-          >
-            {account.last_error}
-          </div>
-        )}
+        {account.last_error && (() => {
+          const friendly = formatUserFriendlyError(account.last_error, lang);
+          return (
+            <div
+              className="mt-3 flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11px]"
+              style={{
+                borderColor: 'var(--danger-border)',
+                backgroundColor: 'var(--danger-bg)',
+                color: 'var(--danger-ink)',
+              }}
+              title={account.last_error}
+            >
+              <div className="flex min-w-0 items-start gap-1.5">
+                {friendly.isNetwork ? (
+                  <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold leading-snug">{friendly.title}</div>
+                  {friendly.hint && (
+                    <div className="mt-0.5 leading-snug opacity-85">{friendly.hint}</div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={refreshing}
+                className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--danger-border)',
+                  color: 'var(--ink)',
+                }}
+              >
+                {lang === 'ko' ? '다시 시도' : 'Retry'}
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Row 2: Big Scannable Token Figure + Inline 7d Sparkline */}
         {account.token_estimate.total_available_tokens !== null && (
