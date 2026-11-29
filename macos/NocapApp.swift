@@ -367,33 +367,82 @@ struct NocapLogoBadge: View {
     var body: some View {
         Canvas { context, canvasSize in
             let s = min(canvasSize.width, canvasSize.height) / 64.0
-            let bg = RoundedRectangle(cornerRadius: 14.5 * s)
-                .path(in: CGRect(x: 2 * s, y: 2 * s, width: 60 * s, height: 60 * s))
-            context.fill(bg, with: .color(.primary))
 
-            let fg = Color(NSColor.windowBackgroundColor)
-            let capL = RoundedRectangle(cornerRadius: 1.5 * s)
-                .path(in: CGRect(x: 12.5 * s, y: 23 * s, width: 11 * s, height: 3 * s))
-            let capR = RoundedRectangle(cornerRadius: 1.5 * s)
-                .path(in: CGRect(x: 40.5 * s, y: 23 * s, width: 11 * s, height: 3 * s))
-            context.fill(capL, with: .color(fg.opacity(0.45)))
-            context.fill(capR, with: .color(fg.opacity(0.45)))
+            // Obsidian glass squircle tile
+            let bgRect = CGRect(x: 2 * s, y: 2 * s, width: 60 * s, height: 60 * s)
+            let bgPath = RoundedRectangle(cornerRadius: 15 * s).path(in: bgRect)
+            context.fill(
+                bgPath,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.14, green: 0.145, blue: 0.17),
+                        Color(red: 0.035, green: 0.035, blue: 0.043),
+                    ]),
+                    startPoint: CGPoint(x: 8 * s, y: 2 * s),
+                    endPoint: CGPoint(x: 56 * s, y: 62 * s)
+                )
+            )
 
-            let leftBar = RoundedRectangle(cornerRadius: 2.2 * s)
-                .path(in: CGRect(x: 14 * s, y: 30.5 * s, width: 8 * s, height: 18.5 * s))
-            context.fill(leftBar, with: .color(fg.opacity(0.8)))
+            // Minimalist athletic baseball cap silhouette
+            var cap = Path()
+            cap.move(to: CGPoint(x: 11.5 * s, y: 39.2 * s))
+            cap.addCurve(
+                to: CGPoint(x: 29.5 * s, y: 20.5 * s),
+                control1: CGPoint(x: 11.5 * s, y: 27.6 * s),
+                control2: CGPoint(x: 18.8 * s, y: 20.5 * s)
+            )
+            cap.addCurve(
+                to: CGPoint(x: 43.2 * s, y: 33.4 * s),
+                control1: CGPoint(x: 38.6 * s, y: 20.5 * s),
+                control2: CGPoint(x: 42.6 * s, y: 26.2 * s)
+            )
+            cap.addLine(to: CGPoint(x: 52.8 * s, y: 35.4 * s))
+            cap.addCurve(
+                to: CGPoint(x: 53.6 * s, y: 39.2 * s),
+                control1: CGPoint(x: 54.6 * s, y: 35.8 * s),
+                control2: CGPoint(x: 55.1 * s, y: 38.0 * s)
+            )
+            cap.addCurve(
+                to: CGPoint(x: 38.8 * s, y: 41.8 * s),
+                control1: CGPoint(x: 50.7 * s, y: 41.4 * s),
+                control2: CGPoint(x: 45.2 * s, y: 42.2 * s)
+            )
+            cap.addLine(to: CGPoint(x: 16.2 * s, y: 41.8 * s))
+            cap.addCurve(
+                to: CGPoint(x: 11.5 * s, y: 39.2 * s),
+                control1: CGPoint(x: 13.6 * s, y: 41.8 * s),
+                control2: CGPoint(x: 11.5 * s, y: 40.9 * s)
+            )
+            cap.closeSubpath()
+            context.fill(cap, with: .color(.white))
 
-            var center = Path()
-            center.move(to: CGPoint(x: 28 * s, y: 49 * s))
-            center.addLine(to: CGPoint(x: 28 * s, y: 17.5 * s))
-            center.addLine(to: CGPoint(x: 36 * s, y: 13.5 * s))
-            center.addLine(to: CGPoint(x: 36 * s, y: 49 * s))
-            center.closeSubpath()
-            context.fill(center, with: .color(fg))
+            // Dark negative-space channel along the slash
+            var cut = Path()
+            cut.move(to: CGPoint(x: 14.5 * s, y: 49.5 * s))
+            cut.addLine(to: CGPoint(x: 49.5 * s, y: 14.5 * s))
+            context.stroke(
+                cut,
+                with: .color(Color(red: 0.055, green: 0.06, blue: 0.075)),
+                style: StrokeStyle(lineWidth: 9.8 * s, lineCap: .round)
+            )
 
-            let rightBar = RoundedRectangle(cornerRadius: 2.2 * s)
-                .path(in: CGRect(x: 42 * s, y: 35.5 * s, width: 8 * s, height: 13.5 * s))
-            context.fill(rightBar, with: .color(fg.opacity(0.55)))
+            // Luminous mint-emerald "no cap" diagonal slash
+            var slash = Path()
+            slash.move(to: CGPoint(x: 15.5 * s, y: 48.5 * s))
+            slash.addLine(to: CGPoint(x: 48.5 * s, y: 15.5 * s))
+            context.stroke(
+                slash,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.06, green: 0.725, blue: 0.505),
+                        Color(red: 0.20, green: 0.83, blue: 0.60),
+                        Color(red: 0.655, green: 0.95, blue: 0.815),
+                    ]),
+                    startPoint: CGPoint(x: 15 * s, y: 49 * s),
+                    endPoint: CGPoint(x: 49 * s, y: 15 * s)
+                ),
+                style: StrokeStyle(lineWidth: 5.2 * s, lineCap: .round)
+            )
         }
         .frame(width: size, height: size)
     }
