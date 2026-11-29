@@ -258,14 +258,24 @@ fn read_tail_lines(path: &Path, tail_bytes: usize) -> Vec<String> {
     lines
 }
 
+fn event_age_secs(obj: &Value, now: DateTime<Utc>, fallback: i64) -> i64 {
+    obj.get("timestamp")
+        .or_else(|| obj.get("created_at"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+        .unwrap_or(fallback)
+}
+
 /// Accurate Live detection: checks the actual JSONL turn lifecycle tail (not blind file mtime!)
 /// so metadata writes (`relocated`, `cost-state`, `thread_settings_applied`) or completed turns
-/// (`end_turn`, `stop_hook_summary`, `task_complete`, `ERROR_MESSAGE`) are NEVER falsely marked Live.
+/// (`end_turn`, `stop_hook_summary`, `task_complete`, `ERROR_MESSAGE`) are NEVER falsely marked Live,
+/// while long-running autonomous tool loops (>5m without a user-facing text bubble) stay Live!
 fn detect_is_live(
     provider: ProviderKind,
     path: &Path,
     mtime: SystemTime,
-    last_msg_at: DateTime<Utc>,
+    _last_msg_at: DateTime<Utc>,
     active_run: bool,
 ) -> bool {
     if active_run {
@@ -273,14 +283,14 @@ fn detect_is_live(
     }
     let now = Utc::now();
     let mtime_age_secs = (now - system_time_to_utc(mtime)).num_seconds();
-    let msg_age_secs = (now - last_msg_at).num_seconds();
 
-    // Fast path: if the file hasn't been touched in >2m, or last real chat message was >5m ago, it's not live.
-    if mtime_age_secs > 120 || msg_age_secs > 300 {
+    // Fast path: if the transcript hasn't been written at all in >2m, it's not live.
+    if mtime_age_secs > 120 {
         return false;
     }
 
-    let tail = read_tail_lines(path, 16 * 1024);
+    // Read a 128KB tail window so large tool-output JSONL lines (>16KB) don't get truncated away.
+    let tail = read_tail_lines(path, 128 * 1024);
     match provider {
         ProviderKind::Claude => {
             // Walk backwards skipping housekeeping metadata entries
@@ -303,6 +313,7 @@ fn detect_is_live(
                 ) {
                     continue;
                 }
+                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
                 if kind == "system" {
                     let sub = obj.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
                     if matches!(sub, "stop_hook_summary" | "turn_duration") {
@@ -318,11 +329,11 @@ fn detect_is_live(
                     if matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) {
                         return false;
                     }
-                    // tool_use or streaming (None) -> active if very recent
-                    return mtime_age_secs <= 90;
+                    // tool_use or streaming (None) -> active if recent
+                    return ev_age <= 180 && mtime_age_secs <= 120;
                 }
                 if matches!(kind, "api-request" | "user" | "progress") {
-                    return mtime_age_secs <= 90;
+                    return ev_age <= 180 && mtime_age_secs <= 120;
                 }
             }
             false
@@ -360,7 +371,8 @@ fn detect_is_live(
                 {
                     return false;
                 }
-                return mtime_age_secs <= 90;
+                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
+                return ev_age <= 180 && mtime_age_secs <= 120;
             }
             false
         }
@@ -376,12 +388,29 @@ fn detect_is_live(
                 if kind == "ERROR_MESSAGE" {
                     return false;
                 }
+                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
+                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status.eq_ignore_ascii_case("RUNNING") || status.eq_ignore_ascii_case("PENDING") {
+                    return ev_age <= 180 && mtime_age_secs <= 120;
+                }
                 if matches!(kind, "USER_INPUT" | "GENERIC") {
-                    return mtime_age_secs <= 60;
+                    return ev_age <= 150 && mtime_age_secs <= 120;
                 }
                 if kind == "PLANNER_RESPONSE" {
-                    // Only considered live while actively writing (<=15s)
-                    return mtime_age_secs <= 15;
+                    let has_tool_calls = obj
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let has_visible_text = obj
+                        .get("content")
+                        .and_then(|c| extract_content_text(c, false))
+                        .is_some();
+                    if has_tool_calls || !has_visible_text {
+                        // Intermediate tool-planning turn — actively cooking!
+                        return ev_age <= 150 && mtime_age_secs <= 120;
+                    }
+                    // Final text-only planner response -> only live while actively finishing (<=15s)
+                    return ev_age <= 15 && mtime_age_secs <= 15;
                 }
             }
             false
@@ -817,6 +846,11 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         })
         .unwrap_or((false, None));
     let is_live = detect_is_live(ProviderKind::Codex, path, mtime, updated_at, active_run);
+    let updated_at = if is_live {
+        system_time_to_utc(mtime).max(updated_at)
+    } else {
+        updated_at
+    };
 
     Some(SessionDetail {
         summary: SessionSummary {
@@ -1081,6 +1115,11 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         })
         .unwrap_or((false, None));
     let is_live = detect_is_live(ProviderKind::Claude, path, mtime, updated_at, active_run);
+    let updated_at = if is_live {
+        system_time_to_utc(mtime).max(updated_at)
+    } else {
+        updated_at
+    };
 
     Some(SessionDetail {
         summary: SessionSummary {
@@ -1215,6 +1254,11 @@ fn parse_antigravity_file(
 
     let updated_at = last_message_timestamp(&messages, mtime);
     let is_live = detect_is_live(ProviderKind::Antigravity, path, mtime, updated_at, false);
+    let updated_at = if is_live {
+        system_time_to_utc(mtime).max(updated_at)
+    } else {
+        updated_at
+    };
     let msg_count = messages.len();
     if detail_mode && messages.len() > 80 {
         messages = messages.split_off(messages.len() - 80);
@@ -2035,5 +2079,49 @@ mod tests {
         let sample = "2026-11-28T07:00:57.765673Z ERROR codex_core::session::session: failed to initialize thread persistence: thread-store conflict: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer\nError: thread/resume: thread/resume failed: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer (code -32600)";
         assert!(is_codex_writer_conflict(sample));
         assert!(!is_codex_writer_conflict("Error: network timeout"));
+    }
+
+    #[test]
+    fn antigravity_long_tool_loop_stays_live_even_when_last_chat_bubble_is_old() {
+        let now = Utc::now();
+        let old_msg = now - chrono::Duration::minutes(20);
+        let tmp = std::env::temp_dir().join("nocap_test_agy_live.jsonl");
+        let content = format!(
+            "{{\"type\":\"USER_INPUT\",\"created_at\":\"{}\",\"content\":\"run phases\"}}\n{{\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{}\"}}\n",
+            old_msg.to_rfc3339(),
+            now.to_rfc3339(),
+        );
+        std::fs::write(&tmp, content).unwrap();
+        let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert!(detect_is_live(
+            ProviderKind::Antigravity,
+            &tmp,
+            mtime,
+            old_msg,
+            false
+        ));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn claude_old_session_touched_by_metadata_is_not_live() {
+        let now = Utc::now();
+        let old_msg = now - chrono::Duration::days(5);
+        let tmp = std::env::temp_dir().join("nocap_test_claude_meta.jsonl");
+        let content = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"stop_reason\":\"end_turn\"}}}}\n{{\"type\":\"cost-state\",\"timestamp\":\"{}\"}}\n",
+            old_msg.to_rfc3339(),
+            now.to_rfc3339(),
+        );
+        std::fs::write(&tmp, content).unwrap();
+        let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert!(!detect_is_live(
+            ProviderKind::Claude,
+            &tmp,
+            mtime,
+            old_msg,
+            false
+        ));
+        let _ = std::fs::remove_file(&tmp);
     }
 }
