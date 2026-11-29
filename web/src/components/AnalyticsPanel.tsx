@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { BarChart3, ChevronDown, ChevronUp, TrendingUp } from 'lucide-react';
 import type { UsageAnalytics } from '../types';
 import type { Lang } from '../i18n';
-import { formatTokens, providerMeta } from '../utils';
+import { formatCalendarDate, formatTokens, providerMeta } from '../utils';
 
 interface Props {
   analytics: UsageAnalytics | null;
@@ -114,7 +114,7 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                 return (
                   <div
                     key={b.date}
-                    title={`${b.date}: ~${formatTokens(b.tokens)} tok (≈ $${b.api_usd.toFixed(1)})`}
+                    title={`${formatCalendarDate(b.date, lang)}: ~${formatTokens(b.tokens)} tok (≈ $${b.api_usd.toFixed(1)})`}
                     className="w-1.5 rounded-t-xs transition-all"
                     style={{
                       height: `${h}%`,

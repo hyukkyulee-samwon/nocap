@@ -1,5 +1,5 @@
 use crate::{advisor, models::*, news, providers, store::Store};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Utc, Weekday};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -17,9 +17,45 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn fmt_local_time(dt: DateTime<Utc>) -> String {
+fn ko_weekday(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "월",
+        Weekday::Tue => "화",
+        Weekday::Wed => "수",
+        Weekday::Thu => "목",
+        Weekday::Fri => "금",
+        Weekday::Sat => "토",
+        Weekday::Sun => "일",
+    }
+}
+
+fn fmt_local_time(dt: DateTime<Utc>, ko: bool) -> String {
     let local: DateTime<Local> = dt.with_timezone(&Local);
-    local.format("%b %d, %H:%M %Z").to_string()
+    if ko {
+        format!(
+            "{}. {}. ({}) {}",
+            local.month(),
+            local.day(),
+            ko_weekday(local.weekday()),
+            local.format("%H:%M %Z")
+        )
+    } else {
+        local.format("%a, %b %d, %H:%M %Z").to_string()
+    }
+}
+
+fn fmt_local_date(dt: DateTime<Utc>, ko: bool) -> String {
+    let local: DateTime<Local> = dt.with_timezone(&Local);
+    if ko {
+        format!(
+            "{}. {}. ({})",
+            local.month(),
+            local.day(),
+            ko_weekday(local.weekday())
+        )
+    } else {
+        local.format("%a, %b %d").to_string()
+    }
 }
 
 fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
@@ -182,14 +218,14 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                             "  최단 만료: {} · {} 남음 ({})\n",
                             first_br.label,
                             fmt_countdown(exp, true),
-                            fmt_local_time(exp)
+                            fmt_local_time(exp, true)
                         ));
                     } else {
                         out.push_str(&format!(
                             "  Soonest expiry: {} in {} ({})\n",
                             first_br.label,
                             fmt_countdown(exp, false),
-                            fmt_local_time(exp)
+                            fmt_local_time(exp, false)
                         ));
                     }
                 }
@@ -251,9 +287,9 @@ pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
                 .resets_at
                 .map(|dt| {
                     if ko {
-                        format!(" ({} 후 초기화 · {})", fmt_countdown(dt, true), fmt_local_time(dt))
+                        format!(" ({} 후 초기화 · {})", fmt_countdown(dt, true), fmt_local_time(dt, true))
                     } else {
-                        format!(" (resets in {} · {})", fmt_countdown(dt, false), fmt_local_time(dt))
+                        format!(" (resets in {} · {})", fmt_countdown(dt, false), fmt_local_time(dt, false))
                     }
                 })
                 .unwrap_or_default();
@@ -264,9 +300,9 @@ pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
                 .expires_at
                 .map(|dt| {
                     if ko {
-                        format!("{} 후 만료 ({})", fmt_countdown(dt, true), fmt_local_time(dt))
+                        format!("{} 후 만료 ({})", fmt_countdown(dt, true), fmt_local_time(dt, true))
                     } else {
-                        format!("expires in {} ({})", fmt_countdown(dt, false), fmt_local_time(dt))
+                        format!("expires in {} ({})", fmt_countdown(dt, false), fmt_local_time(dt, false))
                     }
                 })
                 .unwrap_or_else(|| if ko { "만료 없음".into() } else { "no expiry".into() });
@@ -287,9 +323,9 @@ pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
                 format!("D-{:.0}", ev.days_from_now.ceil())
             };
             let when = if ev.kind == "renewal" {
-                ev.at.format("%Y-%m-%d").to_string()
+                fmt_local_date(ev.at, ko)
             } else {
-                fmt_local_time(ev.at)
+                fmt_local_time(ev.at, ko)
             };
             out.push_str(&format!(
                 "• [{d_str}] {} — {} ({when}) · {}\n",
