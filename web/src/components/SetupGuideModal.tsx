@@ -324,10 +324,12 @@ export function SetupGuideModal({
     try {
       const d = new Date(iso);
       return d.toLocaleString(ko ? 'ko-KR' : 'en-US', {
-        month: 'short',
+        month: ko ? 'numeric' : 'short',
         day: 'numeric',
+        weekday: 'short',
         hour: '2-digit',
         minute: '2-digit',
+        hour12: false,
       });
     } catch {
       return iso;

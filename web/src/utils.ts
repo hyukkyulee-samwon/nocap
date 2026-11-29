@@ -48,6 +48,7 @@ export function formatShortDate(
   const opts: Intl.DateTimeFormatOptions = {
     month: lang === 'ko' ? 'numeric' : 'short',
     day: 'numeric',
+    weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
@@ -65,6 +66,7 @@ export function formatCalendarDate(iso: string | null | undefined, lang: Lang = 
   return local.toLocaleDateString(lang === 'ko' ? 'ko-KR' : 'en-US', {
     month: lang === 'ko' ? 'numeric' : 'short',
     day: 'numeric',
+    weekday: 'short',
   });
 }
 
