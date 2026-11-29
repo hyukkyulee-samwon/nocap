@@ -146,6 +146,17 @@ impl Store {
         Self::persist_locked(&self.path, &guard).await?;
         Ok(normalized)
     }
+
+    pub async fn set_sync_interval_mins(&self, mins: u32) -> Result<u32, String> {
+        let normalized = match mins {
+            5 | 10 | 15 | 30 => mins,
+            _ => 10,
+        };
+        let mut guard = self.data.write().await;
+        guard.sync_interval_mins = normalized;
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(normalized)
+    }
 }
 
 /// Track server-side cross-device weekly quota consumption by recording positive `used_percent`
@@ -185,26 +196,33 @@ pub fn record_account_usage_delta(
             provider: account.provider,
             last_weekly_used_pct: None,
             last_weekly_resets_at: None,
+            seed_used_pct: 0.0,
+            seed_window_resets_at: None,
             daily_deltas: Vec::new(),
         });
     entry.provider = account.provider;
 
-    let delta = match entry.last_weekly_used_pct {
-        None => curr_used,
+    let mut delta = 0.0f64;
+    match entry.last_weekly_used_pct {
+        None => {
+            // First observation: store current week's already-burned % in the initial seed
+            // (reconciled against the current 7-day window's local logs instead of 30d total)
+            entry.seed_used_pct = (curr_used * 100.0).round() / 100.0;
+            entry.seed_window_resets_at = win.resets_at;
+        }
         Some(prev_used) => {
             let reset_rolled_over = match (entry.last_weekly_resets_at, win.resets_at) {
                 (Some(prev_r), Some(curr_r)) => (curr_r - prev_r).num_minutes().abs() > 120,
                 _ => false,
             };
             if reset_rolled_over || curr_used + 5.0 < prev_used {
-                curr_used
+                // Weekly quota reset occurred -> count any new usage burned since reset
+                delta = curr_used;
             } else if curr_used > prev_used + 0.05 {
-                curr_used - prev_used
-            } else {
-                0.0
+                delta = curr_used - prev_used;
             }
         }
-    };
+    }
 
     entry.last_weekly_used_pct = Some(curr_used);
     if win.resets_at.is_some() {
@@ -274,11 +292,10 @@ mod tests {
         record_account_usage_delta(&mut ledgers, &make_acc(35.0, r1), now);
         record_account_usage_delta(&mut ledgers, &make_acc(8.0, r2), now);
 
-        let total_pct: f64 = ledgers["test-claude"]
-            .daily_deltas
-            .iter()
-            .map(|d| d.used_pct_delta)
-            .sum();
-        assert!((total_pct - 43.0).abs() < 0.01);
+        let ledger = &ledgers["test-claude"];
+        assert!((ledger.seed_used_pct - 20.0).abs() < 0.01);
+        let inc_pct: f64 = ledger.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
+        assert!((inc_pct - 23.0).abs() < 0.01);
+        assert!(((ledger.seed_used_pct + inc_pct) - 43.0).abs() < 0.01);
     }
 }

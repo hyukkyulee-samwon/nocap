@@ -202,8 +202,13 @@ export const api = {
     ),
   getAnalytics: () => request<UsageAnalytics>('/api/analytics'),
   setMenuBarMode: (menu_bar_mode: MenuBarMode) =>
-    request<{ ok: boolean; menu_bar_mode: MenuBarMode }>('/api/prefs', {
+    request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number }>('/api/prefs', {
       method: 'PATCH',
       body: JSON.stringify({ menu_bar_mode }),
+    }),
+  setSyncIntervalMins: (sync_interval_mins: number) =>
+    request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number }>('/api/prefs', {
+      method: 'PATCH',
+      body: JSON.stringify({ sync_interval_mins }),
     }),
 };
