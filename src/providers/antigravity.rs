@@ -310,7 +310,7 @@ async fn refresh_google_token(client: &Client, account: &mut AccountRecord) -> R
         ])
         .send()
         .await
-        .map_err(|e| format!("Google 토큰 갱신 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Google 토큰 갱신", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Google 토큰 갱신 거부 (HTTP {})", resp.status()));
@@ -338,7 +338,7 @@ async fn fetch_via_google_api(
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
-        .map_err(|e| format!("Google userinfo 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Antigravity(Google)", &e))?;
     if !u_resp.status().is_success() {
         return Err(format!("Google userinfo HTTP {}", u_resp.status()));
     }

@@ -285,7 +285,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         }))
         .send()
         .await
-        .map_err(|e| format!("Claude 토큰 갱신 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Claude 토큰 갱신", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Claude 토큰 갱신 거부 (HTTP {})", resp.status()));
@@ -314,7 +314,7 @@ async fn fetch_usage(client: &Client, token: &str) -> Result<Value, String> {
         .header("User-Agent", USER_AGENT)
         .send()
         .await
-        .map_err(|e| format!("Claude 사용량 요청 실패: {e}"))?;
+        .map_err(|e| super::format_network_error("Claude", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Claude API HTTP {}", resp.status()));

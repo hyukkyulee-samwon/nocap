@@ -22,6 +22,7 @@ import {
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type { NotificationSettings, SetupStatus, UpdateStatus } from '../types';
+import { formatUserFriendlyError } from '../utils';
 import { LogoMark } from './Logo';
 
 export type SettingsTab = 'general' | 'notifications' | 'setup';
@@ -564,11 +565,18 @@ export function SetupGuideModal({
                   </p>
                 )}
 
-                {updateStatus?.last_error && (
-                  <p className="mt-2 text-[11px]" style={{ color: 'var(--danger-ink)' }}>
-                    {updateStatus.last_error}
-                  </p>
-                )}
+                {updateStatus?.last_error && (() => {
+                  const fe = formatUserFriendlyError(updateStatus.last_error, lang);
+                  return (
+                    <p
+                      className="mt-2 text-[11px]"
+                      style={{ color: 'var(--danger-ink)' }}
+                      title={updateStatus.last_error}
+                    >
+                      {fe.hint ? `${fe.title} — ${fe.hint}` : fe.title}
+                    </p>
+                  );
+                })()}
 
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {updateStatus?.update_available && updateStatus.can_self_update && (

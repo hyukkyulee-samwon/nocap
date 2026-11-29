@@ -145,3 +145,87 @@ export function quotaFillColor(remaining: number | null): string {
   if (remaining <= 35) return '#d97706';
   return '#16a34a';
 }
+
+export interface FriendlyError {
+  title: string;
+  hint?: string;
+  isNetwork: boolean;
+}
+
+/**
+ * Translates raw Rust/reqwest/HTTP errors (including cached store.json errors) into
+ * clear, user-friendly messages in Korean or English.
+ */
+export function formatUserFriendlyError(raw: string, lang: Lang): FriendlyError {
+  const ko = lang === 'ko';
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    raw.includes('응답 시간이 초과')
+  ) {
+    return {
+      isNetwork: true,
+      title: ko ? '서버 응답 시간이 초과되었습니다' : 'Connection timed out',
+      hint: ko
+        ? '인터넷 연결이나 VPN 상태를 확인한 뒤 다시 시도해 주세요.'
+        : 'Check your internet connection or VPN and try again.',
+    };
+  }
+
+  if (
+    lower.includes('error sending request') ||
+    lower.includes('dns error') ||
+    lower.includes('failed to lookup address') ||
+    lower.includes('connection refused') ||
+    lower.includes('connection reset') ||
+    lower.includes('network is unreachable') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    raw.includes('서버에 연결할 수 없습니다')
+  ) {
+    return {
+      isNetwork: true,
+      title: ko ? '인터넷 연결을 확인해 주세요' : 'Check your internet connection',
+      hint: ko
+        ? '서버에 연결하지 못했습니다. Wi-Fi · 네트워크 · VPN 상태를 확인한 뒤 다시 시도해 주세요.'
+        : 'Could not reach the server. Check your Wi-Fi, network, or VPN and retry.',
+    };
+  }
+
+  if (lower.includes('http 401') || lower.includes('401 unauthorized') || raw.includes('재로그인')) {
+    return {
+      isNetwork: false,
+      title: ko ? '로그인 인증이 만료되었습니다' : 'Sign-in session expired',
+      hint: ko
+        ? '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.'
+        : 'Sign in again in the app, then run Discover Local or reconnect the account.',
+    };
+  }
+
+  if (lower.includes('http 429') || lower.includes('too many requests')) {
+    return {
+      isNetwork: false,
+      title: ko ? '요청 한도를 잠시 초과했습니다 (429)' : 'Rate limited (429)',
+      hint: ko
+        ? '잠시 후 다시 새로고침해 주세요.'
+        : 'Too many requests — please retry in a moment.',
+    };
+  }
+
+  if (/http 50[0-9]|http 52[0-9]/i.test(raw)) {
+    return {
+      isNetwork: false,
+      title: ko ? '서비스 서버 일시 장애' : 'Upstream server temporarily unavailable',
+      hint: ko
+        ? '상대방 서버가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요.'
+        : 'The provider returned a temporary server error. Please retry shortly.',
+    };
+  }
+
+  return {
+    isNetwork: false,
+    title: raw,
+  };
+}
