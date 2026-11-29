@@ -563,13 +563,13 @@ struct MenuBarPopoverView: View {
                                     }
                                     Spacer()
                                     if acc.provider == "codex" && acc.is_active_local != true && acc.has_credentials == true {
-                                        Button("Switch") {
+                                        Button("CLI Switch") {
                                             store.activateCodexAccount(id: acc.id)
                                         }
                                         .font(.system(size: 9.5, weight: .semibold))
                                         .buttonStyle(.bordered)
                                         .controlSize(.mini)
-                                        .help("Switch active ~/.codex/auth.json to this account")
+                                        .help("Switch ~/.codex/auth.json for Codex CLI (restart Codex App to reload; separate from ChatGPT.app login)")
                                     }
                                     VStack(alignment: .trailing, spacing: 1) {
                                         Text(pct != nil ? "\(Int(pct!.rounded()))%" : "—")

@@ -1088,8 +1088,25 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let news_snap = state.news.read().await.clone();
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
     let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
+    let mut provider_subs: HashMap<ProviderKind, f64> = HashMap::new();
+    for acc in &dash.accounts {
+        if !acc.enabled {
+            continue;
+        }
+        let acc_usd = if let Some(cost) = acc.billing.monthly_cost {
+            match acc.billing.currency.as_deref().unwrap_or("USD") {
+                "KRW" | "₩" => cost / 1400.0,
+                _ => cost,
+            }
+        } else {
+            acc.token_estimate.effective_monthly_usd
+        };
+        if acc_usd > 0.0 {
+            *provider_subs.entry(acc.provider).or_insert(0.0) += acc_usd;
+        }
+    }
     let data = tokio::task::spawn_blocking(move || {
-        analytics::compute_usage_analytics(&persisted, monthly_usd)
+        analytics::compute_usage_analytics(&persisted, monthly_usd, &provider_subs)
     })
     .await
     .unwrap_or_else(|_| analytics::UsageAnalytics {
