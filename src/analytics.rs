@@ -448,45 +448,133 @@ pub fn compute_usage_analytics(
             p_entry.1 += delta_usd;
         }
 
-        // 3. Scan Antigravity transcripts for session counts + estimated tokens from text length (4 chars ≈ 1 tok)
+        // 3. Scan Antigravity transcripts and sum REAL per-step input/cache_read/cache_write/output tokens
         let agy_root = home.join(".gemini/antigravity/brain");
         if let Ok(entries) = fs::read_dir(&agy_root) {
             let now_sys = std::time::SystemTime::now();
-            for entry in entries.flatten().take(120) {
+            let mut agy_files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+            for entry in entries.flatten() {
                 let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
                 let Ok(meta) = fs::metadata(&transcript) else {
                     continue;
                 };
-                if let Ok(mtime) = meta.modified() {
-                    if let Ok(age) = now_sys.duration_since(mtime) {
-                        if age.as_secs() > cutoff_secs {
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                if let Ok(age) = now_sys.duration_since(mtime) {
+                    if age.as_secs() > cutoff_secs {
+                        continue;
+                    }
+                }
+                agy_files.push((transcript, mtime, meta.len()));
+            }
+            // Scan newest sessions first (up to 300) so recent heavy sessions are never skipped
+            agy_files.sort_by(|a, b| b.1.cmp(&a.1));
+
+            for (transcript, _mtime, file_len) in agy_files.into_iter().take(300) {
+                let Ok(file) = File::open(&transcript) else {
+                    continue;
+                };
+                let reader = BufReader::new(file);
+                let mut sess_tokens: u64 = 0;
+                let mut sess_usd: f64 = 0.0;
+                let mut saw_real_tokens = false;
+
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.contains("_tokens") {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let input = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_read = v
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write = v
+                        .get("cache_write_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let total = input + cache_read + cache_write + output;
+                    if total == 0 {
+                        continue;
+                    }
+
+                    let ts_utc = v
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|t| t.with_timezone(&Utc));
+                    if let Some(t) = ts_utc {
+                        if t < cutoff_30d {
                             continue;
                         }
                     }
-                }
-                // Conservative estimate from transcript size (prompt + tool context ≈ bytes/3)
-                let est_tokens = (meta.len() / 3).max(500);
-                let model_name = "gemini-3-pro".to_owned();
-                let usd = estimate_cost_usd(
-                    ProviderKind::Antigravity,
-                    &model_name,
-                    (est_tokens * 8) / 10,
-                    (est_tokens * 2) / 10,
-                    0,
-                    0,
-                );
-                let p_entry = provider_totals
-                    .entry(ProviderKind::Antigravity)
-                    .or_insert((0, 0.0, 0));
-                p_entry.0 = p_entry.0.saturating_add(est_tokens);
-                p_entry.1 += usd;
-                p_entry.2 += 1;
 
-                let m_entry = model_totals
-                    .entry((model_name, ProviderKind::Antigravity))
-                    .or_insert((0, 0.0));
-                m_entry.0 = m_entry.0.saturating_add(est_tokens);
-                m_entry.1 += usd;
+                    saw_real_tokens = true;
+                    let model_name = clean_model_name(
+                        v.get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("gemini-3-pro"),
+                    );
+                    let usd = estimate_cost_usd(
+                        ProviderKind::Antigravity,
+                        &model_name,
+                        input,
+                        output,
+                        cache_read,
+                        cache_write,
+                    );
+
+                    sess_tokens = sess_tokens.saturating_add(total);
+                    sess_usd += usd;
+
+                    let m_entry = model_totals
+                        .entry((model_name, ProviderKind::Antigravity))
+                        .or_insert((0, 0.0));
+                    m_entry.0 = m_entry.0.saturating_add(total);
+                    m_entry.1 += usd;
+
+                    let day_key = ts_utc
+                        .unwrap_or(now)
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let d_entry = daily_totals.entry(day_key).or_insert((0, 0.0));
+                    d_entry.0 = d_entry.0.saturating_add(total);
+                    d_entry.1 += usd;
+                }
+
+                // Fallback only if an older transcript had zero explicit token telemetry
+                if !saw_real_tokens && file_len > 0 {
+                    let est_tokens = (file_len / 3).max(500);
+                    let model_name = "gemini-3-pro".to_owned();
+                    let usd = estimate_cost_usd(
+                        ProviderKind::Antigravity,
+                        &model_name,
+                        (est_tokens * 8) / 10,
+                        (est_tokens * 2) / 10,
+                        0,
+                        0,
+                    );
+                    sess_tokens = est_tokens;
+                    sess_usd = usd;
+                    let m_entry = model_totals
+                        .entry((model_name, ProviderKind::Antigravity))
+                        .or_insert((0, 0.0));
+                    m_entry.0 = m_entry.0.saturating_add(est_tokens);
+                    m_entry.1 += usd;
+                }
+
+                if sess_tokens > 0 {
+                    let p_entry = provider_totals
+                        .entry(ProviderKind::Antigravity)
+                        .or_insert((0, 0.0, 0));
+                    p_entry.0 = p_entry.0.saturating_add(sess_tokens);
+                    p_entry.1 += sess_usd;
+                    p_entry.2 += 1;
+                }
             }
         }
     }
