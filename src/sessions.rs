@@ -416,7 +416,14 @@ fn detect_is_live(
                 if status.eq_ignore_ascii_case("RUNNING") || status.eq_ignore_ascii_case("PENDING") {
                     return ev_age <= 180 && mtime_age_secs <= 120;
                 }
-                if matches!(kind, "USER_INPUT" | "GENERIC") {
+                if kind == "USER_INPUT" {
+                    // A bare USER_INPUT with no subsequent PLANNER_RESPONSE/GENERIC is only live
+                    // briefly while waiting for the model to start; if the user clicks Undo or
+                    // cancels, Antigravity leaves USER_INPUT in append-only transcript.jsonl, so
+                    // drop Live quickly instead of lingering for 2+ minutes.
+                    return ev_age <= 20 && mtime_age_secs <= 20;
+                }
+                if kind == "GENERIC" {
                     return ev_age <= 150 && mtime_age_secs <= 120;
                 }
                 if kind == "PLANNER_RESPONSE" {
@@ -1007,56 +1014,41 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
     map
 }
 
-fn is_claude_active_child_cmd(cmd: &str) -> bool {
-    // Claude Code's Bash tool & background tasks run inside a shell wrapper sourcing
-    // `~/.claude/shell-snapshots/snapshot-*.sh` and writing `pwd -P >| /tmp/claude-*-cwd`.
-    // Persistent MCP servers (e.g. `node /opt/homebrew/bin/rea mcp`) do NOT match this.
-    cmd.contains("/.claude/shell-snapshots/") || cmd.contains("/tmp/claude-")
+fn is_claude_runtime_status_live(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "busy" | "running" | "working" | "streaming" | "thinking"
+    )
 }
 
-fn eval_claude_runtime_live(
-    status: Option<&str>,
-    pid_alive: bool,
-    child_cmds: &[String],
-) -> bool {
-    if !pid_alive {
-        return false;
-    }
-    if let Some(st) = status.map(|s| s.trim().to_ascii_lowercase()) {
-        if !st.is_empty() && st != "idle" {
-            return true;
-        }
-    }
-    child_cmds.iter().any(|c| is_claude_active_child_cmd(c))
-}
-
-/// Detect live Claude Code sessions from `~/.claude/sessions/<pid>.json` + live process tree.
-/// Catches BOTH long foreground turns/thinking (`status != "idle"`) AND active background Bash
-/// tasks (`/.claude/shell-snapshots/` child still running after turn yield). Cached for 3s.
-fn load_claude_live_sessions() -> HashSet<String> {
-    static CACHE: OnceLock<Mutex<(std::time::Instant, HashSet<String>)>> = OnceLock::new();
+/// Read authoritative live session statuses from `~/.claude/sessions/<pid>.json` for alive PIDs.
+/// Claude Code itself maintains `"status": "busy"` while actively working on a turn and flips
+/// it to `"idle"` as soon as a turn finishes or when an old conversation is merely re-opened/viewed.
+/// Cached for 2s to keep polling instant.
+fn load_claude_session_statuses() -> HashMap<String, String> {
+    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, String>)>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| {
         Mutex::new((
             std::time::Instant::now() - std::time::Duration::from_secs(60),
-            HashSet::new(),
+            HashMap::new(),
         ))
     });
     if let Ok(g) = lock.lock() {
-        if g.0.elapsed() < std::time::Duration::from_secs(3) {
+        if g.0.elapsed() < std::time::Duration::from_secs(2) {
             return g.1.clone();
         }
     }
 
-    let mut live = HashSet::new();
+    let mut statuses: HashMap<String, String> = HashMap::new();
     let Some(home) = dirs::home_dir() else {
-        return live;
+        return statuses;
     };
     let sessions_dir = home.join(".claude/sessions");
     let Ok(entries) = fs::read_dir(&sessions_dir) else {
-        return live;
+        return statuses;
     };
 
-    let mut parsed_sessions: Vec<(u32, String, Option<String>)> = Vec::new();
+    let mut parsed_sessions: Vec<(u32, String, String)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1078,56 +1070,50 @@ fn load_claude_live_sessions() -> HashSet<String> {
         else {
             continue;
         };
-        let status = val
+        let Some(status) = val
             .get("status")
             .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        parsed_sessions.push((pid, sid.to_owned(), status));
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        parsed_sessions.push((pid, sid.to_owned(), status.to_owned()));
     }
 
     if !parsed_sessions.is_empty() {
         let mut alive_pids: HashSet<u32> = HashSet::new();
-        let mut children_by_ppid: HashMap<u32, Vec<String>> = HashMap::new();
-
         if let Ok(out) = std::process::Command::new("/bin/ps")
-            .args(["-eo", "pid=,ppid=,command="])
+            .args(["-eo", "pid="])
             .output()
         {
             if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim_start();
-                    let mut parts = trimmed.splitn(3, char::is_whitespace);
-                    let Some(pid_s) = parts.next() else { continue };
-                    let Ok(pid) = pid_s.trim().parse::<u32>() else { continue };
-                    let rest = parts.next().unwrap_or("").trim_start();
-                    let rest_all = match parts.next() {
-                        Some(tail) => format!("{rest} {tail}"),
-                        None => rest.to_owned(),
-                    };
-                    let mut ppid_and_cmd = rest_all.trim_start().splitn(2, char::is_whitespace);
-                    let Some(ppid_s) = ppid_and_cmd.next() else { continue };
-                    let Ok(ppid) = ppid_s.trim().parse::<u32>() else { continue };
-                    let cmd = ppid_and_cmd.next().unwrap_or("").trim();
-                    alive_pids.insert(pid);
-                    children_by_ppid.entry(ppid).or_default().push(cmd.to_owned());
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        alive_pids.insert(pid);
+                    }
                 }
             }
         }
 
         for (pid, sid, status) in parsed_sessions {
-            let pid_alive = alive_pids.contains(&pid);
-            let children = children_by_ppid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-            if eval_claude_runtime_live(status.as_deref(), pid_alive, children) {
-                live.insert(sid);
+            if !alive_pids.contains(&pid) {
+                continue;
+            }
+            // If multiple live PIDs reference the same session, a "busy" state takes precedence.
+            let replace = match statuses.get(&sid) {
+                None => true,
+                Some(prev) => !is_claude_runtime_status_live(prev) && is_claude_runtime_status_live(&status),
+            };
+            if replace {
+                statuses.insert(sid, status);
             }
         }
     }
 
     if let Ok(mut g) = lock.lock() {
-        *g = (std::time::Instant::now(), live.clone());
+        *g = (std::time::Instant::now(), statuses.clone());
     }
-    live
+    statuses
 }
 
 fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
@@ -1260,14 +1246,15 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             )
         })
         .unwrap_or((false, None));
-    let runtime_live = load_claude_live_sessions().contains(&id);
-    let is_live = detect_is_live(
-        ProviderKind::Claude,
-        path,
-        mtime,
-        updated_at,
-        active_run || runtime_live,
-    );
+    let is_live = if active_run {
+        true
+    } else if let Some(runtime_status) = load_claude_session_statuses().get(&id) {
+        // Authoritative runtime state from Claude Code (`~/.claude/sessions/<pid>.json`):
+        // "busy" -> Live; "idle" (finished or merely re-opened/viewed) -> NOT Live!
+        is_claude_runtime_status_live(runtime_status)
+    } else {
+        detect_is_live(ProviderKind::Claude, path, mtime, updated_at, false)
+    };
     let updated_at = if is_live {
         system_time_to_utc(mtime).max(updated_at)
     } else {
@@ -2308,16 +2295,32 @@ mod tests {
     }
 
     #[test]
-    fn claude_runtime_child_shell_marks_live_without_mcp_false_positive() {
-        let mcp_only = vec!["node /opt/homebrew/bin/rea mcp".to_owned()];
-        assert!(!eval_claude_runtime_live(Some("idle"), true, &mcp_only));
-        assert!(eval_claude_runtime_live(Some("busy"), true, &mcp_only));
-        assert!(!eval_claude_runtime_live(Some("busy"), false, &mcp_only));
+    fn claude_runtime_status_is_strictly_busy_only() {
+        assert!(is_claude_runtime_status_live("busy"));
+        assert!(is_claude_runtime_status_live("running"));
+        assert!(!is_claude_runtime_status_live("idle"));
+        assert!(!is_claude_runtime_status_live("ready"));
+        assert!(!is_claude_runtime_status_live(""));
+    }
 
-        let with_bg_bash = vec![
-            "node /opt/homebrew/bin/rea mcp".to_owned(),
-            "/bin/zsh -c source /Users/lee/.claude/shell-snapshots/snapshot-zsh-123.sh && eval 'ssh pve01'".to_owned(),
-        ];
-        assert!(eval_claude_runtime_live(Some("idle"), true, &with_bg_bash));
+    #[test]
+    fn antigravity_undone_stale_user_input_is_not_live() {
+        let now = Utc::now();
+        let old_input = now - chrono::Duration::seconds(35);
+        let tmp = std::env::temp_dir().join("nocap_test_agy_undo.jsonl");
+        let content = format!(
+            "{{\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{}\",\"content\":\"undone prompt\"}}\n",
+            old_input.to_rfc3339(),
+        );
+        std::fs::write(&tmp, content).unwrap();
+        let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert!(!detect_is_live(
+            ProviderKind::Antigravity,
+            &tmp,
+            mtime,
+            old_input,
+            false
+        ));
+        let _ = std::fs::remove_file(&tmp);
     }
 }
