@@ -41,6 +41,7 @@ struct AppState {
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
+    web_dist: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -123,6 +124,10 @@ async fn main() {
 
     tracing::info!("Vault path: {}", store.store_path().display());
 
+    // Resolve static UI directory as an absolute path before constructing AppState
+    // so replacing the .app bundle on disk never breaks relative cwd resolution.
+    let web_dist = resolve_web_dist();
+
     // Bind port 4747 IMMEDIATELY (0ms) so cold reboots / slow Wi-Fi never block the UI or menu bar!
     let state = Arc::new(AppState {
         store,
@@ -132,6 +137,7 @@ async fn main() {
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
+        web_dist: web_dist.clone(),
     });
 
     // Background auto-update check (15s after boot, then every 6 hours)
@@ -244,18 +250,20 @@ async fn main() {
         .route("/update/apply", post(post_update_apply))
         .route("/update/prefs", patch(patch_update_prefs));
 
-    let web_dist = resolve_web_dist();
     let mut app = Router::new()
         .nest("/api", api)
         .layer(cors)
         .with_state(state);
 
     if let Some(dist) = web_dist {
+        tracing::info!("Serving web UI from {}", dist.display());
         let serve = ServeDir::new(&dist)
             .not_found_service(ServeFile::new(dist.join("index.html")));
         app = app
             .fallback_service(serve)
             .layer(axum::middleware::from_fn(no_cache_html_middleware));
+    } else {
+        tracing::warn!("web/dist directory not found; serving API only");
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 4747));
@@ -282,25 +290,33 @@ async fn no_cache_html_middleware(
 }
 
 fn resolve_web_dist() -> Option<PathBuf> {
-    let cwd_dist = PathBuf::from("web/dist");
-    if cwd_dist.is_dir() {
-        return Some(cwd_dist);
-    }
+    // Always return an ABSOLUTE path so that if nocap.app is replaced in-place during an upgrade,
+    // ServeDir resolves from `/` on disk instead of hitting ENOENT on an unlinked cwd vnode.
     if let Ok(exe) = std::env::current_exe() {
-        // Inside nocap.app/Contents/Resources/nocap-server -> Contents/Resources/web/dist
         if let Some(parent) = exe.parent() {
+            // Inside nocap.app/Contents/Resources/nocap-server -> Contents/Resources/web/dist
             let sibling = parent.join("web/dist");
-            if sibling.is_dir() {
+            if sibling.join("index.html").is_file() {
                 return Some(sibling);
             }
             // Inside target/release/nocap -> repo/web/dist
             if let Some(root) = parent.parent().and_then(|p| p.parent()) {
                 let repo_dist = root.join("web/dist");
-                if repo_dist.is_dir() {
+                if repo_dist.join("index.html").is_file() {
                     return Some(repo_dist);
                 }
             }
         }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_dist = cwd.join("web/dist");
+        if cwd_dist.join("index.html").is_file() {
+            return Some(cwd_dist);
+        }
+    }
+    let app_dist = PathBuf::from("/Applications/nocap.app/Contents/Resources/web/dist");
+    if app_dist.join("index.html").is_file() {
+        return Some(app_dist);
     }
     None
 }
@@ -316,12 +332,18 @@ async fn refresh_all_accounts(state: &AppState) {
     }
 }
 
-async fn health() -> impl IntoResponse {
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let ui_ok = state
+        .web_dist
+        .as_ref()
+        .is_some_and(|d| d.join("index.html").is_file());
     Json(serde_json::json!({
         "ok": true,
+        "ui_ok": ui_ok,
         "app": "nocap",
         "version": updater::CURRENT_VERSION,
         "commit": updater::CURRENT_COMMIT,
+        "pid": std::process::id(),
     }))
 }
 

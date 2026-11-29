@@ -659,7 +659,9 @@ struct MenuBarPopoverView: View {
 
 final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var retryCount = 0
+    private var healAttempts = 0
     var onSyncRequested: (() -> Void)?
+    var onBackendBroken: ((@escaping () -> Void) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "nocapSync" {
@@ -696,8 +698,39 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         decisionHandler(.allow)
     }
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           let host = http.url?.host,
+           (host == "127.0.0.1" || host == "localhost"),
+           http.statusCode >= 400,
+           healAttempts < 3 {
+            healAttempts += 1
+            decisionHandler(.cancel)
+            if let heal = onBackendBroken {
+                heal {
+                    DispatchQueue.main.async {
+                        if let url = URL(string: "http://127.0.0.1:4747") {
+                            let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                            webView.load(req)
+                        }
+                    }
+                }
+            } else {
+                scheduleRetry(webView)
+            }
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         retryCount = 0
+        healAttempts = 0
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -713,7 +746,8 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         retryCount += 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if let url = URL(string: "http://127.0.0.1:4747") {
-                webView.load(URLRequest(url: url))
+                let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                webView.load(req)
             }
         }
     }
@@ -733,6 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchInBackground = CommandLine.arguments.contains("--background")
+        terminateDuplicateInstances()
         setupMainMenu()
         ensureBackendRunning()
         setupStatusBar()
@@ -925,6 +960,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         webDelegate.onSyncRequested = { [weak self] in
             self?.store.refresh(forceBackend: false)
         }
+        webDelegate.onBackendBroken = { [weak self] done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self?.ensureBackendRunning(forceRestart: true)
+                done()
+            }
+        }
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = webDelegate
         wv.uiDelegate = webDelegate
@@ -956,24 +997,125 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    private func isBackendHealthy(timeout: TimeInterval = 0.6) -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:4747/api/health") else { return false }
+    private var bundleVersion: String? {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    }
+
+    private func terminateDuplicateInstances() {
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let bundleId = Bundle.main.bundleIdentifier ?? "local.nocap.app"
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            .filter { $0.processIdentifier != myPid }
+        for app in others {
+            app.terminate()
+        }
+        if !others.isEmpty {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
+    private enum BackendHealth {
+        case ready
+        case stale
+        case down
+    }
+
+    private func probeBackendHealth(timeout: TimeInterval = 0.6) -> BackendHealth {
+        guard let healthURL = URL(string: "http://127.0.0.1:4747/api/health"),
+              let rootURL = URL(string: "http://127.0.0.1:4747/") else {
+            return .down
+        }
+
         let sem = DispatchSemaphore(value: 0)
-        var alive = false
-        var req = URLRequest(url: url)
+        var healthStatus = 0
+        var healthData: Data?
+        var req = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.timeoutInterval = timeout
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                alive = true
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse {
+                healthStatus = http.statusCode
             }
+            healthData = data
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + timeout + 0.2)
-        return alive
+
+        guard healthStatus == 200 else {
+            return healthStatus == 0 ? .down : .stale
+        }
+
+        if let data = healthData,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let uiOk = obj["ui_ok"] as? Bool, !uiOk {
+                return .stale
+            }
+            if let expected = bundleVersion,
+               let running = obj["version"] as? String,
+               !expected.isEmpty,
+               running != expected {
+                return .stale
+            }
+        }
+
+        // Also verify GET / actually serves the UI HTML (not a 404 from an orphaned .app.bak cwd)
+        let rootSem = DispatchSemaphore(value: 0)
+        var rootOk = false
+        var rootReq = URLRequest(url: rootURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        rootReq.timeoutInterval = timeout
+        URLSession.shared.dataTask(with: rootReq) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let bytes = data,
+               bytes.count > 50 {
+                rootOk = true
+            }
+            rootSem.signal()
+        }.resume()
+        _ = rootSem.wait(timeout: .now() + timeout + 0.2)
+
+        return rootOk ? .ready : .stale
     }
 
-    private func ensureBackendRunning() {
-        if isBackendHealthy(timeout: 0.5) { return }
+    private func stopStaleBackends() {
+        if let proc = backendProcess, proc.isRunning {
+            proc.terminate()
+        }
+        backendProcess = nil
+
+        let killer = Process()
+        killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        killer.arguments = ["-f", "nocap-server"]
+        try? killer.run()
+        killer.waitUntilExit()
+
+        for _ in 0..<15 {
+            if probeBackendHealth(timeout: 0.15) == .down {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        let forceKiller = Process()
+        forceKiller.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        forceKiller.arguments = ["-9", "-f", "nocap-server"]
+        try? forceKiller.run()
+        forceKiller.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+
+    private func ensureBackendRunning(forceRestart: Bool = false) {
+        if !forceRestart {
+            switch probeBackendHealth(timeout: 0.5) {
+            case .ready:
+                return
+            case .stale:
+                stopStaleBackends()
+            case .down:
+                break
+            }
+        } else {
+            stopStaleBackends()
+        }
 
         guard let resDir = Bundle.main.resourceURL else { return }
         let bin = resDir.appendingPathComponent("nocap-server")
@@ -990,9 +1132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? proc.run()
         backendProcess = proc
 
-        // Wait briefly for 127.0.0.1:4747 to bind (usually <50ms now) so WKWebView never hits Connection Refused
-        for _ in 0..<25 {
-            if isBackendHealthy(timeout: 0.2) {
+        // Wait briefly for 127.0.0.1:4747 to bind and serve / (usually <50ms) so WKWebView never hits 404/refused
+        for _ in 0..<30 {
+            if probeBackendHealth(timeout: 0.2) == .ready {
                 return
             }
             Thread.sleep(forTimeInterval: 0.1)
