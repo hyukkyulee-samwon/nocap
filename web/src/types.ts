@@ -213,6 +213,9 @@ export interface ProviderSpendRow {
   provider_name: string;
   tokens: number;
   api_usd: number;
+  monthly_subscription_usd: number;
+  roi_multiplier: number | null;
+  net_savings_usd: number;
   sessions: number;
 }
 

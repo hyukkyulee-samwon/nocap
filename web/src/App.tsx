@@ -216,8 +216,8 @@ export default function App() {
   const handleActivateCodex = async (acc: PublicAccount) => {
     const msg =
       lang === 'ko'
-        ? `로컬 Codex 활성 계정(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n(기존 파일은 자동으로 백업되며 세션 기록은 유지됩니다)`
-        : `Switch active local Codex account (~/.codex/auth.json) to "${acc.label}"?\n(Current file is auto-backed up and session history is preserved.)`;
+        ? `Codex CLI 인증 파일(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n• Codex CLI / IDE 확장은 즉시 적용됩니다.\n• Codex 앱은 재시작 후 반영됩니다 (일반 ChatGPT 앱 로그인과는 별개).`
+        : `Switch Codex CLI auth (~/.codex/auth.json) to "${acc.label}"?\n• Applies immediately to Codex CLI / IDE extensions.\n• Restart Codex App to reload (separate from ChatGPT.app login).`;
     if (!window.confirm(msg)) return;
     setActivatingId(acc.id);
     try {
@@ -225,8 +225,8 @@ export default function App() {
       setData(res.dashboard);
       showToast(
         lang === 'ko'
-          ? `Codex 활성 계정이 "${res.activated_label}"으로 전환되었습니다.`
-          : `Active Codex account switched to "${res.activated_label}".`,
+          ? `Codex CLI 계정이 "${res.activated_label}"으로 전환되었습니다 (~/.codex/auth.json · Codex 앱은 재시작 시 반영).`
+          : `Codex CLI switched to "${res.activated_label}" (~/.codex/auth.json · restart Codex App to reload).`,
       );
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Switch failed');

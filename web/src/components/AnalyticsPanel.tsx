@@ -13,7 +13,7 @@ interface Props {
 export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
   const ko = lang === 'ko';
   const [expanded, setExpanded] = useState(true);
-  const [tab, setTab] = useState<'projects' | 'models' | 'providers'>('projects');
+  const [tab, setTab] = useState<'providers' | 'projects' | 'models'>('providers');
 
   if (!analytics || analytics.total_tokens_30d === 0) return null;
 
@@ -48,9 +48,42 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                   }
                 >
                   <TrendingUp className="h-3 w-3" />
-                  {analytics.roi_multiplier.toFixed(1)}× ROI
+                  {ko ? '통합 ' : 'Total '}
+                  {analytics.roi_multiplier.toFixed(1)}×
                 </span>
               )}
+              {analytics.by_provider.map((p) => {
+                if (p.roi_multiplier === null) return null;
+                const meta = providerMeta(p.provider);
+                const shortName =
+                  p.provider === 'codex'
+                    ? 'Codex'
+                    : p.provider === 'claude'
+                      ? 'Claude'
+                      : 'Antigravity';
+                return (
+                  <span
+                    key={`hdr-roi-${p.provider}`}
+                    title={
+                      ko
+                        ? `${p.provider_name}: API 환산 ~$${Math.round(p.api_usd).toLocaleString()} / 월 $${Math.round(p.monthly_subscription_usd).toLocaleString()}`
+                        : `${p.provider_name}: ~$${Math.round(p.api_usd).toLocaleString()} API value vs $${Math.round(p.monthly_subscription_usd).toLocaleString()}/mo`
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[10.5px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border)',
+                      color: p.roi_multiplier >= 1 ? 'var(--ink)' : 'var(--ink-muted)',
+                    }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: meta.dotColor }}
+                    />
+                    {shortName} {p.roi_multiplier.toFixed(1)}×
+                  </span>
+                );
+              })}
             </div>
             <p className="mt-1 text-xs" style={{ color: 'var(--ink-secondary)' }}>
               {ko ? (
@@ -157,9 +190,9 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
               >
                 {(
                   [
+                    { id: 'providers', label: ko ? '서비스별 ROI' : 'By Service ROI' },
                     { id: 'projects', label: ko ? '프로젝트별' : 'By Project' },
                     { id: 'models', label: ko ? '모델별' : 'By Model' },
-                    { id: 'providers', label: ko ? '서비스별' : 'By Provider' },
                   ] as const
                 ).map((item) => (
                   <button
@@ -207,6 +240,16 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                           <span className="truncate font-semibold">
                             {privacy ? `project-${idx + 1}` : p.project}
                           </span>
+                          <span
+                            className="shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium"
+                            style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-muted)' }}
+                          >
+                            {p.provider === 'codex'
+                              ? 'Codex'
+                              : p.provider === 'claude'
+                                ? 'Claude'
+                                : 'Antigravity'}
+                          </span>
                         </div>
                         <span className="shrink-0 font-mono-num text-[11px] font-bold">
                           ~${p.api_usd >= 10 ? Math.round(p.api_usd).toLocaleString() : p.api_usd.toFixed(1)}
@@ -223,7 +266,8 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                           />
                         </div>
                         <span className="shrink-0 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                          {formatTokens(p.tokens)} · {p.sessions}s
+                          {formatTokens(p.tokens)} · {p.sessions}
+                          {ko ? '세션' : ' sess'}
                         </span>
                       </div>
                     </div>
@@ -274,10 +318,11 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                 analytics.by_provider.map((p) => {
                   const meta = providerMeta(p.provider);
                   const pct = Math.max(4, Math.round((p.api_usd / maxProvUsd) * 100));
+                  const provPositive = p.net_savings_usd >= 0;
                   return (
                     <div
                       key={p.provider}
-                      className="rounded-xl border px-3 py-2"
+                      className="rounded-xl border px-3 py-2.5"
                       style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
@@ -287,9 +332,27 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                             style={{ backgroundColor: meta.dotColor }}
                           />
                           <span className="font-semibold">{p.provider_name}</span>
+                          {p.roi_multiplier !== null && (
+                            <span
+                              className="rounded-full px-1.5 py-0.2 font-mono-num text-[10px] font-bold"
+                              style={
+                                provPositive
+                                  ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+                                  : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
+                              }
+                            >
+                              {p.roi_multiplier.toFixed(1)}× ROI
+                            </span>
+                          )}
                         </div>
                         <span className="shrink-0 font-mono-num text-[11px] font-bold">
                           ~${p.api_usd >= 10 ? Math.round(p.api_usd).toLocaleString() : p.api_usd.toFixed(1)}
+                          {p.monthly_subscription_usd > 0 && (
+                            <span className="font-normal" style={{ color: 'var(--ink-muted)' }}>
+                              {' '}
+                              / ${Math.round(p.monthly_subscription_usd).toLocaleString()}
+                            </span>
+                          )}
                         </span>
                       </div>
                       <div className="mt-1.5 flex items-center gap-2">
@@ -303,7 +366,18 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                           />
                         </div>
                         <span className="shrink-0 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                          {formatTokens(p.tokens)} · {p.sessions} {ko ? '세션' : 'sessions'}
+                          {formatTokens(p.tokens)} · {p.sessions}
+                          {ko ? '세션' : ' sess'}
+                          {p.monthly_subscription_usd > 0 && (
+                            <span
+                              className="ml-1.5 font-semibold"
+                              style={{ color: provPositive ? 'var(--ok-ink)' : 'var(--warn-ink)' }}
+                            >
+                              {provPositive
+                                ? `+$${Math.round(p.net_savings_usd).toLocaleString()}`
+                                : `-$${Math.round(Math.abs(p.net_savings_usd)).toLocaleString()}`}
+                            </span>
+                          )}
                         </span>
                       </div>
                     </div>

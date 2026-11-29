@@ -17,6 +17,9 @@ pub struct ProviderSpendRow {
     pub provider_name: String,
     pub tokens: u64,
     pub api_usd: f64,
+    pub monthly_subscription_usd: f64,
+    pub roi_multiplier: Option<f64>,
+    pub net_savings_usd: f64,
     pub sessions: usize,
 }
 
@@ -176,11 +179,21 @@ fn collect_recent_jsonl(root: &Path, max_depth: usize, cutoff_secs: u64, out: &m
     }
 }
 
-pub fn compute_usage_analytics(store: &PersistedStore, monthly_sub_usd: f64) -> UsageAnalytics {
-    static CACHE: OnceLock<Mutex<(Instant, f64, UsageAnalytics)>> = OnceLock::new();
+pub fn compute_usage_analytics(
+    store: &PersistedStore,
+    monthly_sub_usd: f64,
+    provider_subs: &HashMap<ProviderKind, f64>,
+) -> UsageAnalytics {
+    let sub_sig = (
+        (monthly_sub_usd * 10.0).round() as i64,
+        (provider_subs.get(&ProviderKind::Codex).copied().unwrap_or(0.0) * 10.0).round() as i64,
+        (provider_subs.get(&ProviderKind::Claude).copied().unwrap_or(0.0) * 10.0).round() as i64,
+        (provider_subs.get(&ProviderKind::Antigravity).copied().unwrap_or(0.0) * 10.0).round() as i64,
+    );
+    static CACHE: OnceLock<Mutex<(Instant, (i64, i64, i64, i64), UsageAnalytics)>> = OnceLock::new();
     if let Some(lock) = CACHE.get() {
         if let Ok(g) = lock.lock() {
-            if g.0.elapsed().as_secs() < 45 && (g.1 - monthly_sub_usd).abs() < 0.01 {
+            if g.0.elapsed().as_secs() < 45 && g.1 == sub_sig {
                 return g.2.clone();
             }
         }
@@ -478,14 +491,34 @@ pub fn compute_usage_analytics(store: &PersistedStore, monthly_sub_usd: f64) -> 
         }
     }
 
+    // Ensure any paid provider with a monthly subscription appears even if 0 local sessions were logged
+    for (&prov, &sub) in provider_subs {
+        if sub > 0.0 {
+            provider_totals.entry(prov).or_insert((0, 0.0, 0));
+        }
+    }
+
     let mut by_provider: Vec<ProviderSpendRow> = provider_totals
         .into_iter()
-        .map(|(provider, (tokens, api_usd, sessions))| ProviderSpendRow {
-            provider,
-            provider_name: provider.display_name().to_owned(),
-            tokens,
-            api_usd: (api_usd * 10.0).round() / 10.0,
-            sessions,
+        .map(|(provider, (tokens, raw_usd, sessions))| {
+            let api_usd = (raw_usd * 10.0).round() / 10.0;
+            let sub_usd = (provider_subs.get(&provider).copied().unwrap_or(0.0) * 10.0).round() / 10.0;
+            let roi_multiplier = if sub_usd > 0.0 {
+                Some(((api_usd / sub_usd) * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            let net_savings_usd = ((api_usd - sub_usd) * 10.0).round() / 10.0;
+            ProviderSpendRow {
+                provider,
+                provider_name: provider.display_name().to_owned(),
+                tokens,
+                api_usd,
+                monthly_subscription_usd: sub_usd,
+                roi_multiplier,
+                net_savings_usd,
+                sessions,
+            }
         })
         .collect();
     by_provider.sort_by(|a, b| b.api_usd.partial_cmp(&a.api_usd).unwrap_or(std::cmp::Ordering::Equal));
@@ -554,9 +587,9 @@ pub fn compute_usage_analytics(store: &PersistedStore, monthly_sub_usd: f64) -> 
         daily_14d,
     };
 
-    let lock = CACHE.get_or_init(|| Mutex::new((Instant::now(), monthly_sub_usd, result.clone())));
+    let lock = CACHE.get_or_init(|| Mutex::new((Instant::now(), sub_sig, result.clone())));
     if let Ok(mut g) = lock.lock() {
-        *g = (Instant::now(), monthly_sub_usd, result.clone());
+        *g = (Instant::now(), sub_sig, result.clone());
     }
     result
 }
