@@ -639,17 +639,69 @@ fn swap_app_bundle(src: &Path, dest: &Path) -> Result<(), String> {
 
 fn schedule_relaunch(app_path: &Path) -> Result<(), String> {
     let escaped = app_path.display().to_string().replace('\'', "'\\''");
-    // Detach via nohup so terminating the current nocap-server cannot abort relaunch,
-    // and ensure both GUI and backend processes exit before opening the updated bundle.
+    let script_path = std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
+    let log_path = std::env::temp_dir().join("nocap-relaunch.log");
+
+    // Write a standalone script file (avoiding `pkill -f` matching our own shell command line)
+    // and use exact process names (`pkill -x nocap` / `pkill -x nocap-server`), wait for full exit
+    // so LaunchServices never routes `open` to a dying instance, then launch with `open -n`.
     let script = format!(
-        "sleep 0.8; pkill -f 'nocap\\.app/Contents/MacOS/nocap' 2>/dev/null || true; pkill -f 'nocap-server' 2>/dev/null || true; for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f 'nocap-server' >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -f 'nocap-server' 2>/dev/null || true; sleep 0.3; /usr/bin/open '{escaped}'"
+        r#"#!/bin/sh
+exec >'{log}' 2>&1
+set -x
+APP='{app}'
+sleep 0.9
+
+# 1. Gracefully terminate existing nocap GUI & backend
+/usr/bin/pkill -x nocap 2>/dev/null || true
+/usr/bin/pkill -x nocap-server 2>/dev/null || true
+
+# 2. Wait up to 3s for both to fully exit
+i=0
+while [ $i -lt 15 ]; do
+  if ! /usr/bin/pgrep -x nocap >/dev/null 2>&1 && ! /usr/bin/pgrep -x nocap-server >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+  i=$((i + 1))
+done
+
+# 3. Force kill any stubborn leftover before launching the updated app
+/usr/bin/pkill -9 -x nocap 2>/dev/null || true
+/usr/bin/pkill -9 -x nocap-server 2>/dev/null || true
+sleep 0.4
+
+# 4. Launch fresh updated bundle via LaunchServices (-n guarantees a new instance)
+/usr/bin/open -n "$APP"
+sleep 1.2
+if ! /usr/bin/pgrep -x nocap >/dev/null 2>&1; then
+  /usr/bin/open "$APP"
+fi
+
+rm -f "$0"
+"#,
+        app = escaped,
+        log = log_path.display(),
     );
-    std::process::Command::new("/usr/bin/nohup")
-        .args(["/bin/sh", "-c", &script])
+
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("Failed to write relaunch script: {e}"))?;
+
+    let mut cmd = std::process::Command::new("/usr/bin/nohup");
+    cmd.args(["/bin/sh", &script_path.display().to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the relaunch helper in its own process group so terminating nocap-server
+        // or its parent process group can never signal the relaunch helper.
+        cmd.process_group(0);
+    }
+
+    cmd.spawn()
         .map_err(|e| format!("Failed to schedule relaunch: {e}"))?;
     Ok(())
 }
