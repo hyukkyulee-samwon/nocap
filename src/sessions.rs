@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -289,8 +289,9 @@ fn detect_is_live(
         return false;
     }
 
-    // Read a 128KB tail window so large tool-output JSONL lines (>16KB) don't get truncated away.
-    let tail = read_tail_lines(path, 128 * 1024);
+    // Read a 1MB tail window so large Claude/Codex tool-output / screenshot JSONL lines
+    // (which regularly exceed 128KB–490KB) never truncate away the real turn events.
+    let tail = read_tail_lines(path, 1024 * 1024);
     match provider {
         ProviderKind::Claude => {
             // Walk backwards skipping housekeeping metadata entries
@@ -310,6 +311,13 @@ fn detect_is_live(
                         | "file-history-snapshot"
                         | "attachment"
                         | "api-request-blob"
+                        | "api-request-shape"
+                        | "queue-operation"
+                        | "custom-title"
+                        | "bridge-session"
+                        | "mode"
+                        | "agent-name"
+                        | "derived-from"
                 ) {
                     continue;
                 }
@@ -322,10 +330,25 @@ fn detect_is_live(
                     continue;
                 }
                 if kind == "assistant" {
-                    let stop = obj
-                        .get("message")
+                    let msg = obj.get("message");
+                    let stop = msg
                         .and_then(|m| m.get("stop_reason"))
                         .and_then(|v| v.as_str());
+                    // Claude Code 2.1 sometimes stamps `stop_reason: "end_turn"` onto an
+                    // intermediate thinking-only entry right before streaming the text/tool_use
+                    // block — treat thinking-only assistant entries as still in-flight if recent.
+                    let thinking_only = msg
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|arr| {
+                            !arr.is_empty()
+                                && arr.iter().all(|item| {
+                                    item.get("type").and_then(|v| v.as_str()) == Some("thinking")
+                                })
+                        });
+                    if thinking_only {
+                        return ev_age <= 180 && mtime_age_secs <= 120;
+                    }
                     if matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) {
                         return false;
                     }
@@ -984,6 +1007,129 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
     map
 }
 
+fn is_claude_active_child_cmd(cmd: &str) -> bool {
+    // Claude Code's Bash tool & background tasks run inside a shell wrapper sourcing
+    // `~/.claude/shell-snapshots/snapshot-*.sh` and writing `pwd -P >| /tmp/claude-*-cwd`.
+    // Persistent MCP servers (e.g. `node /opt/homebrew/bin/rea mcp`) do NOT match this.
+    cmd.contains("/.claude/shell-snapshots/") || cmd.contains("/tmp/claude-")
+}
+
+fn eval_claude_runtime_live(
+    status: Option<&str>,
+    pid_alive: bool,
+    child_cmds: &[String],
+) -> bool {
+    if !pid_alive {
+        return false;
+    }
+    if let Some(st) = status.map(|s| s.trim().to_ascii_lowercase()) {
+        if !st.is_empty() && st != "idle" {
+            return true;
+        }
+    }
+    child_cmds.iter().any(|c| is_claude_active_child_cmd(c))
+}
+
+/// Detect live Claude Code sessions from `~/.claude/sessions/<pid>.json` + live process tree.
+/// Catches BOTH long foreground turns/thinking (`status != "idle"`) AND active background Bash
+/// tasks (`/.claude/shell-snapshots/` child still running after turn yield). Cached for 3s.
+fn load_claude_live_sessions() -> HashSet<String> {
+    static CACHE: OnceLock<Mutex<(std::time::Instant, HashSet<String>)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(60),
+            HashSet::new(),
+        ))
+    });
+    if let Ok(g) = lock.lock() {
+        if g.0.elapsed() < std::time::Duration::from_secs(3) {
+            return g.1.clone();
+        }
+    }
+
+    let mut live = HashSet::new();
+    let Some(home) = dirs::home_dir() else {
+        return live;
+    };
+    let sessions_dir = home.join(".claude/sessions");
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return live;
+    };
+
+    let mut parsed_sessions: Vec<(u32, String, Option<String>)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(pid) = val.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            continue;
+        };
+        let Some(sid) = val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        parsed_sessions.push((pid, sid.to_owned(), status));
+    }
+
+    if !parsed_sessions.is_empty() {
+        let mut alive_pids: HashSet<u32> = HashSet::new();
+        let mut children_by_ppid: HashMap<u32, Vec<String>> = HashMap::new();
+
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-eo", "pid=,ppid=,command="])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim_start();
+                    let mut parts = trimmed.splitn(3, char::is_whitespace);
+                    let Some(pid_s) = parts.next() else { continue };
+                    let Ok(pid) = pid_s.trim().parse::<u32>() else { continue };
+                    let rest = parts.next().unwrap_or("").trim_start();
+                    let rest_all = match parts.next() {
+                        Some(tail) => format!("{rest} {tail}"),
+                        None => rest.to_owned(),
+                    };
+                    let mut ppid_and_cmd = rest_all.trim_start().splitn(2, char::is_whitespace);
+                    let Some(ppid_s) = ppid_and_cmd.next() else { continue };
+                    let Ok(ppid) = ppid_s.trim().parse::<u32>() else { continue };
+                    let cmd = ppid_and_cmd.next().unwrap_or("").trim();
+                    alive_pids.insert(pid);
+                    children_by_ppid.entry(ppid).or_default().push(cmd.to_owned());
+                }
+            }
+        }
+
+        for (pid, sid, status) in parsed_sessions {
+            let pid_alive = alive_pids.contains(&pid);
+            let children = children_by_ppid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+            if eval_claude_runtime_live(status.as_deref(), pid_alive, children) {
+                live.insert(sid);
+            }
+        }
+    }
+
+    if let Ok(mut g) = lock.lock() {
+        *g = (std::time::Instant::now(), live.clone());
+    }
+    live
+}
+
 fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -1114,7 +1260,14 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             )
         })
         .unwrap_or((false, None));
-    let is_live = detect_is_live(ProviderKind::Claude, path, mtime, updated_at, active_run);
+    let runtime_live = load_claude_live_sessions().contains(&id);
+    let is_live = detect_is_live(
+        ProviderKind::Claude,
+        path,
+        mtime,
+        updated_at,
+        active_run || runtime_live,
+    );
     let updated_at = if is_live {
         system_time_to_utc(mtime).max(updated_at)
     } else {
@@ -1311,7 +1464,14 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
         }
     }
 
-    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    // Float actively running ("Live") sessions to the top, then sort by most recently updated.
+    all.sort_by(|a, b| {
+        let a_live = a.status == "active";
+        let b_live = b.status == "active";
+        b_live
+            .cmp(&a_live)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
     all.truncate(limit);
     all
 }
@@ -2123,5 +2283,41 @@ mod tests {
             false
         ));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn claude_thinking_only_end_turn_and_giant_attachment_stay_live() {
+        let now = Utc::now();
+        let tmp = std::env::temp_dir().join("nocap_test_claude_live_thinking.jsonl");
+        let giant_blob = "x".repeat(200_000);
+        let content = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"working\"}}]}}}}\n{{\"type\":\"attachment\",\"blob\":\"{}\"}}\n",
+            now.to_rfc3339(),
+            giant_blob,
+        );
+        std::fs::write(&tmp, content).unwrap();
+        let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert!(detect_is_live(
+            ProviderKind::Claude,
+            &tmp,
+            mtime,
+            now,
+            false
+        ));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn claude_runtime_child_shell_marks_live_without_mcp_false_positive() {
+        let mcp_only = vec!["node /opt/homebrew/bin/rea mcp".to_owned()];
+        assert!(!eval_claude_runtime_live(Some("idle"), true, &mcp_only));
+        assert!(eval_claude_runtime_live(Some("busy"), true, &mcp_only));
+        assert!(!eval_claude_runtime_live(Some("busy"), false, &mcp_only));
+
+        let with_bg_bash = vec![
+            "node /opt/homebrew/bin/rea mcp".to_owned(),
+            "/bin/zsh -c source /Users/lee/.claude/shell-snapshots/snapshot-zsh-123.sh && eval 'ssh pve01'".to_owned(),
+        ];
+        assert!(eval_claude_runtime_live(Some("idle"), true, &with_bg_bash));
     }
 }
