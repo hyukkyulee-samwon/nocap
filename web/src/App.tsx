@@ -18,6 +18,11 @@ import { SetupGuideModal, type SettingsTab } from './components/SetupGuideModal'
 declare global {
   interface Window {
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
+    webkit?: {
+      messageHandlers?: {
+        nocapSync?: { postMessage: (msg: string) => void };
+      };
+    };
   }
 }
 
@@ -256,9 +261,10 @@ export default function App() {
     try {
       const res = await api.setMenuBarMode(mode);
       setData((prev) => (prev ? { ...prev, menu_bar_mode: res.menu_bar_mode } : prev));
+      window.webkit?.messageHandlers?.nocapSync?.postMessage('refresh');
       showToast(
         lang === 'ko'
-          ? '메뉴바 표시 형식이 변경되었습니다 (최대 30초 내 반영).'
+          ? '메뉴바 표시 형식이 즉시 반영되었습니다.'
           : 'Menu bar display format updated.',
       );
     } catch {

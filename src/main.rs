@@ -253,7 +253,9 @@ async fn main() {
     if let Some(dist) = web_dist {
         let serve = ServeDir::new(&dist)
             .not_found_service(ServeFile::new(dist.join("index.html")));
-        app = app.fallback_service(serve);
+        app = app
+            .fallback_service(serve)
+            .layer(axum::middleware::from_fn(no_cache_html_middleware));
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 4747));
@@ -262,6 +264,21 @@ async fn main() {
         .await
         .expect("failed to bind 127.0.0.1:4747");
     axum::serve(listener, app).await.expect("server error");
+}
+
+async fn no_cache_html_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+    if path == "/" || path.ends_with(".html") || !path.starts_with("/assets/") {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+        );
+    }
+    resp
 }
 
 fn resolve_web_dist() -> Option<PathBuf> {

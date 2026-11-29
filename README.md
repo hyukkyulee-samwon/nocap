@@ -192,6 +192,9 @@ cd web && bun install && cd ..
 ├── src/                        # Rust (Axum) backend (~13 MB RSS)
 │   ├── main.rs                 # Loopback HTTP API (127.0.0.1:4747), CLI subcommands & static UI
 │   ├── advisor.rs              # Value-weighted Burn Priority engine (EN/KO), 14d timeline & burn pace
+│   ├── analytics.rs            # Local 30-day Subscription ROI, project & model usage analytics
+│   ├── status.rs               # Official OpenAI / Anthropic Statuspage incident poller
+│   ├── updater.rs              # Built-in GitHub Releases & git-repo auto-updater
 │   ├── sessions.rs             # Read-only Codex/Claude/Antigravity session scanner & native CLI resume
 │   ├── setup.rs                # macOS Accessibility check, CLI/Skill installer & System Settings links
 │   ├── mcp.rs                  # Zero-dependency stdio MCP server & `nocap` CLI subcommands
@@ -212,10 +215,17 @@ cd web && bun install && cd ..
 - **Official Native CLIs Only:** Resuming a Codex or Claude thread from Unified Sessions invokes your locally installed `codex` / `claude` CLI directly inside that session's original working directory.
 - **Loopback Only:** Binds strictly to `127.0.0.1:4747`.
 
-## Attribution
+## Attribution & Inspiration
 
-- Codex reset probability forecasts & feed powered by [codex-reset.com](https://codex-reset.com).
-- Multi-account provider & quota endpoint research inspired by [nguyenphutrong/quotio](https://github.com/nguyenphutrong/quotio) (MIT).
+`nocap` is independently implemented from scratch in Rust, React, and Swift (MIT), and gratefully draws inspiration from the open-source AI developer tools community:
+
+- **[codex-reset.com](https://codex-reset.com)** — Live Codex 24h/48h reset probability forecasts and community reset signals surfaced in the Reset Radar panel.
+- **[@nguyenphutrong](https://github.com/nguyenphutrong) — [`quotio`](https://github.com/nguyenphutrong/quotio)** (MIT) — Early multi-account provider & quota endpoint research.
+- **[@steipete](https://github.com/steipete) — [`CodexBar`](https://github.com/steipete/CodexBar)** (MIT) — Inspiration for customizable macOS menu bar quota display modes, live provider incident status badges, and Homebrew Cask distribution UX.
+- **[@Loongphy](https://github.com/Loongphy) — [`codex-auth`](https://github.com/Loongphy/codex-auth)** & **[@shx2005](https://github.com/shx2005) — [`codex-account-switcher`](https://github.com/shx2005/codex-account-switcher)** — Inspiration and public API documentation for safe local `~/.codex/auth.json` account switching and Codex Banked Reset credit redemption (`/wham/rate-limit-reset-credits/consume`).
+- **[@ryoppippi](https://github.com/ryoppippi) — [`ccusage`](https://github.com/ccusage/ccusage)** & **[@phuryn](https://github.com/phuryn) — [`claude-usage`](https://github.com/phuryn/claude-usage)** (MIT) — Inspiration for scanning local JSONL session logs to estimate cache-adjusted API-equivalent value, subscription ROI, and per-project/model usage breakdowns.
+- **[@simonw](https://github.com/simonw) — [`claude-code-transcripts`](https://github.com/simonw/claude-code-transcripts)** — Inspiration for 1-click Markdown session transcript export.
+- **[@hamed-elfayome](https://github.com/hamed-elfayome) — [`Claude-Usage-Tracker`](https://github.com/hamed-elfayome/Claude-Usage-Tracker)** — Inspiration for native Swift/SwiftUI macOS menu bar UX and in-app self-update workflows.
 
 ## License
 
