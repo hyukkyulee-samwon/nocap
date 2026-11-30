@@ -450,7 +450,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             if !banked.is_empty() {
                 if let Some(hrs) = earliest_banked_hours {
                     if hrs <= 24.0 {
-                        score += 42.0 * tier_weight.min(1.3);
+                        score += 46.0 * tier_weight.min(1.3);
                         let exp_tok = format_tokens_short(
                             token_est.expiring_banked_7d_tokens.max(token_est.weekly_capacity_tokens),
                         );
@@ -491,10 +491,16 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                                 ),
                             )
                         });
-                    } else if hrs <= 120.0 {
+                    } else if hrs <= 168.0 {
                         let days = (hrs / 24.0).ceil();
                         let risk_bonus = (token_est.expiring_banked_7d_value_usd * 0.12).min(18.0);
-                        score += (18.0 + risk_bonus) * tier_weight.min(1.25);
+                        // Stronger boost within 72h (D-3), gentler for D-4..D-7
+                        let base_pts = if hrs <= 72.0 {
+                            26.0 + risk_bonus
+                        } else {
+                            14.0 + risk_bonus * 0.55
+                        };
+                        score += base_pts * tier_weight.min(1.25);
                         let reset_word = if token_est.expiring_banked_7d_count == 1 { "reset" } else { "resets" };
                         let cap_word = if token_est.expiring_banked_7d_count == 1 { "Banked Reset" } else { "Banked Resets" };
                         let tot_str = format_tokens_short(
@@ -552,7 +558,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             )
                         });
                     } else {
-                        score += (12.0 + banked.len().min(3) as f64 * 2.5) * tier_weight.min(1.25);
+                        // Distant Banked Resets (>7 days away): modest bonus so they never override
+                        // another account's weekly quota that is about to evaporate in <48 hours!
+                        score += (5.0 + banked.len().min(3) as f64 * 1.5) * tier_weight.min(1.15);
                         let days = (hrs / 24.0).floor();
                         reasons.push(if ko {
                             format!(
@@ -571,7 +579,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                         });
                     }
                 } else {
-                    score += 14.0 * tier_weight.min(1.25);
+                    score += 8.0 * tier_weight.min(1.15);
                     reasons.push(if ko {
                         format!(
                             "Banked Reset {}개 (+~{} tok)",
@@ -598,7 +606,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             .map(|t| format!("~{} tok", format_tokens_short(t)))
                             .unwrap_or_else(|| format!("{:.0}%", rem));
                         if hrs_left > 0.0 && hrs_left <= 24.0 {
-                            let pts = (rem / 100.0) * 38.0 * tier_weight.min(1.35);
+                            let pts = (rem / 100.0) * 48.0 * tier_weight.min(1.35);
                             score += pts;
                             reasons.push(if ko {
                                 format!("주간 리셋 {:.1}시간 남음 · {} 증발 예정", hrs_left, rem_tok_str)
@@ -618,8 +626,31 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                                     )
                                 });
                             }
-                        } else if hrs_left > 24.0 && hrs_left <= 72.0 && rem >= 35.0 {
-                            score += (rem / 100.0) * 20.0 * tier_weight.min(1.3);
+                        } else if hrs_left > 24.0 && hrs_left <= 48.0 && rem >= 20.0 {
+                            // Smooth urgency curve between 24h (42 pts) and 48h (28 pts)
+                            let urgency_base = 28.0 + ((48.0 - hrs_left) / 24.0) * 14.0;
+                            score += (rem / 100.0) * urgency_base * tier_weight.min(1.3);
+                            reasons.push(if ko {
+                                format!("주간 리셋 {:.1}일 남음 · {} 증발 임박", hrs_left / 24.0, rem_tok_str)
+                            } else {
+                                format!("Weekly reset in {:.1}d · {} expiring soon", hrs_left / 24.0, rem_tok_str)
+                            });
+                            if primary_action.is_none() {
+                                primary_action = Some(if ko {
+                                    (
+                                        format!("{} — 잔여 {}가 {:.1}일 뒤 초기화됩니다", token_est.tier_label, rem_tok_str, hrs_left / 24.0),
+                                        "곧 주간 한도가 리셋되므로 다른 여유 계정보다 먼저 소진하세요.".into(),
+                                    )
+                                } else {
+                                    (
+                                        format!("{} — {} resets in {:.1}d", token_est.tier_label, rem_tok_str, hrs_left / 24.0),
+                                        "Your weekly quota resets soon — burn this before fresher accounts.".into(),
+                                    )
+                                });
+                            }
+                        } else if hrs_left > 48.0 && hrs_left <= 72.0 && rem >= 35.0 {
+                            let urgency_base = 14.0 + ((72.0 - hrs_left) / 24.0) * 12.0;
+                            score += (rem / 100.0) * urgency_base * tier_weight.min(1.25);
                             reasons.push(if ko {
                                 format!("주간 리셋 {:.1}일 남음 · {}", hrs_left / 24.0, rem_tok_str)
                             } else {
@@ -1123,5 +1154,98 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             _ => 10,
         },
         service_status: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn make_account(
+        id: &str,
+        provider: ProviderKind,
+        plan: &str,
+        weekly_remaining: f64,
+        weekly_reset_hours: i64,
+        banked_expiry_hours: &[i64],
+    ) -> AccountRecord {
+        let now = Utc::now();
+        AccountRecord {
+            id: id.into(),
+            provider,
+            source: AccountSource::OAuth,
+            label: id.into(),
+            email: None,
+            plan: Some(plan.into()),
+            native_app_note: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: banked_expiry_hours
+                .iter()
+                .enumerate()
+                .map(|(i, h)| BankedResetCredit {
+                    id: format!("br-{i}"),
+                    label: "Banked Reset".into(),
+                    expires_at: Some(now + Duration::hours(*h)),
+                    source: "codex_api".into(),
+                })
+                .collect(),
+            windows: vec![QuotaWindow {
+                id: "weekly".into(),
+                label: "Weekly (7d)".into(),
+                remaining_percent: Some(weekly_remaining),
+                used_percent: Some(100.0 - weekly_remaining),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + Duration::hours(weekly_reset_hours)),
+                extra_note: None,
+            }],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: Some(now),
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn imminent_weekly_reset_outranks_distant_banked_resets() {
+        let mut store = PersistedStore::default();
+        store.accounts = vec![
+            make_account("codex-promax", ProviderKind::Codex, "Pro Max", 69.0, 97, &[296, 360]),
+            make_account("codex-pro", ProviderKind::Codex, "Pro", 96.0, 161, &[296, 360]),
+            make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 70.0, 38, &[]),
+            make_account("ag-ultra", ProviderKind::Antigravity, "Google AI Ultra", 99.0, 154, &[]),
+        ];
+
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let order: Vec<&str> = dash
+            .recommendations
+            .iter()
+            .map(|r| r.account_id.as_str())
+            .collect();
+
+        assert_eq!(order[0], "claude-max5x", "Expected Claude (38h weekly reset) to rank #1, got: {:?}", order);
+        assert_eq!(order[1], "codex-promax", "Expected Codex Pro Max ($500, 4d) to rank #2, got: {:?}", order);
+        assert_eq!(order[2], "codex-pro", "Expected Codex Pro ($200, 6.7d) to rank #3, got: {:?}", order);
+        assert_eq!(order[3], "ag-ultra", "Expected Antigravity (6.4d, 99%) to rank #4, got: {:?}", order);
+    }
+
+    #[test]
+    fn urgent_banked_reset_outranks_imminent_weekly_reset() {
+        let mut store = PersistedStore::default();
+        store.accounts = vec![
+            make_account("codex-pro", ProviderKind::Codex, "Pro", 80.0, 140, &[20]),
+            make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 70.0, 38, &[]),
+        ];
+
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        assert_eq!(
+            dash.recommendations[0].account_id,
+            "codex-pro",
+            "Banked Reset expiring in 20h must outrank a 38h weekly reset"
+        );
     }
 }
