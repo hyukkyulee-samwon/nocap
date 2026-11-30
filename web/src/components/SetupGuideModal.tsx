@@ -774,9 +774,21 @@ export function SetupGuideModal({
                           {ko ? '메뉴바 표시 형식' : 'Menu Bar Display'}
                         </div>
                         <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
-                          {ko
-                            ? '상단 macOS 메뉴바에 표시할 지표를 선택합니다.'
-                            : 'Choose what nocap displays in your macOS menu bar.'}
+                          {menuBarMode === 'urgent_reset'
+                            ? ko
+                              ? '가장 임박한 주간 리셋 또는 리셋권 만료까지 남은 시간 (예: L 1d14h)'
+                              : 'Countdown to the soonest weekly reset or banked expiry (e.g. L 1d14h)'
+                            : menuBarMode === 'providers'
+                              ? ko
+                                ? '서비스별 평균 잔여량 표시 (C Codex · L Claude · A Antigravity)'
+                                : 'Per-service remaining % (C Codex · L Claude · A Antigravity)'
+                              : menuBarMode === 'cook_first'
+                                ? ko
+                                  ? '1순위 소진 계정의 잔여량 % 표시 (예: #1 68%)'
+                                  : 'Remaining % of your #1 burn-priority account (e.g. #1 68%)'
+                                : ko
+                                  ? '전체 활성 계정의 가중 통합 잔여량 % 표시 (예: 82%)'
+                                  : 'Capacity-weighted overall remaining % across active accounts'}
                         </p>
                       </div>
                       <div
