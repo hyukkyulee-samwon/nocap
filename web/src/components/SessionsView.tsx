@@ -324,21 +324,29 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
   // Provider-level live quota pills for the thread header & sidebar strip
   const selectedProviderAccounts = useMemo(() => {
     if (!selectedSummary) return [];
-    return accounts.filter((a) => a.enabled && a.provider === selectedSummary.provider);
+    return accounts
+      .filter((a) => a.enabled && a.provider === selectedSummary.provider)
+      .sort((a, b) => b.burn_score - a.burn_score);
   }, [accounts, selectedSummary]);
 
   const providerQuotaSummary = useMemo(() => {
     const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
     return providers
       .map((prov) => {
-        const list = accounts.filter((a) => a.enabled && a.provider === prov);
+        const list = accounts
+          .filter((a) => a.enabled && a.provider === prov)
+          .sort((a, b) => b.burn_score - a.burn_score);
         if (list.length === 0) return null;
         let remTok = 0;
         let capTok = 0;
         let totalAvail = 0;
         let banked = 0;
         let minSession5h: number | null = null;
+        let priorityScore = 0;
         for (const a of list) {
+          if (a.burn_score > priorityScore) {
+            priorityScore = a.burn_score;
+          }
           if (a.token_estimate.remaining_weekly_tokens != null && a.token_estimate.weekly_capacity_tokens > 0) {
             remTok += a.token_estimate.remaining_weekly_tokens;
             capTok += a.token_estimate.weekly_capacity_tokens;
@@ -363,9 +371,10 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                 const p = list[0].windows[0]?.remaining_percent;
                 return p != null ? Math.round(p) : null;
               })();
-        return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked, list };
+        return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked, priorityScore, list };
       })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => b.priorityScore - a.priorityScore);
   }, [accounts]);
 
   const handleOpenApp = async (
@@ -869,8 +878,9 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                 className="max-h-[260px] space-y-1 overflow-y-auto rounded-xl border p-2"
                 style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
               >
-                {providerQuotaSummary.map((item) => {
+                {providerQuotaSummary.map((item, idx) => {
                   const isOpen = expandedQuotaProv === item.prov;
+                  const rank = idx + 1;
                   return (
                     <div
                       key={item.prov}
@@ -888,6 +898,14 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                       >
                         <div className="flex items-center justify-between text-[10.5px]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
+                            <span
+                              className="font-mono-num text-[9.5px] font-bold"
+                              style={{
+                                color: rank === 1 ? 'var(--ink)' : 'var(--ink-muted)',
+                              }}
+                            >
+                              #{rank}
+                            </span>
                             <span
                               className="h-1.5 w-1.5 rounded-full"
                               style={{ backgroundColor: item.meta.dotColor }}
