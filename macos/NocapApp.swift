@@ -76,10 +76,46 @@ struct TRTokenEstimate: Decodable {
 struct TRWindow: Decodable {
     let label: String
     let remaining_percent: Double?
+    let window_seconds: UInt64?
+    let resets_at: String?
 }
 
 struct TRBanked: Decodable {
     let id: String
+}
+
+private let isoFractionalFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+
+private let isoStandardFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+func parseISO8601Date(_ raw: String?) -> Date? {
+    guard let raw = raw else { return nil }
+    return isoFractionalFormatter.date(from: raw) ?? isoStandardFormatter.date(from: raw)
+}
+
+func providerShortCode(_ provider: String) -> String {
+    switch provider {
+    case "codex": return "C"
+    case "claude": return "L"
+    case "antigravity": return "A"
+    default: return ""
+    }
+}
+
+func isWeeklyWindow(_ win: TRWindow) -> Bool {
+    if let s = win.window_seconds, s >= 86_400 {
+        return true
+    }
+    let l = win.label.lowercased()
+    return l.contains("weekly") || l.contains("7d")
 }
 
 func primaryWindowPercent(_ acc: TRAccount) -> Double? {
@@ -147,20 +183,59 @@ func formatMenuBarTitle(_ dash: TRDashboard) -> String {
             }
         }
     case "urgent_reset":
-        let earliestHours = dash.accounts
-            .filter { $0.enabled }
-            .compactMap { $0.earliest_banked_expiry_hours }
-            .filter { $0 > 0 }
-            .min()
-        if let h = earliestHours {
+        let now = Date()
+        var candidates: [(hours: Double, provider: String, hasQuota: Bool)] = []
+
+        for acc in dash.accounts where acc.enabled {
+            // 1. Weekly resets (7d windows) across all providers
+            for win in acc.windows where isWeeklyWindow(win) {
+                if let resetDate = parseISO8601Date(win.resets_at) {
+                    let hrs = resetDate.timeIntervalSince(now) / 3600.0
+                    if hrs > 0 {
+                        let rem = win.remaining_percent ?? 100.0
+                        candidates.append((hours: hrs, provider: acc.provider, hasQuota: rem > 5.0))
+                    }
+                }
+            }
+            // 2. Banked Reset expiries compete fairly on actual time remaining
+            if let bankedH = acc.earliest_banked_expiry_hours, bankedH > 0 {
+                candidates.append((hours: bankedH, provider: acc.provider, hasQuota: true))
+            }
+        }
+
+        // Prefer the soonest upcoming weekly reset or banked expiry that still has quota to burn;
+        // if every weekly window is already exhausted, fall back to the soonest recovery reset.
+        let activeCandidates = candidates.filter { $0.hasQuota }
+        let primaryBest = (activeCandidates.isEmpty ? candidates : activeCandidates)
+            .min(by: { $0.hours < $1.hours })
+
+        // Final fallback: soonest active session (5h) reset if no weekly/banked timers exist
+        var fallbackBest: (hours: Double, provider: String)? = nil
+        if primaryBest == nil {
+            for acc in dash.accounts where acc.enabled {
+                for win in acc.windows {
+                    if let resetDate = parseISO8601Date(win.resets_at) {
+                        let hrs = resetDate.timeIntervalSince(now) / 3600.0
+                        if hrs > 0, (fallbackBest == nil || hrs < fallbackBest!.hours) {
+                            fallbackBest = (hours: hrs, provider: acc.provider)
+                        }
+                    }
+                }
+            }
+        }
+
+        if let best = primaryBest.map({ ($0.hours, $0.provider) }) ?? fallbackBest {
+            let h = best.0
+            let tag = providerShortCode(best.1)
+            let tagPrefix = tag.isEmpty ? "" : "\(tag) "
             if h >= 24 {
                 let d = Int(h / 24)
                 let remH = Int(h.truncatingRemainder(dividingBy: 24))
-                return "\(prefix)\(d)d\(remH)h"
+                return "\(prefix)\(tagPrefix)\(d)d\(remH)h"
             } else {
                 let hrs = Int(h)
                 let mins = Int((h - Double(hrs)) * 60)
-                return "\(prefix)\(hrs)h\(mins)m"
+                return "\(prefix)\(tagPrefix)\(hrs)h\(mins)m"
             }
         }
     default:
