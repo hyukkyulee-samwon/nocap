@@ -90,7 +90,29 @@ export function SetupGuideModal({
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const preUpdateCommitRef = useRef<string | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
+  const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
+  const [checkingServiceStatus, setCheckingServiceStatus] = useState(false);
   const lastAutoCheckSeq = useRef<number>(autoCheckUpdateSeq);
+
+  useEffect(() => {
+    if (serviceStatus.length > 0) {
+      setLiveServiceStatus(serviceStatus);
+    }
+  }, [serviceStatus]);
+
+  const refreshServiceStatus = useCallback(async () => {
+    setCheckingServiceStatus(true);
+    try {
+      const items = await api.getServiceStatus();
+      if (items.length > 0) {
+        setLiveServiceStatus(items);
+      }
+    } catch {
+      // keep existing or show retry
+    } finally {
+      setCheckingServiceStatus(false);
+    }
+  }, []);
 
   const checkStatus = useCallback(async () => {
     setChecking(true);
@@ -153,6 +175,7 @@ export function SetupGuideModal({
   useEffect(() => {
     if (!open) return;
     checkStatus();
+    refreshServiceStatus();
     if (!updateStatus) {
       api
         .checkUpdates(false)
@@ -169,7 +192,7 @@ export function SetupGuideModal({
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, checkStatus, updateStatus, onUpdateStatusChange, onClose]);
+  }, [open, checkStatus, refreshServiceStatus, updateStatus, onUpdateStatusChange, onClose]);
 
   useEffect(() => {
     if (!open || !updateStatus?.updating) return;
@@ -903,43 +926,74 @@ export function SetupGuideModal({
                   {ko ? 'AI 서비스 실시간 상태' : 'Live AI Service Status'}
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
-                  {serviceStatus.length === 0 ? (
-                    <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                      {ko ? '상태 확인 중...' : 'Checking status...'}
-                    </span>
+                  {liveServiceStatus.length === 0 ? (
+                    checkingServiceStatus ? (
+                      <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                        {ko ? '상태 확인 중...' : 'Checking status...'}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={refreshServiceStatus}
+                        className="rounded-md border px-2 py-0.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        {ko ? '다시 확인' : 'Retry'}
+                      </button>
+                    )
                   ) : (
-                    serviceStatus.map((item) => {
-                      const ok = item.indicator === 'none';
-                      const bad = item.indicator === 'major' || item.indicator === 'critical';
-                      const dot = ok
-                        ? '#16a34a'
-                        : bad
-                          ? '#dc2626'
-                          : item.indicator === 'minor'
-                            ? '#d97706'
-                            : '#a1a1aa';
-                      return (
-                        <a
-                          key={item.name}
-                          href={item.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          title={item.description}
-                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-80"
-                          style={{
-                            backgroundColor: 'var(--surface)',
-                            borderColor: 'var(--border)',
-                            color: 'var(--ink-secondary)',
-                          }}
-                        >
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: dot }}
-                          />
-                          <span>{item.name}</span>
-                        </a>
-                      );
-                    })
+                    <>
+                      {liveServiceStatus.map((item) => {
+                        const ok = item.indicator === 'none';
+                        const bad = item.indicator === 'major' || item.indicator === 'critical';
+                        const dot = ok
+                          ? '#16a34a'
+                          : bad
+                            ? '#dc2626'
+                            : item.indicator === 'minor'
+                              ? '#d97706'
+                              : '#a1a1aa';
+                        return (
+                          <a
+                            key={item.name}
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={item.description}
+                            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-80"
+                            style={{
+                              backgroundColor: 'var(--surface)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--ink-secondary)',
+                            }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: dot }}
+                            />
+                            <span>{item.name}</span>
+                          </a>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={refreshServiceStatus}
+                        disabled={checkingServiceStatus}
+                        title={ko ? '실시간 상태 새로고침' : 'Refresh live status'}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full border transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink-muted)',
+                        }}
+                      >
+                        <RefreshCw className={`h-2.5 w-2.5 ${checkingServiceStatus ? 'animate-spin' : ''}`} />
+                      </button>
+                    </>
                   )}
                 </div>
               </div>

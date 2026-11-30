@@ -10,6 +10,7 @@ import type {
   PromoEvent,
   ProviderKind,
   SendSessionPromptResp,
+  ServiceStatusItem,
   SessionDetail,
   SessionSummary,
   SetupStatus,
@@ -166,6 +167,7 @@ export const api = {
       },
     ),
   getSetupStatus: () => request<SetupStatus>('/api/setup/status'),
+  getServiceStatus: () => request<ServiceStatusItem[]>('/api/status'),
   openMacSettings: (pane: 'accessibility' | 'notifications') =>
     request<{ ok: boolean }>('/api/setup/open-settings', {
       method: 'POST',
