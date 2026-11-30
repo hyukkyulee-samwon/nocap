@@ -48,6 +48,9 @@ export interface NotificationSettings {
   renewal_d3: boolean;
   codex_reset_signal: boolean;
   session_recovery: boolean;
+  reset_countdown_enabled: boolean;
+  reset_countdown_minutes: number[];
+  unused_quota_warning: boolean;
 }
 
 export interface TimelineEvent {

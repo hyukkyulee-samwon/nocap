@@ -346,20 +346,48 @@ export function SetupGuideModal({
     }
   };
 
-  const handleNotifFieldToggle = async (key: keyof NotificationSettings) => {
-    const current: NotificationSettings = notifications ?? {
-      enabled: true,
-      banked_expiry_24h: true,
-      renewal_d3: true,
-      codex_reset_signal: true,
-      session_recovery: true,
-    };
+  const DEFAULT_COUNTDOWN_MINUTES = [60, 30, 15, 5, 1, 0];
+
+  const getEffectiveNotif = (): NotificationSettings => ({
+    enabled: notifications?.enabled ?? status?.notifications_enabled ?? true,
+    banked_expiry_24h: notifications?.banked_expiry_24h ?? true,
+    renewal_d3: notifications?.renewal_d3 ?? true,
+    codex_reset_signal: notifications?.codex_reset_signal ?? true,
+    session_recovery: notifications?.session_recovery ?? true,
+    reset_countdown_enabled: notifications?.reset_countdown_enabled ?? true,
+    reset_countdown_minutes: notifications?.reset_countdown_minutes ?? DEFAULT_COUNTDOWN_MINUTES,
+    unused_quota_warning: notifications?.unused_quota_warning ?? true,
+  });
+
+  type BoolNotifKey = Exclude<keyof NotificationSettings, 'reset_countdown_minutes'>;
+
+  const handleNotifFieldToggle = async (key: BoolNotifKey) => {
+    const current = getEffectiveNotif();
     const next: NotificationSettings = { ...current, [key]: !current[key] };
     setSavingNotif(true);
     try {
       await onUpdateNotifications(next);
     } catch {
       onToast(ko ? '알림 설정 저장 실패' : 'Failed to save notification setting');
+    } finally {
+      setSavingNotif(false);
+    }
+  };
+
+  const handleToggleCountdownMilestone = async (minute: number) => {
+    const current = getEffectiveNotif();
+    const exists = current.reset_countdown_minutes.includes(minute);
+    const updated = exists
+      ? current.reset_countdown_minutes.filter((m) => m !== minute)
+      : [...current.reset_countdown_minutes, minute].sort((a, b) => b - a);
+    setSavingNotif(true);
+    try {
+      await onUpdateNotifications({
+        ...current,
+        reset_countdown_minutes: updated,
+      });
+    } catch {
+      onToast(ko ? '카운트다운 설정 저장 실패' : 'Failed to save countdown setting');
     } finally {
       setSavingNotif(false);
     }
@@ -388,13 +416,7 @@ export function SetupGuideModal({
     return 'Binary';
   };
 
-  const notifState: NotificationSettings = notifications ?? {
-    enabled: status?.notifications_enabled ?? true,
-    banked_expiry_24h: true,
-    renewal_d3: true,
-    codex_reset_signal: true,
-    session_recovery: true,
-  };
+  const notifState: NotificationSettings = getEffectiveNotif();
 
   const tabs: Array<{
     id: SettingsTab;
@@ -1121,6 +1143,81 @@ export function SetupGuideModal({
                     checked={notifState.renewal_d3}
                     disabled={savingNotif || !notifState.enabled}
                     onChange={() => handleNotifFieldToggle('renewal_d3')}
+                  />
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
+                        ? '한도 소진(≤5%) 리셋 카운트다운'
+                        : 'Depleted (≤5%) reset countdown'
+                    }
+                    description={
+                      ko
+                        ? '세션·주간 한도가 바닥나서 기다릴 때만 선택한 간격으로 예고 및 복구 완료 알림을 보냅니다.'
+                        : 'When a window hits ≤5% and you are waiting, sends countdown alerts at your chosen intervals plus completion.'
+                    }
+                    checked={notifState.reset_countdown_enabled}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('reset_countdown_enabled')}
+                  />
+                  {notifState.reset_countdown_enabled && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { min: 60, label: ko ? '1시간 전' : '1h' },
+                          { min: 30, label: ko ? '30분 전' : '30m' },
+                          { min: 15, label: ko ? '15분 전' : '15m' },
+                          { min: 5, label: ko ? '5분 전' : '5m' },
+                          { min: 1, label: ko ? '1분 전' : '1m' },
+                          { min: 0, label: ko ? '완료' : 'Done' },
+                        ] as const
+                      ).map((step) => {
+                        const active = notifState.reset_countdown_minutes.includes(step.min);
+                        return (
+                          <button
+                            key={step.min}
+                            type="button"
+                            disabled={savingNotif || !notifState.enabled}
+                            onClick={() => handleToggleCountdownMilestone(step.min)}
+                            className="rounded-md px-2 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor: 'var(--btn-primary-bg)',
+                                    color: 'var(--btn-primary-ink)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--surface)',
+                                    border: '1px solid var(--border)',
+                                    color: 'var(--ink-secondary)',
+                                  }
+                            }
+                          >
+                            {step.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
+                        ? '여유 잔여(20~99%) 증발 방지 알림'
+                        : 'Unused quota (20–99%) evaporation alert'
+                    }
+                    description={
+                      ko
+                        ? '아직 여유가 남아 있을 때는 5h 세션 1시간 전, 주간 한도 24시간·6시간 전에만 조용히 소진 알림을 보냅니다. (미사용 100% 생략)'
+                        : 'When quota still remains, gently reminds you 1h before a 5h reset and 24h / 6h before a weekly reset (skips idle 100%).'
+                    }
+                    checked={notifState.unused_quota_warning}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('unused_quota_warning')}
                   />
                 </div>
 
