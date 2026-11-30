@@ -64,7 +64,7 @@ pub struct BankedResetCredit {
     pub id: String,
     pub label: String,
     pub expires_at: Option<DateTime<Utc>>,
-    pub source: String, // "codex_api" | "manual"
+    pub source: String, // "codex_api" | "claude_api" | "manual"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

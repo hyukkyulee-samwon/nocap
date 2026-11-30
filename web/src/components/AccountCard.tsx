@@ -406,7 +406,9 @@ export function AccountCard({
                     className="flex items-center justify-between gap-2 text-[11px]"
                     style={{ color: 'var(--ink-secondary)' }}
                   >
-                    <span className="truncate font-medium">{br.label}</span>
+                    <span className="truncate font-medium" title={br.label}>
+                      {br.label}
+                    </span>
                     <div className="flex shrink-0 items-center gap-2">
                       <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
                         {br.expires_at

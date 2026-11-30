@@ -8,9 +8,9 @@ use tokio::process::Command;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
-const USER_AGENT: &str = "claude-code/2.1.0";
+const USER_AGENT: &str = "claude-cli/2.1.282 (external, cli)";
 
 fn decode_security_hex(bytes: &[u8]) -> Vec<u8> {
     let raw = bytes.trim_ascii();
@@ -203,6 +203,13 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     };
 
     account.windows = parse_windows(&usage_val)?;
+    account.api_banked_resets = parse_cedar_ember_resets(&usage_val);
+    if !account.api_banked_resets.is_empty() {
+        tracing::info!(
+            "Claude cedar_ember detected {} banked reset(s)",
+            account.api_banked_resets.len()
+        );
+    }
     // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled on the account
     if let Some(eu) = usage_val.get("extra_usage").and_then(Value::as_object) {
         let enabled = eu.get("is_enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -414,4 +421,145 @@ fn parse_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     }
 
     Ok(windows)
+}
+
+fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
+    let now = Utc::now();
+    let Some(ce) = value.get("cedar_ember").and_then(Value::as_object) else {
+        return vec![];
+    };
+    let Some(grants) = ce.get("grants").and_then(Value::as_array) else {
+        return vec![];
+    };
+
+    let mut out = Vec::new();
+    for (g_idx, grant) in grants.iter().enumerate() {
+        if grant.get("paused").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let resets_left = grant
+            .get("resets_left")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        if resets_left == 0 {
+            continue;
+        }
+        let expires_at = grant
+            .get("ends_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        if expires_at.is_some_and(|exp| exp <= now) {
+            continue;
+        }
+
+        let grant_id = grant
+            .get("id")
+            .or_else(|| grant.get("grant_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("grant");
+
+        let raw_label = grant
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let clears_summary: Option<String> = grant
+            .get("clears")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let names: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|k| match k {
+                        "five_hour" => "5h",
+                        "seven_day" => "Weekly",
+                        "seven_day_opus" => "Opus",
+                        "seven_day_sonnet" => "Sonnet",
+                        "seven_day_overage_included" => "Fable",
+                        "seven_day_cowork" => "Cowork",
+                        "seven_day_oauth_apps" => "OAuth",
+                        other => other,
+                    })
+                    .collect();
+                names.join(" + ")
+            })
+            .filter(|s| !s.is_empty());
+
+        let base_label = match (raw_label, clears_summary) {
+            (Some(lbl), Some(cl)) => format!("[{cl}] {lbl}"),
+            (Some(lbl), None) => lbl.to_owned(),
+            (None, Some(cl)) => format!("Claude Banked Reset ({cl})"),
+            (None, None) => "Claude Banked Reset".to_owned(),
+        };
+
+        for i in 0..resets_left.min(20) {
+            let label = if resets_left > 1 {
+                format!("{base_label} #{}", i + 1)
+            } else {
+                base_label.clone()
+            };
+            out.push(BankedResetCredit {
+                id: format!("claude-ce-{grant_id}-{g_idx}-{i}"),
+                label,
+                expires_at,
+                source: "claude_api".into(),
+            });
+        }
+    }
+
+    out.sort_by_key(|c| c.expires_at);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn parses_claude_cedar_ember_grants() {
+        let future = (Utc::now() + Duration::days(10)).to_rfc3339();
+        let past = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let payload = json!({
+            "cedar_ember": {
+                "eligible": true,
+                "grants": [
+                    {
+                        "id": "grant_a",
+                        "label": "Bonus Reset",
+                        "resets_total": 2,
+                        "resets_left": 2,
+                        "ends_at": future,
+                        "clears": ["five_hour", "seven_day"],
+                        "paused": false
+                    },
+                    {
+                        "id": "grant_paused",
+                        "label": "Paused",
+                        "resets_left": 1,
+                        "ends_at": future,
+                        "paused": true
+                    },
+                    {
+                        "id": "grant_expired",
+                        "label": "Expired",
+                        "resets_left": 1,
+                        "ends_at": past,
+                        "paused": false
+                    }
+                ]
+            }
+        });
+
+        let resets = parse_cedar_ember_resets(&payload);
+        assert_eq!(resets.len(), 2);
+        assert_eq!(resets[0].source, "claude_api");
+        assert!(resets[0].label.contains("Bonus Reset"));
+        assert!(resets[0].label.contains("#1"));
+        assert!(resets[1].label.contains("#2"));
+    }
 }
