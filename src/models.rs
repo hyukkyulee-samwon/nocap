@@ -111,6 +111,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_reset_countdown_minutes() -> Vec<u32> {
+    vec![60, 30, 15, 5, 1, 0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationSettings {
     #[serde(default = "default_true")]
@@ -123,6 +127,15 @@ pub struct NotificationSettings {
     pub codex_reset_signal: bool,
     #[serde(default = "default_true")]
     pub session_recovery: bool,
+    /// Waiting-mode countdown when a quota window is depleted (<= 5%): 60m/30m/15m/5m/1m/done
+    #[serde(default = "default_true")]
+    pub reset_countdown_enabled: bool,
+    #[serde(default = "default_reset_countdown_minutes")]
+    pub reset_countdown_minutes: Vec<u32>,
+    /// Unused-quota evaporation warning when substantial quota remains (20%..99%):
+    /// 5h session 1h before reset, weekly 24h & 6h before reset.
+    #[serde(default = "default_true")]
+    pub unused_quota_warning: bool,
 }
 
 impl Default for NotificationSettings {
@@ -133,6 +146,9 @@ impl Default for NotificationSettings {
             renewal_d3: true,
             codex_reset_signal: true,
             session_recovery: true,
+            reset_countdown_enabled: true,
+            reset_countdown_minutes: default_reset_countdown_minutes(),
+            unused_quota_warning: true,
         }
     }
 }

@@ -153,6 +153,39 @@ async fn main() {
         });
     }
 
+    // Background local reset-timer watcher (runs every 15s using cached resets_at — ZERO API calls!)
+    // Fires depleted waiting countdowns (60m/30m/15m/5m/1m/done) and unused-quota evaporation warnings,
+    // and triggers a single refresh right after a depleted window finishes resetting.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                let persisted = st.store.snapshot().await;
+                let to_refresh = st
+                    .notifier
+                    .evaluate_reset_timers(&persisted.accounts, &persisted.notifications)
+                    .await;
+                if !to_refresh.is_empty() {
+                    let st_ref = Arc::clone(&st);
+                    tokio::spawn(async move {
+                        // Brief grace delay so upstream servers flip 0% -> 100% before refreshing
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        for acc_id in to_refresh {
+                            let snap = st_ref.store.snapshot().await;
+                            if let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == acc_id) {
+                                providers::sync_account(&st_ref.http, &mut acc).await;
+                                let _ = st_ref.store.upsert_account(acc).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
         let st = Arc::clone(&state);
