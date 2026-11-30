@@ -102,8 +102,12 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
             }
         }
         ProviderKind::Antigravity => {
-            if p.contains("ultra") || p.contains("250") {
+            if p.contains("250") {
                 ("AI Ultra", 250.0, 6_000_000_000)
+            } else if p.contains("ultra") || p.contains("200") {
+                ("AI Ultra", 200.0, 5_500_000_000)
+            } else if p.contains("max") || p.contains("100") {
+                ("AI Max", 100.0, 3_200_000_000)
             } else if p.contains("enterprise") {
                 ("Enterprise", 45.0, 1_500_000_000)
             } else if p.contains("pro") || p.contains("one") || p.contains("standard") {
@@ -150,6 +154,20 @@ fn build_token_estimate(
         (usd, false)
     } else {
         (default_usd, true)
+    };
+
+    // If provider didn't supply a plan name (raw_plan is None) but user set an explicit monthly cost,
+    // display an appropriate tier label instead of showing "AI Pro · $200".
+    let tier_name = if raw_plan.is_none() && !price_inferred && acc.provider == ProviderKind::Antigravity {
+        if effective_monthly_usd >= 180.0 {
+            "AI Ultra"
+        } else if effective_monthly_usd >= 80.0 {
+            "AI Max"
+        } else {
+            tier_name
+        }
+    } else {
+        tier_name
     };
 
     let price_scaled_baseline = if !price_inferred && default_usd > 0.0 && effective_monthly_usd > 0.0 {
