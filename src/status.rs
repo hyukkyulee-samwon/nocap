@@ -12,7 +12,7 @@ async fn fetch_statuspage(
 ) -> ServiceStatusItem {
     let resp = client
         .get(api_url)
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(7))
         .header("Accept", "application/json")
         .send()
         .await;

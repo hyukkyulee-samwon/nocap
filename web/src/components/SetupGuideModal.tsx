@@ -92,6 +92,7 @@ export function SetupGuideModal({
   const [savingNotif, setSavingNotif] = useState(false);
   const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
   const [checkingServiceStatus, setCheckingServiceStatus] = useState(false);
+  const serviceStatusInFlightRef = useRef(false);
   const lastAutoCheckSeq = useRef<number>(autoCheckUpdateSeq);
 
   useEffect(() => {
@@ -101,6 +102,8 @@ export function SetupGuideModal({
   }, [serviceStatus]);
 
   const refreshServiceStatus = useCallback(async () => {
+    if (serviceStatusInFlightRef.current) return;
+    serviceStatusInFlightRef.current = true;
     setCheckingServiceStatus(true);
     try {
       const items = await api.getServiceStatus();
@@ -110,6 +113,7 @@ export function SetupGuideModal({
     } catch {
       // keep existing or show retry
     } finally {
+      serviceStatusInFlightRef.current = false;
       setCheckingServiceStatus(false);
     }
   }, []);
@@ -172,19 +176,30 @@ export function SetupGuideModal({
     }
   }, [open, autoCheckUpdateSeq, handleCheckUpdate]);
 
+  const checkStatusRef = useRef(checkStatus);
+  checkStatusRef.current = checkStatus;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onUpdateStatusChangeRef = useRef(onUpdateStatusChange);
+  onUpdateStatusChangeRef.current = onUpdateStatusChange;
+  const hasUpdateStatusRef = useRef(Boolean(updateStatus));
+  hasUpdateStatusRef.current = Boolean(updateStatus);
+
+  // Fetch setup status + live AI service status ONCE when the modal opens
+  // (never re-trigger on parent re-renders from inline callbacks like onClose!)
   useEffect(() => {
     if (!open) return;
-    checkStatus();
+    checkStatusRef.current();
     refreshServiceStatus();
-    if (!updateStatus) {
+    if (!hasUpdateStatusRef.current) {
       api
         .checkUpdates(false)
-        .then(onUpdateStatusChange)
+        .then((u) => onUpdateStatusChangeRef.current(u))
         .catch(() => {});
     }
-    const onFocus = () => checkStatus();
+    const onFocus = () => checkStatusRef.current();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('keydown', onKeyDown);
@@ -192,7 +207,7 @@ export function SetupGuideModal({
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, checkStatus, refreshServiceStatus, updateStatus, onUpdateStatusChange, onClose]);
+  }, [open, refreshServiceStatus]);
 
   useEffect(() => {
     if (!open || !updateStatus?.updating) return;
