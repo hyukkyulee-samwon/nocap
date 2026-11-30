@@ -484,12 +484,29 @@ export function AccountCard({
               {Math.round(account.extra_credits_balance).toLocaleString()} cr
             </span>
           )}
-          <span>
+          <span className="inline-flex items-center gap-1">
             {account.billing.monthly_cost !== null
               ? `${formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo`
               : account.token_estimate.effective_monthly_usd > 0
                 ? `~$${Math.round(account.token_estimate.effective_monthly_usd)}/mo`
                 : ''}
+            {(account.billing.monthly_cost !== null ||
+              Boolean(account.billing.plan_name) ||
+              account.billing.custom_weekly_tokens !== null) && (
+              <button
+                type="button"
+                onClick={onEdit}
+                title={
+                  lang === 'ko'
+                    ? '플랜/가격 수동 고정 중 (클릭해 자동 감지로 전환 가능)'
+                    : 'Manual plan/price override active (click to switch back to Auto)'
+                }
+                className="rounded px-1 py-0.2 text-[9.5px] font-semibold cursor-pointer hover:opacity-80"
+                style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
+              >
+                {lang === 'ko' ? '수동' : 'Manual'}
+              </button>
+            )}
           </span>
           <span>·</span>
           <span>{formatRelativeTime(account.last_synced_at, lang)}</span>

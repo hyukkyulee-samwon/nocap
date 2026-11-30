@@ -48,7 +48,12 @@ function EditAccountInner({
 }) {
   const ko = lang === 'ko';
   const [label, setLabel] = useState(account.label);
-  const [plan, setPlan] = useState(account.plan || '');
+  const hasExistingManualPricing =
+    account.billing.monthly_cost !== null ||
+    Boolean(account.billing.plan_name) ||
+    account.billing.custom_weekly_tokens !== null;
+  const [manualPricing, setManualPricing] = useState(hasExistingManualPricing);
+  const [planOverride, setPlanOverride] = useState(account.billing.plan_name || account.plan || '');
   const [nativeNote, setNativeNote] = useState(account.native_app_note);
   const [taskTags, setTaskTags] = useState<string[]>(account.task_tags || []);
   const [enabled, setEnabled] = useState(account.enabled);
@@ -101,18 +106,18 @@ function EditAccountInner({
     try {
       await api.patchAccount(account.id, {
         label: label.trim() || account.label,
-        plan: plan.trim(),
         native_app_note: nativeNote.trim(),
         task_tags: taskTags,
         enabled,
         billing: {
           renewal_day: renewalDay ? Math.max(1, Math.min(31, parseInt(renewalDay, 10))) : null,
           next_renewal_date: nextRenewalDate.trim() || null,
-          monthly_cost: monthlyCost !== '' ? parseFloat(monthlyCost) : null,
+          monthly_cost:
+            manualPricing && monthlyCost.trim() !== '' ? parseFloat(monthlyCost) : null,
           currency,
-          plan_name: plan.trim() || null,
+          plan_name: manualPricing && planOverride.trim() !== '' ? planOverride.trim() : null,
           custom_weekly_tokens:
-            customWeeklyB.trim() !== ''
+            manualPricing && customWeeklyB.trim() !== ''
               ? Math.round(parseFloat(customWeeklyB) * 1_000_000_000)
               : null,
           auto_renew: autoRenew,
@@ -154,30 +159,16 @@ function EditAccountInner({
           {/* Basic */}
           <div className="space-y-3">
             <h3 className="text-xs font-semibold">{ko ? '기본 정보' : 'General'}</h3>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '계정 별칭' : 'Label'}
-                </label>
-                <input
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '플랜명' : 'Plan Tier'}
-                </label>
-                <input
-                  value={plan}
-                  onChange={(e) => setPlan(e.target.value)}
-                  placeholder="Pro / Max 5x / Plus"
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
-              </div>
+            <div>
+              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '계정 별칭' : 'Label'}
+              </label>
+              <input
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                style={inputStyle}
+              />
             </div>
             <div>
               <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
@@ -238,35 +229,201 @@ function EditAccountInner({
             </label>
           </div>
 
-          {/* Billing */}
+          {/* Billing & Plan Auto/Manual Toggle */}
           <div className="space-y-3 border-t pt-4" style={{ borderColor: 'var(--border)' }}>
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold">
-                {ko ? '재결제일 · 플랜 가격 · 주간 용량' : 'Renewal · Plan Tier · Weekly Capacity'}
-              </h3>
-              <div className="flex items-center gap-1">
-                {[
-                  { label: '$20', cost: '20' },
-                  { label: '$100', cost: '100' },
-                  { label: '$200', cost: '200' },
-                  { label: '$250', cost: '250' },
-                  { label: '$500', cost: '500' },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => {
-                      setMonthlyCost(preset.cost);
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h3 className="text-xs font-semibold">
+                  {ko ? '플랜 · 구독료 · 주간 용량' : 'Plan · Pricing · Weekly Capacity'}
+                </h3>
+                <span
+                  className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                  style={
+                    manualPricing
+                      ? { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
+                      : { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+                  }
+                >
+                  {manualPricing
+                    ? ko
+                      ? '수동 고정'
+                      : 'Manual'
+                    : ko
+                      ? '자동 추적'
+                      : 'Auto'}
+                </span>
+              </div>
+              <div
+                className="inline-flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--surface-subtle)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setManualPricing(false)}
+                  className="rounded-md px-2.5 py-1 font-semibold transition cursor-pointer"
+                  style={
+                    !manualPricing
+                      ? {
+                          backgroundColor: 'var(--btn-primary-bg)',
+                          color: 'var(--btn-primary-ink)',
+                        }
+                      : { color: 'var(--ink-secondary)' }
+                  }
+                >
+                  {ko ? '자동 감지 (기본)' : 'Auto-Detect'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualPricing(true);
+                    if (monthlyCost === '' && account.token_estimate.effective_monthly_usd > 0) {
+                      setMonthlyCost(String(Math.round(account.token_estimate.effective_monthly_usd)));
                       setCurrency('USD');
-                    }}
-                    className="rounded border px-1.5 py-0.5 font-mono-num text-[10px] hover:opacity-80 cursor-pointer"
-                    style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+                    }
+                  }}
+                  className="rounded-md px-2.5 py-1 font-semibold transition cursor-pointer"
+                  style={
+                    manualPricing
+                      ? {
+                          backgroundColor: 'var(--btn-primary-bg)',
+                          color: 'var(--btn-primary-ink)',
+                        }
+                      : { color: 'var(--ink-secondary)' }
+                  }
+                >
+                  {ko ? '수동 지정' : 'Manual'}
+                </button>
               </div>
             </div>
+
+            {!manualPricing ? (
+              <div
+                className="rounded-xl border px-3 py-2.5 text-xs"
+                style={{
+                  backgroundColor: 'var(--surface-subtle)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold" style={{ color: 'var(--ink)' }}>
+                    {account.plan || account.token_estimate.tier_label}
+                  </span>
+                  <span className="font-mono-num text-[11px] font-semibold" style={{ color: 'var(--ok-ink)' }}>
+                    {account.token_estimate.tier_label}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                  {ko
+                    ? '동기화 시 서버에서 플랜 변경(업그레이드/다운그레이드)을 자동으로 감지해 구독료·주간 용량·ROI를 함께 업데이트합니다. 프로모션/할인 가격을 직접 고정하려면 위에서 "수동 지정"을 켜세요.'
+                    : 'Automatically tracks plan upgrades/downgrades from the provider on every sync and updates price, weekly capacity, and ROI. Switch to "Manual" above to pin a custom or discounted rate.'}
+                </p>
+              </div>
+            ) : (
+              <div
+                className="space-y-3 rounded-xl border p-3"
+                style={{
+                  backgroundColor: 'var(--surface-subtle)',
+                  borderColor: 'var(--border-strong)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: 'var(--warn-ink)' }}>
+                    {ko
+                      ? '수동 고정 중 — 플랜이 바뀌면 "자동 감지"로 돌리거나 금액을 직접 수정하세요.'
+                      : 'Manual override active — switch back to Auto-Detect or edit here when your plan changes.'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[
+                      { label: '$20', cost: '20' },
+                      { label: '$100', cost: '100' },
+                      { label: '$200', cost: '200' },
+                      { label: '$250', cost: '250' },
+                      { label: '$500', cost: '500' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setMonthlyCost(preset.cost);
+                          setCurrency('USD');
+                        }}
+                        className="rounded border px-1.5 py-0.5 font-mono-num text-[10px] hover:opacity-80 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {ko ? '플랜명 (선택)' : 'Plan Name'}
+                    </label>
+                    <input
+                      value={planOverride}
+                      onChange={(e) => setPlanOverride(e.target.value)}
+                      placeholder="Pro / Max / Ultra"
+                      className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {ko ? '월 금액' : 'Monthly Cost'}
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder={ko ? '200 또는 29000' : '200'}
+                      value={monthlyCost}
+                      onChange={(e) => setMonthlyCost(e.target.value)}
+                      className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                      style={inputStyle}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {ko ? '통화' : 'Currency'}
+                    </label>
+                    <select
+                      value={currency}
+                      onChange={(e) => setCurrency(e.target.value)}
+                      className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                      style={inputStyle}
+                    >
+                      <option value="USD">USD ($)</option>
+                      <option value="KRW">KRW (₩)</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {ko
+                      ? '주간 예상 총 토큰 직접 지정 (단위: B = 10억 토큰, 비워두면 자동 계산)'
+                      : 'Custom Weekly Capacity (in Billions of tokens; blank for auto)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    placeholder={ko ? '예: 18 (= 18B tokens/주)' : 'e.g. 18 (= 18B tokens/wk)'}
+                    value={customWeeklyB}
+                    onChange={(e) => setCustomWeeklyB(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Renewal date (always editable regardless of Auto/Manual pricing) */}
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
@@ -295,52 +452,6 @@ function EditAccountInner({
                   style={inputStyle}
                 />
               </div>
-            </div>
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="col-span-2">
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '월 금액' : 'Monthly Cost'}
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  placeholder={ko ? '20 또는 29000' : '200'}
-                  value={monthlyCost}
-                  onChange={(e) => setMonthlyCost(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '통화' : 'Currency'}
-                </label>
-                <select
-                  value={currency}
-                  onChange={(e) => setCurrency(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                >
-                  <option value="USD">USD ($)</option>
-                  <option value="KRW">KRW (₩)</option>
-                </select>
-              </div>
-            </div>
-            <div>
-              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                {ko
-                  ? '주간 예상 총 토큰 직접 지정 (단위: B = 10억 토큰, 비워두면 실측/티어 자동 계산)'
-                  : 'Custom Weekly Capacity Override (in Billions of tokens; leave blank for auto)'}
-              </label>
-              <input
-                type="number"
-                step="0.1"
-                placeholder={ko ? '예: 18 (= 18B tokens/주)' : 'e.g. 18 (= 18B tokens/wk)'}
-                value={customWeeklyB}
-                onChange={(e) => setCustomWeeklyB(e.target.value)}
-                className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                style={inputStyle}
-              />
             </div>
             <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
               <input
