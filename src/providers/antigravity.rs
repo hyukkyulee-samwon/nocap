@@ -121,6 +121,35 @@ async fn rpc_call(
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
+fn extract_plan_from_json(v: &Value) -> Option<String> {
+    for ptr in [
+        "/paidTier/name",
+        "/paidTier/id",
+        "/currentTier/name",
+        "/currentTier/id",
+        "/userTier/name",
+        "/userTier/id",
+        "/userStatus/userTier/name",
+        "/userStatus/userTier/id",
+        "/userStatus/planStatus/planInfo/planName",
+        "/userStatus/planStatus/planInfo/tierName",
+        "/planStatus/planInfo/planName",
+        "/plan/name",
+        "/tier/name",
+        "/tier/id",
+        "/subscriptionTier",
+        "/planName",
+    ] {
+        if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 async fn probe_local_rpc(
     client: &Client,
     scheme: &str,
@@ -133,11 +162,7 @@ async fn probe_local_rpc(
         .and_then(Value::as_str)
         .ok_or_else(|| "no email".to_owned())?
         .to_owned();
-    let plan = status
-        .pointer("/userStatus/userTier/name")
-        .or_else(|| status.pointer("/userStatus/planStatus/planInfo/planName"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let plan = extract_plan_from_json(&status);
 
     let quota = rpc_call(client, scheme, port, csrf, "RetrieveUserQuotaSummary").await?;
     let windows = parse_summary_windows(&quota)?;
@@ -365,20 +390,23 @@ async fn fetch_via_google_api(
         if let Ok(resp) = client
             .post(format!("{base}loadCodeAssist"))
             .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", "agy")
-            .json(&json!({"metadata": {"ideType": "ANTIGRAVITY"}}))
-            .timeout(std::time::Duration::from_secs(4))
+            .header("User-Agent", "antigravity/hub/2.23.0 darwin/arm64")
+            .json(&json!({
+                "metadata": {
+                    "ideType": "ANTIGRAVITY",
+                    "platform": "PLATFORM_UNSPECIFIED",
+                    "pluginType": "GEMINI"
+                }
+            }))
+            .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(plan) = v
-                        .pointer("/paidTier/name")
-                        .or_else(|| v.pointer("/currentTier/name"))
-                        .and_then(Value::as_str)
-                    {
-                        account.plan = Some(plan.to_owned());
+                    if let Some(plan) = extract_plan_from_json(&v) {
+                        tracing::info!("Antigravity loadCodeAssist detected plan: {plan}");
+                        account.plan = Some(plan);
                     }
                     if let Some(proj) = v
                         .pointer("/cloudaicompanionProject/id")
@@ -410,8 +438,25 @@ async fn fetch_via_google_api(
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
+                    if account.plan.is_none() {
+                        if let Some(plan) = extract_plan_from_json(&v) {
+                            account.plan = Some(plan);
+                        }
+                    }
                     if let Ok(windows) = parse_summary_windows(&v) {
                         account.windows = windows;
+                        // If Google cloudcode didn't return a tier name, enrich from local Antigravity RPC if matching email
+                        if account.plan.is_none() {
+                            if let Some(probed) = discover_local_rpc(client).await {
+                                let same_email = match (&account.email, &probed.email) {
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    _ => true,
+                                };
+                                if same_email && probed.plan.is_some() {
+                                    account.plan = probed.plan;
+                                }
+                            }
+                        }
                         return Ok(());
                     }
                 }
