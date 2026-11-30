@@ -186,16 +186,21 @@ async fn main() {
         });
     }
 
+    // Background startup: fast provider status check (independent of slower news fetch)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let initial_status = status::fetch_service_statuses(&st.http).await;
+            *st.service_status.write().await = initial_status;
+        });
+    }
+
     // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let (initial_news, initial_status) = tokio::join!(
-                news::fetch_news(&st.http),
-                status::fetch_service_statuses(&st.http),
-            );
+            let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
-            *st.service_status.write().await = initial_status;
 
             let discovered = providers::discover_local_accounts(&st.http, false).await;
             let existing = st.store.snapshot().await;
@@ -486,12 +491,10 @@ async fn post_discover(
         }
     }
 
-    let persisted = state.store.snapshot().await;
-    let news_snap = state.news.read().await.clone();
     Json(serde_json::json!({
         "added": added,
         "updated": updated,
-        "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
+        "dashboard": build_dashboard_full(&state, lang).await,
     }))
 }
 
@@ -703,9 +706,7 @@ async fn post_refresh_one(
     };
     providers::sync_account(&state.http, &mut acc).await;
     let _ = state.store.upsert_account(acc).await;
-    let persisted = state.store.snapshot().await;
-    let news_snap = state.news.read().await.clone();
-    Json(advisor::build_dashboard(&persisted, news_snap, lang)).into_response()
+    Json(build_dashboard_full(&state, lang).await).into_response()
 }
 
 async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
