@@ -406,18 +406,30 @@ impl UpdateManager {
                         if let Some(sha) = val.get("sha").and_then(Value::as_str) {
                             let short = sha.chars().take(7).collect::<String>();
                             if !short.is_empty() && short != CURRENT_COMMIT {
-                                has_commit_update = true;
-                                if release_notes.is_none() {
+                                // Only treat remote `main` as an update if it is NOT already an ancestor
+                                // of our local HEAD (prevents false "새 커밋 있음" when running local builds ahead of origin).
+                                let already_included = if let Some(ref rd) = repo_dir_opt {
+                                    Command::new("git")
+                                        .args(["merge-base", "--is-ancestor", sha, CURRENT_COMMIT])
+                                        .current_dir(rd)
+                                        .status()
+                                        .await
+                                        .is_ok_and(|s| s.success())
+                                } else {
+                                    false
+                                };
+                                if !already_included {
+                                    has_commit_update = true;
                                     release_notes = val
                                         .pointer("/commit/message")
                                         .and_then(Value::as_str)
                                         .map(|s| s.lines().next().unwrap_or(s).to_owned());
+                                    release_url = val
+                                        .get("html_url")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                        .or(release_url);
                                 }
-                                release_url = val
-                                    .get("html_url")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .or(release_url);
                             }
                             latest_commit = Some(short);
                         }
