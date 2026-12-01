@@ -37,6 +37,7 @@ import type {
 } from '../types';
 import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
 import { LogoMark } from './Logo';
+import { MarkdownContent } from './MarkdownContent';
 
 export type SettingsTab = 'general' | 'notifications' | 'setup';
 
@@ -819,14 +820,14 @@ export function SetupGuideModal({
 
                 {updateStatus?.update_available && updateStatus.release_notes && (
                   <div
-                    className="mt-3 max-h-24 overflow-y-auto rounded-lg border p-2.5 text-[11px] leading-relaxed whitespace-pre-wrap"
+                    className="mt-3 max-h-44 overflow-y-auto rounded-lg border px-3.5 py-2.5 text-[11.5px] leading-relaxed"
                     style={{
                       backgroundColor: 'var(--surface)',
                       borderColor: 'var(--border)',
                       color: 'var(--ink-secondary)',
                     }}
                   >
-                    {updateStatus.release_notes}
+                    <MarkdownContent text={updateStatus.release_notes} />
                   </div>
                 )}
 
