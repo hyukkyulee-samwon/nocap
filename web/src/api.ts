@@ -15,6 +15,7 @@ import type {
   SessionDetail,
   SessionSummary,
   SetupStatus,
+  TelegramStatus,
   UpdateStatus,
   UsageAnalytics,
 } from './types';
@@ -231,8 +232,32 @@ export const api = {
       body: JSON.stringify({ menu_bar_mode }),
     }),
   setSyncIntervalMins: (sync_interval_mins: number) =>
-    request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number }>('/api/prefs', {
+    request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover_codex?: boolean }>('/api/prefs', {
       method: 'PATCH',
       body: JSON.stringify({ sync_interval_mins }),
     }),
+  setAutoFailoverCodex: (auto_failover_codex: boolean) =>
+    request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover_codex: boolean }>('/api/prefs', {
+      method: 'PATCH',
+      body: JSON.stringify({ auto_failover_codex }),
+    }),
+  getTelegramStatus: () => request<TelegramStatus>('/api/telegram/status'),
+  pairTelegram: (bot_token: string, chat_id?: number | null) =>
+    request<TelegramStatus>('/api/telegram/pair', {
+      method: 'POST',
+      body: JSON.stringify({ bot_token, chat_id: chat_id ?? null }),
+    }),
+  updateTelegramSettings: (patch: {
+    enabled?: boolean;
+    notify_alerts?: boolean;
+    notify_sessions?: boolean;
+    allow_remote_commands?: boolean;
+    chat_id?: number;
+  }) =>
+    request<TelegramStatus>('/api/telegram/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  testTelegram: () => request<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }),
+  disconnectTelegram: () => request<TelegramStatus>('/api/telegram', { method: 'DELETE' }),
 };

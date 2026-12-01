@@ -426,12 +426,277 @@ async fn fetch_text_for_client(
     }
 }
 
-pub async fn run_cli_cook(task: Option<String>, full: bool, force_refresh: bool, lang: &str) {
+pub fn format_status_bar_text(dash: &DashboardResponse, task: Option<&str>) -> String {
+    let task_clean = task
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let top = match &task_clean {
+        Some(t) => dash
+            .recommendations
+            .iter()
+            .find(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(t)))
+            .or_else(|| dash.recommendations.first()),
+        None => dash.recommendations.first(),
+    };
+
+    let short_code = |p: ProviderKind| match p {
+        ProviderKind::Codex => "CDX",
+        ProviderKind::Claude => "CLD",
+        ProviderKind::Antigravity => "AGY",
+    };
+
+    let best_pct = |p: ProviderKind| -> Option<i64> {
+        dash.accounts
+            .iter()
+            .filter(|a| a.enabled && a.provider == p)
+            .filter_map(|a| {
+                a.windows
+                    .iter()
+                    .find(|w| w.window_seconds.is_some_and(|s| s >= 86_400))
+                    .or_else(|| a.windows.first())
+                    .and_then(|w| w.remaining_percent)
+            })
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|v| v.round() as i64)
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = top {
+        let pct = t
+            .weekly_remaining
+            .or(t.session_remaining)
+            .map(|v| format!("{}%", v.round() as i64))
+            .unwrap_or_else(|| "—".into());
+        parts.push(format!("#1 {} {}", short_code(t.provider), pct));
+    }
+    for p in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity] {
+        if top.is_some_and(|t| t.provider == p) {
+            continue;
+        }
+        if let Some(pct) = best_pct(p) {
+            parts.push(format!("{} {}%", short_code(p), pct));
+        }
+    }
+    if parts.is_empty() {
+        "[nocap: no accounts]".into()
+    } else {
+        format!("[{}]", parts.join(" · "))
+    }
+}
+
+pub async fn run_cli_cook(
+    task: Option<String>,
+    full: bool,
+    bar: bool,
+    force_refresh: bool,
+    lang: &str,
+) {
+    if bar {
+        let http = providers::build_http_client();
+        if let Ok(resp) = http
+            .get(format!("{SERVER_URL}/api/dashboard?lang=en"))
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(recs) = val.get("recommendations").and_then(Value::as_array) {
+                    let top = recs.first();
+                    let short = |p: &str| -> &'static str {
+                        match p {
+                            "codex" => "CDX",
+                            "claude" => "CLD",
+                            "antigravity" => "AGY",
+                            _ => "AI",
+                        }
+                    };
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut top_prov = String::new();
+                    if let Some(t) = top {
+                        let p = t.get("provider").and_then(Value::as_str).unwrap_or("");
+                        top_prov = p.to_owned();
+                        let pct = t
+                            .get("weekly_remaining")
+                            .or_else(|| t.get("session_remaining"))
+                            .and_then(Value::as_f64)
+                            .map(|v| format!("{}%", v.round() as i64))
+                            .unwrap_or_else(|| "—".into());
+                        parts.push(format!("#1 {} {}", short(p), pct));
+                    }
+                    if let Some(accs) = val.get("accounts").and_then(Value::as_array) {
+                        for prov in ["codex", "claude", "antigravity"] {
+                            if prov == top_prov {
+                                continue;
+                            }
+                            let best = accs
+                                .iter()
+                                .filter(|a| a.get("enabled").and_then(Value::as_bool) != Some(false))
+                                .filter(|a| a.get("provider").and_then(Value::as_str) == Some(prov))
+                                .filter_map(|a| {
+                                    a.get("windows")
+                                        .and_then(Value::as_array)?
+                                        .iter()
+                                        .find(|w| {
+                                            w.get("window_seconds")
+                                                .and_then(Value::as_u64)
+                                                .is_some_and(|s| s >= 86_400)
+                                        })
+                                        .or_else(|| a.get("windows").and_then(Value::as_array)?.first())
+                                        .and_then(|w| w.get("remaining_percent"))
+                                        .and_then(Value::as_f64)
+                                })
+                                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                            if let Some(pct) = best {
+                                parts.push(format!("{} {}%", short(prov), pct.round() as i64));
+                            }
+                        }
+                    }
+                    if !parts.is_empty() {
+                        println!("[{}]", parts.join(" · "));
+                        return;
+                    }
+                }
+            }
+        }
+        // Offline fallback
+        let store = Store::load();
+        let persisted = store.snapshot().await;
+        let dash = advisor::build_dashboard(&persisted, NewsSnapshot::default(), lang);
+        println!("{}", format_status_bar_text(&dash, task.as_deref()));
+        return;
+    }
+
     match fetch_text_for_client(task.as_deref(), full, force_refresh, lang).await {
         Ok(text) => println!("{text}"),
         Err(e) => {
             eprintln!("nocap error: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Smart Cook-Order router (`nocap run [--task coding|writing|reasoning] [--dry-run] [prompt]`).
+/// Picks the live #1 account to burn first, auto-switches Codex CLI if needed, and launches the native CLI.
+pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Option<String>) {
+    let http = providers::build_http_client();
+    let dash_val: Value = match http
+        .get(format!("{SERVER_URL}/api/dashboard?lang=ko"))
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+        _ => {
+            let store = Store::load();
+            let persisted = store.snapshot().await;
+            let dash = advisor::build_dashboard(&persisted, NewsSnapshot::default(), "ko");
+            serde_json::to_value(dash).unwrap_or(Value::Null)
+        }
+    };
+
+    let Some(recs) = dash_val.get("recommendations").and_then(Value::as_array) else {
+        eprintln!("nocap: 연결된 계정이 없습니다. http://127.0.0.1:4747 에서 계정을 연결해 주세요.");
+        std::process::exit(1);
+    };
+
+    let task_low = task.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let picked = match task_low.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+        Some(t) => recs
+            .iter()
+            .find(|r| {
+                r.get("task_tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|tag| tag.eq_ignore_ascii_case(t))
+                    })
+            })
+            .or_else(|| recs.first()),
+        None => recs.first(),
+    };
+
+    let Some(top) = picked else {
+        eprintln!("nocap: 사용 가능한 계정이 없습니다.");
+        std::process::exit(1);
+    };
+
+    let acc_id = top.get("account_id").and_then(Value::as_str).unwrap_or("");
+    let provider = top.get("provider").and_then(Value::as_str).unwrap_or("");
+    let provider_name = top.get("provider_name").and_then(Value::as_str).unwrap_or(provider);
+    let label = top.get("label").and_then(Value::as_str).unwrap_or("");
+    let tier = top.get("tier_label").and_then(Value::as_str).unwrap_or("");
+    let score = top.get("score").and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
+    let headline = top.get("headline").and_then(Value::as_str).unwrap_or("");
+
+    println!("🔥 nocap #1 선택: {provider_name} [{label} · {tier}] (점수 {score})");
+    if !headline.is_empty() {
+        println!("   이유: {headline}");
+    }
+
+    if dry_run {
+        println!("   (dry-run) 실행 대상: {provider}");
+        return;
+    }
+
+    match provider {
+        "codex" => {
+            // Ensure ~/.codex/auth.json points to this exact #1 Codex account
+            let is_active = dash_val
+                .get("accounts")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(acc_id)))
+                .and_then(|a| a.get("is_active_local"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !is_active && !acc_id.is_empty() {
+                println!("⚡ Codex CLI 계정 자동 전환 중 → {label} ...");
+                let _ = http
+                    .post(format!("{SERVER_URL}/api/accounts/{acc_id}/activate-codex?lang=ko"))
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await;
+            }
+            let mut cmd = std::process::Command::new("codex");
+            if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                cmd.arg(p);
+            }
+            let status = cmd.status();
+            if let Err(e) = status {
+                eprintln!("codex 실행 실패: {e}");
+                std::process::exit(1);
+            }
+        }
+        "claude" => {
+            let mut cmd = std::process::Command::new("claude");
+            if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                cmd.arg(p);
+            }
+            let status = cmd.status();
+            if let Err(e) = status {
+                eprintln!("claude 실행 실패: {e}");
+                std::process::exit(1);
+            }
+        }
+        "antigravity" => {
+            if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok(mut pb) = std::process::Command::new("pbcopy")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = pb.stdin.take() {
+                        let _ = stdin.write_all(p.as_bytes());
+                    }
+                    let _ = pb.wait();
+                }
+                println!("📋 프롬프트를 클립보드에 복사했습니다 — Antigravity 앱에 Cmd+V로 붙여넣으세요.");
+            }
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Antigravity"])
+                .status();
+        }
+        other => {
+            eprintln!("지원하지 않는 프로바이더: {other}");
         }
     }
 }

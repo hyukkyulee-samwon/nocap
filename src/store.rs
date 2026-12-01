@@ -1,6 +1,6 @@
 use crate::models::{
     AccountRecord, AccountSource, AccountUsageLedger, AutoStart5hSettings, DailyQuotaDelta,
-    NotificationSettings, PersistedStore, PromoEvent, ProviderKind,
+    NotificationSettings, PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::{collections::HashMap, path::PathBuf};
@@ -178,6 +178,23 @@ impl Store {
         settings.active_end_hour = settings.active_end_hour.min(23);
         let mut guard = self.data.write().await;
         guard.auto_start_5h = settings.clone();
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(settings)
+    }
+
+    pub async fn set_auto_failover_codex(&self, enabled: bool) -> Result<bool, String> {
+        let mut guard = self.data.write().await;
+        guard.auto_failover_codex = enabled;
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(enabled)
+    }
+
+    pub async fn update_telegram(
+        &self,
+        settings: TelegramSettings,
+    ) -> Result<TelegramSettings, String> {
+        let mut guard = self.data.write().await;
+        guard.telegram = settings.clone();
         Self::persist_locked(&self.path, &guard).await?;
         Ok(settings)
     }

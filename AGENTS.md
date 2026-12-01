@@ -81,9 +81,27 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
 3. **Verify instant in-chat CLI:**
    ```bash
    nocap cook
+   nocap cook --bar       # Single-line prompt/tmux bar: [#1 CDX 56% · CLD 40% · AGY 95%]
+   nocap run --dry-run    # Preview which #1 account `nocap run` would auto-route to
    ```
 
-4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
+4. *(Optional)* **Connect Telegram Mobile Alerts & Remote Bot (1-Click Auto-Pairing):**
+   If the user gives you a Telegram bot token from `@BotFather` (`/newbot`), pair it automatically:
+   ```bash
+   # Step 1: Register token & start auto-pairing (returns deep_link: https://t.me/<bot>?start=nocap)
+   DEEP_LINK=$(curl -s -X POST http://127.0.0.1:4747/api/telegram/pair \
+     -H "Content-Type: application/json" \
+     -d '{"bot_token":"<BOT_TOKEN>"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['deep_link'])")
+
+   # Step 2: Open Telegram deep link so user taps [Start] once — nocap auto-captures chat_id!
+   open "$DEEP_LINK"
+
+   # Step 3: Verify pairing completed (never prints raw bot_token)
+   curl -s http://127.0.0.1:4747/api/telegram/status
+   ```
+   Once paired, the user gets mobile pushes for global resets, #1 priority changes, 5h auto-starts, Codex 0% auto-failover, and agent session completions, and can run `/cook`, `/start5h`, `/switch`, `/sessions`, `/refresh` from Telegram.
+
+5. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
    ```bash
    claude mcp add nocap -- "$(pwd)/target/release/nocap" --mcp
    ```

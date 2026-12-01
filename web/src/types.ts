@@ -53,6 +53,7 @@ export interface NotificationSettings {
   priority_change: boolean;
   service_outage: boolean;
   session_recovery: boolean;
+  session_done?: boolean;
   reset_countdown_enabled: boolean;
   reset_countdown_minutes: number[];
   unused_quota_warning: boolean;
@@ -65,6 +66,20 @@ export interface AutoStart5hSettings {
   claude: boolean;
   antigravity: boolean;
   codex: boolean;
+}
+
+export interface TelegramStatus {
+  enabled: boolean;
+  connected: boolean;
+  pairing: boolean;
+  bot_username: string | null;
+  deep_link: string | null;
+  chat_label: string | null;
+  chat_id_masked: string | null;
+  notify_alerts: boolean;
+  notify_sessions: boolean;
+  allow_remote_commands: boolean;
+  last_error: string | null;
 }
 
 export interface TimelineEvent {
@@ -300,6 +315,7 @@ export interface DashboardResponse {
   promo_events: PromoEvent[];
   notifications: NotificationSettings;
   auto_start_5h?: AutoStart5hSettings;
+  auto_failover_codex?: boolean;
   menu_bar_mode: MenuBarMode;
   sync_interval_mins: number;
   service_status: ServiceStatusItem[];
