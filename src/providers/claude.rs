@@ -635,6 +635,116 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
     out
 }
 
+fn find_claude_binary() -> Option<std::path::PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/bin/claude",
+            ".claude/local/claude",
+            ".bun/bin/claude",
+            ".npm-global/bin/claude",
+        ] {
+            let p = home.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for abs in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+        let p = std::path::PathBuf::from(abs);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Sends a minimal 1-token ping to kick off Claude's 5-hour rolling session timer.
+///
+/// Primary path uses the official first-party `claude` CLI with `--no-session-persistence`,
+/// `--disable-slash-commands`, `--tools ""`, and `--model haiku` in `/tmp` so ZERO chat
+/// history or project hooks are touched. Falls back to the OAuth Messages API if CLI is absent.
+pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
+    if account.source == AccountSource::OAuth {
+        let needs_refresh = account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.expires_at)
+            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
+        if needs_refresh {
+            let _ = refresh_oauth_token(client, account).await;
+        }
+    }
+
+    let oauth_token = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.clone())
+        .filter(|s| !s.is_empty());
+
+    // 1. Official 1st-party Claude Code CLI (no session history, zero tools, haiku)
+    if let Some(bin) = find_claude_binary() {
+        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let enriched_path = format!(
+            "{}/.local/bin:{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            home.display(),
+            home.display()
+        );
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "-p",
+            "ok",
+            "--model",
+            "haiku",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--tools",
+            "",
+        ])
+        .current_dir("/tmp")
+        .env("PATH", enriched_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+        // For non-local OAuth accounts, target that specific account via CLAUDE_CODE_OAUTH_TOKEN
+        if account.source == AccountSource::OAuth {
+            if let Some(ref tok) = oauth_token {
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
+            }
+        }
+
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
+        {
+            if out.status.success() {
+                return Ok("Claude CLI (haiku)".into());
+            }
+        }
+    }
+
+    // 2. Direct OAuth Messages API fallback (max_tokens = 1)
+    let token = oauth_token.ok_or_else(|| "Claude 인증 토큰 및 CLI를 찾을 수 없습니다".to_owned())?;
+    let resp = client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", USER_AGENT)
+        .json(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "ok" }]
+        }))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| super::format_network_error("Claude 5h 시동", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Claude 5h 시동 거부 (HTTP {})", resp.status()));
+    }
+    Ok("Claude API (haiku)".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

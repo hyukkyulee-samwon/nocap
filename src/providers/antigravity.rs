@@ -620,3 +620,207 @@ pub fn sanitize_id(input: &str) -> String {
         })
         .collect()
 }
+
+/// Sends a minimal 1-token request to Antigravity's Cloud Code Assist endpoint to start
+/// either the `Gemini Session (5h)` or `Claude (3P) Session (5h)` rolling timer.
+pub async fn start_5h_window(
+    client: &Client,
+    account: &mut AccountRecord,
+    window_id: Option<&str>,
+) -> Result<String, String> {
+    // Ensure OAuth credentials exist (fallback to Keychain if local RPC account has none)
+    if account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.as_ref())
+        .is_none()
+    {
+        if let Some(kc) = discover_keychain().await {
+            account.credentials = kc.credentials;
+        }
+    }
+
+    let needs_refresh = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.expires_at)
+        .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
+    if needs_refresh
+        || account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.access_token.as_ref())
+            .is_none()
+    {
+        let _ = refresh_google_token(client, account).await;
+    }
+
+    let token = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Antigravity OAuth 토큰이 없어 5h 자동 시동을 실행할 수 없습니다 (Google OAuth로 계정을 연결해 주세요)".to_owned()
+        })?;
+
+    let target_is_3p = window_id
+        .map(|w| {
+            let lw = w.to_ascii_lowercase();
+            lw.contains("3p") || lw.contains("claude")
+        })
+        .unwrap_or(false);
+
+    let mut project_id = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.project_id.clone())
+        .filter(|s| !s.is_empty());
+
+    let mut last_err = "Antigravity 5h 시동 요청 실패".to_owned();
+    for base in [
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:",
+        "https://cloudcode-pa.googleapis.com/v1internal:",
+    ] {
+        // Resolve project_id if missing
+        if project_id.is_none() {
+            if let Ok(resp) = client
+                .post(format!("{base}loadCodeAssist"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("User-Agent", "antigravity/hub/2.23.0 darwin/arm64")
+                .json(&json!({
+                    "metadata": {
+                        "ideType": "ANTIGRAVITY",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI"
+                    }
+                }))
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(proj) = v
+                            .pointer("/cloudaicompanionProject/id")
+                            .or_else(|| v.get("cloudaicompanionProject"))
+                            .and_then(Value::as_str)
+                        {
+                            project_id = Some(proj.to_owned());
+                            if let Some(creds) = account.credentials.as_mut() {
+                                creds.project_id = project_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dynamically resolve an exact supported live model ID for the target bucket
+        let mut model_candidates: Vec<String> = Vec::new();
+        let avail_payload = project_id
+            .as_ref()
+            .map(|p| json!({ "project": p }))
+            .unwrap_or_else(|| json!({}));
+        if let Ok(resp) = client
+            .post(format!("{base}fetchAvailableModels"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("User-Agent", "antigravity/hub/2.23.0 darwin/arm64")
+            .json(&avail_payload)
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(models) = v.get("models").and_then(Value::as_object) {
+                        let mut preferred: Vec<String> = Vec::new();
+                        let mut secondary: Vec<String> = Vec::new();
+                        for (model_id, meta) in models {
+                            if meta.get("isInternal").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
+                            let low = model_id.to_ascii_lowercase();
+                            if target_is_3p {
+                                if low.contains("claude") && low.contains("sonnet") {
+                                    preferred.push(model_id.clone());
+                                } else if low.contains("claude") {
+                                    secondary.push(model_id.clone());
+                                }
+                            } else if low.contains("gemini") && low.contains("flash") {
+                                preferred.push(model_id.clone());
+                            } else if low.contains("gemini") {
+                                secondary.push(model_id.clone());
+                            }
+                        }
+                        preferred.sort();
+                        secondary.sort();
+                        model_candidates.extend(preferred);
+                        model_candidates.extend(secondary);
+                    }
+                }
+            }
+        }
+
+        if model_candidates.is_empty() {
+            if target_is_3p {
+                model_candidates = vec![
+                    "claude-sonnet-4-6".into(),
+                    "claude-sonnet-4-5".into(),
+                    "claude-opus-4-6-thinking".into(),
+                ];
+            } else {
+                model_candidates = vec![
+                    "gemini-3-flash".into(),
+                    "gemini-2.5-flash".into(),
+                    "gemini-3-pro-low".into(),
+                ];
+            }
+        }
+
+        for model_id in model_candidates.into_iter().take(3) {
+            let mut body = json!({
+                "model": model_id,
+                "userAgent": "antigravity",
+                "requestId": format!("nocap-ping-{}", uuid::Uuid::new_v4()),
+                "request": {
+                    "contents": [
+                        { "role": "user", "parts": [{ "text": "ok" }] }
+                    ],
+                    "generationConfig": {
+                        "maxOutputTokens": 4
+                    }
+                }
+            });
+            if let Some(ref proj) = project_id {
+                body["project"] = json!(proj);
+            }
+
+            match client
+                .post(format!("{base}generateContent"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("User-Agent", "antigravity/hub/2.23.0 darwin/arm64")
+                .header("Content-Type", "application/json")
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    return Ok(format!("Antigravity ({model_id})"));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_text = resp.text().await.unwrap_or_default();
+                    let short = err_text.chars().take(120).collect::<String>();
+                    last_err = format!("Antigravity {model_id} HTTP {status}: {short}");
+                }
+                Err(e) => {
+                    last_err = super::format_network_error("Antigravity 5h 시동", &e);
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, Play, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
 import type { PublicAccount } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
@@ -23,11 +23,13 @@ interface Props {
   refreshing: boolean;
   activating?: boolean;
   redeemingCreditId?: string | null;
+  starting5hWindowId?: string | null;
   onRefresh: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onActivateCodex?: () => void;
   onUseBankedReset?: (creditId: string) => void;
+  onStart5hWindow?: (windowId: string) => void;
 }
 
 export function AccountCard({
@@ -38,11 +40,13 @@ export function AccountCard({
   refreshing,
   activating = false,
   redeemingCreditId = null,
+  starting5hWindowId = null,
   onRefresh,
   onEdit,
   onDelete,
   onActivateCodex,
   onUseBankedReset,
+  onStart5hWindow,
 }: Props) {
   const [showResets, setShowResets] = useState(false);
   const t = TEXT[lang];
@@ -311,20 +315,63 @@ export function AccountCard({
           ) : (
             account.windows.map((w) => {
               const pct = w.remaining_percent !== null ? Math.round(w.remaining_percent) : null;
+              const is5hWin =
+                (w.window_seconds !== null && w.window_seconds <= 21600) ||
+                w.label.toLowerCase().includes('5h') ||
+                w.label.toLowerCase().includes('session');
+              const clockStopped = !w.resets_at || new Date(w.resets_at).getTime() <= Date.now();
+              const canStart5h =
+                is5hWin &&
+                clockStopped &&
+                w.remaining_percent !== null &&
+                w.remaining_percent >= 99 &&
+                Boolean(onStart5hWindow);
+              const startingThis = starting5hWindowId === w.id;
               const localResetTip = w.resets_at
                 ? `${lang === 'ko' ? '리셋: ' : 'Resets '}${formatShortDate(w.resets_at, lang, true)}`
                 : undefined;
               return (
                 <div key={w.id} title={localResetTip}>
-                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-medium" style={{ color: 'var(--ink-secondary)' }}>
                       {w.label}
                     </span>
-                    <div className="flex items-baseline gap-2 font-mono-num">
-                      {w.resets_at && (
-                        <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-                          {formatCountdown(w.resets_at, lang)} · {formatShortDate(w.resets_at, lang)}
-                        </span>
+                    <div className="flex items-center gap-2 font-mono-num">
+                      {canStart5h ? (
+                        <button
+                          type="button"
+                          disabled={startingThis}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onStart5hWindow?.(w.id);
+                          }}
+                          title={
+                            lang === 'ko'
+                              ? '최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다'
+                              : 'Send a tiny 1-token ping to start this 5h rolling reset clock right now'
+                          }
+                          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-sans text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--ink)',
+                          }}
+                        >
+                          <Play className="h-2.5 w-2.5 fill-current" />
+                          {startingThis
+                            ? lang === 'ko'
+                              ? '시동 중...'
+                              : 'Starting...'
+                            : lang === 'ko'
+                              ? '5h 시동'
+                              : 'Start 5h'}
+                        </button>
+                      ) : (
+                        w.resets_at && (
+                          <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                            {formatCountdown(w.resets_at, lang)} · {formatShortDate(w.resets_at, lang)}
+                          </span>
+                        )
                       )}
                       <span className="w-9 text-right text-xs font-bold">
                         {pct !== null ? `${pct}%` : '—'}

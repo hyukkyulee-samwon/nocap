@@ -121,6 +121,46 @@ fn default_reset_countdown_minutes() -> Vec<u32> {
     vec![60, 30, 15, 5, 1, 0]
 }
 
+fn default_auto_start_hour() -> u8 {
+    7
+}
+
+fn default_auto_end_hour() -> u8 {
+    22
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoStart5hSettings {
+    /// Master switch: automatically send a tiny 1-token ping to start idle 5h rolling session timers
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Local clock hour (0..=23) when auto-start window opens (default: 07:00)
+    #[serde(default = "default_auto_start_hour")]
+    pub active_start_hour: u8,
+    /// Local clock hour (0..=23) when auto-start window closes (default: 22:00)
+    #[serde(default = "default_auto_end_hour")]
+    pub active_end_hour: u8,
+    #[serde(default = "default_true")]
+    pub claude: bool,
+    #[serde(default = "default_true")]
+    pub antigravity: bool,
+    #[serde(default = "default_true")]
+    pub codex: bool,
+}
+
+impl Default for AutoStart5hSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active_start_hour: default_auto_start_hour(),
+            active_end_hour: default_auto_end_hour(),
+            claude: true,
+            antigravity: true,
+            codex: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationSettings {
     #[serde(default = "default_true")]
@@ -416,6 +456,7 @@ pub struct DashboardResponse {
     pub news: NewsSnapshot,
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
+    pub auto_start_5h: AutoStart5hSettings,
     pub menu_bar_mode: String,
     pub sync_interval_mins: u32,
     pub service_status: Vec<ServiceStatusItem>,
@@ -450,6 +491,8 @@ pub struct PersistedStore {
     pub promo_events: Vec<PromoEvent>,
     #[serde(default)]
     pub notifications: NotificationSettings,
+    #[serde(default)]
+    pub auto_start_5h: AutoStart5hSettings,
     #[serde(default = "default_menu_bar_mode")]
     pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")]

@@ -802,3 +802,100 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
     out.sort_by_key(|c| c.expires_at);
     out
 }
+
+/// Sends a minimal 1-token ping to start an idle Codex 5h session timer (for Codex plans that have a 5h window).
+/// Uses `codex exec --ephemeral` when targeting the currently active local account, or the direct
+/// Codex responses endpoint (`store: false`) for multi-account OAuth accounts.
+pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
+    let ext_id = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.clone());
+    let is_active_local = ext_id
+        .as_deref()
+        .zip(read_active_local_account_id())
+        .is_some_and(|(a, b)| a == b);
+
+    if is_active_local {
+        if let Some(bin) = find_codex_binary() {
+            let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let enriched_path = format!(
+                "{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin",
+                home.display(),
+                home.display()
+            );
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.args([
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-5.1-codex-mini",
+                "reply ok",
+            ])
+            .current_dir("/tmp")
+            .env("PATH", enriched_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
+            {
+                if out.status.success() {
+                    return Ok("Codex CLI (--ephemeral)".into());
+                }
+            }
+        }
+    }
+
+    // Fallback / multi-account path: direct Codex responses API with store=false
+    if account.source == AccountSource::OAuth {
+        let exp = account.credentials.as_ref().and_then(|c| {
+            c.expires_at
+                .or_else(|| c.access_token.as_deref().and_then(jwt_exp))
+        });
+        if exp.is_some_and(|e| e <= Utc::now().timestamp() + 120) {
+            let _ = refresh_oauth_token(client, account).await;
+        }
+    }
+
+    let (token, account_id) = {
+        let creds = account
+            .credentials
+            .as_ref()
+            .ok_or_else(|| "Codex 인증 정보가 없습니다".to_owned())?;
+        (
+            creds
+                .access_token
+                .clone()
+                .ok_or_else(|| "Codex Access token 없음".to_owned())?,
+            creds
+                .external_account_id
+                .clone()
+                .ok_or_else(|| "ChatGPT Account ID 없음".to_owned())?,
+        )
+    };
+
+    let resp = client
+        .post("https://chatgpt.com/backend-api/codex/responses")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("ChatGPT-Account-Id", &account_id)
+        .header("Accept", "text/event-stream")
+        .header("Originator", "Codex Desktop")
+        .json(&serde_json::json!({
+            "model": "gpt-5.1-codex-mini",
+            "instructions": "Reply with ok.",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ok" }] }],
+            "store": false,
+            "stream": true
+        }))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| super::format_network_error("Codex 5h 시동", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Codex 5h 시동 거부 (HTTP {})", resp.status()));
+    }
+    Ok("Codex API (mini)".into())
+}

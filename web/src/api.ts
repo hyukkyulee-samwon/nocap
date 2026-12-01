@@ -1,4 +1,5 @@
 import type {
+  AutoStart5hSettings,
   BankedResetCredit,
   BillingInfo,
   DashboardResponse,
@@ -123,6 +124,21 @@ export const api = {
     request<NotificationSettings>('/api/notifications', {
       method: 'PATCH',
       body: JSON.stringify(settings),
+    }),
+  updateAutoStart5h: (settings: AutoStart5hSettings) =>
+    request<AutoStart5hSettings>('/api/auto-start-5h', {
+      method: 'PATCH',
+      body: JSON.stringify(settings),
+    }),
+  start5hWindow: (accountId: string, windowId: string | undefined, lang: 'en' | 'ko' = 'en') =>
+    request<{
+      ok: boolean;
+      via: string;
+      window_label: string;
+      dashboard: DashboardResponse;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/start-5h?lang=${lang}`, {
+      method: 'POST',
+      body: JSON.stringify({ window_id: windowId ?? null }),
     }),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', { method: 'POST' }),
   getSessions: (limit = 40) => request<SessionSummary[]>(`/api/sessions?limit=${limit}`),

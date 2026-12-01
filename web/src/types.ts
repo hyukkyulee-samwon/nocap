@@ -58,6 +58,15 @@ export interface NotificationSettings {
   unused_quota_warning: boolean;
 }
 
+export interface AutoStart5hSettings {
+  enabled: boolean;
+  active_start_hour: number;
+  active_end_hour: number;
+  claude: boolean;
+  antigravity: boolean;
+  codex: boolean;
+}
+
 export interface TimelineEvent {
   id: string;
   kind: 'banked_expiry' | 'weekly_reset' | 'renewal' | 'promo_expiry' | string;
@@ -290,6 +299,7 @@ export interface DashboardResponse {
   news: NewsSnapshot;
   promo_events: PromoEvent[];
   notifications: NotificationSettings;
+  auto_start_5h?: AutoStart5hSettings;
   menu_bar_mode: MenuBarMode;
   sync_interval_mins: number;
   service_status: ServiceStatusItem[];

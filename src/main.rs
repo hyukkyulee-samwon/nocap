@@ -19,7 +19,7 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{delete, get, patch, post},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Timelike, Utc};
 use models::*;
 use notifier::Notifier;
 use oauth::OAuthManager;
@@ -41,6 +41,7 @@ struct AppState {
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
+    auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
     web_dist: Option<PathBuf>,
 }
 
@@ -137,6 +138,7 @@ async fn main() {
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
+        auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
         web_dist: web_dist.clone(),
     });
 
@@ -181,6 +183,7 @@ async fn main() {
                                 let _ = st_ref.store.upsert_account(acc).await;
                             }
                         }
+                        run_auto_start_5h_pass(&st_ref).await;
                     });
                 }
             }
@@ -206,13 +209,14 @@ async fn main() {
             let discovered = providers::discover_local_accounts(&st.http, false).await;
             let existing = st.store.snapshot().await;
             for acc in discovered {
-                if !existing.accounts.iter().any(|a| a.id == acc.id) {
+                if !existing.accounts.iter().any(|a| accounts_match(a, &acc)) {
                     let _ = st.store.upsert_account(acc).await;
                 }
             }
-            // Refresh all existing accounts once, then immediately evaluate important alerts
+            // Refresh all existing accounts once, then evaluate alerts & idle 5h auto-start
             refresh_all_accounts(&st).await;
             evaluate_notifications_now(&st).await;
+            run_auto_start_5h_pass(&st).await;
         });
     }
 
@@ -234,6 +238,7 @@ async fn main() {
                 *st.news.write().await = latest_news;
                 *st.service_status.write().await = latest_status;
                 evaluate_notifications_now(&st).await;
+                run_auto_start_5h_pass(&st).await;
             }
         });
     }
@@ -254,6 +259,7 @@ async fn main() {
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/refresh", post(post_refresh_one))
         .route("/accounts/{id}/activate-codex", post(post_activate_codex))
+        .route("/accounts/{id}/start-5h", post(post_start_5h_window))
         .route(
             "/accounts/{id}/banked-resets/{credit_id}/use",
             post(post_use_banked_reset),
@@ -261,6 +267,7 @@ async fn main() {
         .route("/analytics", get(get_analytics))
         .route("/status", get(get_service_status))
         .route("/prefs", patch(patch_prefs))
+        .route("/auto-start-5h", patch(patch_auto_start_5h))
         .route("/news/refresh", post(post_refresh_news))
         .route("/promos", post(post_promo))
         .route("/promos/{id}", delete(delete_promo))
@@ -475,8 +482,16 @@ async fn post_discover(
     let mut updated = 0usize;
 
     for mut acc in discovered {
-        if let Some(prev) = existing.accounts.iter().find(|a| a.id == acc.id) {
+        if let Some(prev) = existing.accounts.iter().find(|a| accounts_match(a, &acc)) {
+            if prev.id != acc.id && prev.source == AccountSource::OAuth {
+                let mut existing_oauth = prev.clone();
+                providers::sync_account(&state.http, &mut existing_oauth).await;
+                let _ = state.store.upsert_account(existing_oauth).await;
+                updated += 1;
+                continue;
+            }
             // Preserve user billing, label, native note, manual banked resets
+            acc.id = prev.id.clone();
             acc.billing = prev.billing.clone();
             acc.manual_banked_resets = prev.manual_banked_resets.clone();
             if !prev.label.is_empty() && prev.label != "Claude 로컬 계정" {
@@ -1328,6 +1343,210 @@ async fn post_use_banked_reset(
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+fn accounts_match(existing: &AccountRecord, candidate: &AccountRecord) -> bool {
+    if existing.id == candidate.id {
+        return true;
+    }
+    if existing.provider == ProviderKind::Codex && candidate.provider == ProviderKind::Codex {
+        let a_ext = existing
+            .credentials
+            .as_ref()
+            .and_then(|c| c.external_account_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let b_ext = candidate
+            .credentials
+            .as_ref()
+            .and_then(|c| c.external_account_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if a_ext.is_some() && a_ext == b_ext {
+            return true;
+        }
+    }
+    false
+}
+
+fn in_active_hours(hour: u8, start: u8, end: u8) -> bool {
+    if start == end {
+        return true;
+    }
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
+    let persisted = state.store.snapshot().await;
+    let cfg = &persisted.auto_start_5h;
+    if !cfg.enabled {
+        return;
+    }
+    let now_local_hour = Local::now().hour() as u8;
+    if !in_active_hours(now_local_hour, cfg.active_start_hour, cfg.active_end_hour) {
+        return;
+    }
+
+    let now = Utc::now();
+    for mut acc in persisted.accounts {
+        if !acc.enabled {
+            continue;
+        }
+        let provider_on = match acc.provider {
+            ProviderKind::Claude => cfg.claude,
+            ProviderKind::Antigravity => cfg.antigravity,
+            ProviderKind::Codex => cfg.codex,
+        };
+        if !provider_on {
+            continue;
+        }
+
+        let idle_windows = providers::find_idle_5h_windows(&acc, now);
+        if idle_windows.is_empty() {
+            continue;
+        }
+
+        for (win_id, win_label) in idle_windows {
+            let cooldown_key = format!("{}:{}", acc.id, win_id);
+            {
+                let mut guard = state.auto_start_last.lock().await;
+                if let Some(last) = guard.get(&cooldown_key) {
+                    if (now - *last).num_minutes() < 270 {
+                        continue;
+                    }
+                }
+                guard.insert(cooldown_key.clone(), now);
+            }
+
+            tracing::info!(
+                "Auto-starting idle 5h window: {} [{} / {}]",
+                acc.label,
+                acc.provider.display_name(),
+                win_label
+            );
+
+            match providers::start_5h_window(&state.http, &mut acc, Some(&win_id)).await {
+                Ok(via) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    providers::sync_account(&state.http, &mut acc).await;
+                    let _ = state.store.upsert_account(acc.clone()).await;
+
+                    if persisted.notifications.enabled {
+                        let reset_str = acc
+                            .windows
+                            .iter()
+                            .find(|w| w.id == win_id)
+                            .and_then(|w| w.resets_at)
+                            .map(|t| format!(" · {} 리셋 예정", advisor::format_local_reset_ko_en(t, true)))
+                            .unwrap_or_default();
+                        notifier::enqueue_notification(
+                            &format!("⏱️ 5h 타이머 자동 시동 · {}", acc.provider.display_name()),
+                            &format!(
+                                "{} ({}) — {}으로 5시간 시계를 미리 시작했습니다{}",
+                                acc.label, win_label, via, reset_str
+                            ),
+                            "open_dashboard",
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("5h auto-start failed for {} ({}): {}", acc.label, win_label, err);
+                    let mut guard = state.auto_start_last.lock().await;
+                    guard.insert(cooldown_key, now - chrono::Duration::minutes(240));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Start5hReq {
+    #[serde(default)]
+    window_id: Option<String>,
+}
+
+async fn post_start_5h_window(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+    body: Option<Json<Start5hReq>>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let req_window_id = body.and_then(|Json(b)| b.window_id);
+    let snapshot = state.store.snapshot().await;
+    let Some(mut target) = snapshot.accounts.into_iter().find(|a| a.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다" })),
+        )
+            .into_response();
+    };
+
+    let target_win_id = req_window_id.or_else(|| {
+        providers::find_idle_5h_windows(&target, Utc::now())
+            .into_iter()
+            .next()
+            .map(|(wid, _)| wid)
+    });
+    let target_win_label = target_win_id
+        .as_deref()
+        .and_then(|wid| target.windows.iter().find(|w| w.id == wid))
+        .map(|w| w.label.clone())
+        .unwrap_or_else(|| "Session (5h)".into());
+
+    match providers::start_5h_window(&state.http, &mut target, target_win_id.as_deref()).await {
+        Ok(via) => {
+            if let Some(ref wid) = target_win_id {
+                state
+                    .auto_start_last
+                    .lock()
+                    .await
+                    .insert(format!("{}:{}", target.id, wid), Utc::now());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            providers::sync_account(&state.http, &mut target).await;
+            let _ = state.store.upsert_account(target).await;
+            let dash = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "via": via,
+                "window_label": target_win_label,
+                "dashboard": dash,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn patch_auto_start_5h(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutoStart5hSettings>,
+) -> impl IntoResponse {
+    match state.store.update_auto_start_5h(req).await {
+        Ok(saved) => {
+            if saved.enabled {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    run_auto_start_5h_pass(&st).await;
+                });
+            }
+            (StatusCode::OK, Json(saved)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),

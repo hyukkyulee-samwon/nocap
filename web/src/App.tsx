@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { DashboardResponse, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
+import type { AutoStart5hSettings, DashboardResponse, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
@@ -44,6 +44,7 @@ export default function App() {
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
+  const [starting5h, setStarting5h] = useState<{ accountId: string; windowId: string } | null>(null);
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
 
@@ -355,6 +356,37 @@ export default function App() {
     const saved = await api.updateNotifications(next);
     setData((prev) => (prev ? { ...prev, notifications: saved } : prev));
     showToast(lang === 'ko' ? '알림 설정을 저장했습니다.' : 'Notification preferences saved.');
+  };
+
+  const handleUpdateAutoStart5h = async (next: AutoStart5hSettings) => {
+    const saved = await api.updateAutoStart5h(next);
+    setData((prev) => (prev ? { ...prev, auto_start_5h: saved } : prev));
+    showToast(
+      lang === 'ko'
+        ? saved.enabled
+          ? '5시간 세션 타이머 자동 시동 설정을 저장했습니다.'
+          : '5시간 타이머 자동 시동을 껐습니다 (카드에서 수동 시동은 언제든 가능).'
+        : saved.enabled
+          ? '5h timer auto-start settings saved.'
+          : '5h timer auto-start paused (manual button still available).',
+    );
+  };
+
+  const handleStart5hWindow = async (acc: PublicAccount, windowId: string) => {
+    setStarting5h({ accountId: acc.id, windowId });
+    try {
+      const res = await api.start5hWindow(acc.id, windowId, lang);
+      setData(res.dashboard);
+      showToast(
+        lang === 'ko'
+          ? `⏱️ ${acc.label} (${res.window_label}) 5시간 타이머를 시작했습니다 (${res.via}).`
+          : `⏱️ Started 5h timer on ${acc.label} (${res.window_label} via ${res.via}).`,
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '5h timer start failed');
+    } finally {
+      setStarting5h(null);
+    }
   };
 
   const handleToggleNotifications = async () => {
@@ -804,11 +836,13 @@ export default function App() {
                               refreshing={refreshingId === acc.id}
                               activating={activatingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
+                              starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
                               onRefresh={() => handleRefreshOne(acc.id)}
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
                               onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
+                              onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
                             />
                           ))}
                         </div>
@@ -827,11 +861,13 @@ export default function App() {
                         refreshing={refreshingId === acc.id}
                         activating={activatingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
+                        starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
                         onRefresh={() => handleRefreshOne(acc.id)}
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
                         onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
+                        onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
                       />
                     ))}
                   </div>
@@ -903,6 +939,7 @@ export default function App() {
         syncIntervalMins={data?.sync_interval_mins ?? 10}
         serviceStatus={data?.service_status ?? []}
         notifications={data?.notifications ?? null}
+        autoStart5h={data?.auto_start_5h ?? null}
         updateStatus={updateStatus}
         onUpdateStatusChange={setUpdateStatus}
         onChangeLang={setLang}
@@ -911,6 +948,7 @@ export default function App() {
         onChangeMenuBarMode={handleChangeMenuBarMode}
         onChangeSyncInterval={handleChangeSyncInterval}
         onUpdateNotifications={handleUpdateNotifications}
+        onUpdateAutoStart5h={handleUpdateAutoStart5h}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');
           setSetupOpen(false);
