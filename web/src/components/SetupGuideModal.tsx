@@ -35,7 +35,7 @@ import type {
   TelegramStatus,
   UpdateStatus,
 } from '../types';
-import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
+import { formatUserFriendlyError } from '../utils';
 import { LogoMark } from './Logo';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -487,8 +487,6 @@ export function SetupGuideModal({
       setSavingAuto5h(false);
     }
   };
-
-  const localTz = getLocalTimeZoneShort();
 
   const handlePairTelegram = async () => {
     if (!tgTokenInput.trim()) return;
@@ -1122,8 +1120,8 @@ export function SetupGuideModal({
                       </div>
                       <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
                         {ko
-                          ? '5h 창이 100%로 멈춰 있을 때 최소 프롬프트(1~10 tok, 세션 기록 미저장)를 자동 전송해 리셋 시계를 미리 시작합니다. 카드의 ▶ 5h 시동 버튼으로 수동 실행도 언제든 가능합니다.'
-                          : 'Sends a tiny 1-token ephemeral ping whenever a 5h rolling window sits idle at 100% so your reset clock starts early. Manual ▶ Start 5h button is always available on cards.'}
+                          ? '맥이 켜져 있는 동안 5h 창이 100%로 멈춰 있으면 최소 프롬프트(1~10 tok · 세션 기록 미저장)를 자동 전송해 리셋 시계를 바로 시작합니다. (주간 한도 0%일 때는 건너뜀 · 수동 ▶ 5h 시동 상시 가능)'
+                          : 'Whenever your Mac is awake and a 5h rolling window sits idle at 100%, sends a tiny 1-token ephemeral ping to start the reset clock immediately (skips when weekly quota is 0%).'}
                       </p>
                     </div>
                   </div>
@@ -1137,64 +1135,9 @@ export function SetupGuideModal({
 
                 {auto5hState.enabled && (
                   <div
-                    className="mt-3.5 space-y-3 border-t pt-3"
+                    className="mt-3.5 border-t pt-3"
                     style={{ borderColor: 'var(--border)' }}
                   >
-                    {/* Active Local Hours */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-semibold">
-                          {ko ? `활동 시간대 (${localTz})` : `Active Hours (${localTz})`}
-                        </div>
-                        <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                          {ko
-                            ? '설정한 시간대에만 자동 시동합니다 (시작=종료 시 24시간).'
-                            : 'Only auto-starts during these local hours (set equal for 24h).'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 font-mono-num text-xs">
-                        <select
-                          disabled={savingAuto5h}
-                          value={auto5hState.active_start_hour}
-                          onChange={(e) =>
-                            handleSaveAuto5h({ active_start_hour: Number(e.target.value) })
-                          }
-                          className="rounded-lg border px-2 py-1 text-xs font-semibold"
-                          style={{
-                            backgroundColor: 'var(--surface)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--ink)',
-                          }}
-                        >
-                          {Array.from({ length: 24 }, (_, h) => (
-                            <option key={h} value={h}>
-                              {String(h).padStart(2, '0')}:00
-                            </option>
-                          ))}
-                        </select>
-                        <span style={{ color: 'var(--ink-muted)' }}>~</span>
-                        <select
-                          disabled={savingAuto5h}
-                          value={auto5hState.active_end_hour}
-                          onChange={(e) =>
-                            handleSaveAuto5h({ active_end_hour: Number(e.target.value) })
-                          }
-                          className="rounded-lg border px-2 py-1 text-xs font-semibold"
-                          style={{
-                            backgroundColor: 'var(--surface)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--ink)',
-                          }}
-                        >
-                          {Array.from({ length: 24 }, (_, h) => (
-                            <option key={h} value={h}>
-                              {String(h).padStart(2, '0')}:00
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
                     {/* Per-Provider Toggles */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold">

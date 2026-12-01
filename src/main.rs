@@ -20,7 +20,7 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{delete, get, patch, post},
 };
-use chrono::{DateTime, Local, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use models::*;
 use notifier::Notifier;
 use oauth::OAuthManager;
@@ -1495,25 +1495,10 @@ fn accounts_match(existing: &AccountRecord, candidate: &AccountRecord) -> bool {
     false
 }
 
-fn in_active_hours(hour: u8, start: u8, end: u8) -> bool {
-    if start == end {
-        return true;
-    }
-    if start < end {
-        hour >= start && hour < end
-    } else {
-        hour >= start || hour < end
-    }
-}
-
 async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
     let persisted = state.store.snapshot().await;
     let cfg = &persisted.auto_start_5h;
     if !cfg.enabled {
-        return;
-    }
-    let now_local_hour = Local::now().hour() as u8;
-    if !in_active_hours(now_local_hour, cfg.active_start_hour, cfg.active_end_hour) {
         return;
     }
 
