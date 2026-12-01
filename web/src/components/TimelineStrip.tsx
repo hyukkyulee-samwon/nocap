@@ -26,6 +26,8 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
 
   const kindMeta = (kind: string) => {
     switch (kind) {
+      case 'global_reset':
+        return { label: lang === 'ko' ? '공식 글로벌 리셋' : 'Global Reset', color: 'var(--danger-ink)' };
       case 'banked_expiry':
         return { label: lang === 'ko' ? '리셋권 만료' : 'Reset Expiry', color: 'var(--danger-ink)' };
       case 'renewal':

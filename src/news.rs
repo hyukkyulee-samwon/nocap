@@ -1,9 +1,11 @@
-use crate::models::{CodexResetForecast, NewsFeedItem, NewsSnapshot, ProviderKind};
-use chrono::Utc;
+use crate::models::{
+    CodexResetForecast, NewsFeedItem, NewsSnapshot, ProviderKind, UpcomingGlobalReset,
+};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveTime, TimeZone, Utc};
 use reqwest::Client;
 use serde_json::Value;
 
-const USER_AGENT: &str = "nocap/1.0 (local-personal-dashboard; attribution: codex-reset.com)";
+const USER_AGENT: &str = "nocap/1.3 (local-personal-dashboard; attribution: codex-reset.com, geminireset.app, claude-resets.com)";
 
 pub async fn fetch_news(client: &Client) -> NewsSnapshot {
     let now = Utc::now();
@@ -11,12 +13,15 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         fetched_at: Some(now),
         codex_forecast: None,
         feed_items: Vec::new(),
+        upcoming_resets: Vec::new(),
         fetch_error: None,
     };
 
-    let (forecast_res, feed_res, agy_reddit, claude_reddit) = tokio::join!(
+    let (forecast_res, feed_res, gemini_reset_res, claude_reset_res, agy_reddit, claude_reddit) = tokio::join!(
         fetch_codex_forecast(client),
         fetch_codex_feed(client),
+        fetch_gemini_reset_feed(client),
+        fetch_claude_reset_feed(client),
         fetch_reddit_signals(client, "google_antigravity", ProviderKind::Antigravity),
         fetch_reddit_signals(client, "ClaudeAI", ProviderKind::Claude),
     );
@@ -24,7 +29,12 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
     let mut errors = Vec::new();
 
     match forecast_res {
-        Ok(forecast) => snapshot.codex_forecast = Some(forecast),
+        Ok(forecast) => {
+            if let Some(sig) = extract_codex_official_signal(&forecast, now) {
+                snapshot.upcoming_resets.push(sig);
+            }
+            snapshot.codex_forecast = Some(forecast);
+        }
         Err(e) => errors.push(format!("codex-reset forecast: {e}")),
     }
 
@@ -33,6 +43,12 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         Err(e) => errors.push(format!("codex-reset feed: {e}")),
     }
 
+    if let Ok(items) = gemini_reset_res {
+        snapshot.feed_items.extend(items);
+    }
+    if let Ok(items) = claude_reset_res {
+        snapshot.feed_items.extend(items);
+    }
     if let Ok(items) = agy_reddit {
         snapshot.feed_items.extend(items);
     }
@@ -45,11 +61,396 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         .feed_items
         .sort_by(|a, b| b.published_at.cmp(&a.published_at));
 
+    // Also detect any pre-announced UPCOMING global reset in official feed items across ALL 3 providers
+    // (Codex @thsottiaux, Antigravity @_mohansolo, Claude @ClaudeDevs) without duplicating structured signals.
+    for item in &snapshot.feed_items {
+        let Some(prov) = item.provider else { continue };
+        // Only trust official reset feeds/authors for priority-changing signals (avoid noisy Reddit speculation)
+        let is_official_source = matches!(
+            item.source.as_str(),
+            "codex-reset.com" | "geminireset.app" | "claude-resets.com"
+        );
+        if !is_official_source {
+            continue;
+        }
+        if snapshot.upcoming_resets.iter().any(|u| u.provider == prov) {
+            continue;
+        }
+        if let Some(sig) = extract_upcoming_reset_from_feed_item(item, prov, now) {
+            snapshot.upcoming_resets.push(sig);
+        }
+    }
+
     if !errors.is_empty() && snapshot.codex_forecast.is_none() && snapshot.feed_items.is_empty() {
         snapshot.fetch_error = Some(errors.join("; "));
     }
 
     snapshot
+}
+
+/// Official Google Antigravity / Gemini quota reset feed (`@_mohansolo`, Varun Mohan) via geminireset.app
+async fn fetch_gemini_reset_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> {
+    let resp = client
+        .get("https://geminireset.app/api/v1/latest")
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("geminireset HTTP {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let Some(latest) = v.get("latest").filter(|x| x.is_object()) else {
+        return Ok(vec![]);
+    };
+    let id = latest
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("gemini-latest");
+    let author = latest
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("@_mohansolo");
+    let title = latest
+        .pointer("/title/en")
+        .or_else(|| latest.pointer("/title/ko"))
+        .and_then(Value::as_str)
+        .unwrap_or("Gemini / Antigravity quota reset")
+        .trim()
+        .to_owned();
+    let summary = latest
+        .pointer("/summary/en")
+        .or_else(|| latest.pointer("/summary/ko"))
+        .and_then(Value::as_str)
+        .unwrap_or(&title)
+        .trim()
+        .to_owned();
+    let url = latest
+        .get("source")
+        .or_else(|| latest.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let published_at = latest
+        .get("announcedAt")
+        .or_else(|| latest.get("updatedAt"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(vec![NewsFeedItem {
+        id: format!("geminireset-{id}"),
+        source: "geminireset.app".into(),
+        provider: Some(ProviderKind::Antigravity),
+        author: format!("Varun Mohan ({author})"),
+        title,
+        text: summary,
+        url,
+        published_at,
+        kind: "official".into(),
+        is_reset_signal: true,
+    }])
+}
+
+/// Official Anthropic Claude / Claude Code curated reset ledger (`@ClaudeDevs`) via claude-resets.com
+async fn fetch_claude_reset_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> {
+    let resp = client
+        .get("https://claude-resets.com/api/resets")
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("claude-resets HTTP {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let Some(events) = v
+        .pointer("/providers/claude/events")
+        .and_then(Value::as_array)
+    else {
+        return Ok(vec![]);
+    };
+
+    let mut out = Vec::new();
+    for ev in events.iter().rev().take(5) {
+        let id = ev.get("id").and_then(Value::as_str).unwrap_or_default();
+        let note = ev.get("note").and_then(Value::as_str).unwrap_or("").trim();
+        if note.is_empty() {
+            continue;
+        }
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("reset");
+        let title = if note.chars().count() > 78 {
+            format!("{}…", note.chars().take(78).collect::<String>())
+        } else {
+            note.to_owned()
+        };
+        out.push(NewsFeedItem {
+            id: format!("claudereset-{id}"),
+            source: "claude-resets.com".into(),
+            provider: Some(ProviderKind::Claude),
+            author: "Claude (@ClaudeDevs)".into(),
+            title,
+            text: note.to_owned(),
+            url: ev.get("url").and_then(Value::as_str).map(str::to_owned),
+            published_at: ev.get("date").and_then(Value::as_str).map(str::to_owned),
+            kind: "official".into(),
+            is_reset_signal: kind == "reset" || note.to_ascii_lowercase().contains("reset"),
+        });
+    }
+    Ok(out)
+}
+
+/// Parses structured `official_signal` JSON from codex-reset.com/api/forecast.
+/// Only returns an active UPCOMING reset (`end_at > now` or `target_at + 1h > now`).
+pub fn extract_codex_official_signal(
+    forecast: &CodexResetForecast,
+    now: DateTime<Utc>,
+) -> Option<UpcomingGlobalReset> {
+    let raw = forecast.official_signal.as_deref()?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+
+    let summary = v
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let score = v
+        .pointer("/score/value")
+        .and_then(Value::as_i64)
+        .unwrap_or(80);
+    if score < 55 {
+        return None;
+    }
+
+    let announced_at = v
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let target_at = v
+        .pointer("/window/target_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .or_else(|| announced_at.and_then(|a| parse_announced_reset_time(&summary, a)));
+    let end_at = v
+        .pointer("/window/end_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .or_else(|| target_at.map(|t| t + Duration::hours(1)));
+
+    // Only boost while the announced reset window has NOT yet passed!
+    let active_until = end_at.or_else(|| target_at.map(|t| t + Duration::hours(1)))?;
+    if active_until <= now {
+        return None;
+    }
+
+    let id = v
+        .get("alert_event_id")
+        .or_else(|| v.get("tweet_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("codex-official-signal")
+        .to_owned();
+    let signal_type = v
+        .get("signal_type")
+        .or_else(|| v.pointer("/score/band"))
+        .and_then(Value::as_str)
+        .unwrap_or("dated_commitment")
+        .to_owned();
+
+    Some(UpcomingGlobalReset {
+        id,
+        provider: ProviderKind::Codex,
+        author: "Tibo (@thsottiaux)".into(),
+        summary,
+        url: v.get("url").and_then(Value::as_str).map(str::to_owned),
+        target_at,
+        end_at: Some(active_until),
+        announced_at,
+        confidence: score,
+        signal_type,
+    })
+}
+
+/// Detects pre-announced UPCOMING global resets from official feed posts (Codex, Antigravity, Claude)
+/// and converts mentioned PST/PDT/PT/EST/EDT/ET/UTC times into exact UTC timestamps.
+/// Already-completed resets (no future schedule) are intentionally ignored here since live usage reflects them.
+pub fn extract_upcoming_reset_from_feed_item(
+    item: &NewsFeedItem,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> Option<UpcomingGlobalReset> {
+    let lower = item.text.to_ascii_lowercase();
+    if !lower.contains("reset") {
+        return None;
+    }
+    // Reject already-completed / past-tense notices (usage API already reflects completed resets!)
+    if lower.contains("is online")
+        || lower.contains("has been reset")
+        || lower.contains("was reset")
+        || lower.contains("just reset")
+        || lower.contains("banked reset")
+    {
+        return None;
+    }
+
+    let announced_at = item
+        .published_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))?;
+
+    // Ignore announcements older than 48h
+    if (now - announced_at).num_hours() > 48 {
+        return None;
+    }
+
+    let has_future_cue = lower.contains("tomorrow")
+        || lower.contains("tonight")
+        || lower.contains("will reset")
+        || lower.contains("scheduled")
+        || lower.contains("upcoming")
+        || lower.contains("around ")
+        || lower.contains("in ") && (lower.contains("hour") || lower.contains("hr"));
+    if !has_future_cue {
+        return None;
+    }
+
+    let target_at = parse_announced_reset_time(&item.text, announced_at)?;
+    let end_at = target_at + Duration::hours(1);
+    if end_at <= now {
+        return None;
+    }
+
+    Some(UpcomingGlobalReset {
+        id: format!("feed-reset-{}", item.id),
+        provider,
+        author: item.author.clone(),
+        summary: item.title.clone(),
+        url: item.url.clone(),
+        target_at: Some(target_at),
+        end_at: Some(end_at),
+        announced_at: Some(announced_at),
+        confidence: 85,
+        signal_type: "announced".into(),
+    })
+}
+
+/// Parses relative / timezone-qualified clock mentions in reset announcements into exact UTC:
+/// e.g. `"Global reset tomorrow around 4pm PST"` posted at `2026-12-01T06:13:50Z`
+/// -> `2026-12-02T00:00:00Z` (`2026-12-01 16:00 PST` = `2026-12-02 09:00 KST`).
+pub fn parse_announced_reset_time(text: &str, announced_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<String> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | '(' | ')'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    // Case 1: "in N hours" / "in N hrs"
+    for w in tokens.windows(3) {
+        if w[0] == "in" && (w[2].starts_with("hour") || w[2].starts_with("hr")) {
+            if let Ok(hrs) = w[1].parse::<i64>() {
+                if (1..=72).contains(&hrs) {
+                    return Some(announced_at + Duration::hours(hrs));
+                }
+            }
+        }
+    }
+
+    // Case 2: "<hour>[:<min>](am|pm) <tz>" (e.g. "4pm pst", "4:30pm pt", "18:00 utc")
+    let is_dst_month = (4..=10).contains(&announced_at.month());
+    let mut tz_offset_secs: Option<i32> = None;
+    let mut parsed_hm: Option<(u32, u32)> = None;
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let maybe_tz = match tok.as_str() {
+            "pst" => Some(-8 * 3600),
+            "pdt" => Some(-7 * 3600),
+            "pt" => Some(if is_dst_month { -7 * 3600 } else { -8 * 3600 }),
+            "est" => Some(-5 * 3600),
+            "edt" => Some(-4 * 3600),
+            "et" => Some(if is_dst_month { -4 * 3600 } else { -5 * 3600 }),
+            "utc" | "gmt" => Some(0),
+            "kst" | "jst" => Some(9 * 3600),
+            _ => None,
+        };
+        if let Some(off) = maybe_tz {
+            tz_offset_secs = Some(off);
+            // Look 1 or 2 tokens backward for time like "4pm", "4:30pm", or "4" + "pm"
+            if i >= 1 {
+                if let Some(hm) = parse_clock_token(&tokens[i - 1]) {
+                    parsed_hm = Some(hm);
+                    break;
+                }
+            }
+            if i >= 2 && matches!(tokens[i - 1].as_str(), "am" | "pm") {
+                if let Some(hm) = parse_clock_token(&format!("{}{}", tokens[i - 2], tokens[i - 1])) {
+                    parsed_hm = Some(hm);
+                    break;
+                }
+            }
+        }
+    }
+
+    let (hour, min) = parsed_hm?;
+    let offset = FixedOffset::east_opt(tz_offset_secs.unwrap_or(-8 * 3600))?;
+    let announced_in_tz = announced_at.with_timezone(&offset);
+    let mut target_date = announced_in_tz.date_naive();
+    if lower.contains("tomorrow") {
+        target_date += Duration::days(1);
+    }
+    let naive_dt = target_date.and_time(NaiveTime::from_hms_opt(hour, min, 0)?);
+    let mut candidate = offset.from_local_datetime(&naive_dt).single()?.with_timezone(&Utc);
+    // If "today"/unspecified clock already passed by >1h relative to announced_at, roll +1 day
+    if !lower.contains("tomorrow") && candidate < announced_at - Duration::hours(1) {
+        candidate += Duration::days(1);
+    }
+    Some(candidate)
+}
+
+fn parse_clock_token(tok: &str) -> Option<(u32, u32)> {
+    let (body, is_pm, is_am) = if let Some(b) = tok.strip_suffix("pm") {
+        (b, true, false)
+    } else if let Some(b) = tok.strip_suffix("am") {
+        (b, false, true)
+    } else if tok.contains(':') {
+        (tok, false, false)
+    } else {
+        return None;
+    };
+
+    let (h_str, m_str) = match body.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (body, "0"),
+    };
+    let mut h: u32 = h_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    if m > 59 {
+        return None;
+    }
+    if is_pm {
+        if h == 0 || h > 12 {
+            return None;
+        }
+        if h != 12 {
+            h += 12;
+        }
+    } else if is_am {
+        if h == 0 || h > 12 {
+            return None;
+        }
+        if h == 12 {
+            h = 0;
+        }
+    } else if h > 23 {
+        return None;
+    }
+    Some((h, m))
 }
 
 async fn fetch_reddit_signals(
@@ -305,4 +706,76 @@ async fn fetch_codex_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> 
     }
 
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pst_tomorrow_reset_announcement_to_exact_utc() {
+        // Tibo tweeted at 2026-12-01T06:13:50Z (= 2026-11-30 22:13 PST)
+        // "tomorrow around 4pm PST" -> 2026-12-01 16:00 PST -> 2026-12-02T00:00:00Z (= Dec 2 09:00 KST!)
+        let announced = DateTime::parse_from_rfc3339("2026-12-01T06:13:50Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed = parse_announced_reset_time(
+            "Global reset tomorrow around 4pm PST. We're so back",
+            announced,
+        )
+        .expect("should parse 4pm PST tomorrow");
+        assert_eq!(parsed.to_rfc3339(), "2026-12-02T00:00:00+00:00");
+    }
+
+    #[test]
+    fn ignores_completed_or_expired_resets_and_keeps_upcoming_ones() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T13:45:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Already-completed Antigravity reset notice (no future schedule) -> NOT upcoming
+        let past_item = NewsFeedItem {
+            id: "agy-done".into(),
+            source: "geminireset.app".into(),
+            provider: Some(ProviderKind::Antigravity),
+            author: "Varun Mohan (@_mohansolo)".into(),
+            title: "Gemini quota reset on Antigravity for all users".into(),
+            text: "Post announces resetting Gemini quota on AGY for all users.".into(),
+            url: None,
+            published_at: Some("2026-12-01T06:19:52Z".into()),
+            kind: "official".into(),
+            is_reset_signal: true,
+        };
+        assert!(extract_upcoming_reset_from_feed_item(
+            &past_item,
+            ProviderKind::Antigravity,
+            now
+        )
+        .is_none());
+
+        // Pre-announced upcoming Antigravity reset tomorrow 4pm PST -> detected!
+        let future_item = NewsFeedItem {
+            id: "agy-future".into(),
+            source: "geminireset.app".into(),
+            provider: Some(ProviderKind::Antigravity),
+            author: "Varun Mohan (@_mohansolo)".into(),
+            title: "Global reset tomorrow around 4pm PST".into(),
+            text: "Global reset tomorrow around 4pm PST for all Antigravity users!".into(),
+            url: None,
+            published_at: Some("2026-12-01T06:19:52Z".into()),
+            kind: "official".into(),
+            is_reset_signal: true,
+        };
+        let sig = extract_upcoming_reset_from_feed_item(
+            &future_item,
+            ProviderKind::Antigravity,
+            now,
+        )
+        .expect("should detect upcoming Antigravity reset");
+        assert_eq!(sig.provider, ProviderKind::Antigravity);
+        assert_eq!(
+            sig.target_at.unwrap().to_rfc3339(),
+            "2026-12-02T00:00:00+00:00"
+        );
+    }
 }
