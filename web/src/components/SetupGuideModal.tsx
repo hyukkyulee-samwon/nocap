@@ -248,12 +248,12 @@ export function SetupGuideModal({
           sawDisconnect = true;
           return;
         }
-        const data = (await res.json()) as { commit?: string; version?: string };
+        const data = (await res.json()) as { commit?: string; version?: string; ui_ok?: boolean };
         const changed =
           preUpdateCommitRef.current != null &&
           data.commit != null &&
           data.commit !== preUpdateCommitRef.current;
-        if (sawDisconnect || changed) {
+        if ((sawDisconnect || changed) && data.ui_ok !== false) {
           clearInterval(id);
           window.location.reload();
         }
