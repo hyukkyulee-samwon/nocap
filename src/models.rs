@@ -310,11 +310,29 @@ pub struct NewsFeedItem {
     pub is_reset_signal: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpcomingGlobalReset {
+    pub id: String,
+    pub provider: ProviderKind,
+    pub author: String,
+    pub summary: String,
+    pub url: Option<String>,
+    /// Exact scheduled global reset timestamp in UTC (rendered in the user's local timezone)
+    pub target_at: Option<DateTime<Utc>>,
+    /// End of announced reset window — once past, no longer boosts priority
+    pub end_at: Option<DateTime<Utc>>,
+    pub announced_at: Option<DateTime<Utc>>,
+    pub confidence: i64,
+    pub signal_type: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NewsSnapshot {
     pub fetched_at: Option<DateTime<Utc>>,
     pub codex_forecast: Option<CodexResetForecast>,
     pub feed_items: Vec<NewsFeedItem>,
+    #[serde(default)]
+    pub upcoming_resets: Vec<UpcomingGlobalReset>,
     pub fetch_error: Option<String>,
 }
 

@@ -2,7 +2,14 @@ import { useState } from 'react';
 import { ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { NewsSnapshot, PromoEvent, ProviderKind } from '../types';
 import { TEXT, type Lang } from '../i18n';
-import { formatRelativeTime, formatShortDate, formatUserFriendlyError, providerMeta } from '../utils';
+import {
+  formatCountdown,
+  formatRelativeTime,
+  formatShortDate,
+  formatUserFriendlyError,
+  getLocalTimeZoneShort,
+  providerMeta,
+} from '../utils';
 
 interface Props {
   news: NewsSnapshot;
@@ -21,14 +28,16 @@ interface Props {
 }
 
 const WATCHLIST = [
-  { provider: 'codex' as const, label: '@thsottiaux (Codex)', url: 'https://x.com/thsottiaux' },
+  { provider: 'codex' as const, label: '@thsottiaux (Tibo · Codex 리셋 담당)', url: 'https://x.com/thsottiaux' },
   { provider: 'codex' as const, label: '@embirico (Codex)', url: 'https://x.com/embirico' },
-  { provider: 'claude' as const, label: '@ClaudeDevs', url: 'https://x.com/ClaudeDevs' },
-  { provider: 'claude' as const, label: '@bcherny (Claude)', url: 'https://x.com/bcherny' },
-  { provider: 'claude' as const, label: 'Claude Usage & Resets', url: 'https://claude.ai/settings/usage' },
-  { provider: 'antigravity' as const, label: '@_mohansolo (AGY)', url: 'https://x.com/_mohansolo' },
-  { provider: 'antigravity' as const, label: '@OfficialLoganK', url: 'https://x.com/OfficialLoganK' },
-  { provider: 'antigravity' as const, label: 'r/google_antigravity', url: 'https://www.reddit.com/r/google_antigravity/new/' },
+  { provider: 'claude' as const, label: '@ClaudeDevs (공식 리셋 공지)', url: 'https://x.com/ClaudeDevs' },
+  { provider: 'claude' as const, label: '@bcherny (Claude Code 리드)', url: 'https://x.com/bcherny' },
+  { provider: 'claude' as const, label: '@alexalbert__ (Anthropic)', url: 'https://x.com/alexalbert__' },
+  { provider: 'claude' as const, label: '@trq212 (Claude Code)', url: 'https://x.com/trq212' },
+  { provider: 'claude' as const, label: 'claude-resets.com (리셋 트래커)', url: 'https://claude-resets.com' },
+  { provider: 'antigravity' as const, label: '@_mohansolo (Varun · AGY 리셋 담당)', url: 'https://x.com/_mohansolo' },
+  { provider: 'antigravity' as const, label: '@OfficialLoganK (Gemini)', url: 'https://x.com/OfficialLoganK' },
+  { provider: 'antigravity' as const, label: 'geminireset.app (리셋 트래커)', url: 'https://geminireset.app' },
 ];
 
 export function NewsPanel({
@@ -50,6 +59,11 @@ export function NewsPanel({
   const [expiresAt, setExpiresAt] = useState('');
 
   const fc = news.codex_forecast;
+  const localTz = getLocalTimeZoneShort();
+  const activeUpcomingResets = (news.upcoming_resets ?? []).filter((ur) => {
+    const until = ur.end_at ?? ur.target_at;
+    return !until || new Date(until).getTime() > Date.now();
+  });
 
   const handleSubmitPromo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,6 +114,65 @@ export function NewsPanel({
             </button>
           </div>
         </div>
+
+        {/* Official Pre-Announced Global Reset Banner (shown in user's local timezone!) */}
+        {activeUpcomingResets.length > 0 && (
+          <div className="mt-3 space-y-2">
+            {activeUpcomingResets.map((ur) => {
+              const pMeta = providerMeta(ur.provider);
+              const localWhen = ur.target_at ? formatShortDate(ur.target_at, lang, true) : null;
+              const countdown = ur.target_at ? formatCountdown(ur.target_at, lang) : null;
+              return (
+                <a
+                  key={ur.id}
+                  href={ur.url ?? '#'}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block rounded-xl border px-3 py-2.5 transition hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--danger-bg)',
+                    borderColor: 'var(--danger-border)',
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold"
+                      style={{ color: 'var(--danger-ink)' }}
+                    >
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: pMeta.dotColor }}
+                      />
+                      {lang === 'ko'
+                        ? `🚨 ${pMeta.name} 공식 글로벌 리셋 예고`
+                        : `🚨 ${pMeta.name} Official Global Reset`}
+                    </span>
+                    {localWhen && (
+                      <span
+                        className="rounded-full px-2 py-0.5 font-mono-num text-[10.5px] font-bold"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          color: 'var(--danger-ink)',
+                        }}
+                      >
+                        {countdown ? `${countdown} · ` : ''}
+                        {localWhen} ({localTz})
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] font-medium" style={{ color: 'var(--ink)' }}>
+                    {ur.author}: “{ur.summary}”
+                  </p>
+                  <p className="mt-0.5 text-[10px]" style={{ color: 'var(--ink-secondary)' }}>
+                    {lang === 'ko'
+                      ? '우선순위가 자동 상향되었습니다 — 리셋 시각 전에 남은 토큰을 지금 풀소진하세요!'
+                      : 'Burn Priority boosted automatically — exhaust remaining quota before this free reset!'}
+                  </p>
+                </a>
+              );
+            })}
+          </div>
+        )}
 
         {fc ? (
           <div className="mt-3 space-y-2">

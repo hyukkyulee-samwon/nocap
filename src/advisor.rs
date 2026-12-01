@@ -1,5 +1,29 @@
 use crate::models::*;
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, Local, NaiveDate, Utc};
+
+fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
+    let local = dt.with_timezone(&Local);
+    let wd_ko = match local.weekday() {
+        chrono::Weekday::Mon => "월",
+        chrono::Weekday::Tue => "화",
+        chrono::Weekday::Wed => "수",
+        chrono::Weekday::Thu => "목",
+        chrono::Weekday::Fri => "금",
+        chrono::Weekday::Sat => "토",
+        chrono::Weekday::Sun => "일",
+    };
+    if ko {
+        format!(
+            "{}. {}. ({}) {}",
+            local.month(),
+            local.day(),
+            wd_ko,
+            local.format("%H:%M")
+        )
+    } else {
+        local.format("%a, %b %-d %H:%M").to_string()
+    }
+}
 
 const KRW_PER_USD: f64 = 1400.0;
 
@@ -813,8 +837,98 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 }
             }
 
-            // 6. Global Reset News / Promo Events boost
-            if acc.provider == ProviderKind::Codex {
+            // 6. Global Reset News / Official Upcoming Reset / Promo Events boost
+            // Works symmetrically for ALL 3 providers (Codex @thsottiaux, Antigravity @_mohansolo, Claude @ClaudeDevs)!
+            let active_global_reset = news.upcoming_resets.iter().find(|ur| {
+                ur.provider == acc.provider
+                    && ur.end_at.or(ur.target_at).is_some_and(|until| until > now)
+            });
+
+            if let Some(ur) = active_global_reset {
+                let eff_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
+                if eff_rem > 5.0 && has_usable_quota {
+                    let hrs_until = ur
+                        .target_at
+                        .map(|t| ((t - now).num_minutes() as f64 / 60.0).max(0.2))
+                        .unwrap_or(18.0);
+                    let base_mult = if hrs_until <= 12.0 {
+                        52.0
+                    } else if hrs_until <= 24.0 {
+                        42.0
+                    } else {
+                        30.0
+                    };
+                    let pts = (eff_rem / 100.0) * base_mult * tier_weight.min(1.4);
+                    score += pts;
+
+                    let local_str = ur
+                        .target_at
+                        .map(|t| format_local_reset_ko_en(t, ko))
+                        .unwrap_or_else(|| if ko { "곧 예정".into() } else { "Soon".into() });
+                    let rem_tok_str = token_est
+                        .remaining_weekly_tokens
+                        .map(|t| format!("~{} tok", format_tokens_short(t)))
+                        .unwrap_or_else(|| format!("{:.0}%", eff_rem));
+                    let rem_val_str = token_est
+                        .remaining_weekly_value_usd
+                        .filter(|v| *v >= 1.0)
+                        .map(|v| format!(" (≈ ${:.0})", v))
+                        .unwrap_or_default();
+
+                    reasons.insert(
+                        0,
+                        if ko {
+                            format!(
+                                "🚨 공식 글로벌 리셋 예고 · {:.0}시간 뒤 ({}) · 잔여 {}{} 무료 초기화 전 선소진!",
+                                hrs_until.max(1.0),
+                                local_str,
+                                rem_tok_str,
+                                rem_val_str
+                            )
+                        } else {
+                            format!(
+                                "🚨 Official Global Reset in {:.0}h ({}) · burn {}{} before free wipe!",
+                                hrs_until.max(1.0),
+                                local_str,
+                                rem_tok_str,
+                                rem_val_str
+                            )
+                        },
+                    );
+
+                    // Override routine primary_action unless a Banked Reset is literally expiring sooner
+                    let banked_sooner = earliest_banked_hours.is_some_and(|bh| bh <= hrs_until);
+                    if !banked_sooner {
+                        primary_action = Some(if ko {
+                            (
+                                format!(
+                                    "🚨 공식 글로벌 리셋 {:.0}시간 뒤 ({}) — {} 지금 풀소진!",
+                                    hrs_until.max(1.0),
+                                    local_str,
+                                    rem_tok_str
+                                ),
+                                format!(
+                                    "{} 공식 예고: \"{}\" — 로컬 시간 {}에 무료 초기화되므로 지금 최우선으로 태우세요!",
+                                    ur.author, ur.summary, local_str
+                                ),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "🚨 Official Global Reset in {:.0}h ({}) — burn {} now!",
+                                    hrs_until.max(1.0),
+                                    local_str,
+                                    rem_tok_str
+                                ),
+                                format!(
+                                    "{} announced: \"{}\" — resets at {} local time. Burn remaining quota before it refills for free!",
+                                    ur.author, ur.summary, local_str
+                                ),
+                            )
+                        });
+                    }
+                }
+            } else if acc.provider == ProviderKind::Codex {
                 if codex_prob_24h >= 40 {
                     score += 20.0;
                     reasons.push(if ko {
@@ -1174,6 +1288,35 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    // Add upcoming official global resets to 14-day timeline
+    for ur in &news.upcoming_resets {
+        let Some(target) = ur.target_at else { continue };
+        let until = ur.end_at.unwrap_or(target);
+        if until <= now {
+            continue;
+        }
+        let days = (target - now).num_minutes() as f64 / 1440.0;
+        if days >= -0.1 && days <= 14.5 {
+            let local_str = format_local_reset_ko_en(target, ko);
+            timeline.push(TimelineEvent {
+                id: format!("tl-global-reset-{}", ur.id),
+                kind: "global_reset".into(),
+                at: target,
+                days_from_now: (days.max(0.0) * 10.0).round() / 10.0,
+                provider: Some(ur.provider),
+                account_id: None,
+                account_label: ur.provider.display_name().to_owned(),
+                title: if ko {
+                    format!("🚨 {} 공식 글로벌 리셋 ({})", ur.provider.display_name(), local_str)
+                } else {
+                    format!("🚨 {} Official Global Reset ({})", ur.provider.display_name(), local_str)
+                },
+                detail: format!("{} — {}", ur.author, ur.summary),
+                urgent: days <= 2.0,
+            });
+        }
+    }
+
     // Add promo expiry events to 14-day timeline
     for promo in &store.promo_events {
         if !promo.active {
@@ -1369,5 +1512,39 @@ mod tests {
             "Expected 5h bottleneck warning in reasons: {:?}",
             rec_5h.reasons
         );
+    }
+
+    #[test]
+    fn upcoming_official_global_reset_pushes_provider_to_top_priority() {
+        let now = Utc::now();
+        let mut store = PersistedStore::default();
+        store.accounts = vec![
+            make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 50.0, 20, &[]),
+            make_account("codex-promax", ProviderKind::Codex, "Pro Max", 65.0, 96, &[264]),
+            make_account("ag-ultra", ProviderKind::Antigravity, "Google AI Ultra", 95.0, 140, &[]),
+        ];
+
+        let mut news = NewsSnapshot::default();
+        news.upcoming_resets.push(UpcomingGlobalReset {
+            id: "sig-tibo-1".into(),
+            provider: ProviderKind::Codex,
+            author: "Tibo (@thsottiaux)".into(),
+            summary: "Global reset tomorrow around 4pm PST. We're so back".into(),
+            url: None,
+            target_at: Some(now + Duration::hours(10)),
+            end_at: Some(now + Duration::hours(11)),
+            announced_at: Some(now - Duration::hours(7)),
+            confidence: 93,
+            signal_type: "dated_commitment".into(),
+        });
+
+        let dash = build_dashboard(&store, news, "ko");
+        assert_eq!(
+            dash.recommendations[0].account_id,
+            "codex-promax",
+            "Official Codex global reset in 10h must boost Codex Pro Max to #1"
+        );
+        assert!(dash.recommendations[0].headline.contains("공식 글로벌 리셋"));
+        assert!(dash.timeline.iter().any(|e| e.kind == "global_reset"));
     }
 }

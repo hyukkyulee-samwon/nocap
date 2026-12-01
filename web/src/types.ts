@@ -155,10 +155,24 @@ export interface NewsFeedItem {
   is_reset_signal: boolean;
 }
 
+export interface UpcomingGlobalReset {
+  id: string;
+  provider: ProviderKind;
+  author: string;
+  summary: string;
+  url: string | null;
+  target_at: string | null;
+  end_at: string | null;
+  announced_at: string | null;
+  confidence: number;
+  signal_type: string;
+}
+
 export interface NewsSnapshot {
   fetched_at: string | null;
   codex_forecast: CodexResetForecast | null;
   feed_items: NewsFeedItem[];
+  upcoming_resets?: UpcomingGlobalReset[];
   fetch_error: string | null;
 }
 

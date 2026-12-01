@@ -154,8 +154,33 @@ impl Notifier {
             }
         }
 
-        // 4. codex-reset.com high reset probability (>= 50%)
+        // 4. Official upcoming Global Reset announcements (ALL 3 providers) & codex-reset.com high odds
         if settings.codex_reset_signal {
+            for ur in &dashboard.news.upcoming_resets {
+                let active_until = ur.end_at.or(ur.target_at);
+                if ur.confidence >= 70 && active_until.is_some_and(|u| u > now) {
+                    let key = format!("global-reset-{}", ur.id);
+                    if self.should_fire(&key, now, 48).await {
+                        let local_time = ur
+                            .target_at
+                            .map(|t| t.with_timezone(&Local).format("%m.%d %H:%M").to_string())
+                            .unwrap_or_else(|| "곧".into());
+                        enqueue_notification(
+                            &format!(
+                                "🚨 {} 공식 글로벌 리셋 예고 ({})",
+                                ur.provider.display_name(),
+                                local_time
+                            ),
+                            &format!(
+                                "{} — \"{}\" · 리셋 전 남은 토큰을 지금 풀소진하세요!",
+                                ur.author, ur.summary
+                            ),
+                            "open_dashboard",
+                        );
+                    }
+                }
+            }
+
             if let Some(prob) = dashboard
                 .news
                 .codex_forecast
