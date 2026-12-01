@@ -9,6 +9,7 @@ import {
   Globe,
   Keyboard,
   Moon,
+  Play,
   Power,
   RefreshCw,
   Settings,
@@ -21,8 +22,8 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { MenuBarMode, NotificationSettings, ServiceStatusItem, SetupStatus, UpdateStatus } from '../types';
-import { formatUserFriendlyError } from '../utils';
+import type { AutoStart5hSettings, MenuBarMode, NotificationSettings, ServiceStatusItem, SetupStatus, UpdateStatus } from '../types';
+import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
 import { LogoMark } from './Logo';
 
 export type SettingsTab = 'general' | 'notifications' | 'setup';
@@ -38,6 +39,7 @@ interface Props {
   syncIntervalMins: number;
   serviceStatus: ServiceStatusItem[];
   notifications: NotificationSettings | null;
+  autoStart5h: AutoStart5hSettings | null;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
   onChangeLang: (lang: Lang) => void;
@@ -46,6 +48,7 @@ interface Props {
   onChangeMenuBarMode: (mode: MenuBarMode) => Promise<void>;
   onChangeSyncInterval: (mins: number) => Promise<void>;
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
+  onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
   onClose: () => void;
   onDiscover: () => Promise<void>;
   onOpenAddAccount: () => void;
@@ -64,6 +67,7 @@ export function SetupGuideModal({
   syncIntervalMins,
   serviceStatus,
   notifications,
+  autoStart5h,
   updateStatus,
   onUpdateStatusChange,
   onChangeLang,
@@ -72,6 +76,7 @@ export function SetupGuideModal({
   onChangeMenuBarMode,
   onChangeSyncInterval,
   onUpdateNotifications,
+  onUpdateAutoStart5h,
   onClose,
   onDiscover,
   onOpenAddAccount,
@@ -90,6 +95,7 @@ export function SetupGuideModal({
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const preUpdateCommitRef = useRef<string | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
+  const [savingAuto5h, setSavingAuto5h] = useState(false);
   const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
   const [checkingServiceStatus, setCheckingServiceStatus] = useState(false);
   const serviceStatusInFlightRef = useRef(false);
@@ -413,6 +419,28 @@ export function SetupGuideModal({
       setSavingNotif(false);
     }
   };
+
+  const auto5hState: AutoStart5hSettings = {
+    enabled: autoStart5h?.enabled ?? true,
+    active_start_hour: autoStart5h?.active_start_hour ?? 7,
+    active_end_hour: autoStart5h?.active_end_hour ?? 22,
+    claude: autoStart5h?.claude ?? true,
+    antigravity: autoStart5h?.antigravity ?? true,
+    codex: autoStart5h?.codex ?? true,
+  };
+
+  const handleSaveAuto5h = async (patch: Partial<AutoStart5hSettings>) => {
+    setSavingAuto5h(true);
+    try {
+      await onUpdateAutoStart5h({ ...auto5hState, ...patch });
+    } catch {
+      onToast(ko ? '5h 자동 시동 설정 저장 실패' : 'Failed to save 5h auto-start settings');
+    } finally {
+      setSavingAuto5h(false);
+    }
+  };
+
+  const localTz = getLocalTimeZoneShort();
 
   const handleToggleCountdownMilestone = async (minute: number) => {
     const current = getEffectiveNotif();
@@ -933,6 +961,157 @@ export function SetupGuideModal({
                   </div>
                 </div>
               )}
+
+              {/* 5h Session Timer Auto-Start (All 3 Providers) */}
+              <div
+                className="rounded-xl border p-4"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold">
+                          {ko ? '5시간 세션 타이머 자동 시동' : 'Auto-Start 5h Session Timer'}
+                        </span>
+                        <StatusPill
+                          ok={auto5hState.enabled}
+                          okLabel={ko ? '자동 켜짐' : 'Auto ON'}
+                          todoLabel={ko ? '수동만' : 'Manual only'}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                        {ko
+                          ? '5h 창이 100%로 멈춰 있을 때 최소 프롬프트(1~10 tok, 세션 기록 미저장)를 자동 전송해 리셋 시계를 미리 시작합니다. 카드의 ▶ 5h 시동 버튼으로 수동 실행도 언제든 가능합니다.'
+                          : 'Sends a tiny 1-token ephemeral ping whenever a 5h rolling window sits idle at 100% so your reset clock starts early. Manual ▶ Start 5h button is always available on cards.'}
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={auto5hState.enabled}
+                    disabled={savingAuto5h}
+                    onChange={() => handleSaveAuto5h({ enabled: !auto5hState.enabled })}
+                    ariaLabel={ko ? '5시간 세션 타이머 자동 시동' : 'Auto-Start 5h Session Timer'}
+                  />
+                </div>
+
+                {auto5hState.enabled && (
+                  <div
+                    className="mt-3.5 space-y-3 border-t pt-3"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    {/* Active Local Hours */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold">
+                          {ko ? `활동 시간대 (${localTz})` : `Active Hours (${localTz})`}
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                          {ko
+                            ? '설정한 시간대에만 자동 시동합니다 (시작=종료 시 24시간).'
+                            : 'Only auto-starts during these local hours (set equal for 24h).'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 font-mono-num text-xs">
+                        <select
+                          disabled={savingAuto5h}
+                          value={auto5hState.active_start_hour}
+                          onChange={(e) =>
+                            handleSaveAuto5h({ active_start_hour: Number(e.target.value) })
+                          }
+                          className="rounded-lg border px-2 py-1 text-xs font-semibold"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--ink)',
+                          }}
+                        >
+                          {Array.from({ length: 24 }, (_, h) => (
+                            <option key={h} value={h}>
+                              {String(h).padStart(2, '0')}:00
+                            </option>
+                          ))}
+                        </select>
+                        <span style={{ color: 'var(--ink-muted)' }}>~</span>
+                        <select
+                          disabled={savingAuto5h}
+                          value={auto5hState.active_end_hour}
+                          onChange={(e) =>
+                            handleSaveAuto5h({ active_end_hour: Number(e.target.value) })
+                          }
+                          className="rounded-lg border px-2 py-1 text-xs font-semibold"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--ink)',
+                          }}
+                        >
+                          {Array.from({ length: 24 }, (_, h) => (
+                            <option key={h} value={h}>
+                              {String(h).padStart(2, '0')}:00
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Per-Provider Toggles */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">
+                        {ko ? '대상 서비스' : 'Providers'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { key: 'claude', label: 'Claude', dot: '#d97706' },
+                            { key: 'antigravity', label: 'Antigravity', dot: '#2563eb' },
+                            { key: 'codex', label: 'Codex (5h 플랜)', dot: '#10b981' },
+                          ] as const
+                        ).map((p) => {
+                          const on = auto5hState[p.key];
+                          return (
+                            <button
+                              key={p.key}
+                              type="button"
+                              disabled={savingAuto5h}
+                              onClick={() => handleSaveAuto5h({ [p.key]: !on })}
+                              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
+                              style={
+                                on
+                                  ? {
+                                      backgroundColor: 'var(--btn-primary-bg)',
+                                      borderColor: 'var(--btn-primary-bg)',
+                                      color: 'var(--btn-primary-ink)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--surface)',
+                                      borderColor: 'var(--border)',
+                                      color: 'var(--ink-muted)',
+                                    }
+                              }
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ backgroundColor: on ? 'currentColor' : p.dot }}
+                              />
+                              {p.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Live AI Provider Status Strip */}
               <div

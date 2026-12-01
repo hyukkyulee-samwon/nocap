@@ -1,6 +1,6 @@
 use crate::models::{
-    AccountRecord, AccountUsageLedger, DailyQuotaDelta, NotificationSettings, PersistedStore,
-    PromoEvent,
+    AccountRecord, AccountSource, AccountUsageLedger, AutoStart5hSettings, DailyQuotaDelta,
+    NotificationSettings, PersistedStore, PromoEvent, ProviderKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::{collections::HashMap, path::PathBuf};
@@ -43,6 +43,7 @@ impl Store {
 
         // One-time v2 ledger hygiene migration: clear pre-v1.2.24 rollover-glitch spikes
         // and cleanly re-seed from current account weekly windows.
+        let mut dirty = false;
         if data.ledger_version < 2 {
             data.usage_ledger.clear();
             let now = Utc::now();
@@ -51,6 +52,27 @@ impl Store {
                 record_account_usage_delta(&mut data.usage_ledger, acc, now);
             }
             data.ledger_version = 2;
+            dirty = true;
+        }
+
+        // Deduplicate Codex accounts that share the same ChatGPT workspace external_account_id
+        // (e.g. an OAuth account later switched into ~/.codex/auth.json and re-discovered as codex-local-*)
+        if dedup_codex_accounts(&mut data) {
+            dirty = true;
+        }
+
+        if dirty {
+            if let Ok(json) = serde_json::to_string_pretty(&data) {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, json).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                    }
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
         }
 
         Self {
@@ -148,6 +170,18 @@ impl Store {
         Ok(settings)
     }
 
+    pub async fn update_auto_start_5h(
+        &self,
+        mut settings: AutoStart5hSettings,
+    ) -> Result<AutoStart5hSettings, String> {
+        settings.active_start_hour = settings.active_start_hour.min(23);
+        settings.active_end_hour = settings.active_end_hour.min(23);
+        let mut guard = self.data.write().await;
+        guard.auto_start_5h = settings.clone();
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(settings)
+    }
+
     pub async fn set_menu_bar_mode(&self, mode: String) -> Result<String, String> {
         let normalized = match mode.as_str() {
             "overall" | "providers" | "cook_first" | "urgent_reset" => mode,
@@ -169,6 +203,77 @@ impl Store {
         Self::persist_locked(&self.path, &guard).await?;
         Ok(normalized)
     }
+}
+
+/// Removes duplicate Codex accounts that share the same `external_account_id`
+/// (e.g. `codex-oauth-<id>` and `codex-local-<id>` created after switching `~/.codex/auth.json`).
+/// Keeps the OAuth entry (or the one with custom billing/label) and merges useful metadata.
+pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
+    let mut by_ext: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, acc) in store.accounts.iter().enumerate() {
+        if acc.provider == ProviderKind::Codex {
+            if let Some(ext) = acc
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                by_ext.entry(ext.to_owned()).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut remove_indices: Vec<usize> = Vec::new();
+    for (_ext, indices) in by_ext {
+        if indices.len() <= 1 {
+            continue;
+        }
+        // Prefer OAuth (owns refresh_token), then whichever has manual billing cost configured
+        let keeper = *indices
+            .iter()
+            .max_by_key(|&&i| {
+                let a = &store.accounts[i];
+                let oauth_score = if a.source == AccountSource::OAuth { 10 } else { 0 };
+                let billing_score = if a.billing.monthly_cost.is_some() { 4 } else { 0 };
+                let reset_score = if !a.manual_banked_resets.is_empty() { 2 } else { 0 };
+                oauth_score + billing_score + reset_score
+            })
+            .unwrap();
+
+        for &idx in &indices {
+            if idx == keeper {
+                continue;
+            }
+            let dup = store.accounts[idx].clone();
+            let keep = &mut store.accounts[keeper];
+            if keep.email.is_none() {
+                keep.email = dup.email;
+            }
+            if keep.billing.monthly_cost.is_none() && dup.billing.monthly_cost.is_some() {
+                keep.billing = dup.billing;
+            }
+            if let (Some(kc), Some(dc)) = (keep.credentials.as_mut(), dup.credentials) {
+                if kc.refresh_token.as_deref().unwrap_or("").is_empty() {
+                    kc.refresh_token = dc.refresh_token;
+                }
+                if kc.id_token.as_deref().unwrap_or("").is_empty() {
+                    kc.id_token = dc.id_token;
+                }
+            }
+            store.usage_ledger.remove(&dup.id);
+            remove_indices.push(idx);
+        }
+    }
+
+    if remove_indices.is_empty() {
+        return false;
+    }
+    remove_indices.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in remove_indices {
+        store.accounts.remove(idx);
+    }
+    true
 }
 
 /// Track server-side cross-device weekly quota consumption by recording positive `used_percent`
