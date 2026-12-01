@@ -682,6 +682,24 @@ impl UpdateManager {
 }
 
 fn swap_app_bundle(src: &Path, dest: &Path) -> Result<(), String> {
+    // Prefer in-place rsync when updating an existing `.app` bundle so `/Applications/nocap.app`
+    // keeps its exact APFS directory inode — preventing macOS Dock from creating a duplicate
+    // `recent-apps` icon alongside the user's pinned Dock tile!
+    if dest.exists() {
+        let src_slash = format!("{}/", src.display());
+        let dest_slash = format!("{}/", dest.display());
+        let rsync_ok = std::process::Command::new("/usr/bin/rsync")
+            .args(["-a", "--delete", &src_slash, &dest_slash])
+            .status()
+            .is_ok_and(|s| s.success());
+        if rsync_ok {
+            let _ = std::process::Command::new("/usr/bin/touch")
+                .arg(dest)
+                .status();
+            return Ok(());
+        }
+    }
+
     let bak = dest.with_extension("app.bak");
     if bak.exists() {
         let _ = std::fs::remove_dir_all(&bak);

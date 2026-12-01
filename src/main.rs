@@ -1279,19 +1279,27 @@ async fn post_use_banked_reset(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     let snapshot = state.store.snapshot().await;
-    let Some(mut target) = snapshot
-        .accounts
-        .into_iter()
-        .find(|a| a.id == id && a.provider == ProviderKind::Codex)
-    else {
+    let Some(mut target) = snapshot.accounts.into_iter().find(|a| {
+        a.id == id && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
+    }) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Codex 계정을 찾을 수 없습니다" })),
+            Json(serde_json::json!({ "error": "지원하는 계정을 찾을 수 없습니다" })),
         )
             .into_response();
     };
 
-    match providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await {
+    let redeem_res = match target.provider {
+        ProviderKind::Codex => {
+            providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await
+        }
+        ProviderKind::Claude => {
+            providers::claude::consume_reset_credit(&state.http, &mut target, &credit_id).await
+        }
+        ProviderKind::Antigravity => Err("Antigravity는 리셋권 발동을 지원하지 않습니다".into()),
+    };
+
+    match redeem_res {
         Ok(outcome) => {
             // Immediately refresh account quotas & remaining credits after redeeming
             providers::sync_account(&state.http, &mut target).await;

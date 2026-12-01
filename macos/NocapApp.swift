@@ -118,6 +118,52 @@ func isWeeklyWindow(_ win: TRWindow) -> Bool {
     return l.contains("weekly") || l.contains("7d")
 }
 
+func isSessionWindow(_ win: TRWindow) -> Bool {
+    if let s = win.window_seconds, s <= 21_600 {
+        return true
+    }
+    let l = win.label.lowercased()
+    return l.contains("5h") || l.contains("session")
+}
+
+func formatShortDurationHours(_ hrs: Double) -> String {
+    if hrs >= 24 {
+        let d = Int(hrs / 24)
+        let remH = Int(hrs.truncatingRemainder(dividingBy: 24))
+        return "\(d)d\(remH)h"
+    } else {
+        let h = Int(hrs)
+        let m = Int((hrs - Double(h)) * 60)
+        return h > 0 ? "\(h)h\(m)m" : "\(max(1, m))m"
+    }
+}
+
+func sessionWindowBadge(_ acc: TRAccount) -> (pct: Int, resetText: String?)? {
+    guard let win = acc.windows.first(where: { isSessionWindow($0) }),
+          let rem = win.remaining_percent else {
+        return nil
+    }
+    let pct = Int(rem.rounded().clamped(to: 0...100))
+    var resetText: String? = nil
+    if let dt = parseISO8601Date(win.resets_at) {
+        let hrs = dt.timeIntervalSinceNow / 3600.0
+        if hrs > 0 {
+            resetText = formatShortDurationHours(hrs)
+        }
+    }
+    return (pct, resetText)
+}
+
+func weeklyResetBadge(_ acc: TRAccount) -> String? {
+    guard let win = acc.windows.first(where: { isWeeklyWindow($0) }),
+          let dt = parseISO8601Date(win.resets_at) else {
+        return nil
+    }
+    let hrs = dt.timeIntervalSinceNow / 3600.0
+    guard hrs > 0 else { return nil }
+    return formatShortDurationHours(hrs)
+}
+
 func primaryWindowPercent(_ acc: TRAccount) -> Double? {
     if let wk = acc.windows.first(where: {
         let l = $0.label.lowercased()
@@ -377,6 +423,19 @@ final class RadarStore: ObservableObject {
         }.resume()
     }
 
+    func setMenuBarMode(_ mode: String) {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/prefs") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["menu_bar_mode": mode])
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.refresh(forceBackend: false)
+            }
+        }.resume()
+    }
+
     func refresh(forceBackend: Bool) {
         loading = true
         let endpoint = forceBackend ? "http://127.0.0.1:4747/api/refresh" : "http://127.0.0.1:4747/api/dashboard"
@@ -612,12 +671,14 @@ struct MenuBarPopoverView: View {
                     VStack(spacing: 0) {
                         ForEach(dash.accounts) { acc in
                             let pct = primaryWindowPercent(acc)
+                            let sess = sessionWindowBadge(acc)
+                            let wkReset = weeklyResetBadge(acc)
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(providerColor(acc.provider))
                                         .frame(width: 6, height: 6)
-                                    VStack(alignment: .leading, spacing: 1) {
+                                    VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 5) {
                                             Text(acc.label)
                                                 .font(.system(size: 12, weight: .medium))
@@ -632,9 +693,29 @@ struct MenuBarPopoverView: View {
                                                     .cornerRadius(3)
                                             }
                                         }
-                                        Text(acc.token_estimate.tier_label)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.secondary)
+                                        HStack(spacing: 6) {
+                                            Text(acc.token_estimate.tier_label)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                            if let s = sess {
+                                                Text("5h \(s.pct)%\(s.resetText.map { " · \($0)" } ?? "")")
+                                                    .font(.system(size: 9.5, weight: s.pct <= 20 ? .bold : .medium, design: .monospaced))
+                                                    .foregroundColor(
+                                                        s.pct <= 15
+                                                            ? Color(red: 0.86, green: 0.15, blue: 0.15)
+                                                            : s.pct <= 35
+                                                                ? Color(red: 0.85, green: 0.47, blue: 0.02)
+                                                                : .secondary
+                                                    )
+                                                    .lineLimit(1)
+                                            } else if let wk = wkReset {
+                                                Text("Wk \(wk)")
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
                                     }
                                     Spacer()
                                     if acc.provider == "codex" && acc.is_active_local != true && acc.has_credentials == true {
@@ -687,6 +768,35 @@ struct MenuBarPopoverView: View {
                 .frame(maxWidth: .infinity)
                 .padding(24)
             }
+
+            Divider()
+
+            // Quick Menu Bar Display Mode Switcher
+            HStack(spacing: 4) {
+                let currentMode = store.dashboard?.menu_bar_mode ?? "overall"
+                let modes: [(String, String)] = [
+                    ("overall", "All %"),
+                    ("providers", "C·L·A"),
+                    ("cook_first", "#1"),
+                    ("urgent_reset", "Timer"),
+                ]
+                ForEach(modes, id: \.0) { modeId, title in
+                    Button(action: { store.setMenuBarMode(modeId) }) {
+                        Text(title)
+                            .font(.system(size: 10, weight: currentMode == modeId ? .bold : .medium, design: .monospaced))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(currentMode == modeId ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04))
+                            )
+                            .foregroundColor(currentMode == modeId ? .primary : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
 
             Divider()
 

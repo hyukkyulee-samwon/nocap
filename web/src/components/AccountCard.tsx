@@ -415,8 +415,10 @@ export function AccountCard({
                           ? `${formatCountdown(br.expires_at, lang)} · ${formatShortDate(br.expires_at, lang, true)}`
                           : '—'}
                       </span>
-                      {account.provider === 'codex' &&
-                        br.source === 'codex_api' &&
+                      {((account.provider === 'codex' && br.source === 'codex_api') ||
+                        (account.provider === 'claude' &&
+                          br.source === 'claude_api' &&
+                          (br.usable_now === true || br.use_requires_limit === false))) &&
                         onUseBankedReset && (
                           <button
                             type="button"
@@ -428,11 +430,19 @@ export function AccountCard({
                                 : 'Redeem this Banked Reset credit now to reset current quota'
                             }
                             className="inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
-                            style={{
-                              backgroundColor: 'var(--surface-subtle)',
-                              borderColor: 'var(--border-strong)',
-                              color: 'var(--ink)',
-                            }}
+                            style={
+                              account.provider === 'claude'
+                                ? {
+                                    backgroundColor: 'var(--ok-bg)',
+                                    borderColor: 'transparent',
+                                    color: 'var(--ok-ink)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--surface-subtle)',
+                                    borderColor: 'var(--border-strong)',
+                                    color: 'var(--ink)',
+                                  }
+                            }
                           >
                             <Zap className="h-2.5 w-2.5" />
                             {redeemingCreditId === br.id
@@ -443,6 +453,26 @@ export function AccountCard({
                                 ? '사용'
                                 : 'Redeem'}
                           </button>
+                        )}
+                      {account.provider === 'claude' &&
+                        br.source === 'claude_api' &&
+                        br.usable_now !== true &&
+                        br.use_requires_limit !== false && (
+                          <span
+                            title={
+                              lang === 'ko'
+                                ? '5시간 또는 주간 한도가 0%에 도달하면 자동으로 사용 버튼이 활성화됩니다'
+                                : 'Unlocks automatically when your 5h or weekly quota hits 0%'
+                            }
+                            className="rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--surface-subtle)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--ink-muted)',
+                            }}
+                          >
+                            {lang === 'ko' ? '한도 도달 시 사용' : 'At limit'}
+                          </span>
                         )}
                     </div>
                   </div>

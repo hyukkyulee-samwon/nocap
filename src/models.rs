@@ -65,6 +65,12 @@ pub struct BankedResetCredit {
     pub label: String,
     pub expires_at: Option<DateTime<Utc>>,
     pub source: String, // "codex_api" | "claude_api" | "manual"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_now: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_requires_limit: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
