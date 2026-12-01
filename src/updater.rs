@@ -152,6 +152,52 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+fn default_macos_asset_name() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "nocap-macos-arm64.zip"
+    } else {
+        "nocap-macos-x86_64.zip"
+    }
+}
+
+fn parse_release_tag_from_url(location: &str) -> Option<String> {
+    let (_, tail) = location.split_once("/releases/tag/")?;
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+/// Zero-rate-limit fallback: follows GitHub's web `/releases/latest` 302 redirect
+/// (`Location: .../releases/tag/vX.Y.Z`) which is NOT subject to GitHub REST API's 60 req/hr IP cap.
+async fn fetch_latest_release_via_redirect(ua: &str) -> Option<(String, String, String)> {
+    let no_redirect = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let resp = no_redirect
+        .head(&url)
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .ok()?;
+    let loc = resp.headers().get("location")?.to_str().ok()?;
+    let tag = parse_release_tag_from_url(loc)?;
+    let ver = tag.trim_start_matches(['v', 'V']).to_owned();
+    if parse_semver(&ver).is_none() {
+        return None;
+    }
+    let release_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
+    let download_url = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{}",
+        default_macos_asset_name()
+    );
+    Some((ver, release_url, download_url))
+}
+
 fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
     let arch_pref = if cfg!(target_arch = "aarch64") {
         ["nocap-macos-arm64.zip", "nocap-macos-universal.zip", "nocap-macos.zip"]
@@ -277,8 +323,9 @@ impl UpdateManager {
         let mut download_url: Option<String> = None;
         let mut last_error: Option<String> = None;
 
-        // 1. Check latest GitHub Release
+        // 1. Check latest GitHub Release (with automatic zero-rate-limit redirect fallback on 403/429)
         let rel_api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+        let mut api_rate_limited = false;
         match http
             .get(&rel_api)
             .header("User-Agent", &ua)
@@ -306,11 +353,33 @@ impl UpdateManager {
                     }
                 }
             }
+            Ok(resp) if resp.status().as_u16() == 403 || resp.status().as_u16() == 429 => {
+                api_rate_limited = true;
+                if let Some((ver, r_url, d_url)) = fetch_latest_release_via_redirect(&ua).await {
+                    latest_version = Some(ver);
+                    release_url = Some(r_url);
+                    download_url = Some(d_url);
+                } else {
+                    last_error = Some(format!("GitHub API HTTP {}", resp.status()));
+                }
+            }
             Ok(resp) => {
-                last_error = Some(format!("GitHub API HTTP {}", resp.status()));
+                if let Some((ver, r_url, d_url)) = fetch_latest_release_via_redirect(&ua).await {
+                    latest_version = Some(ver);
+                    release_url = Some(r_url);
+                    download_url = Some(d_url);
+                } else {
+                    last_error = Some(format!("GitHub API HTTP {}", resp.status()));
+                }
             }
             Err(e) => {
-                last_error = Some(format!("Update check failed: {e}"));
+                if let Some((ver, r_url, d_url)) = fetch_latest_release_via_redirect(&ua).await {
+                    latest_version = Some(ver);
+                    release_url = Some(r_url);
+                    download_url = Some(d_url);
+                } else {
+                    last_error = Some(format!("Update check failed: {e}"));
+                }
             }
         }
 
@@ -322,7 +391,7 @@ impl UpdateManager {
         let repo_dir_opt = self.inner.read().await.repo_dir.clone();
         let mut latest_commit: Option<String> = None;
         let mut has_commit_update = false;
-        if !has_release_update && repo_dir_opt.is_some() && CURRENT_COMMIT != "unknown" {
+        if !api_rate_limited && !has_release_update && repo_dir_opt.is_some() && CURRENT_COMMIT != "unknown" {
             let commit_api = format!("https://api.github.com/repos/{GITHUB_REPO}/commits/main");
             if let Ok(resp) = http
                 .get(&commit_api)
