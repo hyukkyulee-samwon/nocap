@@ -32,7 +32,7 @@ impl Store {
             }
         }
 
-        let data = if path.exists() {
+        let mut data = if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(raw) => serde_json::from_str::<PersistedStore>(&raw).unwrap_or_default(),
                 Err(_) => PersistedStore::default(),
@@ -40,6 +40,18 @@ impl Store {
         } else {
             PersistedStore::default()
         };
+
+        // One-time v2 ledger hygiene migration: clear pre-v1.2.24 rollover-glitch spikes
+        // and cleanly re-seed from current account weekly windows.
+        if data.ledger_version < 2 {
+            data.usage_ledger.clear();
+            let now = Utc::now();
+            let accounts_snapshot = data.accounts.clone();
+            for acc in &accounts_snapshot {
+                record_account_usage_delta(&mut data.usage_ledger, acc, now);
+            }
+            data.ledger_version = 2;
+        }
 
         Self {
             path,
@@ -211,11 +223,14 @@ pub fn record_account_usage_delta(
             entry.seed_window_resets_at = win.resets_at;
         }
         Some(prev_used) => {
-            let reset_rolled_over = match (entry.last_weekly_resets_at, win.resets_at) {
-                (Some(prev_r), Some(curr_r)) => (curr_r - prev_r).num_minutes().abs() > 120,
+            // Only treat as a weekly reset rollover when usage ACTUALLY dropped significantly
+            // (never re-add full curr_used just because resets_at shifted on a plan tier change
+            // or window reorder while curr_used >= prev_used!).
+            let reset_advanced = match (entry.last_weekly_resets_at, win.resets_at) {
+                (Some(prev_r), Some(curr_r)) => (curr_r - prev_r).num_hours() >= 12,
                 _ => false,
             };
-            if reset_rolled_over || curr_used + 5.0 < prev_used {
+            if (reset_advanced && curr_used < prev_used) || curr_used + 5.0 < prev_used {
                 // Weekly quota reset occurred -> count any new usage burned since reset
                 delta = curr_used;
             } else if curr_used > prev_used + 0.05 {
@@ -232,11 +247,13 @@ pub fn record_account_usage_delta(
     if delta > 0.05 {
         let today_key = now.format("%Y-%m-%d").to_string();
         if let Some(bucket) = entry.daily_deltas.iter_mut().find(|d| d.date == today_key) {
-            bucket.used_pct_delta = ((bucket.used_pct_delta + delta) * 100.0).round() / 100.0;
+            // Sanity cap: at most 100% of a weekly quota per single account per day
+            bucket.used_pct_delta =
+                ((bucket.used_pct_delta + delta).min(100.0) * 100.0).round() / 100.0;
         } else {
             entry.daily_deltas.push(DailyQuotaDelta {
                 date: today_key,
-                used_pct_delta: (delta * 100.0).round() / 100.0,
+                used_pct_delta: (delta.min(100.0) * 100.0).round() / 100.0,
             });
         }
     }
@@ -297,5 +314,23 @@ mod tests {
         let inc_pct: f64 = ledger.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
         assert!((inc_pct - 23.0).abs() < 0.01);
         assert!(((ledger.seed_used_pct + inc_pct) - 43.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn resets_at_shift_without_usage_drop_does_not_inflate_delta() {
+        let now = Utc::now();
+        let r1 = now + Duration::days(4);
+        let r2 = now + Duration::days(6); // e.g. plan upgrade or clock shift
+        let mut ledgers = HashMap::new();
+
+        record_account_usage_delta(&mut ledgers, &make_acc(35.0, r1), now);
+        // resets_at shifts by 2 days while used stays 35% -> delta MUST be 0, NOT +35%!
+        record_account_usage_delta(&mut ledgers, &make_acc(35.0, r2), now);
+        // used rises to 37% -> delta MUST be +2%, NOT +37%!
+        record_account_usage_delta(&mut ledgers, &make_acc(37.0, r1), now);
+
+        let ledger = &ledgers["test-claude"];
+        let inc_pct: f64 = ledger.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
+        assert!((inc_pct - 2.0).abs() < 0.01, "Expected +2% delta, got {inc_pct}%");
     }
 }
