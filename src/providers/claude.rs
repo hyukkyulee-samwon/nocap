@@ -262,9 +262,123 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         ) {
             account.plan = Some(plan);
         }
+        if let Some(org_uuid) = profile
+            .pointer("/organization/uuid")
+            .or_else(|| profile.pointer("/organization/id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(creds) = account.credentials.as_mut() {
+                creds.external_account_id = Some(org_uuid.to_owned());
+            }
+        }
     }
 
     Ok(())
+}
+
+/// Redeem a Claude `cedar_ember` Banked Reset credit via Anthropic's reset_rate_limits endpoint.
+pub async fn consume_reset_credit(
+    client: &Client,
+    account: &mut AccountRecord,
+    credit_id: &str,
+) -> Result<String, String> {
+    let grant_id = account
+        .api_banked_resets
+        .iter()
+        .find(|b| b.id == credit_id)
+        .and_then(|b| b.grant_id.clone())
+        .ok_or_else(|| "해당 Claude 리셋권(grant_id)을 찾을 수 없습니다".to_owned())?;
+
+    if account.source == AccountSource::OAuth {
+        let needs_refresh = account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.expires_at)
+            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
+        if needs_refresh {
+            refresh_oauth_token(client, account).await?;
+        }
+    }
+
+    let token = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Claude OAuth 토큰이 없습니다".to_owned())?;
+
+    let mut org_uuid = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.clone())
+        .filter(|s| !s.is_empty());
+
+    if org_uuid.is_none() {
+        if let Ok(profile) = fetch_profile(client, &token).await {
+            if let Some(u) = profile
+                .pointer("/organization/uuid")
+                .or_else(|| profile.pointer("/organization/id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                org_uuid = Some(u.to_owned());
+                if let Some(creds) = account.credentials.as_mut() {
+                    creds.external_account_id = Some(u.to_owned());
+                }
+            }
+        }
+    }
+
+    let org_uuid = org_uuid.ok_or_else(|| {
+        "Claude Organization UUID를 확인하지 못했습니다. 계정을 한 번 새로고침한 뒤 다시 시도해 주세요."
+            .to_owned()
+    })?;
+
+    let url = format!("https://api.anthropic.com/api/organizations/{org_uuid}/reset_rate_limits");
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", USER_AGENT)
+        .json(&json!({
+            "program": "cedar_ember",
+            "grant_id": grant_id,
+            "request_id": uuid::Uuid::new_v4().to_string(),
+        }))
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| super::format_network_error("Claude 리셋권 발동", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Claude 리셋권 발동 거부 (HTTP {})", resp.status()));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Claude 리셋권 응답 파싱 실패: {e}"))?;
+    let outcome = body
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    match outcome {
+        "reset" => Ok("Claude Banked Reset 발동 완료! 한도가 초기화되었습니다.".into()),
+        "not_limited" => Err(
+            "현재 한도에 도달하지 않아 발동할 수 없습니다 (5h 또는 주간 한도가 0%일 때 사용 가능)."
+                .into(),
+        ),
+        "already_used" => Err("이미 사용된 리셋권입니다.".into()),
+        "cooldown" => Err("리셋 쿨다운 중입니다. 잠시 후 다시 시도해 주세요.".into()),
+        "ineligible" => Err("현재 계정/클라이언트 상태에서 이 리셋권을 사용할 수 없습니다.".into()),
+        other => Err(format!("예상치 못한 리셋권 응답: {other}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -496,6 +610,9 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
             (None, None) => "Claude Banked Reset".to_owned(),
         };
 
+        let usable_now = grant.get("usable_now").and_then(Value::as_bool);
+        let use_requires_limit = grant.get("use_requires_limit").and_then(Value::as_bool);
+
         for i in 0..resets_left.min(20) {
             let label = if resets_left > 1 {
                 format!("{base_label} #{}", i + 1)
@@ -507,6 +624,9 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
                 label,
                 expires_at,
                 source: "claude_api".into(),
+                grant_id: Some(grant_id.to_owned()),
+                usable_now,
+                use_requires_limit,
             });
         }
     }

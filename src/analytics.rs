@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -255,18 +255,36 @@ pub fn compute_usage_analytics(
     let mut local_7d_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
 
     if let Some(home) = dirs::home_dir() {
-        // 1. Scan Claude Code JSONL logs (~/.claude/projects/*/*.jsonl)
+        // 1. Scan Claude Code JSONL logs (~/.claude/projects/*/*.jsonl AND */subagents/*.jsonl)
+        // Globally deduplicate by `message.id` (keeping max output/total) so streaming chunks
+        // and forked/resumed sessions are never double-counted, while counting only top-level
+        // user conversations toward session count (keeping $/session honest).
         let mut claude_files = Vec::new();
-        collect_recent_jsonl(&home.join(".claude/projects"), 3, cutoff_secs, &mut claude_files);
-        for path in claude_files.iter().take(250) {
+        collect_recent_jsonl(&home.join(".claude/projects"), 5, cutoff_secs, &mut claude_files);
+
+        struct ClaudeTurn {
+            proj: String,
+            model: String,
+            day_key: String,
+            total: u64,
+            output: u64,
+            usd: f64,
+        }
+        let mut claude_turns_by_id: HashMap<String, ClaudeTurn> = HashMap::new();
+        let mut claude_turns_no_id: Vec<ClaudeTurn> = Vec::new();
+        let mut claude_top_sessions: usize = 0;
+        let mut claude_proj_sessions: HashMap<String, usize> = HashMap::new();
+
+        for path in claude_files.iter().take(600) {
             let Ok(file) = File::open(path) else {
                 continue;
             };
+            let is_subagent = path
+                .components()
+                .any(|c| c.as_os_str() == "subagents");
             let reader = BufReader::new(file);
             let mut cwd: Option<String> = None;
-            let mut sess_tokens: u64 = 0;
-            let mut sess_usd: f64 = 0.0;
-            let mut seen_req_ids: HashSet<String> = HashSet::new();
+            let mut file_has_turns = false;
 
             for line in reader.lines().map_while(Result::ok) {
                 if !line.contains("\"usage\"") && !line.contains("\"cwd\"") {
@@ -296,12 +314,6 @@ pub fn compute_usage_analytics(
                 let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
                     continue;
                 };
-                // Deduplicate streaming assistant chunks sharing the same message id
-                if let Some(mid) = msg.get("id").and_then(Value::as_str) {
-                    if !seen_req_ids.insert(mid.to_owned()) {
-                        continue;
-                    }
-                }
                 let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let cache_read = usage
@@ -316,6 +328,7 @@ pub fn compute_usage_analytics(
                 if total == 0 {
                     continue;
                 }
+                file_has_turns = true;
                 let model = clean_model_name(
                     msg.get("model")
                         .and_then(Value::as_str)
@@ -329,44 +342,73 @@ pub fn compute_usage_analytics(
                     cache_read,
                     cache_write,
                 );
-                sess_tokens = sess_tokens.saturating_add(total);
-                sess_usd += usd;
-
-                let day_key = ts_utc.format("%Y-%m-%d").to_string();
-                let d_entry = daily_totals.entry(day_key.clone()).or_insert((0, 0.0));
-                d_entry.0 = d_entry.0.saturating_add(total);
-                d_entry.1 += usd;
-                if day_key >= cutoff_7d_str {
-                    let w7 = local_7d_by_provider.entry(ProviderKind::Claude).or_insert(0);
-                    *w7 = w7.saturating_add(total);
+                let proj = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Claude".into());
+                let turn = ClaudeTurn {
+                    proj,
+                    model,
+                    day_key: ts_utc.format("%Y-%m-%d").to_string(),
+                    total,
+                    output,
+                    usd,
+                };
+                if let Some(mid) = msg.get("id").and_then(Value::as_str) {
+                    let entry = claude_turns_by_id.get(mid);
+                    if entry.is_none_or(|prev| turn.output > prev.output || turn.total > prev.total)
+                    {
+                        claude_turns_by_id.insert(mid.to_owned(), turn);
+                    }
+                } else {
+                    claude_turns_no_id.push(turn);
                 }
-                let lp = local_daily_by_provider
-                    .entry((ProviderKind::Claude, day_key))
-                    .or_insert(0);
-                *lp = lp.saturating_add(total);
-
-                let m_entry = model_totals
-                    .entry((model, ProviderKind::Claude))
-                    .or_insert((0, 0.0));
-                m_entry.0 = m_entry.0.saturating_add(total);
-                m_entry.1 += usd;
             }
 
-            if sess_tokens > 0 {
-                let p_entry = provider_totals
-                    .entry(ProviderKind::Claude)
-                    .or_insert((0, 0.0, 0));
-                p_entry.0 = p_entry.0.saturating_add(sess_tokens);
-                p_entry.1 += sess_usd;
-                p_entry.2 += 1;
-
+            if file_has_turns && !is_subagent {
+                claude_top_sessions += 1;
                 let proj = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Claude".into());
-                let pr_entry = project_totals
-                    .entry((proj, ProviderKind::Claude))
-                    .or_insert((0, 0.0, 0));
-                pr_entry.0 = pr_entry.0.saturating_add(sess_tokens);
-                pr_entry.1 += sess_usd;
-                pr_entry.2 += 1;
+                *claude_proj_sessions.entry(proj).or_insert(0) += 1;
+            }
+        }
+
+        for turn in claude_turns_by_id
+            .into_values()
+            .chain(claude_turns_no_id.into_iter())
+        {
+            let p_entry = provider_totals
+                .entry(ProviderKind::Claude)
+                .or_insert((0, 0.0, 0));
+            p_entry.0 = p_entry.0.saturating_add(turn.total);
+            p_entry.1 += turn.usd;
+
+            let pr_entry = project_totals
+                .entry((turn.proj, ProviderKind::Claude))
+                .or_insert((0, 0.0, 0));
+            pr_entry.0 = pr_entry.0.saturating_add(turn.total);
+            pr_entry.1 += turn.usd;
+
+            let d_entry = daily_totals.entry(turn.day_key.clone()).or_insert((0, 0.0));
+            d_entry.0 = d_entry.0.saturating_add(turn.total);
+            d_entry.1 += turn.usd;
+            if turn.day_key >= cutoff_7d_str {
+                let w7 = local_7d_by_provider.entry(ProviderKind::Claude).or_insert(0);
+                *w7 = w7.saturating_add(turn.total);
+            }
+            let lp = local_daily_by_provider
+                .entry((ProviderKind::Claude, turn.day_key))
+                .or_insert(0);
+            *lp = lp.saturating_add(turn.total);
+
+            let m_entry = model_totals
+                .entry((turn.model, ProviderKind::Claude))
+                .or_insert((0, 0.0));
+            m_entry.0 = m_entry.0.saturating_add(turn.total);
+            m_entry.1 += turn.usd;
+        }
+        if let Some(p_entry) = provider_totals.get_mut(&ProviderKind::Claude) {
+            p_entry.2 = claude_top_sessions;
+        }
+        for (proj, cnt) in claude_proj_sessions {
+            if let Some(pr_entry) = project_totals.get_mut(&(proj, ProviderKind::Claude)) {
+                pr_entry.2 = cnt;
             }
         }
 

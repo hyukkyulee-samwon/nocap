@@ -682,6 +682,9 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
             label: format!("Codex Banked Reset #{}", out.len() + 1),
             expires_at,
             source: "codex_api".into(),
+            grant_id: None,
+            usable_now: None,
+            use_requires_limit: None,
         });
     }
     out.sort_by_key(|c| c.expires_at);

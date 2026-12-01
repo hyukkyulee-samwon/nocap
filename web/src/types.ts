@@ -6,6 +6,9 @@ export interface BankedResetCredit {
   label: string;
   expires_at: string | null;
   source: string;
+  grant_id?: string | null;
+  usable_now?: boolean | null;
+  use_requires_limit?: boolean | null;
 }
 
 export interface QuotaWindow {

@@ -657,6 +657,88 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                                 format!("Weekly reset in {:.1}d · {}", hrs_left / 24.0, rem_tok_str)
                             });
                         }
+
+                        // 3b. 5-hour session-cap bottleneck risk:
+                        // Accounts with BOTH a 7d weekly quota AND a 5h burst cap (e.g. Claude, Antigravity)
+                        // cannot burn all remaining weekly quota at the last minute because 5h walls throttle you!
+                        // Estimate how many full 5h burns (~18% weekly each) are needed vs remaining awake 5h slots.
+                        if hrs_left > 0.0 && hrs_left <= 72.0 && rem >= 15.0 {
+                            if let (Some(s_win), Some(s_rem)) = (session_win, session_rem) {
+                                let curr_5h_hrs_left = s_win
+                                    .resets_at
+                                    .map(|r| ((r - now).num_minutes() as f64 / 60.0).max(0.0))
+                                    .unwrap_or(0.0);
+                                let future_hrs = (hrs_left - curr_5h_hrs_left).max(0.0);
+                                let curr_slot = if s_rem > 5.0 {
+                                    (s_rem / 100.0).clamp(0.15, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let total_5h_slots = curr_slot + (future_hrs / 5.0);
+                                // Realistic awake/working coverage (~72% of wall-clock hours)
+                                let awake_5h_slots = (total_5h_slots * 0.72).max(0.5);
+                                let needed_5h_cycles = rem / 18.0;
+                                let bottleneck_ratio = needed_5h_cycles / awake_5h_slots;
+
+                                if bottleneck_ratio >= 0.85 {
+                                    if has_usable_quota {
+                                        let boost = 16.0 + ((bottleneck_ratio - 0.85) * 18.0).min(12.0);
+                                        score += boost;
+                                    }
+                                    reasons.push(if ko {
+                                        format!(
+                                            "⚡ 5h 한도 병목 경고 — 주간 {:.0}% 소진에 5h 창 ~{:.1}회 필요 (리셋 전 가용 ~{:.1}회 · 창 열릴 때마다 바로 소진 필수)",
+                                            rem, needed_5h_cycles, total_5h_slots
+                                        )
+                                    } else {
+                                        format!(
+                                            "⚡ 5h cap bottleneck — ~{:.1} full 5h burns needed for {:.0}% weekly left (~{:.1} slots before reset)",
+                                            needed_5h_cycles, rem, total_5h_slots
+                                        )
+                                    });
+                                    if has_usable_quota && earliest_banked_hours.is_none_or(|bh| bh > 24.0) {
+                                        primary_action = Some(if ko {
+                                            (
+                                                format!(
+                                                    "{} — 5h 병목 주의! 주간 {:.0}% 다 쓰려면 지금 5h 창 바로 소진",
+                                                    token_est.tier_label, rem
+                                                ),
+                                                format!(
+                                                    "리셋까지 남은 5h 창은 약 {:.1}회뿐입니다. 나중에 몰아 쓰면 5h 제한에 걸려 다 못 쓰니 지금 바로 소진하세요.",
+                                                    total_5h_slots
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                format!(
+                                                    "{} — 5h bottleneck! Burn this 5h window now ({:.0}% weekly left)",
+                                                    token_est.tier_label, rem
+                                                ),
+                                                format!(
+                                                    "Only ~{:.1} 5h windows remain before weekly reset — delaying will hit 5h walls and waste quota.",
+                                                    total_5h_slots
+                                                ),
+                                            )
+                                        });
+                                    }
+                                } else if bottleneck_ratio >= 0.55 {
+                                    if has_usable_quota {
+                                        score += 9.0;
+                                    }
+                                    reasons.push(if ko {
+                                        format!(
+                                            "⚡ 5h 분산 소진 권장 — 주간 {:.0}%를 리셋 전 ~{:.1}회 5h 창에 나눠 써야 다 씁니다",
+                                            rem, total_5h_slots
+                                        )
+                                    } else {
+                                        format!(
+                                            "⚡ Spread across 5h windows — burn {:.0}% weekly across ~{:.1} remaining 5h slots",
+                                            rem, total_5h_slots
+                                        )
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1190,6 +1272,9 @@ mod tests {
                     label: "Banked Reset".into(),
                     expires_at: Some(now + Duration::hours(*h)),
                     source: "codex_api".into(),
+                    grant_id: None,
+                    usable_now: None,
+                    use_requires_limit: None,
                 })
                 .collect(),
             windows: vec![QuotaWindow {
@@ -1246,6 +1331,43 @@ mod tests {
             dash.recommendations[0].account_id,
             "codex-pro",
             "Banked Reset expiring in 20h must outrank a 38h weekly reset"
+        );
+    }
+
+    #[test]
+    fn five_hour_bottleneck_boosts_weekly_urgency() {
+        let now = Utc::now();
+        // Account with 53% weekly left resetting in 18h AND a 5h session cap (currently 100% open)
+        let mut claude_with_5h = make_account("claude-5h", ProviderKind::Claude, "Max 5x", 53.0, 18, &[]);
+        claude_with_5h.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(100.0),
+            used_percent: Some(0.0),
+            window_seconds: Some(18_000),
+            resets_at: Some(now + Duration::hours(5)),
+            extra_note: None,
+        });
+        // Identical account WITHOUT a 5h session bottleneck
+        let claude_no_5h = make_account("claude-no-5h", ProviderKind::Claude, "Max 5x", 53.0, 18, &[]);
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![claude_no_5h, claude_with_5h];
+
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let rec_5h = dash.recommendations.iter().find(|r| r.account_id == "claude-5h").unwrap();
+        let rec_no = dash.recommendations.iter().find(|r| r.account_id == "claude-no-5h").unwrap();
+
+        assert!(
+            rec_5h.score > rec_no.score + 10.0,
+            "5h cap bottleneck should significantly boost urgency ({} vs {})",
+            rec_5h.score,
+            rec_no.score
+        );
+        assert!(
+            rec_5h.reasons.iter().any(|r| r.contains("5h 한도 병목")),
+            "Expected 5h bottleneck warning in reasons: {:?}",
+            rec_5h.reasons
         );
     }
 }
