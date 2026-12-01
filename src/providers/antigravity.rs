@@ -522,8 +522,8 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
             let label = match raw_id {
                 "gemini-session" | "gemini-5h" => "Gemini Session (5h)".into(),
                 "gemini-weekly" => "Gemini Weekly (7d)".into(),
-                "3p-session" | "3p-5h" => "Claude/GPT Session (5h)".into(),
-                "3p-weekly" => "Claude/GPT Weekly (7d)".into(),
+                "3p-session" | "3p-5h" => "Claude (3P) Session (5h)".into(),
+                "3p-weekly" => "Claude (3P) Weekly (7d)".into(),
                 other if !group_name.is_empty() => format!("{group_name} {other}"),
                 other => other.to_owned(),
             };
@@ -548,9 +548,9 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
 
-            let window_seconds = if raw_id.contains("session") {
+            let window_seconds = if raw_id.contains("session") || raw_id.contains("5h") {
                 Some(5 * 3600)
-            } else if raw_id.contains("weekly") {
+            } else if raw_id.contains("weekly") || raw_id.contains("7d") {
                 Some(7 * 86400)
             } else {
                 None
