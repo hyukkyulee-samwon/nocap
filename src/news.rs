@@ -56,10 +56,22 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         snapshot.feed_items.extend(items);
     }
 
-    // Sort combined feed newest-first by RFC3339 timestamp string
-    snapshot
-        .feed_items
-        .sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    // Sort combined feed newest-first by parsed UTC timestamp (handles mixed offsets & YYYY-MM-DD)
+    snapshot.feed_items.sort_by(|a, b| {
+        let parse_ts = |s: Option<&str>| -> i64 {
+            let Some(raw) = s else { return 0 };
+            if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+                return dt.timestamp();
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
+                if let Some(ndt) = d.and_hms_opt(12, 0, 0) {
+                    return DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).timestamp();
+                }
+            }
+            0
+        };
+        parse_ts(b.published_at.as_deref()).cmp(&parse_ts(a.published_at.as_deref()))
+    });
 
     // Also detect any pre-announced UPCOMING global reset in official feed items across ALL 3 providers
     // (Codex @thsottiaux, Antigravity @_mohansolo, Claude @ClaudeDevs) without duplicating structured signals.
@@ -301,8 +313,17 @@ pub fn extract_upcoming_reset_from_feed_item(
     let announced_at = item
         .published_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))?;
+        .and_then(|s| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|d| d.with_timezone(&Utc))
+                .ok()
+                .or_else(|| {
+                    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                        .ok()
+                        .and_then(|d| d.and_hms_opt(12, 0, 0))
+                        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                })
+        })?;
 
     // Ignore announcements older than 48h
     if (now - announced_at).num_hours() > 48 {

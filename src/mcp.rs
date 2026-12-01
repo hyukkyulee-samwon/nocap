@@ -102,10 +102,17 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     };
 
     if recs.is_empty() {
+        if dash.accounts.is_empty() {
+            return if ko {
+                "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.".into()
+            } else {
+                "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.".into()
+            };
+        }
         return if ko {
-            "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.".into()
+            "현재 즉시 사용 가능한 계정이 없습니다 (모든 계정이 5h/주간 리셋 대기 중). `nocap status`로 다음 리셋 시각을 확인하세요.".into()
         } else {
-            "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.".into()
+            "All connected accounts are currently rate-limited or waiting for reset. Run `nocap status` to check upcoming reset times.".into()
         };
     }
 
@@ -114,30 +121,38 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
         .as_deref()
         .map(|t| if ko { format!(" (작업: {t})") } else { format!(" (task: {t})") })
         .unwrap_or_default();
+    let monthly_spend_str = if dash.summary.monthly_cost_krw > 0.0 && dash.summary.monthly_cost_usd > 0.0 {
+        format!(
+            "${:.0} + ₩{:.0}",
+            dash.summary.monthly_cost_usd, dash.summary.monthly_cost_krw
+        )
+    } else if dash.summary.monthly_cost_krw > 0.0 {
+        format!("₩{:.0}", dash.summary.monthly_cost_krw)
+    } else {
+        format!("${:.0}", dash.summary.monthly_cost_usd)
+    };
 
     if ko {
         out.push_str(&format!(
             "nocap 소진 우선순위{header_task} · 시간대: {tz_label}\n"
         ));
         out.push_str(&format!(
-            "전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개) · 월 ${:.0}\n\n",
+            "전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개) · 월 {monthly_spend_str}\n\n",
             fmt_tokens(dash.summary.total_available_tokens),
             dash.summary.total_available_value_usd,
             dash.summary.total_banked_resets,
             dash.summary.expiring_banked_resets_7d,
-            dash.summary.monthly_cost_usd
         ));
     } else {
         out.push_str(&format!(
             "nocap Cook Order{header_task} · Local TZ: {tz_label}\n"
         ));
         out.push_str(&format!(
-            "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d) · ${:.0}/mo\n\n",
+            "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d) · {monthly_spend_str}/mo\n\n",
             fmt_tokens(dash.summary.total_available_tokens),
             dash.summary.total_available_value_usd,
             dash.summary.total_banked_resets,
             dash.summary.expiring_banked_resets_7d,
-            dash.summary.monthly_cost_usd
         ));
     }
 
@@ -409,11 +424,14 @@ async fn fetch_text_for_client(
     if force_refresh {
         let snapshot = store.snapshot().await;
         for mut acc in snapshot.accounts {
-            if !acc.enabled || acc.credentials.is_none() {
+            if !acc.enabled {
+                continue;
+            }
+            if acc.credentials.is_none() && acc.provider != ProviderKind::Antigravity {
                 continue;
             }
             providers::sync_account(&http, &mut acc).await;
-            let _ = store.upsert_account(acc).await;
+            let _ = store.merge_sync_result(&acc).await;
         }
     }
     let persisted = store.snapshot().await;
@@ -493,6 +511,13 @@ pub async fn run_cli_cook(
 ) {
     if bar {
         let http = providers::build_http_client();
+        if force_refresh {
+            let _ = http
+                .post(format!("{SERVER_URL}/api/refresh?lang=en"))
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await;
+        }
         if let Ok(resp) = http
             .get(format!("{SERVER_URL}/api/dashboard?lang=en"))
             .timeout(std::time::Duration::from_secs(4))
@@ -501,7 +526,25 @@ pub async fn run_cli_cook(
         {
             if let Ok(val) = resp.json::<Value>().await {
                 if let Some(recs) = val.get("recommendations").and_then(Value::as_array) {
-                    let top = recs.first();
+                    let task_clean = task
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty() && s != "all");
+                    let top = match task_clean.as_deref() {
+                        Some(t) => recs
+                            .iter()
+                            .find(|r| {
+                                r.get("task_tags")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .any(|tag| tag.eq_ignore_ascii_case(t))
+                                    })
+                            })
+                            .or_else(|| recs.first()),
+                        None => recs.first(),
+                    };
                     let short = |p: &str| -> &'static str {
                         match p {
                             "codex" => "CDX",
@@ -651,11 +694,35 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
                 .unwrap_or(false);
             if !is_active && !acc_id.is_empty() {
                 println!("⚡ Codex CLI 계정 자동 전환 중 → {label} ...");
-                let _ = http
+                let switched_via_daemon = match http
                     .post(format!("{SERVER_URL}/api/accounts/{acc_id}/activate-codex?lang=ko"))
                     .timeout(std::time::Duration::from_secs(15))
                     .send()
-                    .await;
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => true,
+                    Ok(r) => {
+                        let msg = r.text().await.unwrap_or_default();
+                        eprintln!("⚠️ 데몬 전환 실패 (오프라인 전환 시도): {msg}");
+                        false
+                    }
+                    Err(_) => false,
+                };
+                if !switched_via_daemon {
+                    let store = Store::load();
+                    let snap = store.snapshot().await;
+                    if let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == acc_id) {
+                        providers::sync_account(&http, &mut acc).await;
+                        if let Err(e) = providers::codex::activate_local_account(&acc) {
+                            eprintln!("❌ Codex 계정 전환 실패 (잘못된 계정 실행을 막기 위해 중단합니다): {e}");
+                            std::process::exit(1);
+                        }
+                        let _ = providers::codex::restart_local_daemon().await;
+                    } else {
+                        eprintln!("❌ Codex 계정 '{acc_id}'를 로컬 저장소에서 찾지 못했습니다.");
+                        std::process::exit(1);
+                    }
+                }
             }
             let mut cmd = std::process::Command::new("codex");
             if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {

@@ -87,12 +87,17 @@ function EditAccountInner({
   const [saving, setSaving] = useState(false);
 
   const handleAddReset = () => {
+    const safeExpIso = (() => {
+      if (!newResetExpiry) return null;
+      const d = new Date(newResetExpiry);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    })();
     setManualResets((prev) => [
       ...prev,
       {
         id: `manual-br-${Date.now()}`,
         label: newResetLabel.trim() || `Banked Reset #${prev.length + 1}`,
-        expires_at: newResetExpiry ? new Date(newResetExpiry).toISOString() : null,
+        expires_at: safeExpIso,
         source: 'manual',
       },
     ]);
@@ -104,40 +109,54 @@ function EditAccountInner({
     e.preventDefault();
     setSaving(true);
     try {
+      const safeNum = (raw: string, min = 0): number | null => {
+        if (!raw.trim()) return null;
+        const n = parseFloat(raw);
+        return Number.isFinite(n) ? Math.max(min, n) : null;
+      };
+      const parsedDay = renewalDay.trim() ? parseInt(renewalDay, 10) : NaN;
+      const parsedWeeklyB = safeNum(customWeeklyB, 0);
       await api.patchAccount(account.id, {
         label: label.trim() || account.label,
         native_app_note: nativeNote.trim(),
         task_tags: taskTags,
         enabled,
         billing: {
-          renewal_day: renewalDay ? Math.max(1, Math.min(31, parseInt(renewalDay, 10))) : null,
+          renewal_day: Number.isFinite(parsedDay) ? Math.max(1, Math.min(31, parsedDay)) : null,
           next_renewal_date: nextRenewalDate.trim() || null,
-          monthly_cost:
-            manualPricing && monthlyCost.trim() !== '' ? parseFloat(monthlyCost) : null,
+          monthly_cost: manualPricing ? safeNum(monthlyCost, 0) : null,
           currency,
           plan_name: manualPricing && planOverride.trim() !== '' ? planOverride.trim() : null,
           custom_weekly_tokens:
-            manualPricing && customWeeklyB.trim() !== ''
-              ? Math.round(parseFloat(customWeeklyB) * 1_000_000_000)
+            manualPricing && parsedWeeklyB !== null
+              ? Math.round(parsedWeeklyB * 1_000_000_000)
               : null,
           auto_renew: autoRenew,
         },
         manual_banked_resets: manualResets,
-        session_remaining: sessionOverride !== '' ? parseFloat(sessionOverride) : undefined,
-        weekly_remaining: weeklyOverride !== '' ? parseFloat(weeklyOverride) : undefined,
+        session_remaining: sessionOverride.trim() !== '' ? (safeNum(sessionOverride, 0) ?? undefined) : undefined,
+        weekly_remaining: weeklyOverride.trim() !== '' ? (safeNum(weeklyOverride, 0) ?? undefined) : undefined,
       });
       onSaved();
       onClose();
+    } catch (err) {
+      console.error(err);
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+      onClick={() => !saving && onClose()}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-5 shadow-xl"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
           <div>

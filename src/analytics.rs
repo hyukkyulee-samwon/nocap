@@ -161,7 +161,12 @@ fn project_name_from_cwd(cwd: Option<&str>) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn collect_recent_jsonl(root: &Path, max_depth: usize, cutoff_secs: u64, out: &mut Vec<PathBuf>) {
+fn collect_recent_jsonl(
+    root: &Path,
+    max_depth: usize,
+    cutoff_secs: u64,
+    out: &mut Vec<(PathBuf, std::time::SystemTime)>,
+) {
     if max_depth == 0 {
         return;
     }
@@ -178,10 +183,10 @@ fn collect_recent_jsonl(root: &Path, max_depth: usize, cutoff_secs: u64, out: &m
                 if let Ok(mtime) = meta.modified() {
                     if let Ok(age) = now_sys.duration_since(mtime) {
                         if age.as_secs() <= cutoff_secs {
-                            out.push(p);
+                            out.push((p, mtime));
                         }
                     } else {
-                        out.push(p);
+                        out.push((p, mtime));
                     }
                 }
             }
@@ -225,14 +230,18 @@ pub fn compute_usage_analytics(
             ((l.seed_used_pct + inc) * 10.0).round() as i64
         })
         .sum();
+    let caps_sum: u64 = account_weekly_caps
+        .values()
+        .fold(0u64, |acc, &(_, cap)| acc.saturating_add(cap / 1_000_000));
     let sub_sig = (
         (monthly_sub_usd * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Codex).copied().unwrap_or(0.0) * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Claude).copied().unwrap_or(0.0) * 10.0).round() as i64,
         (provider_subs.get(&ProviderKind::Antigravity).copied().unwrap_or(0.0) * 10.0).round() as i64,
         ledger_total_x10,
+        caps_sum,
     );
-    static CACHE: OnceLock<Mutex<(Instant, (i64, i64, i64, i64, i64), UsageAnalytics)>> =
+    static CACHE: OnceLock<Mutex<(Instant, (i64, i64, i64, i64, i64, u64), UsageAnalytics)>> =
         OnceLock::new();
     if let Some(lock) = CACHE.get() {
         if let Ok(g) = lock.lock() {
@@ -261,6 +270,7 @@ pub fn compute_usage_analytics(
         // user conversations toward session count (keeping $/session honest).
         let mut claude_files = Vec::new();
         collect_recent_jsonl(&home.join(".claude/projects"), 5, cutoff_secs, &mut claude_files);
+        claude_files.sort_by(|a, b| b.1.cmp(&a.1));
 
         struct ClaudeTurn {
             proj: String,
@@ -275,7 +285,7 @@ pub fn compute_usage_analytics(
         let mut claude_top_sessions: usize = 0;
         let mut claude_proj_sessions: HashMap<String, usize> = HashMap::new();
 
-        for path in claude_files.iter().take(600) {
+        for (path, _) in claude_files.iter().take(600) {
             let Ok(file) = File::open(path) else {
                 continue;
             };
@@ -412,11 +422,12 @@ pub fn compute_usage_analytics(
             }
         }
 
-        // 2. Scan Codex rollout JSONL logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
+        // 2. Scan Codex rollout JSONL logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl), newest-first
         let mut codex_files = Vec::new();
         collect_recent_jsonl(&home.join(".codex/sessions"), 5, cutoff_secs, &mut codex_files);
+        codex_files.sort_by(|a, b| b.1.cmp(&a.1));
 
-        for path in codex_files.iter().take(250) {
+        for (path, _) in codex_files.iter().take(250) {
             let Ok(file) = File::open(path) else {
                 continue;
             };
@@ -702,11 +713,11 @@ pub fn compute_usage_analytics(
                 *e = e.saturating_add(est_tok);
             }
         }
-        // 2. Day-1 initial seed (only while its weekly window is still within the 30d window)
+        // 2. Day-1 initial seed (only while its weekly window is STILL active; prevents phantom remote gaps after 7d!)
         let seed_in_window = ledger
             .seed_window_resets_at
-            .map(|r| r >= cutoff_30d)
-            .unwrap_or(true);
+            .map(|r| r > now)
+            .unwrap_or(false);
         if ledger.seed_used_pct > 0.0 && seed_in_window {
             let est_seed = ((ledger.seed_used_pct / 100.0) * weekly_cap as f64).round() as u64;
             let e = seed_7d_by_provider.entry(prov).or_insert(0);

@@ -121,15 +121,13 @@ pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
 }
 
 async fn read_macos_keychain(service: &str) -> Option<Vec<u8>> {
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", service, "-w"])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-w"])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
 
     if out.status.success() && !out.stdout.is_empty() {
         Some(out.stdout)
@@ -169,8 +167,37 @@ pub fn format_claude_plan(sub_type: Option<&str>, tier: Option<&str>) -> Option<
     Some(plan)
 }
 
+fn read_local_credentials_file_token() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let path = home.join(".claude/.credentials.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.pointer("/claudeAiOauth/accessToken")
+        .or_else(|| val.get("accessToken"))
+        .or_else(|| val.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
-    if account.source == AccountSource::OAuth {
+    if account.source == AccountSource::LocalAuto {
+        // Pull fresh token rotated by Claude Code CLI in ~/.claude/.credentials.json if present
+        if let Some(live_tok) = read_local_credentials_file_token() {
+            if let Some(creds) = account.credentials.as_mut() {
+                creds.access_token = Some(live_tok);
+            } else {
+                account.credentials = Some(AccountCredentials {
+                    access_token: Some(live_tok),
+                    refresh_token: None,
+                    id_token: None,
+                    external_account_id: None,
+                    expires_at: None,
+                    project_id: None,
+                });
+            }
+        }
+    } else if account.source == AccountSource::OAuth {
         let needs_refresh = account
             .credentials
             .as_ref()
@@ -199,6 +226,17 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 .unwrap();
             fetch_usage(client, &fresh).await?
         }
+        Err(e) if e.contains("401") && account.source == AccountSource::LocalAuto => {
+            // Re-check local credentials file on 401 in case Claude Code just refreshed it
+            if let Some(fresh) = read_local_credentials_file_token().filter(|t| t != &token) {
+                if let Some(creds) = account.credentials.as_mut() {
+                    creds.access_token = Some(fresh.clone());
+                }
+                fetch_usage(client, &fresh).await?
+            } else {
+                return Err(e);
+            }
+        }
         Err(e) => return Err(e),
     };
 
@@ -210,7 +248,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             account.api_banked_resets.len()
         );
     }
-    // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled on the account
+    // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled; clear stale balance if disabled
+    account.extra_credits_balance = None;
     if let Some(eu) = usage_val.get("extra_usage").and_then(Value::as_object) {
         let enabled = eu.get("is_enabled").and_then(Value::as_bool).unwrap_or(false);
         let used_cents = eu.get("used_credits").and_then(Value::as_f64);
@@ -248,7 +287,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             .and_then(Value::as_str)
         {
             account.email = Some(email.to_owned());
-            if account.label == "Claude 로컬 계정" || account.label.is_empty() {
+            if matches!(account.label.as_str(), "" | "Claude 로컬 계정" | "Claude Code 로컬 계정") {
                 account.label = email.to_owned();
             }
         }
@@ -703,7 +742,8 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
         .current_dir("/tmp")
         .env("PATH", enriched_path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
         // For non-local OAuth accounts, target that specific account via CLAUDE_CODE_OAUTH_TOKEN
         if account.source == AccountSource::OAuth {

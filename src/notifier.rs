@@ -171,58 +171,73 @@ impl Notifier {
                 }
             }
 
-            // 3b. Extra Credits overage burn alert (when Weekly hits <= 1% and paid/bonus credits drop >= 50 cr)
+            // 3b. Extra Credits / Extra Usage overage burn alert
+            // Checks BOTH primary 5h AND 7d exhaustion (and uses provider-aware units: USD for Claude, credits for Codex!)
             if let Some(curr_cr) = acc.extra_credits_balance {
                 let mut cr_guard = self.prev_extra_credits.lock().await;
                 let prev_cr = cr_guard.insert(acc.id.clone(), curr_cr);
                 drop(cr_guard);
 
-                let weekly_at_zero = acc.windows.iter().any(|w| {
-                    let is_wk = w.window_seconds.is_some_and(|s| s >= 86_400)
-                        || w.label.to_ascii_lowercase().contains("weekly");
-                    is_wk
-                        && !w.label.to_ascii_lowercase().contains("fable")
-                        && w.remaining_percent.is_some_and(|r| r <= 1.0)
+                let primary_at_zero = acc.windows.iter().any(|w| {
+                    let l = w.label.to_ascii_lowercase();
+                    let is_secondary = l.contains("spark") || l.contains("fable") || l.contains("oauth apps");
+                    let is_primary = !is_secondary && (is_session_window(w) || is_weekly_window(w));
+                    is_primary && w.remaining_percent.is_some_and(|r| r <= 1.0)
                 });
                 if let Some(prev) = prev_cr {
                     let burned = prev - curr_cr;
-                    if weekly_at_zero && burned >= 50.0 {
+                    let is_claude_usd = acc.provider == crate::models::ProviderKind::Claude;
+                    let threshold = if is_claude_usd { 0.50 } else { 10.0 };
+                    let cooldown_hrs = if is_claude_usd { 1 } else { 2 };
+                    if primary_at_zero && burned >= threshold {
                         let key = format!("extra-credits-burn-{}", acc.id);
-                        if self.should_fire(&key, now, 2).await {
-                            fired.push((
-                                format!("💳 Extra Credits 차감 경고 · {}", acc.label),
-                                format!(
-                                    "주간 한도 0% 상태로 추가 크레딧 -{:.0} cr 차감 중 (잔여 {:.0} cr) — 무료 리셋 전이라면 작업을 잠시 멈추세요!",
-                                    burned, curr_cr
-                                ),
-                            ));
+                        if self.should_fire(&key, now, cooldown_hrs).await {
+                            let (title, body) = if is_claude_usd {
+                                (
+                                    format!("💳 Extra Usage 과금 경고 · {}", acc.label),
+                                    format!(
+                                        "한도 0% 상태로 추가 과금 -${:.2} 차감 중 (잔여 ${:.2}) — 무료 리셋 전이라면 작업을 잠시 멈추세요!",
+                                        burned, curr_cr
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!("💳 Extra Credits 차감 경고 · {}", acc.label),
+                                    format!(
+                                        "한도 0% 상태로 추가 크레딧 -{:.0} cr 차감 중 (잔여 {:.0} cr) — 무료 리셋 전이라면 작업을 잠시 멈추세요!",
+                                        burned, curr_cr
+                                    ),
+                                )
+                            };
+                            fired.push((title, body));
                         }
                     }
                 }
             }
 
-            // 3. 5h session recovery (from <=15% to >=95%)
+            // 3. 5h session recovery (from <=15% to >=95%, tracked per (account, window) so Antigravity dual-5h works!)
             if settings.session_recovery {
-                let session_rem = acc
-                    .windows
-                    .iter()
-                    .find(|w| w.window_seconds == Some(18000) || w.label.to_lowercase().contains("5h"))
-                    .and_then(|w| w.remaining_percent);
-                if let Some(curr) = session_rem {
-                    let mut prev_map = self.prev_session.lock().await;
-                    let prev = prev_map.insert(acc.id.clone(), curr);
-                    drop(prev_map);
-                    if let Some(p) = prev {
-                        if p <= 15.0 && curr >= 95.0 {
-                            let key = format!("recovery-{}", acc.id);
-                            if self.should_fire(&key, now, 3).await {
-                                fired.push((
-                                    format!("✅ 5h 세션 복구 · {}", acc.label),
-                                    format!(
-                                        "{} 5시간 세션 한도가 {:.0}%로 복구되었습니다.",
-                                        acc.provider_name, curr
-                                    ),
-                                ));
+                for w in acc.windows.iter().filter(|w| {
+                    let l = w.label.to_ascii_lowercase();
+                    is_session_window(w) && !l.contains("spark") && !l.contains("fable")
+                }) {
+                    if let Some(curr) = w.remaining_percent {
+                        let map_key = format!("{}::{}", acc.id, w.id);
+                        let mut prev_map = self.prev_session.lock().await;
+                        let prev = prev_map.insert(map_key.clone(), curr);
+                        drop(prev_map);
+                        if let Some(p) = prev {
+                            if p <= 15.0 && curr >= 95.0 {
+                                let key = format!("recovery-{}", map_key);
+                                if self.should_fire(&key, now, 3).await {
+                                    fired.push((
+                                        format!("✅ {} 복구 · {}", w.label, acc.label),
+                                        format!(
+                                            "{} {} 한도가 {:.0}%로 복구되었습니다.",
+                                            acc.provider_name, w.label, curr
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -286,7 +301,7 @@ impl Notifier {
                 if let Some((prev_id, prev_score)) = prev {
                     if prev_id != top.account_id
                         && top.score >= 45.0
-                        && (top.urgency == "critical" || (top.score - prev_score).abs() >= 5.0 || prev_score < top.score)
+                        && (top.urgency == "critical" || (top.score - prev_score).abs() >= 5.0)
                     {
                         let key = format!("priority-top-{}", top.account_id);
                         if self.should_fire(&key, now, 2).await {
@@ -400,15 +415,28 @@ impl Notifier {
                 let (Some(rem), Some(reset_at)) = (win.remaining_percent, win.resets_at) else {
                     continue;
                 };
+                let wl = win.label.to_ascii_lowercase();
+                if wl.contains("spark")
+                    || wl.contains("fable")
+                    || wl.contains("oauth apps")
+                    || wl.contains("sonnet")
+                    || wl.contains("opus")
+                {
+                    continue;
+                }
                 let secs_left = (reset_at - now).num_seconds();
-                let reset_epoch_min = reset_at.timestamp() / 60;
                 let reset_clock = reset_at.with_timezone(&Local).format("%H:%M").to_string();
                 let is_session = is_session_window(win);
                 let is_weekly = is_weekly_window(win);
                 if !is_session && !is_weekly {
                     continue;
                 }
-                let bucket = if is_session { "5h" } else { "7d" };
+                // Quantize reset bucket (10m for 5h, 1h for 7d) so ±2s upstream clock jitter never re-fires alerts
+                let reset_bucket = if is_session {
+                    reset_at.timestamp() / 600
+                } else {
+                    reset_at.timestamp() / 3600
+                };
                 let win_short = if is_session { "5h 세션" } else { "주간 한도" };
 
                 // ── Mode 1: Depleted / Waiting countdown (rem <= 5%) ──
@@ -423,7 +451,7 @@ impl Notifier {
                         }
                         let key = format!(
                             "countdown-{}-{}-{}-{}",
-                            acc.id, bucket, reset_epoch_min, milestone
+                            acc.id, win.id, reset_bucket, milestone
                         );
                         if !self.should_fire(&key, now, 24).await {
                             continue;
@@ -431,14 +459,14 @@ impl Notifier {
 
                         if milestone == 0 {
                             // Suppress duplicate recovery alert on next API poll
-                            let rec_key = format!("recovery-{}", acc.id);
+                            let rec_key = format!("recovery-{}::{}", acc.id, win.id);
                             self.sent.lock().await.insert(rec_key, now);
 
                             fired.push((
                                 format!("✅ {} · {} 리셋 완료!", provider, win_short),
                                 format!(
-                                    "{} 한도가 초기화되었습니다. 지금 바로 작업을 재개하세요.",
-                                    acc.label
+                                    "{} ({}) 한도가 초기화되었습니다. 지금 바로 작업을 재개하세요.",
+                                    acc.label, win.label
                                 ),
                             ));
                             if refresh_seen.insert(acc.id.clone()) {
@@ -471,7 +499,7 @@ impl Notifier {
                 // ── Mode 2: Unused-quota evaporation warning (20% <= rem < 99%) ──
                 if settings.unused_quota_warning && (20.0..99.0).contains(&rem) {
                     if is_session && in_countdown_window(secs_left, 60) {
-                        let key = format!("evap-5h-{}-{}-60", acc.id, reset_epoch_min);
+                        let key = format!("evap-5h-{}-{}-{}-60", acc.id, win.id, reset_bucket);
                         if self.should_fire(&key, now, 24).await {
                             fired.push((
                                 format!(
@@ -479,20 +507,21 @@ impl Notifier {
                                     provider, rem
                                 ),
                                 format!(
-                                    "{} · 1시간 뒤({}) 리셋됩니다. 남는 한도를 지금 소진하세요.",
-                                    acc.label, reset_clock
+                                    "{} ({}) · 1시간 뒤({}) 리셋됩니다. 남는 한도를 지금 소진하세요.",
+                                    acc.label, win.label, reset_clock
                                 ),
                             ));
                         }
                     } else if is_weekly {
-                        // Prefer primary weekly window (deduped by account + reset_epoch_min)
                         for (hrs, lo, hi, when_word) in [
                             (24u32, 84_600i64, 86_460i64, "24시간 뒤"),
                             (6u32, 20_700i64, 21_660i64, "6시간 뒤"),
                         ] {
                             if (lo..=hi).contains(&secs_left) {
-                                let key =
-                                    format!("evap-7d-{}-{}-{}", acc.id, reset_epoch_min, hrs);
+                                let key = format!(
+                                    "evap-7d-{}-{}-{}-{}",
+                                    acc.id, win.id, reset_bucket, hrs
+                                );
                                 if self.should_fire(&key, now, 24).await {
                                     fired.push((
                                         format!(
@@ -500,8 +529,8 @@ impl Notifier {
                                             provider, rem, when_word
                                         ),
                                         format!(
-                                            "{} ({} 초기화) · 증발 전 남은 주간 한도를 우선 사용하세요.",
-                                            acc.label, reset_clock
+                                            "{} ({}, {} 초기화) · 증발 전 남은 주간 한도를 우선 사용하세요.",
+                                            acc.label, win.label, reset_clock
                                         ),
                                     ));
                                 }
@@ -544,6 +573,10 @@ impl Notifier {
 
     async fn should_fire(&self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
         let mut guard = self.sent.lock().await;
+        // Periodically prune stale dedup entries older than 72h to bound memory
+        if guard.len() > 256 {
+            guard.retain(|_, ts| (now - *ts).num_hours() < 72);
+        }
         if let Some(last) = guard.get(key) {
             if (now - *last).num_hours() < cooldown_hours {
                 return false;
@@ -581,7 +614,8 @@ fn in_countdown_window(secs_left: i64, milestone_mins: u32) -> bool {
         15 => (810..=915).contains(&secs_left),
         5 => (240..=315).contains(&secs_left),
         1 => (20..=75).contains(&secs_left),
-        0 => (-120..=15).contains(&secs_left),
+        // Fire 0m completion ONLY at or after resets_at (never 15s early while upstream is still 0%!)
+        0 => (-120..=0).contains(&secs_left),
         _ => false,
     }
 }
@@ -841,6 +875,51 @@ mod tests {
             f2h.iter().any(|(t, _)| t.contains("2시간 뒤") && t.contains("공식 글로벌 리셋")),
             "Expected 2h global reset reminder: {:?}",
             f2h
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_extra_usage_fires_usd_alert_on_5h_exhaustion_and_0m_never_fires_early() {
+        use crate::advisor;
+        use crate::models::{NewsSnapshot, PersistedStore};
+
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let base = Utc::now();
+
+        // 1. 0m reset completion must NOT fire 10 seconds BEFORE resets_at
+        let mut acc_wait = make_acc(0.0, 18_000, "Session (5h)", 10);
+        acc_wait.windows[0].resets_at = Some(base + Duration::seconds(10));
+        let (early_alerts, early_refresh) = notifier
+            .evaluate_reset_timers_at(&[acc_wait], &[], &settings, base)
+            .await;
+        assert!(
+            !early_alerts.iter().any(|(t, _)| t.contains("리셋 완료")),
+            "0m completion fired prematurely before resets_at: {:?}",
+            early_alerts
+        );
+        assert!(early_refresh.is_empty());
+
+        // 2. Claude Extra Usage ($0.75 USD burned while 5h session is at 0%) MUST trigger USD warning
+        let mut claude = make_acc(0.0, 18_000, "Session (5h)", 3600);
+        claude.id = "claude-usd".into();
+        claude.provider = ProviderKind::Claude;
+        claude.extra_credits_balance = Some(50.0);
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![claude.clone()];
+        let dash1 = advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let _ = notifier.evaluate_at(&dash1, &settings, base).await;
+
+        store.accounts[0].extra_credits_balance = Some(49.25); // -$0.75 USD
+        let dash2 = advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let a2 = notifier
+            .evaluate_at(&dash2, &settings, base + Duration::minutes(5))
+            .await;
+        assert!(
+            a2.iter().any(|(t, b)| t.contains("Extra Usage") && b.contains("-$0.75")),
+            "Expected Claude USD extra usage warning for -$0.75 burn, got: {:?}",
+            a2
         );
     }
 }

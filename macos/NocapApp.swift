@@ -351,12 +351,18 @@ final class RadarStore: ObservableObject {
     private var timer: Timer?
 
     func startPolling() {
+        timer?.invalidate()
         refresh(forceBackend: false)
         fetchSetupStatus()
         fetchUpdateStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh(forceBackend: false)
         }
+    }
+
+    func stopPolling() {
+        timer?.invalidate()
+        timer = nil
     }
 
     func fetchUpdateStatus() {
@@ -412,7 +418,9 @@ final class RadarStore: ObservableObject {
     }
 
     func activateCodexAccount(id: String) {
-        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed),
               let url = URL(string: "http://127.0.0.1:4747/api/accounts/\(encoded)/activate-codex") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -628,7 +636,8 @@ struct MenuBarPopoverView: View {
                     .background(Color.orange.opacity(0.12))
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if let first = incidents.first, let u = URL(string: first.url) {
+                        if let first = incidents.first, let u = URL(string: first.url),
+                           (u.scheme == "https" || u.scheme == "http") {
                             NSWorkspace.shared.open(u)
                         }
                     }
@@ -864,6 +873,13 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         }
     }
 
+    private func openSafeExternalURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
@@ -871,7 +887,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let url = navigationAction.request.url {
-            NSWorkspace.shared.open(url)
+            openSafeExternalURL(url)
         }
         return nil
     }
@@ -947,14 +963,27 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if let url = navigationAction.request.url,
-           let host = url.host,
-           host != "127.0.0.1" && host != "localhost" {
-            NSWorkspace.shared.open(url)
+        guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
             return
         }
-        decisionHandler(.allow)
+        if url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let host = url.host?.lowercased() ?? ""
+        let isLocalNocap = scheme == "http"
+            && (host == "127.0.0.1" || host == "localhost")
+            && url.port == 4747
+        if isLocalNocap {
+            decisionHandler(.allow)
+            return
+        }
+        if scheme == "https" || scheme == "http" {
+            openSafeExternalURL(url)
+        }
+        decisionHandler(.cancel)
     }
 
     func webView(
@@ -992,18 +1021,27 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         healAttempts = 0
     }
 
+    private func isBenignCancelError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.code == NSURLErrorCancelled
+            || (ns.domain == "WebKitErrorDomain" && ns.code == 102)
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if isBenignCancelError(error) { return }
         scheduleRetry(webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if isBenignCancelError(error) { return }
         scheduleRetry(webView)
     }
 
     private func scheduleRetry(_ webView: WKWebView) {
         guard retryCount < 15 else { return }
         retryCount += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak webView] in
+            guard let _ = self, let webView = webView else { return }
             if let url = URL(string: "http://127.0.0.1:4747") {
                 let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
                 webView.load(req)
@@ -1021,43 +1059,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var webView: WKWebView?
     private let webDelegate = WebNavigationDelegate()
     private let store = RadarStore()
+    private let backendQueue = DispatchQueue(label: "local.nocap.backend")
     private var backendProcess: Process?
     private var lastBackendRestart = Date.distantPast
     private var notificationTimer: Timer?
+
+    private var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchInBackground = CommandLine.arguments.contains("--background")
         terminateDuplicateInstances()
         setupMainMenu()
         setupNativeNotifications()
-        ensureBackendRunning()
         setupStatusBar()
         store.onStatusChange = { [weak self] title in
             self?.statusItem.button?.title = title
         }
         store.onConnectionLost = { [weak self] in
             guard let self = self else { return }
-            if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 {
-                self.lastBackendRestart = Date()
-                DispatchQueue.global(qos: .utility).async {
-                    self.ensureBackendRunning()
+            self.backendQueue.async {
+                if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 {
+                    self.lastBackendRestart = Date()
+                    self.ensureBackendRunningLocked(forceRestart: false)
                 }
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.syncAccessibilityStatus()
-            self?.store.startPolling()
-            self?.drainPendingNotifications()
-        }
-        notificationTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.drainPendingNotifications()
         }
         if !launchInBackground {
             openDashboardWindow()
         }
+        backendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ensureBackendRunningLocked(forceRestart: false)
+            DispatchQueue.main.async {
+                self.syncAccessibilityStatus()
+                self.store.startPolling()
+                self.drainPendingNotifications()
+                if let wv = self.webView, let url = URL(string: "http://127.0.0.1:4747") {
+                    let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                    wv.load(req)
+                }
+            }
+        }
+        notificationTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.drainPendingNotifications()
+        }
     }
 
     private func setupNativeNotifications() {
+        guard canUseUserNotifications else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let updateBtn = UNNotificationAction(
@@ -1076,11 +1127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func drainPendingNotifications() {
+        guard canUseUserNotifications else { return }
         guard let url = URL(string: "http://127.0.0.1:4747/api/notifications/drain") else { return }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         req.timeoutInterval = 2.0
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
-            guard let http = resp as? HTTPURLResponse,
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self, self.canUseUserNotifications,
+                  let http = resp as? HTTPURLResponse,
                   http.statusCode == 200,
                   let data = data,
                   let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data),
@@ -1125,14 +1178,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 self?.openSettingsInWindow(tab: "general", checkUpdate: true)
             } else if action == "open_sessions" {
                 self?.openDashboardWindow()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    self?.webView?.evaluateJavaScript("window.__nocapOpenView?.('sessions')", completionHandler: nil)
-                }
+                self?.openSessionsWithRetry(attempt: 0)
             } else {
                 self?.openDashboardWindow()
             }
         }
         completionHandler()
+    }
+
+    private func openSessionsWithRetry(attempt: Int) {
+        guard attempt < 12 else { return }
+        let delay = attempt == 0 ? 0.25 : 0.35
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, let wv = self.webView else { return }
+            wv.evaluateJavaScript("typeof window.__nocapOpenView === 'function' ? (window.__nocapOpenView('sessions'), true) : false") { result, _ in
+                if (result as? Bool) != true {
+                    self.openSessionsWithRetry(attempt: attempt + 1)
+                }
+            }
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -1155,8 +1219,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let proc = backendProcess, proc.isRunning {
-            proc.terminate()
+        notificationTimer?.invalidate()
+        notificationTimer = nil
+        store.stopPolling()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapSync")
+        backendQueue.sync {
+            if let proc = backendProcess, proc.isRunning {
+                proc.terminate()
+            }
+            backendProcess = nil
         }
     }
 
@@ -1305,8 +1376,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self?.drainPendingNotifications()
         }
         webDelegate.onBackendBroken = { [weak self] done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                self?.ensureBackendRunning(forceRestart: true)
+            guard let self = self else { done(); return }
+            self.backendQueue.async {
+                self.ensureBackendRunningLocked(forceRestart: true)
                 done()
             }
         }
@@ -1325,6 +1397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             backing: .buffered,
             defer: false
         )
+        win.minSize = NSSize(width: 780, height: 540)
         win.title = "nocap"
         win.center()
         win.isReleasedWhenClosed = false
@@ -1370,25 +1443,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             return .down
         }
 
+        let lock = NSLock()
         let sem = DispatchSemaphore(value: 0)
         var healthStatus = 0
         var healthData: Data?
         var req = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.timeoutInterval = timeout
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let healthTask = URLSession.shared.dataTask(with: req) { data, resp, _ in
+            lock.lock()
             if let http = resp as? HTTPURLResponse {
                 healthStatus = http.statusCode
             }
             healthData = data
+            lock.unlock()
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 0.2)
-
-        guard healthStatus == 200 else {
-            return healthStatus == 0 ? .down : .stale
+        }
+        healthTask.resume()
+        if sem.wait(timeout: .now() + timeout + 0.2) == .timedOut {
+            healthTask.cancel()
         }
 
-        if let data = healthData,
+        lock.lock()
+        let statusSnapshot = healthStatus
+        let dataSnapshot = healthData
+        lock.unlock()
+
+        guard statusSnapshot == 200 else {
+            return statusSnapshot == 0 ? .down : .stale
+        }
+
+        if let data = dataSnapshot,
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let uiOk = obj["ui_ok"] as? Bool, !uiOk {
                 return .stale
@@ -1406,21 +1490,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         var rootOk = false
         var rootReq = URLRequest(url: rootURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         rootReq.timeoutInterval = timeout
-        URLSession.shared.dataTask(with: rootReq) { data, resp, _ in
+        let rootTask = URLSession.shared.dataTask(with: rootReq) { data, resp, _ in
+            lock.lock()
             if let http = resp as? HTTPURLResponse,
                http.statusCode == 200,
                let bytes = data,
                bytes.count > 50 {
                 rootOk = true
             }
+            lock.unlock()
             rootSem.signal()
-        }.resume()
-        _ = rootSem.wait(timeout: .now() + timeout + 0.2)
+        }
+        rootTask.resume()
+        if rootSem.wait(timeout: .now() + timeout + 0.2) == .timedOut {
+            rootTask.cancel()
+        }
 
-        return rootOk ? .ready : .stale
+        lock.lock()
+        let rootOkSnapshot = rootOk
+        lock.unlock()
+        return rootOkSnapshot ? .ready : .stale
     }
 
-    private func stopStaleBackends() {
+    private func stopStaleBackendsLocked() {
         if let proc = backendProcess, proc.isRunning {
             proc.terminate()
         }
@@ -1428,7 +1520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         let killer = Process()
         killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killer.arguments = ["-f", "nocap-server"]
+        killer.arguments = ["-x", "nocap-server"]
         try? killer.run()
         killer.waitUntilExit()
 
@@ -1441,24 +1533,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         let forceKiller = Process()
         forceKiller.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        forceKiller.arguments = ["-9", "-f", "nocap-server"]
+        forceKiller.arguments = ["-9", "-x", "nocap-server"]
         try? forceKiller.run()
         forceKiller.waitUntilExit()
         Thread.sleep(forTimeInterval: 0.2)
     }
 
-    private func ensureBackendRunning(forceRestart: Bool = false) {
+    /// Must ONLY be called on `backendQueue` (serializes process spawn/stop cleanly).
+    private func ensureBackendRunningLocked(forceRestart: Bool = false) {
         if !forceRestart {
             switch probeBackendHealth(timeout: 0.5) {
             case .ready:
                 return
             case .stale:
-                stopStaleBackends()
+                stopStaleBackendsLocked()
             case .down:
                 break
             }
         } else {
-            stopStaleBackends()
+            stopStaleBackendsLocked()
         }
 
         guard let resDir = Bundle.main.resourceURL else { return }
@@ -1468,11 +1561,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let proc = Process()
         proc.executableURL = bin
         proc.currentDirectoryURL = resDir
+        proc.standardInput = FileHandle.nullDevice
         var env = ProcessInfo.processInfo.environment
         if AXIsProcessTrusted() {
             env["NOCAP_PARENT_AX"] = "1"
         }
         proc.environment = env
+        proc.terminationHandler = { [weak self] finished in
+            self?.backendQueue.async {
+                if self?.backendProcess === finished {
+                    self?.backendProcess = nil
+                }
+            }
+        }
         try? proc.run()
         backendProcess = proc
 

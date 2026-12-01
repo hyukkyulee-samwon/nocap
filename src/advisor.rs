@@ -2,7 +2,10 @@ use crate::models::*;
 use chrono::{Datelike, Local, NaiveDate, Utc};
 
 pub fn local_tz_short() -> String {
-    let offset_secs = Local::now().offset().local_minus_utc();
+    local_tz_short_for_offset(Local::now().offset().local_minus_utc())
+}
+
+pub fn local_tz_short_for_offset(offset_secs: i32) -> String {
     if let Ok(link) = std::fs::read_link("/etc/localtime") {
         let s = link.to_string_lossy();
         if let Some((_, iana)) = s.rsplit_once("zoneinfo/") {
@@ -42,12 +45,14 @@ pub fn local_tz_short() -> String {
             }
         }
     }
-    Local::now().format("%:z").to_string()
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.abs();
+    format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
 }
 
 pub fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
     let local = dt.with_timezone(&Local);
-    let tz = local_tz_short();
+    let tz = local_tz_short_for_offset(local.offset().local_minus_utc());
     let wd_ko = match local.weekday() {
         chrono::Weekday::Mon => "월",
         chrono::Weekday::Tue => "화",
@@ -74,7 +79,7 @@ pub fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
 const KRW_PER_USD: f64 = 1400.0;
 
 pub fn compute_next_renewal(billing: &BillingInfo) -> (Option<String>, Option<i64>) {
-    let today = Utc::now().date_naive();
+    let today = Local::now().date_naive();
 
     if let Some(ref raw) = billing.next_renewal_date {
         if let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
@@ -119,21 +124,93 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     }
 }
 
-fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let session = windows.iter().find(|w| {
-        let l = w.label.to_lowercase();
-        l == "session"
-            || l.contains("5h")
-            || l.contains("session")
-            || w.window_seconds == Some(18000)
-    });
-    let weekly = windows.iter().find(|w| {
-        let l = w.label.to_lowercase();
-        l == "weekly"
-            || l.contains("weekly")
-            || l.contains("7d")
-            || w.window_seconds == Some(604800)
-    });
+fn is_secondary_window(w: &QuotaWindow) -> bool {
+    let l = w.label.to_ascii_lowercase();
+    let id = w.id.to_ascii_lowercase();
+    l.contains("spark")
+        || l.contains("fable")
+        || l.contains("oauth apps")
+        || l.contains("extra usage")
+        || id.contains("spark")
+        || id.contains("fable")
+        || id.contains("oauth_apps")
+}
+
+fn is_session_window(w: &QuotaWindow) -> bool {
+    let l = w.label.to_ascii_lowercase();
+    l == "session" || l.contains("5h") || l.contains("session") || w.window_seconds == Some(18000)
+}
+
+fn is_weekly_window(w: &QuotaWindow) -> bool {
+    let l = w.label.to_ascii_lowercase();
+    l == "weekly" || l.contains("weekly") || l.contains("7d") || w.window_seconds == Some(604800)
+}
+
+/// Extracts primary (session_5h, weekly_7d) windows, excluding secondary specialty caps
+/// (Codex Spark, Claude Fable/OAuth Apps) and handling multi-pool providers (e.g. Antigravity
+/// Gemini + Claude 3P) by choosing the best currently-usable pool when one pool is exhausted.
+fn find_primary_windows(
+    provider: ProviderKind,
+    windows: &[QuotaWindow],
+) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+    let primary_sessions: Vec<&QuotaWindow> = windows
+        .iter()
+        .filter(|w| !is_secondary_window(w) && is_session_window(w))
+        .collect();
+    let primary_weeklies: Vec<&QuotaWindow> = windows
+        .iter()
+        .filter(|w| !is_secondary_window(w) && is_weekly_window(w))
+        .collect();
+
+    if provider == ProviderKind::Antigravity && (primary_sessions.len() > 1 || primary_weeklies.len() > 1) {
+        let mut pools: Vec<(Option<&QuotaWindow>, Option<&QuotaWindow>)> = Vec::new();
+        for tag in ["gemini", "claude"] {
+            let s = primary_sessions
+                .iter()
+                .copied()
+                .find(|w| w.label.to_ascii_lowercase().contains(tag));
+            let wk = primary_weeklies
+                .iter()
+                .copied()
+                .find(|w| w.label.to_ascii_lowercase().contains(tag));
+            if s.is_some() || wk.is_some() {
+                pools.push((s, wk));
+            }
+        }
+        if !pools.is_empty() {
+            // Prefer a pool that is currently usable (neither its 5h nor 7d is <= 1%),
+            // breaking ties by highest remaining weekly capacity so an exhausted Gemini pool
+            // never hides a healthy Claude (3P) pool (or vice versa).
+            if let Some(&(s, wk)) = pools.iter().max_by(|a, b| {
+                let usable = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
+                    let s_ok = p.0.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
+                    let w_ok = p.1.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
+                    s_ok && w_ok
+                };
+                let rem = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
+                    p.1.and_then(|w| w.remaining_percent)
+                        .or_else(|| p.0.and_then(|w| w.remaining_percent))
+                        .unwrap_or(0.0)
+                };
+                usable(a)
+                    .cmp(&usable(b))
+                    .then_with(|| rem(a).partial_cmp(&rem(b)).unwrap_or(std::cmp::Ordering::Equal))
+            }) {
+                return (s, wk);
+            }
+        }
+    }
+
+    let session = primary_sessions.first().copied();
+    let weekly = primary_weeklies
+        .iter()
+        .copied()
+        .find(|w| {
+            let l = w.label.to_ascii_lowercase();
+            // Prefer aggregate weekly over model-scoped Sonnet/Opus sub-windows on Claude
+            !l.contains("sonnet") && !l.contains("opus")
+        })
+        .or_else(|| primary_weeklies.first().copied());
     (session, weekly)
 }
 
@@ -206,6 +283,7 @@ fn build_token_estimate(
     weekly_win: Option<&QuotaWindow>,
     session_win: Option<&QuotaWindow>,
     banked: &[BankedResetCredit],
+    ledger: Option<&AccountUsageLedger>,
 ) -> TokenEstimate {
     let raw_plan = acc
         .billing
@@ -221,9 +299,9 @@ fn build_token_estimate(
             "KRW" | "₩" => cost / KRW_PER_USD,
             _ => cost,
         };
-        (usd, false)
+        (usd.max(0.0), false)
     } else {
-        (default_usd, true)
+        (default_usd.max(0.0), true)
     };
 
     // If provider didn't supply a plan name (raw_plan is None) but user set an explicit monthly cost,
@@ -297,11 +375,11 @@ fn build_token_estimate(
         ((weekly_value_usd * expiring_banked_7d_count as f64) * 10.0).round() / 10.0;
 
     let daily_burn_target_usd = match (remaining_weekly_value_usd, weekly_win.and_then(|w| w.resets_at)) {
-        (Some(val), Some(reset_at)) if val > 0.0 => {
+        (Some(val), Some(reset_at)) if val > 0.0 && reset_at > now => {
             let days_left = ((reset_at - now).num_minutes() as f64 / 1440.0).max(0.5);
             Some((((val + expiring_banked_7d_value_usd) / days_left) * 10.0).round() / 10.0)
         }
-        (Some(val), None) if val > 0.0 => Some(((val / 7.0) * 10.0).round() / 10.0),
+        (Some(val), _) if val > 0.0 => Some(((val / 7.0) * 10.0).round() / 10.0),
         _ => None,
     };
 
@@ -313,17 +391,42 @@ fn build_token_estimate(
 
     let actual_7d_tokens = acc.profile_stats.as_ref().and_then(|s| s.last_7d_tokens);
 
-    // Compute Burn Pace forecast when we have real 7-day daily history + weekly window
-    let burn_pace = acc.profile_stats.as_ref().and_then(|ps| {
-        if ps.daily_tokens_7d.is_empty() {
-            return None;
+    // Universal 7-day Burn Pace: use provider profile_stats when available (Codex),
+    // otherwise synthesize from persisted server-side usage_ledger deltas (Claude & Antigravity!).
+    let daily_history_7d: Vec<DailyTokenBucket> = if let Some(ps) = acc
+        .profile_stats
+        .as_ref()
+        .filter(|ps| !ps.daily_tokens_7d.is_empty())
+    {
+        ps.daily_tokens_7d.clone()
+    } else if let Some(l) = ledger {
+        let cutoff = (now - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+        let mut buckets: Vec<DailyTokenBucket> = l
+            .daily_deltas
+            .iter()
+            .filter(|d| d.date >= cutoff && d.used_pct_delta > 0.0)
+            .map(|d| DailyTokenBucket {
+                date: d.date.clone(),
+                tokens: ((weekly_capacity_tokens as f64) * (d.used_pct_delta / 100.0)).round() as u64,
+            })
+            .collect();
+        buckets.sort_by(|a, b| a.date.cmp(&b.date));
+        if buckets.len() > 7 {
+            buckets = buckets.split_off(buckets.len() - 7);
         }
-        let days_recorded = ps.daily_tokens_7d.len().max(1) as f64;
-        let total_hist: u64 = ps.daily_tokens_7d.iter().map(|b| b.tokens).sum();
+        buckets
+    } else {
+        Vec::new()
+    };
+
+    let burn_pace = if !daily_history_7d.is_empty() {
+        let days_recorded = daily_history_7d.len().max(1) as f64;
+        let total_hist: u64 = daily_history_7d.iter().map(|b| b.tokens).sum();
         let avg_daily = (total_hist as f64 / days_recorded).round() as u64;
         let rem_tok = remaining_weekly_tokens.unwrap_or(0);
         let days_left = weekly_win
             .and_then(|w| w.resets_at)
+            .filter(|r| *r > now)
             .map(|r| ((r - now).num_minutes() as f64 / 1440.0).max(0.25))
             .unwrap_or(7.0);
         let required_daily = (rem_tok as f64 / days_left).round() as u64;
@@ -347,9 +450,11 @@ fn build_token_estimate(
             projected_waste_tokens: projected_waste,
             projected_days_to_empty,
             status: status.to_owned(),
-            daily_history: ps.daily_tokens_7d.clone(),
+            daily_history: daily_history_7d,
         })
-    });
+    } else {
+        None
+    };
 
     TokenEstimate {
         tier_label,
@@ -417,37 +522,45 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             .collect();
         banked.sort_by_key(|b| b.expires_at);
 
-        total_banked_resets += banked.len();
         let earliest_banked_hours = banked
             .iter()
             .filter_map(|b| b.expires_at)
             .map(|exp| (exp - now).num_minutes() as f64 / 60.0)
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-        for b in &banked {
-            if let Some(exp) = b.expires_at {
-                let hrs = (exp - now).num_minutes() as f64 / 60.0;
-                if hrs <= 72.0 {
-                    expiring_banked_resets_72h += 1;
-                }
-                if hrs <= 168.0 {
-                    expiring_banked_resets_7d += 1;
-                }
-            }
-        }
-
         let (next_renewal_iso, renewal_days_left) = compute_next_renewal(&acc.billing);
-        if let Some(days) = renewal_days_left {
-            if days <= 7 {
-                upcoming_renewals_7d += 1;
+
+        if acc.enabled {
+            total_banked_resets += banked.len();
+            for b in &banked {
+                if let Some(exp) = b.expires_at {
+                    let hrs = (exp - now).num_minutes() as f64 / 60.0;
+                    if hrs <= 72.0 {
+                        expiring_banked_resets_72h += 1;
+                    }
+                    if hrs <= 168.0 {
+                        expiring_banked_resets_7d += 1;
+                    }
+                }
+            }
+            if let Some(days) = renewal_days_left {
+                if days <= 7 {
+                    upcoming_renewals_7d += 1;
+                }
             }
         }
 
-        let (session_win, weekly_win) = find_primary_windows(&acc.windows);
+        let (session_win, weekly_win) = find_primary_windows(acc.provider, &acc.windows);
         let session_rem = session_win.and_then(|w| w.remaining_percent);
         let weekly_rem = weekly_win.and_then(|w| w.remaining_percent);
 
-        let token_est = build_token_estimate(acc, weekly_win, session_win, &banked);
+        let token_est = build_token_estimate(
+            acc,
+            weekly_win,
+            session_win,
+            &banked,
+            store.usage_ledger.get(&acc.id),
+        );
 
         if acc.enabled {
             if let Some(rem_tok) = token_est.remaining_weekly_tokens {
@@ -482,17 +595,60 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
 
         let is_session_empty = session_rem.is_some_and(|r| r <= 1.0);
         let is_weekly_empty = weekly_rem.is_some_and(|r| r <= 1.0);
-        let has_usable_quota = !is_session_empty && !is_weekly_empty;
+        let has_usable_quota = !is_session_empty
+            && !is_weekly_empty
+            && !(acc.windows.is_empty() && acc.last_error.is_some());
+
+        // Active upcoming official global reset for this provider (strictly BEFORE target_at passes!)
+        let active_global_reset = news.upcoming_resets.iter().find(|ur| {
+            ur.provider == acc.provider
+                && match (ur.target_at, ur.end_at) {
+                    (Some(target), _) => target > now,
+                    (None, Some(end)) => end > now,
+                    (None, None) => false,
+                }
+        });
+        let global_reset_within_24h = active_global_reset.is_some_and(|ur| {
+            ur.target_at
+                .map(|t| (t - now).num_minutes() as f64 / 60.0 <= 24.0)
+                .unwrap_or(true)
+        });
+        let weekly_reset_within_12h = weekly_win
+            .and_then(|w| w.resets_at)
+            .is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
+
+        // Whether a Banked Reset credit is genuinely actionable right now:
+        // - Respect provider's `usable_now == Some(false)` flag
+        // - Don't recommend burning a paid weekly Banked Reset while 5h-throttled with weekly left
+        //   (unless the credit itself is explicitly usable now AND expires within 24h)
+        // - Don't recommend burning a paid Banked Reset when a free Global Reset (<24h) or free Weekly Reset (<12h) is imminent
+        let has_usable_banked_now = !banked.is_empty()
+            && !global_reset_within_24h
+            && !(is_weekly_empty && weekly_reset_within_12h)
+            && banked.iter().any(|b| {
+                if b.usable_now == Some(false) {
+                    return false;
+                }
+                if is_weekly_empty {
+                    true
+                } else if is_session_empty {
+                    b.usable_now == Some(true)
+                        && b.expires_at
+                            .is_some_and(|e| (e - now).num_minutes() <= 24 * 60)
+                } else {
+                    false
+                }
+            });
 
         if !acc.enabled {
             reasons.push(if ko { "비활성화됨" } else { "Disabled" }.into());
-        } else {
+        } else if has_usable_quota {
             // 1. Value-weighted remaining capacity / daily burn pressure
             if let (Some(rem_val), Some(rem_tok)) = (
                 token_est.remaining_weekly_value_usd,
                 token_est.remaining_weekly_tokens,
             ) {
-                if rem_val > 1.0 && has_usable_quota {
+                if rem_val > 1.0 {
                     let daily_usd = token_est.daily_burn_target_usd.unwrap_or(rem_val / 7.0);
                     let value_pts = (daily_usd * 1.1).min(30.0);
                     score += value_pts;
@@ -686,12 +842,12 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             if primary_action.is_none() {
                                 primary_action = Some(if ko {
                                     (
-                                        format!("{} — 잔여 {}가 {:.0}시간 뒤 초기화됩니다", token_est.tier_label, rem_tok_str, hrs_left),
+                                        format!("{} — 잔여 {}가 {:.0}시간 뒤 초기화됩니다", token_est.tier_label, rem_tok_str, hrs_left.max(1.0)),
                                         "초기화 전 남은 주간 용량을 최우선으로 소진하세요.".into(),
                                     )
                                 } else {
                                     (
-                                        format!("{} — {} resets in {:.0}h", token_est.tier_label, rem_tok_str, hrs_left),
+                                        format!("{} — {} resets in {:.0}h", token_est.tier_label, rem_tok_str, hrs_left.max(1.0)),
                                         "Burn your remaining weekly quota before it resets to zero.".into(),
                                     )
                                 });
@@ -885,14 +1041,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
 
             // 6. Global Reset News / Official Upcoming Reset / Promo Events boost
             // Works symmetrically for ALL 3 providers (Codex @thsottiaux, Antigravity @_mohansolo, Claude @ClaudeDevs)!
-            let active_global_reset = news.upcoming_resets.iter().find(|ur| {
-                ur.provider == acc.provider
-                    && ur.end_at.or(ur.target_at).is_some_and(|until| until > now)
-            });
-
             if let Some(ur) = active_global_reset {
                 let eff_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
-                if eff_rem > 5.0 && has_usable_quota {
+                if eff_rem > 5.0 {
                     let hrs_until = ur
                         .target_at
                         .map(|t| ((t - now).num_minutes() as f64 / 60.0).max(0.2))
@@ -1031,11 +1182,125 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 }
             }
 
-            // Exhausted handling
-            if !has_usable_quota && banked.is_empty() {
-                score = (score * 0.1).min(5.0);
-                reasons.insert(
-                    0,
+            if score == 0.0 {
+                let rem = weekly_rem.or(session_rem).unwrap_or(50.0);
+                score = (rem * 0.15 * tier_weight).clamp(5.0, 25.0);
+            }
+        } else {
+            // Account is currently NOT immediately usable (5h rate-limited, weekly 0%, or sync error).
+            // Never leak active-burn headlines or outrank usable accounts unless an urgent Banked Reset
+            // is genuinely usable right now!
+            if is_session_empty && !is_weekly_empty && !has_usable_banked_now {
+                let resume_str = session_win
+                    .and_then(|w| w.resets_at)
+                    .filter(|r| *r > now)
+                    .map(|r| {
+                        let mins = (r - now).num_minutes().max(1);
+                        let h = mins / 60;
+                        let m = mins % 60;
+                        if ko {
+                            if h > 0 {
+                                format!("{h}시간 {m}분 후 ({})", format_local_reset_ko_en(r, true))
+                            } else {
+                                format!("{m}분 후 ({})", format_local_reset_ko_en(r, true))
+                            }
+                        } else if h > 0 {
+                            format!("{h}h {m}m ({})", format_local_reset_ko_en(r, false))
+                        } else {
+                            format!("{m}m ({})", format_local_reset_ko_en(r, false))
+                        }
+                    });
+                let wk_pct = weekly_rem.unwrap_or(0.0);
+                score = 2.0;
+                reasons.push(if let Some(ref rs) = resume_str {
+                    if ko {
+                        format!("⏳ 5h 세션 0% 대기 중 — {rs} 재개 (주간 {wk_pct:.0}% 남음)")
+                    } else {
+                        format!("⏳ 5h session at 0% — resumes in {rs} ({wk_pct:.0}% weekly left)")
+                    }
+                } else if ko {
+                    format!("⏳ 5h 세션 0% 대기 중 (주간 {wk_pct:.0}% 남음)")
+                } else {
+                    format!("⏳ 5h session at 0% ({wk_pct:.0}% weekly left)")
+                });
+                primary_action = Some(if let Some(ref rs) = resume_str {
+                    if ko {
+                        (
+                            format!("{} — 5h 한도 대기 중 ({rs} 재개)", token_est.tier_label),
+                            format!("지금은 5h 제한으로 호출 불가합니다. {rs}에 재개되면 남은 주간 {wk_pct:.0}%를 마저 소진하세요."),
+                        )
+                    } else {
+                        (
+                            format!("{} — 5h rate-limited (resumes in {rs})", token_est.tier_label),
+                            format!("Cannot run requests until the 5h window resets in {rs}. Switch to another usable account for now."),
+                        )
+                    }
+                } else if ko {
+                    (
+                        format!("{} — 5h 한도 대기 중", token_est.tier_label),
+                        "5h 세션이 복구될 때까지 다른 가용 계정을 먼저 사용하세요.".into(),
+                    )
+                } else {
+                    (
+                        format!("{} — 5h rate-limited", token_est.tier_label),
+                        "Switch to another usable account until the 5h window resets.".into(),
+                    )
+                });
+            } else if has_usable_banked_now {
+                if let Some(hrs) = earliest_banked_hours {
+                    if hrs <= 24.0 {
+                        score = (68.0 * tier_weight.min(1.25)).min(95.0);
+                    } else if hrs <= 72.0 {
+                        score = (42.0 * tier_weight.min(1.2)).min(60.0);
+                    } else {
+                        // Distant Banked Reset (>72h away) on an empty account: keep below healthy paid accounts
+                        // with immediately usable quota!
+                        score = (11.0 * tier_weight.min(1.15)).min(14.0);
+                    }
+                } else {
+                    score = 12.0;
+                }
+                reasons.push(if ko {
+                    format!("한도 소진 → Banked Reset {}개 즉시 발동 가능", banked.len())
+                } else {
+                    format!("Quota empty — {} Banked Resets ready to trigger", banked.len())
+                });
+                primary_action = Some(if ko {
+                    (
+                        format!("{} — Banked Reset {}개 즉시 발동 가능", token_est.tier_label, banked.len()),
+                        format!("{} 설정에서 Banked Reset을 발동해 주간 한도를 즉시 복구하세요.", acc.provider.display_name()),
+                    )
+                } else {
+                    (
+                        format!("{} — {} Banked Resets ready to trigger", token_est.tier_label, banked.len()),
+                        format!("Trigger a Banked Reset in {} settings to restore full weekly quota immediately.", acc.provider.display_name()),
+                    )
+                });
+            } else if let Some(ur) = active_global_reset {
+                score = 3.0;
+                let local_str = ur
+                    .target_at
+                    .map(|t| format_local_reset_ko_en(t, ko))
+                    .unwrap_or_else(|| if ko { "곧 예정".into() } else { "Soon".into() });
+                reasons.push(if ko {
+                    format!("한도 0% · 무료 공식 글로벌 리셋 대기 중 ({local_str}) — 리셋권·추가 크레딧 소모 금지!")
+                } else {
+                    format!("At 0% · waiting for free Official Global Reset ({local_str}) — hold Banked Resets & avoid extra credits!")
+                });
+                primary_action = Some(if ko {
+                    (
+                        format!("{} — 공식 글로벌 리셋 대기 중 ({local_str})", token_est.tier_label),
+                        "곧 무료로 한도가 초기화됩니다. Banked Reset이나 유료 Extra Credits를 태우지 말고 기다리세요.".into(),
+                    )
+                } else {
+                    (
+                        format!("{} — waiting for free Global Reset ({local_str})", token_est.tier_label),
+                        "Free reset is imminent — hold your Banked Resets and avoid burning Extra Credits.".into(),
+                    )
+                });
+            } else {
+                score = 1.0;
+                reasons.push(
                     if ko {
                         "현재 한도 소진됨 (리셋 대기)"
                     } else {
@@ -1043,21 +1308,6 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                     }
                     .into(),
                 );
-            } else if !has_usable_quota && !banked.is_empty() {
-                score += 15.0 * tier_weight.min(1.3);
-                reasons.insert(
-                    0,
-                    if ko {
-                        format!("한도 소진 → Banked Reset {}개 즉시 발동 가능", banked.len())
-                    } else {
-                        format!("Quota empty — {} Banked Resets ready to trigger", banked.len())
-                    },
-                );
-            }
-
-            if score == 0.0 && has_usable_quota {
-                let rem = weekly_rem.or(session_rem).unwrap_or(50.0);
-                score = (rem * 0.15 * tier_weight).clamp(5.0, 25.0);
             }
         }
 
@@ -1230,7 +1480,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             if let (Some(iso), Some(days)) = (&next_renewal_iso, renewal_days_left) {
                 if (0..=14).contains(&days) {
                     if let Ok(nd) = NaiveDate::parse_from_str(iso, "%Y-%m-%d") {
-                        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+                        // Use 12:00 UTC so date-only renewal events render on the exact calendar date
+                        // across every timezone from UTC-11 to UTC+12.
+                        if let Some(ndt) = nd.and_hms_opt(12, 0, 0) {
                             let at = chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
                             timeline.push(TimelineEvent {
                                 id: format!("tl-ren-{}", acc.id),
@@ -1255,7 +1507,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             }
         }
 
-        if acc.enabled && (has_usable_quota || !banked.is_empty()) {
+        if acc.enabled && (has_usable_quota || has_usable_banked_now) {
             recommendations.push(BurnRecommendation {
                 rank: 0,
                 account_id: acc.id.clone(),
@@ -1334,11 +1586,10 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Add upcoming official global resets to 14-day timeline
+    // Add upcoming official global resets to 14-day timeline (strictly while target_at is in the future)
     for ur in &news.upcoming_resets {
         let Some(target) = ur.target_at else { continue };
-        let until = ur.end_at.unwrap_or(target);
-        if until <= now {
+        if target <= now {
             continue;
         }
         let mins_left = (target - now).num_minutes().max(0);
@@ -1615,5 +1866,172 @@ mod tests {
         );
         assert!(dash.recommendations[0].headline.contains("공식 글로벌 리셋"));
         assert!(dash.timeline.iter().any(|e| e.kind == "global_reset"));
+    }
+
+    #[test]
+    fn five_hour_rate_limited_claude_never_outranks_usable_antigravity() {
+        let now = Utc::now();
+        // Exact live scenario: Claude 5h = 0% (resets in 3h) with 31% weekly left + 4 distant Banked Resets,
+        // Codex at 0% weekly with Global Reset in 1h + 2 distant Banked Resets,
+        // Antigravity usable right now (91% Gemini, 50% Claude 3P).
+        let mut claude = make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 31.0, 6, &[214, 2300]);
+        claude.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(0.0),
+            used_percent: Some(100.0),
+            window_seconds: Some(18_000),
+            resets_at: Some(now + Duration::hours(3)),
+            extra_note: None,
+        });
+        let codex = make_account("codex-promax", ProviderKind::Codex, "Pro Max", 0.0, 64, &[264, 580]);
+        let agy = make_account("ag-ultra", ProviderKind::Antigravity, "AI Ultra", 91.0, 151, &[]);
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![claude, codex, agy];
+
+        let mut news = NewsSnapshot::default();
+        news.upcoming_resets.push(UpcomingGlobalReset {
+            id: "sig-tibo-live".into(),
+            provider: ProviderKind::Codex,
+            author: "Tibo (@thsottiaux)".into(),
+            summary: "Global reset at 09:00 KST".into(),
+            url: None,
+            target_at: Some(now + Duration::minutes(50)),
+            end_at: Some(now + Duration::minutes(110)),
+            announced_at: Some(now - Duration::hours(12)),
+            confidence: 95,
+            signal_type: "dated_commitment".into(),
+        });
+
+        let dash = build_dashboard(&store, news, "ko");
+        assert_eq!(
+            dash.recommendations[0].account_id,
+            "ag-ultra",
+            "Only usable account right now (Antigravity) must rank #1, got: {:?}",
+            dash.recommendations.iter().map(|r| (&r.account_id, r.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            !dash.recommendations.iter().any(|r| r.account_id == "claude-max5x"),
+            "5h rate-limited Claude must not appear as an immediately actionable recommendation"
+        );
+        let claude_pub = dash.accounts.iter().find(|a| a.id == "claude-max5x").unwrap();
+        assert!(claude_pub.burn_score <= 5.0);
+    }
+
+    #[test]
+    fn expired_global_reset_stops_boosting_once_target_passes() {
+        let now = Utc::now();
+        let mut store = PersistedStore::default();
+        store.accounts = vec![
+            make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 50.0, 18, &[]),
+            make_account("codex-promax", ProviderKind::Codex, "Pro Max", 95.0, 160, &[]),
+        ];
+
+        let mut news = NewsSnapshot::default();
+        news.upcoming_resets.push(UpcomingGlobalReset {
+            id: "sig-past".into(),
+            provider: ProviderKind::Codex,
+            author: "Tibo (@thsottiaux)".into(),
+            summary: "Global reset 15m ago".into(),
+            url: None,
+            target_at: Some(now - Duration::minutes(15)),
+            end_at: Some(now + Duration::minutes(45)),
+            announced_at: Some(now - Duration::hours(18)),
+            confidence: 95,
+            signal_type: "dated_commitment".into(),
+        });
+
+        let dash = build_dashboard(&store, news, "ko");
+        assert_eq!(dash.recommendations[0].account_id, "claude-max5x");
+        assert!(!dash.timeline.iter().any(|e| e.kind == "global_reset"));
+    }
+
+    #[test]
+    fn antigravity_dual_pool_stays_usable_when_secondary_pool_has_quota() {
+        let now = Utc::now();
+        let mut agy = make_account("ag-ultra", ProviderKind::Antigravity, "AI Ultra", 0.0, 120, &[]);
+        agy.windows = vec![
+            QuotaWindow {
+                id: "agy-0-0-session".into(),
+                label: "Gemini Session (5h)".into(),
+                remaining_percent: Some(0.0),
+                used_percent: Some(100.0),
+                window_seconds: Some(18_000),
+                resets_at: Some(now + Duration::hours(2)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "agy-0-1-weekly".into(),
+                label: "Gemini Weekly (7d)".into(),
+                remaining_percent: Some(0.0),
+                used_percent: Some(100.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + Duration::hours(120)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "agy-1-0-session".into(),
+                label: "Claude (3P) Session (5h)".into(),
+                remaining_percent: Some(100.0),
+                used_percent: Some(0.0),
+                window_seconds: Some(18_000),
+                resets_at: None,
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "agy-1-1-weekly".into(),
+                label: "Claude (3P) Weekly (7d)".into(),
+                remaining_percent: Some(75.0),
+                used_percent: Some(25.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + Duration::hours(36)),
+                extra_note: None,
+            },
+        ];
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![agy];
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        assert_eq!(dash.recommendations.len(), 1);
+        assert_eq!(dash.recommendations[0].account_id, "ag-ultra");
+        assert_eq!(dash.recommendations[0].weekly_remaining, Some(75.0));
+    }
+
+    #[test]
+    fn universal_burn_pace_synthesizes_from_usage_ledger_for_claude() {
+        let now = Utc::now();
+        let claude = make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 50.0, 48, &[]);
+        let mut store = PersistedStore::default();
+        store.accounts = vec![claude];
+        store.usage_ledger.insert(
+            "claude-max5x".into(),
+            AccountUsageLedger {
+                provider: ProviderKind::Claude,
+                last_weekly_used_pct: Some(50.0),
+                last_weekly_resets_at: Some(now + Duration::hours(48)),
+                seed_used_pct: 0.0,
+                seed_window_resets_at: None,
+                daily_deltas: vec![
+                    DailyQuotaDelta {
+                        date: (now - Duration::days(2)).format("%Y-%m-%d").to_string(),
+                        used_pct_delta: 12.0,
+                    },
+                    DailyQuotaDelta {
+                        date: (now - Duration::days(1)).format("%Y-%m-%d").to_string(),
+                        used_pct_delta: 18.0,
+                    },
+                ],
+            },
+        );
+
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let pace = dash.accounts[0]
+            .token_estimate
+            .burn_pace
+            .as_ref()
+            .expect("Expected Claude burn_pace synthesized from usage_ledger");
+        assert_eq!(pace.daily_history.len(), 2);
+        assert!(pace.avg_daily_tokens > 0);
     }
 }

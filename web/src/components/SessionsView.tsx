@@ -209,40 +209,77 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
     return sessions.find((s) => `${s.provider}:${s.id}` === selectedKey) ?? null;
   }, [sessions, selectedKey]);
 
+  const detailReqSeqRef = useRef(0);
+  const activeThreadKeyRef = useRef<string | null>(null);
+  const pendingTimersRef = useRef<number[]>([]);
+
+  const clearPendingTimers = useCallback(() => {
+    for (const id of pendingTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    pendingTimersRef.current = [];
+  }, []);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      pendingTimersRef.current = pendingTimersRef.current.filter((x) => x !== id);
+      fn();
+    }, ms);
+    pendingTimersRef.current.push(id);
+    return id;
+  }, []);
+
+  useEffect(() => clearPendingTimers, [clearPendingTimers]);
+
   const loadDetail = useCallback(
     async (provider: ProviderKind, id: string, showLoader: boolean) => {
+      const reqSeq = ++detailReqSeqRef.current;
+      const reqKey = `${provider}:${id}`;
       if (showLoader) setLoadingDetail(true);
       try {
         const res = await api.getSessionDetail(provider, id);
+        if (reqSeq !== detailReqSeqRef.current || activeThreadKeyRef.current !== reqKey) {
+          return;
+        }
         setDetail(res);
       } catch {
-        setDetail(null);
+        // Only clear detail on initial foreground load failure; never wipe visible chat on transient poll hiccup!
+        if (showLoader && reqSeq === detailReqSeqRef.current && activeThreadKeyRef.current === reqKey) {
+          setDetail(null);
+        }
       } finally {
-        if (showLoader) setLoadingDetail(false);
+        if (showLoader && reqSeq === detailReqSeqRef.current) {
+          setLoadingDetail(false);
+        }
       }
     },
     [],
   );
 
   useEffect(() => {
+    clearPendingTimers();
     if (!selectedSummary) {
+      activeThreadKeyRef.current = null;
+      detailReqSeqRef.current += 1;
       setDetail(null);
       return;
     }
     const prov = selectedSummary.provider;
     const sid = selectedSummary.id;
-    const switchingThread = lastSessionIdRef.current !== `${prov}:${sid}`;
+    const key = `${prov}:${sid}`;
+    activeThreadKeyRef.current = key;
+    const switchingThread = lastSessionIdRef.current !== key;
     loadDetail(prov, sid, switchingThread);
 
     // Fast 2.5s live sync for the open conversation + immediate sync on window focus
-    const timer = setInterval(() => loadDetail(prov, sid, false), 2500);
+    const timer = window.setInterval(() => loadDetail(prov, sid, false), 2500);
     const onFocus = () => loadDetail(prov, sid, false);
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(timer);
+      window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [selectedSummary?.provider, selectedSummary?.id, loadDetail]);
+  }, [selectedSummary?.provider, selectedSummary?.id, loadDetail, clearPendingTimers]);
 
   // Smart scroll: always jump to bottom when switching sessions; only auto-follow if already near bottom
   useEffect(() => {
@@ -397,8 +434,12 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
       sessionCtx.provider === provider;
     const isCliDirect = provider === 'codex' || provider === 'claude';
 
+    if (launching) return;
+
     // Instant 0ms optimistic render ONLY for Codex/Claude where CLI delivers directly to exact UUID
     if (isDirectThreadSend && selectedSummary && isCliDirect) {
+      // Invalidate any already in-flight poll response so it can't clobber optimistic message
+      detailReqSeqRef.current += 1;
       setDraftPrompt('');
       setDetail((prev) => {
         if (!prev) return prev;
@@ -455,11 +496,11 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
         const p = selectedSummary.provider;
         const sid = selectedSummary.id;
         if (isCliDirect) {
-          setTimeout(() => {
+          scheduleTimer(() => {
             loadSessions(false);
             loadDetail(p, sid, false);
           }, 1200);
-          setTimeout(() => loadDetail(p, sid, false), 3000);
+          scheduleTimer(() => loadDetail(p, sid, false), 3000);
         }
         return;
       }
@@ -588,16 +629,18 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
   }, [sessions]);
 
   const handleStopRun = async () => {
-    if (!selectedSummary) return;
+    if (!selectedSummary || stopping) return;
+    const stopProv = selectedSummary.provider;
+    const stopId = selectedSummary.id;
     setStopping(true);
     try {
       await api.stopSessionRun({
-        provider: selectedSummary.provider,
-        session_id: selectedSummary.id,
+        provider: stopProv,
+        session_id: stopId,
       });
       setDetail((prev) => (prev ? { ...prev, active_run: false } : prev));
       onToast(ko ? '실행을 중단했습니다.' : 'Stopped active run.');
-      setTimeout(() => loadDetail(selectedSummary.provider, selectedSummary.id, false), 500);
+      scheduleTimer(() => loadDetail(stopProv, stopId, false), 500);
     } catch {
       onToast(ko ? '중단 요청 실패' : 'Failed to stop run');
     } finally {
@@ -607,11 +650,12 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
 
   const handleStartNewChat = async () => {
     const prompt = newChatPrompt.trim();
-    if (!prompt) return;
+    if (!prompt || startingNewChat) return;
     setStartingNewChat(true);
     try {
+      const targetProvider = newChatProvider;
       const res = await api.startNewSession({
-        provider: newChatProvider,
+        provider: targetProvider,
         cwd: newChatCwd.trim() || null,
         prompt,
       });
@@ -619,26 +663,29 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
       setNewChatOpen(false);
       onToast(
         ko
-          ? `새 ${newChatProvider === 'codex' ? 'Codex' : 'Claude'} 대화를 시작했습니다 (${privacy ? 'workspace' : res.cwd}). 잠시 후 목록에 표시됩니다.`
-          : `Started a new ${newChatProvider === 'codex' ? 'Codex' : 'Claude'} chat in ${privacy ? 'workspace' : res.cwd}.`,
+          ? `새 ${targetProvider === 'codex' ? 'Codex' : 'Claude'} 대화를 시작했습니다 (${privacy ? 'workspace' : res.cwd}). 잠시 후 목록에 표시됩니다.`
+          : `Started a new ${targetProvider === 'codex' ? 'Codex' : 'Claude'} chat in ${privacy ? 'workspace' : res.cwd}.`,
       );
       const beforeIds = new Set(sessions.map((s) => `${s.provider}:${s.id}`));
+      let selectedCreated = false;
       const pollForNew = async () => {
+        if (selectedCreated) return;
         try {
           const list = await api.getSessions(50);
           setSessions(list);
           const created = list.find(
-            (s) => s.provider === newChatProvider && !beforeIds.has(`${s.provider}:${s.id}`),
+            (s) => s.provider === targetProvider && !beforeIds.has(`${s.provider}:${s.id}`),
           );
           if (created) {
+            selectedCreated = true;
             setSelectedKey(`${created.provider}:${created.id}`);
           }
         } catch {
           // ignore
         }
       };
-      setTimeout(pollForNew, 1800);
-      setTimeout(pollForNew, 4200);
+      scheduleTimer(pollForNew, 1800);
+      scheduleTimer(pollForNew, 4200);
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to start new chat');
     } finally {
@@ -843,7 +890,7 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                             </div>
                             {s.status === 'active' && (
                               <span
-                                className="shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-semibold"
+                                className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
                                 style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
                               >
                                 Live
@@ -1579,7 +1626,9 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      handleOpenApp(selectedSummary.provider, draftPrompt);
+                      if (!launching && draftPrompt.trim()) {
+                        handleOpenApp(selectedSummary.provider, draftPrompt);
+                      }
                     }
                   }}
                   placeholder={
@@ -1684,10 +1733,16 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
 
       {/* New Chat Modal (Codex / Claude via Native CLI) */}
       {newChatOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+          onClick={() => !startingNewChat && setNewChatOpen(false)}
+        >
           <div
-            className="w-full max-w-lg rounded-2xl border shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border shadow-2xl"
             style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+            onClick={(e) => e.stopPropagation()}
           >
             <div
               className="flex items-center justify-between px-5 py-4"

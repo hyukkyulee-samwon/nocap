@@ -107,15 +107,17 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     std::fs::create_dir_all(&codex_dir).map_err(|e| format!("~/.codex 생성 실패: {e}"))?;
     let auth_path = codex_dir.join("auth.json");
     let bak_path = codex_dir.join("auth.json.nocap.bak");
-    let tmp_path = codex_dir.join("auth.json.nocap.tmp");
+    let tmp_path = codex_dir.join(format!(
+        "auth.json.nocap.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    // Preserve backup of current auth.json before overwriting
-    if auth_path.exists() {
-        let _ = std::fs::copy(&auth_path, &bak_path);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&bak_path, std::fs::Permissions::from_mode(0o600));
+    // Preserve backup of current auth.json directly with mode 0600 (zero 0644 TOCTOU window)
+    if let Ok(existing_bytes) = std::fs::read(&auth_path) {
+        let bak_tmp = codex_dir.join(format!("auth.json.bak.{}.tmp", uuid::Uuid::new_v4().simple()));
+        if write_bytes_0600(&bak_tmp, &existing_bytes).is_ok() {
+            let _ = std::fs::rename(&bak_tmp, &bak_path);
         }
     }
 
@@ -131,13 +133,29 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
         "last_refresh": Utc::now().to_rfc3339(),
     });
     let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp_path, json).map_err(|e| format!("auth.json 임시 파일 쓰기 실패: {e}"))?;
+    write_bytes_0600(&tmp_path, json.as_bytes())
+        .map_err(|e| format!("auth.json 임시 파일 쓰기 실패: {e}"))?;
+    std::fs::rename(&tmp_path, &auth_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("auth.json 교체 실패: {e}")
+    })?;
+    Ok(())
+}
+
+fn write_bytes_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp_path, &auth_path).map_err(|e| format!("auth.json 교체 실패: {e}"))?;
+    let mut f = opts.open(path)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -212,7 +230,8 @@ pub async fn restart_local_daemon() -> Result<bool, String> {
     cmd.args(["app-server", "daemon", "restart"])
         .env("PATH", enriched_path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
         .await
@@ -382,30 +401,29 @@ pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
 }
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
-    // For LocalAuto, if ~/.codex/auth.json currently belongs to this account, pull fresh tokens
-    // while keeping full refresh_token & id_token so switching away and back always works.
+    // If ~/.codex/auth.json currently belongs to this account (whether LocalAuto OR an OAuth account
+    // switched into ~/.codex/auth.json), pull any fresh rotated tokens written by Codex CLI.
     let mut is_active_in_local_file = false;
-    if account.source == AccountSource::LocalAuto {
-        if let Some(live) = read_local_auth_credentials() {
-            if live.external_account_id.as_deref()
+    if let Some(live) = read_local_auth_credentials() {
+        if live.external_account_id.is_some()
+            && live.external_account_id.as_deref()
                 == account
                     .credentials
                     .as_ref()
                     .and_then(|c| c.external_account_id.as_deref())
-            {
-                is_active_in_local_file = true;
-                let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
-                if live.access_token.is_some() {
-                    merged.access_token = live.access_token;
-                }
-                if live.refresh_token.as_deref().is_some_and(|s| !s.is_empty()) {
-                    merged.refresh_token = live.refresh_token;
-                }
-                if live.id_token.as_deref().is_some_and(|s| !s.is_empty()) {
-                    merged.id_token = live.id_token;
-                }
-                account.credentials = Some(merged);
+        {
+            is_active_in_local_file = true;
+            let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
+            if live.access_token.is_some() {
+                merged.access_token = live.access_token;
             }
+            if live.refresh_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.refresh_token = live.refresh_token;
+            }
+            if live.id_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.id_token = live.id_token;
+            }
+            account.credentials = Some(merged);
         }
     }
 
@@ -444,7 +462,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         (at, aid)
     };
 
-    let (usage_res, credits_res, profile_res) = tokio::join!(
+    let (usage_res, mut credits_res, mut profile_res) = tokio::join!(
         fetch_usage(client, &access_token, &account_id),
         fetch_reset_credits(client, &access_token, &account_id),
         fetch_profile_stats(client, &access_token, &account_id),
@@ -454,10 +472,21 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         Ok(v) => v,
         Err(e) if e.contains("401") && can_self_refresh => {
             refresh_oauth_token(client, account).await?;
-            let creds = account.credentials.as_ref().unwrap();
-            let at = creds.access_token.as_ref().unwrap();
-            let aid = creds.external_account_id.as_ref().unwrap();
-            fetch_usage(client, at, aid).await?
+            let (at, aid) = {
+                let creds = account.credentials.as_ref().unwrap();
+                (
+                    creds.access_token.clone().unwrap(),
+                    creds.external_account_id.clone().unwrap(),
+                )
+            };
+            let (u2, c2, p2) = tokio::join!(
+                fetch_usage(client, &at, &aid),
+                fetch_reset_credits(client, &at, &aid),
+                fetch_profile_stats(client, &at, &aid),
+            );
+            credits_res = c2;
+            profile_res = p2;
+            u2?
         }
         Err(e) => return Err(e),
     };
@@ -581,7 +610,7 @@ fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
         id,
         label,
         remaining_percent: remaining,
-        used_percent: used,
+        used_percent: used.map(|u| u.clamp(0.0, 100.0)),
         window_seconds,
         resets_at,
         extra_note: None,
@@ -649,14 +678,14 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
         }
     }
 
-    if let Some(credits) = value.get("credits").and_then(Value::as_object) {
-        let balance = match credits.get("balance") {
+    account.extra_credits_balance = value
+        .get("credits")
+        .and_then(Value::as_object)
+        .and_then(|credits| match credits.get("balance") {
             Some(Value::Number(n)) => n.as_f64(),
             Some(Value::String(s)) => s.parse::<f64>().ok(),
             _ => None,
-        };
-        account.extra_credits_balance = balance;
-    }
+        });
 
     account.windows = windows;
     Ok(())
@@ -703,7 +732,8 @@ fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsagePr
         else {
             continue;
         };
-        let Some(date) = chrono::NaiveDate::parse_from_str(&date_str[..date_str.len().min(10)], "%Y-%m-%d").ok() else {
+        let prefix: String = date_str.chars().take(10).collect();
+        let Some(date) = chrono::NaiveDate::parse_from_str(&prefix, "%Y-%m-%d").ok() else {
             continue;
         };
         let tok = b
@@ -836,7 +866,8 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
             .current_dir("/tmp")
             .env("PATH", enriched_path)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
             if let Ok(Ok(out)) =
                 tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await

@@ -56,6 +56,7 @@ pub fn mask_chat_id(chat_id: i64) -> String {
 pub fn build_public_status(
     cfg: &TelegramSettings,
     pairing: bool,
+    pairing_nonce: Option<&str>,
     last_error: Option<String>,
 ) -> PublicTelegramStatus {
     let connected = cfg.bot_token.as_deref().is_some_and(|s| !s.is_empty()) && cfg.chat_id.is_some();
@@ -63,7 +64,10 @@ pub fn build_public_status(
         .bot_username
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|u| format!("https://t.me/{u}?start=nocap"));
+        .map(|u| match pairing_nonce.filter(|n| !n.is_empty()) {
+            Some(nonce) => format!("https://t.me/{u}?start={nonce}"),
+            None => format!("https://t.me/{u}"),
+        });
     PublicTelegramStatus {
         enabled: cfg.enabled,
         connected,
@@ -79,8 +83,22 @@ pub fn build_public_status(
     }
 }
 
-/// Validates a BotFather token via Telegram `getMe`, returns `@bot_username`,
-/// and registers the `/` command menu for instant autocomplete in Telegram.
+/// Generates a 16-byte URL-safe random nonce for Telegram 1-click pairing (`?start=<nonce>`).
+pub fn generate_pairing_nonce() -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Never leak the bot token embedded in `https://api.telegram.org/bot<TOKEN>/...` URLs.
+fn sanitize_reqwest_err(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
+/// Validates a BotFather token via Telegram `getMe`, clears any stale webhook (`deleteWebhook`),
+/// returns `@bot_username`, and registers the `/` command menu.
 pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<String, String> {
     let clean = token.trim();
     if !clean.contains(':') || clean.len() < 20 {
@@ -93,12 +111,15 @@ pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<Str
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Telegram 연결 실패: {e}"))?;
+        .map_err(|e| format!("Telegram 연결 실패: {}", sanitize_reqwest_err(e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("Telegram 토큰 인증 실패 (HTTP {}) — 토큰을 다시 확인해 주세요.", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(|e| format!("Telegram 응답 파싱 실패: {e}"))?;
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Telegram 응답 파싱 실패: {}", sanitize_reqwest_err(e)))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
         let desc = val
             .get("description")
@@ -111,6 +132,15 @@ pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<Str
         .and_then(Value::as_str)
         .ok_or_else(|| "봇 username을 가져오지 못했습니다".to_owned())?
         .to_owned();
+
+    // Clear any leftover webhook so outbound getUpdates long-polling never gets HTTP 409 Conflict
+    let del_wh_url = format!("https://api.telegram.org/bot{clean}/deleteWebhook");
+    let _ = client
+        .post(&del_wh_url)
+        .json(&json!({ "drop_pending_updates": false }))
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await;
 
     // Register slash commands in Telegram's native menu (best-effort)
     let cmds_url = format!("https://api.telegram.org/bot{clean}/setMyCommands");
@@ -133,6 +163,24 @@ pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<Str
     Ok(username)
 }
 
+pub fn format_pre_block_safe(plain: &str, max_chars: usize) -> String {
+    let mut trimmed = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in plain.chars() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        trimmed.push(ch);
+        count += 1;
+    }
+    if truncated {
+        trimmed.push_str("\n… (truncated)");
+    }
+    format!("<pre>{}</pre>", escape_html(&trimmed))
+}
+
 pub async fn send_message(
     client: &Client,
     token: &str,
@@ -140,10 +188,24 @@ pub async fn send_message(
     html_text: &str,
     reply_markup: Option<Value>,
 ) -> Result<(), String> {
+    // Enforce Telegram's 4096-character limit safely without slicing mid-UTF-8 char
+    let safe_text: String = if html_text.chars().count() > 4000 {
+        let mut s: String = html_text.chars().take(3950).collect();
+        // Close an unclosed <pre> tag if we truncated inside one
+        if s.matches("<pre>").count() > s.matches("</pre>").count() {
+            s.push_str("\n…</pre>");
+        } else {
+            s.push_str("\n…");
+        }
+        s
+    } else {
+        html_text.to_owned()
+    };
+
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
     let mut payload = json!({
         "chat_id": chat_id,
-        "text": html_text,
+        "text": safe_text,
         "parse_mode": "HTML",
         "disable_web_page_preview": true,
     });
@@ -157,12 +219,13 @@ pub async fn send_message(
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
-        .map_err(|e| format!("Telegram 전송 실패: {e}"))?;
+        .map_err(|e| format!("Telegram 전송 실패: {}", sanitize_reqwest_err(e)))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Telegram 전송 오류 (HTTP {status}): {}", &body[..body.len().min(120)]));
+        let snippet: String = body.chars().take(120).collect();
+        return Err(format!("Telegram 전송 오류 (HTTP {status}): {snippet}"));
     }
     Ok(())
 }
@@ -209,12 +272,15 @@ pub async fn get_updates(
         .timeout(std::time::Duration::from_secs(timeout_secs + 10))
         .send()
         .await
-        .map_err(|e| format!("Telegram 폴링 실패: {e}"))?;
+        .map_err(|e| format!("Telegram 폴링 실패: {}", sanitize_reqwest_err(e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("Telegram getUpdates HTTP {}", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| sanitize_reqwest_err(e))?;
     Ok(val
         .get("result")
         .and_then(Value::as_array)
@@ -234,5 +300,10 @@ mod tests {
             escape_html("Claude <5h> & Codex > 0"),
             "Claude &lt;5h&gt; &amp; Codex &gt; 0"
         );
+        let long_ko = "가나다라마바사🔥".repeat(600);
+        let pre = format_pre_block_safe(&long_ko, 200);
+        assert!(pre.starts_with("<pre>"));
+        assert!(pre.ends_with("</pre>"));
+        assert!(pre.contains("truncated"));
     }
 }

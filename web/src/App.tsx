@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
@@ -41,13 +41,18 @@ export default function App() {
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
-  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set());
+  const [togglingNotif, setTogglingNotif] = useState(false);
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
   const [starting5h, setStarting5h] = useState<{ accountId: string; windowId: string } | null>(null);
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const dashboardSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const autoStartFollowupRef = useRef<number | null>(null);
 
   const [filter, setFilter] = useState<'all' | ProviderKind>(() => {
     const saved = localStorage.getItem('nocap-quotas-filter');
@@ -79,15 +84,15 @@ export default function App() {
 
   const openSettings = useCallback(
     (tab?: SettingsTab, checkUpdate = false) => {
-      const targetTab: SettingsTab =
-        tab ?? (setupStatus && setupStatus.accounts_count === 0 ? 'setup' : 'general');
+      const accCount = data?.accounts.length ?? setupStatus?.accounts_count ?? 1;
+      const targetTab: SettingsTab = tab ?? (accCount === 0 ? 'setup' : 'general');
       setSettingsTab(targetTab);
       if (checkUpdate) {
         setAutoCheckUpdateSeq((n) => n + 1);
       }
       setSetupOpen(true);
     },
-    [setupStatus],
+    [data?.accounts.length, setupStatus?.accounts_count],
   );
 
   const t = TEXT[lang];
@@ -98,8 +103,16 @@ export default function App() {
   }, [dark]);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
     localStorage.setItem('nocap-lang', lang);
   }, [lang]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (autoStartFollowupRef.current !== null) window.clearTimeout(autoStartFollowupRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('nocap-privacy', privacy ? '1' : '0');
@@ -132,28 +145,45 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmDialog, confirmBusy]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3200);
-  };
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  const refreshAnalytics = useCallback(() => {
+    api.getAnalytics().then(setAnalytics).catch(() => {});
+  }, []);
 
   const loadDashboard = useCallback(async () => {
+    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.getDashboard(lang);
+      if (seq !== dashboardSeqRef.current) return;
       setData(res);
+      setLoadError(null);
     } catch (e) {
+      if (seq !== dashboardSeqRef.current) return;
       console.error(e);
+      setLoadError(e instanceof Error ? e.message : 'Failed to connect to nocap server');
     } finally {
-      setLoading(false);
+      if (seq === dashboardSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [lang]);
 
   useEffect(() => {
     loadDashboard();
-    api.getAnalytics().then(setAnalytics).catch(() => {});
+    refreshAnalytics();
     const interval = setInterval(loadDashboard, 30000);
     return () => clearInterval(interval);
-  }, [loadDashboard]);
+  }, [loadDashboard, refreshAnalytics]);
 
   // Check setup status once on mount; only auto-open onboarding when zero accounts are connected yet
   useEffect(() => {
@@ -202,10 +232,17 @@ export default function App() {
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
+    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.refreshAll(lang);
-      setData(res);
+      if (seq === dashboardSeqRef.current) {
+        setData(res);
+        setLoadError(null);
+      }
+      refreshAnalytics();
       showToast(lang === 'ko' ? '모든 계정과 피드를 갱신했습니다.' : 'All accounts & feeds refreshed.');
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '갱신 실패' : 'Refresh failed');
     } finally {
       setRefreshingAll(false);
     }
@@ -213,9 +250,14 @@ export default function App() {
 
   const handleDiscover = async () => {
     setDiscovering(true);
+    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.discoverLocal(true, lang);
-      setData(res.dashboard);
+      if (seq === dashboardSeqRef.current) {
+        setData(res.dashboard);
+        setLoadError(null);
+      }
+      refreshAnalytics();
       showToast(
         lang === 'ko'
           ? `로컬 감지 완료 (신규 ${res.added}건 · 갱신 ${res.updated}건)`
@@ -229,12 +271,26 @@ export default function App() {
   };
 
   const handleRefreshOne = async (id: string) => {
-    setRefreshingId(id);
+    setRefreshingIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.refreshOne(id, lang);
-      setData(res);
+      if (seq === dashboardSeqRef.current) {
+        setData(res);
+      }
+      refreshAnalytics();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '계정 갱신 실패' : 'Refresh failed');
     } finally {
-      setRefreshingId(null);
+      setRefreshingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -248,9 +304,10 @@ export default function App() {
       confirmLabel: lang === 'ko' ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
+        const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.activateCodexAccount(acc.id, lang);
-          setData(res.dashboard);
+          if (seq === dashboardSeqRef.current) setData(res.dashboard);
           const suffix = res.daemon_restarted
             ? lang === 'ko'
               ? ' (백그라운드 서버 재시작 완료 · 새 CLI 세션 즉시 적용)'
@@ -283,9 +340,10 @@ export default function App() {
       danger: true,
       onConfirm: async () => {
         setRedeemingCreditId(creditId);
+        const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.useBankedReset(acc.id, creditId, lang);
-          setData(res.dashboard);
+          if (seq === dashboardSeqRef.current) setData(res.dashboard);
           showToast(
             lang === 'ko'
               ? 'Banked Reset 크레딧이 적용되어 한도가 초기화되었습니다!'
@@ -301,6 +359,7 @@ export default function App() {
   };
 
   const handleChangeMenuBarMode = async (mode: MenuBarMode) => {
+    ++dashboardSeqRef.current;
     try {
       const res = await api.setMenuBarMode(mode);
       setData((prev) => (prev ? { ...prev, menu_bar_mode: res.menu_bar_mode } : prev));
@@ -316,6 +375,7 @@ export default function App() {
   };
 
   const handleChangeSyncInterval = async (mins: number) => {
+    ++dashboardSeqRef.current;
     try {
       const res = await api.setSyncIntervalMins(mins);
       setData((prev) => (prev ? { ...prev, sync_interval_mins: res.sync_interval_mins } : prev));
@@ -330,6 +390,7 @@ export default function App() {
   };
 
   const handleToggleAutoFailoverCodex = async (enabled: boolean) => {
+    ++dashboardSeqRef.current;
     try {
       const res = await api.setAutoFailoverCodex(enabled);
       setData((prev) =>
@@ -361,6 +422,7 @@ export default function App() {
       onConfirm: async () => {
         await api.deleteAccount(acc.id);
         await loadDashboard();
+        refreshAnalytics();
         showToast(lang === 'ko' ? `"${acc.label}" 계정을 삭제했습니다.` : `"${acc.label}" deleted`);
       },
     });
@@ -372,36 +434,60 @@ export default function App() {
       await api.refreshNews();
       await loadDashboard();
       showToast(lang === 'ko' ? '리셋 피드를 갱신했습니다.' : 'Feeds refreshed.');
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '피드 갱신 실패' : 'Feed refresh failed');
     } finally {
       setRefreshingNews(false);
     }
   };
 
   const handleUpdateNotifications = async (next: NotificationSettings) => {
-    const saved = await api.updateNotifications(next);
-    setData((prev) => (prev ? { ...prev, notifications: saved } : prev));
-    showToast(lang === 'ko' ? '알림 설정을 저장했습니다.' : 'Notification preferences saved.');
+    ++dashboardSeqRef.current;
+    try {
+      const saved = await api.updateNotifications(next);
+      setData((prev) => (prev ? { ...prev, notifications: saved } : prev));
+      showToast(lang === 'ko' ? '알림 설정을 저장했습니다.' : 'Notification preferences saved.');
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '알림 설정 저장 실패' : 'Failed to save notifications');
+    }
   };
 
   const handleUpdateAutoStart5h = async (next: AutoStart5hSettings) => {
-    const saved = await api.updateAutoStart5h(next);
-    setData((prev) => (prev ? { ...prev, auto_start_5h: saved } : prev));
-    showToast(
-      lang === 'ko'
-        ? saved.enabled
-          ? '5시간 세션 타이머 자동 시동 설정을 저장했습니다.'
-          : '5시간 타이머 자동 시동을 껐습니다 (카드에서 수동 시동은 언제든 가능).'
-        : saved.enabled
-          ? '5h timer auto-start settings saved.'
-          : '5h timer auto-start paused (manual button still available).',
-    );
+    ++dashboardSeqRef.current;
+    try {
+      const saved = await api.updateAutoStart5h(next);
+      setData((prev) => (prev ? { ...prev, auto_start_5h: saved } : prev));
+      showToast(
+        lang === 'ko'
+          ? saved.enabled
+            ? '5시간 세션 타이머 자동 시동 설정을 저장했습니다.'
+            : '5시간 타이머 자동 시동을 껐습니다 (카드에서 수동 시동은 언제든 가능).'
+          : saved.enabled
+            ? '5h timer auto-start settings saved.'
+            : '5h timer auto-start paused (manual button still available).',
+      );
+      if (saved.enabled) {
+        if (autoStartFollowupRef.current !== null) {
+          window.clearTimeout(autoStartFollowupRef.current);
+        }
+        autoStartFollowupRef.current = window.setTimeout(() => {
+          loadDashboard();
+          autoStartFollowupRef.current = null;
+        }, 3500);
+      }
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '설정 저장 실패' : 'Failed to save 5h auto-start');
+    }
   };
 
   const handleStart5hWindow = async (acc: PublicAccount, windowId: string) => {
     setStarting5h({ accountId: acc.id, windowId });
+    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.start5hWindow(acc.id, windowId, lang);
-      setData(res.dashboard);
+      if (seq === dashboardSeqRef.current) {
+        setData(res.dashboard);
+      }
       showToast(
         lang === 'ko'
           ? `⏱️ ${acc.label} (${res.window_label}) 5시간 타이머를 시작했습니다 (${res.via}).`
@@ -415,23 +501,38 @@ export default function App() {
   };
 
   const handleToggleNotifications = async () => {
-    if (!data) return;
-    const next = { ...data.notifications, enabled: !data.notifications.enabled };
-    await api.updateNotifications(next);
-    if (next.enabled) {
-      await api.testNotification().catch(() => {});
+    if (!data || togglingNotif) return;
+    setTogglingNotif(true);
+    ++dashboardSeqRef.current;
+    try {
+      const next = { ...data.notifications, enabled: !data.notifications.enabled };
+      const saved = await api.updateNotifications(next);
+      setData((prev) => (prev ? { ...prev, notifications: saved } : prev));
+      if (next.enabled) {
+        await api.testNotification().catch(() => {});
+      }
+      showToast(
+        next.enabled
+          ? lang === 'ko'
+            ? 'macOS 알림 켜짐'
+            : 'macOS alerts enabled'
+          : lang === 'ko'
+            ? 'macOS 알림 꺼짐'
+            : 'macOS alerts muted',
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '알림 변경 실패' : 'Failed to toggle alerts');
+    } finally {
+      setTogglingNotif(false);
     }
-    await loadDashboard();
-    showToast(
-      next.enabled
-        ? lang === 'ko'
-          ? 'macOS 알림 켜짐'
-          : 'macOS alerts enabled'
-        : lang === 'ko'
-          ? 'macOS 알림 꺼짐'
-          : 'macOS alerts muted',
-    );
   };
+
+  const rankByAccountId = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!data) return map;
+    data.recommendations.forEach((rec, i) => map.set(rec.account_id, i + 1));
+    return map;
+  }, [data]);
 
   const filteredAccounts = useMemo(() => {
     if (!data) return [];
@@ -723,9 +824,32 @@ export default function App() {
         />
       ) : (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
-          {loading || !data ? (
+          {loading ? (
           <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
             {t.loading}
+          </div>
+        ) : !data ? (
+          <div className="bento-card mx-auto my-16 max-w-md px-6 py-10 text-center space-y-3">
+            <p className="text-sm font-semibold">
+              {lang === 'ko' ? 'nocap 로컬 서버에 연결하지 못했습니다' : 'Could not connect to nocap server'}
+            </p>
+            {loadError && (
+              <p className="text-xs font-mono-num" style={{ color: 'var(--ink-muted)' }}>
+                {loadError}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                loadDashboard();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer hover:opacity-90"
+              style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {lang === 'ko' ? '다시 시도' : 'Retry'}
+            </button>
           </div>
         ) : (
           <>
@@ -836,10 +960,33 @@ export default function App() {
 
                 {filteredAccounts.length === 0 ? (
                   <div
-                    className="bento-card px-6 py-12 text-center text-xs"
+                    className="bento-card px-6 py-12 text-center text-xs space-y-2.5"
                     style={{ color: 'var(--ink-muted)' }}
                   >
-                    {t.noAccounts}
+                    <p>
+                      {data.accounts.length === 0
+                        ? t.noAccounts
+                        : lang === 'ko'
+                          ? '선택한 필터 조건에 맞는 계정이 없습니다.'
+                          : 'No accounts match the active filters.'}
+                    </p>
+                    {data.accounts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilter('all');
+                          setTaskFilter('all');
+                        }}
+                        className="rounded-lg border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        {lang === 'ko' ? '필터 초기화' : 'Reset filters'}
+                      </button>
+                    )}
                   </div>
                 ) : groupByProvider && filter === 'all' ? (
                   <div className="space-y-4">
@@ -856,9 +1003,10 @@ export default function App() {
                             <AccountCard
                               key={acc.id}
                               account={acc}
+                              rank={rankByAccountId.get(acc.id)}
                               lang={lang}
                               privacy={privacy}
-                              refreshing={refreshingId === acc.id}
+                              refreshing={refreshingIds.has(acc.id)}
                               activating={activatingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
                               starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
@@ -876,14 +1024,14 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                    {filteredAccounts.map((acc, idx) => (
+                    {filteredAccounts.map((acc) => (
                       <AccountCard
                         key={acc.id}
                         account={acc}
-                        rank={idx + 1}
+                        rank={rankByAccountId.get(acc.id)}
                         lang={lang}
                         privacy={privacy}
-                        refreshing={refreshingId === acc.id}
+                        refreshing={refreshingIds.has(acc.id)}
                         activating={activatingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
                         starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
@@ -919,13 +1067,21 @@ export default function App() {
                   refreshing={refreshingNews}
                   onRefreshNews={handleRefreshNews}
                   onAddPromo={async (payload) => {
-                    await api.addPromo(payload);
-                    await loadDashboard();
-                    showToast(lang === 'ko' ? '프로모션 반영됨' : 'Promo saved');
+                    try {
+                      await api.addPromo(payload);
+                      await loadDashboard();
+                      showToast(lang === 'ko' ? '프로모션 반영됨' : 'Promo saved');
+                    } catch (e) {
+                      showToast(e instanceof Error ? e.message : lang === 'ko' ? '저장 실패' : 'Save failed');
+                    }
                   }}
                   onDeletePromo={async (id) => {
-                    await api.deletePromo(id);
-                    await loadDashboard();
+                    try {
+                      await api.deletePromo(id);
+                      await loadDashboard();
+                    } catch (e) {
+                      showToast(e instanceof Error ? e.message : lang === 'ko' ? '삭제 실패' : 'Delete failed');
+                    }
                   }}
                 />
               </aside>
@@ -935,12 +1091,17 @@ export default function App() {
         </main>
       )}
 
-      <AddAccountModal
-        open={addOpen}
-        lang={lang}
-        onClose={() => setAddOpen(false)}
-        onSuccess={() => loadDashboard()}
-      />
+      {addOpen && (
+        <AddAccountModal
+          open={addOpen}
+          lang={lang}
+          onClose={() => setAddOpen(false)}
+          onSuccess={() => {
+            loadDashboard();
+            refreshAnalytics();
+          }}
+        />
+      )}
 
       <EditAccountModal
         account={editing}
@@ -949,6 +1110,7 @@ export default function App() {
         onClose={() => setEditing(null)}
         onSaved={() => {
           loadDashboard();
+          refreshAnalytics();
           showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
         }}
       />
@@ -992,6 +1154,8 @@ export default function App() {
           onClick={() => !confirmBusy && setConfirmDialog(null)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-w-md rounded-2xl border p-5 shadow-2xl"
             style={{
               backgroundColor: 'var(--surface)',
@@ -1023,6 +1187,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                autoFocus
                 disabled={confirmBusy}
                 onClick={async () => {
                   const action = confirmDialog.onConfirm;
@@ -1030,6 +1195,8 @@ export default function App() {
                   try {
                     await action();
                     setConfirmDialog(null);
+                  } catch (e) {
+                    showToast(e instanceof Error ? e.message : lang === 'ko' ? '작업 실패' : 'Action failed');
                   } finally {
                     setConfirmBusy(false);
                   }

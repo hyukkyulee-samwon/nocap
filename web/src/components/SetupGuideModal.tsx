@@ -241,34 +241,65 @@ export function SetupGuideModal({
     };
   }, [open, refreshServiceStatus]);
 
-  // Auto-poll Telegram status every 2s while waiting for user's 1-tap [Start] in Telegram
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+
+  useEffect(() => {
+    if (updateStatus?.current_commit && !preUpdateCommitRef.current) {
+      preUpdateCommitRef.current = updateStatus.current_commit;
+    }
+    if (!updateStatus?.updating && applyingUpdate) {
+      setApplyingUpdate(false);
+    }
+  }, [updateStatus?.current_commit, updateStatus?.updating, applyingUpdate]);
+
+  // Auto-poll Telegram status every 2s (and instantly on window focus!) while waiting for user's 1-tap [Start]
   useEffect(() => {
     if (!open || !telegram?.pairing) return;
-    const id = setInterval(() => {
+    let cancelled = false;
+    let inFlight = false;
+    const checkPairing = () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       api
         .getTelegramStatus()
         .then((next) => {
+          if (cancelled) return;
           setTelegram(next);
           if (next.connected && !next.pairing) {
-            onToast(
+            onToastRef.current(
               ko
-                ? `🎉 텔레그램 연결 완료! (${next.chat_label ?? next.bot_username ?? 'Paired'})`
-                : `🎉 Telegram connected (${next.chat_label ?? next.bot_username ?? 'Paired'})!`,
+                ? `🎉 텔레그램 연결 완료! (${privacy ? 'Paired' : (next.chat_label ?? next.bot_username ?? 'Paired')})`
+                : `🎉 Telegram connected (${privacy ? 'Paired' : (next.chat_label ?? next.bot_username ?? 'Paired')})!`,
             );
           }
         })
-        .catch(() => {});
-    }, 2000);
-    return () => clearInterval(id);
-  }, [open, telegram?.pairing, ko, onToast]);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const id = window.setInterval(checkPairing, 2000);
+    window.addEventListener('focus', checkPairing);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      window.removeEventListener('focus', checkPairing);
+    };
+  }, [open, telegram?.pairing, ko, privacy]);
 
   useEffect(() => {
-    if (!open || !updateStatus?.updating) return;
-    const id = setInterval(() => {
+    if (!updateStatus?.updating) return;
+    let cancelled = false;
+    let inFlight = false;
+    const id = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       api
         .getUpdateStatus()
         .then((u) => {
-          onUpdateStatusChange(u);
+          if (cancelled) return;
+          onUpdateStatusChangeRef.current(u);
           if (!u.updating) {
             setApplyingUpdate(false);
             if (!u.last_error && u.progress?.toLowerCase().includes('restarting')) {
@@ -277,45 +308,71 @@ export function SetupGuideModal({
           }
         })
         .catch(() => {
-          // Server dropped during restart — start watching for the new backend to come back
-          setWaitingForRestart(true);
+          if (!cancelled) {
+            setWaitingForRestart(true);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
         });
     }, 1000);
-    return () => clearInterval(id);
-  }, [open, updateStatus?.updating, onUpdateStatusChange]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [updateStatus?.updating]);
 
   // Once the backend enters restart phase, poll /api/health until the new build is live and reload
   useEffect(() => {
     if (!waitingForRestart) return;
+    let cancelled = false;
+    let inFlight = false;
     let sawDisconnect = false;
     let attempts = 0;
-    const id = setInterval(async () => {
+    const id = window.setInterval(async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       attempts += 1;
       if (attempts > 35) {
+        window.clearInterval(id);
         setWaitingForRestart(false);
+        setApplyingUpdate(false);
+        onToastRef.current(
+          ko
+            ? '재시작 응답이 지연되고 있습니다. 잠시 후 새로고침해 주세요.'
+            : 'Restart is taking longer than expected. Please reload shortly.',
+        );
+        inFlight = false;
         return;
       }
       try {
         const res = await fetch('/api/health', { cache: 'no-store' });
+        if (cancelled) return;
         if (!res.ok) {
           sawDisconnect = true;
           return;
         }
         const data = (await res.json()) as { commit?: string; version?: string; ui_ok?: boolean };
+        if (cancelled) return;
         const changed =
           preUpdateCommitRef.current != null &&
           data.commit != null &&
           data.commit !== preUpdateCommitRef.current;
         if ((sawDisconnect || changed) && data.ui_ok !== false) {
-          clearInterval(id);
+          window.clearInterval(id);
           window.location.reload();
         }
       } catch {
         sawDisconnect = true;
+      } finally {
+        inFlight = false;
       }
     }, 800);
-    return () => clearInterval(id);
-  }, [waitingForRestart]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [waitingForRestart, ko]);
 
   if (!open) return null;
 
@@ -818,14 +875,13 @@ export function SetupGuideModal({
 
                 {updateStatus?.update_available && updateStatus.release_notes && (
                   <div
-                    className="mt-3 max-h-44 overflow-y-auto rounded-lg border px-3.5 py-2.5 text-[11.5px] leading-relaxed"
+                    className="mt-3 max-h-44 overflow-y-auto rounded-lg border px-3.5 py-2.5"
                     style={{
                       backgroundColor: 'var(--surface)',
                       borderColor: 'var(--border)',
-                      color: 'var(--ink-secondary)',
                     }}
                   >
-                    <MarkdownContent text={updateStatus.release_notes} />
+                    <MarkdownContent text={updateStatus.release_notes} compact />
                   </div>
                 )}
 
@@ -855,7 +911,7 @@ export function SetupGuideModal({
                   {updateStatus?.update_available && updateStatus.can_self_update && (
                     <button
                       type="button"
-                      disabled={applyingUpdate || updateStatus.updating}
+                      disabled={applyingUpdate || updateStatus.updating || waitingForRestart}
                       onClick={handleApplyUpdate}
                       className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
                       style={{
@@ -864,19 +920,23 @@ export function SetupGuideModal({
                       }}
                     >
                       <ArrowUpCircle className="h-3.5 w-3.5" />
-                      {applyingUpdate || updateStatus.updating
+                      {waitingForRestart
                         ? ko
-                          ? '업데이트 설치 중...'
-                          : 'Installing Update...'
-                        : ko
-                          ? '지금 업데이트 & 재시작'
-                          : 'Update & Restart'}
+                          ? 'nocap 재시작 중...'
+                          : 'Restarting nocap...'
+                        : applyingUpdate || updateStatus.updating
+                          ? ko
+                            ? '업데이트 설치 중...'
+                            : 'Installing Update...'
+                          : ko
+                            ? '지금 업데이트 & 재시작'
+                            : 'Update & Restart'}
                     </button>
                   )}
 
                   <button
                     type="button"
-                    disabled={checkingUpdate || Boolean(updateStatus?.updating)}
+                    disabled={checkingUpdate || Boolean(updateStatus?.updating) || waitingForRestart}
                     onClick={() => handleCheckUpdate(false)}
                     className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-50"
                     style={{
@@ -1148,7 +1208,7 @@ export function SetupGuideModal({
                           [
                             { key: 'claude', label: 'Claude', dot: '#d97706' },
                             { key: 'antigravity', label: 'Antigravity', dot: '#2563eb' },
-                            { key: 'codex', label: 'Codex (5h 플랜)', dot: '#10b981' },
+                            { key: 'codex', label: ko ? 'Codex (5h 플랜)' : 'Codex (5h plans)', dot: '#10b981' },
                           ] as const
                         ).map((p) => {
                           const on = auto5hState[p.key];
@@ -1216,8 +1276,8 @@ export function SetupGuideModal({
                       </div>
                       <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
                         {ko
-                          ? '현재 활성 Codex CLI 계정이 0%에 도달하면 여분이 남은 다음 Codex 계정으로 ~/.codex/auth.json을 자동 전환하고 백그라운드 서버를 재시작합니다. (터미널에서 `nocap run`으로 1순위 자동 실행도 가능)'
-                          : 'When your active Codex CLI account hits 0%, automatically switches ~/.codex/auth.json to the best spare Codex account and restarts the local Codex daemon.'}
+                          ? '현재 활성 Codex CLI 계정이 0%에 도달하면 여분이 남은 다음 Codex 계정으로 ~/.codex/auth.json을 자동 전환하고 백그라운드 서버를 재시작합니다. (터미널에서 nocap run으로 1순위 자동 실행도 가능)'
+                          : 'When your active Codex CLI account hits 0%, automatically switches ~/.codex/auth.json to the best spare Codex account and restarts the local Codex daemon (or run `nocap run` in terminal).'}
                       </p>
                     </div>
                   </div>
@@ -1710,11 +1770,15 @@ export function SetupGuideModal({
                         <StatusPill
                           ok={Boolean(telegram?.connected)}
                           okLabel={
-                            telegram?.bot_username
-                              ? `@${telegram.bot_username}`
-                              : ko
+                            privacy
+                              ? ko
                                 ? '연결됨'
                                 : 'Connected'
+                              : telegram?.bot_username
+                                ? `@${telegram.bot_username}`
+                                : ko
+                                  ? '연결됨'
+                                  : 'Connected'
                           }
                           todoLabel={
                             telegram?.pairing
@@ -1754,7 +1818,7 @@ export function SetupGuideModal({
                       <span style={{ color: 'var(--ink-secondary)' }}>
                         {ko ? '연결된 채팅: ' : 'Paired chat: '}
                         <strong style={{ color: 'var(--ink)' }}>
-                          {telegram.chat_label ?? 'Paired'} ({telegram.chat_id_masked})
+                          {privacy ? 'Paired Chat' : (telegram.chat_label ?? 'Paired')} ({telegram.chat_id_masked})
                         </strong>
                       </span>
                       {telegram.deep_link && (
@@ -1896,9 +1960,14 @@ export function SetupGuideModal({
                         <input
                           type="password"
                           value={tgTokenInput}
-                          onChange={(e) => setTgTokenInput(e.target.value)}
+                          onChange={(e) => {
+                            setTgTokenInput(e.target.value);
+                            if (tgError) setTgError(null);
+                          }}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') handlePairTelegram();
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !tgBusy) {
+                              handlePairTelegram();
+                            }
                           }}
                           placeholder="123456789:ABCdefGHIjklMNOpqr..."
                           className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 font-mono-num text-xs"
@@ -1961,9 +2030,9 @@ export function SetupGuideModal({
                       </div>
                     )}
 
-                    {tgError && (
+                    {(tgError || telegram?.last_error) && (
                       <p className="text-[11px]" style={{ color: 'var(--danger-ink)' }}>
-                        {tgError}
+                        {tgError || telegram?.last_error}
                       </p>
                     )}
 

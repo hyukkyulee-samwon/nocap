@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 
 interface Props {
   text: string;
+  compact?: boolean;
 }
 
 function CodeBlock({
@@ -15,14 +16,26 @@ function CodeBlock({
   children?: React.ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
   const langMatch = /language-([\w-]+)/.exec(className || '');
   const lang = langMatch?.[1] || '';
   const codeText = String(children ?? '').replace(/\n$/, '');
 
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
   const handleCopy = () => {
-    navigator.clipboard.writeText(codeText).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    navigator.clipboard
+      .writeText(codeText)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -56,9 +69,9 @@ function CodeBlock({
   );
 }
 
-export function MarkdownContent({ text }: Props) {
+export function MarkdownContent({ text, compact = false }: Props) {
   return (
-    <div className="md-prose">
+    <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
