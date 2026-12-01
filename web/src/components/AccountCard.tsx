@@ -115,8 +115,8 @@ export function AccountCard({
                     onClick={onActivateCodex}
                     title={
                       lang === 'ko'
-                        ? '~/.codex/auth.json을 이 계정으로 전환 (Codex CLI 즉시 적용 · Codex 앱은 재시작 필요 · ChatGPT 앱 로그인과는 별개)'
-                        : 'Switch ~/.codex/auth.json to this account (Codex CLI immediate · restart Codex App to apply · separate from ChatGPT.app login)'
+                        ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다 (새 Codex CLI 세션 즉시 적용 · Codex 앱은 재시작 필요)'
+                        : 'Switch ~/.codex/auth.json and restart local Codex background daemon (new CLI sessions apply immediately · restart Codex App if open)'
                     }
                     className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
                     style={{

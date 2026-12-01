@@ -66,6 +66,14 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    body: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const openSettings = useCallback(
     (tab?: SettingsTab, checkUpdate = false) => {
@@ -110,6 +118,17 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('nocap-quotas-group', groupByProvider ? '1' : '0');
   }, [groupByProvider]);
+
+  useEffect(() => {
+    if (!confirmDialog) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !confirmBusy) {
+        setConfirmDialog(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmDialog, confirmBusy]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -213,48 +232,66 @@ export default function App() {
     }
   };
 
-  const handleActivateCodex = async (acc: PublicAccount) => {
-    const msg =
-      lang === 'ko'
-        ? `Codex CLI 인증 파일(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n• Codex CLI / IDE 확장은 즉시 적용됩니다.\n• Codex 앱은 재시작 후 반영됩니다 (일반 ChatGPT 앱 로그인과는 별개).`
-        : `Switch Codex CLI auth (~/.codex/auth.json) to "${acc.label}"?\n• Applies immediately to Codex CLI / IDE extensions.\n• Restart Codex App to reload (separate from ChatGPT.app login).`;
-    if (!window.confirm(msg)) return;
-    setActivatingId(acc.id);
-    try {
-      const res = await api.activateCodexAccount(acc.id, lang);
-      setData(res.dashboard);
-      showToast(
+  const handleActivateCodex = (acc: PublicAccount) => {
+    setConfirmDialog({
+      title: lang === 'ko' ? 'Codex CLI 계정 전환' : 'Switch Codex CLI Account',
+      body:
         lang === 'ko'
-          ? `Codex CLI 계정이 "${res.activated_label}"으로 전환되었습니다 (~/.codex/auth.json · Codex 앱은 재시작 시 반영).`
-          : `Codex CLI switched to "${res.activated_label}" (~/.codex/auth.json · restart Codex App to reload).`,
-      );
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Switch failed');
-    } finally {
-      setActivatingId(null);
-    }
+          ? `Codex CLI 인증(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n• 로컬 Codex 백그라운드 서버(daemon)도 함께 재시작되어 새 CLI 세션에 즉시 반영됩니다.\n• Codex 데스크톱 앱은 앱 재시작 시 반영됩니다.`
+          : `Switch Codex CLI auth (~/.codex/auth.json) to "${acc.label}"?\n• Also restarts the local Codex background daemon so new CLI sessions pick up the account immediately.\n• Restart Codex Desktop App separately if open.`,
+      confirmLabel: lang === 'ko' ? '지금 전환' : 'Switch Now',
+      onConfirm: async () => {
+        setActivatingId(acc.id);
+        try {
+          const res = await api.activateCodexAccount(acc.id, lang);
+          setData(res.dashboard);
+          const suffix = res.daemon_restarted
+            ? lang === 'ko'
+              ? ' (백그라운드 서버 재시작 완료 · 새 CLI 세션 즉시 적용)'
+              : ' (local daemon restarted · applies immediately)'
+            : res.daemon_note
+              ? ` (${res.daemon_note})`
+              : '';
+          showToast(
+            lang === 'ko'
+              ? `Codex CLI 계정이 "${res.activated_label}"으로 전환되었습니다${suffix}.`
+              : `Codex CLI switched to "${res.activated_label}"${suffix}.`,
+          );
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : 'Switch failed');
+        } finally {
+          setActivatingId(null);
+        }
+      },
+    });
   };
 
-  const handleUseBankedReset = async (acc: PublicAccount, creditId: string) => {
-    const msg =
-      lang === 'ko'
-        ? `"${acc.label}" 계정의 Banked Reset 크레딧 1개를 지금 즉시 사용할까요?\n(사용 시 취소할 수 없으며 현재 한도가 초기화됩니다)`
-        : `Redeem 1 Banked Reset credit on "${acc.label}" right now?\n(This cannot be undone and will reset your current quota.)`;
-    if (!window.confirm(msg)) return;
-    setRedeemingCreditId(creditId);
-    try {
-      const res = await api.useBankedReset(acc.id, creditId, lang);
-      setData(res.dashboard);
-      showToast(
+  const handleUseBankedReset = (acc: PublicAccount, creditId: string) => {
+    setConfirmDialog({
+      title: lang === 'ko' ? 'Banked Reset 사용' : 'Redeem Banked Reset',
+      body:
         lang === 'ko'
-          ? 'Banked Reset 크레딧이 적용되어 한도가 초기화되었습니다!'
-          : 'Banked Reset redeemed — quota reset!',
-      );
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Redeem failed');
-    } finally {
-      setRedeemingCreditId(null);
-    }
+          ? `"${acc.label}" 계정의 Banked Reset 크레딧 1개를 지금 즉시 사용할까요?\n(사용 시 취소할 수 없으며 현재 한도가 초기화됩니다)`
+          : `Redeem 1 Banked Reset credit on "${acc.label}" right now?\n(This cannot be undone and will reset your current quota.)`,
+      confirmLabel: lang === 'ko' ? '지금 사용' : 'Redeem Now',
+      danger: true,
+      onConfirm: async () => {
+        setRedeemingCreditId(creditId);
+        try {
+          const res = await api.useBankedReset(acc.id, creditId, lang);
+          setData(res.dashboard);
+          showToast(
+            lang === 'ko'
+              ? 'Banked Reset 크레딧이 적용되어 한도가 초기화되었습니다!'
+              : 'Banked Reset redeemed — quota reset!',
+          );
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : 'Redeem failed');
+        } finally {
+          setRedeemingCreditId(null);
+        }
+      },
+    });
   };
 
   const handleChangeMenuBarMode = async (mode: MenuBarMode) => {
@@ -286,15 +323,21 @@ export default function App() {
     }
   };
 
-  const handleDeleteAccount = async (acc: PublicAccount) => {
-    const msg =
-      lang === 'ko'
-        ? `"${acc.label}" 계정을 삭제할까요?`
-        : `Delete account "${acc.label}"?`;
-    if (!window.confirm(msg)) return;
-    await api.deleteAccount(acc.id);
-    await loadDashboard();
-    showToast(`"${acc.label}" deleted`);
+  const handleDeleteAccount = (acc: PublicAccount) => {
+    setConfirmDialog({
+      title: lang === 'ko' ? '계정 삭제' : 'Delete Account',
+      body:
+        lang === 'ko'
+          ? `"${acc.label}" 계정을 nocap에서 삭제할까요?`
+          : `Delete account "${acc.label}" from nocap?`,
+      confirmLabel: lang === 'ko' ? '삭제' : 'Delete',
+      danger: true,
+      onConfirm: async () => {
+        await api.deleteAccount(acc.id);
+        await loadDashboard();
+        showToast(lang === 'ko' ? `"${acc.label}" 계정을 삭제했습니다.` : `"${acc.label}" deleted`);
+      },
+    });
   };
 
   const handleRefreshNews = async () => {
@@ -877,6 +920,75 @@ export default function App() {
         onStatusUpdated={setSetupStatus}
         onToast={showToast}
       />
+
+      {confirmDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => !confirmBusy && setConfirmDialog(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border p-5 shadow-2xl"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--ink)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-bold">{confirmDialog.title}</h3>
+            <p
+              className="mt-2 whitespace-pre-line text-xs leading-relaxed"
+              style={{ color: 'var(--ink-secondary)' }}
+            >
+              {confirmDialog.body}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmDialog(null)}
+                className="rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                {lang === 'ko' ? '취소' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={async () => {
+                  const action = confirmDialog.onConfirm;
+                  setConfirmBusy(true);
+                  try {
+                    await action();
+                    setConfirmDialog(null);
+                  } finally {
+                    setConfirmBusy(false);
+                  }
+                }}
+                className="rounded-lg px-3.5 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
+                style={
+                  confirmDialog.danger
+                    ? { backgroundColor: '#dc2626', color: '#ffffff' }
+                    : {
+                        backgroundColor: 'var(--btn-primary-bg)',
+                        color: 'var(--btn-primary-ink)',
+                      }
+                }
+              >
+                {confirmBusy
+                  ? lang === 'ko'
+                    ? '처리 중...'
+                    : 'Working...'
+                  : confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

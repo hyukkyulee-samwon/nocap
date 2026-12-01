@@ -193,7 +193,13 @@ export const api = {
       body: JSON.stringify(prefs),
     }),
   activateCodexAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
-    request<{ ok: boolean; activated_label: string; dashboard: DashboardResponse }>(
+    request<{
+      ok: boolean;
+      activated_label: string;
+      daemon_restarted?: boolean;
+      daemon_note?: string | null;
+      dashboard: DashboardResponse;
+    }>(
       `/api/accounts/${encodeURIComponent(id)}/activate-codex?lang=${lang}`,
       { method: 'POST' },
     ),

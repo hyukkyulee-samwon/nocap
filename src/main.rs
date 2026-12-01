@@ -1251,18 +1251,29 @@ async fn post_activate_codex(
             .into_response();
     };
 
-    // Sync target first if OAuth so access_token is fresh before writing auth.json
-    if target.source == AccountSource::OAuth {
+    // Sync target first if OAuth or if it has a preserved refresh_token so access_token is fresh
+    let has_refresh = target
+        .credentials
+        .as_ref()
+        .and_then(|c| c.refresh_token.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    if target.source == AccountSource::OAuth || has_refresh {
         providers::sync_account(&state.http, &mut target).await;
         let _ = state.store.upsert_account(target.clone()).await;
     }
 
     match providers::codex::activate_local_account(&target) {
         Ok(()) => {
+            let (daemon_restarted, daemon_note) = match providers::codex::restart_local_daemon().await {
+                Ok(restarted) => (restarted, None),
+                Err(e) => (false, Some(e)),
+            };
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
                 "ok": true,
                 "activated_label": target.label,
+                "daemon_restarted": daemon_restarted,
+                "daemon_note": daemon_note,
                 "dashboard": dash,
             }))
             .into_response()
