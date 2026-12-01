@@ -31,16 +31,18 @@ fn ko_weekday(wd: Weekday) -> &'static str {
 
 fn fmt_local_time(dt: DateTime<Utc>, ko: bool) -> String {
     let local: DateTime<Local> = dt.with_timezone(&Local);
+    let tz = advisor::local_tz_short();
     if ko {
         format!(
-            "{}. {}. ({}) {}",
+            "{}. {}. ({}) {} {}",
             local.month(),
             local.day(),
             ko_weekday(local.weekday()),
-            local.format("%H:%M %Z")
+            local.format("%H:%M"),
+            tz
         )
     } else {
-        local.format("%a, %b %d, %H:%M %Z").to_string()
+        format!("{} {}", local.format("%a, %b %d, %H:%M"), tz)
     }
 }
 
@@ -85,7 +87,7 @@ fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
 
 pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
     let ko = lang.eq_ignore_ascii_case("ko");
-    let tz_label = Local::now().format("%Z").to_string();
+    let tz_label = advisor::local_tz_short();
     let task_clean = task
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all");
@@ -253,7 +255,7 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
 
 pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
     let ko = lang.eq_ignore_ascii_case("ko");
-    let tz_label = Local::now().format("%Z").to_string();
+    let tz_label = advisor::local_tz_short();
     let mut out = format_cook_order_text(dash, None, lang);
     if ko {
         out.push_str(&format!("\n\n--- 전체 계정 현황 (시간대: {tz_label}) ---\n"));

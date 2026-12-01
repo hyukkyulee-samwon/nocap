@@ -131,6 +131,12 @@ pub struct NotificationSettings {
     pub renewal_d3: bool,
     #[serde(default = "default_true")]
     pub codex_reset_signal: bool,
+    /// Alert when #1 Burn Priority switches to a different account (e.g. global reset, urgent expiry, 5h bottleneck)
+    #[serde(default = "default_true")]
+    pub priority_change: bool,
+    /// Alert when OpenAI / Claude / Google service status degrades or recovers
+    #[serde(default = "default_true")]
+    pub service_outage: bool,
     #[serde(default = "default_true")]
     pub session_recovery: bool,
     /// Waiting-mode countdown when a quota window is depleted (<= 5%): 60m/30m/15m/5m/1m/done
@@ -151,6 +157,8 @@ impl Default for NotificationSettings {
             banked_expiry_24h: true,
             renewal_d3: true,
             codex_reset_signal: true,
+            priority_change: true,
+            service_outage: true,
             session_recovery: true,
             reset_countdown_enabled: true,
             reset_countdown_minutes: default_reset_countdown_minutes(),

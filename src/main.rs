@@ -164,9 +164,10 @@ async fn main() {
             loop {
                 ticker.tick().await;
                 let persisted = st.store.snapshot().await;
+                let upcoming = st.news.read().await.upcoming_resets.clone();
                 let to_refresh = st
                     .notifier
-                    .evaluate_reset_timers(&persisted.accounts, &persisted.notifications)
+                    .evaluate_reset_timers(&persisted.accounts, &upcoming, &persisted.notifications)
                     .await;
                 if !to_refresh.is_empty() {
                     let st_ref = Arc::clone(&st);
@@ -209,8 +210,9 @@ async fn main() {
                     let _ = st.store.upsert_account(acc).await;
                 }
             }
-            // Refresh all existing accounts once
+            // Refresh all existing accounts once, then immediately evaluate important alerts
             refresh_all_accounts(&st).await;
+            evaluate_notifications_now(&st).await;
         });
     }
 
@@ -218,27 +220,20 @@ async fn main() {
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut ticks: u64 = 0;
             loop {
                 let mins = match st.store.snapshot().await.sync_interval_mins {
                     5 | 10 | 15 | 30 => st.store.snapshot().await.sync_interval_mins,
                     _ => 10,
                 };
                 tokio::time::sleep(std::time::Duration::from_secs(u64::from(mins) * 60)).await;
-                ticks += 1;
-                refresh_all_accounts(&st).await;
-                if ticks % 2 == 0 {
-                    let (latest, latest_status) = tokio::join!(
-                        news::fetch_news(&st.http),
-                        status::fetch_service_statuses(&st.http),
-                    );
-                    *st.news.write().await = latest;
-                    *st.service_status.write().await = latest_status;
-                }
-                let persisted = st.store.snapshot().await;
-                let news_snap = st.news.read().await.clone();
-                let dash = advisor::build_dashboard(&persisted, news_snap, "en");
-                st.notifier.evaluate(&dash, &persisted.notifications).await;
+                let (_, latest_news, latest_status) = tokio::join!(
+                    refresh_all_accounts(&st),
+                    news::fetch_news(&st.http),
+                    status::fetch_service_statuses(&st.http),
+                );
+                *st.news.write().await = latest_news;
+                *st.service_status.write().await = latest_status;
+                evaluate_notifications_now(&st).await;
             }
         });
     }
@@ -403,6 +398,12 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardResponse
     dashboard
 }
 
+async fn evaluate_notifications_now(state: &AppState) {
+    let persisted = state.store.snapshot().await;
+    let dash = build_dashboard_full(state, "ko").await;
+    state.notifier.evaluate(&dash, &persisted.notifications).await;
+}
+
 async fn get_dashboard(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LangQuery>,
@@ -446,6 +447,7 @@ async fn post_refresh_all(
     );
     *state.news.write().await = latest_news;
     *state.service_status.write().await = latest_status;
+    evaluate_notifications_now(&state).await;
     Json(build_dashboard_full(&state, lang).await)
 }
 
@@ -712,6 +714,7 @@ async fn post_refresh_one(
 async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let latest = news::fetch_news(&state.http).await;
     *state.news.write().await = latest.clone();
+    evaluate_notifications_now(&state).await;
     Json(latest)
 }
 

@@ -1,4 +1,7 @@
-use crate::models::{AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow};
+use crate::advisor::format_local_reset_ko_en;
+use crate::models::{
+    AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow, UpcomingGlobalReset,
+};
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -51,6 +54,12 @@ pub struct Notifier {
     sent: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
     prev_session: Mutex<HashMap<String, f64>>,
+    /// Track previous #1 Burn Priority recommendation (account_id, score)
+    prev_top_rec: Mutex<Option<(String, f64)>>,
+    /// Track previous service status indicator per provider name to detect outages & recoveries
+    prev_service_status: Mutex<HashMap<String, String>>,
+    /// Track previous Banked Reset count per account to detect newly granted credits
+    prev_banked_counts: Mutex<HashMap<String, usize>>,
 }
 
 impl Notifier {
@@ -58,44 +67,78 @@ impl Notifier {
         Self {
             sent: Mutex::new(HashMap::new()),
             prev_session: Mutex::new(HashMap::new()),
+            prev_top_rec: Mutex::new(None),
+            prev_service_status: Mutex::new(HashMap::new()),
+            prev_banked_counts: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn send_test(&self) -> Result<(), String> {
         enqueue_notification(
-            "nocap Alert Test",
-            "Click any alert to jump straight into nocap — for expiring Banked Resets, D-3 renewals, and updates.",
+            "nocap 알림 테스트",
+            "글로벌 리셋 예고, 소진 1순위 변경, 리셋권 만료, 서비스 장애 알림을 이렇게 바로 받습니다.",
             "open_dashboard",
         );
         Ok(())
     }
 
     pub async fn evaluate(&self, dashboard: &DashboardResponse, settings: &NotificationSettings) {
-        if !settings.enabled {
-            return;
+        let alerts = self.evaluate_at(dashboard, settings, Utc::now()).await;
+        for (title, body) in alerts {
+            enqueue_notification(&title, &body, "open_dashboard");
         }
-        let now = Utc::now();
+    }
+
+    async fn evaluate_at(
+        &self,
+        dashboard: &DashboardResponse,
+        settings: &NotificationSettings,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String)> {
+        if !settings.enabled {
+            return Vec::new();
+        }
+        let mut fired: Vec<(String, String)> = Vec::new();
 
         for acc in &dashboard.accounts {
             if !acc.enabled {
                 continue;
             }
 
-            // 1. Banked Reset expiring within 24h
+            // 1. Banked Reset expiring within 24h + newly granted Banked Reset credit detection
             if settings.banked_expiry_24h {
+                let curr_count = acc.banked_resets.len();
+                let mut counts_guard = self.prev_banked_counts.lock().await;
+                let prev_count = counts_guard.insert(acc.id.clone(), curr_count);
+                drop(counts_guard);
+                if let Some(prev) = prev_count {
+                    if curr_count > prev {
+                        let added = curr_count - prev;
+                        let key = format!("banked-grant-{}-{}", acc.id, curr_count);
+                        if self.should_fire(&key, now, 12).await {
+                            fired.push((
+                                format!("🎁 새 리셋권 지급 · {}", acc.provider_name),
+                                format!(
+                                    "{}에 Banked Reset +{}개 추가됨 (총 {}개 보유) — 만료일을 확인하세요!",
+                                    acc.label, added, curr_count
+                                ),
+                            ));
+                        }
+                    }
+                }
+
                 if let Some(hrs) = acc.earliest_banked_expiry_hours {
                     if hrs > 0.0 && hrs <= 24.0 {
                         let key = format!("banked-24h-{}", acc.id);
                         if self.should_fire(&key, now, 12).await {
-                            enqueue_notification(
-                                &format!("Banked Reset Expiring · {}", acc.label),
-                                &format!(
-                                    "{} Banked Reset expires in ~{:.0}h. Burn your current quota and trigger it before it evaporates.",
+                            fired.push((
+                                format!("⏰ 리셋권 24시간 내 만료 · {}", acc.label),
+                                format!(
+                                    "{} Banked Reset이 약 {:.0}시간 뒤 소멸됩니다. 현재 한도를 소진하고 발동하세요!",
                                     acc.token_estimate.tier_label,
                                     hrs.max(1.0)
                                 ),
-                                "open_dashboard",
-                            );
+                            ));
                         }
                     }
                 }
@@ -111,14 +154,13 @@ impl Notifier {
                             acc.next_renewal_iso.as_deref().unwrap_or("")
                         );
                         if self.should_fire(&key, now, 24).await {
-                            enqueue_notification(
-                                &format!("Renewal D-{} · {}", days, acc.label),
-                                &format!(
-                                    "{} ({}) renews in {}d. Check your remaining quota before billing.",
+                            fired.push((
+                                format!("💳 재결제 D-{} · {}", days, acc.label),
+                                format!(
+                                    "{} ({}) 구독이 {}일 뒤 갱신됩니다. 결제 전 잔여 쿼터를 확인하세요.",
                                     acc.provider_name, acc.token_estimate.tier_label, days
                                 ),
-                                "open_dashboard",
-                            );
+                            ));
                         }
                     }
                 }
@@ -139,14 +181,13 @@ impl Notifier {
                         if p <= 15.0 && curr >= 95.0 {
                             let key = format!("recovery-{}", acc.id);
                             if self.should_fire(&key, now, 3).await {
-                                enqueue_notification(
-                                    &format!("5h Quota Recovered · {}", acc.label),
-                                    &format!(
-                                        "{} session window is back to {:.0}%.",
+                                fired.push((
+                                    format!("✅ 5h 세션 복구 · {}", acc.label),
+                                    format!(
+                                        "{} 5시간 세션 한도가 {:.0}%로 복구되었습니다.",
                                         acc.provider_name, curr
                                     ),
-                                    "open_dashboard",
-                                );
+                                ));
                             }
                         }
                     }
@@ -154,7 +195,8 @@ impl Notifier {
             }
         }
 
-        // 4. Official upcoming Global Reset announcements (ALL 3 providers) & codex-reset.com high odds
+        // 4. Official upcoming Global Reset announcements (ALL 3 providers: Codex, Antigravity, Claude)
+        //    & codex-reset.com high odds
         if settings.codex_reset_signal {
             for ur in &dashboard.news.upcoming_resets {
                 let active_until = ur.end_at.or(ur.target_at);
@@ -163,20 +205,19 @@ impl Notifier {
                     if self.should_fire(&key, now, 48).await {
                         let local_time = ur
                             .target_at
-                            .map(|t| t.with_timezone(&Local).format("%m.%d %H:%M").to_string())
-                            .unwrap_or_else(|| "곧".into());
-                        enqueue_notification(
-                            &format!(
+                            .map(|t| format_local_reset_ko_en(t, true))
+                            .unwrap_or_else(|| "곧 예정".into());
+                        fired.push((
+                            format!(
                                 "🚨 {} 공식 글로벌 리셋 예고 ({})",
                                 ur.provider.display_name(),
                                 local_time
                             ),
-                            &format!(
+                            format!(
                                 "{} — \"{}\" · 리셋 전 남은 토큰을 지금 풀소진하세요!",
                                 ur.author, ur.summary
                             ),
-                            "open_dashboard",
-                        );
+                        ));
                     }
                 }
             }
@@ -190,15 +231,89 @@ impl Notifier {
                 if prob >= 50 {
                     let key = "codex-prob-50".to_owned();
                     if self.should_fire(&key, now, 12).await {
-                        enqueue_notification(
-                            &format!("Codex Global Reset Odds {}%", prob),
-                            "codex-reset.com 24h odds are elevated — cook your remaining Codex quota now.",
-                            "open_dashboard",
-                        );
+                        fired.push((
+                            format!("📡 Codex 글로벌 리셋 확률 {}%", prob),
+                            "codex-reset.com 24h 리셋 확률이 높습니다 — 남은 Codex 쿼터를 먼저 소진하세요.".into(),
+                        ));
                     }
                 }
             }
         }
+
+        // 5. #1 Burn Priority shift alert (e.g., global reset announcement, urgent expiry, 5h bottleneck)
+        if settings.priority_change {
+            if let Some(top) = dashboard.recommendations.first() {
+                let mut prev_guard = self.prev_top_rec.lock().await;
+                let prev = prev_guard.clone();
+                *prev_guard = Some((top.account_id.clone(), top.score));
+                drop(prev_guard);
+
+                if let Some((prev_id, prev_score)) = prev {
+                    if prev_id != top.account_id
+                        && top.score >= 45.0
+                        && (top.urgency == "critical" || (top.score - prev_score).abs() >= 5.0 || prev_score < top.score)
+                    {
+                        let key = format!("priority-top-{}", top.account_id);
+                        if self.should_fire(&key, now, 2).await {
+                            fired.push((
+                                format!(
+                                    "🔥 소진 1순위 변경 → {} ({})",
+                                    top.provider_name, top.tier_label
+                                ),
+                                format!("{} · {}", top.label, top.headline),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. AI Service Outage & Recovery alerts (OpenAI / Claude / Google)
+        if settings.service_outage {
+            let mut status_guard = self.prev_service_status.lock().await;
+            for item in &dashboard.service_status {
+                let curr = item.indicator.to_lowercase();
+                if curr == "unknown" || curr.is_empty() {
+                    continue;
+                }
+                let prev = status_guard.insert(item.name.clone(), curr.clone());
+                let is_bad = matches!(curr.as_str(), "minor" | "major" | "critical");
+                let was_bad = prev
+                    .as_deref()
+                    .is_some_and(|p| matches!(p, "minor" | "major" | "critical"));
+
+                if is_bad && !was_bad {
+                    // Alert on fresh degradation (or major/critical already active at startup)
+                    let fire_now = prev.is_some() || matches!(curr.as_str(), "major" | "critical");
+                    if fire_now {
+                        drop(status_guard);
+                        let key = format!("outage-{}-{}", item.name, curr);
+                        if self.should_fire(&key, now, 4).await {
+                            fired.push((
+                                format!("⚠️ {} 서비스 장애 감지", item.name),
+                                format!(
+                                    "{} — 안정화될 때까지 다른 AI 계정을 먼저 사용하세요.",
+                                    item.description
+                                ),
+                            ));
+                        }
+                        status_guard = self.prev_service_status.lock().await;
+                    }
+                } else if !is_bad && was_bad && curr == "none" {
+                    drop(status_guard);
+                    let key = format!("recovered-{}", item.name);
+                    if self.should_fire(&key, now, 2).await {
+                        fired.push((
+                            format!("✅ {} 서비스 정상 복구", item.name),
+                            "모든 시스템이 정상 작동 중입니다.".into(),
+                        ));
+                    }
+                    status_guard = self.prev_service_status.lock().await;
+                }
+            }
+        }
+
+        fired
     }
 
     /// Lightweight in-memory reset timer evaluator (runs every 15s with ZERO API calls).
@@ -212,11 +327,12 @@ impl Notifier {
     pub async fn evaluate_reset_timers(
         &self,
         accounts: &[AccountRecord],
+        upcoming_resets: &[UpcomingGlobalReset],
         settings: &NotificationSettings,
     ) -> Vec<String> {
         let now = Utc::now();
         let (notifications, refresh_ids) = self
-            .evaluate_reset_timers_at(accounts, settings, now)
+            .evaluate_reset_timers_at(accounts, upcoming_resets, settings, now)
             .await;
         for (title, body) in notifications {
             enqueue_notification(&title, &body, "open_dashboard");
@@ -227,6 +343,7 @@ impl Notifier {
     async fn evaluate_reset_timers_at(
         &self,
         accounts: &[AccountRecord],
+        upcoming_resets: &[UpcomingGlobalReset],
         settings: &NotificationSettings,
         now: DateTime<Utc>,
     ) -> (Vec<(String, String)>, Vec<String>) {
@@ -360,6 +477,33 @@ impl Notifier {
             }
         }
 
+        // ── Mode 3: 2-hour final reminder before an announced Official Global Reset ──
+        if settings.codex_reset_signal {
+            for ur in upcoming_resets {
+                let Some(target) = ur.target_at else { continue };
+                if ur.confidence < 70 {
+                    continue;
+                }
+                let secs_left = (target - now).num_seconds();
+                if (7_080..=7_260).contains(&secs_left) {
+                    let key = format!("global-reset-2h-{}", ur.id);
+                    if self.should_fire(&key, now, 24).await {
+                        let local_time = format_local_reset_ko_en(target, true);
+                        fired.push((
+                            format!(
+                                "⏰ 2시간 뒤 {} 공식 글로벌 리셋!",
+                                ur.provider.display_name()
+                            ),
+                            format!(
+                                "{}에 무료 초기화됩니다 — 남은 토큰을 마지막으로 풀소진하세요!",
+                                local_time
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
         (fired, refresh_ids)
     }
 
@@ -455,7 +599,7 @@ mod tests {
 
         // 15m left -> ONLY 15m fires (60m and 30m must NOT retroactively fire!)
         let (f15, r15) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base + Duration::seconds(2700))
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base + Duration::seconds(2700))
             .await;
         assert_eq!(f15.len(), 1);
         assert!(f15[0].0.contains("15분"));
@@ -463,27 +607,27 @@ mod tests {
 
         // Repeat 15s later -> deduped, 0 alerts
         let (f15_dup, _) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base + Duration::seconds(2715))
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base + Duration::seconds(2715))
             .await;
         assert!(f15_dup.is_empty());
 
         // 5m left -> 5m alert
         let (f5, _) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base + Duration::seconds(3300))
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base + Duration::seconds(3300))
             .await;
         assert_eq!(f5.len(), 1);
         assert!(f5[0].0.contains("5분"));
 
         // 1m left -> 1m alert
         let (f1, _) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base + Duration::seconds(3540))
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base + Duration::seconds(3540))
             .await;
         assert_eq!(f1.len(), 1);
         assert!(f1[0].0.contains("1분"));
 
         // 0m (completed) -> completion alert + triggers single refresh
         let (f0, r0) = notifier
-            .evaluate_reset_timers_at(&[acc], &settings, base + Duration::seconds(3602))
+            .evaluate_reset_timers_at(&[acc], &[], &settings, base + Duration::seconds(3602))
             .await;
         assert_eq!(f0.len(), 1);
         assert!(f0[0].0.contains("리셋 완료"));
@@ -502,7 +646,7 @@ mod tests {
 
         // At 1h left -> evaporation warning fires
         let (f60, _) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base)
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base)
             .await;
         assert_eq!(f60.len(), 1);
         assert!(f60[0].0.contains("55%"));
@@ -510,7 +654,7 @@ mod tests {
         // At 15m / 5m / 1m left -> NO spam when quota is still available!
         for offset in [2700, 3300, 3540] {
             let (f, _) = notifier
-                .evaluate_reset_timers_at(&[acc.clone()], &settings, base + Duration::seconds(offset))
+                .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base + Duration::seconds(offset))
                 .await;
             assert!(f.is_empty(), "Unexpected alert at offset {offset}: {:?}", f);
         }
@@ -520,7 +664,7 @@ mod tests {
         idle.id = "acc-idle".into();
         idle.windows[0].resets_at = Some(base + Duration::seconds(3600));
         let (f_idle, _) = notifier
-            .evaluate_reset_timers_at(&[idle], &settings, base)
+            .evaluate_reset_timers_at(&[idle], &[], &settings, base)
             .await;
         assert!(f_idle.is_empty());
     }
@@ -535,7 +679,7 @@ mod tests {
         acc.windows[0].resets_at = Some(base + Duration::seconds(86_400));
 
         let (f24, _) = notifier
-            .evaluate_reset_timers_at(&[acc.clone()], &settings, base)
+            .evaluate_reset_timers_at(&[acc.clone()], &[], &settings, base)
             .await;
         assert_eq!(f24.len(), 1);
         assert!(f24[0].0.contains("24시간"));
@@ -543,11 +687,125 @@ mod tests {
         let (f6, _) = notifier
             .evaluate_reset_timers_at(
                 &[acc],
+                &[],
                 &settings,
                 base + Duration::seconds(86_400 - 21_600),
             )
             .await;
         assert_eq!(f6.len(), 1);
         assert!(f6[0].0.contains("6시간"));
+    }
+
+    #[tokio::test]
+    async fn fires_alerts_on_priority_shift_outage_recovery_and_global_reset_2h_reminder() {
+        use crate::advisor;
+        use crate::models::{NewsSnapshot, PersistedStore, ServiceStatusItem};
+
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let base = Utc::now();
+
+        let mut store = PersistedStore::default();
+        let mut claude = make_acc(60.0, 604_800, "Weekly (7d)", 20 * 3600);
+        claude.id = "claude-1".into();
+        claude.provider = ProviderKind::Claude;
+        claude.label = "claude@example.com".into();
+
+        let mut codex = make_acc(80.0, 604_800, "Weekly (7d)", 5 * 86_400);
+        codex.id = "codex-1".into();
+        codex.provider = ProviderKind::Codex;
+        codex.label = "codex@example.com".into();
+        codex.plan = Some("Pro".into());
+
+        store.accounts = vec![claude, codex];
+
+        // Baseline run: Claude is #1, all services healthy -> 0 alerts
+        let mut dash1 = advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        dash1.service_status = vec![ServiceStatusItem {
+            provider: ProviderKind::Claude,
+            name: "Claude".into(),
+            indicator: "none".into(),
+            description: "All Systems Operational".into(),
+            url: "https://status.claude.com".into(),
+            updated_at: base,
+        }];
+        let a1 = notifier.evaluate_at(&dash1, &settings, base).await;
+        assert!(a1.is_empty(), "Baseline should not spam: {:?}", a1);
+
+        // Now official Codex global reset arrives + Claude has a minor outage!
+        let mut news = NewsSnapshot::default();
+        news.upcoming_resets.push(UpcomingGlobalReset {
+            id: "sig-codex-test".into(),
+            provider: ProviderKind::Codex,
+            author: "Tibo (@thsottiaux)".into(),
+            summary: "Global reset tomorrow around 4pm PST".into(),
+            url: None,
+            target_at: Some(base + Duration::hours(10)),
+            end_at: Some(base + Duration::hours(12)),
+            announced_at: Some(base),
+            confidence: 93,
+            signal_type: "dated_commitment".into(),
+        });
+        let mut dash2 = advisor::build_dashboard(&store, news.clone(), "ko");
+        dash2.service_status = vec![ServiceStatusItem {
+            provider: ProviderKind::Claude,
+            name: "Claude".into(),
+            indicator: "minor".into(),
+            description: "Elevated errors".into(),
+            url: "https://status.claude.com".into(),
+            updated_at: base + Duration::minutes(10),
+        }];
+        let a2 = notifier
+            .evaluate_at(&dash2, &settings, base + Duration::minutes(10))
+            .await;
+        assert!(
+            a2.iter().any(|(t, _)| t.contains("공식 글로벌 리셋 예고")),
+            "Expected global reset alert: {:?}",
+            a2
+        );
+        assert!(
+            a2.iter().any(|(t, _)| t.contains("소진 1순위 변경")),
+            "Expected #1 priority shift alert: {:?}",
+            a2
+        );
+        assert!(
+            a2.iter().any(|(t, _)| t.contains("서비스 장애 감지")),
+            "Expected service outage alert: {:?}",
+            a2
+        );
+
+        // Claude recovers -> recovery alert fires
+        let mut dash3 = advisor::build_dashboard(&store, news.clone(), "ko");
+        dash3.service_status = vec![ServiceStatusItem {
+            provider: ProviderKind::Claude,
+            name: "Claude".into(),
+            indicator: "none".into(),
+            description: "All Systems Operational".into(),
+            url: "https://status.claude.com".into(),
+            updated_at: base + Duration::minutes(25),
+        }];
+        let a3 = notifier
+            .evaluate_at(&dash3, &settings, base + Duration::minutes(25))
+            .await;
+        assert!(
+            a3.iter().any(|(t, _)| t.contains("서비스 정상 복구")),
+            "Expected service recovery alert: {:?}",
+            a3
+        );
+
+        // 2 hours before global reset -> final 2h reminder fires via lightweight timer!
+        let (f2h, _) = notifier
+            .evaluate_reset_timers_at(
+                &store.accounts,
+                &news.upcoming_resets,
+                &settings,
+                base + Duration::hours(8),
+            )
+            .await;
+        assert!(
+            f2h.iter().any(|(t, _)| t.contains("2시간 뒤") && t.contains("공식 글로벌 리셋")),
+            "Expected 2h global reset reminder: {:?}",
+            f2h
+        );
     }
 }

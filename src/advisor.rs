@@ -1,8 +1,53 @@
 use crate::models::*;
 use chrono::{Datelike, Local, NaiveDate, Utc};
 
-fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
+pub fn local_tz_short() -> String {
+    let offset_secs = Local::now().offset().local_minus_utc();
+    if let Ok(link) = std::fs::read_link("/etc/localtime") {
+        let s = link.to_string_lossy();
+        if let Some((_, iana)) = s.rsplit_once("zoneinfo/") {
+            match iana {
+                "Asia/Seoul" => return "KST".into(),
+                "Asia/Tokyo" => return "JST".into(),
+                "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Harbin" | "Asia/Taipei" => {
+                    return "CST".into();
+                }
+                "Asia/Hong_Kong" => return "HKT".into(),
+                "Asia/Singapore" => return "SGT".into(),
+                "Asia/Bangkok" | "Asia/Ho_Chi_Minh" => return "ICT".into(),
+                "Asia/Jakarta" => return "WIB".into(),
+                "Asia/Kolkata" | "Asia/Calcutta" => return "IST".into(),
+                "Asia/Manila" => return "PHT".into(),
+                "Asia/Dubai" => return "GST".into(),
+                "America/Los_Angeles" | "US/Pacific" => {
+                    return if offset_secs == -7 * 3600 { "PDT" } else { "PST" }.into();
+                }
+                "America/Denver" | "US/Mountain" => {
+                    return if offset_secs == -6 * 3600 { "MDT" } else { "MST" }.into();
+                }
+                "America/Chicago" | "US/Central" => {
+                    return if offset_secs == -5 * 3600 { "CDT" } else { "CST" }.into();
+                }
+                "America/New_York" | "US/Eastern" => {
+                    return if offset_secs == -4 * 3600 { "EDT" } else { "EST" }.into();
+                }
+                "Europe/London" => {
+                    return if offset_secs == 3600 { "BST" } else { "GMT" }.into();
+                }
+                "Europe/Paris" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Madrid" => {
+                    return if offset_secs == 2 * 3600 { "CEST" } else { "CET" }.into();
+                }
+                "UTC" | "Etc/UTC" | "GMT" => return "UTC".into(),
+                _ => {}
+            }
+        }
+    }
+    Local::now().format("%:z").to_string()
+}
+
+pub fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
     let local = dt.with_timezone(&Local);
+    let tz = local_tz_short();
     let wd_ko = match local.weekday() {
         chrono::Weekday::Mon => "월",
         chrono::Weekday::Tue => "화",
@@ -14,14 +59,15 @@ fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
     };
     if ko {
         format!(
-            "{}. {}. ({}) {}",
+            "{}. {}. ({}) {} {}",
             local.month(),
             local.day(),
             wd_ko,
-            local.format("%H:%M")
+            local.format("%H:%M"),
+            tz
         )
     } else {
-        local.format("%a, %b %-d %H:%M").to_string()
+        format!("{} {}", local.format("%a, %b %-d %H:%M"), tz)
     }
 }
 
@@ -1295,9 +1341,30 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         if until <= now {
             continue;
         }
-        let days = (target - now).num_minutes() as f64 / 1440.0;
-        if days >= -0.1 && days <= 14.5 {
-            let local_str = format_local_reset_ko_en(target, ko);
+        let mins_left = (target - now).num_minutes().max(0);
+        let days = mins_left as f64 / 1440.0;
+        if days <= 14.5 {
+            let short_countdown = if mins_left < 60 {
+                if ko {
+                    format!("{}분 뒤", mins_left.max(1))
+                } else {
+                    format!("in {}m", mins_left.max(1))
+                }
+            } else if mins_left < 1440 {
+                let hrs = (mins_left as f64 / 60.0).round() as i64;
+                if ko {
+                    format!("{}시간 뒤", hrs.max(1))
+                } else {
+                    format!("in {}h", hrs.max(1))
+                }
+            } else {
+                let d = (mins_left as f64 / 1440.0).ceil() as i64;
+                if ko {
+                    format!("{}일 뒤", d)
+                } else {
+                    format!("in {}d", d)
+                }
+            };
             timeline.push(TimelineEvent {
                 id: format!("tl-global-reset-{}", ur.id),
                 kind: "global_reset".into(),
@@ -1305,13 +1372,13 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 days_from_now: (days.max(0.0) * 10.0).round() / 10.0,
                 provider: Some(ur.provider),
                 account_id: None,
-                account_label: ur.provider.display_name().to_owned(),
+                account_label: ur.author.clone(),
                 title: if ko {
-                    format!("🚨 {} 공식 글로벌 리셋 ({})", ur.provider.display_name(), local_str)
+                    "🚨 공식 글로벌 리셋 예고".into()
                 } else {
-                    format!("🚨 {} Official Global Reset ({})", ur.provider.display_name(), local_str)
+                    "🚨 Official Global Reset".into()
                 },
-                detail: format!("{} — {}", ur.author, ur.summary),
+                detail: short_countdown,
                 urgent: days <= 2.0,
             });
         }

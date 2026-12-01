@@ -1,7 +1,34 @@
 import type { ProviderKind } from './types';
 import type { Lang } from './i18n';
 
+const IANA_SHORT_TZ: Record<string, string> = {
+  'Asia/Seoul': 'KST',
+  'Asia/Tokyo': 'JST',
+  'Asia/Shanghai': 'CST',
+  'Asia/Chongqing': 'CST',
+  'Asia/Harbin': 'CST',
+  'Asia/Taipei': 'CST',
+  'Asia/Hong_Kong': 'HKT',
+  'Asia/Singapore': 'SGT',
+  'Asia/Kuala_Lumpur': 'MYT',
+  'Asia/Manila': 'PHT',
+  'Asia/Bangkok': 'ICT',
+  'Asia/Ho_Chi_Minh': 'ICT',
+  'Asia/Jakarta': 'WIB',
+  'Asia/Kolkata': 'IST',
+  'Asia/Calcutta': 'IST',
+  'Asia/Dubai': 'GST',
+};
+
 export function getLocalTimeZoneShort(): string {
+  try {
+    const iana = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (iana && IANA_SHORT_TZ[iana]) {
+      return IANA_SHORT_TZ[iana];
+    }
+  } catch {
+    // continue to Intl short name
+  }
   try {
     const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(
       new Date(),
@@ -52,9 +79,9 @@ export function formatShortDate(
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-    ...(showTz ? { timeZoneName: 'short' } : {}),
   };
-  return d.toLocaleString(lang === 'ko' ? 'ko-KR' : 'en-US', opts);
+  const formatted = d.toLocaleString(lang === 'ko' ? 'ko-KR' : 'en-US', opts);
+  return showTz ? `${formatted} ${getLocalTimeZoneShort()}` : formatted;
 }
 
 export function formatCalendarDate(iso: string | null | undefined, lang: Lang = 'en'): string {
