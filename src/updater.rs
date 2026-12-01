@@ -1,4 +1,4 @@
-use crate::{notifier, setup};
+use crate::notifier;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -608,14 +608,11 @@ impl UpdateManager {
             .await;
 
         let target_app = detect_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/nocap.app"));
-        self.set_progress("Installing update & restarting...").await;
-        swap_app_bundle(&new_app, &target_app)?;
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-
-        // Re-sync CLI symlink to the updated binary inside the .app bundle
-        let _ = setup::install_cli_and_skills();
-        schedule_relaunch(&target_app)?;
-        Ok("Updated! Restarting nocap...".into())
+        self.set_progress("Restarting nocap to apply update...").await;
+        // Stage the swap to run AFTER nocap exits so live web/dist CSS, fonts, and binaries
+        // are never deleted/overwritten underneath the running WKWebView!
+        schedule_swap_and_relaunch(Some(&new_app), Some(&tmp_dir), &target_app)?;
+        Ok("Update ready! Restarting nocap...".into())
     }
 
     async fn install_from_git_repo(&self, repo_dir: &str) -> Result<String, String> {
@@ -669,77 +666,49 @@ impl UpdateManager {
             built_app.clone()
         };
 
+        self.set_progress("Restarting nocap to apply update...").await;
         if target_app != built_app {
-            self.set_progress("Updating /Applications/nocap.app...").await;
-            swap_app_bundle(&built_app, &target_app)?;
+            // Swap & remove repo build copy AFTER nocap exits so UI never breaks mid-update
+            // and no duplicate app bundle remains in the workspace folder.
+            schedule_swap_and_relaunch(Some(&built_app), Some(&built_app), &target_app)?;
+        } else {
+            schedule_swap_and_relaunch(None, None, &target_app)?;
         }
-
-        let _ = setup::install_cli_and_skills();
-        self.set_progress("Restarting nocap...").await;
-        schedule_relaunch(&target_app)?;
         Ok("Updated from GitHub! Restarting nocap...".into())
     }
 }
 
-fn swap_app_bundle(src: &Path, dest: &Path) -> Result<(), String> {
-    // Prefer in-place rsync when updating an existing `.app` bundle so `/Applications/nocap.app`
-    // keeps its exact APFS directory inode — preventing macOS Dock from creating a duplicate
-    // `recent-apps` icon alongside the user's pinned Dock tile!
-    if dest.exists() {
-        let src_slash = format!("{}/", src.display());
-        let dest_slash = format!("{}/", dest.display());
-        let rsync_ok = std::process::Command::new("/usr/bin/rsync")
-            .args(["-a", "--delete", &src_slash, &dest_slash])
-            .status()
-            .is_ok_and(|s| s.success());
-        if rsync_ok {
-            let _ = std::process::Command::new("/usr/bin/touch")
-                .arg(dest)
-                .status();
-            return Ok(());
-        }
-    }
-
-    let bak = dest.with_extension("app.bak");
-    if bak.exists() {
-        let _ = std::fs::remove_dir_all(&bak);
-    }
-    if dest.exists() {
-        std::fs::rename(dest, &bak).map_err(|e| format!("Cannot backup existing app: {e}"))?;
-    }
-    let copy_status = std::process::Command::new("/usr/bin/ditto")
-        .args([&src.display().to_string(), &dest.display().to_string()])
-        .status()
-        .map_err(|e| format!("Install copy failed: {e}"))?;
-    if !copy_status.success() {
-        // Restore backup on failure
-        if bak.exists() {
-            let _ = std::fs::rename(&bak, dest);
-        }
-        return Err("Failed to copy new nocap.app into place".into());
-    }
-    if bak.exists() {
-        let _ = std::fs::remove_dir_all(&bak);
-    }
-    Ok(())
+fn shell_escape_single(path: &Path) -> String {
+    path.display().to_string().replace('\'', "'\\''")
 }
 
-fn schedule_relaunch(app_path: &Path) -> Result<(), String> {
-    let escaped = app_path.display().to_string().replace('\'', "'\\''");
-    let script_path = std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
+/// Detaches a self-cleaning shell script that:
+/// 1. Cleanly terminates the running `nocap` GUI & `nocap-server` FIRST (zero UI/font glitches!)
+/// 2. In-place syncs the staged `nocap.app` into `/Applications/nocap.app` via `rsync -a --delete`
+///    (preserving the APFS directory inode so macOS Dock never creates duplicate icons!)
+/// 3. Refreshes the CLI symlink, removes temp staging files, and relaunches the updated app.
+fn schedule_swap_and_relaunch(
+    staged_app: Option<&Path>,
+    cleanup_path: Option<&Path>,
+    target_app: &Path,
+) -> Result<(), String> {
+    let app_escaped = shell_escape_single(target_app);
+    let staged_escaped = staged_app.map(shell_escape_single).unwrap_or_default();
+    let cleanup_escaped = cleanup_path.map(shell_escape_single).unwrap_or_default();
+    let script_path =
+        std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
     let log_path = std::env::temp_dir().join("nocap-relaunch.log");
 
-    // Write a standalone script file (avoiding `pkill -f` matching our own shell command line)
-    // and use exact process names (`pkill -x nocap` / `pkill -x nocap-server`), wait for full exit
-    // so LaunchServices never routes `open` to a dying instance, then launch with `open -n`.
     let script = format!(
         r#"#!/bin/sh
 exec >'{log}' 2>&1
 set -x
 APP='{app}'
-sleep 0.9
+STAGED='{staged}'
+CLEANUP='{cleanup}'
+sleep 0.35
 
-# 1. Gracefully terminate existing nocap GUI & backend
+# 1. Gracefully terminate existing nocap GUI & backend BEFORE touching bundle files
 /usr/bin/pkill -x nocap 2>/dev/null || true
 /usr/bin/pkill -x nocap-server 2>/dev/null || true
 
@@ -753,12 +722,36 @@ while [ $i -lt 15 ]; do
   i=$((i + 1))
 done
 
-# 3. Force kill any stubborn leftover before launching the updated app
+# 3. Force kill any stubborn leftover before swapping files
 /usr/bin/pkill -9 -x nocap 2>/dev/null || true
 /usr/bin/pkill -9 -x nocap-server 2>/dev/null || true
-sleep 0.4
+sleep 0.25
 
-# 4. Launch fresh updated bundle via LaunchServices (-n guarantees a new instance)
+# 4. In-place rsync swap (preserves /Applications/nocap.app inode -> no duplicate Dock icon!)
+if [ -n "$STAGED" ] && [ -d "$STAGED" ] && [ "$STAGED" != "$APP" ]; then
+  mkdir -p "$APP"
+  if ! /usr/bin/rsync -a --delete "$STAGED/" "$APP/"; then
+    rm -rf "$APP"
+    /usr/bin/ditto "$STAGED" "$APP"
+  fi
+  /usr/bin/touch "$APP"
+fi
+
+# 5. Keep CLI symlink pointing to the updated binary inside the bundle
+if [ -x "$APP/Contents/Resources/nocap-server" ]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$APP/Contents/Resources/nocap-server" "$HOME/.local/bin/nocap" 2>/dev/null || true
+  if [ -w /opt/homebrew/bin ]; then
+    ln -sf "$APP/Contents/Resources/nocap-server" /opt/homebrew/bin/nocap 2>/dev/null || true
+  fi
+fi
+
+# 6. Clean up staging artifacts
+if [ -n "$CLEANUP" ] && [ -e "$CLEANUP" ] && [ "$CLEANUP" != "$APP" ]; then
+  rm -rf "$CLEANUP"
+fi
+
+# 7. Launch fresh updated bundle via LaunchServices (-n guarantees a new instance)
 /usr/bin/open -n "$APP"
 sleep 1.2
 if ! /usr/bin/pgrep -x nocap >/dev/null 2>&1; then
@@ -767,7 +760,9 @@ fi
 
 rm -f "$0"
 "#,
-        app = escaped,
+        app = app_escaped,
+        staged = staged_escaped,
+        cleanup = cleanup_escaped,
         log = log_path.display(),
     );
 
