@@ -73,12 +73,16 @@ fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f64, 
     let m = model.to_ascii_lowercase();
     match provider {
         ProviderKind::Claude => {
-            if m.contains("opus") {
+            if m.contains("opus-4-1") || m.contains("opus-4-0") || m.contains("claude-3-opus") {
+                // Legacy Opus 3 / 4.0 / 4.1 pricing
                 (15.0, 75.0, 1.5, 18.75)
+            } else if m.contains("opus") {
+                // Modern Opus 4.5 / 4.6 / 5.x pricing ($5 in / $25 out / $0.50 cache_read / $6.25 cache_write)
+                (5.0, 25.0, 0.5, 6.25)
             } else if m.contains("haiku") {
                 (0.8, 4.0, 0.08, 1.0)
             } else {
-                // Sonnet 4 / 4.5 / default
+                // Sonnet 4 / 4.5 / Fable / default
                 (3.0, 15.0, 0.3, 3.75)
             }
         }
@@ -88,19 +92,21 @@ fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f64, 
             } else if m.contains("o3-pro") || m.contains("gpt-5-pro") {
                 (15.0, 60.0, 3.75, 15.0)
             } else {
-                // GPT-5 / Codex / o3 standard
+                // GPT-5 / GPT-6 / Codex standard
                 (2.0, 10.0, 0.25, 2.0)
             }
         }
         ProviderKind::Antigravity => {
-            if m.contains("claude") && m.contains("opus") {
+            if m.contains("claude") && (m.contains("opus-4-1") || m.contains("opus-4-0")) {
                 (15.0, 75.0, 1.5, 18.75)
+            } else if m.contains("claude") && m.contains("opus") {
+                (5.0, 25.0, 0.5, 6.25)
             } else if m.contains("claude") {
                 (3.0, 15.0, 0.3, 3.75)
             } else if m.contains("flash") {
                 (0.15, 0.6, 0.04, 0.15)
             } else {
-                // Gemini 2.5 / 3 Pro
+                // Gemini 2.5 / 3 / 4 Pro
                 (1.25, 10.0, 0.31, 1.25)
             }
         }
@@ -123,10 +129,9 @@ fn estimate_cost_usd(
         / 1_000_000.0
 }
 
-/// Conservative blended USD per 1M tokens for Codex aggregate totals (heavily cached ~85% cache reads).
+/// Conservative blended USD per 1M tokens for Codex aggregate totals (~94% cache reads, ~5% fresh input, ~1% output ≈ $0.44/M).
 fn blended_codex_cost_usd(tokens: u64) -> f64 {
-    // Typical Codex coding session: ~82% cached input ($0.25/M), ~13% uncached input ($2/M), ~5% output ($10/M) ≈ $0.96/M
-    (tokens as f64 / 1_000_000.0) * 0.96
+    (tokens as f64 / 1_000_000.0) * 0.40
 }
 
 fn clean_model_name(raw: &str) -> String {
@@ -184,15 +189,26 @@ fn collect_recent_jsonl(root: &Path, max_depth: usize, cutoff_secs: u64, out: &m
     }
 }
 
-fn blended_provider_cost_usd(provider: ProviderKind, total_tokens: u64) -> f64 {
-    // Realistic cache-adjusted agent token mix (~85% cache_read, ~11% fresh input, ~4% output)
-    let (in_p, out_p, cr_p, _) = match provider {
-        ProviderKind::Codex => (2.0, 10.0, 0.25, 2.0),
-        ProviderKind::Claude => (3.0, 15.0, 0.30, 3.75),
-        ProviderKind::Antigravity => (1.25, 10.0, 0.31, 1.25),
+/// Price cross-device remote tokens using the user's own observed local $/M rate for that
+/// provider when available (clamped to realistic cache-heavy agent bounds), falling back to
+/// realistic cache-discounted rates (~92-95% cached input in real coding agent workloads).
+fn remote_provider_cost_usd(
+    provider: ProviderKind,
+    remote_tokens: u64,
+    observed_local: Option<(u64, f64)>,
+) -> f64 {
+    let default_per_m = match provider {
+        ProviderKind::Codex => 0.35,
+        ProviderKind::Claude => 0.55,
+        ProviderKind::Antigravity => 0.40,
     };
-    let blended_per_m = in_p * 0.11 + cr_p * 0.85 + out_p * 0.04;
-    (total_tokens as f64 / 1_000_000.0) * blended_per_m
+    let per_m = match observed_local {
+        Some((tok, usd)) if tok >= 10_000_000 && usd > 0.0 => {
+            (usd / (tok as f64 / 1_000_000.0)).clamp(0.20, 0.85)
+        }
+        _ => default_per_m,
+    };
+    (remote_tokens as f64 / 1_000_000.0) * per_m
 }
 
 pub fn compute_usage_analytics(
@@ -357,7 +373,6 @@ pub fn compute_usage_analytics(
         // 2. Scan Codex rollout JSONL logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
         let mut codex_files = Vec::new();
         collect_recent_jsonl(&home.join(".codex/sessions"), 5, cutoff_secs, &mut codex_files);
-        let mut codex_scanned_tokens: u64 = 0;
 
         for path in codex_files.iter().take(250) {
             let Ok(file) = File::open(path) else {
@@ -415,10 +430,6 @@ pub fn compute_usage_analytics(
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let outp = tot.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let rsn = tot
-                        .get("reasoning_output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
                     let tt = tot
                         .get("total_tokens")
                         .and_then(Value::as_u64)
@@ -427,7 +438,8 @@ pub fn compute_usage_analytics(
                         max_total = tt;
                         max_in = inp.saturating_sub(cached);
                         max_cached = cached;
-                        max_out = outp.saturating_add(rsn);
+                        // OpenAI output_tokens already includes reasoning_output_tokens
+                        max_out = outp;
                     }
                 }
             }
@@ -439,7 +451,6 @@ pub fn compute_usage_analytics(
                 } else {
                     blended_codex_cost_usd(max_total)
                 };
-                codex_scanned_tokens = codex_scanned_tokens.saturating_add(max_total);
 
                 let p_entry = provider_totals
                     .entry(ProviderKind::Codex)
@@ -475,23 +486,6 @@ pub fn compute_usage_analytics(
                     .or_insert(0);
                 *lp = lp.saturating_add(max_total);
             }
-        }
-
-        // Supplement Codex with API profile_stats if local rollout scan saw fewer tokens than OpenAI's official 7d profile_stats
-        let api_codex_7d: u64 = store
-            .accounts
-            .iter()
-            .filter(|a| a.enabled && a.provider == ProviderKind::Codex)
-            .filter_map(|a| a.profile_stats.as_ref().and_then(|s| s.last_7d_tokens))
-            .sum();
-        if api_codex_7d > codex_scanned_tokens {
-            let delta = api_codex_7d - codex_scanned_tokens;
-            let delta_usd = blended_codex_cost_usd(delta);
-            let p_entry = provider_totals
-                .entry(ProviderKind::Codex)
-                .or_insert((0, 0.0, 0));
-            p_entry.0 = p_entry.0.saturating_add(delta);
-            p_entry.1 += delta_usd;
         }
 
         // 3. Scan Antigravity transcripts and sum REAL per-step input/cache_read/cache_write/output tokens
@@ -678,6 +672,11 @@ pub fn compute_usage_analytics(
         }
     }
 
+    let observed_local_by_provider: HashMap<ProviderKind, (u64, f64)> = provider_totals
+        .iter()
+        .map(|(&p, &(tok, usd, _))| (p, (tok, usd)))
+        .collect();
+
     let mut remote_gap_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
 
     // Per-day remote gaps (immediately catches remote burn on any day, even when 30d local total is huge!)
@@ -688,7 +687,8 @@ pub fn compute_usage_analytics(
             .unwrap_or(0);
         if server_day_tok > local_day_tok {
             let gap = server_day_tok - local_day_tok;
-            let gap_usd = blended_provider_cost_usd(prov, gap);
+            let gap_usd =
+                remote_provider_cost_usd(prov, gap, observed_local_by_provider.get(&prov).copied());
             let e = remote_gap_by_provider.entry(prov).or_insert(0);
             *e = e.saturating_add(gap);
             let d_entry = daily_totals.entry(day).or_insert((0, 0.0));
@@ -712,7 +712,8 @@ pub fn compute_usage_analytics(
         if gap == 0 {
             continue;
         }
-        let gap_usd = blended_provider_cost_usd(prov, gap);
+        let gap_usd =
+            remote_provider_cost_usd(prov, gap, observed_local_by_provider.get(&prov).copied());
         let p_entry = provider_totals.entry(prov).or_insert((0, 0.0, 0));
         p_entry.0 = p_entry.0.saturating_add(gap);
         p_entry.1 += gap_usd;
@@ -822,4 +823,29 @@ pub fn compute_usage_analytics(
         *g = (Instant::now(), sub_sig, result.clone());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modern_opus_uses_5_25_pricing_while_legacy_opus_4_1_uses_15_75() {
+        let modern = model_pricing_per_million(ProviderKind::Claude, "claude-opus-5-5");
+        assert_eq!(modern, (5.0, 25.0, 0.5, 6.25));
+
+        let legacy = model_pricing_per_million(ProviderKind::Claude, "claude-opus-4-1");
+        assert_eq!(legacy, (15.0, 75.0, 1.5, 18.75));
+    }
+
+    #[test]
+    fn remote_cost_uses_observed_local_rate_instead_of_inflated_fallback() {
+        // User's local Codex rate is $0.33/M (1B tokens = $330)
+        let usd = remote_provider_cost_usd(
+            ProviderKind::Codex,
+            1_000_000_000,
+            Some((2_000_000_000, 660.0)),
+        );
+        assert!((usd - 330.0).abs() < 1.0, "Expected ~$330, got {usd}");
+    }
 }

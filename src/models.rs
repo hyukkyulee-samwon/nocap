@@ -424,4 +424,6 @@ pub struct PersistedStore {
     pub sync_interval_mins: u32,
     #[serde(default)]
     pub usage_ledger: std::collections::HashMap<String, AccountUsageLedger>,
+    #[serde(default)]
+    pub ledger_version: u32,
 }
