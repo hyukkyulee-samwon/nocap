@@ -41,6 +41,10 @@ pub struct SessionSummary {
     pub message_count: usize,
     pub model: Option<String>,
     pub native_app: String,
+    /// True for headless `codex exec` swarm workers, nested subagents, or ephemeral pings
+    /// (excluded from session-done notifications so parallel swarms never spam alerts).
+    #[serde(default)]
+    pub is_background_worker: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -739,6 +743,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
     let mut cwd: Option<String> = None;
     let mut resume_id: Option<String> = None;
     let mut originator: Option<String> = None;
+    let mut is_background_worker = false;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
     visit_matching_lines(
@@ -778,6 +783,19 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
                         .get("originator")
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
+                }
+                if let Some(src) = payload.get("source") {
+                    if src.as_str().is_some_and(|s| s.eq_ignore_ascii_case("exec") || s.to_ascii_lowercase().contains("subagent"))
+                        || src.as_object().is_some_and(|m| m.contains_key("subagent"))
+                    {
+                        is_background_worker = true;
+                    }
+                }
+                if originator
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || o.to_ascii_lowercase().contains("subagent"))
+                {
+                    is_background_worker = true;
                 }
             } else if kind == "response_item"
                 && payload.get("type").and_then(|v| v.as_str()) == Some("message")
@@ -898,6 +916,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             message_count: msg_count,
             model: None,
             native_app,
+            is_background_worker,
         },
         messages,
         active_run,
@@ -1261,6 +1280,9 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         updated_at
     };
 
+    let claude_is_bg = path.to_string_lossy().contains("/subagents/")
+        || cwd.as_deref().is_some_and(|c| c == "/tmp" || c == "/private/tmp");
+
     Some(SessionDetail {
         summary: SessionSummary {
             resume_id: Some(id.clone()),
@@ -1277,6 +1299,7 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
             message_count: msg_count,
             model,
             native_app: "Claude".into(),
+            is_background_worker: claude_is_bg,
         },
         messages,
         active_run,
@@ -1420,6 +1443,7 @@ fn parse_antigravity_file(
             message_count: msg_count,
             model,
             native_app: "Antigravity".into(),
+            is_background_worker: false,
         },
         messages,
         active_run: false,

@@ -62,6 +62,8 @@ pub struct Notifier {
     prev_service_status: Mutex<HashMap<String, String>>,
     /// Track previous Banked Reset count per account to detect newly granted credits
     prev_banked_counts: Mutex<HashMap<String, usize>>,
+    /// Track previous Extra Credits balance per account to warn when 0% weekly starts burning paid credits
+    prev_extra_credits: Mutex<HashMap<String, f64>>,
 }
 
 impl Notifier {
@@ -72,6 +74,7 @@ impl Notifier {
             prev_top_rec: Mutex::new(None),
             prev_service_status: Mutex::new(HashMap::new()),
             prev_banked_counts: Mutex::new(HashMap::new()),
+            prev_extra_credits: Mutex::new(HashMap::new()),
         }
     }
 
@@ -161,6 +164,36 @@ impl Notifier {
                                 format!(
                                     "{} ({}) 구독이 {}일 뒤 갱신됩니다. 결제 전 잔여 쿼터를 확인하세요.",
                                     acc.provider_name, acc.token_estimate.tier_label, days
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 3b. Extra Credits overage burn alert (when Weekly hits <= 1% and paid/bonus credits drop >= 50 cr)
+            if let Some(curr_cr) = acc.extra_credits_balance {
+                let mut cr_guard = self.prev_extra_credits.lock().await;
+                let prev_cr = cr_guard.insert(acc.id.clone(), curr_cr);
+                drop(cr_guard);
+
+                let weekly_at_zero = acc.windows.iter().any(|w| {
+                    let is_wk = w.window_seconds.is_some_and(|s| s >= 86_400)
+                        || w.label.to_ascii_lowercase().contains("weekly");
+                    is_wk
+                        && !w.label.to_ascii_lowercase().contains("fable")
+                        && w.remaining_percent.is_some_and(|r| r <= 1.0)
+                });
+                if let Some(prev) = prev_cr {
+                    let burned = prev - curr_cr;
+                    if weekly_at_zero && burned >= 50.0 {
+                        let key = format!("extra-credits-burn-{}", acc.id);
+                        if self.should_fire(&key, now, 2).await {
+                            fired.push((
+                                format!("💳 Extra Credits 차감 경고 · {}", acc.label),
+                                format!(
+                                    "주간 한도 0% 상태로 추가 크레딧 -{:.0} cr 차감 중 (잔여 {:.0} cr) — 무료 리셋 전이라면 작업을 잠시 멈추세요!",
+                                    burned, curr_cr
                                 ),
                             ));
                         }

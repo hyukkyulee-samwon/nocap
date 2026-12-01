@@ -1854,13 +1854,15 @@ async fn run_codex_auto_failover(state: &Arc<AppState>) {
     }
 }
 
-/// Watches locally running AI coding sessions (Claude / Codex / Antigravity) every 15s with ZERO API calls.
-/// Fires a native macOS + Telegram notification when an active session transitions to Done/Idle.
+/// Watches locally running interactive AI coding sessions (Claude / Codex / Antigravity) every 15s
+/// with ZERO API calls. Skips headless swarm workers (`codex exec`), nested subagents, and brief
+/// turns (<30s), enforces a 3-minute per-session cooldown, and batches simultaneous completions.
 async fn run_session_done_watcher(state: Arc<AppState>) {
     tokio::time::sleep(std::time::Duration::from_secs(12)).await;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
-    // session_key -> (summary, consecutive_inactive_ticks)
-    let mut tracked_active: HashMap<String, (sessions::SessionSummary, u8)> = HashMap::new();
+    // session_key -> (summary, active_ticks_seen, consecutive_inactive_ticks)
+    let mut tracked_active: HashMap<String, (sessions::SessionSummary, u16, u8)> = HashMap::new();
+    let mut last_notified: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut initialized = false;
 
     loop {
@@ -1878,7 +1880,8 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
 
         let mut now_active: HashMap<String, sessions::SessionSummary> = HashMap::new();
         for s in list {
-            if s.status == "active" {
+            // Never alert for headless `codex exec` swarm workers or nested subagents!
+            if s.status == "active" && !s.is_background_worker {
                 let key = format!("{:?}:{}", s.provider, s.id);
                 now_active.insert(key, s);
             }
@@ -1886,45 +1889,81 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
 
         if !initialized {
             for (k, s) in now_active {
-                tracked_active.insert(k, (s, 0));
+                tracked_active.insert(k, (s, 1, 0));
             }
             initialized = true;
             continue;
         }
 
-        // Update still-active sessions and add newly started ones
+        // Update still-active interactive sessions and increment their sustained active tick count
         for (k, s) in &now_active {
-            tracked_active.insert(k.clone(), (s.clone(), 0));
+            tracked_active
+                .entry(k.clone())
+                .and_modify(|(prev, active_ticks, misses)| {
+                    *prev = s.clone();
+                    *active_ticks = active_ticks.saturating_add(1);
+                    *misses = 0;
+                })
+                .or_insert_with(|| (s.clone(), 1, 0));
         }
 
-        // Detect sessions that transitioned active -> inactive for >= 2 ticks (15-30s confirmation)
-        let mut finished: Vec<String> = Vec::new();
-        for (k, (summary, misses)) in tracked_active.iter_mut() {
+        // Detect interactive sessions that worked >= 30s (2+ active ticks) and then stayed idle 30s (2 ticks)
+        let now = Utc::now();
+        let mut finished_keys: Vec<String> = Vec::new();
+        let mut ready_to_notify: Vec<sessions::SessionSummary> = Vec::new();
+
+        for (k, (summary, active_ticks, misses)) in tracked_active.iter_mut() {
             if now_active.contains_key(k) {
                 *misses = 0;
             } else {
                 *misses += 1;
                 if *misses >= 2 {
-                    let proj = summary
-                        .project
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or(&summary.provider_name);
-                    let short_title: String = summary.title.chars().take(60).collect();
-                    notifier::enqueue_notification(
-                        &format!("✅ {} 작업 완료 · {}", summary.provider_name, proj),
-                        &format!(
-                            "\"{}\" 세션이 응답을 마쳤습니다 — 클릭해서 바로 확인하세요.",
-                            short_title
-                        ),
-                        "open_sessions",
-                    );
-                    finished.push(k.clone());
+                    finished_keys.push(k.clone());
+                    let cooled_down = last_notified
+                        .get(k)
+                        .is_none_or(|t| (now - *t).num_seconds() >= 180);
+                    if *active_ticks >= 2 && cooled_down {
+                        last_notified.insert(k.clone(), now);
+                        ready_to_notify.push(summary.clone());
+                    }
                 }
             }
         }
-        for k in finished {
+        for k in finished_keys {
             tracked_active.remove(&k);
+        }
+
+        // Batch simultaneous completions into a single tidy alert (never spam!)
+        if ready_to_notify.len() == 1 {
+            let s = &ready_to_notify[0];
+            let proj = s
+                .project
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(&s.provider_name);
+            let short_title: String = s.title.chars().take(60).collect();
+            notifier::enqueue_notification(
+                &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
+                &format!(
+                    "\"{}\" 세션이 응답을 마쳤습니다 — 클릭해서 바로 확인하세요.",
+                    short_title
+                ),
+                "open_sessions",
+            );
+        } else if ready_to_notify.len() > 1 {
+            let names: Vec<String> = ready_to_notify
+                .iter()
+                .take(3)
+                .map(|s| {
+                    let proj = s.project.as_deref().unwrap_or(&s.provider_name);
+                    format!("{} ({})", s.provider_name, proj)
+                })
+                .collect();
+            notifier::enqueue_notification(
+                &format!("✅ 에이전트 작업 {}건 완료", ready_to_notify.len()),
+                &format!("{} — 클릭해서 Sessions 탭에서 확인하세요.", names.join(", ")),
+                "open_sessions",
+            );
         }
     }
 }
