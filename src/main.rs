@@ -16,7 +16,7 @@ mod updater;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{delete, get, patch, post},
 };
@@ -30,7 +30,7 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use store::Store;
 use tokio::sync::RwLock;
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
 };
 
@@ -42,11 +42,33 @@ struct AppState {
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
+    account_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    codex_switch_lock: tokio::sync::Mutex<()>,
     auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
     telegram_last_error: RwLock<Option<String>>,
     telegram_pairing: tokio::sync::Mutex<bool>,
+    telegram_pairing_nonce: RwLock<Option<(String, DateTime<Utc>)>>,
     web_dist: Option<PathBuf>,
+}
+
+impl AppState {
+    async fn lock_for_account(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.account_locks.lock().await;
+        Arc::clone(
+            map.entry(account_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn current_pairing_nonce(&self) -> Option<String> {
+        let now = Utc::now();
+        let guard = self.telegram_pairing_nonce.read().await;
+        guard
+            .as_ref()
+            .filter(|(_, exp)| *exp > now)
+            .map(|(n, _)| n.clone())
+    }
 }
 
 #[tokio::main]
@@ -146,6 +168,27 @@ async fn main() {
                 );
                 return;
             }
+            "--help" | "-h" | "help" => {
+                println!(
+                    "nocap {} — Multi-account AI quota & burn-priority advisor\n\n\
+                     USAGE:\n  \
+                       nocap                       Start local server (http://127.0.0.1:4747)\n  \
+                       nocap cook [--task T] [--bar] [--ko] [--refresh]\n  \
+                       nocap status [--ko]\n  \
+                       nocap refresh [--ko]\n  \
+                       nocap run [--task T] [--dry-run] [prompt]\n  \
+                       nocap open                  Open dashboard in browser\n  \
+                       nocap update [--check]      Check or install latest update\n  \
+                       nocap --mcp                 Run stdio MCP server\n  \
+                       nocap --version             Print version & commit",
+                    updater::CURRENT_VERSION
+                );
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {other}. Run `nocap --help` for usage.");
+                std::process::exit(2);
+            }
             _ => {}
         }
     }
@@ -176,10 +219,13 @@ async fn main() {
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
+        account_locks: tokio::sync::Mutex::new(HashMap::new()),
+        codex_switch_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
         last_codex_failover: tokio::sync::Mutex::new(None),
         telegram_last_error: RwLock::new(None),
         telegram_pairing: tokio::sync::Mutex::new(false),
+        telegram_pairing_nonce: RwLock::new(None),
         web_dist: web_dist.clone(),
     });
 
@@ -275,11 +321,7 @@ async fn main() {
                         // Brief grace delay so upstream servers flip 0% -> 100% before refreshing
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         for acc_id in to_refresh {
-                            let snap = st_ref.store.snapshot().await;
-                            if let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == acc_id) {
-                                providers::sync_account(&st_ref.http, &mut acc).await;
-                                let _ = st_ref.store.upsert_account(acc).await;
-                            }
+                            let _ = sync_account_serialized(&st_ref, &acc_id).await;
                         }
                         run_auto_start_5h_pass(&st_ref).await;
                     });
@@ -319,15 +361,31 @@ async fn main() {
         });
     }
 
-    // Periodic background refresh using user-configured interval (default 10m; 5/10/15/30m in Settings)
+    // Periodic background refresh using user-configured interval (default 10m; 5/10/15/30m in Settings),
+    // automatically tightening to 2m whenever an account with armed Extra Credits drops <= 15% to prevent surprise overage!
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
-                let mins = match st.store.snapshot().await.sync_interval_mins {
-                    5 | 10 | 15 | 30 => st.store.snapshot().await.sync_interval_mins,
+                let snap = st.store.snapshot().await;
+                let base_mins = match snap.sync_interval_mins {
+                    5 | 10 | 15 | 30 => snap.sync_interval_mins,
                     _ => 10,
                 };
+                let near_overage = snap.accounts.iter().any(|a| {
+                    a.enabled
+                        && a.extra_credits_balance.is_some_and(|b| b > 0.0)
+                        && a.windows.iter().any(|w| {
+                            let l = w.label.to_ascii_lowercase();
+                            !l.contains("spark")
+                                && !l.contains("fable")
+                                && (w.window_seconds.is_some_and(|s| s >= 18_000)
+                                    || l.contains("weekly")
+                                    || l.contains("5h"))
+                                && w.remaining_percent.is_some_and(|r| r <= 15.0)
+                        })
+                });
+                let mins = if near_overage { base_mins.min(2) } else { base_mins };
                 tokio::time::sleep(std::time::Duration::from_secs(u64::from(mins) * 60)).await;
                 let (_, latest_news, latest_status) = tokio::join!(
                     refresh_all_accounts(&st),
@@ -343,10 +401,11 @@ async fn main() {
         });
     }
 
+    let allowed_origins = allowed_local_origins();
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
-        .allow_headers(Any);
+        .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
     let api = Router::new()
         .route("/health", get(health))
@@ -416,12 +475,124 @@ async fn main() {
         tracing::warn!("web/dist directory not found; serving API only");
     }
 
+    // Apply local Host / Origin / Sec-Fetch-Site defense outermost so DNS rebinding and
+    // cross-site browser requests are blocked on both API and static routes (while allowing
+    // WKWebView, local CLI/curl, and Google OAuth top-level GET redirect).
+    app = app.layer(axum::middleware::from_fn(local_security_middleware));
+
     let addr = SocketAddr::from(([127, 0, 0, 1], 4747));
     tracing::info!("nocap running at http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind 127.0.0.1:4747");
     axum::serve(listener, app).await.expect("server error");
+}
+
+fn allowed_local_origins() -> Vec<HeaderValue> {
+    let mut list = vec![
+        HeaderValue::from_static("http://127.0.0.1:4747"),
+        HeaderValue::from_static("http://localhost:4747"),
+        HeaderValue::from_static("http://[::1]:4747"),
+    ];
+    #[cfg(debug_assertions)]
+    {
+        list.push(HeaderValue::from_static("http://127.0.0.1:5173"));
+        list.push(HeaderValue::from_static("http://localhost:5173"));
+    }
+    list
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    if matches!(
+        o,
+        "http://127.0.0.1:4747" | "http://localhost:4747" | "http://[::1]:4747"
+    ) {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if matches!(o, "http://127.0.0.1:5173" | "http://localhost:5173") {
+        return true;
+    }
+    false
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "127.0.0.1:4747" | "localhost:4747" | "[::1]:4747"
+    )
+}
+
+async fn local_security_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // 1. Strict Host allowlist — stops DNS rebinding completely
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_allowed_host(host) {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        }
+    }
+
+    let path = req.uri().path();
+    let method = req.method();
+    let is_oauth_callback = method == Method::GET && path == "/api/oauth/google/callback";
+
+    // 2. Strict Origin allowlist — stops cross-site browser fetch/XHR & sandboxed `Origin: null`
+    //    (Non-browser local clients like nocap CLI, curl, and URLSession omit Origin.)
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_allowed_origin(origin) {
+            return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+        }
+    }
+
+    // 3. Strict Sec-Fetch-Site check on `/api/*` — stops simple-request CSRF & other local ports
+    if path.starts_with("/api/") {
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            let allowed = matches!(sfs, "same-origin" | "none")
+                || (is_oauth_callback
+                    && req
+                        .headers()
+                        .get("sec-fetch-mode")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("navigate"));
+            if !allowed {
+                return (StatusCode::FORBIDDEN, "Forbidden cross-site API request").into_response();
+            }
+        }
+        // 4. Referer fallback on state-changing API requests when Origin is absent
+        if method != Method::GET && method != Method::HEAD && method != Method::OPTIONS {
+            if let Some(referer) = req
+                .headers()
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok())
+            {
+                let ref_ok = url::Url::parse(referer)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .is_some_and(|orig| is_allowed_origin(&orig));
+                if !ref_ok {
+                    return (StatusCode::FORBIDDEN, "Forbidden referer").into_response();
+                }
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn no_cache_html_middleware(
@@ -471,14 +642,24 @@ fn resolve_web_dist() -> Option<PathBuf> {
     None
 }
 
+/// Serializes provider sync per account so concurrent refreshes never race rotating OAuth refresh
+/// tokens, never clobber user edits (`billing`, `label`, etc.), and never resurrect deleted accounts.
+async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
+    let acc_lock = state.lock_for_account(account_id).await;
+    let _guard = acc_lock.lock().await;
+    let snap = state.store.snapshot().await;
+    let mut acc = snap.accounts.into_iter().find(|a| a.id == account_id)?;
+    providers::sync_account(&state.http, &mut acc).await;
+    state.store.merge_sync_result(&acc).await.ok().flatten()
+}
+
 async fn refresh_all_accounts(state: &AppState) {
     let snapshot = state.store.snapshot().await;
-    for mut acc in snapshot.accounts {
+    for acc in snapshot.accounts {
         if !acc.enabled {
             continue;
         }
-        providers::sync_account(&state.http, &mut acc).await;
-        let _ = state.store.upsert_account(acc).await;
+        let _ = sync_account_serialized(state, &acc.id).await;
     }
 }
 
@@ -589,17 +770,24 @@ async fn post_discover(
     for mut acc in discovered {
         if let Some(prev) = existing.accounts.iter().find(|a| accounts_match(a, &acc)) {
             if prev.id != acc.id && prev.source == AccountSource::OAuth {
-                let mut existing_oauth = prev.clone();
-                providers::sync_account(&state.http, &mut existing_oauth).await;
-                let _ = state.store.upsert_account(existing_oauth).await;
+                let _ = sync_account_serialized(&state, &prev.id).await;
                 updated += 1;
                 continue;
             }
-            // Preserve user billing, label, native note, manual banked resets
+            // Preserve user billing, label, native note, manual banked resets, task tags, enabled, profile stats
             acc.id = prev.id.clone();
             acc.billing = prev.billing.clone();
             acc.manual_banked_resets = prev.manual_banked_resets.clone();
-            if !prev.label.is_empty() && prev.label != "Claude 로컬 계정" {
+            acc.enabled = prev.enabled;
+            if !prev.task_tags.is_empty() {
+                acc.task_tags = prev.task_tags.clone();
+            }
+            if acc.profile_stats.is_none() {
+                acc.profile_stats = prev.profile_stats.clone();
+            }
+            if !prev.label.is_empty()
+                && !matches!(prev.label.as_str(), "Claude 로컬 계정" | "Claude Code 로컬 계정")
+            {
                 acc.label = prev.label.clone();
             }
             if prev.native_app_note.is_some() {
@@ -822,12 +1010,9 @@ async fn post_refresh_one(
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
-    let snap = state.store.snapshot().await;
-    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+    if sync_account_serialized(&state, &id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    providers::sync_account(&state.http, &mut acc).await;
-    let _ = state.store.upsert_account(acc).await;
+    }
     Json(build_dashboard_full(&state, lang).await).into_response()
 }
 
@@ -997,6 +1182,24 @@ async fn post_oauth_open_browser(
     }
 }
 
+fn oauth_html_response(ok: bool, msg: &str) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Html(oauth::callback_html(ok, msg)),
+    )
+        .into_response()
+}
+
 async fn get_google_callback(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -1006,34 +1209,22 @@ async fn get_google_callback(
             .get("error")
             .cloned()
             .unwrap_or_else(|| "인증 코드가 없습니다".into());
-        return Html(strip_http_header(&oauth::callback_html(false, &err)));
+        return oauth_html_response(false, &err);
     };
     let Some(st) = params.get("state") else {
-        return Html(strip_http_header(&oauth::callback_html(
-            false,
-            "state 파라미터가 누락되었습니다",
-        )));
+        return oauth_html_response(false, "state 파라미터가 누락되었습니다");
     };
     match state
         .oauth
         .complete_google_callback(code, st, &state.store, &state.http)
         .await
     {
-        Ok(acc) => Html(strip_http_header(&oauth::callback_html(
+        Ok(acc) => oauth_html_response(
             true,
             &format!("Antigravity 계정({})이 연결되었습니다! 대시보드로 돌아가세요.", acc.label),
-        ))),
-        Err(e) => Html(strip_http_header(&oauth::callback_html(
-            false,
-            &format!("Antigravity 연결 실패: {e}"),
-        ))),
+        ),
+        Err(e) => oauth_html_response(false, &format!("Antigravity 연결 실패: {e}")),
     }
-}
-
-fn strip_http_header(raw: &str) -> String {
-    raw.split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_owned())
-        .unwrap_or_else(|| raw.to_owned())
 }
 
 #[derive(Deserialize, Default)]
@@ -1340,86 +1531,26 @@ async fn post_activate_codex(
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
-    let snapshot = state.store.snapshot().await;
-
-    // 1. Before overwriting ~/.codex/auth.json, preserve the currently active local account's
-    //    full tokens inside nocap's vault so switching back later always works seamlessly!
-    if let Some(live_creds) = providers::codex::read_local_auth_credentials() {
-        if let Some(live_aid) = live_creds.external_account_id.as_deref() {
-            if let Some(mut cur_acc) = snapshot
-                .accounts
-                .iter()
-                .find(|a| {
-                    a.provider == ProviderKind::Codex
-                        && a.credentials
-                            .as_ref()
-                            .and_then(|c| c.external_account_id.as_deref())
-                            == Some(live_aid)
-                })
-                .cloned()
-            {
-                let mut merged = cur_acc.credentials.clone().unwrap_or(live_creds.clone());
-                if merged.refresh_token.as_deref().unwrap_or("").is_empty() {
-                    merged.refresh_token = live_creds.refresh_token;
-                }
-                if merged.id_token.as_deref().unwrap_or("").is_empty() {
-                    merged.id_token = live_creds.id_token;
-                }
-                if let Some(at) = live_creds.access_token {
-                    merged.access_token = Some(at);
-                }
-                cur_acc.credentials = Some(merged);
-                let _ = state.store.upsert_account(cur_acc).await;
-            }
-        }
-    }
-
-    // 2. Locate target Codex account and ensure its OAuth token is fresh
-    let snapshot = state.store.snapshot().await;
-    let Some(mut target) = snapshot
-        .accounts
-        .into_iter()
-        .find(|a| a.id == id && a.provider == ProviderKind::Codex)
-    else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Codex 계정을 찾을 수 없습니다" })),
-        )
-            .into_response();
-    };
-
-    // Sync target first if OAuth or if it has a preserved refresh_token so access_token is fresh
-    let has_refresh = target
-        .credentials
-        .as_ref()
-        .and_then(|c| c.refresh_token.as_deref())
-        .is_some_and(|s| !s.is_empty());
-    if target.source == AccountSource::OAuth || has_refresh {
-        providers::sync_account(&state.http, &mut target).await;
-        let _ = state.store.upsert_account(target.clone()).await;
-    }
-
-    match providers::codex::activate_local_account(&target) {
-        Ok(()) => {
-            let (daemon_restarted, daemon_note) = match providers::codex::restart_local_daemon().await {
-                Ok(restarted) => (restarted, None),
-                Err(e) => (false, Some(e)),
-            };
+    match activate_codex_internal(&state, &id).await {
+        Ok((activated_label, daemon_restarted, daemon_note)) => {
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
                 "ok": true,
-                "activated_label": target.label,
+                "activated_label": activated_label,
                 "daemon_restarted": daemon_restarted,
                 "daemon_note": daemon_note,
                 "dashboard": dash,
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            let status = if e.contains("찾을 수 없습니다") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": e }))).into_response()
+        }
     }
 }
 
@@ -1543,8 +1674,9 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
             match providers::start_5h_window(&state.http, &mut acc, Some(&win_id)).await {
                 Ok(via) => {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    providers::sync_account(&state.http, &mut acc).await;
-                    let _ = state.store.upsert_account(acc.clone()).await;
+                    if let Some(synced) = sync_account_serialized(state, &acc.id).await {
+                        acc = synced;
+                    }
 
                     if persisted.notifications.enabled {
                         let reset_str = acc
@@ -1666,33 +1798,39 @@ async fn activate_codex_internal(
     state: &Arc<AppState>,
     target_id: &str,
 ) -> Result<(String, bool, Option<String>), String> {
+    let _switch_guard = state.codex_switch_lock.lock().await;
+
+    // 1. Always preserve the currently active local account's latest rotated refresh/id/access tokens
+    //    before overwriting ~/.codex/auth.json so switching back later never loses rotated refresh tokens!
     let snapshot = state.store.snapshot().await;
     if let Some(live_creds) = providers::codex::read_local_auth_credentials() {
         if let Some(live_aid) = live_creds.external_account_id.as_deref() {
-            if let Some(mut cur_acc) = snapshot
-                .accounts
-                .iter()
-                .find(|a| {
-                    a.provider == ProviderKind::Codex
-                        && a.credentials
-                            .as_ref()
-                            .and_then(|c| c.external_account_id.as_deref())
-                            == Some(live_aid)
-                })
-                .cloned()
-            {
-                let mut merged = cur_acc.credentials.clone().unwrap_or(live_creds.clone());
-                if merged.refresh_token.as_deref().unwrap_or("").is_empty() {
-                    merged.refresh_token = live_creds.refresh_token;
-                }
-                if merged.id_token.as_deref().unwrap_or("").is_empty() {
-                    merged.id_token = live_creds.id_token;
-                }
-                if let Some(at) = live_creds.access_token {
-                    merged.access_token = Some(at);
-                }
-                cur_acc.credentials = Some(merged);
-                let _ = state.store.upsert_account(cur_acc).await;
+            if let Some(cur_acc) = snapshot.accounts.iter().find(|a| {
+                a.provider == ProviderKind::Codex
+                    && a.credentials
+                        .as_ref()
+                        .and_then(|c| c.external_account_id.as_deref())
+                        == Some(live_aid)
+            }) {
+                let live_at = live_creds.access_token.clone();
+                let live_rt = live_creds.refresh_token.clone();
+                let live_it = live_creds.id_token.clone();
+                let _ = state
+                    .store
+                    .update_account(&cur_acc.id, |acc| {
+                        let mut merged = acc.credentials.clone().unwrap_or_else(|| live_creds.clone());
+                        if let Some(rt) = live_rt.filter(|s| !s.is_empty()) {
+                            merged.refresh_token = Some(rt);
+                        }
+                        if let Some(it) = live_it.filter(|s| !s.is_empty()) {
+                            merged.id_token = Some(it);
+                        }
+                        if let Some(at) = live_at.filter(|s| !s.is_empty()) {
+                            merged.access_token = Some(at);
+                        }
+                        acc.credentials = Some(merged);
+                    })
+                    .await;
             }
         }
     }
@@ -1710,8 +1848,16 @@ async fn activate_codex_internal(
         .and_then(|c| c.refresh_token.as_deref())
         .is_some_and(|s| !s.is_empty());
     if target.source == AccountSource::OAuth || has_refresh {
-        providers::sync_account(&state.http, &mut target).await;
-        let _ = state.store.upsert_account(target.clone()).await;
+        if let Some(synced) = sync_account_serialized(state, &target.id).await {
+            target = synced;
+        }
+        // Abort activation if token refresh/auth failed so we never write a revoked token to ~/.codex/auth.json
+        if let Some(ref err) = target.last_error {
+            let low = err.to_ascii_lowercase();
+            if low.contains("401") || low.contains("403") || low.contains("토큰") || low.contains("refresh") || low.contains("unauthorized") {
+                return Err(format!("대상 Codex 계정 인증이 만료되어 전환을 중단했습니다 ({err})"));
+            }
+        }
     }
 
     providers::codex::activate_local_account(&target)?;
@@ -1753,12 +1899,17 @@ async fn run_codex_auto_failover(state: &Arc<AppState>) {
         return;
     };
 
-    // Check if the active Codex account has hit <= 1% on its primary weekly or 5h window
+    // Check if the active Codex account has hit <= 1% on its PRIMARY weekly or 5h window
+    // (explicitly exclude Codex Spark sub-caps so exhausting Spark never triggers false failover!)
     let cur_depleted = cur.windows.iter().any(|w| {
+        let low = w.label.to_ascii_lowercase();
+        if low.contains("spark") {
+            return false;
+        }
         let is_main = w.window_seconds.is_some_and(|s| s >= 86_400)
             || w.window_seconds == Some(18_000)
-            || w.label.to_ascii_lowercase().contains("weekly")
-            || w.label.to_ascii_lowercase().contains("5h");
+            || low.contains("weekly")
+            || low.contains("5h");
         is_main && w.remaining_percent.is_some_and(|r| r <= 1.0)
     });
     if !cur_depleted {
@@ -1859,6 +2010,11 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
             continue;
         }
 
+        if last_notified.len() > 128 {
+            let now_prune = Utc::now();
+            last_notified.retain(|_, ts| (now_prune - *ts).num_minutes() < 60);
+        }
+
         let list = tokio::task::spawn_blocking(|| sessions::list_unified_sessions(25))
             .await
             .unwrap_or_default();
@@ -1955,6 +2111,9 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
 
 async fn run_telegram_bot_loop(state: Arc<AppState>) {
     let mut offset: i64 = 0;
+    let mut last_token: Option<String> = None;
+    let mut drained_initial = false;
+
     loop {
         let cfg = state.store.snapshot().await.telegram;
         let is_pairing = *state.telegram_pairing.lock().await;
@@ -1966,12 +2125,37 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
             .map(str::to_owned);
 
         let Some(token) = token else {
+            last_token = None;
+            offset = 0;
+            drained_initial = false;
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             continue;
         };
         if !cfg.enabled && !is_pairing {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             continue;
+        }
+
+        // Reset polling offset whenever the user replaces their bot token
+        if last_token.as_deref() != Some(token.as_str()) {
+            last_token = Some(token.clone());
+            offset = 0;
+            drained_initial = false;
+        }
+
+        // On cold boot of an already-paired bot, drain stale historical updates so old
+        // /switch or /start5h commands from yesterday are never replayed on restart!
+        if !drained_initial && cfg.chat_id.is_some() && !is_pairing {
+            drained_initial = true;
+            if let Ok(stale) = telegram::get_updates(&state.http, &token, -1, 0).await {
+                if let Some(last_uid) = stale
+                    .last()
+                    .and_then(|u| u.get("update_id"))
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    offset = last_uid + 1;
+                }
+            }
         }
 
         let poll_timeout = if cfg.chat_id.is_none() || is_pairing { 5 } else { 25 };
@@ -1982,7 +2166,12 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
                     if let Some(uid) = upd.get("update_id").and_then(serde_json::Value::as_i64) {
                         offset = offset.max(uid + 1);
                     }
-                    handle_telegram_update(&state, &token, &upd).await;
+                    // Spawn update handling concurrently so slow /refresh or /start5h never stalls polling!
+                    let st = Arc::clone(&state);
+                    let tok = token.clone();
+                    tokio::spawn(async move {
+                        handle_telegram_update(&st, &tok, &upd).await;
+                    });
                 }
             }
             Err(err) => {
@@ -2008,8 +2197,23 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
             return;
         }
         telegram::answer_callback_query(&state.http, token, cb_id, "실행 중...").await;
-        if let Some(target_id) = data.strip_prefix("cb:switch:") {
-            match activate_codex_internal(state, target_id).await {
+        if let Some(target_key) = data
+            .strip_prefix("cb:sw:")
+            .or_else(|| data.strip_prefix("cb:switch:"))
+        {
+            // Resolve either exact account ID or short prefix (keeps callback_data well under Telegram's 64-byte limit!)
+            let snap = state.store.snapshot().await;
+            let resolved_id = snap
+                .accounts
+                .iter()
+                .find(|a| {
+                    a.provider == ProviderKind::Codex
+                        && (a.id == target_key || a.id.starts_with(target_key))
+                })
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| target_key.to_owned());
+
+            match activate_codex_internal(state, &resolved_id).await {
                 Ok((label, restarted, _)) => {
                     let d_note = if restarted { " · 백그라운드 서버 재시작 완료" } else { "" };
                     let msg = format!(
@@ -2017,14 +2221,17 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
                         telegram::escape_html(&label),
                         d_note
                     );
-                    let _ = telegram::send_message(
+                    if let Err(e) = telegram::send_message(
                         &state.http,
                         token,
                         chat_id,
                         &msg,
                         Some(telegram::quick_actions_keyboard()),
                     )
-                    .await;
+                    .await
+                    {
+                        *state.telegram_last_error.write().await = Some(e);
+                    }
                 }
                 Err(e) => {
                     let _ = telegram::send_message(
@@ -2055,14 +2262,34 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
     let Some(chat_id) = msg.pointer("/chat/id").and_then(serde_json::Value::as_i64) else {
         return;
     };
+    let chat_type = msg
+        .pointer("/chat/type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("private");
     let text = msg
         .get("text")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim();
 
-    // Auto-pairing: first message (especially /start nocap) locks this bot to the user's chat_id!
-    if cfg.chat_id.is_none() || *state.telegram_pairing.lock().await {
+    // Secure 1-click Auto-Pairing: requires a private chat AND a matching per-session random nonce
+    // (`/start <nonce>`) within its 10-minute TTL so no stranger can hijack the bot!
+    let is_pairing = *state.telegram_pairing.lock().await;
+    if cfg.chat_id.is_none() || is_pairing {
+        if chat_type != "private" {
+            return;
+        }
+        let Some(expected_nonce) = state.current_pairing_nonce().await else {
+            return;
+        };
+        let mut parts = text.split_whitespace();
+        let first_word = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        let is_start = first_word == "/start" || first_word.starts_with("/start@");
+        if !is_start || arg != expected_nonce {
+            return;
+        }
+
         let username = msg
             .pointer("/from/username")
             .and_then(serde_json::Value::as_str)
@@ -2076,21 +2303,26 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         cfg.enabled = true;
         let _ = state.store.update_telegram(cfg.clone()).await;
         *state.telegram_pairing.lock().await = false;
+        *state.telegram_pairing_nonce.write().await = None;
 
         let dash = build_dashboard_full(state, "ko").await;
         let summary = mcp::format_cook_order_text(&dash, None, "ko");
+        let tz = advisor::local_tz_short();
         let welcome = format!(
-            "🎉 <b>nocap 텔레그램 연결 완료!</b>\n이제 글로벌 리셋 예고(KST), 소진 1순위 변경, 5h 타이머, 에이전트 작업 완료 알림을 바로 받아보실 수 있습니다.\n\n<pre>{}</pre>",
-            telegram::escape_html(&summary)
+            "🎉 <b>nocap 텔레그램 연결 완료!</b>\n이제 글로벌 리셋 예고({tz}), 소진 1순위 변경, 5h 타이머, 에이전트 작업 완료 알림을 바로 받아보실 수 있습니다.\n\n{}",
+            telegram::format_pre_block_safe(&summary, 3500)
         );
-        let _ = telegram::send_message(
+        if let Err(e) = telegram::send_message(
             &state.http,
             token,
             chat_id,
             &welcome,
             Some(telegram::quick_actions_keyboard()),
         )
-        .await;
+        .await
+        {
+            *state.telegram_last_error.write().await = Some(e);
+        }
         return;
     }
 
@@ -2118,15 +2350,18 @@ async fn handle_telegram_command(
             } else {
                 mcp::format_cook_order_text(&dash, None, "ko")
             };
-            let html = format!("<pre>{}</pre>", telegram::escape_html(&text));
-            let _ = telegram::send_message(
+            let html = telegram::format_pre_block_safe(&text, 3750);
+            if let Err(e) = telegram::send_message(
                 &state.http,
                 token,
                 chat_id,
                 &html,
                 Some(telegram::quick_actions_keyboard()),
             )
-            .await;
+            .await
+            {
+                *state.telegram_last_error.write().await = Some(e);
+            }
         }
         "/refresh" => {
             refresh_all_accounts(state).await;
@@ -2141,17 +2376,20 @@ async fn handle_telegram_command(
             let dash = build_dashboard_full(state, "ko").await;
             let text = mcp::format_cook_order_text(&dash, None, "ko");
             let html = format!(
-                "🔄 <b>실시간 새로고침 완료</b>\n<pre>{}</pre>",
-                telegram::escape_html(&text)
+                "🔄 <b>실시간 새로고침 완료</b>\n{}",
+                telegram::format_pre_block_safe(&text, 3650)
             );
-            let _ = telegram::send_message(
+            if let Err(e) = telegram::send_message(
                 &state.http,
                 token,
                 chat_id,
                 &html,
                 Some(telegram::quick_actions_keyboard()),
             )
-            .await;
+            .await
+            {
+                *state.telegram_last_error.write().await = Some(e);
+            }
         }
         "/start5h" => {
             let persisted = state.store.snapshot().await;
@@ -2165,9 +2403,13 @@ async fn handle_telegram_command(
                 for (wid, wlabel) in providers::find_idle_5h_windows(&acc, now) {
                     match providers::start_5h_window(&state.http, &mut acc, Some(&wid)).await {
                         Ok(via) => {
+                            state
+                                .auto_start_last
+                                .lock()
+                                .await
+                                .insert(format!("{}:{}", acc.id, wid), now);
                             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                            providers::sync_account(&state.http, &mut acc).await;
-                            let _ = state.store.upsert_account(acc.clone()).await;
+                            let _ = sync_account_serialized(state, &acc.id).await;
                             started.push(format!("• {} ({}) — {}", acc.label, wlabel, via));
                         }
                         Err(e) => {
@@ -2193,14 +2435,17 @@ async fn handle_telegram_command(
                 }
                 out
             };
-            let _ = telegram::send_message(
+            if let Err(e) = telegram::send_message(
                 &state.http,
                 token,
                 chat_id,
                 &reply,
                 Some(telegram::quick_actions_keyboard()),
             )
-            .await;
+            .await
+            {
+                *state.telegram_last_error.write().await = Some(e);
+            }
         }
         "/switch" => {
             let dash = build_dashboard_full(state, "ko").await;
@@ -2231,21 +2476,26 @@ async fn handle_telegram_command(
                     .map(|r| format!("{:.0}%", r))
                     .unwrap_or_else(|| "—".into());
                 let mark = if acc.is_active_local { "✅ " } else { "⚡ " };
+                // Keep callback_data <= 64 bytes strictly (Telegram BUTTON_DATA_INVALID limit)
+                let short_id: String = acc.id.chars().take(54).collect();
                 rows.push(serde_json::json!([
                     {
                         "text": format!("{mark}{} ({rem})", acc.label),
-                        "callback_data": format!("cb:switch:{}", acc.id)
+                        "callback_data": format!("cb:sw:{short_id}")
                     }
                 ]));
             }
-            let _ = telegram::send_message(
+            if let Err(e) = telegram::send_message(
                 &state.http,
                 token,
                 chat_id,
                 "⚡ <b>전환할 Codex CLI 계정을 선택하세요</b>\n(선택 시 ~/.codex/auth.json 교체 + 백그라운드 서버 자동 재시작)",
                 Some(serde_json::json!({ "inline_keyboard": rows })),
             )
-            .await;
+            .await
+            {
+                *state.telegram_last_error.write().await = Some(e);
+            }
         }
         "/sessions" => {
             let list = tokio::task::spawn_blocking(|| sessions::list_unified_sessions(10))
@@ -2314,8 +2564,14 @@ async fn handle_telegram_command(
 async fn get_telegram_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.store.snapshot().await.telegram;
     let pairing = *state.telegram_pairing.lock().await;
+    let nonce = state.current_pairing_nonce().await;
     let last_err = state.telegram_last_error.read().await.clone();
-    Json(telegram::build_public_status(&cfg, pairing, last_err))
+    Json(telegram::build_public_status(
+        &cfg,
+        pairing,
+        nonce.as_deref(),
+        last_err,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2363,10 +2619,25 @@ async fn post_telegram_pair(
     }
 
     let need_pairing = cfg.chat_id.is_none();
+    let nonce = if need_pairing {
+        let n = telegram::generate_pairing_nonce();
+        *state.telegram_pairing_nonce.write().await =
+            Some((n.clone(), Utc::now() + chrono::Duration::minutes(10)));
+        Some(n)
+    } else {
+        *state.telegram_pairing_nonce.write().await = None;
+        None
+    };
     *state.telegram_pairing.lock().await = need_pairing;
     *state.telegram_last_error.write().await = None;
 
-    Json(telegram::build_public_status(&cfg, need_pairing, None)).into_response()
+    Json(telegram::build_public_status(
+        &cfg,
+        need_pairing,
+        nonce.as_deref(),
+        None,
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2401,12 +2672,20 @@ async fn patch_telegram_settings(
             cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid)));
         }
         *state.telegram_pairing.lock().await = false;
+        *state.telegram_pairing_nonce.write().await = None;
     }
     match state.store.update_telegram(cfg.clone()).await {
         Ok(saved) => {
             let pairing = *state.telegram_pairing.lock().await;
+            let nonce = state.current_pairing_nonce().await;
             let last_err = state.telegram_last_error.read().await.clone();
-            Json(telegram::build_public_status(&saved, pairing, last_err)).into_response()
+            Json(telegram::build_public_status(
+                &saved,
+                pairing,
+                nonce.as_deref(),
+                last_err,
+            ))
+            .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2428,12 +2707,15 @@ async fn post_telegram_test(State(state): State<Arc<AppState>>) -> impl IntoResp
         )
             .into_response();
     };
-    let html = "✅ <b>nocap 텔레그램 테스트 성공!</b>\n글로벌 리셋 예고(KST), 소진 1순위 변경, Codex 자동 페일오버, 에이전트 작업 완료 알림이 여기로 바로 도착합니다.";
+    let tz = advisor::local_tz_short();
+    let html = format!(
+        "✅ <b>nocap 텔레그램 테스트 성공!</b>\n글로벌 리셋 예고({tz}), 소진 1순위 변경, Codex 자동 페일오버, 에이전트 작업 완료 알림이 여기로 바로 도착합니다."
+    );
     match telegram::send_message(
         &state.http,
         token,
         chat_id,
-        html,
+        &html,
         Some(telegram::quick_actions_keyboard()),
     )
     .await
@@ -2455,10 +2737,11 @@ async fn post_telegram_test(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 async fn delete_telegram(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     *state.telegram_pairing.lock().await = false;
+    *state.telegram_pairing_nonce.write().await = None;
     *state.telegram_last_error.write().await = None;
     let reset = TelegramSettings::default();
     match state.store.update_telegram(reset.clone()).await {
-        Ok(saved) => Json(telegram::build_public_status(&saved, false, None)).into_response(),
+        Ok(saved) => Json(telegram::build_public_status(&saved, false, None, None)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),

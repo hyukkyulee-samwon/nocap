@@ -404,12 +404,14 @@ impl UpdateManager {
                 if resp.status().is_success() {
                     if let Ok(val) = resp.json::<Value>().await {
                         if let Some(sha) = val.get("sha").and_then(Value::as_str) {
+                            let valid_sha =
+                                sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit());
                             let short = sha.chars().take(7).collect::<String>();
-                            if !short.is_empty() && short != CURRENT_COMMIT {
+                            if valid_sha && !short.is_empty() && short != CURRENT_COMMIT {
                                 // Only treat remote `main` as an update if it is NOT already an ancestor
                                 // of our local HEAD (prevents false "새 커밋 있음" when running local builds ahead of origin).
                                 let already_included = if let Some(ref rd) = repo_dir_opt {
-                                    Command::new("git")
+                                    Command::new("/usr/bin/git")
                                         .args(["merge-base", "--is-ancestor", sha, CURRENT_COMMIT])
                                         .current_dir(rd)
                                         .status()
@@ -508,16 +510,27 @@ impl UpdateManager {
 
     /// Apply the latest update (prefers prebuilt GitHub Release `.zip`; falls back to `git pull` + `build-app.sh`).
     pub async fn apply_update(self: &Arc<Self>, http: &Client) -> Result<UpdateStatus, String> {
-        // Ensure we have fresh metadata
-        let st = self.check_for_updates(http, true).await;
-        if st.updating {
-            return Err("Update is already in progress".into());
-        }
-
+        // Atomically claim the `updating` lock BEFORE any network await to prevent concurrent updates
         {
             let mut g = self.inner.write().await;
+            if g.updating {
+                return Err("Update is already in progress".into());
+            }
             g.updating = true;
             g.last_error = None;
+            g.progress = Some("Checking latest version...".into());
+        }
+
+        // Ensure we have fresh metadata; release lock cleanly if already up to date
+        let st = self.check_for_updates(http, true).await;
+        if !st.update_available {
+            let mut g = self.inner.write().await;
+            g.updating = false;
+            g.progress = None;
+            return Err("Already up to date".into());
+        }
+        {
+            let mut g = self.inner.write().await;
             g.progress = Some("Preparing update...".into());
         }
 
@@ -560,15 +573,28 @@ impl UpdateManager {
     }
 
     async fn install_from_release_zip(&self, http: &Client, url: &str) -> Result<String, String> {
-        if !url.starts_with("https://github.com/hyukkyulee-samwon/nocap/")
-            && !url.starts_with("https://objects.githubusercontent.com/")
-        {
+        let expected_prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
+        if !url.starts_with(&expected_prefix) {
             return Err("Refusing update from untrusted URL".into());
         }
 
         self.set_progress("Downloading latest nocap.app...").await;
         let tmp_dir = std::env::temp_dir().join(format!("nocap-update-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let res = self.download_extract_and_schedule(http, url, &tmp_dir).await;
+        if res.is_err() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        res
+    }
+
+    async fn download_extract_and_schedule(
+        &self,
+        http: &Client,
+        url: &str,
+        tmp_dir: &Path,
+    ) -> Result<String, String> {
+        const MAX_ZIP_BYTES: u64 = 150 * 1024 * 1024;
         let zip_path = tmp_dir.join("nocap.zip");
 
         let resp = http
@@ -579,16 +605,21 @@ impl UpdateManager {
             .await
             .map_err(|e| format!("Download failed: {e}"))?;
         if !resp.status().is_success() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(format!("Download HTTP {}", resp.status()));
+        }
+        if resp.content_length().is_some_and(|len| len > MAX_ZIP_BYTES) {
+            return Err("Release archive exceeds 150 MB safety limit".into());
         }
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| format!("Read download failed: {e}"))?;
+        if bytes.len() as u64 > MAX_ZIP_BYTES {
+            return Err("Release archive exceeds 150 MB safety limit".into());
+        }
         std::fs::write(&zip_path, &bytes).map_err(|e| e.to_string())?;
 
-        self.set_progress("Extracting update...").await;
+        self.set_progress("Extracting & verifying update...").await;
         let extract_dir = tmp_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
         let unzip = Command::new("/usr/bin/ditto")
@@ -601,7 +632,6 @@ impl UpdateManager {
             .await
             .map_err(|e| format!("Extract failed: {e}"))?;
         if !unzip.success() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err("Failed to unzip release archive".into());
         }
 
@@ -609,11 +639,25 @@ impl UpdateManager {
         if !new_app.join("Contents/MacOS/nocap").is_file()
             || !new_app.join("Contents/Resources/nocap-server").is_file()
         {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err("Invalid release archive: nocap.app missing expected binaries".into());
         }
 
-        // Remove quarantine attribute on freshly downloaded archive so macOS relaunches smoothly
+        // Verify bundle identifier matches nocap before stripping quarantine or swapping
+        let plist_raw = std::fs::read_to_string(new_app.join("Contents/Info.plist"))
+            .map_err(|_| "Invalid release archive: missing Info.plist".to_owned())?;
+        if !plist_raw.contains("local.nocap.app") {
+            return Err("Invalid release archive: bundle identifier mismatch".into());
+        }
+        let cs = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", &new_app.display().to_string()])
+            .status()
+            .await
+            .map_err(|e| format!("codesign check failed: {e}"))?;
+        if !cs.success() {
+            return Err("Release bundle failed codesign verification".into());
+        }
+
+        // Remove quarantine attribute on verified archive so macOS relaunches smoothly
         let _ = Command::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine", &new_app.display().to_string()])
             .status()
@@ -621,15 +665,27 @@ impl UpdateManager {
 
         let target_app = detect_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/nocap.app"));
         self.set_progress("Restarting nocap to apply update...").await;
-        // Stage the swap to run AFTER nocap exits so live web/dist CSS, fonts, and binaries
-        // are never deleted/overwritten underneath the running WKWebView!
-        schedule_swap_and_relaunch(Some(&new_app), Some(&tmp_dir), &target_app)?;
+        schedule_swap_and_relaunch(Some(&new_app), Some(tmp_dir), &target_app)?;
         Ok("Update ready! Restarting nocap...".into())
     }
 
     async fn install_from_git_repo(&self, repo_dir: &str) -> Result<String, String> {
         let repo = Path::new(repo_dir);
         let path_env = enriched_path();
+
+        // Safety: only auto-pull when checked out on `main`
+        let branch_out = Command::new("/usr/bin/git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .await
+            .map_err(|e| format!("git branch check failed: {e}"))?;
+        let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_owned();
+        if branch != "main" {
+            return Err(format!(
+                "Local repo is on branch '{branch}' (not 'main') — switch to main before auto-updating."
+            ));
+        }
 
         // Safety: refuse to clobber uncommitted local modifications
         let dirty = Command::new("/usr/bin/git")
@@ -704,12 +760,20 @@ fn schedule_swap_and_relaunch(
     cleanup_path: Option<&Path>,
     target_app: &Path,
 ) -> Result<(), String> {
+    if target_app.extension().and_then(|e| e.to_str()) != Some("app") {
+        return Err("Refusing swap on non-.app target path".into());
+    }
     let app_escaped = shell_escape_single(target_app);
     let staged_escaped = staged_app.map(shell_escape_single).unwrap_or_default();
     let cleanup_escaped = cleanup_path.map(shell_escape_single).unwrap_or_default();
     let script_path =
         std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
-    let log_path = std::env::temp_dir().join("nocap-relaunch.log");
+    let log_dir = dirs::home_dir()
+        .map(|h| h.join("Library/Logs/nocap"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("relaunch.log");
+    let log_escaped = shell_escape_single(&log_path);
 
     let script = format!(
         r#"#!/bin/sh
@@ -718,16 +782,24 @@ set -x
 APP='{app}'
 STAGED='{staged}'
 CLEANUP='{cleanup}'
+UID_NUM="$(/usr/bin/id -u)"
 sleep 0.35
 
-# 1. Gracefully terminate existing nocap GUI & backend BEFORE touching bundle files
-/usr/bin/pkill -x nocap 2>/dev/null || true
-/usr/bin/pkill -x nocap-server 2>/dev/null || true
+# 0. Sanity-check writeability before killing running app
+PARENT_DIR="$(/usr/bin/dirname "$APP")"
+if [ -n "$STAGED" ] && [ ! -w "$PARENT_DIR" ] && [ ! -w "$APP" ]; then
+  echo "Target directory $PARENT_DIR is not writable; aborting swap."
+  exit 1
+fi
+
+# 1. Gracefully terminate existing nocap GUI & backend (scoped to current UID)
+/usr/bin/pkill -u "$UID_NUM" -x nocap 2>/dev/null || true
+/usr/bin/pkill -u "$UID_NUM" -x nocap-server 2>/dev/null || true
 
 # 2. Wait up to 3s for both to fully exit
 i=0
 while [ $i -lt 15 ]; do
-  if ! /usr/bin/pgrep -x nocap >/dev/null 2>&1 && ! /usr/bin/pgrep -x nocap-server >/dev/null 2>&1; then
+  if ! /usr/bin/pgrep -u "$UID_NUM" -x nocap >/dev/null 2>&1 && ! /usr/bin/pgrep -u "$UID_NUM" -x nocap-server >/dev/null 2>&1; then
     break
   fi
   sleep 0.2
@@ -735,16 +807,25 @@ while [ $i -lt 15 ]; do
 done
 
 # 3. Force kill any stubborn leftover before swapping files
-/usr/bin/pkill -9 -x nocap 2>/dev/null || true
-/usr/bin/pkill -9 -x nocap-server 2>/dev/null || true
+/usr/bin/pkill -u "$UID_NUM" -9 -x nocap 2>/dev/null || true
+/usr/bin/pkill -u "$UID_NUM" -9 -x nocap-server 2>/dev/null || true
 sleep 0.25
 
-# 4. In-place rsync swap (preserves /Applications/nocap.app inode -> no duplicate Dock icon!)
+# 4. Safe in-place rsync swap with APFS zero-copy clone backup + automatic rollback
 if [ -n "$STAGED" ] && [ -d "$STAGED" ] && [ "$STAGED" != "$APP" ]; then
+  BACKUP="${{APP}}.prev.$$"
+  if [ -d "$APP" ]; then
+    /bin/cp -cR "$APP" "$BACKUP" 2>/dev/null || /bin/cp -a "$APP" "$BACKUP" 2>/dev/null || true
+  fi
   mkdir -p "$APP"
-  if ! /usr/bin/rsync -a --delete "$STAGED/" "$APP/"; then
-    rm -rf "$APP"
-    /usr/bin/ditto "$STAGED" "$APP"
+  if /usr/bin/rsync -a --delete "$STAGED/" "$APP/" && [ -x "$APP/Contents/MacOS/nocap" ]; then
+    rm -rf "$BACKUP" 2>/dev/null || true
+  else
+    echo "rsync swap failed; restoring backup..."
+    if [ -d "$BACKUP" ]; then
+      /usr/bin/rsync -a --delete "$BACKUP/" "$APP/" || true
+      rm -rf "$BACKUP" 2>/dev/null || true
+    fi
   fi
   /usr/bin/touch "$APP"
 fi
@@ -766,7 +847,7 @@ fi
 # 7. Launch fresh updated bundle via LaunchServices (-n guarantees a new instance)
 /usr/bin/open -n "$APP"
 sleep 1.2
-if ! /usr/bin/pgrep -x nocap >/dev/null 2>&1; then
+if ! /usr/bin/pgrep -u "$UID_NUM" -x nocap >/dev/null 2>&1; then
   /usr/bin/open "$APP"
 fi
 
@@ -775,11 +856,24 @@ rm -f "$0"
         app = app_escaped,
         staged = staged_escaped,
         cleanup = cleanup_escaped,
-        log = log_path.display(),
+        log = log_escaped,
     );
 
-    std::fs::write(&script_path, script)
-        .map_err(|e| format!("Failed to write relaunch script: {e}"))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o700);
+        }
+        let mut f = opts
+            .open(&script_path)
+            .map_err(|e| format!("Failed to create relaunch script: {e}"))?;
+        f.write_all(script.as_bytes())
+            .map_err(|e| format!("Failed to write relaunch script: {e}"))?;
+    }
 
     let mut cmd = std::process::Command::new("/usr/bin/nohup");
     cmd.args(["/bin/sh", &script_path.display().to_string()])

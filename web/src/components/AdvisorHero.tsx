@@ -208,7 +208,9 @@ export function AdvisorHero({
             )}
             {top.weekly_remaining !== null && (
               <>
-                <span style={{ color: 'var(--border-strong)' }}>·</span>
+                {top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (
+                  <span style={{ color: 'var(--border-strong)' }}>·</span>
+                )}
                 <span style={{ color: 'var(--ink-secondary)' }}>
                   {lang === 'ko' ? '주간' : 'Wk'} {Math.round(top.weekly_remaining)}%
                 </span>
@@ -257,7 +259,7 @@ export function AdvisorHero({
                     #{idx + 2}
                   </span>
                   <span
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                     style={{
                       backgroundColor: `${meta.dotColor}18`,
                       color: meta.dotColor,

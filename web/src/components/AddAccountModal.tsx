@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2, X } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
@@ -42,31 +42,62 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
   const [mBankedCount, setMBankedCount] = useState('0');
   const [mBankedExp, setMBankedExp] = useState('');
 
+  const onSuccessRef = useRef(onSuccess);
+  const onCloseRef = useRef(onClose);
+  onSuccessRef.current = onSuccess;
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    if (!session || session.status !== 'waiting' || session.workflow !== 'browser_callback') {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+
+  const sessionId = session?.id ?? null;
+  const sessionStatus = session?.status ?? null;
+  const sessionWorkflow = session?.workflow ?? null;
+
+  useEffect(() => {
+    if (!open || !sessionId || sessionStatus !== 'waiting' || sessionWorkflow !== 'browser_callback') {
       return;
     }
-    const timer = setInterval(async () => {
+    let cancelled = false;
+    let inFlight = false;
+    let closeTimer: number | null = null;
+    const timer = window.setInterval(async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
-        const latest = await api.pollOAuth(session.id);
+        const latest = await api.pollOAuth(sessionId);
+        if (cancelled) return;
         setSession(latest);
         if (latest.status === 'completed') {
-          clearInterval(timer);
-          onSuccess();
-          setTimeout(() => {
+          window.clearInterval(timer);
+          onSuccessRef.current();
+          closeTimer = window.setTimeout(() => {
+            if (cancelled) return;
             setSession(null);
-            onClose();
+            onCloseRef.current();
           }, 800);
         } else if (latest.status === 'failed') {
-          clearInterval(timer);
+          window.clearInterval(timer);
           setError(latest.error || (ko ? 'OAuth 로그인 실패' : 'OAuth sign-in failed'));
         }
       } catch {
         // ignore transient poll error
+      } finally {
+        inFlight = false;
       }
     }, 1500);
-    return () => clearInterval(timer);
-  }, [session, onSuccess, onClose, ko]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      if (closeTimer !== null) window.clearTimeout(closeTimer);
+    };
+  }, [open, sessionId, sessionStatus, sessionWorkflow, ko]);
 
   if (!open) return null;
 
@@ -117,7 +148,7 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
     setError(null);
     setInfo(null);
     try {
-      const res = await api.discoverLocal(includeKeychain);
+      const res = await api.discoverLocal(includeKeychain, lang);
       setInfo(
         ko
           ? `로컬 스캔 완료: 신규 ${res.added}건 추가, 기존 ${res.updated}건 업데이트됨`
@@ -137,11 +168,22 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
     setBusy(true);
     setError(null);
     try {
+      const safeIso = (raw: string): string | null => {
+        if (!raw.trim()) return null;
+        const d = new Date(raw);
+        return Number.isNaN(d.getTime()) ? null : d.toISOString();
+      };
+      const safeFloat = (raw: string, min = 0): number | null => {
+        if (!raw.trim()) return null;
+        const n = parseFloat(raw);
+        return Number.isFinite(n) ? Math.max(min, n) : null;
+      };
+      const parsedRenewalDay = mRenewalDay.trim() ? parseInt(mRenewalDay, 10) : NaN;
       const count = Math.max(0, Math.min(20, parseInt(mBankedCount || '0', 10) || 0));
       const banked: BankedResetCredit[] = Array.from({ length: count }).map((_, i) => ({
         id: `manual-br-${Date.now()}-${i}`,
         label: `Banked Reset #${i + 1}`,
-        expires_at: mBankedExp ? new Date(mBankedExp).toISOString() : null,
+        expires_at: safeIso(mBankedExp),
         source: 'manual',
       }));
 
@@ -152,16 +194,18 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
         plan: mPlan.trim() || undefined,
         native_app_note: mNativeNote.trim() || undefined,
         billing: {
-          renewal_day: mRenewalDay ? Math.max(1, Math.min(31, parseInt(mRenewalDay, 10))) : null,
+          renewal_day: Number.isFinite(parsedRenewalDay)
+            ? Math.max(1, Math.min(31, parsedRenewalDay))
+            : null,
           next_renewal_date: null,
-          monthly_cost: mCost ? parseFloat(mCost) : null,
+          monthly_cost: safeFloat(mCost, 0),
           currency: mCurrency,
           plan_name: mPlan.trim() || null,
           auto_renew: true,
         },
-        session_remaining: mSessionRem !== '' ? parseFloat(mSessionRem) : null,
-        weekly_remaining: mWeeklyRem !== '' ? parseFloat(mWeeklyRem) : null,
-        weekly_resets_at: mWeeklyReset ? new Date(mWeeklyReset).toISOString() : null,
+        session_remaining: safeFloat(mSessionRem, 0),
+        weekly_remaining: safeFloat(mWeeklyRem, 0),
+        weekly_resets_at: safeIso(mWeeklyReset),
         manual_banked_resets: banked,
       });
       onSuccess();
@@ -174,10 +218,16 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
       <div
-        className="w-full max-w-lg rounded-2xl border p-5 shadow-xl"
+        role="dialog"
+        aria-modal="true"
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-5 shadow-xl"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold">{ko ? '계정 추가' : 'Add Account'}</h2>
@@ -226,7 +276,11 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
         {error && (
           <div
             className="mt-3 rounded-lg border px-3 py-2 text-xs"
-            style={{ borderColor: '#fecaca', backgroundColor: 'rgba(220,38,38,0.06)', color: '#dc2626' }}
+            style={{
+              borderColor: 'var(--danger-border)',
+              backgroundColor: 'var(--danger-bg)',
+              color: 'var(--danger-ink)',
+            }}
           >
             {error}
           </div>
@@ -234,7 +288,11 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
         {info && (
           <div
             className="mt-3 rounded-lg border px-3 py-2 text-xs"
-            style={{ borderColor: '#bbf7d0', backgroundColor: 'rgba(22,163,74,0.08)', color: '#15803d' }}
+            style={{
+              borderColor: 'var(--border)',
+              backgroundColor: 'var(--ok-bg)',
+              color: 'var(--ok-ink)',
+            }}
           >
             {info}
           </div>
@@ -355,9 +413,30 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
                 style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
               >
                 {session.status === 'completed' ? (
-                  <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: '#16a34a' }}>
+                  <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--ok-ink)' }}>
                     <CheckCircle2 className="h-4 w-4" />
                     {ko ? '계정이 연결되었습니다.' : 'Account connected.'}
+                  </div>
+                ) : session.status === 'failed' ? (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium" style={{ color: 'var(--danger-ink)' }}>
+                      {session.error || (ko ? 'OAuth 로그인에 실패했습니다.' : 'OAuth sign-in failed.')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSession(null);
+                        setError(null);
+                      }}
+                      className="shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                      style={{
+                        borderColor: 'var(--border-strong)',
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--ink)',
+                      }}
+                    >
+                      {ko ? '다시 시도' : 'Try again'}
+                    </button>
                   </div>
                 ) : (
                   <>

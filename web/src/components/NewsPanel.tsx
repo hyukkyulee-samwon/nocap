@@ -120,18 +120,8 @@ export function NewsPanel({
               const pMeta = providerMeta(ur.provider);
               const localWhen = ur.target_at ? formatShortDate(ur.target_at, lang, true) : null;
               const countdown = ur.target_at ? formatCountdown(ur.target_at, lang) : null;
-              return (
-                <a
-                  key={ur.id}
-                  href={ur.url ?? '#'}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="block rounded-xl border px-3 py-2.5 transition hover:opacity-90"
-                  style={{
-                    backgroundColor: 'var(--danger-bg)',
-                    borderColor: 'var(--danger-border)',
-                  }}
-                >
+              const inner = (
+                <>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span
                       className="inline-flex items-center gap-1.5 text-[11px] font-bold"
@@ -166,7 +156,27 @@ export function NewsPanel({
                       ? '우선순위가 자동 상향되었습니다 — 리셋 시각 전에 남은 토큰을 지금 풀소진하세요!'
                       : 'Burn Priority boosted automatically — exhaust remaining quota before this free reset!'}
                   </p>
+                </>
+              );
+              const boxStyle = {
+                backgroundColor: 'var(--danger-bg)',
+                borderColor: 'var(--danger-border)',
+              };
+              return ur.url ? (
+                <a
+                  key={ur.id}
+                  href={ur.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block rounded-xl border px-3 py-2.5 transition hover:opacity-90"
+                  style={boxStyle}
+                >
+                  {inner}
                 </a>
+              ) : (
+                <div key={ur.id} className="block rounded-xl border px-3 py-2.5" style={boxStyle}>
+                  {inner}
+                </div>
               );
             })}
           </div>
@@ -184,7 +194,7 @@ export function NewsPanel({
                     {lang === 'ko' ? '24h 리셋' : 'Codex 24h'}
                   </span>
                   <span className="font-mono-num text-base font-bold">
-                    {fc.prob_24h ?? '—'}%
+                    {fc.prob_24h !== null ? `${fc.prob_24h}%` : '—'}
                   </span>
                 </div>
                 <div
@@ -210,7 +220,7 @@ export function NewsPanel({
                     {lang === 'ko' ? '48h 리셋' : 'Codex 48h'}
                   </span>
                   <span className="font-mono-num text-base font-bold">
-                    {fc.prob_48h ?? '—'}%
+                    {fc.prob_48h !== null ? `${fc.prob_48h}%` : '—'}
                   </span>
                 </div>
                 <div
@@ -314,13 +324,15 @@ export function NewsPanel({
           ) : (
             news.feed_items.slice(0, 8).map((item) => {
               const pm = item.provider ? providerMeta(item.provider) : null;
+              const Tag = item.url ? 'a' : 'div';
+              const linkProps = item.url
+                ? { href: item.url, target: '_blank', rel: 'noreferrer' }
+                : {};
               return (
-                <a
+                <Tag
                   key={item.id}
-                  href={item.url || '#'}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="block px-4 py-2.5 transition hover:opacity-80"
+                  {...linkProps}
+                  className={`block px-4 py-2.5 ${item.url ? 'transition hover:opacity-80' : ''}`}
                   style={{ borderColor: 'var(--border)' }}
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -343,7 +355,7 @@ export function NewsPanel({
                   >
                     {item.text}
                   </p>
-                </a>
+                </Tag>
               );
             })
           )}

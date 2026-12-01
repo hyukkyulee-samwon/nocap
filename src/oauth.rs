@@ -57,6 +57,7 @@ struct PendingOAuth {
     status: OAuthStatus,
     account_id: Option<String>,
     error: Option<String>,
+    created_at: chrono::DateTime<Utc>,
 }
 
 impl PendingOAuth {
@@ -97,6 +98,15 @@ impl OAuthManager {
         store: Arc<Store>,
         http: Client,
     ) -> Result<OAuthSessionView, String> {
+        // Prune expired/completed OAuth sessions older than 30 minutes
+        {
+            let cutoff = Utc::now() - chrono::Duration::minutes(30);
+            self.sessions
+                .write()
+                .await
+                .retain(|_, s| s.created_at > cutoff);
+        }
+
         let id = uuid::Uuid::new_v4().to_string();
         let state = random_b64(24);
         let verifier = random_b64(32);
@@ -132,6 +142,7 @@ impl OAuthManager {
                     status: OAuthStatus::Waiting,
                     account_id: None,
                     error: None,
+                    created_at: Utc::now(),
                 };
                 let view = session.view();
                 self.sessions.write().await.insert(id.clone(), session);
@@ -187,6 +198,7 @@ impl OAuthManager {
                     status: OAuthStatus::Waiting,
                     account_id: None,
                     error: None,
+                    created_at: Utc::now(),
                 };
                 let view = session.view();
                 self.sessions.write().await.insert(id, session);
@@ -220,6 +232,7 @@ impl OAuthManager {
                     status: OAuthStatus::Waiting,
                     account_id: None,
                     error: None,
+                    created_at: Utc::now(),
                 };
                 let view = session.view();
                 self.sessions.write().await.insert(id, session);
@@ -238,44 +251,68 @@ impl OAuthManager {
             .await
             .map_err(|e| format!("1455 포트 바인딩 실패 (수동 URL 붙여넣기를 이용하세요): {e}"))?;
 
-        let accept_res = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            listener.accept(),
-        )
-        .await
-        .map_err(|_| "로그인 대기 시간이 초과되었습니다 (5분)".to_owned())?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err("로그인 대기 시간이 초과되었습니다 (5분)".into());
+            }
+            let remaining = deadline - now;
+            let accept_res = tokio::time::timeout(remaining, listener.accept())
+                .await
+                .map_err(|_| "로그인 대기 시간이 초과되었습니다 (5분)".to_owned())?;
 
-        let (mut stream, _) = accept_res.map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_str.lines().next().unwrap_or("");
-        let target = first_line.split_whitespace().nth(1).unwrap_or("");
+            let (mut stream, _) = accept_res.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 4096];
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue, // Ignore speculative/empty browser preconnects
+            };
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or("");
+            let target = first_line.split_whitespace().nth(1).unwrap_or("");
 
-        let parsed = url::Url::parse(&format!("http://localhost:1455{target}"))
-            .map_err(|_| "잘못된 콜백 요청".to_owned())?;
+            // Ignore /favicon.ico or unrelated browser probes and keep listening for /auth/callback
+            if !target.starts_with("/auth/callback") {
+                let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(not_found.as_bytes()).await;
+                continue;
+            }
 
-        let pairs: HashMap<String, String> = parsed
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+            let parsed = url::Url::parse(&format!("http://localhost:1455{target}"))
+                .map_err(|_| "잘못된 콜백 요청".to_owned())?;
 
-        let Some(code) = pairs.get("code") else {
-            let err_html = callback_html(false, "인증 코드를 받지 못했습니다.");
-            let _ = stream.write_all(err_html.as_bytes()).await;
-            return Err("콜백에 code 파라미터가 없습니다".into());
-        };
+            let pairs: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
 
-        let result = self
-            .complete_codex_with_code(session_id, code, pairs.get("state").map(String::as_str), &store, &http)
-            .await;
+            let Some(code) = pairs.get("code") else {
+                let err_html = callback_http_response(false, "인증 코드를 받지 못했습니다.");
+                let _ = stream.write_all(err_html.as_bytes()).await;
+                return Err("콜백에 code 파라미터가 없습니다".into());
+            };
 
-        let html = match &result {
-            Ok(_) => callback_html(true, "OpenAI Codex 계정이 추가되었습니다! 이 탭을 닫고 nocap으로 돌아가세요."),
-            Err(e) => callback_html(false, &format!("계정 연결 실패: {e}")),
-        };
-        let _ = stream.write_all(html.as_bytes()).await;
-        result.map(|_| ())
+            let result = self
+                .complete_codex_with_code(
+                    session_id,
+                    code,
+                    pairs.get("state").map(String::as_str),
+                    &store,
+                    &http,
+                )
+                .await;
+
+            let html = match &result {
+                Ok(_) => callback_http_response(
+                    true,
+                    "OpenAI Codex 계정이 추가되었습니다! 이 탭을 닫고 nocap으로 돌아가세요.",
+                ),
+                Err(e) => callback_http_response(false, &format!("계정 연결 실패: {e}")),
+            };
+            let _ = stream.write_all(html.as_bytes()).await;
+            return result.map(|_| ());
+        }
     }
 
     pub async fn complete_codex_with_code(
@@ -294,10 +331,11 @@ impl OAuthManager {
             .cloned()
             .ok_or_else(|| "OAuth 세션을 찾을 수 없습니다".to_owned())?;
 
-        if let Some(st) = returned_state {
-            if st != pending.state {
-                return Err("OAuth state 불일치".into());
-            }
+        if !matches!(pending.status, OAuthStatus::Waiting) {
+            return Err("이미 처리된 OAuth 세션입니다".into());
+        }
+        if returned_state != Some(pending.state.as_str()) {
+            return Err("OAuth state 불일치 또는 누락".into());
         }
 
         #[derive(Deserialize)]
@@ -341,9 +379,9 @@ impl OAuthManager {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let label = pending
-            .label
-            .filter(|s| !s.trim().is_empty())
+        let explicit_label = pending.label.filter(|s| !s.trim().is_empty());
+        let label = explicit_label
+            .clone()
             .or_else(|| email.clone())
             .unwrap_or_else(|| "Codex 계정".to_owned());
 
@@ -375,8 +413,10 @@ impl OAuthManager {
             }),
         };
 
+        preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
         providers::sync_account(http, &mut account).await;
         let saved = store.upsert_account(account).await?;
+        let _ = store.dedup_codex_now().await;
 
         if let Some(s) = self.sessions.write().await.get_mut(session_id) {
             s.status = OAuthStatus::Completed;
@@ -392,15 +432,19 @@ impl OAuthManager {
         store: &Store,
         http: &Client,
     ) -> Result<AccountRecord, String> {
-        let session_id = {
+        let pending = {
             let guard = self.sessions.read().await;
             guard
                 .values()
-                .find(|s| s.provider == ProviderKind::Antigravity && s.state == state)
-                .map(|s| s.id.clone())
+                .find(|s| {
+                    s.provider == ProviderKind::Antigravity
+                        && s.state == state
+                        && matches!(s.status, OAuthStatus::Waiting)
+                })
+                .cloned()
                 .ok_or_else(|| "유효한 Antigravity OAuth 세션이 없습니다".to_owned())?
         };
-        let pending = self.sessions.read().await.get(&session_id).cloned().unwrap();
+        let session_id = pending.id.clone();
 
         #[derive(Deserialize)]
         struct GoogleTokens {
@@ -447,9 +491,9 @@ impl OAuthManager {
             .as_deref()
             .map(sanitize_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let label = pending
-            .label
-            .filter(|s| !s.trim().is_empty())
+        let explicit_label = pending.label.filter(|s| !s.trim().is_empty());
+        let label = explicit_label
+            .clone()
             .or_else(|| email.clone())
             .unwrap_or_else(|| "Antigravity 계정".to_owned());
 
@@ -481,6 +525,7 @@ impl OAuthManager {
             }),
         };
 
+        preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
         providers::sync_account(http, &mut account).await;
         let saved = store.upsert_account(account).await?;
 
@@ -581,9 +626,9 @@ impl OAuthManager {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
 
-                let label = pending
-                    .label
-                    .filter(|s| !s.trim().is_empty())
+                let explicit_label = pending.label.filter(|s| !s.trim().is_empty());
+                let label = explicit_label
+                    .clone()
                     .or_else(|| email.clone())
                     .unwrap_or_else(|| "Claude 계정".to_owned());
 
@@ -609,12 +654,15 @@ impl OAuthManager {
                         access_token: Some(access_token),
                         refresh_token,
                         id_token: None,
-                        external_account_id: Some(uuid),
+                        // Leave external_account_id None so claude::sync populates the real organization UUID
+                        // (not /account/uuid, which fails /api/organizations/<org_uuid>/reset_rate_limits)
+                        external_account_id: None,
                         expires_at: Some(Utc::now().timestamp() + expires_in),
                         project_id: None,
                     }),
                 };
 
+                preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
                 providers::sync_account(http, &mut account).await;
                 let saved = store.upsert_account(account).await?;
 
@@ -626,6 +674,28 @@ impl OAuthManager {
             }
             ProviderKind::Antigravity => Err("Antigravity는 브라우저 자동 콜백을 사용합니다".into()),
         }
+    }
+}
+
+async fn preserve_existing_user_fields(
+    account: &mut AccountRecord,
+    has_explicit_label: bool,
+    store: &Store,
+) {
+    let snap = store.snapshot().await;
+    if let Some(existing) = snap.accounts.iter().find(|a| a.id == account.id) {
+        if !has_explicit_label && !existing.label.trim().is_empty() {
+            account.label = existing.label.clone();
+        }
+        account.billing = existing.billing.clone();
+        account.manual_banked_resets = existing.manual_banked_resets.clone();
+        if !existing.task_tags.is_empty() {
+            account.task_tags = existing.task_tags.clone();
+        }
+        if existing.native_app_note.is_some() {
+            account.native_app_note = existing.native_app_note.clone();
+        }
+        account.enabled = existing.enabled;
     }
 }
 
@@ -641,20 +711,45 @@ fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
+pub fn escape_html_strict(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 pub fn callback_html(ok: bool, msg: &str) -> String {
     let color = if ok { "#10b981" } else { "#ef4444" };
     let title = if ok { "연결 완료" } else { "연결 실패" };
-    let body = format!(
+    let safe_msg = escape_html_strict(msg);
+    format!(
         r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>nocap OAuth</title>
 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1020;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}
 .card{{background:#131b31;border:1px solid #263253;border-radius:16px;padding:32px;max-width:440px;text-align:center}}
 h1{{color:{color};margin:0 0 12px;font-size:22px}}p{{color:#cbd5e1;line-height:1.5;font-size:14px}}
 a{{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:600}}</style></head>
-<body><div class="card"><h1>{title}</h1><p>{msg}</p><a href="http://127.0.0.1:4747">대시보드로 돌아가기</a></div></body></html>"#
-    );
+<body><div class="card"><h1>{title}</h1><p>{safe_msg}</p><a href="http://127.0.0.1:4747">대시보드로 돌아가기</a></div></body></html>"#
+    )
+}
+
+fn callback_http_response(ok: bool, msg: &str) -> String {
+    let body = callback_html(ok, msg);
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_html_escapes_xss_payloads() {
+        let html = callback_html(false, r#"<script>alert("xss")</script>&'test'"#);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&amp;&#39;test&#39;"));
+    }
 }

@@ -68,11 +68,13 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
         .ok()?;
 
     for (pid, csrf) in candidates {
-        let lsof = Command::new("/usr/sbin/lsof")
+        let Ok(lsof) = Command::new("/usr/sbin/lsof")
             .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid])
             .output()
             .await
-            .ok()?;
+        else {
+            continue;
+        };
         let lsof_text = String::from_utf8_lossy(&lsof.stdout);
         let mut ports: Vec<u16> = lsof_text
             .lines()
@@ -190,22 +192,20 @@ async fn probe_local_rpc(
 }
 
 pub async fn discover_keychain() -> Option<AccountRecord> {
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Command::new("/usr/bin/security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-            ])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = Command::new("/usr/bin/security");
+    cmd.args([
+        "find-generic-password",
+        "-s",
+        "gemini",
+        "-a",
+        "antigravity",
+        "-w",
+    ])
+    .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
@@ -548,9 +548,10 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
 
-            let window_seconds = if raw_id.contains("session") || raw_id.contains("5h") {
+            let raw_lower = raw_id.to_ascii_lowercase();
+            let window_seconds = if raw_lower.contains("session") || raw_lower.contains("5h") {
                 Some(5 * 3600)
-            } else if raw_id.contains("weekly") || raw_id.contains("7d") {
+            } else if raw_lower.contains("weekly") || raw_lower.contains("7d") {
                 Some(7 * 86400)
             } else {
                 None
@@ -628,15 +629,17 @@ pub async fn start_5h_window(
     account: &mut AccountRecord,
     window_id: Option<&str>,
 ) -> Result<String, String> {
-    // Ensure OAuth credentials exist (fallback to Keychain if local RPC account has none)
-    if account
-        .credentials
-        .as_ref()
-        .and_then(|c| c.access_token.as_ref())
-        .is_none()
-    {
+    // Fallback to macOS Keychain ONLY for LocalAuto RPC accounts with no credentials yet
+    // (never overwrite a multi-account OAuth account's refresh_token!)
+    if account.source == AccountSource::LocalAuto && account.credentials.is_none() {
         if let Some(kc) = discover_keychain().await {
-            account.credentials = kc.credentials;
+            let email_matches = match (account.email.as_deref(), kc.email.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => true,
+            };
+            if email_matches {
+                account.credentials = kc.credentials;
+            }
         }
     }
 

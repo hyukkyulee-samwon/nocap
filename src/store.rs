@@ -32,10 +32,28 @@ impl Store {
             }
         }
 
+        let mut load_failed = false;
         let mut data = if path.exists() {
             match std::fs::read_to_string(&path) {
-                Ok(raw) => serde_json::from_str::<PersistedStore>(&raw).unwrap_or_default(),
-                Err(_) => PersistedStore::default(),
+                Ok(raw) => match serde_json::from_str::<PersistedStore>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        tracing::error!("Failed to parse store.json: {e}; backing up corrupt file");
+                        let bak = path.with_extension(format!("json.corrupt.{}.bak", Utc::now().timestamp()));
+                        let _ = std::fs::copy(&path, &bak);
+                        load_failed = true;
+                        let mut def = PersistedStore::default();
+                        def.ledger_version = 2;
+                        def
+                    }
+                },
+                Err(e) => {
+                    tracing::error!("Failed to read store.json: {e}");
+                    load_failed = true;
+                    let mut def = PersistedStore::default();
+                    def.ledger_version = 2;
+                    def
+                }
             }
         } else {
             PersistedStore::default()
@@ -44,7 +62,7 @@ impl Store {
         // One-time v2 ledger hygiene migration: clear pre-v1.2.24 rollover-glitch spikes
         // and cleanly re-seed from current account weekly windows.
         let mut dirty = false;
-        if data.ledger_version < 2 {
+        if !load_failed && data.ledger_version < 2 {
             data.usage_ledger.clear();
             let now = Utc::now();
             let accounts_snapshot = data.accounts.clone();
@@ -57,22 +75,12 @@ impl Store {
 
         // Deduplicate Codex accounts that share the same ChatGPT workspace external_account_id
         // (e.g. an OAuth account later switched into ~/.codex/auth.json and re-discovered as codex-local-*)
-        if dedup_codex_accounts(&mut data) {
+        if !load_failed && dedup_codex_accounts(&mut data) {
             dirty = true;
         }
 
-        if dirty {
-            if let Ok(json) = serde_json::to_string_pretty(&data) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                    }
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
+        if dirty && !load_failed {
+            let _ = write_json_atomic_0600(&path, &data);
         }
 
         Self {
@@ -86,16 +94,7 @@ impl Store {
     }
 
     async fn persist_locked(path: &PathBuf, data: &PersistedStore) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        Ok(())
+        write_json_atomic_0600(path, data)
     }
 
     pub async fn snapshot(&self) -> PersistedStore {
@@ -112,6 +111,56 @@ impl Store {
         }
         Self::persist_locked(&self.path, &guard).await?;
         Ok(account)
+    }
+
+    /// Safely merges background/manual sync output into an existing account without overwriting
+    /// concurrent user edits (`label`, `billing`, `manual_banked_resets`, `task_tags`, `enabled`)
+    /// and without resurrecting an account deleted while sync was in flight.
+    pub async fn merge_sync_result(&self, synced: &AccountRecord) -> Result<Option<AccountRecord>, String> {
+        let mut guard = self.data.write().await;
+        let Some(idx) = guard.accounts.iter().position(|a| a.id == synced.id) else {
+            return Ok(None);
+        };
+        let merged = {
+            let existing = &mut guard.accounts[idx];
+            existing.windows = synced.windows.clone();
+            existing.api_banked_resets = synced.api_banked_resets.clone();
+            existing.extra_credits_balance = synced.extra_credits_balance;
+            existing.profile_stats = synced.profile_stats.clone();
+            existing.last_synced_at = synced.last_synced_at;
+            existing.last_error = synced.last_error.clone();
+            if synced.plan.is_some() {
+                existing.plan = synced.plan.clone();
+            }
+            if synced.email.is_some() {
+                existing.email = synced.email.clone();
+            }
+            if synced.credentials.is_some() {
+                existing.credentials = synced.credentials.clone();
+            }
+            // Upgrade auto-generated default placeholder labels to synced email/label if user never renamed it
+            let is_default_label = matches!(
+                existing.label.as_str(),
+                "Claude 로컬 계정" | "Claude Code 로컬 계정" | "Codex 로컬 계정" | "Antigravity 로컬 계정"
+            );
+            if is_default_label && synced.label != existing.label {
+                existing.label = synced.label.clone();
+            }
+            existing.clone()
+        };
+        record_account_usage_delta(&mut guard.usage_ledger, &merged, Utc::now());
+        Self::persist_locked(&self.path, &guard).await?;
+        Ok(Some(merged))
+    }
+
+    pub async fn dedup_codex_now(&self) -> Result<bool, String> {
+        let mut guard = self.data.write().await;
+        if dedup_codex_accounts(&mut guard) {
+            Self::persist_locked(&self.path, &guard).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn update_account<F>(&self, id: &str, f: F) -> Result<Option<AccountRecord>, String>
@@ -137,6 +186,7 @@ impl Store {
         guard.accounts.retain(|a| a.id != id);
         let removed = guard.accounts.len() < before;
         if removed {
+            guard.usage_ledger.remove(id);
             Self::persist_locked(&self.path, &guard).await?;
         }
         Ok(removed)
@@ -220,6 +270,37 @@ impl Store {
         Self::persist_locked(&self.path, &guard).await?;
         Ok(normalized)
     }
+}
+
+/// Writes `store.json` atomically using a unique temp file created directly with mode `0600`
+/// (eliminating both the `0644 -> 0600` TOCTOU window and concurrent daemon/CLI `.tmp` collisions).
+fn write_json_atomic_0600(path: &PathBuf, data: &PersistedStore) -> Result<(), String> {
+    use std::io::Write;
+    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    let unique_ext = format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp = path.with_extension(unique_ext);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(json.as_bytes()).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// Removes duplicate Codex accounts that share the same `external_account_id`

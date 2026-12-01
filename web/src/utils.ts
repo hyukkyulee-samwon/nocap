@@ -51,6 +51,7 @@ export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en
   if (Number.isNaN(diffMs)) return '—';
   if (diffMs <= 0) return lang === 'ko' ? '곧 리셋' : 'Resetting';
   const totalMins = Math.floor(diffMs / 60000);
+  if (totalMins < 1) return lang === 'ko' ? '1분 미만' : '<1m';
   const days = Math.floor(totalMins / 1440);
   const hours = Math.floor((totalMins % 1440) / 60);
   const mins = totalMins % 60;
@@ -112,12 +113,12 @@ export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 
 export function maskIdentity(text: string | null | undefined, privacy: boolean): string {
   if (!text) return '';
   if (!privacy) return text;
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  }
   if (text.includes('@')) {
     // Deterministic 100% anonymous placeholder — zero characters of real email or domain
-    let hash = 0;
-    for (let i = 0; i < text.length; i++) {
-      hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-    }
     const aliases = [
       'work@example.com',
       'personal@example.com',
@@ -127,13 +128,14 @@ export function maskIdentity(text: string | null | undefined, privacy: boolean):
     ];
     return aliases[hash % aliases.length];
   }
-  return text;
+  const labelAliases = ['Account #1', 'Account #2', 'Account #3', 'Account #4', 'Account #5'];
+  return labelAliases[hash % labelAliases.length];
 }
 
 export function formatTokens(tokens: number | null | undefined): string {
   if (tokens === null || tokens === undefined) return '—';
-  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
-  if (tokens >= 1_000_000) return `${Math.round(tokens / 1_000_000)}M`;
+  if (tokens >= 999_500_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
+  if (tokens >= 999_500) return `${Math.round(tokens / 1_000_000)}M`;
   if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
   return `${tokens}`;
 }

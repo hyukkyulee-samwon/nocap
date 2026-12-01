@@ -347,7 +347,7 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                             {privacy ? `project-${idx + 1}` : p.project}
                           </span>
                           <span
-                            className="shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium"
+                            className="shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium"
                             style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-muted)' }}
                           >
                             {p.provider === 'codex'
@@ -458,7 +458,7 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                                   ? 'API 종량제 정가 대비 절약 배수 (API 단가가 높을수록 크게 표시됩니다)'
                                   : 'API list value divided by subscription cost (higher for pricier API models)'
                               }
-                              className="rounded-full px-1.5 py-0.2 font-mono-num text-[10px] font-bold"
+                              className="rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-bold"
                               style={
                                 provPositive
                                   ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
@@ -475,7 +475,7 @@ export function AnalyticsPanel({ analytics, lang, privacy }: Props) {
                                   ? `구독료 $${Math.round(p.monthly_subscription_usd).toLocaleString()} ÷ ${p.sessions}세션 — API 단가와 무관한 실제 작업 1건당 원가`
                                   : `$${Math.round(p.monthly_subscription_usd).toLocaleString()} ÷ ${p.sessions} sessions — real cost per task independent of API list price`
                               }
-                              className="rounded-full border px-1.5 py-0.2 font-mono-num text-[10px] font-semibold"
+                              className="rounded-full border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold"
                               style={
                                 isBestCostPerSession
                                   ? {

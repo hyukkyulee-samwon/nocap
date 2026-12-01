@@ -315,14 +315,34 @@ export function AccountCard({
           ) : (
             account.windows.map((w) => {
               const pct = w.remaining_percent !== null ? Math.round(w.remaining_percent) : null;
+              const wl = w.label.toLowerCase();
               const is5hWin =
-                (w.window_seconds !== null && w.window_seconds <= 21600) ||
-                w.label.toLowerCase().includes('5h') ||
-                w.label.toLowerCase().includes('session');
+                ((w.window_seconds !== null && w.window_seconds <= 21600) ||
+                  wl.includes('5h') ||
+                  wl.includes('session')) &&
+                !wl.includes('spark') &&
+                !wl.includes('fable');
               const clockStopped = !w.resets_at || new Date(w.resets_at).getTime() <= Date.now();
+              const hasWeeklyRoom = !account.windows.some((ow) => {
+                const owl = ow.label.toLowerCase();
+                if (owl.includes('spark') || owl.includes('fable')) return false;
+                const isWk =
+                  (ow.window_seconds !== null && ow.window_seconds >= 86400) ||
+                  owl.includes('weekly') ||
+                  owl.includes('7d');
+                if (!isWk) return false;
+                if (account.provider === 'antigravity') {
+                  const targetIs3p = wl.includes('3p') || wl.includes('claude');
+                  const owIs3p = owl.includes('3p') || owl.includes('claude');
+                  if (targetIs3p !== owIs3p) return false;
+                }
+                return ow.remaining_percent !== null && ow.remaining_percent <= 1;
+              });
               const canStart5h =
                 is5hWin &&
                 clockStopped &&
+                hasWeeklyRoom &&
+                (account.has_credentials || account.provider === 'antigravity') &&
                 w.remaining_percent !== null &&
                 w.remaining_percent >= 99 &&
                 Boolean(onStart5hWindow);
@@ -333,10 +353,10 @@ export function AccountCard({
               return (
                 <div key={w.id} title={localResetTip}>
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                    <span className="min-w-0 truncate font-medium" style={{ color: 'var(--ink-secondary)' }}>
                       {w.label}
                     </span>
-                    <div className="flex items-center gap-2 font-mono-num">
+                    <div className="flex shrink-0 items-center gap-2 font-mono-num">
                       {canStart5h ? (
                         <button
                           type="button"
@@ -385,7 +405,7 @@ export function AccountCard({
                     <div
                       className="h-full rounded-full transition-all duration-300"
                       style={{
-                        width: `${pct ?? 0}%`,
+                        width: `${Math.max(0, Math.min(100, pct ?? 0))}%`,
                         backgroundColor: quotaFillColor(w.remaining_percent),
                       }}
                     />
@@ -532,7 +552,7 @@ export function AccountCard({
 
       {/* Minimal Footer */}
       <div
-        className="flex items-center justify-between gap-2 px-4 py-2.5 text-[11px] sm:px-5"
+        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[11px] sm:px-5"
         style={{
           borderTop: '1px solid var(--border)',
           color: 'var(--ink-muted)',
@@ -541,37 +561,48 @@ export function AccountCard({
         <div className="flex items-center gap-2 font-mono-num">
           {account.next_renewal_iso ? (
             <span>
-              {lang === 'ko' ? '재결제' : 'Renews'} {formatCalendarDate(account.next_renewal_iso, lang)}{' '}
-              <strong
-                style={{
-                  color: (account.renewal_days_left ?? 99) <= 5 ? 'var(--warn-ink)' : 'var(--ink)',
-                }}
-              >
-                D-{account.renewal_days_left}
-              </strong>
+              {lang === 'ko' ? '재결제' : 'Renews'} {formatCalendarDate(account.next_renewal_iso, lang)}
+              {account.renewal_days_left !== null && (
+                <>
+                  {' '}
+                  <strong
+                    style={{
+                      color: account.renewal_days_left <= 5 ? 'var(--warn-ink)' : 'var(--ink)',
+                    }}
+                  >
+                    {account.renewal_days_left <= 0 ? 'D-Day' : `D-${account.renewal_days_left}`}
+                  </strong>
+                </>
+              )}
             </span>
           ) : (
-            <button onClick={onEdit} className="hover:underline cursor-pointer">
+            <button type="button" onClick={onEdit} className="hover:underline cursor-pointer">
               {lang === 'ko' ? '재결제일 설정' : 'Set renewal'}
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-2 font-mono-num">
+        <div className="flex flex-wrap items-center gap-2 font-mono-num">
           {account.extra_credits_balance !== null && account.extra_credits_balance > 0 && (() => {
-            const weeklyAtZero = account.windows.some(
-              (w) =>
-                ((w.window_seconds !== null && w.window_seconds >= 86400) ||
-                  w.label.toLowerCase().includes('weekly')) &&
-                !w.label.toLowerCase().includes('fable') &&
-                w.remaining_percent !== null &&
-                w.remaining_percent <= 1,
-            );
+            const primaryAtZero = account.windows.some((w) => {
+              const wl = w.label.toLowerCase();
+              if (wl.includes('spark') || wl.includes('fable') || wl.includes('oauth')) return false;
+              const isPrimary =
+                (w.window_seconds !== null && w.window_seconds >= 18000) ||
+                wl.includes('weekly') ||
+                wl.includes('5h') ||
+                wl.includes('session');
+              return isPrimary && w.remaining_percent !== null && w.remaining_percent <= 1;
+            });
+            const isClaudeUsd = account.provider === 'claude';
+            const balanceLabel = isClaudeUsd
+              ? `$${account.extra_credits_balance.toFixed(2)}`
+              : `${Math.round(account.extra_credits_balance).toLocaleString()} cr`;
             return (
               <span
-                className={weeklyAtZero ? 'rounded-full border px-1.5 py-0.2 text-[10px] font-semibold' : undefined}
+                className={primaryAtZero ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-semibold' : undefined}
                 style={
-                  weeklyAtZero
+                  primaryAtZero
                     ? {
                         backgroundColor: 'var(--warn-bg)',
                         borderColor: 'var(--warn-border)',
@@ -580,16 +611,20 @@ export function AccountCard({
                     : { color: 'var(--ink-secondary)' }
                 }
                 title={
-                  weeklyAtZero
+                  primaryAtZero
                     ? lang === 'ko'
-                      ? '주간 한도 0% 도달 — 현재 Extra Credits가 차감되고 있습니다!'
-                      : 'Weekly quota at 0% — requests are currently drawing down Extra Credits!'
+                      ? isClaudeUsd
+                        ? '한도 0% 도달 — 현재 Claude Extra Usage(USD)가 차감되고 있습니다!'
+                        : '한도 0% 도달 — 현재 Extra Credits가 차감되고 있습니다!'
+                      : isClaudeUsd
+                        ? 'Quota at 0% — requests are currently drawing down Claude Extra Usage (USD)!'
+                        : 'Quota at 0% — requests are currently drawing down Extra Credits!'
                     : undefined
                 }
               >
-                {weeklyAtZero ? '💳 ' : ''}
-                {Math.round(account.extra_credits_balance).toLocaleString()} cr
-                {weeklyAtZero ? (lang === 'ko' ? ' 차감 중' : ' overage') : ''}
+                {primaryAtZero ? '💳 ' : ''}
+                {balanceLabel}
+                {primaryAtZero ? (lang === 'ko' ? ' 차감 중' : ' overage') : ''}
               </span>
             );
           })()}
@@ -601,7 +636,7 @@ export function AccountCard({
                 : ''}
             {(account.billing.monthly_cost !== null ||
               Boolean(account.billing.plan_name) ||
-              account.billing.custom_weekly_tokens !== null) && (
+              account.billing.custom_weekly_tokens != null) && (
               <button
                 type="button"
                 onClick={onEdit}
@@ -610,7 +645,7 @@ export function AccountCard({
                     ? '플랜/가격 수동 고정 중 (클릭해 자동 감지로 전환 가능)'
                     : 'Manual plan/price override active (click to switch back to Auto)'
                 }
-                className="rounded px-1 py-0.2 text-[9.5px] font-semibold cursor-pointer hover:opacity-80"
+                className="rounded px-1 py-0.5 text-[9.5px] font-semibold cursor-pointer hover:opacity-80"
                 style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
               >
                 {lang === 'ko' ? '수동' : 'Manual'}

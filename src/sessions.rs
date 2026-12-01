@@ -1487,8 +1487,18 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
     all
 }
 
+fn is_valid_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains("..") {
         return None;
     }
     match provider {
@@ -1510,19 +1520,37 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
         }
         ProviderKind::Antigravity => {
             let home = dirs::home_dir()?;
-            let path = home
-                .join(".gemini/antigravity/brain")
+            let brain_root = home.join(".gemini/antigravity/brain").canonicalize().ok()?;
+            let path = brain_root
                 .join(id)
                 .join(".system_generated/logs/transcript.jsonl");
-            let mtime = fs::metadata(&path).ok()?.modified().ok()?;
-            parse_antigravity_file(id, &path, mtime, true)
+            let canon = path.canonicalize().ok()?;
+            if !canon.starts_with(&brain_root) {
+                return None;
+            }
+            let mtime = fs::metadata(&canon).ok()?.modified().ok()?;
+            parse_antigravity_file(id, &canon, mtime, true)
         }
     }
 }
 
+const ALLOWED_GUI_AI_APPS: &[&str] = &["Codex", "ChatGPT", "Claude", "Antigravity", "Cursor"];
+
+fn is_allowed_gui_ai_app(app: &str) -> bool {
+    ALLOWED_GUI_AI_APPS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(app))
+}
+
 fn resolve_native_app_candidates(provider: ProviderKind, app_override: Option<&str>) -> Vec<String> {
     if let Some(ov) = app_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return vec![ov.to_owned()];
+        if let Some(&canonical) = ALLOWED_GUI_AI_APPS
+            .iter()
+            .find(|a| a.eq_ignore_ascii_case(ov))
+        {
+            return vec![canonical.to_owned()];
+        }
+        return Vec::new();
     }
     match provider {
         ProviderKind::Antigravity => vec!["Antigravity".into()],
@@ -1536,12 +1564,7 @@ fn build_session_deep_link(
     resume_id: Option<&str>,
     cwd: Option<&str>,
 ) -> Option<(String, String)> {
-    let rid = resume_id.map(str::trim).filter(|s| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })?;
+    let rid = resume_id.map(str::trim).filter(|s| is_valid_session_id(s))?;
 
     match provider {
         ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
@@ -1551,10 +1574,10 @@ fn build_session_deep_link(
             // - Archived or pure CLI session -> `claude://resume?session=<cli_uuid>` imports/unarchives & focuses it directly
             if let Some(meta) = load_claude_desktop_index().get(rid) {
                 if !meta.is_archived {
-                    return Some((
-                        format!("claude://code/continue?session={}", meta.desktop_session_id),
-                        "Claude".into(),
-                    ));
+                    let mut url = url::Url::parse("claude://code/continue").ok()?;
+                    url.query_pairs_mut()
+                        .append_pair("session", &meta.desktop_session_id);
+                    return Some((url.to_string(), "Claude".into()));
                 }
             }
             let mut url = url::Url::parse("claude://resume").ok()?;
@@ -1631,28 +1654,40 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             let mut auto_sent = false;
             let mut paste_hint = None;
 
-            // Safety guard: NEVER blindly auto-paste/send into Antigravity because Antigravity Desktop
-            // has no external conversation deep-link — pasting blindly would pollute whichever other chat is focused!
-            if copied_prompt && req.auto_paste && req.provider != ProviderKind::Antigravity {
-                let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
-                // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs)
-                let send_part = if req.auto_send {
-                    "\n  delay 0.22\n  key code 36"
-                } else {
-                    ""
-                };
-                let script = format!(
+            // Safety guard: NEVER auto-paste/send into Antigravity (no conversation deep-link)
+            // OR into any terminal emulator (only allowlisted GUI AI chat apps!).
+            if copied_prompt
+                && req.auto_paste
+                && req.provider != ProviderKind::Antigravity
+                && is_allowed_gui_ai_app(app)
+            {
+                // Pass app name via argv (`on run argv`) — never interpolate strings into AppleScript source!
+                // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs).
+                let script = if req.auto_send {
                     concat!(
-                        "tell application \"{}\" to activate\n",
-                        "delay 0.55\n",
-                        "tell application \"System Events\"\n",
-                        "  key code 9 using command down{}\n",
-                        "end tell"
-                    ),
-                    escaped_app, send_part
-                );
+                        "on run argv\n",
+                        "  tell application (item 1 of argv) to activate\n",
+                        "  delay 0.55\n",
+                        "  tell application \"System Events\"\n",
+                        "    key code 9 using command down\n",
+                        "    delay 0.22\n",
+                        "    key code 36\n",
+                        "  end tell\n",
+                        "end run"
+                    )
+                } else {
+                    concat!(
+                        "on run argv\n",
+                        "  tell application (item 1 of argv) to activate\n",
+                        "  delay 0.55\n",
+                        "  tell application \"System Events\"\n",
+                        "    key code 9 using command down\n",
+                        "  end tell\n",
+                        "end run"
+                    )
+                };
                 match Command::new("/usr/bin/osascript")
-                    .args(["-e", &script])
+                    .args(["-e", script, "--", app])
                     .output()
                     .await
                 {
@@ -1765,6 +1800,9 @@ async fn try_codex_queue_fallback(
     resume_id: &str,
     prompt: &str,
 ) -> Result<String, String> {
+    if !is_valid_session_id(resume_id) {
+        return Err("Invalid session ID".into());
+    }
     let mut qcmd = Command::new(bin);
     qcmd.env("PATH", path_env)
         .env("LANG", "en_US.UTF-8")
@@ -1774,7 +1812,11 @@ async fn try_codex_queue_fallback(
     if let Some(dir) = cwd.filter(|c| Path::new(c).is_dir()) {
         qcmd.current_dir(dir);
     }
-    qcmd.args(["queue", "--thread", resume_id, "--message", prompt]);
+    qcmd.args([
+        "queue",
+        &format!("--thread={resume_id}"),
+        &format!("--message={prompt}"),
+    ]);
     let out = qcmd
         .output()
         .await
@@ -1818,7 +1860,10 @@ pub async fn send_prompt_to_session(
         };
         if let (Some(bin), Some(resume_id)) = (
             find_cli_binary(bin_name),
-            req.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            req.resume_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_session_id(s)),
         ) {
             let tracker_key = format!("{prov_key}:{}", req.session_id);
             let resume_owned = resume_id.to_owned();
@@ -1889,12 +1934,18 @@ pub async fn send_prompt_to_session(
                         "exec",
                         "resume",
                         "--skip-git-repo-check",
+                        "--",
                         &resume_owned,
                         &prompt,
                     ]);
                 }
                 ProviderKind::Claude => {
-                    cmd.args(["--resume", &resume_owned, "-p", &prompt]);
+                    cmd.args([
+                        &format!("--resume={resume_owned}"),
+                        "-p",
+                        "--",
+                        &prompt,
+                    ]);
                 }
                 ProviderKind::Antigravity => unreachable!(),
             }
@@ -2220,10 +2271,10 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
 
         match provider {
             ProviderKind::Codex => {
-                cmd.args(["exec", "--skip-git-repo-check", &prompt]);
+                cmd.args(["exec", "--skip-git-repo-check", "--", &prompt]);
             }
             ProviderKind::Claude => {
-                cmd.args(["-p", &prompt]);
+                cmd.args(["-p", "--", &prompt]);
             }
             ProviderKind::Antigravity => unreachable!(),
         }
