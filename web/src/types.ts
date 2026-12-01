@@ -50,6 +50,8 @@ export interface NotificationSettings {
   banked_expiry_24h: boolean;
   renewal_d3: boolean;
   codex_reset_signal: boolean;
+  priority_change: boolean;
+  service_outage: boolean;
   session_recovery: boolean;
   reset_countdown_enabled: boolean;
   reset_countdown_minutes: number[];

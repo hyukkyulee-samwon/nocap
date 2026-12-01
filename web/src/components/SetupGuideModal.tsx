@@ -391,6 +391,8 @@ export function SetupGuideModal({
     banked_expiry_24h: notifications?.banked_expiry_24h ?? true,
     renewal_d3: notifications?.renewal_d3 ?? true,
     codex_reset_signal: notifications?.codex_reset_signal ?? true,
+    priority_change: notifications?.priority_change ?? true,
+    service_outage: notifications?.service_outage ?? true,
     session_recovery: notifications?.session_recovery ?? true,
     reset_countdown_enabled: notifications?.reset_countdown_enabled ?? true,
     reset_countdown_minutes: notifications?.reset_countdown_minutes ?? DEFAULT_COUNTDOWN_MINUTES,
@@ -1165,8 +1167,8 @@ export function SetupGuideModal({
                       </div>
                       <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
                         {ko
-                          ? '만료 임박 리셋권, 재결제 일정, 5시간 한도 복구를 배너로 알려드립니다.'
-                          : 'Receive native macOS alerts for expiring resets, renewals, and recoveries.'}
+                          ? '공식 글로벌 리셋 예고, 소진 1순위 변경, 서비스 장애, 리셋권 만료·지급을 배너로 즉시 알려드립니다.'
+                          : 'Receive native macOS alerts for global resets, #1 priority changes, outages, and expiring resets.'}
                       </p>
                     </div>
                   </div>
@@ -1186,20 +1188,78 @@ export function SetupGuideModal({
                 style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
               >
                 <div className="text-xs font-bold">
-                  {ko ? '세부 알림 항목' : 'Alert Rules'}
+                  {ko ? '중요 변경 · 리셋 알림 항목' : 'Important Changes & Alert Rules'}
                 </div>
 
                 <ToggleRow
-                  title={ko ? 'Banked Reset 24시간 내 만료 임박' : 'Banked Reset expiring within 24h'}
+                  title={
+                    ko
+                      ? '🚨 공식 글로벌 리셋 예고 · 2시간 전 리마인더'
+                      : '🚨 Official Global Reset announcements (+2h reminder)'
+                  }
                   description={
                     ko
-                      ? '보유한 리셋권이 24시간 안에 소멸되기 전에 알림을 보냅니다.'
-                      : 'Alerts before any banked reset credit expires within 24 hours.'
+                      ? 'Codex(@thsottiaux)·Antigravity(@_mohansolo)·Claude(@ClaudeDevs) 공식 리셋 예고 감지 즉시 로컬 시간과 함께 알리고, 2시간 전 한 번 더 알려드립니다.'
+                      : 'Alerts immediately in your local timezone when Codex, Antigravity, or Claude announces a global reset, plus a 2h final reminder.'
                   }
-                  checked={notifState.banked_expiry_24h}
+                  checked={notifState.codex_reset_signal}
                   disabled={savingNotif || !notifState.enabled}
-                  onChange={() => handleNotifFieldToggle('banked_expiry_24h')}
+                  onChange={() => handleNotifFieldToggle('codex_reset_signal')}
                 />
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
+                        ? '🔥 소진 우선순위 1순위 변경 알림'
+                        : '🔥 #1 Burn Priority shift alert'
+                    }
+                    description={
+                      ko
+                        ? '글로벌 리셋 예고·임박한 만료·5h 병목 등으로 지금 최우선으로 소진할 #1 계정이 바뀌면 바로 알려드립니다.'
+                        : 'Notifies you when the #1 account to burn first switches due to a reset announcement, expiry cliff, or bottleneck.'
+                    }
+                    checked={notifState.priority_change}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('priority_change')}
+                  />
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
+                        ? '⚠️ AI 서비스 장애 · 복구 알림'
+                        : '⚠️ AI service outage & recovery alerts'
+                    }
+                    description={
+                      ko
+                        ? 'OpenAI · Claude · Google Gemini 서버에 장애가 발생하거나 정상 복구되면 즉시 알려드립니다.'
+                        : 'Notifies you immediately when OpenAI, Claude, or Google Gemini degrades or recovers.'
+                    }
+                    checked={notifState.service_outage}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('service_outage')}
+                  />
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
+                        ? '🎁 리셋권(Banked Reset) 만료 임박 · 신규 지급'
+                        : '🎁 Banked Reset expiring (<24h) & new grants'
+                    }
+                    description={
+                      ko
+                        ? '새 리셋권이 지급되거나 보유한 리셋권이 24시간 안에 소멸되기 전에 알림을 보냅니다.'
+                        : 'Alerts when a new Banked Reset credit is granted or before one expires within 24 hours.'
+                    }
+                    checked={notifState.banked_expiry_24h}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('banked_expiry_24h')}
+                  />
+                </div>
 
                 <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
                   <ToggleRow
@@ -1301,20 +1361,6 @@ export function SetupGuideModal({
                     checked={notifState.session_recovery}
                     disabled={savingNotif || !notifState.enabled}
                     onChange={() => handleNotifFieldToggle('session_recovery')}
-                  />
-                </div>
-
-                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
-                  <ToggleRow
-                    title={ko ? 'Codex 리셋 웨이브 시그널' : 'Codex reset wave signal'}
-                    description={
-                      ko
-                        ? '공식/커뮤니티 리셋 피드에서 Codex 리셋 신호가 감지되면 알려줍니다.'
-                        : 'Alerts when reset radar detects an incoming Codex reset wave.'
-                    }
-                    checked={notifState.codex_reset_signal}
-                    disabled={savingNotif || !notifState.enabled}
-                    onChange={() => handleNotifFieldToggle('codex_reset_signal')}
                   />
                 </div>
               </div>

@@ -7,7 +7,6 @@ import {
   formatRelativeTime,
   formatShortDate,
   formatUserFriendlyError,
-  getLocalTimeZoneShort,
   providerMeta,
 } from '../utils';
 
@@ -59,7 +58,6 @@ export function NewsPanel({
   const [expiresAt, setExpiresAt] = useState('');
 
   const fc = news.codex_forecast;
-  const localTz = getLocalTimeZoneShort();
   const activeUpcomingResets = (news.upcoming_resets ?? []).filter((ur) => {
     const until = ur.end_at ?? ur.target_at;
     return !until || new Date(until).getTime() > Date.now();
@@ -156,11 +154,11 @@ export function NewsPanel({
                         }}
                       >
                         {countdown ? `${countdown} · ` : ''}
-                        {localWhen} ({localTz})
+                        {localWhen}
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] font-medium" style={{ color: 'var(--ink)' }}>
+                  <p className="mt-1 break-words text-[11px] font-medium" style={{ color: 'var(--ink)' }}>
                     {ur.author}: “{ur.summary}”
                   </p>
                   <p className="mt-0.5 text-[10px]" style={{ color: 'var(--ink-secondary)' }}>

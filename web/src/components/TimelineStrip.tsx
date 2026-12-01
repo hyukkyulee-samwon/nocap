@@ -80,12 +80,16 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
                 ? formatCalendarDate(ev.at, lang)
                 : formatShortDate(ev.at, lang, true);
 
+            const rightText = ev.detail.split('·').pop()?.trim() || ev.detail;
+
             return (
               <button
                 key={ev.id}
                 type="button"
                 onClick={() => ev.account_id && onSelectAccount(ev.account_id)}
-                className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:opacity-85 cursor-pointer"
+                className={`flex w-full items-center gap-3 overflow-hidden px-4 py-2.5 text-left transition ${
+                  ev.account_id ? 'hover:opacity-85 cursor-pointer' : 'cursor-default'
+                }`}
                 style={{
                   borderColor: 'var(--border)',
                   backgroundColor: ev.urgent ? 'var(--danger-bg)' : 'transparent',
@@ -103,7 +107,7 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
                 </span>
 
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
                     {pMeta && (
                       <span
                         className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold leading-none"
@@ -121,22 +125,26 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
                     )}
                     <span className="truncate">{maskIdentity(ev.account_label, privacy)}</span>
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
-                    <span className="font-medium" style={{ color: km.color }}>
+                  <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px]">
+                    <span className="truncate font-medium" style={{ color: km.color }} title={ev.title}>
                       {ev.title}
                     </span>
-                    <span style={{ color: 'var(--border-strong)' }}>·</span>
-                    <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
+                    <span className="shrink-0" style={{ color: 'var(--border-strong)' }}>·</span>
+                    <span
+                      className="shrink-0 whitespace-nowrap font-mono-num"
+                      style={{ color: 'var(--ink-muted)' }}
+                    >
                       {timeText}
                     </span>
                   </div>
                 </div>
 
                 <div
-                  className="shrink-0 text-right font-mono-num text-[11px] font-medium"
+                  className="max-w-[110px] shrink-0 truncate text-right font-mono-num text-[11px] font-medium sm:max-w-[140px]"
                   style={{ color: 'var(--ink-secondary)' }}
+                  title={ev.detail}
                 >
-                  {ev.detail.split('·').pop()?.trim() || ev.detail}
+                  {rightText}
                 </div>
               </button>
             );
