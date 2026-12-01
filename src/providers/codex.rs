@@ -141,6 +141,98 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     Ok(())
 }
 
+/// Finds a runnable `codex` CLI binary even when invoked from a GUI macOS `.app` bundle
+/// with a minimal `PATH`. Prefers the native daemon release binary (zero Node/Bun overhead).
+fn find_codex_binary() -> Option<std::path::PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        // 1. Native managed-daemon release binary (fastest, zero wrapper/PATH issues)
+        let releases_dir = home.join(".codex/packages/app-server-daemon/releases");
+        if let Ok(entries) = std::fs::read_dir(&releases_dir) {
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin/codex"))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(newest) = candidates.pop() {
+                return Some(newest);
+            }
+        }
+
+        // 2. Standard user-installed CLI paths
+        for rel in [".bun/bin/codex", ".local/bin/codex", ".cargo/bin/codex"] {
+            let p = home.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    // 3. System / Homebrew / bundled desktop paths
+    for abs in [
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    ] {
+        let p = std::path::PathBuf::from(abs);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    None
+}
+
+/// Restarts Codex CLI's local background `app-server` managed daemon if one is running.
+///
+/// Modern Codex CLI (0.172+) connects to a persistent `codex app-server --managed-daemon`
+/// that explicitly skips hot-reloading `~/.codex/auth.json` when `account_id` changes
+/// ("Skipping auth reload due to account id mismatch"). Restarting the daemon forces it
+/// to pick up the newly switched account immediately for new CLI sessions.
+pub async fn restart_local_daemon() -> Result<bool, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(false);
+    };
+    let pid_file = home.join(".codex/app-server-daemon/daemon.pid");
+    let sock_file = home.join(".codex/app-server-control/app-server-control.sock");
+    if !pid_file.exists() && !sock_file.exists() {
+        return Ok(false);
+    }
+
+    let bin = find_codex_binary()
+        .ok_or_else(|| "codex CLI 바이너리를 찾을 수 없어 백그라운드 서버를 자동 재시작하지 못했습니다".to_owned())?;
+
+    let enriched_path = format!(
+        "{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin",
+        home.display(),
+        home.display()
+    );
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["app-server", "daemon", "restart"])
+        .env("PATH", enriched_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| "Codex 백그라운드 서버 재시작 시간 초과 (12s)".to_owned())?
+        .map_err(|e| format!("Codex 백그라운드 서버 재시작 실행 실패: {e}"))?;
+
+    if output.status.success() {
+        Ok(true)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().last().unwrap_or("unknown error").trim();
+        Err(format!("Codex daemon restart 실패: {msg}"))
+    }
+}
+
+/// Extracts JWT `exp` claim (Unix timestamp seconds) if present.
+fn jwt_exp(jwt: &str) -> Option<i64> {
+    decode_jwt_claims(jwt)?.get("exp")?.as_i64()
+}
+
 /// Redeems a single available Codex Banked Reset credit via OpenAI's official consume endpoint.
 pub async fn consume_reset_credit(
     client: &Client,
@@ -290,29 +382,49 @@ pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
 }
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
-    // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
+    // For LocalAuto, if ~/.codex/auth.json currently belongs to this account, pull fresh tokens
+    // while keeping full refresh_token & id_token so switching away and back always works.
+    let mut is_active_in_local_file = false;
     if account.source == AccountSource::LocalAuto {
-        if let Some(fresh) = discover_local() {
-            if fresh.credentials.as_ref().and_then(|c| c.external_account_id.as_ref())
+        if let Some(live) = read_local_auth_credentials() {
+            if live.external_account_id.as_deref()
                 == account
                     .credentials
                     .as_ref()
-                    .and_then(|c| c.external_account_id.as_ref())
+                    .and_then(|c| c.external_account_id.as_deref())
             {
-                account.credentials = fresh.credentials;
+                is_active_in_local_file = true;
+                let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
+                if live.access_token.is_some() {
+                    merged.access_token = live.access_token;
+                }
+                if live.refresh_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                    merged.refresh_token = live.refresh_token;
+                }
+                if live.id_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                    merged.id_token = live.id_token;
+                }
+                account.credentials = Some(merged);
             }
         }
     }
 
-    // Refresh OAuth-owned token if expired or expiring within 2 minutes
-    if account.source == AccountSource::OAuth {
-        let needs_refresh = account
+    // Refresh token if expiring within 2 minutes (for OAuth accounts OR inactive LocalAuto accounts
+    // that have a preserved refresh_token after the user switched ~/.codex/auth.json away).
+    let can_self_refresh = (account.source == AccountSource::OAuth || !is_active_in_local_file)
+        && account
             .credentials
             .as_ref()
-            .and_then(|c| c.expires_at)
-            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
-        if needs_refresh {
-            refresh_oauth_token(client, account).await?;
+            .and_then(|c| c.refresh_token.as_deref())
+            .is_some_and(|s| !s.is_empty());
+
+    if can_self_refresh {
+        let exp = account.credentials.as_ref().and_then(|c| {
+            c.expires_at
+                .or_else(|| c.access_token.as_deref().and_then(jwt_exp))
+        });
+        if exp.is_some_and(|e| e <= Utc::now().timestamp() + 120) {
+            let _ = refresh_oauth_token(client, account).await;
         }
     }
 
@@ -340,7 +452,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
 
     let usage_val = match usage_res {
         Ok(v) => v,
-        Err(e) if e.contains("401") && account.source == AccountSource::OAuth => {
+        Err(e) if e.contains("401") && can_self_refresh => {
             refresh_oauth_token(client, account).await?;
             let creds = account.credentials.as_ref().unwrap();
             let at = creds.access_token.as_ref().unwrap();
