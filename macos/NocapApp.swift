@@ -1123,6 +1123,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         DispatchQueue.main.async { [weak self] in
             if response.actionIdentifier == "OPEN_UPDATE" || action == "open_update" {
                 self?.openSettingsInWindow(tab: "general", checkUpdate: true)
+            } else if action == "open_sessions" {
+                self?.openDashboardWindow()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self?.webView?.evaluateJavaScript("window.__nocapOpenView?.('sessions')", completionHandler: nil)
+                }
             } else {
                 self?.openDashboardWindow()
             }

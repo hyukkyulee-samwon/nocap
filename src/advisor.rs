@@ -1437,6 +1437,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         promo_events: store.promo_events.clone(),
         notifications: store.notifications.clone(),
         auto_start_5h: store.auto_start_5h.clone(),
+        auto_failover_codex: store.auto_failover_codex,
         menu_bar_mode: if store.menu_bar_mode.is_empty() {
             "overall".into()
         } else {

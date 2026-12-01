@@ -162,6 +162,56 @@ impl Default for AutoStart5hSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: Option<String>,
+    #[serde(default)]
+    pub bot_username: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub chat_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub notify_alerts: bool,
+    #[serde(default = "default_true")]
+    pub notify_sessions: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_commands: bool,
+}
+
+impl Default for TelegramSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: None,
+            bot_username: None,
+            chat_id: None,
+            chat_label: None,
+            notify_alerts: true,
+            notify_sessions: true,
+            allow_remote_commands: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicTelegramStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    pub pairing: bool,
+    pub bot_username: Option<String>,
+    pub deep_link: Option<String>,
+    pub chat_label: Option<String>,
+    pub chat_id_masked: Option<String>,
+    pub notify_alerts: bool,
+    pub notify_sessions: bool,
+    pub allow_remote_commands: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -179,6 +229,9 @@ pub struct NotificationSettings {
     pub service_outage: bool,
     #[serde(default = "default_true")]
     pub session_recovery: bool,
+    /// Alert when an active AI coding session (Claude/Codex/Antigravity) finishes working
+    #[serde(default = "default_true")]
+    pub session_done: bool,
     /// Waiting-mode countdown when a quota window is depleted (<= 5%): 60m/30m/15m/5m/1m/done
     #[serde(default = "default_true")]
     pub reset_countdown_enabled: bool,
@@ -200,6 +253,7 @@ impl Default for NotificationSettings {
             priority_change: true,
             service_outage: true,
             session_recovery: true,
+            session_done: true,
             reset_countdown_enabled: true,
             reset_countdown_minutes: default_reset_countdown_minutes(),
             unused_quota_warning: true,
@@ -457,6 +511,7 @@ pub struct DashboardResponse {
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
     pub auto_start_5h: AutoStart5hSettings,
+    pub auto_failover_codex: bool,
     pub menu_bar_mode: String,
     pub sync_interval_mins: u32,
     pub service_status: Vec<ServiceStatusItem>,
@@ -493,6 +548,10 @@ pub struct PersistedStore {
     pub notifications: NotificationSettings,
     #[serde(default)]
     pub auto_start_5h: AutoStart5hSettings,
+    #[serde(default = "default_true")]
+    pub auto_failover_codex: bool,
+    #[serde(default)]
+    pub telegram: TelegramSettings,
     #[serde(default = "default_menu_bar_mode")]
     pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")]

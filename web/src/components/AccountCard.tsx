@@ -558,11 +558,41 @@ export function AccountCard({
         </div>
 
         <div className="flex items-center gap-2 font-mono-num">
-          {account.extra_credits_balance !== null && account.extra_credits_balance > 0 && (
-            <span style={{ color: 'var(--ink-secondary)' }}>
-              {Math.round(account.extra_credits_balance).toLocaleString()} cr
-            </span>
-          )}
+          {account.extra_credits_balance !== null && account.extra_credits_balance > 0 && (() => {
+            const weeklyAtZero = account.windows.some(
+              (w) =>
+                ((w.window_seconds !== null && w.window_seconds >= 86400) ||
+                  w.label.toLowerCase().includes('weekly')) &&
+                !w.label.toLowerCase().includes('fable') &&
+                w.remaining_percent !== null &&
+                w.remaining_percent <= 1,
+            );
+            return (
+              <span
+                className={weeklyAtZero ? 'rounded-full border px-1.5 py-0.2 text-[10px] font-semibold' : undefined}
+                style={
+                  weeklyAtZero
+                    ? {
+                        backgroundColor: 'var(--warn-bg)',
+                        borderColor: 'var(--warn-border)',
+                        color: 'var(--warn-ink)',
+                      }
+                    : { color: 'var(--ink-secondary)' }
+                }
+                title={
+                  weeklyAtZero
+                    ? lang === 'ko'
+                      ? '주간 한도 0% 도달 — 현재 Extra Credits가 차감되고 있습니다!'
+                      : 'Weekly quota at 0% — requests are currently drawing down Extra Credits!'
+                    : undefined
+                }
+              >
+                {weeklyAtZero ? '💳 ' : ''}
+                {Math.round(account.extra_credits_balance).toLocaleString()} cr
+                {weeklyAtZero ? (lang === 'ko' ? ' 차감 중' : ' overage') : ''}
+              </span>
+            );
+          })()}
           <span className="inline-flex items-center gap-1">
             {account.billing.monthly_cost !== null
               ? `${formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo`

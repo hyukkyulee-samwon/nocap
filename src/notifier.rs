@@ -39,6 +39,8 @@ pub fn enqueue_notification(title: &str, body: &str, action: &str) {
             action: action.to_owned(),
         });
     }
+    // Mirror alert to paired Telegram bot if configured (non-blocking)
+    crate::telegram::forward_notification(title, body, action);
 }
 
 pub fn drain_pending_notifications() -> Vec<PendingNotification> {

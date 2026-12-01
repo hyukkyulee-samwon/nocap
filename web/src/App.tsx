@@ -18,6 +18,7 @@ import { SetupGuideModal, type SettingsTab } from './components/SetupGuideModal'
 declare global {
   interface Window {
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
+    __nocapOpenView?: (view: 'quotas' | 'sessions') => void;
     webkit?: {
       messageHandlers?: {
         nocapSync?: { postMessage: (msg: string) => void };
@@ -182,6 +183,9 @@ export default function App() {
     window.__nocapOpenSettings = (tab?: SettingsTab, checkUpdate?: boolean) => {
       openSettings(tab ?? 'general', Boolean(checkUpdate));
     };
+    window.__nocapOpenView = (v: 'quotas' | 'sessions') => {
+      setView(v);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -191,6 +195,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => {
       delete window.__nocapOpenSettings;
+      delete window.__nocapOpenView;
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [openSettings]);
@@ -321,6 +326,26 @@ export default function App() {
       );
     } catch {
       showToast(lang === 'ko' ? '설정 저장 실패' : 'Failed to save sync interval');
+    }
+  };
+
+  const handleToggleAutoFailoverCodex = async (enabled: boolean) => {
+    try {
+      const res = await api.setAutoFailoverCodex(enabled);
+      setData((prev) =>
+        prev ? { ...prev, auto_failover_codex: res.auto_failover_codex } : prev,
+      );
+      showToast(
+        lang === 'ko'
+          ? res.auto_failover_codex
+            ? 'Codex 0% 자동 페일오버가 켜졌습니다.'
+            : 'Codex 0% 자동 페일오버가 꺼졌습니다.'
+          : res.auto_failover_codex
+            ? 'Codex 0% auto-failover enabled.'
+            : 'Codex 0% auto-failover disabled.',
+      );
+    } catch {
+      showToast(lang === 'ko' ? '설정 저장 실패' : 'Failed to save auto-failover setting');
     }
   };
 
@@ -940,6 +965,7 @@ export default function App() {
         serviceStatus={data?.service_status ?? []}
         notifications={data?.notifications ?? null}
         autoStart5h={data?.auto_start_5h ?? null}
+        autoFailoverCodex={data?.auto_failover_codex ?? true}
         updateStatus={updateStatus}
         onUpdateStatusChange={setUpdateStatus}
         onChangeLang={setLang}
@@ -949,6 +975,7 @@ export default function App() {
         onChangeSyncInterval={handleChangeSyncInterval}
         onUpdateNotifications={handleUpdateNotifications}
         onUpdateAutoStart5h={handleUpdateAutoStart5h}
+        onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex}
         onClose={() => {
           localStorage.setItem('nocap-onboarding-done', '1');
           setSetupOpen(false);

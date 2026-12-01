@@ -3,6 +3,7 @@ import {
   ArrowUpCircle,
   Bell,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -12,17 +13,28 @@ import {
   Play,
   Power,
   RefreshCw,
+  Send,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
   Terminal,
+  Trash2,
   UserPlus,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { AutoStart5hSettings, MenuBarMode, NotificationSettings, ServiceStatusItem, SetupStatus, UpdateStatus } from '../types';
+import type {
+  AutoStart5hSettings,
+  MenuBarMode,
+  NotificationSettings,
+  ServiceStatusItem,
+  SetupStatus,
+  TelegramStatus,
+  UpdateStatus,
+} from '../types';
 import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
 import { LogoMark } from './Logo';
 
@@ -40,6 +52,7 @@ interface Props {
   serviceStatus: ServiceStatusItem[];
   notifications: NotificationSettings | null;
   autoStart5h: AutoStart5hSettings | null;
+  autoFailoverCodex: boolean;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
   onChangeLang: (lang: Lang) => void;
@@ -49,6 +62,7 @@ interface Props {
   onChangeSyncInterval: (mins: number) => Promise<void>;
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
+  onToggleAutoFailoverCodex: (enabled: boolean) => Promise<void>;
   onClose: () => void;
   onDiscover: () => Promise<void>;
   onOpenAddAccount: () => void;
@@ -68,6 +82,7 @@ export function SetupGuideModal({
   serviceStatus,
   notifications,
   autoStart5h,
+  autoFailoverCodex,
   updateStatus,
   onUpdateStatusChange,
   onChangeLang,
@@ -77,6 +92,7 @@ export function SetupGuideModal({
   onChangeSyncInterval,
   onUpdateNotifications,
   onUpdateAutoStart5h,
+  onToggleAutoFailoverCodex,
   onClose,
   onDiscover,
   onOpenAddAccount,
@@ -96,6 +112,11 @@ export function SetupGuideModal({
   const preUpdateCommitRef = useRef<string | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
   const [savingAuto5h, setSavingAuto5h] = useState(false);
+  const [savingFailover, setSavingFailover] = useState(false);
+  const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
+  const [tgTokenInput, setTgTokenInput] = useState('');
+  const [tgBusy, setTgBusy] = useState(false);
+  const [tgError, setTgError] = useState<string | null>(null);
   const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
   const [checkingServiceStatus, setCheckingServiceStatus] = useState(false);
   const serviceStatusInFlightRef = useRef(false);
@@ -191,12 +212,16 @@ export function SetupGuideModal({
   const hasUpdateStatusRef = useRef(Boolean(updateStatus));
   hasUpdateStatusRef.current = Boolean(updateStatus);
 
-  // Fetch setup status + live AI service status ONCE when the modal opens
+  // Fetch setup status + live AI service status + Telegram status ONCE when modal opens
   // (never re-trigger on parent re-renders from inline callbacks like onClose!)
   useEffect(() => {
     if (!open) return;
     checkStatusRef.current();
     refreshServiceStatus();
+    api
+      .getTelegramStatus()
+      .then((tg) => setTelegram(tg))
+      .catch(() => {});
     if (!hasUpdateStatusRef.current) {
       api
         .checkUpdates(false)
@@ -214,6 +239,27 @@ export function SetupGuideModal({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [open, refreshServiceStatus]);
+
+  // Auto-poll Telegram status every 2s while waiting for user's 1-tap [Start] in Telegram
+  useEffect(() => {
+    if (!open || !telegram?.pairing) return;
+    const id = setInterval(() => {
+      api
+        .getTelegramStatus()
+        .then((next) => {
+          setTelegram(next);
+          if (next.connected && !next.pairing) {
+            onToast(
+              ko
+                ? `🎉 텔레그램 연결 완료! (${next.chat_label ?? next.bot_username ?? 'Paired'})`
+                : `🎉 Telegram connected (${next.chat_label ?? next.bot_username ?? 'Paired'})!`,
+            );
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(id);
+  }, [open, telegram?.pairing, ko, onToast]);
 
   useEffect(() => {
     if (!open || !updateStatus?.updating) return;
@@ -400,6 +446,7 @@ export function SetupGuideModal({
     priority_change: notifications?.priority_change ?? true,
     service_outage: notifications?.service_outage ?? true,
     session_recovery: notifications?.session_recovery ?? true,
+    session_done: notifications?.session_done ?? true,
     reset_countdown_enabled: notifications?.reset_countdown_enabled ?? true,
     reset_countdown_minutes: notifications?.reset_countdown_minutes ?? DEFAULT_COUNTDOWN_MINUTES,
     unused_quota_warning: notifications?.unused_quota_warning ?? true,
@@ -441,6 +488,89 @@ export function SetupGuideModal({
   };
 
   const localTz = getLocalTimeZoneShort();
+
+  const handlePairTelegram = async () => {
+    if (!tgTokenInput.trim()) return;
+    setTgBusy(true);
+    setTgError(null);
+    try {
+      const st = await api.pairTelegram(tgTokenInput.trim());
+      setTelegram(st);
+      setTgTokenInput('');
+      if (st.pairing && st.deep_link) {
+        window.open(st.deep_link, '_blank', 'noopener,noreferrer');
+        onToast(
+          ko
+            ? '텔레그램 봇 확인 완료! 열린 텔레그램에서 [Start] 버튼만 누르면 자동 연결됩니다.'
+            : 'Bot verified! Tap [Start] in Telegram to finish automatic pairing.',
+        );
+      } else if (st.connected) {
+        onToast(ko ? '텔레그램 봇이 연결되었습니다!' : 'Telegram bot connected!');
+      }
+    } catch (e) {
+      setTgError(e instanceof Error ? e.message : 'Telegram pairing failed');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleUpdateTelegramPatch = async (patch: {
+    enabled?: boolean;
+    notify_alerts?: boolean;
+    notify_sessions?: boolean;
+    allow_remote_commands?: boolean;
+  }) => {
+    setTgBusy(true);
+    try {
+      const st = await api.updateTelegramSettings(patch);
+      setTelegram(st);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Failed to save Telegram settings');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    setTgBusy(true);
+    try {
+      await api.testTelegram();
+      onToast(ko ? '텔레그램으로 테스트 메시지를 보냈습니다!' : 'Sent test message to Telegram!');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Telegram test failed');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleDisconnectTelegram = async () => {
+    setTgBusy(true);
+    try {
+      const st = await api.disconnectTelegram();
+      setTelegram(st);
+      onToast(ko ? '텔레그램 연결을 해제했습니다.' : 'Disconnected Telegram bot.');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Disconnect failed');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleCopyAiTelegramPrompt = async () => {
+    const prompt = ko
+      ? '내 nocap 앱(http://127.0.0.1:4747)에 텔레그램 봇을 연결해줘. 내가 @BotFather에서 받은 토큰을 알려줄 테니 POST http://127.0.0.1:4747/api/telegram/pair {"bot_token":"<TOKEN>"} 호출해서 deep_link를 열어주고 페어링 완료까지 확인해줘.'
+      : 'Connect a Telegram bot to my local nocap app (http://127.0.0.1:4747). I will give you my @BotFather token — call POST http://127.0.0.1:4747/api/telegram/pair with {"bot_token":"<TOKEN>"}, open the returned deep_link, and confirm pairing completes.';
+    try {
+      await navigator.clipboard.writeText(prompt);
+      onToast(
+        ko
+          ? 'AI 에이전트용 연결 프롬프트를 복사했습니다 — 채팅창에 그대로 붙여넣으세요!'
+          : 'Copied AI setup prompt — paste into Claude/Codex/Antigravity!',
+      );
+    } catch {
+      onToast(ko ? '복사 실패' : 'Copy failed');
+    }
+  };
 
   const handleToggleCountdownMilestone = async (minute: number) => {
     const current = getEffectiveNotif();
@@ -1113,6 +1243,56 @@ export function SetupGuideModal({
                 )}
               </div>
 
+              {/* Codex 0% Auto-Failover */}
+              <div
+                className="rounded-xl border p-4"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold">
+                          {ko ? 'Codex 0% 도달 시 자동 페일오버' : 'Codex 0% Auto-Failover'}
+                        </span>
+                        <StatusPill
+                          ok={autoFailoverCodex}
+                          okLabel={ko ? '자동 전환 ON' : 'Auto ON'}
+                          todoLabel={ko ? '수동' : 'Manual'}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                        {ko
+                          ? '현재 활성 Codex CLI 계정이 0%에 도달하면 여분이 남은 다음 Codex 계정으로 ~/.codex/auth.json을 자동 전환하고 백그라운드 서버를 재시작합니다. (터미널에서 `nocap run`으로 1순위 자동 실행도 가능)'
+                          : 'When your active Codex CLI account hits 0%, automatically switches ~/.codex/auth.json to the best spare Codex account and restarts the local Codex daemon.'}
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={autoFailoverCodex}
+                    disabled={savingFailover}
+                    onChange={async () => {
+                      setSavingFailover(true);
+                      try {
+                        await onToggleAutoFailoverCodex(!autoFailoverCodex);
+                      } finally {
+                        setSavingFailover(false);
+                      }
+                    }}
+                    ariaLabel={ko ? 'Codex 0% 도달 시 자동 페일오버' : 'Codex 0% Auto-Failover'}
+                  />
+                </div>
+              </div>
+
               {/* Live AI Provider Status Strip */}
               <div
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3"
@@ -1408,6 +1588,24 @@ export function SetupGuideModal({
                   <ToggleRow
                     title={
                       ko
+                        ? '✅ 에이전트 작업 완료 알림 (Claude · Codex · Antigravity)'
+                        : '✅ Agent session finished alert (Claude · Codex · Antigravity)'
+                    }
+                    description={
+                      ko
+                        ? '실행 중이던 코딩 에이전트 세션이 응답을 마치면 배너(및 텔레그램)로 바로 알려주고 클릭 시 세션 탭으로 이동합니다.'
+                        : 'Alerts you when an active coding agent session finishes working; click to jump straight to the Sessions tab.'
+                    }
+                    checked={notifState.session_done ?? true}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('session_done')}
+                  />
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={
+                      ko
                         ? '⚠️ AI 서비스 장애 · 복구 알림'
                         : '⚠️ AI service outage & recovery alerts'
                     }
@@ -1542,6 +1740,312 @@ export function SetupGuideModal({
                     onChange={() => handleNotifFieldToggle('session_recovery')}
                   />
                 </div>
+              </div>
+
+              {/* Telegram Mobile Push & Remote Control (1-Click Auto-Pairing) */}
+              <div
+                className="rounded-xl border p-4"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold">
+                          {ko ? '📱 텔레그램 모바일 알림 · 원격 제어' : '📱 Telegram Mobile Alerts & Remote Bot'}
+                        </span>
+                        <StatusPill
+                          ok={Boolean(telegram?.connected)}
+                          okLabel={
+                            telegram?.bot_username
+                              ? `@${telegram.bot_username}`
+                              : ko
+                                ? '연결됨'
+                                : 'Connected'
+                          }
+                          todoLabel={
+                            telegram?.pairing
+                              ? ko
+                                ? 'Start 대기 중...'
+                                : 'Waiting for Start...'
+                              : ko
+                                ? '미연결'
+                                : 'Not connected'
+                          }
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                        {ko
+                          ? '외출 중에도 아이폰으로 글로벌 리셋 예고·작업 완료 알림을 받고, 텔레그램에서 /cook · /start5h · /switch 로 원격 제어합니다. (100% 아웃바운드 폴링 · 포트 개방 불필요)'
+                          : 'Receive push alerts on your phone and run /cook, /start5h, /switch, /sessions remotely via your own private Telegram bot (zero open ports).'}
+                      </p>
+                    </div>
+                  </div>
+                  {telegram?.connected && (
+                    <ToggleSwitch
+                      checked={telegram.enabled}
+                      disabled={tgBusy}
+                      onChange={() => handleUpdateTelegramPatch({ enabled: !telegram.enabled })}
+                      ariaLabel={ko ? '텔레그램 사용' : 'Enable Telegram'}
+                    />
+                  )}
+                </div>
+
+                {/* Connected View */}
+                {telegram?.connected ? (
+                  <div
+                    className="mt-3.5 space-y-3 border-t pt-3"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span style={{ color: 'var(--ink-secondary)' }}>
+                        {ko ? '연결된 채팅: ' : 'Paired chat: '}
+                        <strong style={{ color: 'var(--ink)' }}>
+                          {telegram.chat_label ?? 'Paired'} ({telegram.chat_id_masked})
+                        </strong>
+                      </span>
+                      {telegram.deep_link && (
+                        <a
+                          href={telegram.deep_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold hover:underline"
+                          style={{ color: 'var(--ink)' }}
+                        >
+                          {ko ? '텔레그램 봇 열기' : 'Open Bot'}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+
+                    <ToggleRow
+                      title={ko ? '중요 알림 모바일 미러링' : 'Mirror important alerts to phone'}
+                      description={
+                        ko
+                          ? '글로벌 리셋 예고(KST), 1순위 변경, 5h 타이머, 자동 페일오버, 서비스 장애 알림 전송'
+                          : 'Global reset alerts, #1 priority shifts, 5h timers, failover, and service outages.'
+                      }
+                      checked={telegram.notify_alerts}
+                      disabled={tgBusy || !telegram.enabled}
+                      onChange={() =>
+                        handleUpdateTelegramPatch({ notify_alerts: !telegram.notify_alerts })
+                      }
+                    />
+                    <ToggleRow
+                      title={ko ? '에이전트 작업 완료 알림' : 'Agent session finished alerts'}
+                      description={
+                        ko
+                          ? 'Claude · Codex · Antigravity 세션이 응답을 마치면 휴대폰으로 즉시 푸시'
+                          : 'Push to Telegram whenever a coding agent session completes.'
+                      }
+                      checked={telegram.notify_sessions}
+                      disabled={tgBusy || !telegram.enabled}
+                      onChange={() =>
+                        handleUpdateTelegramPatch({ notify_sessions: !telegram.notify_sessions })
+                      }
+                    />
+                    <ToggleRow
+                      title={ko ? '원격 명령어 허용 (/cook · /start5h · /switch)' : 'Allow remote commands'}
+                      description={
+                        ko
+                          ? '내 페어링된 chat_id에서 보낸 명령어만 허용하며 타인 메시지는 모두 무시합니다.'
+                          : 'Only accepts commands from your paired chat_id; strangers are ignored.'
+                      }
+                      checked={telegram.allow_remote_commands}
+                      disabled={tgBusy || !telegram.enabled}
+                      onChange={() =>
+                        handleUpdateTelegramPatch({
+                          allow_remote_commands: !telegram.allow_remote_commands,
+                        })
+                      }
+                    />
+
+                    {telegram.last_error && (
+                      <p className="text-[11px]" style={{ color: 'var(--danger-ink)' }}>
+                        {telegram.last_error}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={tgBusy}
+                        onClick={handleTestTelegram}
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink)',
+                        }}
+                      >
+                        <Send className="h-3 w-3" />
+                        {ko ? '테스트 메시지 보내기' : 'Send Test Message'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={tgBusy}
+                        onClick={handleDisconnectTelegram}
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--danger-ink)',
+                        }}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        {ko ? '연결 해제' : 'Disconnect'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  /* 2-Step "딸깍" Auto-Pairing Setup Wizard */
+                  <div
+                    className="mt-3.5 space-y-3 border-t pt-3"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    {/* Step 1: Open @BotFather */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                        <strong style={{ color: 'var(--ink)' }}>
+                          {ko ? '1단계.' : 'Step 1.'}
+                        </strong>{' '}
+                        {ko
+                          ? '@BotFather에서 /newbot → 이름 입력 → 토큰 복사'
+                          : 'In @BotFather, send /newbot → pick a name → copy token'}
+                      </div>
+                      <a
+                        href="https://t.me/BotFather?start=newbot"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-80"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink)',
+                        }}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        {ko ? '@BotFather 열기 (1클릭)' : 'Open @BotFather'}
+                      </a>
+                    </div>
+
+                    {/* Step 2: Paste token -> Auto-Pairing */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                        <strong style={{ color: 'var(--ink)' }}>
+                          {ko ? '2단계.' : 'Step 2.'}
+                        </strong>{' '}
+                        {ko
+                          ? '토큰만 붙여넣고 버튼 클릭 (chat_id는 Start 누르면 자동 감지!)'
+                          : 'Paste your bot token below — chat_id is auto-detected when you tap Start!'}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="password"
+                          value={tgTokenInput}
+                          onChange={(e) => setTgTokenInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handlePairTelegram();
+                          }}
+                          placeholder="123456789:ABCdefGHIjklMNOpqr..."
+                          className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 font-mono-num text-xs"
+                          style={{
+                            backgroundColor: 'var(--surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--ink)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={tgBusy || !tgTokenInput.trim()}
+                          onClick={handlePairTelegram}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-45"
+                          style={{
+                            backgroundColor: 'var(--btn-primary-bg)',
+                            color: 'var(--btn-primary-ink)',
+                          }}
+                        >
+                          <Send className="h-3 w-3" />
+                          {tgBusy
+                            ? ko
+                              ? '확인 중...'
+                              : 'Verifying...'
+                            : ko
+                              ? '연결 & 자동 페어링'
+                              : 'Connect & Pair'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Step 3: Live Waiting for 1-Tap [Start] */}
+                    {telegram?.pairing && telegram.deep_link && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5"
+                        style={{
+                          backgroundColor: 'var(--ok-bg)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      >
+                        <div className="text-[11px]" style={{ color: 'var(--ok-ink)' }}>
+                          <strong>@{telegram.bot_username}</strong>{' '}
+                          {ko
+                            ? '확인 완료! 아래 버튼을 눌러 텔레그램에서 [Start]만 탭하면 자동 완료됩니다.'
+                            : 'verified! Tap [Start] in Telegram to finish automatically.'}
+                        </div>
+                        <a
+                          href={telegram.deep_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold transition hover:opacity-90"
+                          style={{
+                            backgroundColor: 'var(--btn-primary-bg)',
+                            color: 'var(--btn-primary-ink)',
+                          }}
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          {ko ? '텔레그램에서 [Start] 누르기' : 'Tap [Start] in Telegram'}
+                        </a>
+                      </div>
+                    )}
+
+                    {tgError && (
+                      <p className="text-[11px]" style={{ color: 'var(--danger-ink)' }}>
+                        {tgError}
+                      </p>
+                    )}
+
+                    {/* AI Agent 1-Click Setup Helper */}
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                        {ko
+                          ? '직접 하기 귀찮다면 AI(Claude·Codex·Antigravity)에게 연결을 맡길 수도 있습니다.'
+                          : 'Or let any AI agent configure it via /api/telegram/pair.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCopyAiTelegramPrompt}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-medium transition hover:opacity-80 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        <Copy className="h-2.5 w-2.5" />
+                        {ko ? 'AI 연결 프롬프트 복사' : 'Copy AI Setup Prompt'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
