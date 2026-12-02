@@ -219,7 +219,7 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
     let p = raw_plan.unwrap_or("").trim().to_ascii_lowercase();
     match provider {
         ProviderKind::Codex => {
-            if p.contains("promax") || p.contains("pro_max") || p.contains("500") || p.contains("20x") {
+            if p.contains("promax") || p.contains("pro_max") || p.contains("pro max") || p.contains("500") || p.contains("20x") {
                 ("Pro Max", 500.0, 18_000_000_000) // ~18B tok/wk baseline ($500)
             } else if p == "pro" || p.contains("pro") || p.contains("200") {
                 ("Pro", 200.0, 7_000_000_000) // ~7B tok/wk baseline ($200)
@@ -832,8 +832,14 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             .map(|t| format!("~{} tok", format_tokens_short(t)))
                             .unwrap_or_else(|| format!("{:.0}%", rem));
                         if hrs_left > 0.0 && hrs_left <= 24.0 {
-                            let pts = (rem / 100.0) * 48.0 * tier_weight.min(1.35);
-                            score += pts;
+                            let rem_val = token_est.remaining_weekly_value_usd.unwrap_or(0.0);
+                            let pct_pts = (rem / 100.0) * 48.0 * tier_weight.min(1.35);
+                            let val_pts = if rem_val >= 3.0 {
+                                (14.0 + (rem_val / 3.0).ln_1p() * 14.5).min(60.0)
+                            } else {
+                                0.0
+                            };
+                            score += pct_pts.max(val_pts);
                             reasons.push(if ko {
                                 format!("주간 리셋 {:.1}시간 남음 · {} 증발 예정", hrs_left, rem_tok_str)
                             } else {
@@ -975,7 +981,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                     if let Some(reset_at) = s.resets_at {
                         let hrs_left = (reset_at - now).num_minutes() as f64 / 60.0;
                         if hrs_left > 0.0 && hrs_left <= 2.5 {
-                            score += (rem / 100.0) * 20.0;
+                            // Routine open 5h window is a mild tie-breaker (weekly quota is NOT lost
+                            // when a 5h burst window resets), so keep it below imminent global/weekly wipes.
+                            score += (rem / 100.0) * 12.0;
                             reasons.push(if ko {
                                 format!("진행 중인 5h 창 {:.1}h 남음 (잔여 {:.0}%)", hrs_left, rem)
                             } else {
@@ -1043,19 +1051,33 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             // Works symmetrically for ALL 3 providers (Codex @thsottiaux, Antigravity @_mohansolo, Claude @ClaudeDevs)!
             if let Some(ur) = active_global_reset {
                 let eff_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
-                if eff_rem > 5.0 {
+                let rem_val = token_est.remaining_weekly_value_usd.unwrap_or(0.0);
+                if eff_rem > 5.0 || rem_val >= 3.0 {
                     let hrs_until = ur
                         .target_at
                         .map(|t| ((t - now).num_minutes() as f64 / 60.0).max(0.2))
                         .unwrap_or(18.0);
-                    let base_mult = if hrs_until <= 12.0 {
-                        52.0
+                    let time_mult = if hrs_until <= 6.0 {
+                        1.30
+                    } else if hrs_until <= 12.0 {
+                        1.18
                     } else if hrs_until <= 24.0 {
-                        42.0
+                        1.05
+                    } else if hrs_until <= 48.0 {
+                        0.80
                     } else {
-                        30.0
+                        0.55
                     };
-                    let pts = (eff_rem / 100.0) * base_mult * tier_weight.min(1.4);
+                    // Weight by BOTH real subscription value at risk ($ evaporating for free) AND
+                    // remaining percentage, so e.g. 19% of a $500 Pro Max (~$22 / 3.4B tok) isn't
+                    // penalized below a routine 5h window on a smaller plan with 6+ days left!
+                    let val_pts = if rem_val >= 1.0 {
+                        (16.0 + (rem_val / 3.0).ln_1p() * 16.5).min(68.0)
+                    } else {
+                        0.0
+                    };
+                    let pct_pts = (eff_rem / 100.0) * 48.0 * tier_weight.min(1.4);
+                    let pts = (val_pts.max(pct_pts) * time_mult).min(78.0);
                     score += pts;
 
                     let local_str = ur
@@ -1868,6 +1890,72 @@ mod tests {
         );
         assert!(dash.recommendations[0].headline.contains("공식 글로벌 리셋"));
         assert!(dash.timeline.iter().any(|e| e.kind == "global_reset"));
+    }
+
+    #[test]
+    fn global_reset_value_at_risk_beats_routine_5h_window_even_at_low_pct_on_high_tier() {
+        let now = Utc::now();
+        let mut claude = make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 98.0, 157, &[198, 250, 300, 350]);
+        claude.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(94.0),
+            used_percent: Some(6.0),
+            window_seconds: Some(18_000),
+            resets_at: Some(now + Duration::minutes(133)),
+            extra_note: None,
+        });
+        let codex_pro = make_account("codex-pro", ProviderKind::Codex, "Pro", 38.0, 158, &[247, 300]);
+        let codex_promax = make_account("codex-promax", ProviderKind::Codex, "Pro Max", 19.0, 157, &[246, 300]);
+        let mut agy = make_account("ag-ultra", ProviderKind::Antigravity, "AI Ultra", 74.0, 134, &[]);
+        agy.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Gemini Session (5h)".into(),
+            remaining_percent: Some(92.0),
+            used_percent: Some(8.0),
+            window_seconds: Some(18_000),
+            resets_at: Some(now + Duration::minutes(106)),
+            extra_note: None,
+        });
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![claude, codex_pro, agy, codex_promax];
+
+        let mut news = NewsSnapshot::default();
+        news.upcoming_resets.push(UpcomingGlobalReset {
+            id: "sig-tibo-eod".into(),
+            provider: ProviderKind::Codex,
+            author: "Tibo (@thsottiaux)".into(),
+            summary: "Tomorrow, we reset again by EOD".into(),
+            url: None,
+            target_at: Some(now + Duration::hours(17)),
+            end_at: Some(now + Duration::hours(17)),
+            announced_at: Some(now - Duration::hours(11)),
+            confidence: 93,
+            signal_type: "dated_commitment".into(),
+        });
+
+        let dash = build_dashboard(&store, news, "ko");
+        let order: Vec<(&str, f64)> = dash
+            .recommendations
+            .iter()
+            .map(|r| (r.account_id.as_str(), r.score))
+            .collect();
+        assert_eq!(
+            order[0].0, "codex-promax",
+            "Codex Pro Max ($500, 19% = ~$22 wiping in 17h) should rank #1, got: {:?}",
+            order
+        );
+        assert_eq!(
+            order[1].0, "codex-pro",
+            "Codex Pro ($200, 38% = ~$18 wiping in 17h) should rank #2, got: {:?}",
+            order
+        );
+        assert!(
+            order[1].1 > order[2].1 + 15.0,
+            "Both Codex accounts wiping in 17h should clearly outrank routine 5h windows: {:?}",
+            order
+        );
     }
 
     #[test]
