@@ -124,6 +124,7 @@ export interface PublicAccount {
   email: string | null;
   plan: string | null;
   native_app_note: string;
+  preferred_browser?: string | null;
   task_tags: string[];
   billing: BillingInfo;
   next_renewal_iso: string | null;
@@ -140,6 +141,28 @@ export interface PublicAccount {
   enabled: boolean;
   burn_score: number;
   burn_reasons: string[];
+}
+
+export interface InstalledBrowser {
+  id: string;
+  name: string;
+  installed: boolean;
+}
+
+export interface ProbeResetResp {
+  ok: boolean;
+  label: string;
+  http_status: number;
+  rate_limited: boolean;
+  header_used_percent: number | null;
+  before_remaining: number | null;
+  after_remaining: number | null;
+  before_credits: number | null;
+  after_credits: number | null;
+  credits_delta: number | null;
+  reset_detected: boolean;
+  message: string;
+  dashboard: DashboardResponse;
 }
 
 export interface PromoEvent {

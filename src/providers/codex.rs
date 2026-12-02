@@ -370,6 +370,7 @@ pub fn discover_local() -> Option<AccountRecord> {
         email,
         plan: None,
         native_app_note: Some("Codex 앱 / CLI".into()),
+        preferred_browser: None,
         task_tags: ProviderKind::Codex.default_task_tags(),
         billing: BillingInfo::default(),
         manual_banked_resets: vec![],
@@ -880,7 +881,13 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
     }
 
     // Fallback / multi-account path: direct Codex responses API with store=false
-    if account.source == AccountSource::OAuth {
+    let can_self_refresh = (account.source == AccountSource::OAuth || !is_active_local)
+        && account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.refresh_token.as_deref())
+            .is_some_and(|s| !s.is_empty());
+    if can_self_refresh {
         let exp = account.credentials.as_ref().and_then(|c| {
             c.expires_at
                 .or_else(|| c.access_token.as_deref().and_then(jwt_exp))
@@ -929,4 +936,139 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
         return Err(format!("Codex 5h 시동 거부 (HTTP {})", resp.status()));
     }
     Ok("Codex API (mini)".into())
+}
+
+#[derive(Debug, Clone)]
+pub struct ResetProbeResult {
+    pub http_status: u16,
+    pub rate_limited: bool,
+    pub header_used_percent: Option<f64>,
+}
+
+/// Sends a minimal 1-token `store: false` direct HTTP probe using ONLY this account's own OAuth token
+/// + `ChatGPT-Account-Id`. NEVER modifies `~/.codex/auth.json` and NEVER restarts the Codex CLI daemon.
+/// Useful for checking whether a lazy/delayed global reset has been applied on OpenAI's backend.
+pub async fn probe_reset_direct(
+    client: &Client,
+    account: &mut AccountRecord,
+) -> Result<ResetProbeResult, String> {
+    let ext_id = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.clone());
+    let is_active_local = ext_id
+        .as_deref()
+        .zip(read_active_local_account_id())
+        .is_some_and(|(a, b)| a == b);
+
+    // Pull rotated token from ~/.codex/auth.json if this happens to be the active local account
+    if is_active_local {
+        if let Some(live) = read_local_auth_credentials() {
+            let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
+            if live.access_token.is_some() {
+                merged.access_token = live.access_token;
+            }
+            if live.refresh_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.refresh_token = live.refresh_token;
+            }
+            if live.id_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.id_token = live.id_token;
+            }
+            account.credentials = Some(merged);
+        }
+    }
+
+    let can_self_refresh = (account.source == AccountSource::OAuth || !is_active_local)
+        && account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.refresh_token.as_deref())
+            .is_some_and(|s| !s.is_empty());
+
+    if can_self_refresh {
+        let exp = account.credentials.as_ref().and_then(|c| {
+            c.expires_at
+                .or_else(|| c.access_token.as_deref().and_then(jwt_exp))
+        });
+        if exp.is_some_and(|e| e <= Utc::now().timestamp() + 120) {
+            let _ = refresh_oauth_token(client, account).await;
+        }
+    }
+
+    async fn send_once(
+        client: &Client,
+        token: &str,
+        account_id: &str,
+    ) -> Result<reqwest::Response, String> {
+        client
+            .post("https://chatgpt.com/backend-api/codex/responses")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("ChatGPT-Account-Id", account_id)
+            .header("Accept", "text/event-stream")
+            .header("Originator", "Codex Desktop")
+            .json(&serde_json::json!({
+                "model": "gpt-5.1-codex-mini",
+                "instructions": "Reply with ok.",
+                "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ok" }] }],
+                "store": false,
+                "stream": true
+            }))
+            .timeout(std::time::Duration::from_secs(18))
+            .send()
+            .await
+            .map_err(|e| super::format_network_error("Codex 리셋 확인 핑", &e))
+    }
+
+    let extract_creds = |acc: &AccountRecord| -> Result<(String, String), String> {
+        let creds = acc
+            .credentials
+            .as_ref()
+            .ok_or_else(|| "Codex 인증 정보가 없습니다".to_owned())?;
+        Ok((
+            creds
+                .access_token
+                .clone()
+                .ok_or_else(|| "Codex Access token 없음".to_owned())?,
+            creds
+                .external_account_id
+                .clone()
+                .ok_or_else(|| "ChatGPT Account ID 없음".to_owned())?,
+        ))
+    };
+
+    let (token, account_id) = extract_creds(account)?;
+    let mut resp = send_once(client, &token, &account_id).await?;
+    if resp.status().as_u16() == 401 && can_self_refresh {
+        refresh_oauth_token(client, account).await?;
+        let (t2, a2) = extract_creds(account)?;
+        resp = send_once(client, &t2, &a2).await?;
+    }
+
+    let status = resp.status().as_u16();
+    let header_used_percent = resp
+        .headers()
+        .get("x-codex-primary-used-percent")
+        .or_else(|| resp.headers().get("x-codex-secondary-used-percent"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<f64>().ok());
+
+    if status == 429 {
+        return Ok(ResetProbeResult {
+            http_status: status,
+            rate_limited: true,
+            header_used_percent,
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Codex 확인 핑 거부 (HTTP {status})"));
+    }
+
+    // Drain the short "ok" SSE response (bounded by 8s) so OpenAI commits the request & refreshes window state.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), resp.bytes()).await;
+
+    Ok(ResetProbeResult {
+        http_status: status,
+        rate_limited: false,
+        header_used_percent,
+    })
 }

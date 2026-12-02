@@ -270,6 +270,9 @@ pub struct AccountRecord {
     pub email: Option<String>,
     pub plan: Option<String>,
     pub native_app_note: Option<String>,
+    /// Optional per-account macOS browser ID ("comet" | "firefox" | "chrome" | "brave" | "safari" | "arc" | "dia" | "edge" | "zen")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_browser: Option<String>,
     #[serde(default)]
     pub task_tags: Vec<String>,
     #[serde(default)]
@@ -338,6 +341,8 @@ pub struct PublicAccount {
     pub email: Option<String>,
     pub plan: Option<String>,
     pub native_app_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_browser: Option<String>,
     pub task_tags: Vec<String>,
     pub billing: BillingInfo,
     pub next_renewal_iso: Option<String>,
@@ -354,6 +359,13 @@ pub struct PublicAccount {
     pub enabled: bool,
     pub burn_score: f64,
     pub burn_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstalledBrowser {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

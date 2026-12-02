@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2, X } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { BankedResetCredit, OAuthSessionView, ProviderKind } from '../types';
+import type { BankedResetCredit, InstalledBrowser, OAuthSessionView, ProviderKind } from '../types';
 
 interface Props {
   open: boolean;
+  browsers: InstalledBrowser[];
   lang: Lang;
   onClose: () => void;
   onSuccess: () => void;
@@ -17,7 +18,7 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
+export function AddAccountModal({ open, browsers, lang, onClose, onSuccess }: Props) {
   const ko = lang === 'ko';
   const [tab, setTab] = useState<'oauth' | 'local' | 'manual'>('oauth');
   const [provider, setProvider] = useState<ProviderKind>('codex');
@@ -101,7 +102,7 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
 
   if (!open) return null;
 
-  const handleStartOAuth = async (target: 'default' | 'firefox' | 'chrome' | 'copy') => {
+  const handleStartOAuth = async (target: string) => {
     setBusy(true);
     setError(null);
     setInfo(null);
@@ -354,33 +355,47 @@ export function AddAccountModal({ open, lang, onClose, onSuccess }: Props) {
 
             {!session ? (
               <div className="space-y-2">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    onClick={() => handleStartOAuth('firefox')}
-                    disabled={busy}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: 'var(--btn-primary-bg)',
-                      color: 'var(--btn-primary-ink)',
-                    }}
-                  >
-                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
-                    {ko ? 'Firefox에서 열기' : 'Open in Firefox'}
-                  </button>
-                  <button
-                    onClick={() => handleStartOAuth('chrome')}
-                    disabled={busy}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--ink)',
-                    }}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    {ko ? 'Chrome에서 열기' : 'Open in Chrome'}
-                  </button>
-                </div>
+                {(() => {
+                  const installed = browsers.filter((b) => b.installed);
+                  const quickBrowsers =
+                    installed.length > 0
+                      ? installed.slice(0, 4)
+                      : [
+                          { id: 'firefox', name: 'Firefox', installed: true },
+                          { id: 'chrome', name: 'Google Chrome', installed: true },
+                        ];
+                  return (
+                    <div className="grid grid-cols-2 gap-2">
+                      {quickBrowsers.map((b, idx) => (
+                        <button
+                          key={b.id}
+                          onClick={() => handleStartOAuth(b.id)}
+                          disabled={busy}
+                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${idx === 0 ? '' : 'border'}`}
+                          style={
+                            idx === 0
+                              ? {
+                                  backgroundColor: 'var(--btn-primary-bg)',
+                                  color: 'var(--btn-primary-ink)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--surface)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--ink)',
+                                }
+                          }
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          )}
+                          {ko ? `${b.name}에서 열기` : `Open in ${b.name}`}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     onClick={() => handleStartOAuth('default')}

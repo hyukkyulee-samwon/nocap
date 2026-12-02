@@ -479,6 +479,7 @@ mod tests {
             email: None,
             plan: None,
             native_app_note: None,
+            preferred_browser: None,
             task_tags: vec![],
             billing: BillingInfo::default(),
             manual_banked_resets: vec![],

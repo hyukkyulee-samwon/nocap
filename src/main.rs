@@ -419,10 +419,13 @@ async fn main() {
         .route("/accounts/{id}/refresh", post(post_refresh_one))
         .route("/accounts/{id}/activate-codex", post(post_activate_codex))
         .route("/accounts/{id}/start-5h", post(post_start_5h_window))
+        .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
+        .route("/accounts/{id}/open-usage", post(post_open_account_usage))
         .route(
             "/accounts/{id}/banked-resets/{credit_id}/use",
             post(post_use_banked_reset),
         )
+        .route("/browsers", get(get_browsers))
         .route("/analytics", get(get_analytics))
         .route("/status", get(get_service_status))
         .route("/prefs", patch(patch_prefs))
@@ -489,6 +492,7 @@ async fn main() {
 }
 
 fn allowed_local_origins() -> Vec<HeaderValue> {
+    #[allow(unused_mut)]
     let mut list = vec![
         HeaderValue::from_static("http://127.0.0.1:4747"),
         HeaderValue::from_static("http://localhost:4747"),
@@ -865,6 +869,7 @@ async fn post_manual_account(
         email: req.email,
         plan: req.plan,
         native_app_note: req.native_app_note,
+        preferred_browser: None,
         task_tags: if req.task_tags.is_empty() {
             req.provider.default_task_tags()
         } else {
@@ -893,6 +898,7 @@ struct PatchAccountReq {
     label: Option<String>,
     plan: Option<String>,
     native_app_note: Option<String>,
+    preferred_browser: Option<String>,
     task_tags: Option<Vec<String>>,
     enabled: Option<bool>,
     billing: Option<BillingInfo>,
@@ -920,6 +926,14 @@ async fn patch_account(
             }
             if let Some(n) = req.native_app_note {
                 acc.native_app_note = if n.trim().is_empty() { None } else { Some(n) };
+            }
+            if let Some(ref b) = req.preferred_browser {
+                let trimmed = b.trim().to_ascii_lowercase();
+                if trimmed.is_empty() || trimmed == "default" {
+                    acc.preferred_browser = None;
+                } else if let Some(valid) = normalize_browser_id(&trimmed) {
+                    acc.preferred_browser = Some(valid.to_owned());
+                }
             }
             if let Some(tags) = req.task_tags {
                 acc.task_tags = tags;
@@ -1142,9 +1156,85 @@ async fn post_oauth_code(
     }
 }
 
+const KNOWN_BROWSERS: &[(&str, &str, &str)] = &[
+    ("comet", "Comet", "/Applications/Comet.app"),
+    ("firefox", "Firefox", "/Applications/Firefox.app"),
+    ("chrome", "Google Chrome", "/Applications/Google Chrome.app"),
+    ("brave", "Brave Browser", "/Applications/Brave Browser.app"),
+    ("safari", "Safari", "/Applications/Safari.app"),
+    ("arc", "Arc", "/Applications/Arc.app"),
+    ("dia", "Dia", "/Applications/Dia.app"),
+    ("edge", "Microsoft Edge", "/Applications/Microsoft Edge.app"),
+    ("zen", "Zen", "/Applications/Zen.app"),
+];
+
+fn normalize_browser_id(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_ascii_lowercase();
+    KNOWN_BROWSERS
+        .iter()
+        .find(|(id, _, _)| *id == key)
+        .map(|(id, _, _)| *id)
+}
+
+fn browser_app_name(id: &str) -> Option<&'static str> {
+    let key = id.trim().to_ascii_lowercase();
+    KNOWN_BROWSERS
+        .iter()
+        .find(|(bid, _, _)| *bid == key)
+        .map(|(_, app_name, _)| *app_name)
+}
+
+fn list_installed_browsers() -> Vec<InstalledBrowser> {
+    KNOWN_BROWSERS
+        .iter()
+        .map(|(id, name, path)| InstalledBrowser {
+            id: (*id).to_owned(),
+            name: (*name).to_owned(),
+            installed: std::path::Path::new(path).exists(),
+        })
+        .collect()
+}
+
+fn provider_usage_url(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Codex => "https://chatgpt.com/codex/settings/usage",
+        ProviderKind::Claude => "https://claude.ai/settings/usage",
+        ProviderKind::Antigravity => "https://antigravity.google",
+    }
+}
+
+async fn open_url_in_browser(url: &str, browser_id: Option<&str>) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("/usr/bin/open");
+    let opened_with = if let Some(bid) = browser_id.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(t)
+        }
+    }) {
+        let app_name = browser_app_name(bid)
+            .ok_or_else(|| format!("지원하지 않는 브라우저입니다: {bid}"))?;
+        cmd.args(["-a", app_name, url]);
+        app_name.to_owned()
+    } else {
+        cmd.arg(url);
+        "Default Browser".to_owned()
+    };
+    match cmd.status().await {
+        Ok(s) if s.success() => Ok(opened_with),
+        Ok(s) => Err(format!("브라우저 실행 실패 ({opened_with}, exit {s})")),
+        Err(e) => Err(format!("브라우저 실행 오류 ({opened_with}): {e}")),
+    }
+}
+
+async fn get_browsers() -> impl IntoResponse {
+    Json(list_installed_browsers())
+}
+
 #[derive(Deserialize)]
 struct OpenBrowserReq {
-    browser: String, // "firefox" | "chrome" | "default"
+    browser: String, // "comet" | "firefox" | "chrome" | ... | "default"
 }
 
 async fn post_oauth_open_browser(
@@ -1155,31 +1245,211 @@ async fn post_oauth_open_browser(
     let Some(session) = state.oauth.get(&id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "OAuth 세션 없음" }))).into_response();
     };
-    let mut cmd = tokio::process::Command::new("/usr/bin/open");
-    match req.browser.as_str() {
-        "firefox" => {
-            cmd.args(["-a", "Firefox", &session.auth_url]);
-        }
-        "chrome" => {
-            cmd.args(["-a", "Google Chrome", &session.auth_url]);
-        }
-        _ => {
-            cmd.arg(&session.auth_url);
-        }
-    }
-    match cmd.status().await {
-        Ok(s) if s.success() => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Ok(s) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("브라우저 실행 실패 (exit {s})") })),
+    match open_url_in_browser(&session.auth_url, Some(&req.browser)).await {
+        Ok(opened_with) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "browser": opened_with })),
         )
             .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("브라우저 실행 오류: {e}") })),
+            Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct OpenUsageReq {
+    browser: Option<String>,
+}
+
+async fn post_open_account_usage(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<OpenUsageReq>>,
+) -> impl IntoResponse {
+    let snap = state.store.snapshot().await;
+    let Some(acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다" })),
+        )
+            .into_response();
+    };
+    let req_browser = body
+        .and_then(|Json(b)| b.browser)
+        .filter(|s| !s.trim().is_empty());
+    let chosen_browser = req_browser.as_deref().or(acc.preferred_browser.as_deref());
+    let url = provider_usage_url(acc.provider);
+    match open_url_in_browser(url, chosen_browser).await {
+        Ok(opened_with) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "url": url,
+                "browser": opened_with,
+                "label": acc.label,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+fn primary_weekly_remaining(acc: &AccountRecord) -> Option<f64> {
+    acc.windows
+        .iter()
+        .find(|w| {
+            let l = w.label.to_ascii_lowercase();
+            !l.contains("spark")
+                && (w.window_seconds == Some(604_800) || l.contains("weekly") || l.contains("7d"))
+        })
+        .or_else(|| acc.windows.first())
+        .and_then(|w| w.remaining_percent)
+}
+
+async fn post_probe_account_reset(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let ko = lang == "ko";
+
+    let acc_lock = state.lock_for_account(&id).await;
+    let _guard = acc_lock.lock().await;
+
+    let snap = state.store.snapshot().await;
+    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": if ko { "계정을 찾을 수 없습니다" } else { "Account not found" } })),
+        )
+            .into_response();
+    };
+    if acc.provider != ProviderKind::Codex {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": if ko { "리셋 확인 핑은 Codex 계정만 지원합니다" } else { "Reset probe ping is only supported for Codex accounts" }
+            })),
+        )
+            .into_response();
+    }
+
+    let before_remaining = primary_weekly_remaining(&acc);
+    let before_credits = acc.extra_credits_balance;
+
+    let probe = match providers::codex::probe_reset_direct(&state.http, &mut acc).await {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    if !probe.rate_limited {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    }
+
+    providers::sync_account(&state.http, &mut acc).await;
+    let merged = state
+        .store
+        .merge_sync_result(&acc)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(acc);
+
+    let after_remaining = primary_weekly_remaining(&merged);
+    let after_credits = merged.extra_credits_balance;
+    let credits_delta = match (before_credits, after_credits) {
+        (Some(b), Some(a)) => Some(((a - b) * 100.0).round() / 100.0),
+        _ => None,
+    };
+    let reset_detected = match (before_remaining, after_remaining) {
+        (Some(b), Some(a)) => a >= b + 5.0 || (b <= 1.0 && a >= 10.0),
+        (None, Some(a)) => a >= 10.0,
+        _ => false,
+    };
+
+    let message = if reset_detected {
+        let b_pct = before_remaining.map(|v| v.round() as i64).unwrap_or(0);
+        let a_pct = after_remaining.map(|v| v.round() as i64).unwrap_or(100);
+        if ko {
+            format!(
+                "✅ {} 리셋 반영 확인! ({b_pct}% → {a_pct}% · CLI 미전환)",
+                merged.label
+            )
+        } else {
+            format!(
+                "✅ {} reset confirmed! ({b_pct}% → {a_pct}% · CLI untouched)",
+                merged.label
+            )
+        }
+    } else if probe.rate_limited {
+        if ko {
+            format!(
+                "⏳ {} 여전히 한도 초과(HTTP 429) — OpenAI 측 리셋 아직 미반영",
+                merged.label
+            )
+        } else {
+            format!(
+                "⏳ {} still rate-limited (HTTP 429) — reset not yet applied by OpenAI",
+                merged.label
+            )
+        }
+    } else {
+        let a_pct = after_remaining.map(|v| v.round() as i64).unwrap_or(0);
+        let cr_note = match credits_delta {
+            Some(d) if d < -0.01 => {
+                if ko {
+                    format!(" · 크레딧 {:.1} cr 변동", d)
+                } else {
+                    format!(" · credits {:.1} cr", d)
+                }
+            }
+            _ => String::new(),
+        };
+        if ko {
+            format!(
+                "⏳ {} 여전히 {a_pct}% 유지 중 (OpenAI 측 리셋 미반영{cr_note} · CLI 미전환)",
+                merged.label
+            )
+        } else {
+            format!(
+                "⏳ {} still at {a_pct}% (reset not yet applied by OpenAI{cr_note} · CLI untouched)",
+                merged.label
+            )
+        }
+    };
+
+    drop(_guard);
+    let dash = build_dashboard_full(&state, lang).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "label": merged.label,
+        "http_status": probe.http_status,
+        "rate_limited": probe.rate_limited,
+        "header_used_percent": probe.header_used_percent,
+        "before_remaining": before_remaining,
+        "after_remaining": after_remaining,
+        "before_credits": before_credits,
+        "after_credits": after_credits,
+        "credits_delta": credits_delta,
+        "reset_detected": reset_detected,
+        "message": message,
+        "dashboard": dash,
+    }))
+    .into_response()
 }
 
 fn oauth_html_response(ok: bool, msg: &str) -> axum::response::Response {
