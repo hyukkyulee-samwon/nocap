@@ -1,12 +1,12 @@
 use crate::{
-    models::{PersistedStore, ProviderKind},
+    models::{AccountRecord, PersistedStore, ProviderKind},
     store::{history_archive_path, write_json_atomic_0600},
 };
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -14,13 +14,14 @@ use std::{
     time::Instant,
 };
 
-const HISTORY_SCHEMA_VERSION: u32 = 2;
+const HISTORY_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnalyticsRange {
     Days30,
     Days90,
     Days365,
+    Days1095,
     All,
 }
 
@@ -29,7 +30,8 @@ impl AnalyticsRange {
         match raw.unwrap_or("30d").trim().to_ascii_lowercase().as_str() {
             "90d" | "90" | "3m" => Self::Days90,
             "365d" | "365" | "1y" | "year" => Self::Days365,
-            "all" | "max" | "3y" | "lifetime" => Self::All,
+            "1095d" | "1095" | "3y" => Self::Days1095,
+            "all" | "max" | "lifetime" => Self::All,
             _ => Self::Days30,
         }
     }
@@ -39,6 +41,7 @@ impl AnalyticsRange {
             Self::Days30 => "30d",
             Self::Days90 => "90d",
             Self::Days365 => "365d",
+            Self::Days1095 => "3y",
             Self::All => "all",
         }
     }
@@ -48,9 +51,43 @@ impl AnalyticsRange {
             Self::Days30 => Some(30),
             Self::Days90 => Some(90),
             Self::Days365 => Some(365),
+            Self::Days1095 => Some(1095),
             Self::All => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountEfficiencyRow {
+    pub account_id: String,
+    pub label: String,
+    pub email: Option<String>,
+    pub provider: ProviderKind,
+    pub provider_name: String,
+    pub tier_label: String,
+    pub monthly_subscription_usd: f64,
+    pub period_subscription_usd: f64,
+    pub utilization_pct: Option<f64>,
+    pub utilized_usd: f64,
+    pub idle_usd: f64,
+    pub status: String,
+    pub tracked_days: u32,
+    pub active_days: u32,
+    pub full_burn_weeks: u32,
+    pub is_estimated: bool,
+    pub total_burned_pct: f64,
+    pub expected_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountAnalyticsInput {
+    pub account_id: String,
+    pub label: String,
+    pub email: Option<String>,
+    pub provider: ProviderKind,
+    pub tier_label: String,
+    pub monthly_subscription_usd: f64,
+    pub weekly_capacity_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +99,11 @@ pub struct ProviderSpendRow {
     pub api_usd: f64,
     pub monthly_subscription_usd: f64,
     pub period_subscription_usd: f64,
+    pub utilization_pct: Option<f64>,
+    pub utilized_usd: f64,
+    pub idle_usd: f64,
+    pub active_days: u32,
+    pub status: String,
     pub roi_multiplier: Option<f64>,
     pub net_savings_usd: f64,
     pub cost_per_session_usd: Option<f64>,
@@ -108,7 +150,7 @@ pub struct ChartSpendBucket {
     pub granularity: String, // "day" | "week" | "month"
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageAnalytics {
     pub generated_at: DateTime<Utc>,
     pub range: String,
@@ -118,6 +160,10 @@ pub struct UsageAnalytics {
     pub api_equivalent_usd_30d: f64,
     pub monthly_subscription_usd: f64,
     pub period_subscription_usd: f64,
+    pub overall_utilization_pct: Option<f64>,
+    pub total_utilized_usd: f64,
+    pub total_idle_usd: f64,
+    pub by_account: Vec<AccountEfficiencyRow>,
     pub roi_multiplier: Option<f64>,
     pub net_savings_usd: f64,
     pub total_sessions_30d: usize,
@@ -173,11 +219,22 @@ struct DailyProjectArchive {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct DailyArchive {
     #[serde(default)]
+    accounts: HashMap<String, DailyAccountArchive>,
+    #[serde(default)]
     providers: HashMap<ProviderKind, DailyProviderArchive>,
     #[serde(default)]
     models: HashMap<String, DailyModelArchive>,
     #[serde(default)]
     projects: HashMap<String, DailyProjectArchive>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DailyAccountArchive {
+    provider: ProviderKind,
+    // A price observation alone supplies no evidence of quota use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_pct_delta: Option<f64>,
+    monthly_sub_usd_snapshot: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,16 +262,9 @@ fn load_history_archive(path: &Path) -> (PersistedAnalyticsHistory, bool) {
     match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<PersistedAnalyticsHistory>(&raw) {
             Ok(parsed) => {
-                let needs_full_backfill =
-                    parsed.schema_version < HISTORY_SCHEMA_VERSION || parsed.days.is_empty();
-                if needs_full_backfill {
-                    // Upgrade schema cleanly while keeping any pre-existing older days that may no longer be on disk
-                    let mut upgraded = parsed;
-                    upgraded.schema_version = HISTORY_SCHEMA_VERSION;
-                    (upgraded, true)
-                } else {
-                    (parsed, false)
-                }
+                // V3 only adds account records. V2 local rollups are already complete.
+                let needs_full_backfill = parsed.schema_version < 2 || parsed.days.is_empty();
+                (parsed, needs_full_backfill)
             }
             Err(e) => {
                 tracing::warn!("Failed to parse history.json: {e}; rebuilding from local logs");
@@ -240,6 +290,10 @@ fn merge_daily_scan_into_history(
 
     for (day_key, fresh_day) in scanned {
         let is_today = day_key == today_key;
+        if history.schema_version == 2 && history.days.contains_key(&day_key) {
+            // V2 local rollups may be the only remaining copy after log rotation.
+            continue;
+        }
         let entry = history.days.entry(day_key.clone()).or_default();
 
         for (prov, fresh_p) in fresh_day.providers {
@@ -1169,47 +1223,329 @@ fn period_subscription_for_provider(
     (total_usd, months.max(1.0))
 }
 
-fn ensure_fresh_history(
-    provider_subs: &HashMap<ProviderKind, f64>,
-    sub_sig: (i64, i64, i64, i64, i64, u64),
-) -> PersistedAnalyticsHistory {
-    static HISTORY_CACHE: OnceLock<
-        Mutex<(Instant, (i64, i64, i64, i64, i64, u64), PersistedAnalyticsHistory)>,
-    > = OnceLock::new();
-
-    if let Some(lock) = HISTORY_CACHE.get() {
-        if let Ok(g) = lock.lock() {
-            if g.0.elapsed().as_secs() < 45 && g.1 == sub_sig {
-                return g.2.clone();
+/// Merge every available ledger day, even when the caller only requested a short report.
+fn merge_account_history(
+    history: &mut PersistedAnalyticsHistory,
+    store: &PersistedStore,
+    accounts: &[AccountAnalyticsInput],
+    today: NaiveDate,
+) -> bool {
+    let today_key = today.to_string();
+    let current_prices: HashMap<_, _> = accounts
+        .iter()
+        .map(|a| (a.account_id.as_str(), a.monthly_subscription_usd.max(0.0)))
+        .collect();
+    let mut recorded_prices: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
+    for (day, archive) in &history.days {
+        for (id, account) in &archive.accounts {
+            if let Some(price) = account.monthly_sub_usd_snapshot {
+                let rates = recorded_prices.entry(id.clone()).or_default();
+                if rates.last_key_value().is_none_or(|(_, previous)| *previous != price) {
+                    rates.insert(day.clone(), price);
+                }
             }
         }
     }
-
-    let now = Utc::now();
-    let today_key = now.format("%Y-%m-%d").to_string();
-    let path = history_archive_path();
-    let (mut history, needs_full_backfill) = load_history_archive(&path);
-
-    let lookback = if needs_full_backfill { None } else { Some(35) };
-    let scanned = scan_local_logs_by_day(now, lookback);
-    let changed = merge_daily_scan_into_history(
-        &mut history,
-        scanned,
-        &today_key,
-        provider_subs,
-        needs_full_backfill,
-    );
-    if changed {
-        if let Err(e) = write_json_atomic_0600(&path, &history) {
-            tracing::warn!("Failed to persist history.json: {e}");
+    let mut changed = false;
+    for (id, ledger) in &store.usage_ledger {
+        for delta in &ledger.daily_deltas {
+            if delta.date > today_key
+                || NaiveDate::parse_from_str(&delta.date, "%Y-%m-%d").is_err()
+                || !delta.used_pct_delta.is_finite()
+                || delta.used_pct_delta < 0.0
+            {
+                continue;
+            }
+            let day = history.days.entry(delta.date.clone()).or_default();
+            let entry = day.accounts.entry(id.clone()).or_insert(DailyAccountArchive {
+                provider: ledger.provider,
+                used_pct_delta: None,
+                monthly_sub_usd_snapshot: None,
+            });
+            if entry.used_pct_delta.is_none_or(|prior| delta.used_pct_delta > prior) {
+                entry.used_pct_delta = Some(delta.used_pct_delta);
+                changed = true;
+            }
+            if entry.monthly_sub_usd_snapshot.is_none() {
+                // On initial backfill the earliest observed plan is our estimate
+                // for older days. Later refreshes preserve the archived price.
+                let price = recorded_prices
+                    .get(id)
+                    .and_then(|rates| {
+                        rates
+                            .range(..=delta.date.clone())
+                            .next_back()
+                            .or_else(|| rates.first_key_value())
+                    })
+                    .map(|(_, &price)| price)
+                    .or_else(|| current_prices.get(id.as_str()).copied());
+                if let Some(price) = price {
+                    entry.monthly_sub_usd_snapshot = Some(price);
+                    changed = true;
+                }
+            }
         }
     }
-
-    let lock = HISTORY_CACHE.get_or_init(|| Mutex::new((Instant::now(), sub_sig, history.clone())));
-    if let Ok(mut g) = lock.lock() {
-        *g = (Instant::now(), sub_sig, history.clone());
+    for account in accounts {
+        let day = history.days.entry(today_key.clone()).or_default();
+        let entry = day.accounts.entry(account.account_id.clone()).or_insert(DailyAccountArchive {
+            provider: account.provider,
+            used_pct_delta: None,
+            monthly_sub_usd_snapshot: None,
+        });
+        let price = account.monthly_subscription_usd.max(0.0);
+        if entry.monthly_sub_usd_snapshot != Some(price) {
+            entry.monthly_sub_usd_snapshot = Some(price);
+            changed = true;
+        }
     }
+    changed
+}
+
+struct CachedHistory {
+    scanned_at: Instant,
+    history: PersistedAnalyticsHistory,
+    needs_write: bool,
+}
+
+fn ensure_fresh_history(
+    store: &PersistedStore,
+    accounts: &[AccountAnalyticsInput],
+    provider_subs: &HashMap<ProviderKind, f64>,
+    now: DateTime<Utc>,
+) -> PersistedAnalyticsHistory {
+    // Serialize refreshes so concurrent ranges cannot overwrite one another's archive updates.
+    // Cache the expensive local scan, but merge new quota observations on every request.
+    static CACHE: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    let today = now.date_naive();
+    let path = history_archive_path();
+    let cached = cache.take().filter(|c| c.needs_write || c.scanned_at.elapsed().as_secs() < 45);
+    let (scanned_at, mut history, scanned, backfill, retry_write) = match cached {
+        Some(c) => (c.scanned_at, c.history, BTreeMap::new(), false, c.needs_write),
+        None => {
+            let (history, backfill) = load_history_archive(&path);
+            let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
+            (Instant::now(), history, scan, backfill, false)
+        }
+    };
+    let local_changed = merge_daily_scan_into_history(
+        &mut history,
+        scanned,
+        &today.to_string(),
+        provider_subs,
+        backfill,
+    );
+    let quota_changed = merge_account_history(&mut history, store, accounts, today);
+    let mut needs_write = false;
+    if local_changed || quota_changed || retry_write {
+        history.updated_at = now;
+        if let Err(e) = write_json_atomic_0600(&path, &history) {
+            tracing::warn!("Failed to persist history.json: {e}");
+            needs_write = true;
+        }
+    }
+    *cache = Some(CachedHistory { scanned_at, history: history.clone(), needs_write });
     history
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn efficiency_status(pct: Option<f64>) -> &'static str {
+    match pct {
+        None => "measuring",
+        Some(p) if p >= 100.0 => "over_utilized",
+        Some(p) if p >= 80.0 => "well_used",
+        Some(p) if p >= 50.0 => "moderate",
+        Some(_) => "under_used",
+    }
+}
+
+fn weekly_snapshot(record: &AccountRecord, now: DateTime<Utc>) -> Option<f64> {
+    record
+        .windows
+        .iter()
+        .filter(|w| match w.resets_at {
+            Some(reset) => reset > now,
+            None => record.last_synced_at.is_none_or(|ts| ts > now - Duration::weeks(1)),
+        })
+        .filter(|w| {
+            w.window_seconds == Some(604800) || {
+                let label = w.label.to_ascii_lowercase();
+                label.contains("weekly") || label.contains("7d")
+            }
+        })
+        .find_map(|w| w.used_percent.or_else(|| w.remaining_percent.map(|r| 100.0 - r)))
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+type AccountDays<'a> = BTreeMap<NaiveDate, &'a DailyAccountArchive>;
+
+/// Use the last observed price until the next change. Before the first price
+/// observation the earliest known price is the available backfill estimate.
+fn account_period_subscription(
+    days: &AccountDays<'_>,
+    start: NaiveDate,
+    end: NaiveDate,
+    monthly: f64,
+) -> f64 {
+    let prices = days.iter().filter_map(|(&day, a)| Some((day, a.monthly_sub_usd_snapshot?)));
+    let mut price = prices.clone().next().map_or(monthly, |(_, p)| p);
+    let mut cursor = start;
+    let mut total = 0.0;
+    for (day, new_price) in prices.take_while(|(day, _)| *day <= end) {
+        if day > cursor {
+            total += (day - cursor).num_days() as f64 * price;
+            cursor = day;
+        }
+        price = new_price;
+    }
+    total += ((end - cursor).num_days() + 1) as f64 * price;
+    // Retain the existing one-month reporting basis for spans up to 31 days.
+    let span = (end - start).num_days() + 1;
+    round1(total / if span <= 31 { span as f64 } else { 30.4375 })
+}
+
+fn account_efficiency(
+    input: &AccountAnalyticsInput,
+    days: &AccountDays<'_>,
+    start: NaiveDate,
+    now: DateTime<Utc>,
+    seed: f64,
+    snapshot: Option<f64>,
+    is_current: bool,
+) -> AccountEfficiencyRow {
+    let today = now.date_naive();
+    let mut first_delta = None;
+    let mut burned = 0.0;
+    let mut active_days = 0;
+    let mut weeks = HashMap::new();
+    for (&day, archived) in days.range(start..=today) {
+        if let Some(delta) = archived.used_pct_delta {
+            first_delta.get_or_insert(day);
+            burned += delta;
+            active_days += u32::from(delta > 0.5);
+            *weeks.entry(day.iso_week()).or_insert(0.0) += delta;
+        }
+    }
+    let tracked_days = first_delta.map_or(u32::from(seed > 0.0 || snapshot.is_some()), |first| {
+        ((today - first).num_days() + 1) as u32
+    });
+    let uses_seed = tracked_days < 7 && seed > 0.0;
+    let uses_snapshot = tracked_days < 7
+        && !uses_seed
+        && snapshot.is_some_and(|p| p > burned || first_delta.is_none());
+    if uses_seed {
+        burned += seed;
+    } else if uses_snapshot {
+        burned = burned.max(snapshot.unwrap_or_default());
+    }
+    let expected = if tracked_days == 0 {
+        0.0
+    } else if tracked_days < 7 && (uses_seed || uses_snapshot || burned >= 80.0) {
+        100.0
+    } else {
+        (tracked_days as f64 / 7.0 * 100.0).max(14.3)
+    };
+    let pct = (expected > 0.0 && (burned > 0.0 || tracked_days >= 3))
+        .then(|| round1((burned / expected * 100.0).min(500.0)));
+    let status =
+        if tracked_days < 3 && burned < 80.0 { "measuring" } else { efficiency_status(pct) };
+    let dated_burn_weeks = weeks.values().filter(|&&p| p >= 95.0).count() as u32;
+    let undated_burn_weeks = if uses_seed || uses_snapshot {
+        // The initial window has no daily attribution.
+        ((burned / 98.0).floor() as u32).min(tracked_days.div_ceil(7))
+    } else {
+        0
+    };
+
+    let first = days.first_key_value().map_or(today, |(&day, _)| day);
+    let end = if is_current { today } else { days.last_key_value().map_or(today, |(&day, _)| day) };
+    let period_subscription_usd =
+        account_period_subscription(days, start.max(first), end, input.monthly_subscription_usd);
+    let utilized_usd = round1(period_subscription_usd * (pct.unwrap_or(0.0) / 100.0).min(1.0));
+    AccountEfficiencyRow {
+        account_id: input.account_id.clone(),
+        label: input.label.clone(),
+        email: input.email.clone(),
+        provider: input.provider,
+        provider_name: input.provider.display_name().into(),
+        tier_label: input.tier_label.clone(),
+        monthly_subscription_usd: input.monthly_subscription_usd,
+        period_subscription_usd,
+        utilization_pct: pct,
+        utilized_usd,
+        idle_usd: round1((period_subscription_usd - utilized_usd).max(0.0)),
+        status: status.into(),
+        tracked_days,
+        active_days,
+        full_burn_weeks: dated_burn_weeks.max(undated_burn_weeks),
+        is_estimated: tracked_days < 7,
+        total_burned_pct: round1(burned),
+        expected_pct: round1(expected),
+    }
+}
+
+fn weighted_utilization<'a>(
+    rows: impl Iterator<Item = &'a AccountEfficiencyRow>,
+    include_free: bool,
+) -> Option<f64> {
+    let (mut weighted, mut paid, mut sum, mut count) = (0.0, 0.0, 0.0, 0);
+    for row in rows {
+        if let Some(pct) = row.utilization_pct {
+            weighted += pct * row.period_subscription_usd;
+            paid += row.period_subscription_usd;
+            sum += pct;
+            count += 1;
+        }
+    }
+    if paid > 0.0 {
+        Some(round1(weighted / paid))
+    } else if include_free && count > 0 {
+        Some(round1(sum / f64::from(count)))
+    } else {
+        None
+    }
+}
+
+fn efficiency_order(
+    a_status: &str,
+    a_pct: Option<f64>,
+    b_status: &str,
+    b_pct: Option<f64>,
+) -> std::cmp::Ordering {
+    (a_status == "measuring")
+        .cmp(&(b_status == "measuring"))
+        .then_with(|| b_pct.partial_cmp(&a_pct).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+// The legacy caller passes only aggregate prices. For accounts without a
+// billing override, mirror the dashboard's plan estimates during the transition.
+fn inferred_plan_usd(provider: ProviderKind, plan: &str) -> f64 {
+    let p = plan.to_ascii_lowercase();
+    match provider {
+        ProviderKind::Codex
+            if ["promax", "pro_max", "500", "20x"].iter().any(|s| p.contains(s)) =>
+        {
+            500.0
+        }
+        ProviderKind::Codex if p.contains("pro") || p.contains("200") => 200.0,
+        ProviderKind::Codex if p.contains("team") || p.contains("business") => 30.0,
+        ProviderKind::Codex if p.contains("free") && !p.contains("plus") && !p.contains("20") => {
+            0.0
+        }
+        ProviderKind::Claude if p.contains("20x") || p.contains("200") => 200.0,
+        ProviderKind::Claude if p.contains("max") || p.contains("5x") || p.contains("100") => 100.0,
+        ProviderKind::Claude if p.contains("team") => 30.0,
+        ProviderKind::Antigravity if p.contains("250") => 250.0,
+        ProviderKind::Antigravity if p.contains("ultra") || p.contains("200") => 200.0,
+        ProviderKind::Antigravity if p.contains("max") || p.contains("100") => 100.0,
+        ProviderKind::Antigravity if p.contains("enterprise") => 45.0,
+        _ => 20.0,
+    }
 }
 
 pub fn compute_usage_analytics_for_range(
@@ -1219,40 +1555,76 @@ pub fn compute_usage_analytics_for_range(
     provider_subs: &HashMap<ProviderKind, f64>,
     account_weekly_caps: &HashMap<String, (ProviderKind, u64)>,
 ) -> UsageAnalytics {
-    let ledger_total_x10: i64 = store
-        .usage_ledger
-        .values()
-        .map(|l| {
-            let inc: f64 = l.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
-            ((l.seed_used_pct + inc) * 10.0).round() as i64
+    let accounts: Vec<_> = store
+        .accounts
+        .iter()
+        .filter(|acc| acc.enabled)
+        .map(|acc| {
+            let plan = acc
+                .billing
+                .plan_name
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .or(acc.plan.as_deref())
+                .unwrap_or_default();
+            let monthly = acc.billing.monthly_cost.map_or_else(
+                || inferred_plan_usd(acc.provider, plan),
+                |cost| match acc.billing.currency.as_deref() {
+                    Some("KRW" | "₩") => cost / 1400.0,
+                    _ => cost,
+                },
+            );
+            AccountAnalyticsInput {
+                account_id: acc.id.clone(),
+                label: acc.label.clone(),
+                email: acc.email.clone(),
+                provider: acc.provider,
+                tier_label: if plan.is_empty() { acc.provider.display_name() } else { plan }
+                    .to_owned(),
+                monthly_subscription_usd: monthly.max(0.0),
+                weekly_capacity_tokens: account_weekly_caps.get(&acc.id).map_or(0, |&(_, cap)| cap),
+            }
         })
-        .sum();
-    let caps_sum: u64 = account_weekly_caps
-        .values()
-        .fold(0u64, |acc, &(_, cap)| acc.saturating_add(cap / 1_000_000));
-    let sub_sig = (
-        (monthly_sub_usd * 10.0).round() as i64,
-        (provider_subs.get(&ProviderKind::Codex).copied().unwrap_or(0.0) * 10.0).round() as i64,
-        (provider_subs.get(&ProviderKind::Claude).copied().unwrap_or(0.0) * 10.0).round() as i64,
-        (provider_subs.get(&ProviderKind::Antigravity).copied().unwrap_or(0.0) * 10.0).round()
-            as i64,
-        ledger_total_x10,
-        caps_sum,
-    );
+        .collect();
+    compute_usage_analytics_with_accounts(store, range, monthly_sub_usd, provider_subs, &accounts)
+}
 
-    let history = ensure_fresh_history(provider_subs, sub_sig);
+/// Builds a report using the caller's per-account plan prices and weekly capacities.
+/// Historical quota changes and plan prices are archived regardless of the requested range.
+pub fn compute_usage_analytics_with_accounts(
+    store: &PersistedStore,
+    range: AnalyticsRange,
+    monthly_sub_usd: f64,
+    provider_subs: &HashMap<ProviderKind, f64>,
+    accounts: &[AccountAnalyticsInput],
+) -> UsageAnalytics {
     let now = Utc::now();
+    let history = ensure_fresh_history(store, accounts, provider_subs, now);
+    report_from_history(store, range, monthly_sub_usd, provider_subs, accounts, now, &history)
+}
+
+/// The archive supplied here already includes the per-day maxima of the live ledger.
+fn report_from_history(
+    store: &PersistedStore,
+    range: AnalyticsRange,
+    monthly_sub_usd: f64,
+    provider_subs: &HashMap<ProviderKind, f64>,
+    accounts: &[AccountAnalyticsInput],
+    now: DateTime<Utc>,
+    history: &PersistedAnalyticsHistory,
+) -> UsageAnalytics {
     let today = now.date_naive();
     let cutoff_7d_str = (now - Duration::days(7)).format("%Y-%m-%d").to_string();
 
-    // Archive metadata (counts days with actual activity)
+    let today_key = today.to_string();
+    // Include quota-only accounts when determining the extent of the archive.
     let archive_dates: Vec<&String> = history
         .days
         .iter()
-        .filter(|(_, d)| {
-            d.providers
-                .values()
-                .any(|p| p.local_tokens > 0 || p.sessions > 0)
+        .filter(|(key, d)| {
+            key.as_str() <= today_key.as_str()
+                && (!d.accounts.is_empty()
+                    || d.providers.values().any(|p| p.local_tokens > 0 || p.sessions > 0))
         })
         .map(|(k, _)| k)
         .collect();
@@ -1268,7 +1640,6 @@ pub fn compute_usage_analytics_for_range(
         None => archive_since_date,
     };
     let effective_start = range_start_date.max(archive_since_date);
-    let range_cutoff_str = range_start_date.format("%Y-%m-%d").to_string();
     let period_days: u32 = match range.lookback_days() {
         Some(d) => d as u32,
         None => ((today - archive_since_date).num_days().max(0) + 1) as u32,
@@ -1284,14 +1655,44 @@ pub fn compute_usage_analytics_for_range(
     let mut local_daily_by_provider: HashMap<(ProviderKind, String), u64> = HashMap::new();
     let mut local_7d_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
 
+    let current: HashMap<_, _> = accounts.iter().map(|a| (a.account_id.as_str(), a)).collect();
+    let records: HashMap<_, _> = store.accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+    let mut account_days: HashMap<&str, AccountDays> = HashMap::new();
+    let mut active_days: HashMap<ProviderKind, HashSet<&str>> = HashMap::new();
+    let mut server_daily_by_provider: HashMap<(ProviderKind, String), u64> = HashMap::new();
+
     for (day_key, da) in &history.days {
-        if *day_key < range_cutoff_str {
+        let Ok(date) = NaiveDate::parse_from_str(day_key, "%Y-%m-%d") else { continue };
+        if date > today {
+            continue;
+        }
+        for (id, account) in &da.accounts {
+            account_days.entry(id).or_default().insert(date, account);
+            if date < range_start_date {
+                continue;
+            }
+            if let Some(delta) = account.used_pct_delta {
+                if delta > 0.5 {
+                    active_days.entry(account.provider).or_default().insert(day_key);
+                }
+                if let Some(input) = current.get(id.as_str()) {
+                    let tokens =
+                        (delta / 100.0 * input.weekly_capacity_tokens as f64).round() as u64;
+                    let e = server_daily_by_provider
+                        .entry((account.provider, day_key.clone()))
+                        .or_default();
+                    *e = e.saturating_add(tokens);
+                }
+            }
+        }
+        if date < range_start_date {
             continue;
         }
         for (&prov, p) in &da.providers {
             if p.local_tokens == 0 && p.sessions == 0 {
                 continue;
             }
+            active_days.entry(prov).or_default().insert(day_key);
             let e = provider_totals.entry(prov).or_insert((0, 0.0, 0, 0, 0.0));
             e.0 = e.0.saturating_add(p.local_tokens);
             e.1 += p.local_api_usd;
@@ -1303,9 +1704,7 @@ pub fn compute_usage_analytics_for_range(
             de.0 = de.0.saturating_add(p.local_tokens);
             de.1 += p.local_api_usd;
 
-            let lp = local_daily_by_provider
-                .entry((prov, day_key.clone()))
-                .or_insert(0);
+            let lp = local_daily_by_provider.entry((prov, day_key.clone())).or_insert(0);
             *lp = lp.saturating_add(p.local_tokens);
 
             if *day_key >= cutoff_7d_str {
@@ -1321,9 +1720,7 @@ pub fn compute_usage_analytics_for_range(
             e.1 += m.api_usd;
         }
         for pr in da.projects.values() {
-            let e = project_totals
-                .entry((pr.project.clone(), pr.provider))
-                .or_insert((0, 0.0, 0));
+            let e = project_totals.entry((pr.project.clone(), pr.provider)).or_insert((0, 0.0, 0));
             e.0 = e.0.saturating_add(pr.tokens);
             e.1 += pr.api_usd;
             e.2 += pr.sessions;
@@ -1336,48 +1733,64 @@ pub fn compute_usage_analytics_for_range(
         }
     }
 
-    // Reconcile server-side cross-device quota deltas across the selected range
-    let mut server_daily_by_provider: HashMap<(ProviderKind, String), u64> = HashMap::new();
+    let mut by_account = Vec::new();
     let mut seed_7d_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
-
-    for (acc_id, ledger) in &store.usage_ledger {
-        let Some(&(prov, weekly_cap)) = account_weekly_caps.get(acc_id) else {
+    for account in accounts {
+        account_days.entry(&account.account_id).or_default();
+    }
+    for (id, days) in account_days {
+        let archived_input;
+        let live = current.get(id).copied();
+        let input = if let Some(input) = live {
+            input
+        } else if let Some((_, last)) = days.range(range_start_date..=today).next_back() {
+            archived_input = AccountAnalyticsInput {
+                account_id: id.into(),
+                label: records.get(id).map_or(id, |a| &a.label).into(),
+                email: records.get(id).and_then(|a| a.email.clone()),
+                provider: last.provider,
+                tier_label: "Archived".into(),
+                monthly_subscription_usd: days.values().rev()
+                    .find_map(|a| a.monthly_sub_usd_snapshot).unwrap_or(0.0),
+                weekly_capacity_tokens: 0,
+            };
+            &archived_input
+        } else {
             continue;
         };
-        if weekly_cap == 0 {
-            continue;
+        let seed = store
+            .usage_ledger
+            .get(id)
+            .filter(|l| l.seed_window_resets_at.is_some_and(|r| r > now))
+            .map_or(0.0, |l| l.seed_used_pct.max(0.0));
+        let snapshot = live.and_then(|_| records.get(id)).and_then(|a| weekly_snapshot(a, now));
+        if seed > 0.0 {
+            let tokens = (seed / 100.0 * input.weekly_capacity_tokens as f64).round() as u64;
+            let total = seed_7d_by_provider.entry(input.provider).or_default();
+            *total = total.saturating_add(tokens);
         }
-        for d in &ledger.daily_deltas {
-            if d.date >= range_cutoff_str && d.used_pct_delta > 0.0 {
-                let est_tok = ((d.used_pct_delta / 100.0) * weekly_cap as f64).round() as u64;
-                let e = server_daily_by_provider
-                    .entry((prov, d.date.clone()))
-                    .or_insert(0);
-                *e = e.saturating_add(est_tok);
-            }
-        }
-        let seed_in_window = ledger
-            .seed_window_resets_at
-            .map(|r| r > now)
-            .unwrap_or(false);
-        if ledger.seed_used_pct > 0.0 && seed_in_window {
-            let est_seed = ((ledger.seed_used_pct / 100.0) * weekly_cap as f64).round() as u64;
-            let e = seed_7d_by_provider.entry(prov).or_insert(0);
-            *e = e.saturating_add(est_seed);
-        }
+        provider_totals.entry(input.provider).or_default();
+        by_account.push(account_efficiency(
+            input,
+            &days,
+            range_start_date,
+            now,
+            seed,
+            snapshot,
+            live.is_some(),
+        ));
     }
+    by_account.sort_by(|a, b| {
+        efficiency_order(&a.status, a.utilization_pct, &b.status, b.utilization_pct)
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
 
-    let observed_local_by_provider: HashMap<ProviderKind, (u64, f64)> = provider_totals
-        .iter()
-        .map(|(&p, &(tok, usd, _, _, _))| (p, (tok, usd)))
-        .collect();
+    let observed_local_by_provider: HashMap<ProviderKind, (u64, f64)> =
+        provider_totals.iter().map(|(&p, &(tok, usd, _, _, _))| (p, (tok, usd))).collect();
 
     let mut remote_gap_by_provider: HashMap<ProviderKind, u64> = HashMap::new();
     for ((prov, day), server_day_tok) in server_daily_by_provider {
-        let local_day_tok = local_daily_by_provider
-            .get(&(prov, day.clone()))
-            .copied()
-            .unwrap_or(0);
+        let local_day_tok = local_daily_by_provider.get(&(prov, day.clone())).copied().unwrap_or(0);
         if server_day_tok > local_day_tok {
             let gap = server_day_tok - local_day_tok;
             let gap_usd =
@@ -1418,66 +1831,82 @@ pub fn compute_usage_analytics_for_range(
 
     let mut by_provider: Vec<ProviderSpendRow> = provider_totals
         .into_iter()
-        .map(
-            |(provider, (total_tokens, raw_usd, sessions, fast_tok, fast_usd))| {
-                total_fast_tokens = total_fast_tokens.saturating_add(fast_tok);
-                total_fast_api_usd += fast_usd;
-                let api_usd = (raw_usd * 10.0).round() / 10.0;
-                let monthly_sub =
-                    (provider_subs.get(&provider).copied().unwrap_or(0.0) * 10.0).round() / 10.0;
-                let (period_sub_raw, months) = period_subscription_for_provider(
-                    &history,
+        .map(|(provider, (total_tokens, raw_usd, sessions, fast_tok, fast_usd))| {
+            total_fast_tokens = total_fast_tokens.saturating_add(fast_tok);
+            total_fast_api_usd += fast_usd;
+            let api_usd = (raw_usd * 10.0).round() / 10.0;
+            let monthly_sub =
+                (provider_subs.get(&provider).copied().unwrap_or(0.0) * 10.0).round() / 10.0;
+            let rows = by_account.iter().filter(|a| a.provider == provider);
+            let utilization_pct = weighted_utilization(rows.clone(), true);
+            let utilized_usd = round1(rows.clone().map(|a| a.utilized_usd).sum());
+            let idle_usd = round1(rows.clone().map(|a| a.idle_usd).sum());
+            let status = if rows.clone().all(|a| a.status == "measuring") {
+                "measuring"
+            } else {
+                efficiency_status(utilization_pct)
+            };
+            let (period_sub, months) = if rows.clone().next().is_some() {
+                let span = (today - effective_start).num_days() + 1;
+                (
+                    round1(rows.map(|a| a.period_subscription_usd).sum()),
+                    round1(span as f64 / 30.4375).max(1.0),
+                )
+            } else {
+                period_subscription_for_provider(
+                    history,
                     provider,
                     monthly_sub,
                     range,
                     effective_start,
                     today,
-                );
-                let period_sub = (period_sub_raw * 10.0).round() / 10.0;
-                total_period_sub += period_sub;
-                max_billed_months = max_billed_months.max(months);
+                )
+            };
+            let period_sub = round1(period_sub);
+            total_period_sub += period_sub;
+            max_billed_months = max_billed_months.max(months);
 
-                let roi_multiplier = if period_sub > 0.0 {
-                    Some(((api_usd / period_sub) * 10.0).round() / 10.0)
-                } else {
-                    None
-                };
-                let net_savings_usd = ((api_usd - period_sub) * 10.0).round() / 10.0;
-                let cost_per_session_usd = if period_sub > 0.0 && sessions > 0 {
-                    Some(((period_sub / sessions as f64) * 100.0).round() / 100.0)
-                } else {
-                    None
-                };
-                let (remote_tokens, remote_api_usd) =
-                    remote_by_provider.get(&provider).copied().unwrap_or((0, 0.0));
-                let local_tokens = total_tokens.saturating_sub(remote_tokens);
+            let roi_multiplier = if period_sub > 0.0 {
+                Some(((api_usd / period_sub) * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            let net_savings_usd = ((api_usd - period_sub) * 10.0).round() / 10.0;
+            let cost_per_session_usd = if period_sub > 0.0 && sessions > 0 {
+                Some(((period_sub / sessions as f64) * 100.0).round() / 100.0)
+            } else {
+                None
+            };
+            let (remote_tokens, remote_api_usd) =
+                remote_by_provider.get(&provider).copied().unwrap_or((0, 0.0));
+            let local_tokens = total_tokens.saturating_sub(remote_tokens);
 
-                ProviderSpendRow {
-                    provider,
-                    provider_name: provider.display_name().to_owned(),
-                    tokens: total_tokens,
-                    local_tokens,
-                    api_usd,
-                    monthly_subscription_usd: monthly_sub,
-                    period_subscription_usd: period_sub,
-                    roi_multiplier,
-                    net_savings_usd,
-                    cost_per_session_usd,
-                    sessions,
-                    remote_tokens,
-                    remote_api_usd,
-                    fast_tokens: fast_tok,
-                }
-            },
-        )
+            ProviderSpendRow {
+                provider,
+                provider_name: provider.display_name().to_owned(),
+                tokens: total_tokens,
+                local_tokens,
+                api_usd,
+                monthly_subscription_usd: monthly_sub,
+                period_subscription_usd: period_sub,
+                utilization_pct,
+                utilized_usd,
+                idle_usd,
+                active_days: active_days.get(&provider).map_or(0, |days| days.len() as u32),
+                status: status.into(),
+                roi_multiplier,
+                net_savings_usd,
+                cost_per_session_usd,
+                sessions,
+                remote_tokens,
+                remote_api_usd,
+                fast_tokens: fast_tok,
+            }
+        })
         .collect();
-    // Default backend order: lowest actual subscription cost per task first
     by_provider.sort_by(|a, b| {
-        let ca = a.cost_per_session_usd.unwrap_or(f64::INFINITY);
-        let cb = b.cost_per_session_usd.unwrap_or(f64::INFINITY);
-        ca.partial_cmp(&cb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.sessions.cmp(&a.sessions))
+        efficiency_order(&a.status, a.utilization_pct, &b.status, b.utilization_pct)
+            .then_with(|| a.provider.as_str().cmp(b.provider.as_str()))
     });
 
     let mut top_projects: Vec<ProjectSpendRow> = project_totals
@@ -1490,11 +1919,8 @@ pub fn compute_usage_analytics_for_range(
             sessions,
         })
         .collect();
-    top_projects.sort_by(|a, b| {
-        b.api_usd
-            .partial_cmp(&a.api_usd)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    top_projects
+        .sort_by(|a, b| b.api_usd.partial_cmp(&a.api_usd).unwrap_or(std::cmp::Ordering::Equal));
     top_projects.truncate(8);
 
     let mut top_models: Vec<ModelSpendRow> = model_totals
@@ -1507,11 +1933,8 @@ pub fn compute_usage_analytics_for_range(
             api_usd: (api_usd * 10.0).round() / 10.0,
         })
         .collect();
-    top_models.sort_by(|a, b| {
-        b.api_usd
-            .partial_cmp(&a.api_usd)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    top_models
+        .sort_by(|a, b| b.api_usd.partial_cmp(&a.api_usd).unwrap_or(std::cmp::Ordering::Equal));
     top_models.truncate(10);
 
     // Daily 14d strip (kept for compatibility)
@@ -1547,13 +1970,18 @@ pub fn compute_usage_analytics_for_range(
     } else {
         None
     };
-    let net_savings_usd = ((api_equivalent_usd_30d - period_subscription_usd) * 10.0).round() / 10.0;
+    let net_savings_usd =
+        ((api_equivalent_usd_30d - period_subscription_usd) * 10.0).round() / 10.0;
 
     UsageAnalytics {
         generated_at: now,
         range: range.as_str().to_owned(),
         period_days,
         billed_months: max_billed_months,
+        overall_utilization_pct: weighted_utilization(by_account.iter(), false),
+        total_utilized_usd: round1(by_account.iter().map(|a| a.utilized_usd).sum()),
+        total_idle_usd: round1(by_account.iter().map(|a| a.idle_usd).sum()),
+        by_account,
         total_tokens_30d,
         api_equivalent_usd_30d,
         monthly_subscription_usd: (monthly_sub_usd * 10.0).round() / 10.0,
@@ -1622,7 +2050,7 @@ fn build_chart_buckets(
             }
             out
         }
-        AnalyticsRange::Days365 | AnalyticsRange::All => {
+        AnalyticsRange::Days365 | AnalyticsRange::Days1095 | AnalyticsRange::All => {
             let mut monthly: BTreeMap<String, (u64, f64)> = BTreeMap::new();
             for (day_key, &(tok, usd)) in daily_totals {
                 if day_key.len() >= 7 {
@@ -1632,8 +2060,12 @@ fn build_chart_buckets(
                     e.1 += usd;
                 }
             }
-            // Build contiguous month sequence (up to 12 months for 365d, up to 36 months for All)
-            let max_months = if range == AnalyticsRange::Days365 { 12 } else { 36 };
+            // All-time charts include every archived month.
+            let max_months = match range {
+                AnalyticsRange::Days365 => 12,
+                AnalyticsRange::Days1095 => 36,
+                _ => usize::MAX,
+            };
             let start_ym = if range == AnalyticsRange::Days365 {
                 let mut y = today.year();
                 let mut m = today.month() as i32 - 11;
@@ -1680,63 +2112,157 @@ fn build_chart_buckets(
 }
 
 pub fn export_analytics_csv(a: &UsageAnalytics) -> String {
-    let mut out = String::from("\u{FEFF}"); // UTF-8 BOM for clean Excel / Numbers Korean rendering
-    out.push_str("section,provider,name,speed_tier,sessions,tokens,remote_tokens,api_usd,subscription_usd,cost_per_session_usd,roi_multiplier\n");
-    out.push_str(&format!(
-        "summary,all,{} ({}d),, {},{},{},{:.2},{:.2},{},{}\n",
-        a.range,
-        a.period_days,
-        a.total_sessions_30d,
-        a.total_tokens_30d,
-        a.remote_tokens_30d,
-        a.api_equivalent_usd_30d,
-        a.period_subscription_usd,
-        if a.total_sessions_30d > 0 && a.period_subscription_usd > 0.0 {
-            format!("{:.2}", a.period_subscription_usd / a.total_sessions_30d as f64)
-        } else {
-            String::new()
-        },
-        a.roi_multiplier.map(|v| format!("{v:.1}")).unwrap_or_default(),
-    ));
+    let columns = [
+        "section",
+        "provider",
+        "name",
+        "speed_tier",
+        "sessions",
+        "tokens",
+        "remote_tokens",
+        "api_usd",
+        "subscription_usd",
+        "cost_per_session_usd",
+        "roi_multiplier",
+        "utilization_pct",
+        "utilized_usd",
+        "idle_usd",
+        "status",
+        "active_days",
+        "account_id",
+        "tier_label",
+        "email",
+        "monthly_subscription_usd",
+        "tracked_days",
+        "full_burn_weeks",
+        "is_estimated",
+        "total_burned_pct",
+        "expected_pct",
+    ];
+    let mut out = format!("\u{FEFF}{}\n", columns.join(","));
+    let mut row = |fields: &[&str]| {
+        for (i, field) in fields.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if field.contains([',', '"', '\n', '\r']) {
+                out.push('"');
+                out.push_str(&field.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+        for _ in fields.len()..columns.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    };
+    let pct = |v: Option<f64>| v.map(|v| format!("{v:.1}")).unwrap_or_default();
+    let cost = |v: Option<f64>| v.map(|v| format!("{v:.2}")).unwrap_or_default();
+    row(&[
+        "summary",
+        "all",
+        &format!("{} ({}d)", a.range, a.period_days),
+        "",
+        &a.total_sessions_30d.to_string(),
+        &a.total_tokens_30d.to_string(),
+        &a.remote_tokens_30d.to_string(),
+        &format!("{:.2}", a.api_equivalent_usd_30d),
+        &format!("{:.2}", a.period_subscription_usd),
+        &cost(
+            (a.total_sessions_30d > 0 && a.period_subscription_usd > 0.0)
+                .then(|| a.period_subscription_usd / a.total_sessions_30d as f64),
+        ),
+        &pct(a.roi_multiplier),
+        &pct(a.overall_utilization_pct),
+        &format!("{:.1}", a.total_utilized_usd),
+        &format!("{:.1}", a.total_idle_usd),
+    ]);
     for p in &a.by_provider {
-        out.push_str(&format!(
-            "provider,{},\"{}\",,{},{},{},{:.2},{:.2},{},{}\n",
+        row(&[
+            "provider",
             p.provider.as_str(),
-            p.provider_name.replace('"', "\"\""),
-            p.sessions,
-            p.tokens,
-            p.remote_tokens,
-            p.api_usd,
-            p.period_subscription_usd,
-            p.cost_per_session_usd.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            p.roi_multiplier.map(|v| format!("{v:.1}")).unwrap_or_default(),
-        ));
+            &p.provider_name,
+            "",
+            &p.sessions.to_string(),
+            &p.tokens.to_string(),
+            &p.remote_tokens.to_string(),
+            &format!("{:.2}", p.api_usd),
+            &format!("{:.2}", p.period_subscription_usd),
+            &cost(p.cost_per_session_usd),
+            &pct(p.roi_multiplier),
+            &pct(p.utilization_pct),
+            &format!("{:.1}", p.utilized_usd),
+            &format!("{:.1}", p.idle_usd),
+            &p.status,
+            &p.active_days.to_string(),
+        ]);
+    }
+    for acc in &a.by_account {
+        row(&[
+            "account",
+            acc.provider.as_str(),
+            &acc.label,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &format!("{:.2}", acc.period_subscription_usd),
+            "",
+            "",
+            &pct(acc.utilization_pct),
+            &format!("{:.1}", acc.utilized_usd),
+            &format!("{:.1}", acc.idle_usd),
+            &acc.status,
+            &acc.active_days.to_string(),
+            &acc.account_id,
+            &acc.tier_label,
+            acc.email.as_deref().unwrap_or(""),
+            &format!("{:.2}", acc.monthly_subscription_usd),
+            &acc.tracked_days.to_string(),
+            &acc.full_burn_weeks.to_string(),
+            &acc.is_estimated.to_string(),
+            &format!("{:.1}", acc.total_burned_pct),
+            &format!("{:.1}", acc.expected_pct),
+        ]);
     }
     for m in &a.top_models {
-        out.push_str(&format!(
-            "model,{},\"{}\",\"{}\",0,{},0,{:.2},,,\n",
+        row(&[
+            "model",
             m.provider.as_str(),
-            m.model.replace('"', "\"\""),
+            &m.model,
             m.speed_tier.as_deref().unwrap_or("Standard"),
-            m.tokens,
-            m.api_usd,
-        ));
+            "0",
+            &m.tokens.to_string(),
+            "0",
+            &format!("{:.2}", m.api_usd),
+        ]);
     }
-    for pr in &a.top_projects {
-        out.push_str(&format!(
-            "project,{},\"{}\",,{},{},0,{:.2},,,\n",
-            pr.provider.as_str(),
-            pr.project.replace('"', "\"\""),
-            pr.sessions,
-            pr.tokens,
-            pr.api_usd,
-        ));
+    for p in &a.top_projects {
+        row(&[
+            "project",
+            p.provider.as_str(),
+            &p.project,
+            "",
+            &p.sessions.to_string(),
+            &p.tokens.to_string(),
+            "0",
+            &format!("{:.2}", p.api_usd),
+        ]);
     }
     for b in &a.chart_buckets {
-        out.push_str(&format!(
-            "series,{},\"{}\",,0,{},0,{:.2},,,\n",
-            b.granularity, b.key, b.tokens, b.api_usd
-        ));
+        row(&[
+            "series",
+            &b.granularity,
+            &b.key,
+            "",
+            "0",
+            &b.tokens.to_string(),
+            "0",
+            &format!("{:.2}", b.api_usd),
+        ]);
     }
     out
 }
@@ -1744,6 +2270,361 @@ pub fn export_analytics_csv(a: &UsageAnalytics) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::models::{AccountUsageLedger, DailyQuotaDelta};
+
+    fn fixture_now() -> DateTime<Utc> {
+        "2026-12-06T12:00:00Z".parse().unwrap() // Sunday
+    }
+
+    fn account(id: &str, monthly: f64) -> AccountAnalyticsInput {
+        AccountAnalyticsInput {
+            account_id: id.into(),
+            label: id.into(),
+            email: None,
+            provider: ProviderKind::Codex,
+            tier_label: "Test plan".into(),
+            monthly_subscription_usd: monthly,
+            weekly_capacity_tokens: 0,
+        }
+    }
+
+    fn ledger(deltas: &[(i64, f64)]) -> AccountUsageLedger {
+        AccountUsageLedger {
+            provider: ProviderKind::Codex,
+            last_weekly_used_pct: None,
+            last_weekly_resets_at: None,
+            seed_used_pct: 0.0,
+            seed_window_resets_at: None,
+            daily_deltas: deltas
+                .iter()
+                .map(|&(ago, delta)| DailyQuotaDelta {
+                    date: (fixture_now().date_naive() - Duration::days(ago)).to_string(),
+                    used_pct_delta: delta,
+                })
+                .collect(),
+        }
+    }
+
+    fn fixture_report(
+        history: &mut PersistedAnalyticsHistory,
+        store: &PersistedStore,
+        inputs: &[AccountAnalyticsInput],
+        range: AnalyticsRange,
+    ) -> UsageAnalytics {
+        let mut subs = HashMap::new();
+        for input in inputs {
+            *subs.entry(input.provider).or_default() += input.monthly_subscription_usd;
+        }
+        let now = fixture_now();
+        merge_account_history(history, store, inputs, now.date_naive());
+        report_from_history(store, range, subs.values().sum(), &subs, inputs, now, history)
+    }
+
+    #[test]
+    fn over_utilized_account_caps_dollars_at_the_subscription_price() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("over".into(), ledger(&[(6, 65.0), (1, 75.0)]));
+        let report = fixture_report(
+            &mut Default::default(),
+            &store,
+            &[account("over", 500.0)],
+            AnalyticsRange::Days30,
+        );
+        let a = &report.by_account[0];
+        assert_eq!((a.tracked_days, a.active_days, a.full_burn_weeks), (7, 2, 1));
+        assert_eq!((a.expected_pct, a.total_burned_pct), (100.0, 140.0));
+        assert_eq!(a.utilization_pct, Some(140.0));
+        assert_eq!((a.utilized_usd, a.idle_usd), (500.0, 0.0));
+        assert_eq!(a.status, "over_utilized");
+        assert!(!a.is_estimated);
+    }
+
+    #[test]
+    fn under_utilized_account_splits_the_paid_dollars() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("under".into(), ledger(&[(6, 10.0), (0, 25.0)]));
+        let report = fixture_report(
+            &mut Default::default(),
+            &store,
+            &[account("under", 200.0)],
+            AnalyticsRange::Days30,
+        );
+        let a = &report.by_account[0];
+        assert_eq!(a.utilization_pct, Some(35.0));
+        assert_eq!((a.utilized_usd, a.idle_usd), (70.0, 130.0));
+        assert_eq!(a.status, "under_used");
+    }
+
+    #[test]
+    fn provider_weights_by_subscription_and_counts_distinct_activity_dates() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("a".into(), ledger(&[(6, 70.0), (0, 30.0)]));
+        store.usage_ledger.insert("b".into(), ledger(&[(6, 20.0), (0, 30.0)]));
+        let mut history = PersistedAnalyticsHistory::default();
+        for ago in [0, 4] {
+            let day = (fixture_now().date_naive() - Duration::days(ago)).to_string();
+            history
+                .days
+                .entry(day)
+                .or_default()
+                .providers
+                .entry(ProviderKind::Codex)
+                .or_default()
+                .sessions = 1;
+        }
+        let report = fixture_report(
+            &mut history,
+            &store,
+            &[account("b", 200.0), account("a", 500.0)],
+            AnalyticsRange::Days30,
+        );
+        let p = &report.by_provider[0];
+        assert_eq!(p.utilization_pct, Some(85.7));
+        assert_eq!((p.utilized_usd, p.idle_usd, p.active_days), (600.0, 100.0, 3));
+        assert_eq!(p.status, "well_used");
+        assert_eq!(report.by_account[0].account_id, "a");
+        assert_eq!(report.overall_utilization_pct, Some(85.7));
+        assert_eq!((report.total_utilized_usd, report.total_idle_usd), (600.0, 100.0));
+        assert_eq!(report.period_subscription_usd, 700.0);
+    }
+
+    #[test]
+    fn new_account_is_measuring_and_sorts_after_established_accounts() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("new".into(), ledger(&[(0, 10.0)]));
+        store.usage_ledger.insert("established".into(), ledger(&[(6, 5.0)]));
+        let mut new = account("new", 20.0);
+        new.label = "A, \"quoted\" account".into();
+        let report = fixture_report(
+            &mut Default::default(),
+            &store,
+            &[new.clone(), account("established", 0.0)],
+            AnalyticsRange::Days30,
+        );
+        let a = &report.by_account[1];
+        assert_eq!(
+            (a.account_id.as_str(), a.status.as_str(), a.tracked_days),
+            ("new", "measuring", 1)
+        );
+        assert_eq!(a.expected_pct, 14.3);
+        assert!(a.is_estimated);
+        let csv = export_analytics_csv(&report);
+        assert!(csv.contains("account,codex,\"A, \"\"quoted\"\" account\""));
+        store.usage_ledger.remove("established");
+        let new_only =
+            fixture_report(&mut Default::default(), &store, &[new], AnalyticsRange::Days30);
+        assert_eq!(new_only.by_provider[0].status, "measuring");
+    }
+
+    #[test]
+    fn active_seed_and_weekly_snapshot_never_double_count_or_extrapolate_early_burns() {
+        let mut store = PersistedStore::default();
+        let mut l = ledger(&[(0, 10.0)]);
+        l.seed_used_pct = 75.0;
+        l.seed_window_resets_at = Some(fixture_now() + Duration::days(2));
+        store.usage_ledger.insert("seeded".into(), l);
+        store.accounts.push(serde_json::from_value(serde_json::json!({
+            "id": "seeded", "provider":"codex", "source":"manual", "label":"seeded", "enabled":true,
+            "windows":[{"id":"weekly", "label":"Weekly", "used_percent":85.0,"window_seconds":604800}]
+        })).unwrap());
+        let inputs = [account("seeded", 100.0)];
+        let report =
+            fixture_report(&mut Default::default(), &store, &inputs, AnalyticsRange::Days30);
+        let a = &report.by_account[0];
+        assert_eq!(
+            (a.utilization_pct, a.total_burned_pct, a.expected_pct),
+            (Some(85.0), 85.0, 100.0)
+        );
+        assert_eq!((a.tracked_days, a.active_days, a.status.as_str()), (1, 1, "well_used"));
+        assert!(a.is_estimated);
+
+        store.usage_ledger.clear();
+        let snapshot =
+            fixture_report(&mut Default::default(), &store, &inputs, AnalyticsRange::Days30);
+        let a = &snapshot.by_account[0];
+        assert_eq!((a.utilization_pct, a.active_days), (Some(85.0), 0));
+        store.accounts.clear();
+        store.usage_ledger.insert("seeded".into(), ledger(&[(0, 90.0)]));
+        let early =
+            fixture_report(&mut Default::default(), &store, &inputs, AnalyticsRange::Days30);
+        assert_eq!(early.by_account[0].utilization_pct, Some(90.0));
+    }
+
+    #[test]
+    fn free_plans_use_a_provider_mean_and_missing_data_contributes_no_weight() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("free_a".into(), ledger(&[(6, 50.0)]));
+        store.usage_ledger.insert("free_b".into(), ledger(&[(6, 10.0)]));
+        let inputs = [account("free_a", 0.0), account("free_b", 0.0), account("paid", 200.0)];
+        let report =
+            fixture_report(&mut Default::default(), &store, &inputs, AnalyticsRange::Days30);
+        assert_eq!(report.by_provider[0].utilization_pct, Some(30.0));
+        assert_eq!(report.overall_utilization_pct, None);
+        let unknown = report.by_account.last().unwrap();
+        assert_eq!(
+            (unknown.utilization_pct, unknown.status.as_str(), unknown.tracked_days),
+            (None, "measuring", 0)
+        );
+        assert_eq!((unknown.utilized_usd, unknown.idle_usd), (0.0, 200.0));
+    }
+
+    #[test]
+    fn overall_weights_paid_accounts_with_data_across_providers() {
+        let mut store = PersistedStore::default();
+        let mut claude = account("claude", 200.0);
+        claude.provider = ProviderKind::Claude;
+        let mut claude_ledger = ledger(&[(6, 50.0)]);
+        claude_ledger.provider = claude.provider;
+        store.usage_ledger.insert("claude".into(), claude_ledger);
+        store.usage_ledger.insert("codex".into(), ledger(&[(6, 100.0)]));
+        store.usage_ledger.insert("free".into(), ledger(&[(6, 5.0)]));
+        let inputs =
+            [claude, account("codex", 500.0), account("free", 0.0), account("unknown", 1000.0)];
+        let report =
+            fixture_report(&mut Default::default(), &store, &inputs, AnalyticsRange::Days30);
+        assert_eq!(report.by_provider.len(), 2);
+        assert_eq!(report.by_provider[0].utilization_pct, Some(100.0));
+        assert_eq!(report.by_provider[1].utilization_pct, Some(50.0));
+        assert_eq!(report.overall_utilization_pct, Some(85.7));
+        assert_eq!((report.total_utilized_usd, report.total_idle_usd), (600.0, 1100.0));
+    }
+
+    #[test]
+    fn cap_outliers_and_count_full_burns_by_iso_week() {
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert(
+            "many".into(),
+            ledger(&[(6, 100.0), (5, 100.0), (4, 100.0), (3, 100.0), (2, 100.0), (1, 100.0)]),
+        );
+        store.usage_ledger.insert("weeks".into(), ledger(&[(13, 96.0), (6, 95.0)]));
+        let report = fixture_report(
+            &mut Default::default(),
+            &store,
+            &[account("many", 200.0), account("weeks", 100.0)],
+            AnalyticsRange::Days30,
+        );
+        let many = &report.by_account[0];
+        assert_eq!(
+            (many.total_burned_pct, many.utilization_pct, many.full_burn_weeks),
+            (600.0, Some(500.0), 1)
+        );
+        assert_eq!((many.utilized_usd, many.idle_usd), (200.0, 0.0));
+        let weeks = &report.by_account[1];
+        assert_eq!(
+            (weeks.total_burned_pct, weeks.utilization_pct, weeks.full_burn_weeks),
+            (191.0, Some(95.5), 2)
+        );
+    }
+
+    #[test]
+    fn v2_history_survives_upgrade_ledger_replay_and_account_removal() {
+        let path =
+            std::env::temp_dir().join(format!("nocap-fixture-{}.json", uuid::Uuid::new_v4()));
+        let local = serde_json::json!({"codex":{
+            "local_tokens":400, "local_api_usd":3.0, "sessions":7,
+            "fast_tokens":50, "fast_api_usd":1.0, "monthly_sub_usd_snapshot":100.0
+        }});
+        let v2 = serde_json::json!({
+            "schema_version":2, "updated_at":"2026-11-30T00:00:00Z",
+            "days":{
+                "2026-11-30":{"providers":local,"models":{},"projects":{}},
+                "2020-01-01":{"providers":local,"models":{},"projects":{}}
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
+        let (mut history, backfill) = load_history_archive(&path);
+        assert!(!backfill);
+        let mut scan = BTreeMap::new();
+        let mut shrunk = DailyArchive::default();
+        shrunk.providers.entry(ProviderKind::Codex).or_default().local_tokens = 1;
+        scan.insert("2026-11-30".into(), shrunk);
+        assert!(merge_daily_scan_into_history(
+            &mut history,
+            scan,
+            "2026-12-06",
+            &HashMap::new(),
+            backfill
+        ));
+
+        let inputs = [account("archived", 200.0)];
+        let mut store = PersistedStore::default();
+        store.usage_ledger.insert("archived".into(), ledger(&[(6, 20.0), (3, 30.0)]));
+        assert!(merge_account_history(&mut history, &store, &inputs, fixture_now().date_naive()));
+        store.usage_ledger.insert("archived".into(), ledger(&[(6, 5.0), (3, 35.0), (0, 10.0)]));
+        assert!(merge_account_history(&mut history, &store, &inputs, fixture_now().date_naive()));
+        assert!(!merge_account_history(&mut history, &store, &inputs, fixture_now().date_naive()));
+        write_json_atomic_0600(&path, &history).unwrap();
+        let (mut restored, backfill) = load_history_archive(&path);
+        fs::remove_file(path).unwrap();
+        assert!(!backfill);
+        assert_eq!(restored.schema_version, 3);
+        let serialized = serde_json::to_value(&restored).unwrap();
+        for day in ["2020-01-01", "2026-11-30"] {
+            for field in ["providers", "models", "projects"] {
+                assert_eq!(serialized["days"][day][field], v2["days"][day][field]);
+            }
+        }
+        assert_eq!(
+            serialized["days"]["2026-11-30"]["accounts"]["archived"]["used_pct_delta"],
+            20.0
+        );
+        assert_eq!(
+            serialized["days"]["2026-12-06"]["accounts"]["archived"]["monthly_sub_usd_snapshot"],
+            200.0
+        );
+        for range in [AnalyticsRange::Days365, AnalyticsRange::Days1095, AnalyticsRange::All] {
+            let report = fixture_report(&mut restored, &PersistedStore::default(), &[], range);
+            let a = &report.by_account[0];
+            assert_eq!((a.utilization_pct, a.utilized_usd, a.idle_usd), (Some(65.0), 130.0, 70.0));
+            assert_eq!(report.overall_utilization_pct, Some(65.0));
+            assert_eq!(
+                report.by_provider[0].active_days,
+                3 + u32::from(range == AnalyticsRange::All)
+            );
+        }
+    }
+
+    #[test]
+    fn long_ranges_apply_cutoffs_and_historical_prices_after_deletion() {
+        let mut history = PersistedAnalyticsHistory::default();
+        for (ago, delta, price) in
+            [(1200, 50.0, 50.0), (400, 90.0, 100.0), (6, 35.0, 200.0), (0, 0.5, 200.0)]
+        {
+            let key = (fixture_now().date_naive() - Duration::days(ago)).to_string();
+            history.days.entry(key).or_default().accounts.insert(
+                "old".into(),
+                DailyAccountArchive {
+                    provider: ProviderKind::Claude,
+                    used_pct_delta: Some(delta),
+                    monthly_sub_usd_snapshot: Some(price),
+                },
+            );
+        }
+        for (range, days, burn, active, period) in [
+            (AnalyticsRange::Days365, 7, 35.5, 1, (358.0 * 100.0 + 7.0 * 200.0) / 30.4375),
+            (
+                AnalyticsRange::from_str_lossy(Some("3y")),
+                401,
+                125.5,
+                2,
+                (694.0 * 50.0 + 394.0 * 100.0 + 7.0 * 200.0) / 30.4375,
+            ),
+            (
+                AnalyticsRange::All,
+                1201,
+                175.5,
+                3,
+                (800.0 * 50.0 + 394.0 * 100.0 + 7.0 * 200.0) / 30.4375,
+            ),
+        ] {
+            let report = fixture_report(&mut history, &Default::default(), &[], range);
+            let a = &report.by_account[0];
+            assert_eq!((a.tracked_days, a.total_burned_pct, a.active_days), (days, burn, active));
+            assert_eq!(a.period_subscription_usd, round1(period));
+            assert_eq!(report.by_provider[0].period_subscription_usd, a.period_subscription_usd);
+        }
+    }
 
     #[test]
     fn model_pricing_covers_2026_models_and_legacy_tiers() {
