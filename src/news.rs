@@ -1,7 +1,7 @@
 use crate::models::{
     CodexResetForecast, NewsFeedItem, NewsSnapshot, ProviderKind, UpcomingGlobalReset,
 };
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use reqwest::Client;
 use serde_json::Value;
 
@@ -384,24 +384,37 @@ pub fn parse_announced_reset_time(text: &str, announced_at: DateTime<Utc>) -> Op
     }
 
     // Case 2: "<hour>[:<min>](am|pm) <tz>" (e.g. "4pm pst", "4:30pm pt", "18:00 utc")
-    let is_dst_month = (4..=10).contains(&announced_at.month());
-    let mut tz_offset_secs: Option<i32> = None;
+    #[derive(Clone, Copy)]
+    enum ParsedTz {
+        Fixed(i32),
+        UsDst(i32), // standard UTC offset hours (e.g. -8 for PT, -5 for ET); adds +1h during US DST
+    }
+
+    let mut parsed_tz: Option<ParsedTz> = None;
     let mut parsed_hm: Option<(u32, u32)> = None;
 
     for (i, tok) in tokens.iter().enumerate() {
         let maybe_tz = match tok.as_str() {
-            "pst" => Some(-8 * 3600),
-            "pdt" => Some(-7 * 3600),
-            "pt" => Some(if is_dst_month { -7 * 3600 } else { -8 * 3600 }),
-            "est" => Some(-5 * 3600),
-            "edt" => Some(-4 * 3600),
-            "et" => Some(if is_dst_month { -4 * 3600 } else { -5 * 3600 }),
-            "utc" | "gmt" => Some(0),
-            "kst" | "jst" => Some(9 * 3600),
+            "pst" => Some(ParsedTz::Fixed(-8 * 3600)),
+            "pdt" => Some(ParsedTz::Fixed(-7 * 3600)),
+            "pt" => Some(ParsedTz::UsDst(-8)),
+            "mst" => Some(ParsedTz::Fixed(-7 * 3600)),
+            "mdt" => Some(ParsedTz::Fixed(-6 * 3600)),
+            "mt" => Some(ParsedTz::UsDst(-7)),
+            "cst" => Some(ParsedTz::Fixed(-6 * 3600)),
+            "cdt" => Some(ParsedTz::Fixed(-5 * 3600)),
+            "ct" => Some(ParsedTz::UsDst(-6)),
+            "est" => Some(ParsedTz::Fixed(-5 * 3600)),
+            "edt" => Some(ParsedTz::Fixed(-4 * 3600)),
+            "et" => Some(ParsedTz::UsDst(-5)),
+            "utc" | "gmt" => Some(ParsedTz::Fixed(0)),
+            "cet" => Some(ParsedTz::Fixed(3600)),
+            "cest" => Some(ParsedTz::Fixed(2 * 3600)),
+            "kst" | "jst" => Some(ParsedTz::Fixed(9 * 3600)),
             _ => None,
         };
-        if let Some(off) = maybe_tz {
-            tz_offset_secs = Some(off);
+        if let Some(tz) = maybe_tz {
+            parsed_tz = Some(tz);
             // Look 1 or 2 tokens backward for time like "4pm", "4:30pm", or "4" + "pm"
             if i >= 1 {
                 if let Some(hm) = parse_clock_token(&tokens[i - 1]) {
@@ -419,19 +432,96 @@ pub fn parse_announced_reset_time(text: &str, announced_at: DateTime<Utc>) -> Op
     }
 
     let (hour, min) = parsed_hm?;
-    let offset = FixedOffset::east_opt(tz_offset_secs.unwrap_or(-8 * 3600))?;
-    let announced_in_tz = announced_at.with_timezone(&offset);
+    let tz = parsed_tz.unwrap_or(ParsedTz::UsDst(-8));
+    let announced_offset_secs = match tz {
+        ParsedTz::Fixed(secs) => secs,
+        ParsedTz::UsDst(std_hrs) => us_offset_secs_at_utc(announced_at, std_hrs),
+    };
+    let announced_offset = FixedOffset::east_opt(announced_offset_secs)?;
+    let announced_in_tz = announced_at.with_timezone(&announced_offset);
     let mut target_date = announced_in_tz.date_naive();
     if lower.contains("tomorrow") {
         target_date += Duration::days(1);
     }
-    let naive_dt = target_date.and_time(NaiveTime::from_hms_opt(hour, min, 0)?);
-    let mut candidate = offset.from_local_datetime(&naive_dt).single()?.with_timezone(&Utc);
+
+    let build_candidate = |date: NaiveDate| -> Option<DateTime<Utc>> {
+        let target_offset_secs = match tz {
+            ParsedTz::Fixed(secs) => secs,
+            ParsedTz::UsDst(std_hrs) => us_offset_secs_for_local(date, hour, std_hrs),
+        };
+        let target_offset = FixedOffset::east_opt(target_offset_secs)?;
+        let naive_dt = date.and_time(NaiveTime::from_hms_opt(hour, min, 0)?);
+        target_offset
+            .from_local_datetime(&naive_dt)
+            .single()
+            .map(|d| d.with_timezone(&Utc))
+    };
+
+    let mut candidate = build_candidate(target_date)?;
     // If "today"/unspecified clock already passed by >1h relative to announced_at, roll +1 day
+    // (re-evaluating DST offset on the rolled date in case it crosses a DST transition day).
     if !lower.contains("tomorrow") && candidate < announced_at - Duration::hours(1) {
-        candidate += Duration::days(1);
+        candidate = build_candidate(target_date + Duration::days(1))?;
     }
     Some(candidate)
+}
+
+/// Returns the Nth Sunday (1-indexed) of `month` in `year`.
+fn nth_sunday(year: i32, month: u32, n: u32) -> Option<NaiveDate> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let days_until_sun = (7 - first.weekday().num_days_from_sunday()) % 7;
+    NaiveDate::from_ymd_opt(year, month, 1 + days_until_sun + (n - 1) * 7)
+}
+
+/// Exact US DST rule (2nd Sunday of March 02:00 local -> 1st Sunday of November 02:00 local)
+/// evaluated for a UTC instant.
+fn us_offset_secs_at_utc(dt_utc: DateTime<Utc>, std_offset_hours: i32) -> i32 {
+    let year = dt_utc.year();
+    let is_dst = match (nth_sunday(year, 3, 2), nth_sunday(year, 11, 1)) {
+        (Some(spring_date), Some(fall_date)) => {
+            let spring_naive = spring_date
+                .and_hms_opt(2, 0, 0)
+                .unwrap_or_else(|| spring_date.and_hms_opt(0, 0, 0).unwrap());
+            let fall_naive = fall_date
+                .and_hms_opt(1, 0, 0)
+                .unwrap_or_else(|| fall_date.and_hms_opt(0, 0, 0).unwrap());
+            let spring_utc = DateTime::<Utc>::from_naive_utc_and_offset(spring_naive, Utc)
+                - Duration::hours(std_offset_hours as i64);
+            let fall_utc = DateTime::<Utc>::from_naive_utc_and_offset(fall_naive, Utc)
+                - Duration::hours(std_offset_hours as i64);
+            dt_utc >= spring_utc && dt_utc < fall_utc
+        }
+        _ => false,
+    };
+    (if is_dst {
+        std_offset_hours + 1
+    } else {
+        std_offset_hours
+    }) * 3600
+}
+
+/// Exact US DST rule evaluated for a target local calendar date and hour.
+fn us_offset_secs_for_local(date: NaiveDate, local_hour: u32, std_offset_hours: i32) -> i32 {
+    let year = date.year();
+    let is_dst = match (nth_sunday(year, 3, 2), nth_sunday(year, 11, 1)) {
+        (Some(spring_date), Some(fall_date)) => {
+            if date > spring_date && date < fall_date {
+                true
+            } else if date == spring_date {
+                local_hour >= 2
+            } else if date == fall_date {
+                local_hour < 2
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    (if is_dst {
+        std_offset_hours + 1
+    } else {
+        std_offset_hours
+    }) * 3600
 }
 
 fn parse_clock_token(tok: &str) -> Option<(u32, u32)> {
@@ -746,6 +836,54 @@ mod tests {
         )
         .expect("should parse 4pm PST tomorrow");
         assert_eq!(parsed.to_rfc3339(), "2026-12-02T00:00:00+00:00");
+    }
+
+    #[test]
+    fn handles_us_dst_transitions_accurately_for_pt_and_et() {
+        // 2026 US DST: starts 2026-03-08 (2nd Sun of Mar), ends 2026-11-01 (1st Sun of Nov)
+
+        // 1. Before DST starts (2026-03-05 16:00 PT -> PST UTC-8 -> 2026-03-06T00:00:00Z)
+        let mar5 = DateTime::parse_from_rfc3339("2026-03-05T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let p1 = parse_announced_reset_time("Global reset today around 4pm PT", mar5).unwrap();
+        assert_eq!(p1.to_rfc3339(), "2026-03-06T00:00:00+00:00");
+
+        // 2. Spring-forward eve: posted 2026-03-07 22:00 PST (= 2026-03-08T06:00:00Z)
+        //    "tomorrow around 4pm PT" -> 2026-03-08 16:00 PDT (UTC-7!) -> 2026-03-08T23:00:00Z
+        let spring_eve = DateTime::parse_from_rfc3339("2026-03-08T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let p2 = parse_announced_reset_time("Global reset tomorrow around 4pm PT", spring_eve)
+            .unwrap();
+        assert_eq!(p2.to_rfc3339(), "2026-03-08T23:00:00+00:00");
+
+        // 3. Mid-March after DST starts (previously broken by 4..=10 month check!)
+        //    2026-03-15 16:00 PT -> PDT UTC-7 -> 2026-03-15T23:00:00Z (= Mar 16 08:00 KST)
+        let mar15 = DateTime::parse_from_rfc3339("2026-03-15T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let p3 = parse_announced_reset_time("Global reset around 4pm PT", mar15).unwrap();
+        assert_eq!(p3.to_rfc3339(), "2026-03-15T23:00:00+00:00");
+
+        // 4. Early November BEFORE 1st Sunday (2024-11-02; 1st Sun is Nov 3, 2024)
+        //    2024-11-02 16:00 PT -> still PDT UTC-7 -> 2024-11-02T23:00:00Z
+        let nov2_2024 = DateTime::parse_from_rfc3339("2024-11-02T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let p4 = parse_announced_reset_time("Global reset around 4pm PT", nov2_2024).unwrap();
+        assert_eq!(p4.to_rfc3339(), "2024-11-02T23:00:00+00:00");
+
+        // 5. Fall-back day after 2am (2026-11-01 16:00 PT -> PST UTC-8 -> 2026-11-02T00:00:00Z)
+        let nov1_2026 = DateTime::parse_from_rfc3339("2026-11-01T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let p5 = parse_announced_reset_time("Global reset around 4pm PT", nov1_2026).unwrap();
+        assert_eq!(p5.to_rfc3339(), "2026-11-02T00:00:00+00:00");
+
+        // 6. ET in March after DST starts (EDT UTC-4): 2026-03-15 16:00 ET -> 20:00 UTC
+        let p6 = parse_announced_reset_time("Global reset around 4pm ET", mar15).unwrap();
+        assert_eq!(p6.to_rfc3339(), "2026-03-15T20:00:00+00:00");
     }
 
     #[test]
