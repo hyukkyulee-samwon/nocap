@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
+import type { AnalyticsRange, AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
@@ -40,6 +40,10 @@ export default function App() {
   );
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
+  const [analyticsRange, setAnalyticsRange] = useState<AnalyticsRange>(() => {
+    const saved = localStorage.getItem('nocap-analytics-range');
+    return saved === '90d' || saved === '365d' || saved === 'all' ? saved : '30d';
+  });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -158,8 +162,18 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const refreshAnalytics = useCallback(() => {
-    api.getAnalytics().then(setAnalytics).catch(() => {});
+  const refreshAnalytics = useCallback(
+    (rangeOverride?: AnalyticsRange) => {
+      const target = rangeOverride ?? analyticsRange;
+      api.getAnalytics(target).then(setAnalytics).catch(() => {});
+    },
+    [analyticsRange],
+  );
+
+  const handleChangeAnalyticsRange = useCallback((next: AnalyticsRange) => {
+    setAnalyticsRange(next);
+    localStorage.setItem('nocap-analytics-range', next);
+    api.getAnalytics(next).then(setAnalytics).catch(() => {});
   }, []);
 
   const loadDashboard = useCallback(async () => {
@@ -1102,7 +1116,14 @@ export default function App() {
                   </div>
                 )}
 
-                <AnalyticsPanel analytics={analytics} lang={lang} privacy={privacy} />
+                <AnalyticsPanel
+                  analytics={analytics}
+                  range={analyticsRange}
+                  onChangeRange={handleChangeAnalyticsRange}
+                  onToast={showToast}
+                  lang={lang}
+                  privacy={privacy}
+                />
               </section>
 
               {/* Right Rail: Vertical Deadlines Agenda + Unified Reset Radar */}

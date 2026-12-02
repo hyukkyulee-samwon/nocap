@@ -272,10 +272,16 @@ impl Store {
     }
 }
 
-/// Writes `store.json` atomically using a unique temp file created directly with mode `0600`
+/// Writes a JSON file atomically using a unique temp file created directly with mode `0600`
 /// (eliminating both the `0644 -> 0600` TOCTOU window and concurrent daemon/CLI `.tmp` collisions).
-fn write_json_atomic_0600(path: &PathBuf, data: &PersistedStore) -> Result<(), String> {
+pub fn write_json_atomic_0600<T: serde::Serialize>(
+    path: &std::path::Path,
+    data: &T,
+) -> Result<(), String> {
     use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     let unique_ext = format!(
         "json.{}.{}.tmp",
@@ -301,6 +307,11 @@ fn write_json_atomic_0600(path: &PathBuf, data: &PersistedStore) -> Result<(), S
         return Err(e.to_string());
     }
     Ok(())
+}
+
+pub fn history_archive_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("nocap").join("history.json")
 }
 
 /// Removes duplicate Codex accounts that share the same `external_account_id`
@@ -461,7 +472,8 @@ pub fn record_account_usage_delta(
         }
     }
 
-    let cutoff = (now - Duration::days(31)).format("%Y-%m-%d").to_string();
+    // Keep up to 10 years of daily server quota deltas for multi-year (1y / 3y / all-time) ROI reports
+    let cutoff = (now - Duration::days(3660)).format("%Y-%m-%d").to_string();
     entry.daily_deltas.retain(|d| d.date >= cutoff);
 }
 
