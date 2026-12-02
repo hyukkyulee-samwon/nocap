@@ -272,7 +272,7 @@ fn event_age_secs(obj: &Value, now: DateTime<Utc>, fallback: i64) -> i64 {
 }
 
 const LIVE_ACTIVITY_SECS: i64 = 240;
-const CHILD_REFERENCE_SECS: i64 = 600;
+const CHILD_REFERENCE_SECS: i64 = 7200;
 
 /// Check the latest meaningful turn event, including work delegated by an Antigravity parent.
 fn detect_is_live(
@@ -1210,15 +1210,16 @@ fn parse_claude_transcript(
                 return;
             };
             let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            sdk_entrypoint |= obj.get("entrypoint").and_then(Value::as_str) == Some("sdk-cli")
-                || obj
-                    .pointer("/attachment/entrypoint")
-                    .and_then(Value::as_str)
-                    == Some("sdk-cli");
+            let ep = obj
+                .get("entrypoint")
+                .or_else(|| obj.pointer("/attachment/entrypoint"))
+                .and_then(Value::as_str);
+            sdk_entrypoint |= ep == Some("sdk-cli");
             let origin = obj.get("turnOrigin").and_then(Value::as_str);
             saw_sdk_origin |= origin == Some("sdk")
                 || obj.get("promptSource").and_then(Value::as_str) == Some("sdk");
-            saw_human_origin |= origin == Some("human");
+            saw_human_origin |=
+                origin == Some("human") || matches!(ep, Some("cli" | "claude-desktop"));
             let is_message = matches!(kind, "user" | "assistant");
             if is_message && cwd.is_none() {
                 cwd = obj.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
@@ -1334,8 +1335,7 @@ fn parse_claude_transcript(
         updated_at
     };
 
-    let claude_is_bg = sdk_entrypoint
-        || (saw_sdk_origin && !saw_human_origin)
+    let claude_is_bg = ((sdk_entrypoint || saw_sdk_origin) && !saw_human_origin && !active_run)
         || is_sidechain_only
         || path.to_string_lossy().contains("/subagents/")
         || cwd.as_deref().is_some_and(|c| c == "/tmp" || c == "/private/tmp");
@@ -1424,9 +1424,17 @@ impl AntigravityWork {
                         self.tasks.remove(id);
                     }
                 }
-                for sender in text.split("sender=").skip(1) {
-                    if let Some(id) = antigravity_task_id(sender.trim_start_matches(['"', '\''])) {
-                        self.tasks.remove(id);
+                // Only clear a task via `sender=` when the message actually reports completion,
+                // NEVER on "Background command is still running..." progress heartbeats!
+                let is_still_running_notice = text.contains("still running");
+                let is_completion_notice = text.contains("finished")
+                    || text.contains("Command exited")
+                    || text.contains("exited with");
+                if is_completion_notice && !is_still_running_notice {
+                    for sender in text.split("sender=").skip(1) {
+                        if let Some(id) = antigravity_task_id(sender.trim_start_matches(['"', '\''])) {
+                            self.tasks.remove(id);
+                        }
                     }
                 }
                 // Tool results can also embed a JSON object inside a text block.
@@ -1500,7 +1508,10 @@ fn antigravity_has_pending_work(
         work.children.iter().any(|id| {
             let sibling = root.join(id.to_string());
             sibling != brain_dir
-                && recently_written(sibling.join(".system_generated/logs/transcript.jsonl"), 90)
+                && recently_written(
+                    sibling.join(".system_generated/logs/transcript.jsonl"),
+                    LIVE_ACTIVITY_SECS,
+                )
         })
     })
 }
@@ -1650,17 +1661,43 @@ fn parse_antigravity_file(
 // ============================================================
 
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
+    // Scan extra candidates before worker filtering so a burst of 12+ headless swarm workers
+    // never evicts a still-running interactive parent session from the watcher or UI!
     let per_provider = (limit / 2).max(12);
+    let scan_cap = per_provider.max(36);
     let mut all = Vec::new();
+    let claude_desktop = load_claude_desktop_index();
+    let claude_runtime = load_claude_session_statuses();
 
-    for (path, mtime) in collect_codex_files(per_provider) {
+    let mut codex_kept = 0usize;
+    for (path, mtime) in collect_codex_files(scan_cap) {
         if let Some(detail) = parse_codex_file(&path, mtime, false) {
-            all.push(detail.summary);
+            let is_fg = !detail.summary.is_background_worker;
+            if is_fg || codex_kept < per_provider {
+                all.push(detail.summary);
+                if is_fg {
+                    codex_kept += 1;
+                    if codex_kept >= per_provider {
+                        break;
+                    }
+                }
+            }
         }
     }
-    for (path, mtime) in collect_claude_files(per_provider) {
-        if let Some(detail) = parse_claude_file(&path, mtime, false) {
-            all.push(detail.summary);
+    let mut claude_kept = 0usize;
+    for (path, mtime) in collect_claude_files(scan_cap) {
+        if let Some(detail) = parse_claude_transcript(&path, mtime, false, &claude_desktop, &claude_runtime) {
+            let is_fg = !detail.summary.is_background_worker;
+            let is_busy_live = detail.summary.status == "active";
+            if is_fg || is_busy_live || claude_kept < per_provider {
+                all.push(detail.summary);
+                if is_fg {
+                    claude_kept += 1;
+                    if claude_kept >= per_provider && !is_busy_live {
+                        break;
+                    }
+                }
+            }
         }
     }
     for (id, path, mtime) in collect_antigravity_files(per_provider) {
@@ -2604,7 +2641,8 @@ mod tests {
         };
         let response = json!({"type":"PLANNER_RESPONSE","created_at":f.time(40),"content":"Waiting for results."});
         let finished = json!({"type":"GENERIC","created_at":f.time(50),"content":"Task id \"conv/task-4854\" finished"});
-        let sender = json!({"type":"USER_INPUT","created_at":f.time(45),"content":"<message sender=conv/task-48540>Done</message>"});
+        let heartbeat = json!({"type":"USER_INPUT","created_at":f.time(46),"content":"<message sender=conv/task-48540>Background command is still running</message>"});
+        let sender = json!({"type":"USER_INPUT","created_at":f.time(45),"content":"<message sender=conv/task-48540>Command exited with code 0</message>"});
 
         let rows = [launch("task-4854"), response.clone()];
         assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 40)));
@@ -2612,6 +2650,8 @@ mod tests {
         assert!(!f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 40)));
 
         let mut rows = vec![launch("task-4854"), launch("task-48540"), finished, response];
+        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 40)));
+        rows.insert(rows.len() - 1, heartbeat);
         assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 40)));
         rows.insert(rows.len() - 1, sender);
         assert!(!f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 40)));
@@ -2644,7 +2684,7 @@ mod tests {
         let id = "e797d774-712c-4466-8899-664189b01639";
         let child = format!("brain/{id}/.system_generated/logs/transcript.jsonl");
         for (reference_age, child_age, expected) in
-            [(600, 90, true), (601, 90, false), (600, 91, false)]
+            [(7200, 240, true), (7201, 240, false), (7200, 241, false)]
         {
             f.write(&child, &[], child_age);
             for result in [

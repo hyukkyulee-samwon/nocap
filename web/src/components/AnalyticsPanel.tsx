@@ -43,7 +43,7 @@ const tones = {
 
 function utilizationStatus(util: number | null | undefined) {
   if (util == null) return 'measuring';
-  if (util > 100) return 'over_utilized';
+  if (util >= 100) return 'over_utilized';
   if (util >= 80) return 'well_used';
   if (util >= 50) return 'moderate';
   return 'under_used';
@@ -119,13 +119,13 @@ function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: bool
           </span>
           <span className={badgeClass} style={style}>{label}</span>
         </div>
-        {acc.idle_usd >= 5 ? (
+        {util != null && acc.idle_usd >= 5 ? (
           <strong className={acc.status === 'under_used' ? 'text-[var(--danger-ink)]' : 'text-[var(--warn-ink)]'}>
             {ko ? `남김 약 ${usd(acc.idle_usd)}` : `~${usd(acc.idle_usd)} idle`}
           </strong>
-        ) : util != null && (
+        ) : util != null && util >= 100 && acc.period_subscription_usd > 0 ? (
           <strong className="text-[var(--ok-ink)]">{ko ? '본전 100% 회수' : '100% recovered'}</strong>
-        )}
+        ) : null}
       </div>
       <UtilizationBar value={util} color={style.color} />
       <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-[var(--ink-secondary)]">

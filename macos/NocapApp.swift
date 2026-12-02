@@ -1140,10 +1140,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                   !items.isEmpty else { return }
 
             let center = UNUserNotificationCenter.current()
-            for item in items {
+            let sessionAlerts = items.filter { $0.action == "open_sessions" }
+            let latestSessionID = sessionAlerts.last?.id
+            for item in items where item.action != "open_sessions" || item.id == latestSessionID {
                 let content = UNMutableNotificationContent()
-                content.title = item.title
-                content.body = item.body
+                let grouped = item.action == "open_sessions" && sessionAlerts.count > 1
+                content.title = grouped ? "✅ 에이전트 작업 완료" : item.title
+                content.body = grouped
+                    ? "대기 중이던 세션 완료 알림 \(sessionAlerts.count)건을 모았습니다 — 클릭해서 Sessions 탭에서 확인하세요."
+                    : item.body
                 content.sound = .default
                 content.userInfo = ["action": item.action]
                 if item.action == "open_update" {

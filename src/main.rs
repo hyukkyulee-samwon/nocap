@@ -1761,15 +1761,11 @@ async fn compute_analytics_for_state(
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
     let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
     let mut provider_subs: HashMap<ProviderKind, f64> = HashMap::new();
-    let mut account_weekly_caps: HashMap<String, (ProviderKind, u64)> = HashMap::new();
+    let mut account_inputs: Vec<analytics::AccountAnalyticsInput> = Vec::new();
     for acc in &dash.accounts {
         if !acc.enabled {
             continue;
         }
-        account_weekly_caps.insert(
-            acc.id.clone(),
-            (acc.provider, acc.token_estimate.weekly_capacity_tokens),
-        );
         let acc_usd = if let Some(cost) = acc.billing.monthly_cost {
             match acc.billing.currency.as_deref().unwrap_or("USD") {
                 "KRW" | "₩" => cost / 1400.0,
@@ -1781,14 +1777,23 @@ async fn compute_analytics_for_state(
         if acc_usd > 0.0 {
             *provider_subs.entry(acc.provider).or_insert(0.0) += acc_usd;
         }
+        account_inputs.push(analytics::AccountAnalyticsInput {
+            account_id: acc.id.clone(),
+            label: acc.label.clone(),
+            email: acc.email.clone(),
+            provider: acc.provider,
+            tier_label: acc.token_estimate.tier_label.clone(),
+            monthly_subscription_usd: acc_usd,
+            weekly_capacity_tokens: acc.token_estimate.weekly_capacity_tokens,
+        });
     }
     tokio::task::spawn_blocking(move || {
-        analytics::compute_usage_analytics_for_range(
+        analytics::compute_usage_analytics_with_accounts(
             &persisted,
             range,
             monthly_usd,
             &provider_subs,
-            &account_weekly_caps,
+            &account_inputs,
         )
     })
     .await
@@ -1801,6 +1806,9 @@ async fn compute_analytics_for_state(
         api_equivalent_usd_30d: 0.0,
         monthly_subscription_usd: monthly_usd,
         period_subscription_usd: monthly_usd,
+        overall_utilization_pct: None,
+        total_utilized_usd: 0.0,
+        total_idle_usd: monthly_usd,
         roi_multiplier: None,
         net_savings_usd: -monthly_usd,
         total_sessions_30d: 0,
@@ -1810,6 +1818,7 @@ async fn compute_analytics_for_state(
         fast_api_usd: 0.0,
         archive_days: 0,
         archive_since: None,
+        by_account: vec![],
         by_provider: vec![],
         top_projects: vec![],
         top_models: vec![],
@@ -2380,14 +2389,21 @@ async fn run_codex_auto_failover(state: &Arc<AppState>) {
 }
 
 /// Watches locally running interactive AI coding sessions (Claude / Codex / Antigravity) every 15s
-/// with ZERO API calls. Skips headless swarm workers (`codex exec`), nested subagents, and brief
-/// turns (<30s), enforces a 3-minute per-session cooldown, and batches simultaneous completions.
+/// with ZERO API calls. Skips headless swarm workers (`codex exec`, `claude -p`), nested subagents,
+/// and brief turns (<30s), prevents false completions on swarm list eviction or scan errors,
+/// deduplicates per `(session_key, updated_at)` + 5m cooldown, and coalesces bursts over 30s.
 async fn run_session_done_watcher(state: Arc<AppState>) {
     tokio::time::sleep(std::time::Duration::from_secs(12)).await;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
-    // session_key -> (summary, active_ticks_seen, consecutive_inactive_ticks)
-    let mut tracked_active: HashMap<String, (sessions::SessionSummary, u16, u8)> = HashMap::new();
-    let mut last_notified: HashMap<String, DateTime<Utc>> = HashMap::new();
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // session_key -> (summary, active_ticks_seen, consecutive_idle_ticks, missing_since)
+    let mut tracked_active: HashMap<String, (sessions::SessionSummary, u16, u8, Option<DateTime<Utc>>)> =
+        HashMap::new();
+    // session_key -> (last_notified_at, last_notified_session_updated_at)
+    let mut last_notified: HashMap<String, (DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
+    // Pending cross-session burst coalescing buffer (flushed after 30s so adjacent completions become 1 banner!)
+    let mut pending_batch: Vec<(String, sessions::SessionSummary)> = Vec::new();
+    let mut pending_deadline: Option<std::time::Instant> = None;
     let mut initialized = false;
 
     loop {
@@ -2395,105 +2411,152 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
         let persisted = state.store.snapshot().await;
         if !persisted.notifications.enabled || !persisted.notifications.session_done {
             tracked_active.clear();
+            pending_batch.clear();
+            pending_deadline = None;
             initialized = false;
             continue;
         }
 
         if last_notified.len() > 128 {
             let now_prune = Utc::now();
-            last_notified.retain(|_, ts| (now_prune - *ts).num_minutes() < 60);
+            last_notified.retain(|_, (ts, _)| (now_prune - *ts).num_minutes() < 120);
         }
 
-        let list = tokio::task::spawn_blocking(|| sessions::list_unified_sessions(25))
-            .await
-            .unwrap_or_default();
+        let Ok(list) = tokio::task::spawn_blocking(|| sessions::list_unified_sessions(40)).await else {
+            // Never treat a JoinError/panic as "all sessions finished"
+            continue;
+        };
 
+        let mut all_present: HashMap<String, sessions::SessionSummary> = HashMap::new();
         let mut now_active: HashMap<String, sessions::SessionSummary> = HashMap::new();
         for s in list {
-            // Never alert for headless `codex exec` swarm workers or nested subagents!
+            let key = format!("{:?}:{}", s.provider, s.id);
             if s.status == "active" && !s.is_background_worker {
-                let key = format!("{:?}:{}", s.provider, s.id);
-                now_active.insert(key, s);
+                now_active.insert(key.clone(), s.clone());
             }
+            all_present.insert(key, s);
         }
 
         if !initialized {
             for (k, s) in now_active {
-                tracked_active.insert(k, (s, 1, 0));
+                tracked_active.insert(k, (s, 1, 0, None));
             }
             initialized = true;
             continue;
         }
 
-        // Update still-active interactive sessions and increment their sustained active tick count
+        // Update still-active interactive sessions and cancel any pending alert if a session resumed!
         for (k, s) in &now_active {
+            pending_batch.retain(|(pk, _)| pk != k);
             tracked_active
                 .entry(k.clone())
-                .and_modify(|(prev, active_ticks, misses)| {
+                .and_modify(|(prev, active_ticks, misses, missing_since)| {
                     *prev = s.clone();
                     *active_ticks = active_ticks.saturating_add(1);
                     *misses = 0;
+                    *missing_since = None;
                 })
-                .or_insert_with(|| (s.clone(), 1, 0));
+                .or_insert_with(|| (s.clone(), 1, 0, None));
         }
 
-        // Detect interactive sessions that worked >= 30s (2+ active ticks) and then stayed idle 30s (2 ticks)
+        // Detect interactive sessions that worked >= 30s (2+ active ticks) and then stayed visibly
+        // non-active for 45s (3 ticks). Never notify if displaced from the list or reclassified as worker!
         let now = Utc::now();
-        let mut finished_keys: Vec<String> = Vec::new();
-        let mut ready_to_notify: Vec<sessions::SessionSummary> = Vec::new();
+        let mut remove_keys: Vec<String> = Vec::new();
 
-        for (k, (summary, active_ticks, misses)) in tracked_active.iter_mut() {
+        for (k, (summary, active_ticks, misses, missing_since)) in tracked_active.iter_mut() {
             if now_active.contains_key(k) {
                 *misses = 0;
-            } else {
-                *misses += 1;
-                if *misses >= 2 {
-                    finished_keys.push(k.clone());
-                    let cooled_down = last_notified
-                        .get(k)
-                        .is_none_or(|t| (now - *t).num_seconds() >= 180);
-                    if *active_ticks >= 2 && cooled_down {
-                        last_notified.insert(k.clone(), now);
-                        ready_to_notify.push(summary.clone());
+                *missing_since = None;
+                continue;
+            }
+            match all_present.get(k) {
+                Some(present) if present.is_background_worker => {
+                    // Reclassified as background worker -> silently stop tracking without firing
+                    remove_keys.push(k.clone());
+                }
+                Some(present) => {
+                    // Visibly present and genuinely non-active
+                    *summary = present.clone();
+                    *missing_since = None;
+                    *misses = misses.saturating_add(1);
+                    if *misses >= 3 {
+                        remove_keys.push(k.clone());
+                        let same_turn_already_sent = last_notified.get(k).is_some_and(|(sent_at, sent_upd)| {
+                            *sent_upd == summary.updated_at || (now - *sent_at).num_seconds() < 300
+                        });
+                        let already_queued = pending_batch.iter().any(|(pk, _)| pk == k);
+                        if *active_ticks >= 2 && !same_turn_already_sent && !already_queued {
+                            if pending_batch.is_empty() {
+                                pending_deadline = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                                );
+                            }
+                            pending_batch.push((k.clone(), summary.clone()));
+                        }
+                    }
+                }
+                None => {
+                    // Absent from ranked list (e.g. swarm burst): preserve arm, never false-fire!
+                    let first_missing = *missing_since.get_or_insert(now);
+                    if (now - first_missing).num_minutes() >= 10 {
+                        remove_keys.push(k.clone());
                     }
                 }
             }
         }
-        for k in finished_keys {
+        for k in remove_keys {
             tracked_active.remove(&k);
         }
 
-        // Batch simultaneous completions into a single tidy alert (never spam!)
-        if ready_to_notify.len() == 1 {
-            let s = &ready_to_notify[0];
-            let proj = s
-                .project
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .unwrap_or(&s.provider_name);
-            let short_title: String = s.title.chars().take(60).collect();
-            notifier::enqueue_notification(
-                &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
-                &format!(
-                    "\"{}\" 세션이 응답을 마쳤습니다 — 클릭해서 바로 확인하세요.",
-                    short_title
-                ),
-                "open_sessions",
-            );
-        } else if ready_to_notify.len() > 1 {
-            let names: Vec<String> = ready_to_notify
-                .iter()
-                .take(3)
-                .map(|s| {
-                    let proj = s.project.as_deref().unwrap_or(&s.provider_name);
-                    format!("{} ({})", s.provider_name, proj)
+        if pending_batch.is_empty() {
+            pending_deadline = None;
+            continue;
+        }
+
+        // Flush coalesced batch once 30s window elapses
+        if pending_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            let ready: Vec<sessions::SessionSummary> = pending_batch
+                .drain(..)
+                .filter(|(k, _)| !now_active.contains_key(k))
+                .map(|(k, s)| {
+                    last_notified.insert(k, (now, s.updated_at));
+                    s
                 })
                 .collect();
-            notifier::enqueue_notification(
-                &format!("✅ 에이전트 작업 {}건 완료", ready_to_notify.len()),
-                &format!("{} — 클릭해서 Sessions 탭에서 확인하세요.", names.join(", ")),
-                "open_sessions",
-            );
+            pending_deadline = None;
+
+            if ready.len() == 1 {
+                let s = &ready[0];
+                let proj = s
+                    .project
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(&s.provider_name);
+                let short_title: String = s.title.chars().take(60).collect();
+                notifier::enqueue_notification(
+                    &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
+                    &format!(
+                        "\"{}\" 세션이 응답을 마쳤습니다 — 클릭해서 바로 확인하세요.",
+                        short_title
+                    ),
+                    "open_sessions",
+                );
+            } else if ready.len() > 1 {
+                let names: Vec<String> = ready
+                    .iter()
+                    .take(3)
+                    .map(|s| {
+                        let proj = s.project.as_deref().unwrap_or(&s.provider_name);
+                        format!("{} ({})", s.provider_name, proj)
+                    })
+                    .collect();
+                notifier::enqueue_notification(
+                    &format!("✅ 에이전트 작업 {}건 완료", ready.len()),
+                    &format!("{} — 클릭해서 Sessions 탭에서 확인하세요.", names.join(", ")),
+                    "open_sessions",
+                );
+            }
         }
     }
 }
