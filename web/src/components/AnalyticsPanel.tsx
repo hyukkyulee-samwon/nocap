@@ -50,7 +50,9 @@ function utilizationStatus(util: number | null | undefined) {
 }
 
 function efficiency(row: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>, ko: boolean) {
-  const util = row.status === 'measuring' ? null : row.utilization_pct;
+  const isMeasuring = row.status === 'measuring';
+  const util = isMeasuring ? null : row.utilization_pct;
+  const barPct = row.utilization_pct ?? null;
   const statuses = {
     over_utilized: [ko ? '🔥 본전 초과' : '🔥 Above quota', tones.ok],
     well_used: [ko ? '잘 썼어요' : 'Well used', tones.ok],
@@ -63,7 +65,12 @@ function efficiency(row: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>, k
     ? row.status as keyof typeof statuses
     : fallback;
   const [label, style] = statuses[status];
-  return { util, style, label: util == null ? label : `${label} ${Math.round(util)}%` };
+  const badgeLabel = util != null
+    ? `${label} ${Math.round(util)}%`
+    : isMeasuring && barPct != null
+      ? `${label} (${ko ? '현재' : 'so far'} ${Math.round(barPct)}%)`
+      : label;
+  return { util, barPct, style, label: badgeLabel };
 }
 
 function bestUsed(row: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>) {
@@ -107,7 +114,10 @@ function UtilizationBar({ value, color }: { value: number | null | undefined; co
 }
 
 function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boolean; privacy: boolean }) {
-  const { util, label, style } = efficiency(acc, ko);
+  const { util, barPct, label, style } = efficiency(acc, ko);
+  const tierChip = acc.tier_label.includes('$')
+    ? acc.tier_label
+    : `${acc.tier_label} · ${usd(acc.monthly_subscription_usd)}`;
   return (
     <article className={cardClass}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -115,7 +125,7 @@ function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: bool
           <span title={acc.provider_name} className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: providerMeta(acc.provider).dotColor }} />
           <strong className="break-all">{maskIdentity(acc.label, privacy)}</strong>
           <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)]">
-            {acc.tier_label} · {usd(acc.monthly_subscription_usd)}
+            {tierChip}
           </span>
           <span className={badgeClass} style={style}>{label}</span>
         </div>
@@ -127,10 +137,12 @@ function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: bool
           <strong className="text-[var(--ok-ink)]">{ko ? '본전 100% 회수' : '100% recovered'}</strong>
         ) : null}
       </div>
-      <UtilizationBar value={util} color={style.color} />
+      <UtilizationBar value={barPct} color={style.color} />
       <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
         <span>{ko ? `구독 ${usd(acc.period_subscription_usd)}` : `${usd(acc.period_subscription_usd)} subscription`}
-          {util != null && (ko ? ` 중 ${usd(acc.utilized_usd)} 활용` : ` · ${usd(acc.utilized_usd)} used`)}
+          {util != null
+            ? (ko ? ` 중 ${usd(acc.utilized_usd)} 활용` : ` · ${usd(acc.utilized_usd)} used`)
+            : (ko ? ` · 데이터 누적 중 (${acc.tracked_days}일)` : ` · collecting (${acc.tracked_days}d)`)}
         </span>
         <span>· {ko ? `활성 ${acc.active_days}/${acc.tracked_days}일` : `Active ${acc.active_days}/${acc.tracked_days} days`}</span>
         <span>· {ko ? `100% 풀소진 ${acc.full_burn_weeks}주` : `Full quota used in ${acc.full_burn_weeks} wk`}</span>
@@ -232,6 +244,10 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
   });
   const rangeLabel = RANGE_OPTIONS.find((r) => r.id === range)?.[ko ? 'ko' : 'en'];
   const overall = analytics.overall_utilization_pct;
+  const measuringSubUsd = Math.max(
+    0,
+    Math.round(periodSubUsd - (analytics.total_utilized_usd ?? 0) - (analytics.total_idle_usd ?? 0)),
+  );
   const overallTone = overall == null ? tones.muted : overall >= 80 ? tones.ok : overall >= 50 ? tones.warn : tones.danger;
   const months = billedMonths.toLocaleString(undefined, { maximumFractionDigits: 1 });
   const periodLabel = billedMonths === 1 ? (ko ? '월' : 'Monthly') : (ko ? `${months}개월 누적` : `${months} mo total`);
@@ -280,6 +296,7 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
                 {periodLabel} {usd(periodSubUsd)}
                 {overall != null && analytics.total_utilized_usd != null && (ko ? ` 중 ${usd(analytics.total_utilized_usd)} 알뜰 사용` : ` · ${usd(analytics.total_utilized_usd)} used`)}
                 {overall != null && analytics.total_idle_usd != null && (ko ? ` · ${usd(analytics.total_idle_usd)} 남김` : ` · ${usd(analytics.total_idle_usd)} idle`)}
+                {overall != null && measuringSubUsd > 0 && (ko ? ` · ${usd(measuringSubUsd)} 측정 중` : ` · ${usd(measuringSubUsd)} measuring`)}
               </span>
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-[var(--ink-muted)]">
