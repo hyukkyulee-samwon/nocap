@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { BarChart3, ChevronDown, ChevronUp, Database, Download, Flame, TrendingUp, Zap } from 'lucide-react';
+import { BarChart3, ChevronDown, ChevronUp, Database, Download, Flame, Zap } from 'lucide-react';
 import { api } from '../api';
-import type { AnalyticsRange, UsageAnalytics } from '../types';
+import type { AccountEfficiencyRow, AnalyticsRange, ProviderSpendRow, UsageAnalytics } from '../types';
 import type { Lang } from '../i18n';
-import { formatCalendarDate, formatTokens, providerMeta } from '../utils';
+import { formatCalendarDate, formatTokens, maskIdentity, providerMeta } from '../utils';
 
 interface Props {
   analytics: UsageAnalytics | null;
@@ -14,7 +14,8 @@ interface Props {
   privacy: boolean;
 }
 
-type ProviderSortMode = 'cost_per_session' | 'sessions' | 'roi';
+type Tab = 'accounts' | 'providers' | 'models' | 'projects';
+type Sort = 'utilization' | 'idle' | 'spend' | 'api';
 
 const RANGE_OPTIONS: { id: AnalyticsRange; ko: string; en: string }[] = [
   { id: '30d', ko: '30일', en: '30d' },
@@ -29,12 +30,154 @@ function shortProviderName(provider: string): string {
   return 'Antigravity';
 }
 
+const usd = (amount: number) => `$${Math.round(amount).toLocaleString()}`;
+const cardClass = 'min-w-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-xs';
+const badgeClass = 'inline-flex items-center rounded-full px-2 py-0.5 font-mono-num text-[11px] font-semibold';
+
+const tones = {
+  ok: { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' },
+  warn: { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' },
+  danger: { backgroundColor: 'var(--danger-bg)', color: 'var(--danger-ink)' },
+  muted: { backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-muted)' },
+};
+
+function utilizationStatus(util: number | null | undefined) {
+  if (util == null) return 'measuring';
+  if (util > 100) return 'over_utilized';
+  if (util >= 80) return 'well_used';
+  if (util >= 50) return 'moderate';
+  return 'under_used';
+}
+
+function efficiency(row: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>, ko: boolean) {
+  const util = row.status === 'measuring' ? null : row.utilization_pct;
+  const statuses = {
+    over_utilized: [ko ? '🔥 본전 초과' : '🔥 Above quota', tones.ok],
+    well_used: [ko ? '잘 썼어요' : 'Well used', tones.ok],
+    moderate: [ko ? '적정' : 'Moderate', tones.warn],
+    under_used: [ko ? '놀고 있음' : 'Underused', tones.danger],
+    measuring: [ko ? '측정 중' : 'Measuring', tones.muted],
+  } as const;
+  const fallback = utilizationStatus(util);
+  const status = util != null && row.status && Object.hasOwn(statuses, row.status)
+    ? row.status as keyof typeof statuses
+    : fallback;
+  const [label, style] = statuses[status];
+  return { util, style, label: util == null ? label : `${label} ${Math.round(util)}%` };
+}
+
+function bestUsed(row: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>) {
+  return row.status === 'measuring' ? -1 : row.utilization_pct ?? -1;
+}
+
+function apiReference(amount: number, multiplier: number | null, ko: boolean) {
+  const ratio = multiplier == null ? '' : ` (${multiplier.toFixed(1)}×)`;
+  return `${ko ? 'API 환산' : 'API equivalent'} ~${usd(amount)}${ratio}`;
+}
+
+function ReportSelector<T extends string>({ label, options, value, onChange }: {
+  label: string;
+  options: { id: T; label: string }[];
+  value: T;
+  onChange: (id: T) => void;
+}) {
+  return (
+    <div role="group" aria-label={label} className="inline-flex flex-wrap gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-[11px]">
+      {options.map((option) => (
+        <button
+          type="button"
+          key={option.id}
+          aria-pressed={value === option.id}
+          onClick={() => onChange(option.id)}
+          className="cursor-pointer rounded-md px-2 py-1 font-medium text-[var(--ink-muted)] transition aria-pressed:bg-[var(--surface)] aria-pressed:text-[var(--ink)] aria-pressed:shadow-sm"
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function UtilizationBar({ value, color }: { value: number | null | undefined; color: string }) {
+  return (
+    <div aria-hidden="true" className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[var(--border)]">
+      <div className="h-full rounded-full" style={{ width: `${Math.max(0, Math.min(100, value ?? 0))}%`, backgroundColor: color }} />
+    </div>
+  );
+}
+
+function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boolean; privacy: boolean }) {
+  const { util, label, style } = efficiency(acc, ko);
+  return (
+    <article className={cardClass}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span title={acc.provider_name} className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: providerMeta(acc.provider).dotColor }} />
+          <strong className="break-all">{maskIdentity(acc.label, privacy)}</strong>
+          <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)]">
+            {acc.tier_label} · {usd(acc.monthly_subscription_usd)}
+          </span>
+          <span className={badgeClass} style={style}>{label}</span>
+        </div>
+        {acc.idle_usd >= 5 ? (
+          <strong className={acc.status === 'under_used' ? 'text-[var(--danger-ink)]' : 'text-[var(--warn-ink)]'}>
+            {ko ? `남김 약 ${usd(acc.idle_usd)}` : `~${usd(acc.idle_usd)} idle`}
+          </strong>
+        ) : util != null && (
+          <strong className="text-[var(--ok-ink)]">{ko ? '본전 100% 회수' : '100% recovered'}</strong>
+        )}
+      </div>
+      <UtilizationBar value={util} color={style.color} />
+      <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
+        <span>{ko ? `구독 ${usd(acc.period_subscription_usd)}` : `${usd(acc.period_subscription_usd)} subscription`}
+          {util != null && (ko ? ` 중 ${usd(acc.utilized_usd)} 활용` : ` · ${usd(acc.utilized_usd)} used`)}
+        </span>
+        <span>· {ko ? `활성 ${acc.active_days}/${acc.tracked_days}일` : `Active ${acc.active_days}/${acc.tracked_days} days`}</span>
+        <span>· {ko ? `100% 풀소진 ${acc.full_burn_weeks}주` : `Full quota used in ${acc.full_burn_weeks} wk`}</span>
+        {acc.is_estimated && <span className="rounded bg-[var(--surface-subtle)] px-1.5 text-[var(--ink-muted)]">{ko ? '추정' : 'Estimated'}</span>}
+      </div>
+      {acc.status === 'under_used' && acc.tracked_days >= 5 && (
+        <p className="mt-2 text-[11px] text-[var(--ink-secondary)]">
+          {ko ? '→ 할당량 절반 미만 사용 중 — Cook Order 우선 사용 또는 플랜 점검을 권장합니다.' : '→ Less than half the quota used. Prioritize this account in Cook Order or review its plan.'}
+        </p>
+      )}
+    </article>
+  );
+}
+
+function ServiceCard({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
+  const { util, label, style } = efficiency(row, ko);
+  const localTokens = row.local_tokens ?? Math.max(0, row.tokens - row.remote_tokens);
+  return (
+    <article className={cardClass}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: providerMeta(row.provider).dotColor }} />
+        <strong>{row.provider_name}</strong>
+        <span className={badgeClass} style={style}>{label}</span>
+      </div>
+      <UtilizationBar value={util} color={style.color} />
+      <p className="mt-2 font-medium">
+        {ko ? '구독 ' : 'Subscription '}{usd(row.period_subscription_usd ?? row.monthly_subscription_usd)}
+        {util != null && row.utilized_usd != null && (ko ? ` 중 ${usd(row.utilized_usd)} 활용` : ` · ${usd(row.utilized_usd)} used`)}
+        {util != null && row.idle_usd != null && (ko ? ` · ${usd(row.idle_usd)} 남김` : ` · ${usd(row.idle_usd)} idle`)}
+      </p>
+      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[11px] text-[var(--ink-secondary)]">
+        <span>{row.sessions.toLocaleString()}{ko ? '회' : ' sessions'}</span>
+        {row.sessions > 0 && <span>· {ko ? '평균' : 'Avg.'} {formatTokens(Math.round(localTokens / row.sessions))} tok/{ko ? '회' : 'session'}</span>}
+        {row.active_days != null && <span>· {ko ? `활성 ${row.active_days}일` : `${row.active_days} active days`}</span>}
+        {row.fast_tokens != null && <span>· Fast/Ultra {formatTokens(row.fast_tokens)} tok</span>}
+      </div>
+      <p className="mt-1 text-[10.5px] text-[var(--ink-muted)]">{apiReference(row.api_usd, row.roi_multiplier, ko)}</p>
+    </article>
+  );
+}
+
 export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang, privacy }: Props) {
   const ko = lang === 'ko';
   const [expanded, setExpanded] = useState(true);
-  const [tab, setTab] = useState<'providers' | 'projects' | 'models'>('providers');
-  // Default to actual subscription cost per task (API-price-inflation proof!)
-  const [providerSort, setProviderSort] = useState<ProviderSortMode>('cost_per_session');
+  const [selectedTab, setTab] = useState<Tab | null>(null);
+  const [accountSort, setAccountSort] = useState<Sort>('utilization');
+  const [serviceSort, setServiceSort] = useState<Sort>('utilization');
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
 
   const handleExport = async (format: 'csv' | 'json') => {
@@ -53,7 +196,9 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
     }
   };
 
-  if (!analytics || (analytics.total_tokens_30d === 0 && (analytics.archive_days ?? 0) === 0)) {
+  const accounts = analytics?.by_account ?? [];
+  if (!analytics || (accounts.length === 0 && !analytics.by_provider.length &&
+      analytics.overall_utilization_pct == null && analytics.total_tokens_30d === 0 && !analytics.archive_days)) {
     return null;
   }
 
@@ -73,237 +218,76 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
   const maxBucketUsd = Math.max(...chartBuckets.map((b) => b.api_usd), 0.1);
   const maxProjUsd = Math.max(...analytics.top_projects.map((p) => p.api_usd), 0.1);
   const maxModelUsd = Math.max(...analytics.top_models.map((m) => m.api_usd), 0.1);
-  const maxProvUsd = Math.max(...analytics.by_provider.map((p) => p.api_usd), 0.1);
-  const maxProvSessions = Math.max(...analytics.by_provider.map((p) => p.sessions), 1);
-
-  const enrichedProviders = analytics.by_provider.map((p) => {
-    const subUsd = p.period_subscription_usd ?? p.monthly_subscription_usd;
-    const costPerSession =
-      p.cost_per_session_usd !== undefined && p.cost_per_session_usd !== null
-        ? p.cost_per_session_usd
-        : subUsd > 0 && p.sessions > 0
-          ? subUsd / p.sessions
-          : null;
-    const localTok = p.local_tokens ?? Math.max(0, p.tokens - p.remote_tokens);
-    const tokensPerSession = p.sessions > 0 ? Math.round(localTok / p.sessions) : null;
-    return { ...p, subUsd, localTok, costPerSession, tokensPerSession };
+  const tab = selectedTab ?? (accounts.length ? 'accounts' : 'providers');
+  const sort = tab === 'accounts' ? accountSort : serviceSort;
+  const sortedAccounts = [...accounts].sort((a, b) => {
+    if (accountSort === 'spend') return b.monthly_subscription_usd - a.monthly_subscription_usd;
+    if (accountSort === 'idle') return b.idle_usd - a.idle_usd;
+    return bestUsed(b) - bestUsed(a);
   });
-
-  const validCosts = enrichedProviders
-    .map((p) => p.costPerSession)
-    .filter((v): v is number => v !== null);
-  const minCostPerSession = validCosts.length > 0 ? Math.min(...validCosts) : null;
-
-  const sortedProviders = [...enrichedProviders].sort((a, b) => {
-    if (providerSort === 'cost_per_session') {
-      const ca = a.costPerSession ?? Number.POSITIVE_INFINITY;
-      const cb = b.costPerSession ?? Number.POSITIVE_INFINITY;
-      if (ca !== cb) return ca - cb;
-      return b.sessions - a.sessions;
-    }
-    if (providerSort === 'sessions') {
-      if (b.sessions !== a.sessions) return b.sessions - a.sessions;
-      return b.api_usd - a.api_usd;
-    }
-    const ra = a.roi_multiplier ?? -1;
-    const rb = b.roi_multiplier ?? -1;
-    if (rb !== ra) return rb - ra;
-    return b.api_usd - a.api_usd;
+  const sortedProviders = [...analytics.by_provider].sort((a, b) => {
+    if (serviceSort === 'api') return b.api_usd - a.api_usd;
+    if (serviceSort === 'idle') return (b.idle_usd ?? -1) - (a.idle_usd ?? -1);
+    return bestUsed(b) - bestUsed(a);
   });
-
-  const overallCostPerSession =
-    periodSubUsd > 0 && analytics.total_sessions_30d > 0
-      ? periodSubUsd / analytics.total_sessions_30d
-      : null;
-
-  const positiveRoi = analytics.net_savings_usd >= 0;
-  const rangeLabel =
-    RANGE_OPTIONS.find((r) => r.id === range)?.[ko ? 'ko' : 'en'] ?? (ko ? '30일' : '30d');
-  const hasFastUsage = (analytics.fast_tokens ?? 0) > 0;
-
-  const sortExplanation =
-    providerSort === 'cost_per_session'
-      ? ko
-        ? '내 구독료 ÷ 이 Mac 작업 횟수 — API 정가 거품 없이, 작업 1회를 처리하는 데 실제로 든 구독 비용 (낮을수록 가성비 우수)'
-        : 'Subscription cost ÷ local tasks — real out-of-pocket cost per task without inflated API list prices (lower is better)'
-      : providerSort === 'sessions'
-        ? ko
-          ? '선택한 기간 동안 이 Mac에서 실제로 진행한 AI 작업(대화) 횟수 기준'
-          : 'Total local AI coding/chat tasks completed during the selected period'
-        : ko
-          ? '같은 토큰을 종량제 API로 냈을 때의 추정 정가 ÷ 구독료 (Fast 2× · Ultrafast 3× · 272K 장문 · 캐시 할인 반영)'
-          : 'Estimated pay-as-you-go API value ÷ subscription cost (includes Fast 2×, Ultrafast 3×, >272K long-context & cache discounts)';
+  const rangeLabel = RANGE_OPTIONS.find((r) => r.id === range)?.[ko ? 'ko' : 'en'];
+  const overall = analytics.overall_utilization_pct;
+  const overallTone = overall == null ? tones.muted : overall >= 80 ? tones.ok : overall >= 50 ? tones.warn : tones.danger;
+  const months = billedMonths.toLocaleString(undefined, { maximumFractionDigits: 1 });
+  const periodLabel = billedMonths === 1 ? (ko ? '월' : 'Monthly') : (ko ? `${months}개월 누적` : `${months} mo total`);
+  const sortGuides = {
+    utilization: ko
+      ? '매주 지급되는 할당량(모델·Fast 가중치 반영) 중 실제로 알뜰하게 소진한 비율 — 짧은 작업 여러 번이나 API 정가 거품 없이 진짜 본전 여부를 보여줍니다'
+      : 'The share of your weekly quota used, weighted for model and Fast usage. Session count and API list prices do not affect this ranking.',
+    idle: ko
+      ? `월 구독료 × 미사용 할당량 비율 — 가장 많은 돈이 놀고 있는 ${tab === 'accounts' ? '계정' : '서비스'}부터 맨 위에 표시합니다`
+      : 'Subscription cost × unused quota share. The largest unused subscription amounts appear first.',
+    spend: ko ? '월 구독료가 가장 큰 계정부터 표시합니다' : 'Accounts with the highest monthly subscription cost appear first.',
+    api: ko
+      ? '같은 토큰을 종량제 API로 냈을 때의 추정 정가 참고치 (Fast 2× · Ultrafast 3× · 272K 장문 · 캐시 할인 반영)'
+      : 'Estimated pay-as-you-go price for the same tokens, including Fast 2×, Ultrafast 3×, 272K long context and cache discounts.',
+  };
 
   return (
     <section className="bento-card overflow-hidden">
-      {/* Header + Period Selector + Headline Cost-Per-Task & ROI */}
       <div className="p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span
-                className="inline-flex items-center gap-1.5 text-xs font-bold tracking-tight"
+              <h2
+                className="inline-flex items-center gap-1.5 text-sm font-bold tracking-tight"
                 style={{ color: 'var(--ink)' }}
               >
                 <BarChart3 className="h-3.5 w-3.5 opacity-75" />
-                {ko ? `${rangeLabel} 구독 효율 & 사용 리포트` : `${rangeLabel} Subscription Efficiency & Usage`}
+                {ko ? `${rangeLabel} 구독 본전 & 사용 리포트` : `${rangeLabel} Subscription Value & Usage`}
+              </h2>
+
+              <ReportSelector
+                label={ko ? '리포트 기간' : 'Report period'}
+                value={range}
+                onChange={onChangeRange}
+                options={RANGE_OPTIONS.map((opt) => ({ id: opt.id, label: ko ? opt.ko : opt.en }))}
+              />
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+              <span className="rounded-full px-2.5 py-1 font-mono-num text-xs font-bold" style={overallTone}>
+                {overall == null
+                  ? (ko ? '구독 활용률 측정 중' : 'Measuring subscription utilization')
+                  : `${ko ? '구독 활용률' : 'Subscription utilization'} ${Math.round(overall)}%`}
               </span>
-
-              {/* Period Switcher (30d / 90d / 1y / All) */}
-              <div
-                className="inline-flex items-center gap-0.5 rounded-lg p-0.5 text-[10.5px]"
-                style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
-              >
-                {RANGE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => onChangeRange(opt.id)}
-                    className="rounded-md px-2 py-0.5 font-medium transition cursor-pointer"
-                    style={
-                      range === opt.id
-                        ? {
-                            backgroundColor: 'var(--surface)',
-                            color: 'var(--ink)',
-                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                          }
-                        : { color: 'var(--ink-muted)' }
-                    }
-                  >
-                    {ko ? opt.ko : opt.en}
-                  </button>
-                ))}
-              </div>
+              <span className="text-xs font-semibold text-[var(--ink)]">
+                {periodLabel} {usd(periodSubUsd)}
+                {overall != null && analytics.total_utilized_usd != null && (ko ? ` 중 ${usd(analytics.total_utilized_usd)} 알뜰 사용` : ` · ${usd(analytics.total_utilized_usd)} used`)}
+                {overall != null && analytics.total_idle_usd != null && (ko ? ` · ${usd(analytics.total_idle_usd)} 남김` : ` · ${usd(analytics.total_idle_usd)} idle`)}
+              </span>
             </div>
-
-            {/* Primary Headline Badges: Real Cost per Task FIRST, then API Multiplier */}
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              {overallCostPerSession !== null && (
-                <span
-                  title={
-                    ko
-                      ? `구독료 $${Math.round(periodSubUsd).toLocaleString()} ÷ 이 Mac 작업 ${analytics.total_sessions_30d}회`
-                      : `$${Math.round(periodSubUsd).toLocaleString()} subscription ÷ ${analytics.total_sessions_30d} local tasks`
-                  }
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-num text-[11px] font-bold"
-                  style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
-                >
-                  {ko ? `작업 1회당 $${overallCostPerSession.toFixed(2)}` : `$${overallCostPerSession.toFixed(2)} / task`}
-                </span>
-              )}
-              {analytics.roi_multiplier !== null && (
-                <span
-                  title={
-                    ko
-                      ? '종량제 API 정가 환산액 ÷ 구독료 (Fast·Ultrafast 배수 및 캐시 할인 반영)'
-                      : 'Estimated API list value ÷ subscription cost (Fast/Ultrafast & cache-adjusted)'
-                  }
-                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[10.5px] font-semibold"
-                  style={{
-                    backgroundColor: 'var(--surface-subtle)',
-                    borderColor: 'var(--border)',
-                    color: 'var(--ink)',
-                  }}
-                >
-                  <TrendingUp className="h-3 w-3 opacity-75" />
-                  {ko ? `API 정가 대비 ${analytics.roi_multiplier.toFixed(1)}×` : `${analytics.roi_multiplier.toFixed(1)}× API value`}
-                </span>
-              )}
-              {sortedProviders.map((p) => {
-                const meta = providerMeta(p.provider);
-                const chipText =
-                  providerSort === 'cost_per_session' && p.costPerSession !== null
-                    ? `${shortProviderName(p.provider)} $${p.costPerSession.toFixed(2)}/${ko ? '회' : 'task'}`
-                    : providerSort === 'sessions'
-                      ? `${shortProviderName(p.provider)} ${p.sessions}${ko ? '회' : ''}`
-                      : p.roi_multiplier !== null
-                        ? `${shortProviderName(p.provider)} ${p.roi_multiplier.toFixed(1)}×`
-                        : null;
-                if (!chipText) return null;
-                return (
-                  <span
-                    key={`hdr-${p.provider}`}
-                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[10.5px] font-medium"
-                    style={{
-                      backgroundColor: 'var(--surface-subtle)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--ink-secondary)',
-                    }}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: meta.dotColor }}
-                    />
-                    {chipText}
-                  </span>
-                );
-              })}
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-[var(--ink-muted)]">
+              <span className="rounded-full bg-[var(--surface-subtle)] px-2 py-0.5">
+                {ko ? '참고' : 'Reference'} · {apiReference(analytics.api_equivalent_usd_30d, analytics.roi_multiplier, ko)}
+              </span>
+              <span>{analytics.total_sessions_30d.toLocaleString()}{ko ? '회' : ' local sessions'} · {formatTokens(analytics.total_tokens_30d)} tok</span>
             </div>
-
-            {/* Plain-Language Summary */}
-            <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-              {ko ? (
-                <>
-                  이 Mac 작업{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    {analytics.total_sessions_30d.toLocaleString()}회
-                  </strong>{' '}
-                  · 총{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    ~{formatTokens(analytics.total_tokens_30d)} tok
-                  </strong>{' '}
-                  · API 정가 환산{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    ~${Math.round(analytics.api_equivalent_usd_30d).toLocaleString()}
-                  </strong>
-                  {periodSubUsd > 0 && (
-                    <>
-                      {' '}
-                      / {billedMonths > 1.05 ? `${billedMonths.toFixed(1)}개월 누적 ` : '월 '}구독{' '}
-                      <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                        ${Math.round(periodSubUsd).toLocaleString()}
-                      </strong>
-                      {positiveRoi && (
-                        <span style={{ color: 'var(--ok-ink)' }}>
-                          {' '}
-                          (+${Math.round(analytics.net_savings_usd).toLocaleString()} 절약)
-                        </span>
-                      )}
-                    </>
-                  )}
-                </>
-              ) : (
-                <>
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    {analytics.total_sessions_30d.toLocaleString()}
-                  </strong>{' '}
-                  local tasks ·{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    ~{formatTokens(analytics.total_tokens_30d)} tok
-                  </strong>{' '}
-                  · API value{' '}
-                  <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                    ~${Math.round(analytics.api_equivalent_usd_30d).toLocaleString()}
-                  </strong>
-                  {periodSubUsd > 0 && (
-                    <>
-                      {' '}
-                      vs{' '}
-                      <strong className="font-mono-num" style={{ color: 'var(--ink)' }}>
-                        ${Math.round(periodSubUsd).toLocaleString()}
-                      </strong>
-                      {billedMonths > 1.05 ? ` (${billedMonths.toFixed(1)} mo)` : '/mo'}
-                      {positiveRoi && (
-                        <span style={{ color: 'var(--ok-ink)' }}>
-                          {' '}
-                          (+${Math.round(analytics.net_savings_usd).toLocaleString()} saved)
-                        </span>
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-            </p>
           </div>
 
           <div className="flex items-center gap-3">
@@ -359,7 +343,8 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
                 borderColor: 'var(--border)',
                 color: 'var(--ink-secondary)',
               }}
-              aria-label={expanded ? 'Collapse analytics' : 'Expand analytics'}
+              aria-expanded={expanded}
+              aria-label={expanded ? (ko ? '리포트 접기' : 'Collapse analytics') : (ko ? '리포트 펼치기' : 'Expand analytics')}
             >
               {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
@@ -368,225 +353,56 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
 
         {expanded && (
           <div className="mt-4">
-            {/* Segmented Tab Switcher + Sort Controls */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  className="inline-flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
-                  style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
-                >
-                  {(
-                    [
-                      { id: 'providers', label: ko ? '서비스별 가성비' : 'By Service' },
-                      { id: 'models', label: ko ? '모델별 (Fast 반영)' : 'By Model' },
-                      { id: 'projects', label: ko ? '프로젝트별' : 'By Project' },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setTab(item.id)}
-                      className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
-                      style={
-                        tab === item.id
-                          ? {
-                              backgroundColor: 'var(--surface)',
-                              color: 'var(--ink)',
-                              boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                            }
-                          : { color: 'var(--ink-muted)' }
-                      }
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-
-                {tab === 'providers' && (
-                  <div
-                    className="inline-flex items-center gap-0.5 rounded-lg p-0.5 text-[10.5px]"
-                    style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
-                  >
-                    {(
-                      [
-                        { id: 'cost_per_session', label: ko ? '작업당 구독비순' : 'Cost / Task' },
-                        { id: 'sessions', label: ko ? '작업 횟수순' : 'Most Tasks' },
-                        { id: 'roi', label: ko ? 'API 정가 대비' : 'API Value' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setProviderSort(opt.id)}
-                        className="rounded-md px-2 py-0.5 font-medium transition cursor-pointer"
-                        style={
-                          providerSort === opt.id
-                            ? {
-                                backgroundColor: 'var(--surface)',
-                                color: 'var(--ink)',
-                                boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                              }
-                            : { color: 'var(--ink-muted)' }
-                        }
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-                {hasFastUsage
-                  ? ko
-                    ? `Fast·Ultrafast 배수 (+~${formatTokens(analytics.fast_tokens ?? 0)}) · 캐시 할인 반영`
-                    : `Includes Fast/Ultrafast (+~${formatTokens(analytics.fast_tokens ?? 0)}) & cache pricing`
-                  : ko
-                    ? '2026 API 정가 · 캐시 할인 반영'
-                    : '2026 API rates · cache-adjusted'}
-              </span>
+              <ReportSelector<Tab>
+                label={ko ? '분석 기준' : 'Breakdown'}
+                value={tab}
+                onChange={setTab}
+                options={[
+                  { id: 'accounts', label: ko ? '계정별 본전' : 'By Account' },
+                  { id: 'providers', label: ko ? '서비스별 요약' : 'By Service' },
+                  { id: 'models', label: ko ? '모델별 (Fast 반영)' : 'By Model' },
+                  { id: 'projects', label: ko ? '프로젝트별' : 'By Project' },
+                ]}
+              />
+              {(tab === 'accounts' || tab === 'providers') && (
+                <ReportSelector<Sort>
+                  label={ko ? '정렬' : 'Sort by'}
+                  value={sort}
+                  onChange={tab === 'accounts' ? setAccountSort : setServiceSort}
+                  options={[
+                    { id: 'utilization', label: ko ? '잘 쓴 순' : 'Best Used' },
+                    { id: 'idle', label: ko ? '남긴 돈 큰 순' : 'Most Idle $' },
+                    tab === 'accounts'
+                      ? { id: 'spend', label: ko ? '구독료 큰 순' : 'By Spend' }
+                      : { id: 'api', label: ko ? 'API 환산순' : 'API Value' },
+                  ]}
+                />
+              )}
             </div>
 
-            {/* Plain-Language Calculation Explainer (Visible inline, never hidden in tooltips!) */}
-            {tab === 'providers' && (
+            {(tab === 'accounts' || tab === 'providers') && (
               <p
                 className="mt-2 rounded-lg px-2.5 py-1.5 text-[11px] leading-snug"
                 style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
               >
-                💡 {sortExplanation}
+                💡 {sortGuides[sort]}
               </p>
             )}
 
             {/* Breakdown Cards */}
             <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {tab === 'providers' &&
-                sortedProviders.map((p) => {
-                  const meta = providerMeta(p.provider);
-                  const provPositive = p.net_savings_usd >= 0;
-                  const isBestCostPerSession =
-                    p.costPerSession !== null &&
-                    minCostPerSession !== null &&
-                    Math.abs(p.costPerSession - minCostPerSession) < 0.005;
-
-                  const barPct =
-                    providerSort === 'sessions'
-                      ? Math.max(6, Math.round((p.sessions / maxProvSessions) * 100))
-                      : providerSort === 'cost_per_session'
-                        ? p.costPerSession !== null && minCostPerSession !== null
-                          ? Math.max(14, Math.round((minCostPerSession / p.costPerSession) * 100))
-                          : 6
-                        : Math.max(6, Math.round((p.api_usd / maxProvUsd) * 100));
-
-                  return (
-                    <div
-                      key={p.provider}
-                      className="rounded-xl border px-3 py-2.5"
-                      style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                    >
-                      {/* Top row: Service Name + Primary Cost-Per-Task + Formula */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <span
-                            className="h-2 w-2 shrink-0 rounded-full"
-                            style={{ backgroundColor: meta.dotColor }}
-                          />
-                          <span className="font-semibold">{p.provider_name}</span>
-                          {p.costPerSession !== null && (
-                            <span
-                              className="rounded-full px-2 py-0.5 font-mono-num text-[10.5px] font-bold"
-                              style={
-                                isBestCostPerSession
-                                  ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
-                                  : {
-                                      backgroundColor: 'var(--surface)',
-                                      color: 'var(--ink)',
-                                      border: '1px solid var(--border)',
-                                    }
-                              }
-                            >
-                              {ko
-                                ? `작업당 $${p.costPerSession.toFixed(2)}`
-                                : `$${p.costPerSession.toFixed(2)}/task`}
-                              {isBestCostPerSession ? (ko ? ' · 최저' : ' · Best') : ''}
-                            </span>
-                          )}
-                          {p.roi_multiplier !== null && (
-                            <span
-                              className="rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold"
-                              style={
-                                provPositive
-                                  ? {
-                                      backgroundColor: 'var(--surface)',
-                                      color: 'var(--ink-secondary)',
-                                      border: '1px solid var(--border)',
-                                    }
-                                  : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
-                              }
-                            >
-                              API {p.roi_multiplier.toFixed(1)}×
-                            </span>
-                          )}
-                        </div>
-
-                        <span className="shrink-0 font-mono-num text-[11px] font-bold">
-                          ~${p.api_usd >= 10 ? Math.round(p.api_usd).toLocaleString() : p.api_usd.toFixed(1)}
-                          {p.subUsd > 0 && (
-                            <span className="font-normal" style={{ color: 'var(--ink-muted)' }}>
-                              {' '}
-                              / ${Math.round(p.subUsd).toLocaleString()}
-                            </span>
-                          )}
-                        </span>
-                      </div>
-
-                      {/* Middle row: Explicit transparent math formula */}
-                      {p.subUsd > 0 && p.sessions > 0 && (
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-num text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
-                          <span>
-                            {ko
-                              ? `구독 $${Math.round(p.subUsd).toLocaleString()} ÷ 이 Mac ${p.sessions}회`
-                              : `$${Math.round(p.subUsd).toLocaleString()} ÷ ${p.sessions} local tasks`}
-                          </span>
-                          {p.tokensPerSession !== null && (
-                            <span style={{ color: 'var(--ink-muted)' }}>
-                              · {ko ? '평균 ' : 'avg '}
-                              {formatTokens(p.tokensPerSession)}/{ko ? '회' : 'task'}
-                            </span>
-                          )}
-                          {(p.fast_tokens ?? 0) > 0 && (
-                            <span className="inline-flex items-center gap-0.5" style={{ color: 'var(--warn-ink)' }}>
-                              <Zap className="h-2.5 w-2.5" />
-                              Fast/Ultra {formatTokens(p.fast_tokens ?? 0)}
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Progress bar + total tokens / remote note */}
-                      <div className="mt-1.5 flex items-center gap-2">
-                        <div
-                          className="h-1.5 flex-1 overflow-hidden rounded-full"
-                          style={{ backgroundColor: 'var(--border)' }}
-                        >
-                          <div
-                            className="h-full rounded-full transition-all"
-                            style={{ width: `${barPct}%`, backgroundColor: meta.dotColor }}
-                          />
-                        </div>
-                        <span className="shrink-0 font-mono-num text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                          {ko ? '총 ' : ''}
-                          {formatTokens(p.tokens)}
-                          {p.remote_tokens > 0 && (
-                            <span className="ml-1 opacity-85">
-                              (+{ko ? '타기기/웹 ' : 'remote '}
-                              {formatTokens(p.remote_tokens)})
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+              {tab === 'accounts' && sortedAccounts.map((acc) => (
+                <AccountCard key={acc.account_id} acc={acc} ko={ko} privacy={privacy} />
+              ))}
+              {tab === 'accounts' && accounts.length === 0 && (
+                <p className="col-span-full py-2 text-xs text-[var(--ink-muted)]">
+                  {ko ? '이 기간에 계정별 할당량 기록이 없습니다.' : 'No account quota history for this period.'}
+                </p>
+              )}
+              {tab === 'providers' && sortedProviders.map((row) => (
+                <ServiceCard key={row.provider} row={row} ko={ko} />
+              ))}
 
               {tab === 'models' &&
                 analytics.top_models.map((m) => {
