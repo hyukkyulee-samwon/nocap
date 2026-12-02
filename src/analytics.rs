@@ -255,23 +255,37 @@ impl Default for PersistedAnalyticsHistory {
     }
 }
 
-fn load_history_archive(path: &Path) -> (PersistedAnalyticsHistory, bool) {
+fn load_history_archive(path: &Path) -> (PersistedAnalyticsHistory, bool, bool) {
     if !path.exists() {
-        return (PersistedAnalyticsHistory::default(), true);
+        return (PersistedAnalyticsHistory::default(), true, true);
     }
     match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<PersistedAnalyticsHistory>(&raw) {
             Ok(parsed) => {
                 // V3 only adds account records. V2 local rollups are already complete.
                 let needs_full_backfill = parsed.schema_version < 2 || parsed.days.is_empty();
-                (parsed, needs_full_backfill)
+                (parsed, needs_full_backfill, true)
             }
             Err(e) => {
-                tracing::warn!("Failed to parse history.json: {e}; rebuilding from local logs");
-                (PersistedAnalyticsHistory::default(), true)
+                let bak = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
+                let backed_up = fs::rename(path, &bak).is_ok();
+                tracing::warn!(
+                    "Failed to parse history.json ({e}); backup={} at {}",
+                    backed_up,
+                    bak.display()
+                );
+                // Never overwrite corrupt history.json if backing it up failed
+                (PersistedAnalyticsHistory::default(), true, backed_up)
             }
         },
-        Err(_) => (PersistedAnalyticsHistory::default(), true),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                (PersistedAnalyticsHistory::default(), true, true)
+            } else {
+                tracing::warn!("Failed to read history.json ({e}); skipping overwrite");
+                (PersistedAnalyticsHistory::default(), false, false)
+            }
+        }
     }
 }
 
@@ -1321,12 +1335,12 @@ fn ensure_fresh_history(
     let today = now.date_naive();
     let path = history_archive_path();
     let cached = cache.take().filter(|c| c.needs_write || c.scanned_at.elapsed().as_secs() < 45);
-    let (scanned_at, mut history, scanned, backfill, retry_write) = match cached {
-        Some(c) => (c.scanned_at, c.history, BTreeMap::new(), false, c.needs_write),
+    let (scanned_at, mut history, scanned, backfill, retry_write, allow_persist) = match cached {
+        Some(c) => (c.scanned_at, c.history, BTreeMap::new(), false, c.needs_write, true),
         None => {
-            let (history, backfill) = load_history_archive(&path);
+            let (history, backfill, allow_persist) = load_history_archive(&path);
             let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
-            (Instant::now(), history, scan, backfill, false)
+            (Instant::now(), history, scan, backfill, false, allow_persist)
         }
     };
     let local_changed = merge_daily_scan_into_history(
@@ -1338,7 +1352,7 @@ fn ensure_fresh_history(
     );
     let quota_changed = merge_account_history(&mut history, store, accounts, today);
     let mut needs_write = false;
-    if local_changed || quota_changed || retry_write {
+    if allow_persist && (local_changed || quota_changed || retry_write) {
         history.updated_at = now;
         if let Err(e) = write_json_atomic_0600(&path, &history) {
             tracing::warn!("Failed to persist history.json: {e}");
@@ -1466,7 +1480,12 @@ fn account_efficiency(
     let end = if is_current { today } else { days.last_key_value().map_or(today, |(&day, _)| day) };
     let period_subscription_usd =
         account_period_subscription(days, start.max(first), end, input.monthly_subscription_usd);
-    let utilized_usd = round1(period_subscription_usd * (pct.unwrap_or(0.0) / 100.0).min(1.0));
+    let (utilized_usd, idle_usd) = if status == "measuring" {
+        (0.0, 0.0)
+    } else {
+        let u = round1(period_subscription_usd * (pct.unwrap_or(0.0) / 100.0).min(1.0));
+        (u, round1((period_subscription_usd - u).max(0.0)))
+    };
     AccountEfficiencyRow {
         account_id: input.account_id.clone(),
         label: input.label.clone(),
@@ -1478,7 +1497,7 @@ fn account_efficiency(
         period_subscription_usd,
         utilization_pct: pct,
         utilized_usd,
-        idle_usd: round1((period_subscription_usd - utilized_usd).max(0.0)),
+        idle_usd,
         status: status.into(),
         tracked_days,
         active_days,
@@ -1495,10 +1514,16 @@ fn weighted_utilization<'a>(
 ) -> Option<f64> {
     let (mut weighted, mut paid, mut sum, mut count) = (0.0, 0.0, 0.0, 0);
     for row in rows {
+        if row.status == "measuring" {
+            continue;
+        }
         if let Some(pct) = row.utilization_pct {
-            weighted += pct * row.period_subscription_usd;
+            // Cap individual account contribution at 100% inside multi-account rollups
+            // so a 200% over-burner never masks a $200 sibling account sitting at 0%!
+            let capped = pct.min(100.0);
+            weighted += capped * row.period_subscription_usd;
             paid += row.period_subscription_usd;
-            sum += pct;
+            sum += capped;
             count += 1;
         }
     }
@@ -1520,73 +1545,6 @@ fn efficiency_order(
     (a_status == "measuring")
         .cmp(&(b_status == "measuring"))
         .then_with(|| b_pct.partial_cmp(&a_pct).unwrap_or(std::cmp::Ordering::Equal))
-}
-
-// The legacy caller passes only aggregate prices. For accounts without a
-// billing override, mirror the dashboard's plan estimates during the transition.
-fn inferred_plan_usd(provider: ProviderKind, plan: &str) -> f64 {
-    let p = plan.to_ascii_lowercase();
-    match provider {
-        ProviderKind::Codex
-            if ["promax", "pro_max", "500", "20x"].iter().any(|s| p.contains(s)) =>
-        {
-            500.0
-        }
-        ProviderKind::Codex if p.contains("pro") || p.contains("200") => 200.0,
-        ProviderKind::Codex if p.contains("team") || p.contains("business") => 30.0,
-        ProviderKind::Codex if p.contains("free") && !p.contains("plus") && !p.contains("20") => {
-            0.0
-        }
-        ProviderKind::Claude if p.contains("20x") || p.contains("200") => 200.0,
-        ProviderKind::Claude if p.contains("max") || p.contains("5x") || p.contains("100") => 100.0,
-        ProviderKind::Claude if p.contains("team") => 30.0,
-        ProviderKind::Antigravity if p.contains("250") => 250.0,
-        ProviderKind::Antigravity if p.contains("ultra") || p.contains("200") => 200.0,
-        ProviderKind::Antigravity if p.contains("max") || p.contains("100") => 100.0,
-        ProviderKind::Antigravity if p.contains("enterprise") => 45.0,
-        _ => 20.0,
-    }
-}
-
-pub fn compute_usage_analytics_for_range(
-    store: &PersistedStore,
-    range: AnalyticsRange,
-    monthly_sub_usd: f64,
-    provider_subs: &HashMap<ProviderKind, f64>,
-    account_weekly_caps: &HashMap<String, (ProviderKind, u64)>,
-) -> UsageAnalytics {
-    let accounts: Vec<_> = store
-        .accounts
-        .iter()
-        .filter(|acc| acc.enabled)
-        .map(|acc| {
-            let plan = acc
-                .billing
-                .plan_name
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .or(acc.plan.as_deref())
-                .unwrap_or_default();
-            let monthly = acc.billing.monthly_cost.map_or_else(
-                || inferred_plan_usd(acc.provider, plan),
-                |cost| match acc.billing.currency.as_deref() {
-                    Some("KRW" | "₩") => cost / 1400.0,
-                    _ => cost,
-                },
-            );
-            AccountAnalyticsInput {
-                account_id: acc.id.clone(),
-                label: acc.label.clone(),
-                email: acc.email.clone(),
-                provider: acc.provider,
-                tier_label: if plan.is_empty() { acc.provider.display_name() } else { plan }
-                    .to_owned(),
-                monthly_subscription_usd: monthly.max(0.0),
-                weekly_capacity_tokens: account_weekly_caps.get(&acc.id).map_or(0, |&(_, cap)| cap),
-            }
-        })
-        .collect();
-    compute_usage_analytics_with_accounts(store, range, monthly_sub_usd, provider_subs, &accounts)
 }
 
 /// Builds a report using the caller's per-account plan prices and weekly capacities.
@@ -2466,7 +2424,7 @@ mod tests {
             (unknown.utilization_pct, unknown.status.as_str(), unknown.tracked_days),
             (None, "measuring", 0)
         );
-        assert_eq!((unknown.utilized_usd, unknown.idle_usd), (0.0, 200.0));
+        assert_eq!((unknown.utilized_usd, unknown.idle_usd), (0.0, 0.0));
     }
 
     #[test]
@@ -2487,7 +2445,7 @@ mod tests {
         assert_eq!(report.by_provider[0].utilization_pct, Some(100.0));
         assert_eq!(report.by_provider[1].utilization_pct, Some(50.0));
         assert_eq!(report.overall_utilization_pct, Some(85.7));
-        assert_eq!((report.total_utilized_usd, report.total_idle_usd), (600.0, 1100.0));
+        assert_eq!((report.total_utilized_usd, report.total_idle_usd), (600.0, 100.0));
     }
 
     #[test]
@@ -2533,7 +2491,7 @@ mod tests {
             }
         });
         fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
-        let (mut history, backfill) = load_history_archive(&path);
+        let (mut history, backfill, _) = load_history_archive(&path);
         assert!(!backfill);
         let mut scan = BTreeMap::new();
         let mut shrunk = DailyArchive::default();
@@ -2555,7 +2513,7 @@ mod tests {
         assert!(merge_account_history(&mut history, &store, &inputs, fixture_now().date_naive()));
         assert!(!merge_account_history(&mut history, &store, &inputs, fixture_now().date_naive()));
         write_json_atomic_0600(&path, &history).unwrap();
-        let (mut restored, backfill) = load_history_archive(&path);
+        let (mut restored, backfill, _) = load_history_archive(&path);
         fs::remove_file(path).unwrap();
         assert!(!backfill);
         assert_eq!(restored.schema_version, 3);
