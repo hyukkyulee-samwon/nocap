@@ -10,6 +10,14 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity",

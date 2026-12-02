@@ -277,17 +277,23 @@ export interface ServiceStatusItem {
   updated_at: string;
 }
 
+export type AnalyticsRange = '30d' | '90d' | '365d' | 'all';
+
 export interface ProviderSpendRow {
   provider: ProviderKind;
   provider_name: string;
   tokens: number;
+  local_tokens?: number;
   api_usd: number;
   monthly_subscription_usd: number;
+  period_subscription_usd?: number;
   roi_multiplier: number | null;
   net_savings_usd: number;
+  cost_per_session_usd?: number | null;
   sessions: number;
   remote_tokens: number;
   remote_api_usd: number;
+  fast_tokens?: number;
 }
 
 export interface ProjectSpendRow {
@@ -301,6 +307,7 @@ export interface ProjectSpendRow {
 export interface ModelSpendRow {
   model: string;
   provider: ProviderKind;
+  speed_tier?: string | null;
   tokens: number;
   api_usd: number;
 }
@@ -311,21 +318,37 @@ export interface DailySpendBucket {
   api_usd: number;
 }
 
+export interface ChartSpendBucket {
+  key: string;
+  label: string;
+  tokens: number;
+  api_usd: number;
+  granularity: 'day' | 'week' | 'month' | string;
+}
+
 export interface UsageAnalytics {
   generated_at: string;
+  range?: AnalyticsRange | string;
   period_days: number;
+  billed_months?: number;
   total_tokens_30d: number;
   api_equivalent_usd_30d: number;
   monthly_subscription_usd: number;
+  period_subscription_usd?: number;
   roi_multiplier: number | null;
   net_savings_usd: number;
   total_sessions_30d: number;
   remote_tokens_30d: number;
   remote_api_usd_30d: number;
+  fast_tokens?: number;
+  fast_api_usd?: number;
+  archive_days?: number;
+  archive_since?: string | null;
   by_provider: ProviderSpendRow[];
   top_projects: ProjectSpendRow[];
   top_models: ModelSpendRow[];
   daily_14d: DailySpendBucket[];
+  chart_buckets?: ChartSpendBucket[];
 }
 
 export interface DashboardResponse {

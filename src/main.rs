@@ -397,6 +397,11 @@ async fn main() {
                 evaluate_notifications_now(&st).await;
                 run_codex_auto_failover(&st).await;
                 run_auto_start_5h_pass(&st).await;
+                // Keep ~/Library/Application Support/nocap/history.json up to date even when UI is closed
+                let st_hist = Arc::clone(&st);
+                tokio::spawn(async move {
+                    let _ = compute_analytics_for_state(&st_hist, analytics::AnalyticsRange::Days30).await;
+                });
             }
         });
     }
@@ -427,6 +432,7 @@ async fn main() {
         )
         .route("/browsers", get(get_browsers))
         .route("/analytics", get(get_analytics))
+        .route("/analytics/export", get(get_analytics_export).post(post_analytics_export_file))
         .route("/status", get(get_service_status))
         .route("/prefs", patch(patch_prefs))
         .route("/auto-start-5h", patch(patch_auto_start_5h))
@@ -1740,7 +1746,16 @@ async fn get_service_status(State(state): State<Arc<AppState>>) -> impl IntoResp
     Json(items)
 }
 
-async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct AnalyticsQuery {
+    range: Option<String>,
+    format: Option<String>,
+}
+
+async fn compute_analytics_for_state(
+    state: &Arc<AppState>,
+    range: analytics::AnalyticsRange,
+) -> analytics::UsageAnalytics {
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
@@ -1767,9 +1782,10 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             *provider_subs.entry(acc.provider).or_insert(0.0) += acc_usd;
         }
     }
-    let data = tokio::task::spawn_blocking(move || {
-        analytics::compute_usage_analytics(
+    tokio::task::spawn_blocking(move || {
+        analytics::compute_usage_analytics_for_range(
             &persisted,
+            range,
             monthly_usd,
             &provider_subs,
             &account_weekly_caps,
@@ -1778,21 +1794,124 @@ async fn get_analytics(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     .await
     .unwrap_or_else(|_| analytics::UsageAnalytics {
         generated_at: Utc::now(),
+        range: range.as_str().to_owned(),
         period_days: 30,
+        billed_months: 1.0,
         total_tokens_30d: 0,
         api_equivalent_usd_30d: 0.0,
         monthly_subscription_usd: monthly_usd,
+        period_subscription_usd: monthly_usd,
         roi_multiplier: None,
         net_savings_usd: -monthly_usd,
         total_sessions_30d: 0,
         remote_tokens_30d: 0,
         remote_api_usd_30d: 0.0,
+        fast_tokens: 0,
+        fast_api_usd: 0.0,
+        archive_days: 0,
+        archive_since: None,
         by_provider: vec![],
         top_projects: vec![],
         top_models: vec![],
         daily_14d: vec![],
-    });
-    Json(data)
+        chart_buckets: vec![],
+    })
+}
+
+async fn get_analytics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AnalyticsQuery>,
+) -> impl IntoResponse {
+    let range = analytics::AnalyticsRange::from_str_lossy(q.range.as_deref());
+    Json(compute_analytics_for_state(&state, range).await)
+}
+
+async fn get_analytics_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AnalyticsQuery>,
+) -> impl IntoResponse {
+    let range = analytics::AnalyticsRange::from_str_lossy(q.range.as_deref());
+    let format = q.format.as_deref().unwrap_or("csv").trim().to_ascii_lowercase();
+    let data = compute_analytics_for_state(&state, range).await;
+    let stamp = Utc::now().format("%Y-%m-%d");
+    if format == "json" {
+        let filename = format!("nocap-report-{}-{stamp}.json", data.range);
+        let body = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+        (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                        .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                ),
+            ],
+            body,
+        )
+            .into_response()
+    } else {
+        let filename = format!("nocap-report-{}-{stamp}.csv", data.range);
+        let body = analytics::export_analytics_csv(&data);
+        (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/csv; charset=utf-8"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                        .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                ),
+            ],
+            body,
+        )
+            .into_response()
+    }
+}
+
+async fn post_analytics_export_file(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AnalyticsQuery>,
+) -> impl IntoResponse {
+    let range = analytics::AnalyticsRange::from_str_lossy(q.range.as_deref());
+    let format = q.format.as_deref().unwrap_or("csv").trim().to_ascii_lowercase();
+    let data = compute_analytics_for_state(&state, range).await;
+    let stamp = Utc::now().format("%Y-%m-%d");
+    let ext = if format == "json" { "json" } else { "csv" };
+    let filename = format!("nocap-report-{}-{stamp}.{ext}", data.range);
+    let downloads = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let _ = std::fs::create_dir_all(&downloads);
+    let dest = downloads.join(&filename);
+    let body = if ext == "json" {
+        serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into())
+    } else {
+        analytics::export_analytics_csv(&data)
+    };
+    if let Err(e) = std::fs::write(&dest, body.as_bytes()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("리포트 저장 실패: {e}") })),
+        )
+            .into_response();
+    }
+    let _ = tokio::process::Command::new("/usr/bin/open")
+        .args(["-R", &dest.to_string_lossy()])
+        .status()
+        .await;
+    Json(serde_json::json!({
+        "ok": true,
+        "path": dest.to_string_lossy(),
+        "filename": filename,
+    }))
+    .into_response()
 }
 
 async fn post_activate_codex(

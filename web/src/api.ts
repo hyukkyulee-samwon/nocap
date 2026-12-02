@@ -242,7 +242,13 @@ export const api = {
       `/api/accounts/${encodeURIComponent(accountId)}/banked-resets/${encodeURIComponent(creditId)}/use?lang=${lang}`,
       { method: 'POST' },
     ),
-  getAnalytics: () => request<UsageAnalytics>('/api/analytics'),
+  getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') =>
+    request<UsageAnalytics>(`/api/analytics?range=${encodeURIComponent(range)}`),
+  exportAnalyticsFile: (range: '30d' | '90d' | '365d' | 'all', format: 'csv' | 'json') =>
+    request<{ ok: boolean; path: string; filename: string }>(
+      `/api/analytics/export?range=${encodeURIComponent(range)}&format=${format}`,
+      { method: 'POST' },
+    ),
   setMenuBarMode: (menu_bar_mode: MenuBarMode) =>
     request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number }>('/api/prefs', {
       method: 'PATCH',
