@@ -2,11 +2,12 @@ import { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import { TASK_OPTIONS, type Lang } from '../i18n';
-import type { BankedResetCredit, PublicAccount } from '../types';
+import type { BankedResetCredit, InstalledBrowser, PublicAccount } from '../types';
 import { formatShortDate, maskIdentity } from '../utils';
 
 interface Props {
   account: PublicAccount | null;
+  browsers: InstalledBrowser[];
   lang: Lang;
   privacy: boolean;
   onClose: () => void;
@@ -19,12 +20,13 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function EditAccountModal({ account, lang, privacy, onClose, onSaved }: Props) {
+export function EditAccountModal({ account, browsers, lang, privacy, onClose, onSaved }: Props) {
   if (!account) return null;
   return (
     <EditAccountInner
       key={account.id}
       account={account}
+      browsers={browsers}
       lang={lang}
       privacy={privacy}
       onClose={onClose}
@@ -35,12 +37,14 @@ export function EditAccountModal({ account, lang, privacy, onClose, onSaved }: P
 
 function EditAccountInner({
   account,
+  browsers,
   lang,
   privacy,
   onClose,
   onSaved,
 }: {
   account: PublicAccount;
+  browsers: InstalledBrowser[];
   lang: Lang;
   privacy: boolean;
   onClose: () => void;
@@ -55,6 +59,7 @@ function EditAccountInner({
   const [manualPricing, setManualPricing] = useState(hasExistingManualPricing);
   const [planOverride, setPlanOverride] = useState(account.billing.plan_name || account.plan || '');
   const [nativeNote, setNativeNote] = useState(account.native_app_note);
+  const [preferredBrowser, setPreferredBrowser] = useState(account.preferred_browser || '');
   const [taskTags, setTaskTags] = useState<string[]>(account.task_tags || []);
   const [enabled, setEnabled] = useState(account.enabled);
 
@@ -119,6 +124,7 @@ function EditAccountInner({
       await api.patchAccount(account.id, {
         label: label.trim() || account.label,
         native_app_note: nativeNote.trim(),
+        preferred_browser: preferredBrowser || 'default',
         task_tags: taskTags,
         enabled,
         billing: {
@@ -199,6 +205,34 @@ function EditAccountInner({
                 className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
                 style={inputStyle}
               />
+            </div>
+            <div>
+              <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko ? '전용 브라우저 (Usage 페이지 열기)' : 'Dedicated Browser (Open Usage Page)'}
+              </label>
+              <select
+                value={preferredBrowser}
+                onChange={(e) => setPreferredBrowser(e.target.value)}
+                className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                style={inputStyle}
+              >
+                <option value="">
+                  {ko ? '시스템 기본 브라우저 (Default)' : 'System Default Browser'}
+                </option>
+                {browsers
+                  .filter((b) => b.installed || b.id === preferredBrowser)
+                  .map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                      {!b.installed ? (ko ? ' (미설치)' : ' (Not installed)') : ''}
+                    </option>
+                  ))}
+              </select>
+              <p className="mt-1 text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                {ko
+                  ? '계정별로 로그인해 둔 브라우저(예: Comet, Firefox)를 지정하면 카드에서 바로 해당 브라우저로 Usage 페이지를 엽니다.'
+                  : 'Assign the browser logged into this account (e.g. Comet, Firefox) to open its Usage page directly.'}
+              </p>
             </div>
             <div>
               <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>

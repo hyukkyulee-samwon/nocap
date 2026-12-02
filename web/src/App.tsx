@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
-import type { AutoStart5hSettings, DashboardResponse, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
+import type { AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
@@ -46,6 +46,8 @@ export default function App() {
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set());
   const [togglingNotif, setTogglingNotif] = useState(false);
   const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [installedBrowsers, setInstalledBrowsers] = useState<InstalledBrowser[]>([]);
   const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
   const [starting5h, setStarting5h] = useState<{ accountId: string; windowId: string } | null>(null);
   const [refreshingNews, setRefreshingNews] = useState(false);
@@ -185,8 +187,12 @@ export default function App() {
     return () => clearInterval(interval);
   }, [loadDashboard, refreshAnalytics]);
 
-  // Check setup status once on mount; only auto-open onboarding when zero accounts are connected yet
+  // Check setup status & installed browsers once on mount; only auto-open onboarding when zero accounts are connected yet
   useEffect(() => {
+    api
+      .getBrowsers()
+      .then(setInstalledBrowsers)
+      .catch(() => {});
     api
       .getSetupStatus()
       .then((s) => {
@@ -324,6 +330,50 @@ export default function App() {
           showToast(e instanceof Error ? e.message : 'Switch failed');
         } finally {
           setActivatingId(null);
+        }
+      },
+    });
+  };
+
+  const handleOpenUsage = async (acc: PublicAccount) => {
+    try {
+      const res = await api.openAccountUsage(acc.id);
+      showToast(
+        lang === 'ko'
+          ? `${res.browser}에서 "${acc.label}" Usage 페이지를 열었습니다.`
+          : `Opened "${acc.label}" Usage page in ${res.browser}.`,
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : lang === 'ko' ? '브라우저 열기 실패' : 'Failed to open browser');
+    }
+  };
+
+  const handleProbeReset = (acc: PublicAccount) => {
+    const hasCredits = (acc.extra_credits_balance ?? 0) > 0;
+    const creditsWarnKo = hasCredits
+      ? `• 아직 OpenAI 측 리셋이 미반영 상태라면 Extra Credits(${Math.round(acc.extra_credits_balance!).toLocaleString()} cr)에서 소량(수 cr)이 차감될 수 있습니다.\n`
+      : '';
+    const creditsWarnEn = hasCredits
+      ? `• If OpenAI has not applied the reset yet, a tiny amount of Extra Credits (${Math.round(acc.extra_credits_balance!).toLocaleString()} cr) may be deducted.\n`
+      : '';
+    setConfirmDialog({
+      title: lang === 'ko' ? '1토큰 리셋 확인 핑 (CLI 미전환)' : 'Probe Codex Reset (CLI Untouched)',
+      body:
+        lang === 'ko'
+          ? `"${acc.label}" 계정 토큰으로만 1토큰(store: false) 확인 요청을 보낼까요?\n• 현재 활성 Codex CLI 계정과 실행 중인 작업은 전혀 건드리지 않습니다.\n${creditsWarnKo}• 지연(Lazy) 리셋 상태라면 즉시 0% → 100%로 반영됩니다.`
+          : `Send a 1-token (store: false) probe using only "${acc.label}"'s OAuth token?\n• Your active Codex CLI account and running tasks will NOT be touched.\n${creditsWarnEn}• If a lazy global reset is pending, quota will immediately flip to 100%.`,
+      confirmLabel: lang === 'ko' ? '확인 핑 보내기' : 'Send Probe',
+      onConfirm: async () => {
+        setProbingId(acc.id);
+        const seq = ++dashboardSeqRef.current;
+        try {
+          const res = await api.probeAccountReset(acc.id, lang);
+          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          showToast(res.message);
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : lang === 'ko' ? '리셋 확인 실패' : 'Reset probe failed');
+        } finally {
+          setProbingId(null);
         }
       },
     });
@@ -1008,12 +1058,15 @@ export default function App() {
                               privacy={privacy}
                               refreshing={refreshingIds.has(acc.id)}
                               activating={activatingId === acc.id}
+                              probingReset={probingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
                               starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
                               onRefresh={() => handleRefreshOne(acc.id)}
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
+                              onProbeReset={() => handleProbeReset(acc)}
+                              onOpenUsage={() => handleOpenUsage(acc)}
                               onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                               onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
                             />
@@ -1033,12 +1086,15 @@ export default function App() {
                         privacy={privacy}
                         refreshing={refreshingIds.has(acc.id)}
                         activating={activatingId === acc.id}
+                        probingReset={probingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
                         starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
                         onRefresh={() => handleRefreshOne(acc.id)}
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
+                        onProbeReset={() => handleProbeReset(acc)}
+                        onOpenUsage={() => handleOpenUsage(acc)}
                         onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                         onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
                       />
@@ -1094,6 +1150,7 @@ export default function App() {
       {addOpen && (
         <AddAccountModal
           open={addOpen}
+          browsers={installedBrowsers}
           lang={lang}
           onClose={() => setAddOpen(false)}
           onSuccess={() => {
@@ -1105,6 +1162,7 @@ export default function App() {
 
       <EditAccountModal
         account={editing}
+        browsers={installedBrowsers}
         lang={lang}
         privacy={privacy}
         onClose={() => setEditing(null)}

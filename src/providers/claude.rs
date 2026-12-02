@@ -99,6 +99,7 @@ pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
         email,
         plan,
         native_app_note: Some("Claude Code / 웹".into()),
+        preferred_browser: None,
         task_tags: ProviderKind::Claude.default_task_tags(),
         billing: BillingInfo::default(),
         manual_banked_resets: vec![],

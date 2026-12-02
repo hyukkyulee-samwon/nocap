@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, Play, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
+import { Activity, AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, ExternalLink, Play, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
 import type { PublicAccount } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
@@ -22,15 +22,30 @@ interface Props {
   privacy: boolean;
   refreshing: boolean;
   activating?: boolean;
+  probingReset?: boolean;
   redeemingCreditId?: string | null;
   starting5hWindowId?: string | null;
   onRefresh: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onActivateCodex?: () => void;
+  onProbeReset?: () => void;
+  onOpenUsage?: () => void;
   onUseBankedReset?: (creditId: string) => void;
   onStart5hWindow?: (windowId: string) => void;
 }
+
+const BROWSER_SHORT_NAMES: Record<string, string> = {
+  comet: 'Comet',
+  firefox: 'Firefox',
+  chrome: 'Chrome',
+  brave: 'Brave',
+  safari: 'Safari',
+  arc: 'Arc',
+  dia: 'Dia',
+  edge: 'Edge',
+  zen: 'Zen',
+};
 
 export function AccountCard({
   account,
@@ -39,18 +54,35 @@ export function AccountCard({
   privacy,
   refreshing,
   activating = false,
+  probingReset = false,
   redeemingCreditId = null,
   starting5hWindowId = null,
   onRefresh,
   onEdit,
   onDelete,
   onActivateCodex,
+  onProbeReset,
+  onOpenUsage,
   onUseBankedReset,
   onStart5hWindow,
 }: Props) {
   const [showResets, setShowResets] = useState(false);
   const t = TEXT[lang];
   const meta = providerMeta(account.provider);
+  const browserLabel = account.preferred_browser
+    ? (BROWSER_SHORT_NAMES[account.preferred_browser] ?? account.preferred_browser)
+    : null;
+  const primaryCodexAtZero =
+    account.provider === 'codex' &&
+    account.windows.some((w) => {
+      const wl = w.label.toLowerCase();
+      if (wl.includes('spark')) return false;
+      const isWeekly =
+        (w.window_seconds !== null && w.window_seconds >= 86400) ||
+        wl.includes('weekly') ||
+        wl.includes('7d');
+      return isWeekly && w.remaining_percent !== null && w.remaining_percent <= 1;
+    });
 
   const earliestReset = account.banked_resets[0] ?? null;
   const earliestUrgent =
@@ -143,8 +175,31 @@ export function AccountCard({
             <h3 className="mt-1.5 truncate text-sm font-semibold tracking-tight">
               {maskIdentity(account.label, privacy)}
             </h3>
-            <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-              {account.native_app_note}
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+              <span className="truncate">{account.native_app_note}</span>
+              {onOpenUsage && (
+                <>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={onOpenUsage}
+                    className="inline-flex shrink-0 items-center gap-0.5 font-medium transition hover:underline cursor-pointer"
+                    style={{ color: 'var(--ink-secondary)' }}
+                    title={
+                      lang === 'ko'
+                        ? browserLabel
+                          ? `${browserLabel}에서 이 계정의 공식 사용량 페이지를 엽니다`
+                          : '기본 브라우저에서 공식 사용량 페이지를 엽니다 (설정에서 계정별 브라우저 지정 가능)'
+                        : browserLabel
+                          ? `Open official Usage page in ${browserLabel}`
+                          : 'Open official Usage page in default browser (assign per-account browser in Edit)'
+                    }
+                  >
+                    {browserLabel ? `${browserLabel} Usage` : 'Usage'}
+                    <ExternalLink className="h-2.5 w-2.5" />
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -415,6 +470,66 @@ export function AccountCard({
             })
           )}
         </div>
+
+        {/* Depleted Codex Reset-Check Action Strip (CLI untouched) */}
+        {primaryCodexAtZero && account.has_credentials && onProbeReset && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}>
+            <span className="text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
+              {lang === 'ko' ? 'CLI 미전환 · 리셋 반영 확인' : 'Check reset (CLI untouched)'}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {onOpenUsage && (
+                <button
+                  type="button"
+                  onClick={onOpenUsage}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition hover:opacity-80 cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink-secondary)',
+                  }}
+                  title={
+                    lang === 'ko'
+                      ? browserLabel
+                        ? `${browserLabel}에서 공식 Usage 페이지 열기 (크레딧 차감 없음)`
+                        : '브라우저에서 공식 Usage 페이지 열기 (크레딧 차감 없음)'
+                      : browserLabel
+                        ? `Open Usage page in ${browserLabel} (zero credits used)`
+                        : 'Open Usage page in browser (zero credits used)'
+                  }
+                >
+                  <ExternalLink className="h-2.5 w-2.5" />
+                  {browserLabel ? `${browserLabel}` : 'Usage'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={probingReset}
+                onClick={onProbeReset}
+                className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink)',
+                }}
+                title={
+                  lang === 'ko'
+                    ? 'Codex CLI 계정은 바꾸지 않고 이 계정 토큰으로 1토큰(store:false) 확인 요청을 보내 리셋 반영 여부를 확인합니다'
+                    : 'Send a 1-token direct probe (store:false) with this account token without switching Codex CLI'
+                }
+              >
+                <Activity className={`h-2.5 w-2.5 ${probingReset ? 'animate-pulse' : ''}`} />
+                {probingReset
+                  ? lang === 'ko'
+                    ? '확인 중...'
+                    : 'Probing...'
+                  : lang === 'ko'
+                    ? '1토큰 리셋 확인'
+                    : 'Probe Reset'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Row 4: Sleek Banked Reset Pill Bar (if any) */}
         {account.banked_resets.length > 0 && (

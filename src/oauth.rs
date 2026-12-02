@@ -393,6 +393,7 @@ impl OAuthManager {
             email,
             plan: None,
             native_app_note: Some("Codex 앱 / CLI".into()),
+            preferred_browser: None,
             task_tags: ProviderKind::Codex.default_task_tags(),
             billing: BillingInfo::default(),
             manual_banked_resets: vec![],
@@ -505,6 +506,7 @@ impl OAuthManager {
             email,
             plan: None,
             native_app_note: Some("Antigravity 앱 (Neon / Claude)".into()),
+            preferred_browser: None,
             task_tags: ProviderKind::Antigravity.default_task_tags(),
             billing: BillingInfo::default(),
             manual_banked_resets: vec![],
@@ -640,6 +642,7 @@ impl OAuthManager {
                     email,
                     plan: None,
                     native_app_note: Some("Claude Code / 웹".into()),
+                    preferred_browser: None,
                     task_tags: ProviderKind::Claude.default_task_tags(),
                     billing: BillingInfo::default(),
                     manual_banked_resets: vec![],
@@ -694,6 +697,9 @@ async fn preserve_existing_user_fields(
         }
         if existing.native_app_note.is_some() {
             account.native_app_note = existing.native_app_note.clone();
+        }
+        if existing.preferred_browser.is_some() {
+            account.preferred_browser = existing.preferred_browser.clone();
         }
         account.enabled = existing.enabled;
     }

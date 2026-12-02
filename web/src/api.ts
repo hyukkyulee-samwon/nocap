@@ -3,11 +3,13 @@ import type {
   BankedResetCredit,
   BillingInfo,
   DashboardResponse,
+  InstalledBrowser,
   MenuBarMode,
   NewsSnapshot,
   NotificationSettings,
   OAuthSessionView,
   OpenNativeAppResp,
+  ProbeResetResp,
   PromoEvent,
   ProviderKind,
   SendSessionPromptResp,
@@ -74,6 +76,7 @@ export const api = {
       label?: string;
       plan?: string;
       native_app_note?: string;
+      preferred_browser?: string;
       task_tags?: string[];
       enabled?: boolean;
       billing?: BillingInfo;
@@ -116,11 +119,25 @@ export const api = {
         body: JSON.stringify({ code }),
       },
     ),
-  openOAuthInBrowser: (id: string, browser: 'firefox' | 'chrome' | 'default') =>
-    request<{ ok: boolean }>(`/api/oauth/sessions/${encodeURIComponent(id)}/open`, {
+  openOAuthInBrowser: (id: string, browser: string) =>
+    request<{ ok: boolean; browser?: string }>(`/api/oauth/sessions/${encodeURIComponent(id)}/open`, {
       method: 'POST',
       body: JSON.stringify({ browser }),
     }),
+  getBrowsers: () => request<InstalledBrowser[]>('/api/browsers'),
+  openAccountUsage: (id: string, browser?: string) =>
+    request<{ ok: boolean; url: string; browser: string; label: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/open-usage`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ browser: browser ?? null }),
+      },
+    ),
+  probeAccountReset: (id: string, lang: 'en' | 'ko' = 'en') =>
+    request<ProbeResetResp>(
+      `/api/accounts/${encodeURIComponent(id)}/probe-reset?lang=${lang}`,
+      { method: 'POST' },
+    ),
   updateNotifications: (settings: NotificationSettings) =>
     request<NotificationSettings>('/api/notifications', {
       method: 'PATCH',
