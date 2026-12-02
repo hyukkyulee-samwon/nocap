@@ -279,6 +279,27 @@ export interface ServiceStatusItem {
 
 export type AnalyticsRange = '30d' | '90d' | '365d' | 'all';
 
+export interface AccountEfficiencyRow {
+  account_id: string;
+  label: string;
+  email: string | null;
+  provider: ProviderKind;
+  provider_name: string;
+  tier_label: string;
+  monthly_subscription_usd: number;
+  period_subscription_usd: number;
+  utilization_pct: number | null;
+  utilized_usd: number;
+  idle_usd: number;
+  status: 'over_utilized' | 'well_used' | 'moderate' | 'under_used' | 'measuring' | string;
+  tracked_days: number;
+  active_days: number;
+  full_burn_weeks: number;
+  is_estimated: boolean;
+  total_burned_pct: number;
+  expected_pct: number;
+}
+
 export interface ProviderSpendRow {
   provider: ProviderKind;
   provider_name: string;
@@ -290,6 +311,11 @@ export interface ProviderSpendRow {
   roi_multiplier: number | null;
   net_savings_usd: number;
   cost_per_session_usd?: number | null;
+  utilization_pct?: number | null;
+  utilized_usd?: number;
+  idle_usd?: number;
+  active_days?: number;
+  status?: string;
   sessions: number;
   remote_tokens: number;
   remote_api_usd: number;
@@ -345,6 +371,10 @@ export interface UsageAnalytics {
   archive_days?: number;
   archive_since?: string | null;
   by_provider: ProviderSpendRow[];
+  overall_utilization_pct?: number | null;
+  total_utilized_usd?: number;
+  total_idle_usd?: number;
+  by_account?: AccountEfficiencyRow[];
   top_projects: ProjectSpendRow[];
   top_models: ModelSpendRow[];
   daily_14d: DailySpendBucket[];
