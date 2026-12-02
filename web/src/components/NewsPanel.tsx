@@ -119,7 +119,15 @@ export function NewsPanel({
             {activeUpcomingResets.map((ur) => {
               const pMeta = providerMeta(ur.provider);
               const localWhen = ur.target_at ? formatShortDate(ur.target_at, lang, true) : null;
-              const countdown = ur.target_at ? formatCountdown(ur.target_at, lang) : null;
+              const targetMs = ur.target_at ? new Date(ur.target_at).getTime() : NaN;
+              const inRolloutWindow = Number.isFinite(targetMs) && targetMs <= Date.now();
+              const countdown = ur.target_at
+                ? inRolloutWindow
+                  ? lang === 'ko'
+                    ? '진행 중'
+                    : 'Rolling out'
+                  : formatCountdown(ur.target_at, lang)
+                : null;
               const inner = (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -131,9 +139,13 @@ export function NewsPanel({
                         className="h-2 w-2 rounded-full"
                         style={{ backgroundColor: pMeta.dotColor }}
                       />
-                      {lang === 'ko'
-                        ? `🚨 ${pMeta.name} 공식 글로벌 리셋 예고`
-                        : `🚨 ${pMeta.name} Official Global Reset`}
+                      {inRolloutWindow
+                        ? lang === 'ko'
+                          ? `🔄 ${pMeta.name} 글로벌 리셋 롤아웃 중`
+                          : `🔄 ${pMeta.name} Global Reset Rolling Out`
+                        : lang === 'ko'
+                          ? `🚨 ${pMeta.name} 공식 글로벌 리셋 예고`
+                          : `🚨 ${pMeta.name} Official Global Reset`}
                     </span>
                     {localWhen && (
                       <span
@@ -152,9 +164,13 @@ export function NewsPanel({
                     {ur.author}: “{ur.summary}”
                   </p>
                   <p className="mt-0.5 text-[10px]" style={{ color: 'var(--ink-secondary)' }}>
-                    {lang === 'ko'
-                      ? '우선순위가 자동 상향되었습니다 — 리셋 시각 전에 남은 토큰을 지금 풀소진하세요!'
-                      : 'Burn Priority boosted automatically — exhaust remaining quota before this free reset!'}
+                    {inRolloutWindow
+                      ? lang === 'ko'
+                        ? '예정 시각이 지났습니다 — 순차 반영 중일 수 있으니 잠시 후 새로고침으로 복구 여부를 확인하세요.'
+                        : 'Scheduled time has passed — global resets roll out gradually; refresh shortly to check recovery.'
+                      : lang === 'ko'
+                        ? '우선순위가 자동 상향되었습니다 — 리셋 시각 전에 남은 토큰을 지금 풀소진하세요!'
+                        : 'Burn Priority boosted automatically — exhaust remaining quota before this free reset!'}
                   </p>
                 </>
               );
