@@ -2617,30 +2617,42 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                 .collect();
             pending_deadline = None;
 
-            if ready.len() == 1 {
-                let s = &ready[0];
-                let proj = s
-                    .project
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(&s.provider_name);
-                let short_title: String = s.title.chars().take(60).collect();
-                let click_hint = match s.provider {
-                    ProviderKind::Codex => "클릭하면 Codex 해당 대화창으로 바로 이동합니다.",
-                    ProviderKind::Claude => "클릭하면 Claude 해당 대화창으로 바로 이동합니다.",
-                    ProviderKind::Antigravity => "클릭하면 Antigravity 앱으로 바로 이동합니다.",
-                };
-                notifier::enqueue_session_notification(
-                    &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
-                    &format!("\"{}\" 응답 완료 — {}", short_title, click_hint),
-                    notifier::NotificationSessionTarget {
-                        provider: s.provider,
-                        session_id: s.id.clone(),
-                        resume_id: s.resume_id.clone(),
-                        cwd: s.cwd.clone(),
-                    },
-                );
-            } else if ready.len() > 1 {
+            // Deliver per-session deep-link banners for up to 3 concurrent foreground sessions so
+            // clicking any "✅ 작업 완료" banner ALWAYS opens that exact chat in Codex/Claude/Antigravity
+            // instead of hijacking the click into nocap's dashboard!
+            if ready.len() <= 3 {
+                for s in &ready {
+                    let proj = s
+                        .project
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(&s.provider_name);
+                    let short_title: String = s.title.chars().take(60).collect();
+                    let click_hint = match s.provider {
+                        ProviderKind::Codex => "클릭하면 Codex 해당 대화창으로 바로 이동합니다.",
+                        ProviderKind::Claude => "클릭하면 Claude 해당 대화창으로 바로 이동합니다.",
+                        ProviderKind::Antigravity => "클릭하면 Antigravity 앱으로 바로 이동합니다.",
+                    };
+                    let (bundle_id, deep_link_url) = sessions::resolve_notification_launch_info(
+                        s.provider,
+                        &s.id,
+                        s.resume_id.as_deref(),
+                        s.cwd.as_deref(),
+                    );
+                    notifier::enqueue_session_notification(
+                        &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
+                        &format!("\"{}\" 응답 완료 — {}", short_title, click_hint),
+                        notifier::NotificationSessionTarget {
+                            provider: s.provider,
+                            session_id: s.id.clone(),
+                            resume_id: s.resume_id.clone(),
+                            cwd: s.cwd.clone(),
+                            bundle_id: Some(bundle_id),
+                            deep_link_url,
+                        },
+                    );
+                }
+            } else {
                 let names: Vec<String> = ready
                     .iter()
                     .take(3)

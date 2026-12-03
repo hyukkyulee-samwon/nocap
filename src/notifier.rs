@@ -17,6 +17,10 @@ pub struct NotificationSessionTarget {
     pub resume_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep_link_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
