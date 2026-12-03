@@ -295,7 +295,7 @@ fn claude_extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     (!val.is_empty()).then_some(val)
 }
 
-fn claude_observe_task_notifications(value: &Value, pending_ids: &mut HashSet<String>) {
+fn claude_observe_task_notifications(value: &Value, pending_ids: &mut HashMap<String, i64>) {
     match value {
         Value::String(text) => {
             if !text.contains("<task-notification>") {
@@ -362,7 +362,7 @@ fn claude_has_pending_work(
     now: DateTime<Utc>,
     mtime_age_secs: i64,
 ) -> (bool, bool) {
-    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut pending_ids: HashMap<String, i64> = HashMap::new();
     let mut output_paths: Vec<PathBuf> = Vec::new();
 
     for line in tail {
@@ -376,6 +376,7 @@ fn claude_has_pending_work(
         let Ok(obj) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let ev_age = event_age_secs(&obj, now, mtime_age_secs);
         if let Some(tur) = obj.get("toolUseResult").and_then(Value::as_object) {
             let is_async = tur.get("isAsync").and_then(Value::as_bool) == Some(true)
                 || tur.get("status").and_then(Value::as_str) == Some("async_launched");
@@ -386,7 +387,7 @@ fn claude_has_pending_work(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    pending_ids.insert(id.to_owned());
+                    pending_ids.insert(id.to_owned(), ev_age);
                 }
                 if let Some(out) = tur
                     .get("outputFile")
@@ -402,7 +403,7 @@ fn claude_has_pending_work(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                pending_ids.insert(bg_id.to_owned());
+                pending_ids.insert(bg_id.to_owned(), ev_age);
             }
             if let Some(out) = tur
                 .get("backgroundOutputPath")
@@ -421,10 +422,15 @@ fn claude_has_pending_work(
             .and_then(|m| m.modified())
             .is_ok_and(|mt| (now - system_time_to_utc(mt)).num_seconds() <= LIVE_ACTIVITY_SECS)
     });
-    let has_unclosed = !pending_ids.is_empty() || recent_subagent || recent_bg_output;
+    // Only treat pending launches from the last 30m (or with live file activity) as blocking
+    // so an abandoned subagent from yesterday inside the 1MB tail never pins a session live.
+    let has_recent_pending = pending_ids
+        .values()
+        .any(|&age| age <= PENDING_TASK_MAX_SECS);
+    let has_unclosed = has_recent_pending || recent_subagent || recent_bg_output;
     let has_live = recent_subagent
         || recent_bg_output
-        || (!pending_ids.is_empty() && mtime_age_secs <= PENDING_TASK_MAX_SECS);
+        || (has_recent_pending && mtime_age_secs <= PENDING_TASK_MAX_SECS);
     (has_live, has_unclosed)
 }
 
@@ -1643,12 +1649,13 @@ fn antigravity_task_id(text: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct AntigravityWork {
-    tasks: HashSet<String>,
+    /// task_id -> launch event age in seconds
+    tasks: HashMap<String, i64>,
     children: HashSet<uuid::Uuid>,
 }
 
 impl AntigravityWork {
-    fn observe(&mut self, value: &Value, generic: bool, recent_reference: bool) {
+    fn observe(&mut self, value: &Value, generic: bool, ev_age_secs: i64, recent_reference: bool) {
         match value {
             Value::Object(fields) => {
                 if recent_reference {
@@ -1660,12 +1667,12 @@ impl AntigravityWork {
                     }
                 }
                 for field in fields.values() {
-                    self.observe(field, generic, recent_reference);
+                    self.observe(field, generic, ev_age_secs, recent_reference);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.observe(item, generic, recent_reference);
+                    self.observe(item, generic, ev_age_secs, recent_reference);
                 }
             }
             Value::String(text) => {
@@ -1675,7 +1682,7 @@ impl AntigravityWork {
                         .skip(1)
                         .filter_map(antigravity_task_id)
                     {
-                        self.tasks.insert(task.to_owned());
+                        self.tasks.insert(task.to_owned(), ev_age_secs);
                     }
                 }
                 for event in text.split("Task id \"").skip(1) {
@@ -1704,7 +1711,7 @@ impl AntigravityWork {
                 {
                     let to_remove: Vec<String> = self
                         .tasks
-                        .iter()
+                        .keys()
                         .filter(|id| text.contains(id.as_str()))
                         .cloned()
                         .collect();
@@ -1836,13 +1843,18 @@ fn antigravity_has_pending_work(
         }
         if let Ok(event) = serde_json::from_str::<Value>(line) {
             let generic = event.get("type").and_then(Value::as_str) == Some("GENERIC");
-            let recent_reference =
-                event_age_secs(&event, now, mtime_age_secs) <= CHILD_REFERENCE_SECS;
-            work.observe(&event, generic, recent_reference);
+            let ev_age = event_age_secs(&event, now, mtime_age_secs);
+            let recent_reference = ev_age <= CHILD_REFERENCE_SECS;
+            work.observe(&event, generic, ev_age, recent_reference);
         }
     }
-    let has_unclosed = !work.tasks.is_empty();
-    if has_unclosed && mtime_age_secs <= PENDING_TASK_MAX_SECS {
+    // Only treat tasks launched within PENDING_TASK_MAX_SECS (30m) as inherently pending without
+    // recent log writes, so abandoned tasks from yesterday inside the 1MB tail never pin a session live!
+    let has_recent_unclosed = work
+        .tasks
+        .values()
+        .any(|&launch_age| launch_age <= PENDING_TASK_MAX_SECS);
+    if has_recent_unclosed && mtime_age_secs <= PENDING_TASK_MAX_SECS {
         return (true, true);
     }
 
@@ -1851,14 +1863,14 @@ fn antigravity_has_pending_work(
         .nth(3)
         .filter(|_| path.ends_with(".system_generated/logs/transcript.jsonl"))
     else {
-        return (false, has_unclosed);
+        return (false, has_recent_unclosed);
     };
     let recently_written = |path: PathBuf, window| {
         fs::metadata(path)
             .and_then(|meta| meta.modified())
             .is_ok_and(|mtime| (now - system_time_to_utc(mtime)).num_seconds() <= window)
     };
-    for id in &work.tasks {
+    for id in work.tasks.keys() {
         if let Some((_, name)) = id.split_once('/') {
             let log = brain_dir
                 .join(".system_generated/tasks")
@@ -1878,7 +1890,7 @@ fn antigravity_has_pending_work(
                 )
         })
     });
-    (child_active, has_unclosed || child_active)
+    (child_active, has_recent_unclosed || child_active)
 }
 
 fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)> {
@@ -3032,27 +3044,42 @@ mod tests {
     #[test]
     fn antigravity_pending_task_needs_a_recent_parent_write_or_its_own_recent_log() {
         let f = Fixture::new();
-        let rows = [
-            json!({"type":"GENERIC","created_at":f.time(2100),"content":"Tool is running as a background task with task id: conv/task-4854"}),
-            json!({"type":"PLANNER_RESPONSE","created_at":f.time(2000),"content":"Building"}),
+        let recent_rows = [
+            json!({"type":"GENERIC","created_at":f.time(1750),"content":"Tool is running as a background task with task id: conv/task-4854"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(1740),"content":"Building"}),
         ];
-        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 1800)));
-        let timed_out = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 1801));
+        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &recent_rows, 1800)));
+
+        // Unclosed task whose parent write timed out past 30m must drop out of live WITHOUT turn_completed
+        let timed_out = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &recent_rows, 1801));
         assert!(!timed_out.is_live);
         assert!(
             !timed_out.turn_completed,
-            "Unclosed background task timing out at >30m must never mark turn_completed=true"
+            "Unclosed recent task timing out past 30m must never mark turn_completed=true"
         );
-        let path = f.write(PARENT, &rows, 2000);
+        // Yesterday's abandoned task inside the 1MB tail must not pin today's completed session live
+        let stale_rows = [
+            json!({"type":"GENERIC","created_at":f.time(86_400),"content":"Tool is running as a background task with task id: conv/task-4854"}),
+            json!({"type":"USER_INPUT","created_at":f.time(60),"content":"Quick check"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(45),"content":"Done"}),
+        ];
+        let stale = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &stale_rows, 45));
+        assert!(!stale.is_live);
+        assert!(stale.turn_completed);
+        let old_rows = [
+            json!({"type":"GENERIC","created_at":f.time(2100),"content":"Tool is running as a background task with task id: conv/task-4854"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(2000),"content":"Building"}),
+        ];
+        let path = f.write(PARENT, &old_rows, 2000);
         f.write("brain/conv/.system_generated/tasks/task-99.log", &[], 1);
         let log = "brain/conv/.system_generated/tasks/task-4854.log";
         f.write(log, &[], 241);
         assert!(!f.is_live(ProviderKind::Antigravity, &path));
         f.write(log, &[], 240);
         assert!(f.is_live(ProviderKind::Antigravity, &path));
-        let mut rows = rows.to_vec();
-        rows.push(json!({"type":"ERROR_MESSAGE","created_at":f.now,"content":"Cancelled"}));
-        let errored = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 0));
+        let mut errored_rows = recent_rows.to_vec();
+        errored_rows.push(json!({"type":"ERROR_MESSAGE","created_at":f.now,"content":"Cancelled"}));
+        let errored = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &errored_rows, 0));
         assert!(!errored.is_live);
         assert!(!errored.turn_completed);
     }
