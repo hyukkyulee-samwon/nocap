@@ -119,6 +119,10 @@ pub struct BillingInfo {
     pub custom_weekly_tokens: Option<u64>,
     #[serde(default = "default_true")]
     pub auto_renew: bool,
+    /// Origin of renewal_day / next_renewal_date: "api" (exact provider API),
+    /// "api_anchor" (subscription_created_at anchor), "manual" (user edited), or None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_source: Option<String>,
 }
 
 fn default_true() -> bool {

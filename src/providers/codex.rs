@@ -1,6 +1,6 @@
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use chrono::{Datelike, DateTime, Local, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,6 +12,7 @@ const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit
 const RESET_CREDITS_CONSUME_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
+const SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/subscriptions";
 
 /// Returns the `tokens.account_id` currently active in `~/.codex/auth.json` (read-only, no secrets returned).
 pub fn read_active_local_account_id() -> Option<String> {
@@ -463,10 +464,11 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         (at, aid)
     };
 
-    let (usage_res, mut credits_res, mut profile_res) = tokio::join!(
+    let (usage_res, mut credits_res, mut profile_res, mut sub_res) = tokio::join!(
         fetch_usage(client, &access_token, &account_id),
         fetch_reset_credits(client, &access_token, &account_id),
         fetch_profile_stats(client, &access_token, &account_id),
+        fetch_subscription(client, &access_token, &account_id),
     );
 
     let usage_val = match usage_res {
@@ -480,13 +482,15 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                     creds.external_account_id.clone().unwrap(),
                 )
             };
-            let (u2, c2, p2) = tokio::join!(
+            let (u2, c2, p2, s2) = tokio::join!(
                 fetch_usage(client, &at, &aid),
                 fetch_reset_credits(client, &at, &aid),
                 fetch_profile_stats(client, &at, &aid),
+                fetch_subscription(client, &at, &aid),
             );
             credits_res = c2;
             profile_res = p2;
+            sub_res = s2;
             u2?
         }
         Err(e) => return Err(e),
@@ -501,6 +505,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     if let Ok(profile_val) = profile_res {
         account.profile_stats = parse_profile_stats(&profile_val, account);
     }
+
+    apply_subscription_billing(sub_res.ok().as_ref(), account);
 
     Ok(())
 }
@@ -593,6 +599,100 @@ async fn fetch_reset_credits(
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+async fn fetch_subscription(
+    client: &Client,
+    token: &str,
+    account_id: &str,
+) -> Result<Value, String> {
+    let url = format!("{SUBSCRIPTIONS_URL}?account_id={account_id}");
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("ChatGPT-Account-Id", account_id)
+        .header("Accept", "application/json")
+        .header("Originator", "Codex Desktop")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+/// Auto-populates Codex billing renewal date & auto-renew flag from OpenAI's `/backend-api/subscriptions`
+/// (with JWT `chatgpt_subscription_active_until` fallback). Never overwrites user manual edits.
+fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountRecord) {
+    if account.billing.renewal_source.as_deref() == Some("manual") {
+        return;
+    }
+
+    if let Some(sub) = sub_val {
+        let renews_str = sub
+            .pointer("/entitlement/renews_at")
+            .or_else(|| sub.get("active_until"))
+            .or_else(|| sub.pointer("/entitlement/cancels_at"))
+            .or_else(|| sub.pointer("/entitlement/expires_at"))
+            .and_then(Value::as_str);
+
+        if let Some(dt) = renews_str
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Local))
+        {
+            let cancels_at = sub
+                .pointer("/entitlement/cancels_at")
+                .and_then(Value::as_str)
+                .is_some();
+            let will_renew = sub
+                .get("will_renew")
+                .or_else(|| sub.pointer("/last_active_subscription/will_renew"))
+                .and_then(Value::as_bool)
+                .unwrap_or(!cancels_at);
+
+            account.billing.next_renewal_date = Some(dt.format("%Y-%m-%d").to_string());
+            account.billing.renewal_day = Some(dt.day() as u8);
+            account.billing.auto_renew = will_renew && !cancels_at;
+            account.billing.renewal_source = Some("api".into());
+            if account.billing.currency.is_none() {
+                if let Some(cur) = sub
+                    .pointer("/entitlement/billing_currency")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    account.billing.currency = Some(cur.to_owned());
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback: OpenAI OAuth id_token JWT `https://api.openai.com/auth` claims
+    let id_tok = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.id_token.as_deref());
+    if let Some(claims) = id_tok.and_then(decode_jwt_claims) {
+        let until_str = claims
+            .pointer("/https:~1~1api.openai.com~1auth/chatgpt_subscription_active_until")
+            .and_then(Value::as_str);
+        if let Some(dt) = until_str
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Local))
+        {
+            account.billing.renewal_day = Some(dt.day() as u8);
+            if dt.date_naive() >= Local::now().date_naive() {
+                account.billing.next_renewal_date = Some(dt.format("%Y-%m-%d").to_string());
+            } else {
+                account.billing.next_renewal_date = None;
+            }
+            account.billing.auto_renew = true;
+            account.billing.renewal_source = Some("api".into());
+        }
+    }
 }
 
 fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
@@ -1071,4 +1171,61 @@ pub async fn probe_reset_direct(
         rate_limited: false,
         header_used_percent,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_codex_account() -> AccountRecord {
+        AccountRecord {
+            id: "codex-test".into(),
+            provider: ProviderKind::Codex,
+            source: AccountSource::OAuth,
+            label: "test".into(),
+            email: None,
+            plan: Some("pro".into()),
+            native_app_note: None,
+            preferred_browser: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: vec![],
+            windows: vec![],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: None,
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn applies_codex_subscription_renews_at_and_respects_manual_override() {
+        let mut acc = sample_codex_account();
+        let sub = json!({
+            "entitlement": {
+                "renews_at": "2026-12-13T12:00:00+00:00",
+                "cancels_at": null,
+                "billing_currency": "USD"
+            },
+            "will_renew": true
+        });
+        apply_subscription_billing(Some(&sub), &mut acc);
+        assert_eq!(acc.billing.renewal_source.as_deref(), Some("api"));
+        assert!(acc.billing.auto_renew);
+        assert_eq!(acc.billing.renewal_day, Some(13));
+        assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2026-12-13"));
+        assert_eq!(acc.billing.currency.as_deref(), Some("USD"));
+
+        // Manual override is preserved
+        acc.billing.renewal_day = Some(5);
+        acc.billing.next_renewal_date = Some("2026-12-05".into());
+        acc.billing.renewal_source = Some("manual".into());
+        apply_subscription_billing(Some(&sub), &mut acc);
+        assert_eq!(acc.billing.renewal_day, Some(5));
+        assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2026-12-05"));
+    }
 }

@@ -675,8 +675,30 @@ export function AccountCard({
       >
         <div className="flex items-center gap-2 font-mono-num">
           {account.next_renewal_iso ? (
-            <span>
-              {lang === 'ko' ? '재결제' : 'Renews'} {formatCalendarDate(account.next_renewal_iso, lang)}
+            <button
+              type="button"
+              onClick={onEdit}
+              className="hover:underline cursor-pointer text-left"
+              title={
+                account.billing.renewal_source === 'api'
+                  ? lang === 'ko'
+                    ? 'OpenAI 구독 API 자동 동기화 (클릭해서 편집)'
+                    : 'Auto-synced from OpenAI subscription API (click to edit)'
+                  : account.billing.renewal_source === 'api_anchor'
+                    ? lang === 'ko'
+                      ? 'Claude 구독 시작일 기준 자동 추정 (결제일이 다르면 클릭해서 수정)'
+                      : 'Inferred from Claude subscription start date (click to edit)'
+                    : undefined
+              }
+            >
+              {account.billing.renewal_source === 'api' && !account.billing.auto_renew
+                ? lang === 'ko'
+                  ? '구독 만료'
+                  : 'Ends'
+                : lang === 'ko'
+                  ? '재결제'
+                  : 'Renews'}{' '}
+              {formatCalendarDate(account.next_renewal_iso, lang)}
               {account.renewal_days_left !== null && (
                 <>
                   {' '}
@@ -689,7 +711,7 @@ export function AccountCard({
                   </strong>
                 </>
               )}
-            </span>
+            </button>
           ) : (
             <button type="button" onClick={onEdit} className="hover:underline cursor-pointer">
               {lang === 'ko' ? '재결제일 설정' : 'Set renewal'}

@@ -948,7 +948,19 @@ async fn patch_account(
             if let Some(e) = req.enabled {
                 acc.enabled = e;
             }
-            if let Some(b) = req.billing {
+            if let Some(mut b) = req.billing {
+                let renewal_changed = b.renewal_day != acc.billing.renewal_day
+                    || b.next_renewal_date != acc.billing.next_renewal_date
+                    || b.auto_renew != acc.billing.auto_renew;
+                if b.renewal_day.is_none() && b.next_renewal_date.is_none() {
+                    b.renewal_source = None;
+                } else if b.renewal_source.is_none() {
+                    b.renewal_source = if renewal_changed {
+                        Some("manual".into())
+                    } else {
+                        acc.billing.renewal_source.clone()
+                    };
+                }
                 acc.billing = b;
             }
             if let Some(br) = req.manual_banked_resets {
