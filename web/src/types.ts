@@ -29,7 +29,7 @@ export interface BillingInfo {
   plan_name: string | null;
   custom_weekly_tokens?: number | null;
   auto_renew: boolean;
-  renewal_source?: 'api' | 'api_anchor' | 'manual' | null;
+  renewal_source?: 'api' | 'api_anchor' | 'play_store' | 'manual' | null;
 }
 
 export interface DailyTokenBucket {

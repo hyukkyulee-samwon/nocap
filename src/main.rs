@@ -428,6 +428,10 @@ async fn main() {
         .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
         .route("/accounts/{id}/open-usage", post(post_open_account_usage))
         .route(
+            "/accounts/{id}/google-billing-parse",
+            post(post_google_billing_parse),
+        )
+        .route(
             "/accounts/{id}/banked-resets/{credit_id}/use",
             post(post_use_banked_reset),
         )
@@ -1023,6 +1027,71 @@ async fn patch_account(
         Ok(Some(_)) => StatusCode::OK.into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GoogleBillingParseReq {
+    #[serde(default)]
+    rows: Vec<String>,
+    body_text: Option<String>,
+    detected_email: Option<String>,
+    #[serde(default)]
+    force_override_manual: bool,
+}
+
+async fn post_google_billing_parse(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<GoogleBillingParseReq>,
+) -> impl IntoResponse {
+    let snapshot = state.store.snapshot().await;
+    let Some(existing) = snapshot.accounts.iter().find(|a| a.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let outcome = providers::antigravity::parse_google_play_billing(
+        existing.email.as_deref(),
+        req.detected_email.as_deref(),
+        &req.rows,
+        req.body_text.as_deref(),
+    );
+
+    match outcome {
+        providers::antigravity::GooglePlayBillingParseOutcome::Matched(ref matched) => {
+            let res = state
+                .store
+                .update_account(&id, |acc| {
+                    if !req.force_override_manual
+                        && acc.billing.renewal_source.as_deref() == Some("manual")
+                    {
+                        return;
+                    }
+                    acc.billing.renewal_day = Some(matched.renewal_day);
+                    acc.billing.next_renewal_date = Some(matched.next_renewal_date.clone());
+                    acc.billing.auto_renew = matched.auto_renew;
+                    acc.billing.renewal_source = Some("play_store".into());
+                })
+                .await;
+            match res {
+                Ok(Some(_)) => Json(serde_json::json!({
+                    "status": "matched",
+                    "account_id": id,
+                    "next_renewal_date": matched.next_renewal_date,
+                    "renewal_day": matched.renewal_day,
+                    "auto_renew": matched.auto_renew,
+                    "plan_title": matched.plan_title,
+                }))
+                .into_response(),
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response(),
+            }
+        }
+        other => Json(other).into_response(),
     }
 }
 

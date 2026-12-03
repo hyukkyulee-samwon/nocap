@@ -688,10 +688,16 @@ export function AccountCard({
                     ? lang === 'ko'
                       ? 'Claude 구독 시작일 기준 자동 추정 (결제일이 다르면 클릭해서 수정)'
                       : 'Inferred from Claude subscription start date (click to edit)'
-                    : undefined
+                    : account.billing.renewal_source === 'play_store'
+                      ? lang === 'ko'
+                        ? 'Google Play 정기 결제 자동 동기화 (클릭해서 편집)'
+                        : 'Auto-synced from Google Play Subscriptions (click to edit)'
+                      : undefined
               }
             >
-              {account.billing.renewal_source === 'api' && !account.billing.auto_renew
+              {(account.billing.renewal_source === 'api' ||
+                account.billing.renewal_source === 'play_store') &&
+              !account.billing.auto_renew
                 ? lang === 'ko'
                   ? '구독 만료'
                   : 'Ends'
@@ -711,6 +717,27 @@ export function AccountCard({
                   </strong>
                 </>
               )}
+            </button>
+          ) : account.provider === 'antigravity' &&
+            typeof window !== 'undefined' &&
+            window.webkit?.messageHandlers?.nocapGoogleBilling ? (
+            <button
+              type="button"
+              onClick={() =>
+                window.webkit?.messageHandlers?.nocapGoogleBilling?.postMessage({
+                  accountId: account.id,
+                  email: account.email ?? null,
+                  interactive: true,
+                })
+              }
+              className="hover:underline cursor-pointer"
+              title={
+                lang === 'ko'
+                  ? 'Google 정기 결제 팝업을 열어 결제일을 자동으로 읽어 옵니다'
+                  : 'Open Google Subscriptions popup to auto-detect renewal date'
+              }
+            >
+              {lang === 'ko' ? '재결제일 자동 인식' : 'Auto-detect renewal'}
             </button>
           ) : (
             <button type="button" onClick={onEdit} className="hover:underline cursor-pointer">
