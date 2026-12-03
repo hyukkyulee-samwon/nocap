@@ -20,7 +20,7 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function EditAccountModal({ account, browsers, lang, privacy, onClose, onSaved }: Props) {
+export default function EditAccountModal({ account, browsers, lang, privacy, onClose, onSaved }: Props) {
   if (!account) return null;
   return (
     <EditAccountInner

@@ -368,6 +368,8 @@ final class RadarStore: ObservableObject {
     var onConnectionLost: (() -> Void)?
 
     private var timer: Timer?
+    private var latestRequestID: UInt64 = 0
+    private var inFlightRegularRefresh = false
 
     func startPolling() {
         timer?.invalidate()
@@ -464,31 +466,53 @@ final class RadarStore: ObservableObject {
     }
 
     func refresh(forceBackend: Bool) {
+        if !forceBackend && inFlightRegularRefresh {
+            return
+        }
+        if !forceBackend {
+            inFlightRegularRefresh = true
+        }
+        latestRequestID &+= 1
+        let requestID = latestRequestID
         loading = true
         let endpoint = forceBackend ? "http://127.0.0.1:4747/api/refresh" : "http://127.0.0.1:4747/api/dashboard"
-        guard let url = URL(string: endpoint) else { return }
+        guard let url = URL(string: endpoint) else {
+            if !forceBackend { inFlightRegularRefresh = false }
+            loading = false
+            return
+        }
         var req = URLRequest(url: url)
         req.httpMethod = forceBackend ? "POST" : "GET"
         req.timeoutInterval = 12
 
         URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            // Decode off the main thread so 30s background polls never stall UI responsiveness
+            let decodedResult: Result<TRDashboard, Error>? = {
+                if let err = err { return .failure(err) }
+                guard let data = data else { return nil }
+                return Result { try JSONDecoder().decode(TRDashboard.self, from: data) }
+            }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.loading = false
-                if let err = err {
-                    self.errorText = err.localizedDescription
-                    self.onStatusChange?("--%")
-                    self.onConnectionLost?()
-                    return
+                if !forceBackend {
+                    self.inFlightRegularRefresh = false
                 }
-                guard let data = data else { return }
-                do {
-                    let decoded = try JSONDecoder().decode(TRDashboard.self, from: data)
+                guard requestID == self.latestRequestID else { return }
+                self.loading = false
+                guard let decodedResult = decodedResult else { return }
+                switch decodedResult {
+                case .success(let decoded):
                     self.dashboard = decoded
                     self.errorText = nil
                     self.onStatusChange?(formatMenuBarTitle(decoded))
-                } catch {
-                    self.errorText = "Parse error"
+                case .failure(let error):
+                    if err != nil {
+                        self.errorText = error.localizedDescription
+                        self.onStatusChange?("--%")
+                        self.onConnectionLost?()
+                    } else {
+                        self.errorText = "Parse error"
+                    }
                 }
             }
         }.resume()
@@ -1411,6 +1435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
     private var suppressReopenUntil = Date.distantPast
     private var pendingReopenWorkItem: DispatchWorkItem?
+    private var isDrainingNotifications = false
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -1538,11 +1563,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func drainPendingNotifications() {
-        guard canUseUserNotifications else { return }
+        guard canUseUserNotifications, !isDrainingNotifications else { return }
         guard let url = URL(string: "http://127.0.0.1:4747/api/notifications/drain") else { return }
+        isDrainingNotifications = true
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         req.timeoutInterval = 2.0
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            defer {
+                DispatchQueue.main.async {
+                    self?.isDrainingNotifications = false
+                }
+            }
             guard let self = self, self.canUseUserNotifications,
                   let http = resp as? HTTPURLResponse,
                   http.statusCode == 200,

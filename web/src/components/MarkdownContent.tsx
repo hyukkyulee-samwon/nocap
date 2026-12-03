@@ -69,7 +69,7 @@ function CodeBlock({
   );
 }
 
-export function MarkdownContent({ text, compact = false }: Props) {
+export default function MarkdownContent({ text, compact = false }: Props) {
   return (
     <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
       <ReactMarkdown

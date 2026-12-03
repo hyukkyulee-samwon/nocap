@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Clock } from 'lucide-react';
 import type { TimelineEvent } from '../types';
 import { TEXT, type Lang } from '../i18n';
@@ -17,7 +17,7 @@ interface Props {
   onSelectAccount: (id: string) => void;
 }
 
-export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props) {
+export const TimelineStrip = memo(function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props) {
   const t = TEXT[lang];
   const [expanded, setExpanded] = useState(false);
   const localTz = getLocalTimeZoneShort();
@@ -170,4 +170,4 @@ export function TimelineStrip({ events, lang, privacy, onSelectAccount }: Props)
       )}
     </section>
   );
-}
+});

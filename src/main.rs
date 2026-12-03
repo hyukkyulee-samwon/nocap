@@ -237,7 +237,7 @@ async fn main() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let cfg = st.store.snapshot().await.telegram;
+                let cfg = st.store.telegram_settings().await;
                 if !cfg.enabled {
                     continue;
                 }
@@ -295,7 +295,7 @@ async fn main() {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             loop {
-                let notify_on = st.store.snapshot().await.notifications.enabled;
+                let notify_on = st.store.notifications_enabled().await;
                 st.updater.run_background_check(&st.http, notify_on).await;
                 tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
             }
@@ -679,9 +679,25 @@ async fn no_cache_html_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let is_get_or_head = matches!(req.method(), &Method::GET | &Method::HEAD);
     let path = req.uri().path().to_owned();
     let mut resp = next.run(req).await;
-    if path == "/" || path.ends_with(".html") || !path.starts_with("/assets/") {
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    if is_get_or_head
+        && resp.status() == StatusCode::OK
+        && path.starts_with("/assets/")
+        && !path.ends_with(".html")
+        && !is_html
+    {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else if path == "/" || path.ends_with(".html") || !path.starts_with("/assets/") || is_html {
         resp.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
@@ -727,19 +743,14 @@ fn resolve_web_dist() -> Option<PathBuf> {
 async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
     let acc_lock = state.lock_for_account(account_id).await;
     let _guard = acc_lock.lock().await;
-    let snap = state.store.snapshot().await;
-    let mut acc = snap.accounts.into_iter().find(|a| a.id == account_id)?;
+    let mut acc = state.store.account_by_id(account_id).await?;
     providers::sync_account(&state.http, &mut acc).await;
     state.store.merge_sync_result(&acc).await.ok().flatten()
 }
 
 async fn refresh_all_accounts(state: &AppState) {
-    let snapshot = state.store.snapshot().await;
-    for acc in snapshot.accounts {
-        if !acc.enabled {
-            continue;
-        }
-        let _ = sync_account_serialized(state, &acc.id).await;
+    for id in state.store.enabled_account_ids().await {
+        let _ = sync_account_serialized(state, &id).await;
     }
 }
 
@@ -772,9 +783,8 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardResponse
 }
 
 async fn evaluate_notifications_now(state: &AppState) {
-    let persisted = state.store.snapshot().await;
     let dash = build_dashboard_full(state, "ko").await;
-    state.notifier.evaluate(&dash, &persisted.notifications).await;
+    state.notifier.evaluate(&dash, &dash.notifications).await;
 }
 
 async fn get_dashboard(
@@ -2108,32 +2118,37 @@ async fn post_use_banked_reset(
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
-    let snapshot = state.store.snapshot().await;
-    let Some(mut target) = snapshot.accounts.into_iter().find(|a| {
-        a.id == id && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
-    }) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "지원하는 계정을 찾을 수 없습니다" })),
-        )
-            .into_response();
-    };
+    let redeem_res = {
+        let acc_lock = state.lock_for_account(&id).await;
+        let _guard = acc_lock.lock().await;
+        let Some(mut target) = state.store.account_by_id(&id).await.filter(|a| {
+            matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
+        }) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "지원하는 계정을 찾을 수 없습니다" })),
+            )
+                .into_response();
+        };
 
-    let redeem_res = match target.provider {
-        ProviderKind::Codex => {
-            providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await
+        let res = match target.provider {
+            ProviderKind::Codex => {
+                providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await
+            }
+            ProviderKind::Claude => {
+                providers::claude::consume_reset_credit(&state.http, &mut target, &credit_id).await
+            }
+            ProviderKind::Antigravity => Err("Antigravity는 리셋권 발동을 지원하지 않습니다".into()),
+        };
+        if res.is_ok() {
+            providers::sync_account(&state.http, &mut target).await;
+            let _ = state.store.merge_sync_result(&target).await;
         }
-        ProviderKind::Claude => {
-            providers::claude::consume_reset_credit(&state.http, &mut target, &credit_id).await
-        }
-        ProviderKind::Antigravity => Err("Antigravity는 리셋권 발동을 지원하지 않습니다".into()),
+        res
     };
 
     match redeem_res {
         Ok(outcome) => {
-            // Immediately refresh account quotas & remaining credits after redeeming, and re-arm 5h timer
-            providers::sync_account(&state.http, &mut target).await;
-            let _ = state.store.upsert_account(target).await;
             run_auto_start_5h_pass(&state).await;
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
@@ -2303,8 +2318,9 @@ async fn post_start_5h_window(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     let req_window_id = body.and_then(|Json(b)| b.window_id);
-    let snapshot = state.store.snapshot().await;
-    let Some(mut target) = snapshot.accounts.into_iter().find(|a| a.id == id) else {
+    let acc_lock = state.lock_for_account(&id).await;
+    let _guard = acc_lock.lock().await;
+    let Some(mut target) = state.store.account_by_id(&id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다" })),
@@ -2331,11 +2347,15 @@ async fn post_start_5h_window(
                     .auto_start_last
                     .lock()
                     .await
-                    .insert(format!("{}:{}", target.id, wid), Utc::now());
+                    .insert(
+                        format!("{}:{}", target.id, wid),
+                        Utc::now() + chrono::Duration::seconds(60),
+                    );
             }
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             providers::sync_account(&state.http, &mut target).await;
-            let _ = state.store.upsert_account(target).await;
+            let _ = state.store.merge_sync_result(&target).await;
+            drop(_guard);
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
                 "ok": true,
@@ -2593,8 +2613,7 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
 
     loop {
         ticker.tick().await;
-        let persisted = state.store.snapshot().await;
-        if !persisted.notifications.enabled || !persisted.notifications.session_done {
+        if !state.store.session_done_enabled().await {
             tracked_active.clear();
             pending_batch.clear();
             pending_deadline = None;
@@ -2780,7 +2799,7 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
     let mut drained_initial = false;
 
     loop {
-        let cfg = state.store.snapshot().await.telegram;
+        let cfg = state.store.telegram_settings().await;
         let is_pairing = *state.telegram_pairing.lock().await;
         let token = cfg
             .bot_token

@@ -29,7 +29,7 @@ import {
   providerMeta,
   quotaFillColor,
 } from '../utils';
-import { MarkdownContent } from './MarkdownContent';
+import { LazyMarkdownContent } from './LazyMarkdownContent';
 
 interface Props {
   lang: Lang;
@@ -61,7 +61,7 @@ function groupBucket(iso: string, ko: boolean): string {
   return ko ? '이전' : 'Earlier';
 }
 
-export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
+export default function SessionsView({ lang, privacy, accounts, onToast }: Props) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1427,7 +1427,7 @@ export function SessionsView({ lang, privacy, accounts, onToast }: Props) {
                             [Assistant response hidden in privacy mode]
                           </p>
                         ) : (
-                          <MarkdownContent
+                          <LazyMarkdownContent
                             text={
                               msg.text.length > 16000
                                 ? `${msg.text.slice(0, 16000)}\n\n…`

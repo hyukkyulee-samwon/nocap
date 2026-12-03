@@ -1,19 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
 import type { AnalyticsRange, AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
-import { AnalyticsPanel } from './components/AnalyticsPanel';
 import { TimelineStrip } from './components/TimelineStrip';
 import { AccountCard } from './components/AccountCard';
 import { NewsPanel } from './components/NewsPanel';
-import { AddAccountModal } from './components/AddAccountModal';
-import { EditAccountModal } from './components/EditAccountModal';
 import { LogoMark } from './components/Logo';
-import { SessionsView } from './components/SessionsView';
-import { SetupGuideModal, type SettingsTab } from './components/SetupGuideModal';
+import type { SettingsTab } from './components/SetupGuideModal';
+
+const SessionsView = lazy(() => import('./components/SessionsView'));
+const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
+const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
+const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
+const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel'));
 
 declare global {
   interface Window {
@@ -41,6 +43,11 @@ declare global {
       };
     };
   }
+}
+
+// Poll responses contain fresh JSON objects even when a panel's data is identical.
+function reuseIfUnchanged<T>(previous: T, next: T): T {
+  return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
 }
 
 export default function App() {
@@ -88,12 +95,24 @@ export default function App() {
     () => localStorage.getItem('nocap-quotas-group') === '1',
   );
   const [addOpen, setAddOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
+  // Keep Settings mounted after its first open so pending operations survive dismissal.
+  const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [autoCheckUpdateSeq, setAutoCheckUpdateSeq] = useState(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
+  const accountsRef = useRef(data?.accounts);
+  useLayoutEffect(() => {
+    accountsRef.current = data?.accounts;
+  }, [data?.accounts]);
+
+  const selectAccount = useCallback((id: string) => {
+    const account = accountsRef.current?.find((item) => item.id === id);
+    if (account) setEditing(account);
+  }, []);
+  const openAddAccount = useCallback(() => setAddOpen(true), []);
+
   const [toast, setToast] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
@@ -197,7 +216,15 @@ export default function App() {
     try {
       const res = await api.getDashboard(lang);
       if (seq !== dashboardSeqRef.current) return;
-      setData(res);
+      setData((previous) => {
+        if (!previous) return res;
+        return {
+          ...res,
+          summary: reuseIfUnchanged(previous.summary, res.summary),
+          recommendations: reuseIfUnchanged(previous.recommendations, res.recommendations),
+          timeline: reuseIfUnchanged(previous.timeline, res.timeline),
+        };
+      });
       setLoadError(null);
     } catch (e) {
       if (seq !== dashboardSeqRef.current) return;
@@ -316,7 +343,7 @@ export default function App() {
     }
   };
 
-  const handleDiscover = async () => {
+  const handleDiscover = useCallback(async () => {
     setDiscovering(true);
     const seq = ++dashboardSeqRef.current;
     try {
@@ -336,7 +363,7 @@ export default function App() {
     } finally {
       setDiscovering(false);
     }
-  };
+  }, [lang, refreshAnalytics, showToast]);
 
   const handleRefreshOne = async (id: string) => {
     setRefreshingIds((prev) => {
@@ -897,7 +924,7 @@ export default function App() {
             </div>
 
             <button
-              onClick={() => setAddOpen(true)}
+              onClick={openAddAccount}
               className="ml-0.5 inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer"
               style={{
                 backgroundColor: 'var(--btn-primary-bg)',
@@ -927,13 +954,15 @@ export default function App() {
 
       {/* Main Workspace */}
       {view === 'sessions' ? (
-        <SessionsView
-          lang={lang}
-          privacy={privacy}
-          accounts={data?.accounts ?? []}
-          onOpenSetup={() => openSettings('setup', false)}
-          onToast={showToast}
-        />
+        <Suspense fallback={<div role="status" className="py-24 text-center text-xs">{t.loading}</div>}>
+          <SessionsView
+            lang={lang}
+            privacy={privacy}
+            accounts={data?.accounts ?? []}
+            onOpenSetup={() => openSettings('setup', false)}
+            onToast={showToast}
+          />
+        </Suspense>
       ) : (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (
@@ -975,11 +1004,8 @@ export default function App() {
                   lang={lang}
                   privacy={privacy}
                   onDiscover={handleDiscover}
-                  onAddAccount={() => setAddOpen(true)}
-                  onSelectAccount={(id) => {
-                    const found = data.accounts.find((a) => a.id === id);
-                    if (found) setEditing(found);
-                  }}
+                  onAddAccount={openAddAccount}
+                  onSelectAccount={selectAccount}
                 />
               </div>
               <div className="lg:col-span-4">
@@ -1170,14 +1196,18 @@ export default function App() {
                   </div>
                 )}
 
-                <AnalyticsPanel
-                  analytics={analytics}
-                  range={analyticsRange}
-                  onChangeRange={handleChangeAnalyticsRange}
-                  onToast={showToast}
-                  lang={lang}
-                  privacy={privacy}
-                />
+                {analytics && (
+                  <Suspense fallback={null}>
+                    <AnalyticsPanel
+                      analytics={analytics}
+                      range={analyticsRange}
+                      onChangeRange={handleChangeAnalyticsRange}
+                      onToast={showToast}
+                      lang={lang}
+                      privacy={privacy}
+                    />
+                  </Suspense>
+                )}
               </section>
 
               {/* Right Rail: Vertical Deadlines Agenda + Unified Reset Radar */}
@@ -1186,10 +1216,7 @@ export default function App() {
                   events={data.timeline}
                   lang={lang}
                   privacy={privacy}
-                  onSelectAccount={(id) => {
-                    const found = data.accounts.find((a) => a.id === id);
-                    if (found) setEditing(found);
-                  }}
+                  onSelectAccount={selectAccount}
                 />
                 <NewsPanel
                   news={data.news}
@@ -1223,63 +1250,73 @@ export default function App() {
       )}
 
       {addOpen && (
-        <AddAccountModal
-          open={addOpen}
-          browsers={installedBrowsers}
-          lang={lang}
-          onClose={() => setAddOpen(false)}
-          onSuccess={() => {
-            loadDashboard();
-            refreshAnalytics();
-          }}
-        />
+        <Suspense fallback={null}>
+          <AddAccountModal
+            open={addOpen}
+            browsers={installedBrowsers}
+            lang={lang}
+            onClose={() => setAddOpen(false)}
+            onSuccess={() => {
+              loadDashboard();
+              refreshAnalytics();
+            }}
+          />
+        </Suspense>
       )}
 
-      <EditAccountModal
-        account={editing}
-        browsers={installedBrowsers}
-        lang={lang}
-        privacy={privacy}
-        onClose={() => setEditing(null)}
-        onSaved={() => {
-          loadDashboard();
-          refreshAnalytics();
-          showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
-        }}
-      />
+      {editing && (
+        <Suspense fallback={null}>
+          <EditAccountModal
+            account={editing}
+            browsers={installedBrowsers}
+            lang={lang}
+            privacy={privacy}
+            onClose={() => setEditing(null)}
+            onSaved={() => {
+              loadDashboard();
+              refreshAnalytics();
+              showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <SetupGuideModal
-        open={setupOpen}
-        initialTab={settingsTab}
-        autoCheckUpdateSeq={autoCheckUpdateSeq}
-        lang={lang}
-        dark={dark}
-        privacy={privacy}
-        menuBarMode={data?.menu_bar_mode ?? 'overall'}
-        syncIntervalMins={data?.sync_interval_mins ?? 10}
-        serviceStatus={data?.service_status ?? []}
-        notifications={data?.notifications ?? null}
-        autoStart5h={data?.auto_start_5h ?? null}
-        autoFailoverCodex={data?.auto_failover_codex ?? true}
-        updateStatus={updateStatus}
-        onUpdateStatusChange={setUpdateStatus}
-        onChangeLang={setLang}
-        onToggleDark={setDark}
-        onTogglePrivacy={setPrivacy}
-        onChangeMenuBarMode={handleChangeMenuBarMode}
-        onChangeSyncInterval={handleChangeSyncInterval}
-        onUpdateNotifications={handleUpdateNotifications}
-        onUpdateAutoStart5h={handleUpdateAutoStart5h}
-        onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex}
-        onClose={() => {
-          localStorage.setItem('nocap-onboarding-done', '1');
-          setSetupOpen(false);
-        }}
-        onDiscover={handleDiscover}
-        onOpenAddAccount={() => setAddOpen(true)}
-        onStatusUpdated={setSetupStatus}
-        onToast={showToast}
-      />
+      {setupOpen !== null && (
+        <Suspense fallback={null}>
+          <SetupGuideModal
+            open={setupOpen}
+            initialTab={settingsTab}
+            autoCheckUpdateSeq={autoCheckUpdateSeq}
+            lang={lang}
+            dark={dark}
+            privacy={privacy}
+            menuBarMode={data?.menu_bar_mode ?? 'overall'}
+            syncIntervalMins={data?.sync_interval_mins ?? 10}
+            serviceStatus={data?.service_status ?? []}
+            notifications={data?.notifications ?? null}
+            autoStart5h={data?.auto_start_5h ?? null}
+            autoFailoverCodex={data?.auto_failover_codex ?? true}
+            updateStatus={updateStatus}
+            onUpdateStatusChange={setUpdateStatus}
+            onChangeLang={setLang}
+            onToggleDark={setDark}
+            onTogglePrivacy={setPrivacy}
+            onChangeMenuBarMode={handleChangeMenuBarMode}
+            onChangeSyncInterval={handleChangeSyncInterval}
+            onUpdateNotifications={handleUpdateNotifications}
+            onUpdateAutoStart5h={handleUpdateAutoStart5h}
+            onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex}
+            onClose={() => {
+              localStorage.setItem('nocap-onboarding-done', '1');
+              setSetupOpen(false);
+            }}
+            onDiscover={handleDiscover}
+            onOpenAddAccount={openAddAccount}
+            onStatusUpdated={setSetupStatus}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {confirmDialog && (
         <div

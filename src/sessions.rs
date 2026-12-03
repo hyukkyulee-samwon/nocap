@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 use tokio::process::Command;
@@ -150,8 +150,19 @@ pub struct OpenNativeAppResp {
     pub paste_hint: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TRANSCRIPT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_transcript(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    TRANSCRIPT_OPENS.with(|count| count.set(count.get() + 1));
+    File::open(path)
+}
+
 /// Fast streaming line visitor:
-/// - In `full_scan` mode (or files <= head + tail), streams every line with a 256KB BufReader
+/// - In `full_scan` mode (or files <= head + tail), streams every line with a reusable 64KB BufReader
 ///   and runs a cheap pre-filter before any JSON parsing (handles 80MB files in ~15ms).
 /// - In summary mode on huge files (> 4MB), reads head + tail windows to stay ultra-fast.
 fn visit_matching_lines<F, P>(
@@ -161,67 +172,58 @@ fn visit_matching_lines<F, P>(
     tail_bytes: usize,
     mut predicate: P,
     mut on_line: F,
-) where
+) -> io::Result<()>
+where
     P: FnMut(&str) -> bool,
     F: FnMut(&str),
 {
-    let Ok(mut f) = File::open(path) else {
-        return;
-    };
-    let Ok(meta) = f.metadata() else {
-        return;
-    };
-    let len = meta.len() as usize;
-    if len == 0 {
-        return;
-    }
-
-    if full_scan || len <= head_bytes + tail_bytes {
-        let mut reader = BufReader::with_capacity(256 * 1024, f);
-        let mut buf = Vec::with_capacity(8192);
+    let mut file = open_transcript(path)?;
+    let len = file.metadata()?.len();
+    if full_scan || len <= (head_bytes + tail_bytes) as u64 {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = String::new();
+        let mut offset = 0;
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
+            line.clear();
+            let n = match reader.read_line(&mut line) {
                 Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    if predicate(&line) {
-                        on_line(&line);
-                    }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    // Preserve the lossy decoding of older transcripts on malformed UTF-8.
+                    reader.seek(SeekFrom::Start(offset))?;
+                    let mut bytes = Vec::new();
+                    let n = reader.read_until(b'\n', &mut bytes)?;
+                    line = String::from_utf8_lossy(&bytes).into_owned();
+                    n
                 }
-                Err(_) => break,
+                Err(e) => return Err(e),
+            };
+            offset += n as u64;
+            if predicate(&line) {
+                on_line(&line);
             }
         }
-        return;
-    }
-
-    // Large file summary mode: scan head window + tail window
-    let mut head_buf = vec![0u8; head_bytes];
-    let head_n = f.read(&mut head_buf).unwrap_or(0);
-    head_buf.truncate(head_n);
-    let head_str = String::from_utf8_lossy(&head_buf);
-    let mut head_lines: Vec<&str> = head_str.lines().collect();
-    if !head_lines.is_empty() {
-        head_lines.pop(); // drop potentially partial trailing line
-    }
-    for line in head_lines {
-        if predicate(line) {
+    } else {
+        let mut bytes = vec![0; head_bytes];
+        file.read_exact(&mut bytes)?;
+        let head = String::from_utf8_lossy(&bytes);
+        let mut lines = head.lines();
+        lines.next_back(); // potentially partial trailing line
+        for line in lines.filter(|line| predicate(line)) {
+            on_line(line);
+        }
+        file.seek(SeekFrom::Start(len - tail_bytes as u64))?;
+        bytes.clear();
+        file.take(tail_bytes as u64).read_to_end(&mut bytes)?;
+        for line in String::from_utf8_lossy(&bytes)
+            .lines()
+            .skip(1)
+            .filter(|line| predicate(line))
+        {
             on_line(line);
         }
     }
-
-    let tail_start = (len - tail_bytes) as u64;
-    if f.seek(SeekFrom::Start(tail_start)).is_ok() {
-        let mut tail_buf = Vec::with_capacity(tail_bytes);
-        if f.read_to_end(&mut tail_buf).is_ok() {
-            let tail_str = String::from_utf8_lossy(&tail_buf);
-            for line in tail_str.lines().skip(1) {
-                if predicate(line) {
-                    on_line(line);
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 fn system_time_to_utc(t: SystemTime) -> DateTime<Utc> {
@@ -230,49 +232,38 @@ fn system_time_to_utc(t: SystemTime) -> DateTime<Utc> {
 
 fn last_message_timestamp(messages: &[SessionMessage], fallback: SystemTime) -> DateTime<Utc> {
     for msg in messages.iter().rev() {
-        if let Some(ts) = msg.timestamp.as_deref() {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
-                return dt.with_timezone(&Utc);
-            }
+        if let Some(ts) = msg.timestamp.as_deref()
+            && let Ok(dt) = DateTime::parse_from_rfc3339(ts)
+        {
+            return dt.with_timezone(&Utc);
         }
     }
     system_time_to_utc(fallback)
 }
 
-fn read_tail_lines(path: &Path, tail_bytes: usize) -> Vec<String> {
-    let Ok(mut f) = File::open(path) else {
-        return Vec::new();
-    };
-    let Ok(meta) = f.metadata() else {
-        return Vec::new();
-    };
-    let len = meta.len() as usize;
-    if len == 0 {
-        return Vec::new();
-    }
-    let start = len.saturating_sub(tail_bytes) as u64;
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::with_capacity(len.min(tail_bytes));
-    if f.read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    let raw = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0); // drop potentially split first line
-    }
-    lines
+fn read_turn_tail(path: &Path) -> io::Result<String> {
+    let mut file = open_transcript(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(1024 * 1024);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut bytes)?;
+    let tail = String::from_utf8_lossy(&bytes);
+    Ok(if start == 0 {
+        tail.into_owned()
+    } else {
+        tail.split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .to_owned()
+    })
 }
 
-fn event_age_secs(obj: &Value, now: DateTime<Utc>, fallback: i64) -> i64 {
+fn event_time(obj: &Value, fallback: DateTime<Utc>) -> DateTime<Utc> {
     obj.get("timestamp")
         .or_else(|| obj.get("created_at"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
-        .unwrap_or(fallback)
+        .map_or(fallback, |t| t.to_utc())
 }
 
 const LIVE_ACTIVITY_SECS: i64 = 240;
@@ -295,7 +286,10 @@ fn claude_extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     (!val.is_empty()).then_some(val)
 }
 
-fn claude_observe_task_notifications(value: &Value, pending_ids: &mut HashMap<String, i64>) {
+fn claude_observe_task_notifications(
+    value: &Value,
+    pending_ids: &mut HashMap<String, DateTime<Utc>>,
+) {
     match value {
         Value::String(text) => {
             if !text.contains("<task-notification>") {
@@ -304,8 +298,8 @@ fn claude_observe_task_notifications(value: &Value, pending_ids: &mut HashMap<St
             for block in text.split("<task-notification>").skip(1) {
                 let block = block.split("</task-notification>").next().unwrap_or(block);
                 if let Some(id) = claude_extract_xml_tag(block, "task-id") {
-                    let status = claude_extract_xml_tag(block, "status")
-                        .map(|s| s.to_ascii_lowercase());
+                    let status =
+                        claude_extract_xml_tag(block, "status").map(|s| s.to_ascii_lowercase());
                     let still_running = matches!(
                         status.as_deref(),
                         Some("running" | "in_progress" | "pending" | "started")
@@ -355,17 +349,16 @@ fn claude_has_recent_subagent_file(path: &Path, now: DateTime<Utc>) -> bool {
 /// Inspects Claude Code async Agent subagents (`toolUseResult.isAsync`/`agentId`), background Bash
 /// commands (`toolUseResult.backgroundTaskId`/`backgroundOutputPath`), `<task-notification>`
 /// completions, and live `<session-dir>/subagents/agent-*.jsonl` files.
-/// Returns `(has_live_work, has_unclosed_async)`.
-fn claude_has_pending_work(
-    tail: &[String],
-    path: &Path,
-    now: DateTime<Utc>,
-    mtime_age_secs: i64,
-) -> (bool, bool) {
-    let mut pending_ids: HashMap<String, i64> = HashMap::new();
-    let mut output_paths: Vec<PathBuf> = Vec::new();
+#[derive(Default)]
+struct ClaudeWork {
+    newest_pending: Option<DateTime<Utc>>,
+    output_paths: Vec<PathBuf>,
+}
 
-    for line in tail {
+fn parse_claude_work(tail: &str, mtime: DateTime<Utc>) -> ClaudeWork {
+    let mut pending_ids = HashMap::new();
+    let mut output_paths = Vec::new();
+    for line in tail.lines() {
         if !line.contains("toolUseResult")
             && !line.contains("<task-notification>")
             && !line.contains("backgroundTaskId")
@@ -376,7 +369,7 @@ fn claude_has_pending_work(
         let Ok(obj) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let ev_age = event_age_secs(&obj, now, mtime_age_secs);
+        let timestamp = event_time(&obj, mtime);
         if let Some(tur) = obj.get("toolUseResult").and_then(Value::as_object) {
             let is_async = tur.get("isAsync").and_then(Value::as_bool) == Some(true)
                 || tur.get("status").and_then(Value::as_str) == Some("async_launched");
@@ -387,7 +380,7 @@ fn claude_has_pending_work(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    pending_ids.insert(id.to_owned(), ev_age);
+                    pending_ids.insert(id.to_owned(), timestamp);
                 }
                 if let Some(out) = tur
                     .get("outputFile")
@@ -403,7 +396,7 @@ fn claude_has_pending_work(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                pending_ids.insert(bg_id.to_owned(), ev_age);
+                pending_ids.insert(bg_id.to_owned(), timestamp);
             }
             if let Some(out) = tur
                 .get("backgroundOutputPath")
@@ -416,32 +409,31 @@ fn claude_has_pending_work(
         claude_observe_task_notifications(&obj, &mut pending_ids);
     }
 
-    let recent_subagent = claude_has_recent_subagent_file(path, now);
-    let recent_bg_output = output_paths.iter().any(|p| {
+    ClaudeWork {
+        newest_pending: pending_ids.into_values().max(),
+        output_paths,
+    }
+}
+
+fn claude_pending_state(
+    work: &ClaudeWork,
+    recent_subagent: bool,
+    now: DateTime<Utc>,
+    mtime_age_secs: i64,
+) -> (bool, bool) {
+    let recent_bg_output = work.output_paths.iter().any(|p| {
         fs::metadata(p)
             .and_then(|m| m.modified())
             .is_ok_and(|mt| (now - system_time_to_utc(mt)).num_seconds() <= LIVE_ACTIVITY_SECS)
     });
-    // Only treat pending launches from the last 30m (or with live file activity) as blocking
-    // so an abandoned subagent from yesterday inside the 1MB tail never pins a session live.
-    let has_recent_pending = pending_ids
-        .values()
-        .any(|&age| age <= PENDING_TASK_MAX_SECS);
+    let has_recent_pending = work
+        .newest_pending
+        .is_some_and(|launch| (now - launch).num_seconds() <= PENDING_TASK_MAX_SECS);
     let has_unclosed = has_recent_pending || recent_subagent || recent_bg_output;
     let has_live = recent_subagent
         || recent_bg_output
         || (has_recent_pending && mtime_age_secs <= PENDING_TASK_MAX_SECS);
     (has_live, has_unclosed)
-}
-
-/// Check the latest meaningful turn event, including work delegated by Claude/Antigravity parents.
-fn detect_turn_state(
-    provider: ProviderKind,
-    path: &Path,
-    mtime: SystemTime,
-    active_run: bool,
-) -> SessionTurnState {
-    detect_turn_state_at(provider, path, mtime, Utc::now(), active_run)
 }
 
 #[cfg(test)]
@@ -466,6 +458,7 @@ fn detect_is_live_at(
     detect_turn_state_at(provider, path, mtime, now, active_run).is_live
 }
 
+#[cfg(test)]
 fn detect_turn_state_at(
     provider: ProviderKind,
     path: &Path,
@@ -473,267 +466,202 @@ fn detect_turn_state_at(
     now: DateTime<Utc>,
     active_run: bool,
 ) -> SessionTurnState {
-    if active_run {
-        return SessionTurnState {
-            is_live: true,
-            turn_completed: false,
-        };
-    }
-    let mtime_age_secs = (now - system_time_to_utc(mtime)).num_seconds();
+    TurnFacts::read(provider, path, mtime)
+        .unwrap()
+        .evaluate(path, mtime, now, active_run)
+}
 
-    if mtime_age_secs > LIVE_ACTIVITY_SECS {
-        // Quiet Antigravity / Claude parents can still have pending background tasks or subagents.
-        let keep_scanning = match provider {
+#[derive(Default)]
+struct TurnEvent {
+    activity: Option<(DateTime<Utc>, i64)>,
+    completed: bool,
+}
+
+enum PendingWork {
+    Codex,
+    Claude(ClaudeWork),
+    Antigravity(AntigravityWork),
+}
+
+struct TurnFacts {
+    event: TurnEvent,
+    pending: PendingWork,
+}
+
+impl TurnFacts {
+    fn read(provider: ProviderKind, path: &Path, mtime: SystemTime) -> io::Result<Self> {
+        let tail = read_turn_tail(path)?;
+        let mtime = system_time_to_utc(mtime);
+        let pending = match provider {
+            ProviderKind::Codex => PendingWork::Codex,
+            ProviderKind::Claude => PendingWork::Claude(parse_claude_work(&tail, mtime)),
             ProviderKind::Antigravity => {
-                mtime_age_secs <= CHILD_REFERENCE_SECS
-                    || path
-                        .parent()
-                        .and_then(Path::parent)
-                        .is_some_and(|dir| dir.join("tasks").is_dir())
+                PendingWork::Antigravity(parse_antigravity_work(&tail, mtime))
             }
-            ProviderKind::Claude => {
-                mtime_age_secs <= PENDING_TASK_MAX_SECS || claude_has_recent_subagent_file(path, now)
-            }
-            ProviderKind::Codex => false,
         };
-        if !keep_scanning {
+        let mut event = tail
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|obj| latest_turn_event(provider, &obj, mtime))
+            .unwrap_or_default();
+        if provider == ProviderKind::Antigravity
+            && event.completed
+            && antigravity_is_cron_turn(&tail)
+        {
+            event.completed = false;
+        }
+        Ok(Self { event, pending })
+    }
+
+    fn evaluate(
+        &self,
+        path: &Path,
+        mtime: SystemTime,
+        now: DateTime<Utc>,
+        active_run: bool,
+    ) -> SessionTurnState {
+        if active_run {
             return SessionTurnState {
-                is_live: false,
+                is_live: true,
                 turn_completed: false,
             };
         }
-    }
-
-    // Read a 1MB tail window so large Claude/Codex tool-output / screenshot JSONL lines
-    // (which regularly exceed 128KB–490KB) never truncate away the real turn events.
-    let tail = read_tail_lines(path, 1024 * 1024);
-    match provider {
-        ProviderKind::Claude => {
-            let (pending_live, has_unclosed) =
-                claude_has_pending_work(&tail, path, now, mtime_age_secs);
-            if pending_live {
-                return SessionTurnState {
-                    is_live: true,
-                    turn_completed: false,
-                };
+        let age = (now - system_time_to_utc(mtime)).num_seconds();
+        let inactive = SessionTurnState {
+            is_live: false,
+            turn_completed: false,
+        };
+        let (pending, unclosed) = match &self.pending {
+            PendingWork::Codex if age > LIVE_ACTIVITY_SECS => return inactive,
+            PendingWork::Codex => (false, false),
+            PendingWork::Claude(work) => {
+                let recent = claude_has_recent_subagent_file(path, now);
+                if age > PENDING_TASK_MAX_SECS && !recent {
+                    return inactive;
+                }
+                claude_pending_state(work, recent, now, age)
             }
-            // Walk backwards skipping housekeeping metadata entries
-            for line in tail.iter().rev() {
-                let Ok(obj) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if matches!(
-                    kind,
-                    "" | "relocated"
-                        | "cost-state"
-                        | "last-prompt"
-                        | "atis-latch"
-                        | "tools-used"
-                        | "data-flow-records"
-                        | "file-history-snapshot"
-                        | "attachment"
-                        | "api-request-blob"
-                        | "api-request-shape"
-                        | "queue-operation"
-                        | "custom-title"
-                        | "bridge-session"
-                        | "mode"
-                        | "agent-name"
-                        | "derived-from"
-                ) {
-                    continue;
-                }
-                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
-                if kind == "system" {
-                    let sub = obj.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
-                    if matches!(sub, "stop_hook_summary" | "turn_duration") {
-                        return SessionTurnState {
-                            is_live: false,
-                            turn_completed: !has_unclosed,
-                        };
-                    }
-                    continue;
-                }
-                if kind == "assistant" {
-                    let msg = obj.get("message");
-                    let stop = msg
-                        .and_then(|m| m.get("stop_reason"))
-                        .and_then(|v| v.as_str());
-                    // Claude Code 2.1 sometimes stamps `stop_reason: "end_turn"` onto an
-                    // intermediate thinking-only entry right before streaming the text/tool_use
-                    // block — treat thinking-only assistant entries as still in-flight if recent.
-                    let thinking_only = msg
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_array())
-                        .is_some_and(|arr| {
-                            !arr.is_empty()
-                                && arr.iter().all(|item| {
-                                    item.get("type").and_then(|v| v.as_str()) == Some("thinking")
-                                })
-                        });
-                    if thinking_only {
-                        return SessionTurnState {
-                            is_live: ev_age <= LIVE_ACTIVITY_SECS
-                                && mtime_age_secs <= LIVE_ACTIVITY_SECS,
-                            turn_completed: false,
-                        };
-                    }
-                    if matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) {
-                        return SessionTurnState {
-                            is_live: false,
-                            turn_completed: !has_unclosed,
-                        };
-                    }
-                    // tool_use or streaming (None) -> active if recent, never terminal
-                    return SessionTurnState {
-                        is_live: ev_age <= LIVE_ACTIVITY_SECS
-                            && mtime_age_secs <= LIVE_ACTIVITY_SECS,
-                        turn_completed: false,
-                    };
-                }
-                if matches!(kind, "api-request" | "user" | "progress") {
-                    return SessionTurnState {
-                        is_live: ev_age <= LIVE_ACTIVITY_SECS
-                            && mtime_age_secs <= LIVE_ACTIVITY_SECS,
-                        turn_completed: false,
-                    };
-                }
-            }
-            SessionTurnState {
-                is_live: false,
-                turn_completed: false,
-            }
-        }
-        ProviderKind::Codex => {
-            for line in tail.iter().rev() {
-                let Ok(obj) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let ptype = obj
-                    .get("payload")
-                    .and_then(|p| p.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if matches!(
-                    kind,
-                    "token_usage_record" | "turn_context" | "session_meta"
-                ) || matches!(
-                    ptype,
-                    "token_count" | "thread_settings_applied" | "rate_limits"
-                ) {
-                    continue;
-                }
-                if ptype == "turn_aborted" {
-                    return SessionTurnState {
-                        is_live: false,
-                        turn_completed: false,
-                    };
-                }
-                if matches!(ptype, "task_complete" | "final_answer") {
-                    return SessionTurnState {
-                        is_live: false,
-                        turn_completed: true,
-                    };
-                }
-                if matches!(
-                    (kind, ptype),
-                    ("response_item", "message") | ("event_msg", "agent_message")
-                ) && obj
-                        .get("payload")
-                        .and_then(|p| p.get("phase"))
-                        .and_then(|v| v.as_str())
-                        == Some("final_answer")
+            PendingWork::Antigravity(work) => {
+                if self.event.activity.is_none()
+                    || (age > CHILD_REFERENCE_SECS
+                        && !path
+                            .parent()
+                            .and_then(Path::parent)
+                            .is_some_and(|dir| dir.join("tasks").is_dir()))
                 {
-                    return SessionTurnState {
-                        is_live: false,
-                        turn_completed: true,
-                    };
+                    return inactive;
                 }
-                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
-                return SessionTurnState {
-                    is_live: ev_age <= LIVE_ACTIVITY_SECS,
-                    turn_completed: false,
-                };
+                antigravity_pending_state(work, path, now, age)
             }
-            SessionTurnState {
-                is_live: false,
-                turn_completed: false,
-            }
-        }
-        ProviderKind::Antigravity => {
-            let (pending_live, has_unclosed) =
-                antigravity_has_pending_work(&tail, path, now, mtime_age_secs);
-            for line in tail.iter().rev() {
-                let Ok(obj) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if kind.is_empty() {
-                    continue;
-                }
-                if kind == "ERROR_MESSAGE" {
-                    return SessionTurnState {
-                        is_live: false,
-                        turn_completed: false,
-                    };
-                }
-                let ev_age = event_age_secs(&obj, now, mtime_age_secs);
-                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                let mut is_terminal_text = false;
-                let activity_window = match kind {
-                    "PLANNER_RESPONSE" => {
-                        let has_tool_calls = obj
-                            .get("tool_calls")
-                            .and_then(Value::as_array)
-                            .is_some_and(|calls| !calls.is_empty());
-                        if !has_tool_calls
-                            && obj
-                                .get("content")
-                                .and_then(|c| extract_content_text(c, false))
-                                .is_some()
-                        {
-                            is_terminal_text = true;
-                            15
-                        } else {
-                            LIVE_ACTIVITY_SECS
-                        }
-                    }
-                    "GENERIC" => LIVE_ACTIVITY_SECS,
-                    _ if status.eq_ignore_ascii_case("RUNNING")
-                        || status.eq_ignore_ascii_case("PENDING") =>
-                    {
-                        LIVE_ACTIVITY_SECS
-                    }
-                    // Undo can leave a bare user input at the end of the transcript.
-                    "USER_INPUT" => 20,
-                    _ => continue,
-                };
-                let is_live =
-                    (ev_age <= activity_window && mtime_age_secs <= activity_window) || pending_live;
-                let turn_completed = is_terminal_text
-                    && !pending_live
-                    && !has_unclosed
-                    && !antigravity_is_cron_turn(&tail);
-                return SessionTurnState {
-                    is_live,
-                    turn_completed,
-                };
-            }
-            SessionTurnState {
-                is_live: false,
-                turn_completed: false,
-            }
+        };
+        let active_event = self
+            .event
+            .activity
+            .is_some_and(|(ts, window)| age <= window && (now - ts).num_seconds() <= window);
+        SessionTurnState {
+            is_live: pending || active_event,
+            turn_completed: self.event.completed && !pending && !unclosed,
         }
     }
 }
 
-fn compute_status(updated_at: DateTime<Utc>, is_live: bool) -> String {
+fn latest_turn_event(
+    provider: ProviderKind,
+    obj: &Value,
+    mtime: DateTime<Utc>,
+) -> Option<TurnEvent> {
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut completed = false;
+    let window = match provider {
+        ProviderKind::Claude => match kind {
+            "system"
+                if matches!(
+                    obj.get("subtype").and_then(Value::as_str),
+                    Some("stop_hook_summary" | "turn_duration")
+                ) =>
+            {
+                completed = true;
+                None
+            }
+            "assistant" => {
+                let thinking_only = obj
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        !items.is_empty()
+                            && items.iter().all(|item| {
+                                item.get("type").and_then(Value::as_str) == Some("thinking")
+                            })
+                    });
+                completed = !thinking_only
+                    && matches!(
+                        obj.pointer("/message/stop_reason").and_then(Value::as_str),
+                        Some("end_turn" | "stop_sequence" | "max_tokens")
+                    );
+                (!completed).then_some(LIVE_ACTIVITY_SECS)
+            }
+            "api-request" | "user" | "progress" => Some(LIVE_ACTIVITY_SECS),
+            _ => return None,
+        },
+        ProviderKind::Codex => {
+            let payload = obj
+                .pointer("/payload/type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(kind, "token_usage_record" | "turn_context" | "session_meta")
+                || matches!(
+                    payload,
+                    "token_count" | "thread_settings_applied" | "rate_limits"
+                )
+            {
+                return None;
+            }
+            completed = matches!(payload, "task_complete" | "final_answer")
+                || (matches!(
+                    (kind, payload),
+                    ("response_item", "message") | ("event_msg", "agent_message")
+                ) && obj.pointer("/payload/phase").and_then(Value::as_str)
+                    == Some("final_answer"));
+            (!completed && payload != "turn_aborted").then_some(LIVE_ACTIVITY_SECS)
+        }
+        ProviderKind::Antigravity => match kind {
+            "" => return None,
+            "ERROR_MESSAGE" => None,
+            "PLANNER_RESPONSE" => {
+                let has_tools = obj
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty());
+                completed = !has_tools
+                    && obj
+                        .get("content")
+                        .and_then(|c| extract_content_text(c, false))
+                        .is_some();
+                Some(if completed { 15 } else { LIVE_ACTIVITY_SECS })
+            }
+            "GENERIC" => Some(LIVE_ACTIVITY_SECS),
+            _ if obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("RUNNING") || s.eq_ignore_ascii_case("PENDING")
+            }) =>
+            {
+                Some(LIVE_ACTIVITY_SECS)
+            }
+            "USER_INPUT" => Some(20),
+            _ => return None,
+        },
+    };
+    Some(TurnEvent {
+        activity: window.map(|w| (event_time(obj, mtime), w)),
+        completed,
+    })
+}
+
+fn compute_status(updated_at: DateTime<Utc>, is_live: bool, now: DateTime<Utc>) -> String {
     if is_live {
         return "active".into();
     }
-    let mins = (Utc::now() - updated_at).num_minutes();
+    let mins = (now - updated_at).num_minutes();
     if mins <= 30 {
         "recent".into()
     } else {
@@ -879,65 +807,148 @@ fn extract_content_text(val: &Value, is_user: bool) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl FileVersion {
+    fn from_metadata(meta: fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+        })
+    }
+}
+
+struct TranscriptFile {
+    path: PathBuf,
+    version: FileVersion,
+}
+
+struct SummaryFacts {
+    base: SessionSummary,
+    // A foreground run overrides the SDK-origin heuristic, but never the sidechain flag.
+    sdk_worker: bool,
+}
+
+struct ParsedTranscript {
+    facts: SummaryFacts,
+    messages: Vec<SessionMessage>,
+}
+
+struct CacheEntry {
+    version: FileVersion,
+    subagent: OnceLock<bool>,
+    summary: OnceLock<Option<(SummaryFacts, TurnFacts)>>,
+    loading: Mutex<()>,
+}
+
+// Only the path lookup and eviction hold the global lock. In-flight readers retain their
+// own version via Arc, so an older scan cannot publish data into a newer version's slots.
+fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
+    type Entries = HashMap<PathBuf, (std::time::Instant, Arc<CacheEntry>)>;
+    static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
+    const CAPACITY: usize = 512;
+    let mut entries = CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some((used, entry)) = entries.get_mut(&file.path)
+        && entry.version == file.version
+    {
+        *used = now;
+        return Arc::clone(entry);
+    }
+    if entries.len() >= CAPACITY
+        && !entries.contains_key(&file.path)
+        && let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(path, _)| path.clone())
+    {
+        entries.remove(&oldest);
+    }
+    let entry = Arc::new(CacheEntry {
+        version: file.version,
+        subagent: OnceLock::new(),
+        summary: OnceLock::new(),
+        loading: Mutex::new(()),
+    });
+    entries.insert(file.path.clone(), (now, Arc::clone(&entry)));
+    entry
+}
+
+// Transient open/read failures must be retried even if the file's version stays the same.
+impl CacheEntry {
+    fn read<'a, T>(
+        &self,
+        slot: &'a OnceLock<T>,
+        read: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<&'a T> {
+        if let Some(value) = slot.get() {
+            return Ok(value);
+        }
+        let _guard = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = slot.get() {
+            return Ok(value);
+        }
+        let value = read()?;
+        Ok(slot.get_or_init(|| value))
+    }
+}
+
 // ============================================================
 // 1. OpenAI Codex (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
 // ============================================================
 
 /// Fast 1-line peek to exclude Codex internal subagent worker rollouts (thread_source == "subagent")
-fn is_codex_subagent_file(path: &Path) -> bool {
-    let Ok(f) = File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(f);
-    let mut first_line = String::new();
-    if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
-        return false;
-    }
-    let Ok(obj) = serde_json::from_str::<Value>(&first_line) else {
-        return false;
+fn is_codex_subagent_file(path: &Path) -> io::Result<bool> {
+    let mut reader = BufReader::new(open_transcript(path)?);
+    let mut first_line = Vec::new();
+    reader.read_until(b'\n', &mut first_line)?;
+    let Ok(obj) = serde_json::from_slice::<Value>(&first_line) else {
+        return Ok(false);
     };
     if obj.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
-        return false;
+        return Ok(false);
     }
     let Some(payload) = obj.get("payload") else {
-        return false;
+        return Ok(false);
     };
     if payload.get("thread_source").and_then(|v| v.as_str()) == Some("subagent") {
-        return true;
+        return Ok(true);
     }
     if payload
         .get("source")
         .and_then(|v| v.as_object())
         .is_some_and(|m| m.contains_key("subagent"))
     {
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
-fn collect_codex_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let root = home.join(".codex/sessions");
+fn collect_codex_files(home: &Path, limit: usize) -> Vec<TranscriptFile> {
     let mut files = Vec::new();
-    collect_jsonl_recursive(&root, 4, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-
-    let mut user_threads = Vec::new();
-    for (path, mtime) in files {
-        if is_codex_subagent_file(&path) {
-            continue;
-        }
-        user_threads.push((path, mtime));
-        if user_threads.len() >= limit {
-            break;
-        }
-    }
-    user_threads
+    collect_jsonl_recursive(&home.join(".codex/sessions"), 4, &mut files);
+    files.sort_by_key(|f| std::cmp::Reverse(f.version.modified));
+    files
+        .into_iter()
+        .filter(|file| {
+            let entry = cache_entry(file);
+            !entry
+                .read(&entry.subagent, || is_codex_subagent_file(&file.path))
+                .copied()
+                .unwrap_or(false)
+        })
+        .take(limit)
+        .collect()
 }
 
-fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
+fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<TranscriptFile>) {
     if depth == 0 {
         return;
     }
@@ -946,14 +957,15 @@ fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Sys
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
             collect_jsonl_recursive(&path, depth - 1, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    out.push((path, mtime));
-                }
-            }
+        } else if path.extension().is_some_and(|e| e == "jsonl")
+            && let Ok(version) = FileVersion::from_metadata(meta)
+        {
+            out.push(TranscriptFile { path, version });
         }
     }
 }
@@ -975,10 +987,11 @@ fn load_codex_desktop_titles() -> HashMap<String, String> {
             HashMap::new(),
         ))
     });
-    if let Ok(g) = lock.lock() {
-        if g.0.elapsed() < std::time::Duration::from_secs(15) && !g.1.is_empty() {
-            return g.1.clone();
-        }
+    if let Ok(g) = lock.lock()
+        && g.0.elapsed() < std::time::Duration::from_secs(15)
+        && !g.1.is_empty()
+    {
+        return g.1.clone();
     }
 
     let mut map = HashMap::new();
@@ -998,14 +1011,14 @@ fn load_codex_desktop_titles() -> HashMap<String, String> {
             "SELECT id, name FROM threads WHERE name IS NOT NULL AND length(trim(name)) > 0;",
         ])
         .output();
-    if let Ok(out) = out {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some((id, name)) = line.split_once('\t') {
-                    let clean = clean_snippet(name, 72);
-                    if !clean.is_empty() {
-                        map.insert(id.trim().to_owned(), clean);
-                    }
+    if let Ok(out) = out
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((id, name)) = line.split_once('\t') {
+                let clean = clean_snippet(name, 72);
+                if !clean.is_empty() {
+                    map.insert(id.trim().to_owned(), clean);
                 }
             }
         }
@@ -1016,7 +1029,11 @@ fn load_codex_desktop_titles() -> HashMap<String, String> {
     map
 }
 
-fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
+fn parse_codex_file(
+    path: &Path,
+    mtime: SystemTime,
+    detail_mode: bool,
+) -> io::Result<Option<ParsedTranscript>> {
     let mut cwd: Option<String> = None;
     let mut resume_id: Option<String> = None;
     let mut originator: Option<String> = None;
@@ -1039,14 +1056,20 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
                 return;
             };
             let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
+            let ts = obj
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
             let Some(payload) = obj.get("payload") else {
                 return;
             };
 
             if kind == "session_meta" {
                 if cwd.is_none() {
-                    cwd = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
+                    cwd = payload
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
                 }
                 if resume_id.is_none() {
                     resume_id = payload
@@ -1061,17 +1084,18 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
                 }
-                if let Some(src) = payload.get("source") {
-                    if src.as_str().is_some_and(|s| s.eq_ignore_ascii_case("exec") || s.to_ascii_lowercase().contains("subagent"))
-                        || src.as_object().is_some_and(|m| m.contains_key("subagent"))
-                    {
-                        is_background_worker = true;
-                    }
-                }
-                if originator
-                    .as_deref()
-                    .is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || o.to_ascii_lowercase().contains("subagent"))
+                if let Some(src) = payload.get("source")
+                    && (src.as_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("exec")
+                            || s.to_ascii_lowercase().contains("subagent")
+                    }) || src.as_object().is_some_and(|m| m.contains_key("subagent")))
                 {
+                    is_background_worker = true;
+                }
+                if originator.as_deref().is_some_and(|o| {
+                    o.eq_ignore_ascii_case("codex_exec")
+                        || o.to_ascii_lowercase().contains("subagent")
+                }) {
                     is_background_worker = true;
                 }
             } else if kind == "response_item"
@@ -1095,35 +1119,37 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
                 }
             } else if kind == "event_msg"
                 && payload.get("type").and_then(|v| v.as_str()) == Some("user_message")
+                && let Some(raw) = payload.get("message").and_then(|v| v.as_str())
             {
-                if let Some(raw) = payload.get("message").and_then(|v| v.as_str()) {
-                    let cleaned = strip_user_request_tags(raw);
-                    if !cleaned.is_empty() && !is_boilerplate_user_text(&cleaned) {
-                        // Avoid duplicate if same user message was already emitted as response_item
-                        let is_dup = messages
-                            .last()
-                            .is_some_and(|m| m.role == "user" && m.text == cleaned);
-                        if !is_dup {
-                            messages.push(SessionMessage {
-                                role: "user".into(),
-                                text: cleaned,
-                                timestamp: ts,
-                                model: None,
-                            });
-                        }
+                let cleaned = strip_user_request_tags(raw);
+                if !cleaned.is_empty() && !is_boilerplate_user_text(&cleaned) {
+                    // Avoid duplicate if same user message was already emitted as response_item
+                    let is_dup = messages
+                        .last()
+                        .is_some_and(|m| m.role == "user" && m.text == cleaned);
+                    if !is_dup {
+                        messages.push(SessionMessage {
+                            role: "user".into(),
+                            text: cleaned,
+                            timestamp: ts,
+                            model: None,
+                        });
                     }
                 }
             }
         },
-    );
+    )?;
 
     // Skip sessions with zero real human prompts
     let has_user = messages.iter().any(|m| m.role == "user");
     if messages.is_empty() || !has_user {
-        return None;
+        return Ok(None);
     }
 
-    let first_user = messages.iter().find(|m| m.role == "user").map(|m| m.text.as_str());
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.as_str());
     let last_user = messages
         .iter()
         .rev()
@@ -1136,11 +1162,8 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .map(|m| clean_snippet(&m.text, 160));
 
     let project = project_basename(cwd.as_deref());
-    let desktop_title = resume_id
-        .as_deref()
-        .and_then(|rid| load_codex_desktop_titles().get(rid).cloned());
-    let title = desktop_title
-        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
+    let title = first_user
+        .map(|s| clean_snippet(s, 72))
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Codex Session".into());
 
@@ -1160,47 +1183,30 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
     }
 
     let file_id = codex_session_id_from_path(path);
-    let tracker_key = format!("codex:{file_id}");
-    let (active_run, last_run_error) = run_tracker()
-        .lock()
-        .map(|g| {
-            (
-                *g.running.get(&tracker_key).unwrap_or(&false),
-                g.last_error.get(&tracker_key).cloned(),
-            )
-        })
-        .unwrap_or((false, None));
-    let turn = detect_turn_state(ProviderKind::Codex, path, mtime, active_run);
-    let is_live = turn.is_live;
-    let updated_at = if is_live {
-        system_time_to_utc(mtime).max(updated_at)
-    } else {
-        updated_at
-    };
-
-    Some(SessionDetail {
-        summary: SessionSummary {
-            id: file_id,
-            resume_id,
-            provider: ProviderKind::Codex,
-            provider_name: "OpenAI Codex".into(),
-            title,
-            project,
-            cwd,
-            last_user_message: last_user,
-            last_assistant_message: last_assistant,
-            updated_at,
-            status: compute_status(updated_at, is_live),
-            message_count: msg_count,
-            model: None,
-            native_app,
-            is_background_worker,
-            turn_completed: turn.turn_completed,
+    Ok(Some(ParsedTranscript {
+        facts: SummaryFacts {
+            sdk_worker: false,
+            base: SessionSummary {
+                id: file_id,
+                resume_id,
+                provider: ProviderKind::Codex,
+                provider_name: "OpenAI Codex".into(),
+                title,
+                project,
+                cwd,
+                last_user_message: last_user,
+                last_assistant_message: last_assistant,
+                updated_at,
+                status: String::new(),
+                message_count: msg_count,
+                model: None,
+                native_app,
+                is_background_worker,
+                turn_completed: false,
+            },
         },
         messages,
-        active_run,
-        last_run_error,
-    })
+    }))
 }
 
 // ============================================================
@@ -1230,12 +1236,12 @@ fn load_claude_desktop_index_inner(force_refresh: bool) -> HashMap<String, Claud
             HashMap::new(),
         ))
     });
-    if !force_refresh {
-        if let Ok(g) = lock.lock() {
-            if g.0.elapsed() < std::time::Duration::from_secs(10) && !g.1.is_empty() {
-                return g.1.clone();
-            }
-        }
+    if !force_refresh
+        && let Ok(g) = lock.lock()
+        && g.0.elapsed() < std::time::Duration::from_secs(10)
+        && !g.1.is_empty()
+    {
+        return g.1.clone();
     }
 
     let mut map: HashMap<String, ClaudeDesktopMeta> = HashMap::new();
@@ -1337,10 +1343,10 @@ fn load_claude_session_statuses() -> HashMap<String, String> {
             HashMap::new(),
         ))
     });
-    if let Ok(g) = lock.lock() {
-        if g.0.elapsed() < std::time::Duration::from_secs(2) {
-            return g.1.clone();
-        }
+    if let Ok(g) = lock.lock()
+        && g.0.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return g.1.clone();
     }
 
     let mut statuses: HashMap<String, String> = HashMap::new();
@@ -1389,12 +1395,11 @@ fn load_claude_session_statuses() -> HashMap<String, String> {
         if let Ok(out) = std::process::Command::new("/bin/ps")
             .args(["-eo", "pid="])
             .output()
+            && out.status.success()
         {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if let Ok(pid) = line.trim().parse::<u32>() {
-                        alive_pids.insert(pid);
-                    }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    alive_pids.insert(pid);
                 }
             }
         }
@@ -1406,7 +1411,9 @@ fn load_claude_session_statuses() -> HashMap<String, String> {
             // If multiple live PIDs reference the same session, a "busy" state takes precedence.
             let replace = match statuses.get(&sid) {
                 None => true,
-                Some(prev) => !is_claude_runtime_status_live(prev) && is_claude_runtime_status_live(&status),
+                Some(prev) => {
+                    !is_claude_runtime_status_live(prev) && is_claude_runtime_status_live(&status)
+                }
             };
             if replace {
                 statuses.insert(sid, status);
@@ -1420,35 +1427,19 @@ fn load_claude_session_statuses() -> HashMap<String, String> {
     statuses
 }
 
-fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let root = home.join(".claude/projects");
+fn collect_claude_files(home: &Path, limit: usize) -> Vec<TranscriptFile> {
     let mut files = Vec::new();
-    collect_jsonl_recursive(&root, 2, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    collect_jsonl_recursive(&home.join(".claude/projects"), 2, &mut files);
+    files.sort_by_key(|f| std::cmp::Reverse(f.version.modified));
     files.truncate(limit);
     files
 }
 
-fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option<SessionDetail> {
-    parse_claude_transcript(
-        path,
-        mtime,
-        detail_mode,
-        &load_claude_desktop_index(),
-        &load_claude_session_statuses(),
-    )
-}
-
-fn parse_claude_transcript(
+fn parse_claude_file(
     path: &Path,
     mtime: SystemTime,
     detail_mode: bool,
-    desktop_index: &HashMap<String, ClaudeDesktopMeta>,
-    runtime_statuses: &HashMap<String, String>,
-) -> Option<SessionDetail> {
+) -> io::Result<Option<ParsedTranscript>> {
     let mut cwd: Option<String> = None;
     let mut model: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
@@ -1502,7 +1493,10 @@ fn parse_claude_transcript(
             if !is_message {
                 return;
             }
-            let ts = obj.get("timestamp").and_then(|v| v.as_str()).map(str::to_owned);
+            let ts = obj
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
             let Some(msg) = obj.get("message") else {
                 return;
             };
@@ -1516,14 +1510,14 @@ fn parse_claude_transcript(
                 .and_then(|c| extract_content_text(c, is_user))
             {
                 // Merge consecutive assistant text chunks emitted within the same turn
-                if !is_user {
-                    if let Some(last) = messages.last_mut() {
-                        if last.role == "assistant" && last.timestamp == ts {
-                            last.text.push_str("\n\n");
-                            last.text.push_str(&content);
-                            return;
-                        }
-                    }
+                if !is_user
+                    && let Some(last) = messages.last_mut()
+                    && last.role == "assistant"
+                    && last.timestamp == ts
+                {
+                    last.text.push_str("\n\n");
+                    last.text.push_str(&content);
+                    return;
                 }
                 messages.push(SessionMessage {
                     role: role.to_owned(),
@@ -1533,15 +1527,18 @@ fn parse_claude_transcript(
                 });
             }
         },
-    );
+    )?;
 
     // Skip subagent-only brains that have zero real human prompts
     let has_user = messages.iter().any(|m| m.role == "user");
     if messages.is_empty() || !has_user {
-        return None;
+        return Ok(None);
     }
 
-    let first_user = messages.iter().find(|m| m.role == "user").map(|m| m.text.as_str());
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.as_str());
     let last_user = messages
         .iter()
         .rev()
@@ -1566,9 +1563,8 @@ fn parse_claude_transcript(
         .unwrap_or("unknown")
         .to_owned();
 
-    let desktop_title = desktop_index.get(&id).and_then(|m| m.title.clone());
-    let title = desktop_title
-        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
+    let title = first_user
+        .map(|s| clean_snippet(s, 72))
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Claude Session".into());
 
@@ -1577,62 +1573,36 @@ fn parse_claude_transcript(
         messages = messages.split_off(messages.len() - 80);
     }
 
-    let tracker_key = format!("claude:{id}");
-    let (active_run, last_run_error) = run_tracker()
-        .lock()
-        .map(|g| {
-            (
-                *g.running.get(&tracker_key).unwrap_or(&false),
-                g.last_error.get(&tracker_key).cloned(),
-            )
-        })
-        .unwrap_or((false, None));
-    let turn = detect_turn_state(ProviderKind::Claude, path, mtime, active_run);
-    let is_live = if active_run {
-        true
-    } else if let Some(runtime_status) = runtime_statuses.get(&id) {
-        // Authoritative runtime state from Claude Code (`~/.claude/sessions/<pid>.json`):
-        // "busy" -> Live; when "idle", STILL keep live if background Agent subagents or Bash tasks
-        // are actively running (parent main loop idles while waiting for <task-notification>)!
-        is_claude_runtime_status_live(runtime_status) || (turn.is_live && !turn.turn_completed)
-    } else {
-        turn.is_live
-    };
-    let turn_completed = !is_live && turn.turn_completed;
-    let updated_at = if is_live {
-        system_time_to_utc(mtime).max(updated_at)
-    } else {
-        updated_at
-    };
-
-    let claude_is_bg = ((sdk_entrypoint || saw_sdk_origin) && !saw_human_origin && !active_run)
-        || is_sidechain_only
+    let claude_is_bg = is_sidechain_only
         || path.to_string_lossy().contains("/subagents/")
-        || cwd.as_deref().is_some_and(|c| c == "/tmp" || c == "/private/tmp");
+        || cwd
+            .as_deref()
+            .is_some_and(|c| c == "/tmp" || c == "/private/tmp");
 
-    Some(SessionDetail {
-        summary: SessionSummary {
-            resume_id: Some(id.clone()),
-            id,
-            provider: ProviderKind::Claude,
-            provider_name: "Claude".into(),
-            title,
-            project,
-            cwd,
-            last_user_message: last_user,
-            last_assistant_message: last_assistant,
-            updated_at,
-            status: compute_status(updated_at, is_live),
-            message_count: msg_count,
-            model,
-            native_app: "Claude".into(),
-            is_background_worker: claude_is_bg,
-            turn_completed,
+    Ok(Some(ParsedTranscript {
+        facts: SummaryFacts {
+            sdk_worker: (sdk_entrypoint || saw_sdk_origin) && !saw_human_origin,
+            base: SessionSummary {
+                resume_id: Some(id.clone()),
+                id,
+                provider: ProviderKind::Claude,
+                provider_name: "Claude".into(),
+                title,
+                project,
+                cwd,
+                last_user_message: last_user,
+                last_assistant_message: last_assistant,
+                updated_at,
+                status: String::new(),
+                message_count: msg_count,
+                model,
+                native_app: "Claude".into(),
+                is_background_worker: claude_is_bg,
+                turn_completed: false,
+            },
         },
         messages,
-        active_run,
-        last_run_error,
-    })
+    }))
 }
 
 // ============================================================
@@ -1655,30 +1625,59 @@ fn antigravity_task_id(text: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct AntigravityWork {
-    /// task_id -> launch event age in seconds
-    tasks: HashMap<String, i64>,
-    children: HashSet<uuid::Uuid>,
+    tasks: HashMap<String, DateTime<Utc>>,
+    children: HashMap<uuid::Uuid, DateTime<Utc>>,
+}
+
+// Called during the versioned tail scan, including tool results that encode JSON as text.
+// Keep the newest occurrence so out-of-order timestamps and the two-hour window both work.
+fn collect_antigravity_subagent_ids(
+    value: &Value,
+    timestamp: DateTime<Utc>,
+    children: &mut HashMap<uuid::Uuid, DateTime<Utc>>,
+) {
+    let mut record = |id: &str| {
+        if let Ok(uuid) = uuid::Uuid::parse_str(id) {
+            children
+                .entry(uuid)
+                .and_modify(|t| *t = (*t).max(timestamp))
+                .or_insert(timestamp);
+        }
+    };
+    match value {
+        Value::Object(fields) => {
+            if let Some(id) = fields.get("conversationId").and_then(Value::as_str) {
+                record(id);
+            }
+        }
+        Value::String(text) => {
+            for field in text.split("\"conversationId\"").skip(1) {
+                if let Some((id, _)) = field
+                    .trim_start()
+                    .strip_prefix(':')
+                    .and_then(|v| v.trim_start().strip_prefix('"'))
+                    .and_then(|v| v.split_once('"'))
+                {
+                    record(id);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl AntigravityWork {
-    fn observe(&mut self, value: &Value, generic: bool, ev_age_secs: i64, recent_reference: bool) {
+    fn observe(&mut self, value: &Value, generic: bool, timestamp: DateTime<Utc>) {
+        collect_antigravity_subagent_ids(value, timestamp, &mut self.children);
         match value {
             Value::Object(fields) => {
-                if recent_reference {
-                    if let Some(id) = fields.get("conversationId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                    {
-                        self.children.insert(id);
-                    }
-                }
                 for field in fields.values() {
-                    self.observe(field, generic, ev_age_secs, recent_reference);
+                    self.observe(field, generic, timestamp);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.observe(item, generic, ev_age_secs, recent_reference);
+                    self.observe(item, generic, timestamp);
                 }
             }
             Value::String(text) => {
@@ -1688,7 +1687,7 @@ impl AntigravityWork {
                         .skip(1)
                         .filter_map(antigravity_task_id)
                     {
-                        self.tasks.insert(task.to_owned(), ev_age_secs);
+                        self.tasks.insert(task.to_owned(), timestamp);
                     }
                 }
                 for event in text.split("Task id \"").skip(1) {
@@ -1715,29 +1714,7 @@ impl AntigravityWork {
                     || text.contains("Task cancelled")
                     || text.contains("terminated")
                 {
-                    let to_remove: Vec<String> = self
-                        .tasks
-                        .keys()
-                        .filter(|id| text.contains(id.as_str()))
-                        .cloned()
-                        .collect();
-                    for id in to_remove {
-                        self.tasks.remove(&id);
-                    }
-                }
-                // Tool results can also embed a JSON object inside a text block.
-                if recent_reference {
-                    for field in text.split("\"conversationId\"").skip(1) {
-                        let id = field
-                            .trim_start()
-                            .strip_prefix(':')
-                            .and_then(|v| v.trim_start().strip_prefix('"'))
-                            .and_then(|v| v.split_once('"'))
-                            .and_then(|(s, _)| uuid::Uuid::parse_str(s).ok());
-                        if let Some(id) = id {
-                            self.children.insert(id);
-                        }
-                    }
+                    self.tasks.retain(|id, _| !text.contains(id.as_str()));
                 }
             }
             _ => {}
@@ -1748,9 +1725,9 @@ impl AntigravityWork {
 /// Detects Antigravity recurring scheduled/cron wakeups (e.g. a `/schedule` cron firing every 2h
 /// via `SYSTEM_MESSAGE` with `sender=<conv>/task-<N>` without command-completion keywords and
 /// without a fresh `USER_INPUT`), so automated health-check ticks never spam "✅ 작업 완료".
-fn antigravity_is_cron_turn(tail: &[String]) -> bool {
+fn antigravity_is_cron_turn(tail: &str) -> bool {
     let mut parsed: Vec<(String, String, bool)> = Vec::new();
-    for line in tail {
+    for line in tail.lines() {
         let Ok(obj) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -1823,15 +1800,9 @@ fn antigravity_is_cron_turn(tail: &[String]) -> bool {
     saw_prior_final_text
 }
 
-/// Returns `(has_live_work, has_unclosed_tasks)` for an Antigravity transcript.
-fn antigravity_has_pending_work(
-    tail: &[String],
-    path: &Path,
-    now: DateTime<Utc>,
-    mtime_age_secs: i64,
-) -> (bool, bool) {
+fn parse_antigravity_work(tail: &str, mtime: DateTime<Utc>) -> AntigravityWork {
     let mut work = AntigravityWork::default();
-    for line in tail {
+    for line in tail.lines() {
         if ![
             TASK_START,
             "Task id ",
@@ -1849,17 +1820,24 @@ fn antigravity_has_pending_work(
         }
         if let Ok(event) = serde_json::from_str::<Value>(line) {
             let generic = event.get("type").and_then(Value::as_str) == Some("GENERIC");
-            let ev_age = event_age_secs(&event, now, mtime_age_secs);
-            let recent_reference = ev_age <= CHILD_REFERENCE_SECS;
-            work.observe(&event, generic, ev_age, recent_reference);
+            work.observe(&event, generic, event_time(&event, mtime));
         }
     }
+    work
+}
+
+fn antigravity_pending_state(
+    work: &AntigravityWork,
+    path: &Path,
+    now: DateTime<Utc>,
+    mtime_age_secs: i64,
+) -> (bool, bool) {
     // Only treat tasks launched within PENDING_TASK_MAX_SECS (30m) as inherently pending without
     // recent log writes, so abandoned tasks from yesterday inside the 1MB tail never pin a session live!
     let has_recent_unclosed = work
         .tasks
         .values()
-        .any(|&launch_age| launch_age <= PENDING_TASK_MAX_SECS);
+        .any(|&launch| (now - launch).num_seconds() <= PENDING_TASK_MAX_SECS);
     if has_recent_unclosed && mtime_age_secs <= PENDING_TASK_MAX_SECS {
         return (true, true);
     }
@@ -1887,7 +1865,10 @@ fn antigravity_has_pending_work(
         }
     }
     let child_active = brain_dir.parent().is_some_and(|root| {
-        work.children.iter().any(|id| {
+        work.children.iter().any(|(id, timestamp)| {
+            if (now - *timestamp).num_seconds() > CHILD_REFERENCE_SECS {
+                return false;
+            }
             let sibling = root.join(id.to_string());
             sibling != brain_dir
                 && recently_written(
@@ -1899,10 +1880,7 @@ fn antigravity_has_pending_work(
     (child_active, has_recent_unclosed || child_active)
 }
 
-fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
+fn collect_antigravity_files(home: &Path, limit: usize) -> Vec<(String, TranscriptFile)> {
     let root = home.join(".gemini/antigravity/brain");
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
@@ -1917,13 +1895,17 @@ fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)>
             continue;
         };
         let transcript = dir.join(".system_generated/logs/transcript.jsonl");
-        if let Ok(meta) = fs::metadata(&transcript) {
-            if let Ok(mtime) = meta.modified() {
-                items.push((id, transcript, mtime));
-            }
+        if let Ok(version) = fs::metadata(&transcript).and_then(FileVersion::from_metadata) {
+            items.push((
+                id,
+                TranscriptFile {
+                    path: transcript,
+                    version,
+                },
+            ));
         }
     }
-    items.sort_by(|a, b| b.2.cmp(&a.2));
+    items.sort_by_key(|(_, f)| std::cmp::Reverse(f.version.modified));
     items.truncate(limit);
     items
 }
@@ -1933,7 +1915,7 @@ fn parse_antigravity_file(
     path: &Path,
     mtime: SystemTime,
     detail_mode: bool,
-) -> Option<SessionDetail> {
+) -> io::Result<Option<ParsedTranscript>> {
     let mut model: Option<String> = None;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
@@ -1954,7 +1936,10 @@ fn parse_antigravity_file(
                 .map(str::to_owned);
 
             if kind == "USER_INPUT" {
-                if let Some(cleaned) = obj.get("content").and_then(|c| extract_content_text(c, true)) {
+                if let Some(cleaned) = obj
+                    .get("content")
+                    .and_then(|c| extract_content_text(c, true))
+                {
                     messages.push(SessionMessage {
                         role: "user".into(),
                         text: cleaned,
@@ -1979,15 +1964,18 @@ fn parse_antigravity_file(
                 }
             }
         },
-    );
+    )?;
 
     // Skip subagent-only brains that have zero real human prompts
     let has_user = messages.iter().any(|m| m.role == "user");
     if messages.is_empty() || !has_user {
-        return None;
+        return Ok(None);
     }
 
-    let first_user = messages.iter().find(|m| m.role == "user").map(|m| m.text.as_str());
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.as_str());
     let last_user = messages
         .iter()
         .rev()
@@ -2004,62 +1992,182 @@ fn parse_antigravity_file(
         .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
 
     let updated_at = last_message_timestamp(&messages, mtime);
-    let turn = detect_turn_state(ProviderKind::Antigravity, path, mtime, false);
-    let is_live = turn.is_live;
-    let updated_at = if is_live {
-        system_time_to_utc(mtime).max(updated_at)
-    } else {
-        updated_at
-    };
     let msg_count = messages.len();
     if detail_mode && messages.len() > 80 {
         messages = messages.split_off(messages.len() - 80);
     }
 
-    Some(SessionDetail {
-        summary: SessionSummary {
-            id: id.to_owned(),
-            resume_id: Some(id.to_owned()),
-            provider: ProviderKind::Antigravity,
-            provider_name: "Antigravity".into(),
-            title,
-            project: None,
-            cwd: None,
-            last_user_message: last_user,
-            last_assistant_message: last_assistant,
-            updated_at,
-            status: compute_status(updated_at, is_live),
-            message_count: msg_count,
-            model,
-            native_app: "Antigravity".into(),
-            is_background_worker: false,
-            turn_completed: turn.turn_completed,
+    Ok(Some(ParsedTranscript {
+        facts: SummaryFacts {
+            sdk_worker: false,
+            base: SessionSummary {
+                id: id.to_owned(),
+                resume_id: Some(id.to_owned()),
+                provider: ProviderKind::Antigravity,
+                provider_name: "Antigravity".into(),
+                title,
+                project: None,
+                cwd: None,
+                last_user_message: last_user,
+                last_assistant_message: last_assistant,
+                updated_at,
+                status: String::new(),
+                message_count: msg_count,
+                model,
+                native_app: "Antigravity".into(),
+                is_background_worker: false,
+                turn_completed: false,
+            },
         },
         messages,
-        active_run: false,
-        last_run_error: None,
-    })
+    }))
 }
 
 // ============================================================
 // Public APIs
 // ============================================================
 
+#[derive(Default)]
+struct SessionIndexes {
+    codex_titles: HashMap<String, String>,
+    claude_desktop: HashMap<String, ClaudeDesktopMeta>,
+    claude_runtime: HashMap<String, String>,
+}
+
+impl TranscriptFile {
+    fn parse(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        detail: bool,
+    ) -> io::Result<Option<ParsedTranscript>> {
+        let mtime = self.version.modified;
+        match provider {
+            ProviderKind::Codex => parse_codex_file(&self.path, mtime, detail),
+            ProviderKind::Claude => parse_claude_file(&self.path, mtime, detail),
+            ProviderKind::Antigravity => parse_antigravity_file(id, &self.path, mtime, detail),
+        }
+    }
+
+    fn summary(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        indexes: &SessionIndexes,
+        now: DateTime<Utc>,
+    ) -> Option<SessionSummary> {
+        let entry = cache_entry(self);
+        let (facts, turn) = entry
+            .read(&entry.summary, || {
+                let Some(parsed) = self.parse(provider, id, false)? else {
+                    return Ok(None);
+                };
+                let turn = TurnFacts::read(provider, &self.path, self.version.modified)?;
+                Ok(Some((parsed.facts, turn)))
+            })
+            .ok()?
+            .as_ref()?;
+        Some(self.present(facts, turn, indexes, now).0)
+    }
+
+    fn detail(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        indexes: &SessionIndexes,
+        detail_mode: bool,
+    ) -> Option<SessionDetail> {
+        let parsed = self.parse(provider, id, detail_mode).ok()??;
+        let turn = TurnFacts::read(provider, &self.path, self.version.modified).ok()?;
+        let (summary, active_run, last_run_error) =
+            self.present(&parsed.facts, &turn, indexes, Utc::now());
+        Some(SessionDetail {
+            summary,
+            messages: parsed.messages,
+            active_run,
+            last_run_error,
+        })
+    }
+
+    fn present(
+        &self,
+        facts: &SummaryFacts,
+        turn: &TurnFacts,
+        indexes: &SessionIndexes,
+        now: DateTime<Utc>,
+    ) -> (SessionSummary, bool, Option<String>) {
+        let mut summary = facts.base.clone();
+        let tracker_key = format!("{}:{}", summary.provider.as_str(), summary.id);
+        let (active_run, last_error) = run_tracker()
+            .lock()
+            .map(|g| {
+                (
+                    g.running.get(&tracker_key).copied().unwrap_or(false),
+                    g.last_error.get(&tracker_key).cloned(),
+                )
+            })
+            .unwrap_or_default();
+        let state = turn.evaluate(&self.path, self.version.modified, now, active_run);
+        let mut live = state.is_live;
+        let title = match summary.provider {
+            ProviderKind::Codex => summary
+                .resume_id
+                .as_ref()
+                .and_then(|id| indexes.codex_titles.get(id)),
+            ProviderKind::Claude => {
+                if let Some(status) = indexes.claude_runtime.get(&summary.id) {
+                    live |= is_claude_runtime_status_live(status);
+                }
+                summary.is_background_worker |= facts.sdk_worker && !active_run;
+                indexes
+                    .claude_desktop
+                    .get(&summary.id)
+                    .and_then(|meta| meta.title.as_ref())
+            }
+            ProviderKind::Antigravity => None,
+        };
+        if let Some(title) = title {
+            summary.title.clone_from(title);
+        }
+        if live {
+            summary.updated_at = summary.updated_at.max(self.version.modified.into());
+        }
+        summary.status = compute_status(summary.updated_at, live, now);
+        summary.turn_completed =
+            state.turn_completed && !(summary.provider == ProviderKind::Claude && live);
+        (summary, active_run, last_error)
+    }
+}
+
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let indexes = SessionIndexes {
+        codex_titles: load_codex_desktop_titles(),
+        claude_desktop: load_claude_desktop_index(),
+        claude_runtime: load_claude_session_statuses(),
+    };
+    list_sessions_in(&home, limit, &indexes, Utc::now())
+}
+
+fn list_sessions_in(
+    home: &Path,
+    limit: usize,
+    indexes: &SessionIndexes,
+    now: DateTime<Utc>,
+) -> Vec<SessionSummary> {
     // Scan extra candidates before worker filtering so a burst of 12+ headless swarm workers
     // never evicts a still-running interactive parent session from the watcher or UI!
     let per_provider = (limit / 2).max(12);
     let scan_cap = per_provider.max(36);
     let mut all = Vec::new();
-    let claude_desktop = load_claude_desktop_index();
-    let claude_runtime = load_claude_session_statuses();
-
     let mut codex_kept = 0usize;
-    for (path, mtime) in collect_codex_files(scan_cap) {
-        if let Some(detail) = parse_codex_file(&path, mtime, false) {
-            let is_fg = !detail.summary.is_background_worker;
+    for file in collect_codex_files(home, scan_cap) {
+        if let Some(summary) = file.summary(ProviderKind::Codex, "", indexes, now) {
+            let is_fg = !summary.is_background_worker;
             if is_fg || codex_kept < per_provider {
-                all.push(detail.summary);
+                all.push(summary);
                 if is_fg {
                     codex_kept += 1;
                     if codex_kept >= per_provider {
@@ -2070,12 +2178,12 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
         }
     }
     let mut claude_kept = 0usize;
-    for (path, mtime) in collect_claude_files(scan_cap) {
-        if let Some(detail) = parse_claude_transcript(&path, mtime, false, &claude_desktop, &claude_runtime) {
-            let is_fg = !detail.summary.is_background_worker;
-            let is_busy_live = detail.summary.status == "active";
+    for file in collect_claude_files(home, scan_cap) {
+        if let Some(summary) = file.summary(ProviderKind::Claude, "", indexes, now) {
+            let is_fg = !summary.is_background_worker;
+            let is_busy_live = summary.status == "active";
             if is_fg || is_busy_live || claude_kept < per_provider {
-                all.push(detail.summary);
+                all.push(summary);
                 if is_fg {
                     claude_kept += 1;
                     if claude_kept >= per_provider && !is_busy_live {
@@ -2085,9 +2193,9 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
             }
         }
     }
-    for (id, path, mtime) in collect_antigravity_files(per_provider) {
-        if let Some(detail) = parse_antigravity_file(&id, &path, mtime, false) {
-            all.push(detail.summary);
+    for (id, file) in collect_antigravity_files(home, per_provider) {
+        if let Some(summary) = file.summary(ProviderKind::Antigravity, &id, indexes, now) {
+            all.push(summary);
         }
     }
 
@@ -2114,28 +2222,39 @@ fn is_valid_session_id(s: &str) -> bool {
 }
 
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
-    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+    {
         return None;
     }
+    let home = dirs::home_dir()?;
     match provider {
         ProviderKind::Codex => {
-            for (path, mtime) in collect_codex_files(80) {
-                if codex_session_id_from_path(&path) == id {
-                    return parse_codex_file(&path, mtime, true);
-                }
-            }
-            None
+            let file = collect_codex_files(&home, 80)
+                .into_iter()
+                .find(|f| codex_session_id_from_path(&f.path) == id)?;
+            let indexes = SessionIndexes {
+                codex_titles: load_codex_desktop_titles(),
+                ..Default::default()
+            };
+            file.detail(provider, id, &indexes, true)
         }
         ProviderKind::Claude => {
-            for (path, mtime) in collect_claude_files(80) {
-                if path.file_stem().and_then(|s| s.to_str()) == Some(id) {
-                    return parse_claude_file(&path, mtime, true);
-                }
-            }
-            None
+            let file = collect_claude_files(&home, 80)
+                .into_iter()
+                .find(|f| f.path.file_stem().and_then(|s| s.to_str()) == Some(id))?;
+            let indexes = SessionIndexes {
+                claude_desktop: load_claude_desktop_index(),
+                claude_runtime: load_claude_session_statuses(),
+                ..Default::default()
+            };
+            file.detail(provider, id, &indexes, true)
         }
         ProviderKind::Antigravity => {
-            let home = dirs::home_dir()?;
             let brain_root = home.join(".gemini/antigravity/brain").canonicalize().ok()?;
             let path = brain_root
                 .join(id)
@@ -2144,8 +2263,12 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
             if !canon.starts_with(&brain_root) {
                 return None;
             }
-            let mtime = fs::metadata(&canon).ok()?.modified().ok()?;
-            parse_antigravity_file(id, &canon, mtime, true)
+            let version = FileVersion::from_metadata(fs::metadata(&canon).ok()?).ok()?;
+            TranscriptFile {
+                path: canon,
+                version,
+            }
+            .detail(provider, id, &SessionIndexes::default(), true)
         }
     }
 }
@@ -2183,10 +2306,10 @@ fn extract_codex_thread_uuid(raw: &str) -> Option<String> {
     // Handle `rollout-YYYY-MM-DDTHH-MM-SS-<36-char-UUID>` filenames when session_meta was truncated
     if trimmed.len() > 37 {
         let tail = &trimmed[trimmed.len() - 36..];
-        if trimmed.as_bytes().get(trimmed.len() - 37) == Some(&b'-') {
-            if let Ok(u) = uuid::Uuid::parse_str(tail) {
-                return Some(u.to_string());
-            }
+        if trimmed.as_bytes().get(trimmed.len() - 37) == Some(&b'-')
+            && let Ok(u) = uuid::Uuid::parse_str(tail)
+        {
+            return Some(u.to_string());
         }
     }
     if is_valid_session_id(trimmed) && !trimmed.starts_with("rollout-") {
@@ -2210,15 +2333,14 @@ fn find_live_claude_host_session_id(cli_session_id: &str) -> Option<String> {
         let Ok(obj) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if obj.get("sessionId").and_then(Value::as_str) == Some(cli_session_id) {
-            if let Some(host_id) = obj
+        if obj.get("sessionId").and_then(Value::as_str) == Some(cli_session_id)
+            && let Some(host_id) = obj
                 .get("hostSessionId")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| s.starts_with("local_") && is_valid_session_id(s))
-            {
-                return Some(host_id.to_owned());
-            }
+        {
+            return Some(host_id.to_owned());
         }
     }
     None
@@ -2228,18 +2350,18 @@ fn resolve_claude_desktop_local_id(cli_session_id: &str) -> Option<String> {
     if cli_session_id.starts_with("local_") && is_valid_session_id(cli_session_id) {
         return Some(cli_session_id.to_owned());
     }
-    if let Some(meta) = load_claude_desktop_index_inner(false).get(cli_session_id) {
-        if !meta.is_archived {
-            return Some(meta.desktop_session_id.clone());
-        }
+    if let Some(meta) = load_claude_desktop_index_inner(false).get(cli_session_id)
+        && !meta.is_archived
+    {
+        return Some(meta.desktop_session_id.clone());
     }
     if let Some(host_id) = find_live_claude_host_session_id(cli_session_id) {
         return Some(host_id);
     }
-    if let Some(meta) = load_claude_desktop_index_inner(true).get(cli_session_id) {
-        if !meta.is_archived {
-            return Some(meta.desktop_session_id.clone());
-        }
+    if let Some(meta) = load_claude_desktop_index_inner(true).get(cli_session_id)
+        && !meta.is_archived
+    {
+        return Some(meta.desktop_session_id.clone());
     }
     None
 }
@@ -2309,7 +2431,12 @@ pub fn resolve_notification_launch_info(
 pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp, String> {
     let mut copied_prompt = false;
 
-    if let Some(prompt) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prompt) = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // Explicit UTF-8 locale prevents pbcopy from mangling Korean/Unicode when launched from macOS .app
         let mut child = Command::new("/usr/bin/pbcopy")
             .env("LANG", "en_US.UTF-8")
@@ -2326,72 +2453,72 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
     }
 
     // Direct thread deep-link when opening a specific session (codex://threads/<UUID>, claude://code/continue?session=local_..., claude://resume?session=<UUID>)
-    if req.app_override.is_none() {
-        if let Some((deep_url, app_label)) = build_session_deep_link(
-            req.provider,
-            req.resume_id.as_deref(),
-            req.cwd.as_deref(),
-        ) {
-            // Prefer explicit bundle ID (`-b`) so macOS delivers the GURL AppleEvent to the real
-            // active app rather than a stale/trashed copy, with plain `open <url>` fallback.
-            let bundle_id = match req.provider {
-                ProviderKind::Codex => Some("com.openai.codex"),
-                ProviderKind::Claude => Some("com.anthropic.claudefordesktop"),
-                ProviderKind::Antigravity => None,
-            };
-            let mut opened = false;
-            if let Some(bid) = bundle_id {
-                if deep_url.starts_with("claude://resume") {
-                    // `claude://resume` requires Claude's main window to be open on screen first
-                    let _ = Command::new("/usr/bin/open").args(["-b", bid]).status().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
-                }
-                opened = Command::new("/usr/bin/open")
-                    .args(["-b", bid, &deep_url])
+    if req.app_override.is_none()
+        && let Some((deep_url, app_label)) =
+            build_session_deep_link(req.provider, req.resume_id.as_deref(), req.cwd.as_deref())
+    {
+        // Prefer explicit bundle ID (`-b`) so macOS delivers the GURL AppleEvent to the real
+        // active app rather than a stale/trashed copy, with plain `open <url>` fallback.
+        let bundle_id = match req.provider {
+            ProviderKind::Codex => Some("com.openai.codex"),
+            ProviderKind::Claude => Some("com.anthropic.claudefordesktop"),
+            ProviderKind::Antigravity => None,
+        };
+        let mut opened = false;
+        if let Some(bid) = bundle_id {
+            if deep_url.starts_with("claude://resume") {
+                // `claude://resume` requires Claude's main window to be open on screen first
+                let _ = Command::new("/usr/bin/open")
+                    .args(["-b", bid])
                     .status()
-                    .await
-                    .is_ok_and(|s| s.success());
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(280)).await;
             }
-            if !opened {
-                opened = Command::new("/usr/bin/open")
-                    .arg(&deep_url)
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success());
-            }
-            if opened {
-                return Ok(OpenNativeAppResp {
-                    ok: true,
-                    app_opened: app_label,
-                    deep_linked: true,
-                    copied_prompt,
-                    auto_pasted: false,
-                    auto_sent: false,
-                    paste_hint: None,
-                });
-            }
+            opened = Command::new("/usr/bin/open")
+                .args(["-b", bid, &deep_url])
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
         }
-    }
-
-    // For Antigravity (which may run from a mounted volume like /Volumes/Antigravity/Antigravity.app),
-    // try bundle ID activation first so LaunchServices always focuses the running instance.
-    if req.app_override.is_none() && req.provider == ProviderKind::Antigravity {
-        if Command::new("/usr/bin/open")
-            .args(["-b", "com.google.antigravity"])
-            .status()
-            .await
-            .is_ok_and(|s| s.success())
-        {
+        if !opened {
+            opened = Command::new("/usr/bin/open")
+                .arg(&deep_url)
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+        }
+        if opened {
             return Ok(OpenNativeAppResp {
                 ok: true,
-                app_opened: "Antigravity".into(),
-                deep_linked: false,
+                app_opened: app_label,
+                deep_linked: true,
                 copied_prompt,
                 auto_pasted: false,
                 auto_sent: false,
                 paste_hint: None,
             });
         }
+    }
+
+    // For Antigravity (which may run from a mounted volume like /Volumes/Antigravity/Antigravity.app),
+    // try bundle ID activation first so LaunchServices always focuses the running instance.
+    if req.app_override.is_none()
+        && req.provider == ProviderKind::Antigravity
+        && Command::new("/usr/bin/open")
+            .args(["-b", "com.google.antigravity"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    {
+        return Ok(OpenNativeAppResp {
+            ok: true,
+            app_opened: "Antigravity".into(),
+            deep_linked: false,
+            copied_prompt,
+            auto_pasted: false,
+            auto_sent: false,
+            paste_hint: None,
+        });
     }
 
     let candidates = resolve_native_app_candidates(req.provider, req.app_override.as_deref());
@@ -2448,7 +2575,9 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                     }
                     Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                        if stderr.contains("-1743") || stderr.contains("Not authorized to send Apple events") {
+                        if stderr.contains("-1743")
+                            || stderr.contains("Not authorized to send Apple events")
+                        {
                             paste_hint = Some(
                                 "Automation permission required (System Settings → Privacy & Security → Automation → allow nocap → System Events), or press ⌘V now.".into(),
                             );
@@ -2508,10 +2637,10 @@ fn enriched_path() -> String {
     parts.push("/usr/local/bin".into());
     parts.push("/usr/bin".into());
     parts.push("/bin".into());
-    if let Ok(existing) = std::env::var("PATH") {
-        if !existing.is_empty() {
-            parts.push(existing);
-        }
+    if let Ok(existing) = std::env::var("PATH")
+        && !existing.is_empty()
+    {
+        parts.push(existing);
     }
     parts.join(":")
 }
@@ -2691,12 +2820,7 @@ pub async fn send_prompt_to_session(
                     ]);
                 }
                 ProviderKind::Claude => {
-                    cmd.args([
-                        &format!("--resume={resume_owned}"),
-                        "-p",
-                        "--",
-                        &prompt,
-                    ]);
+                    cmd.args([&format!("--resume={resume_owned}"), "-p", "--", &prompt]);
                 }
                 ProviderKind::Antigravity => unreachable!(),
             }
@@ -2714,10 +2838,10 @@ pub async fn send_prompt_to_session(
                 }
             };
 
-            if let Some(pid) = child.id() {
-                if let Ok(mut g) = run_tracker().lock() {
-                    g.pids.insert(tracker_key.clone(), pid);
-                }
+            if let Some(pid) = child.id()
+                && let Ok(mut g) = run_tracker().lock()
+            {
+                g.pids.insert(tracker_key.clone(), pid);
             }
 
             // Continuously drain stderr (bounded to 64 KB) so long runs never block on pipe buffer.
@@ -2743,11 +2867,8 @@ pub async fn send_prompt_to_session(
 
             // Fast early check (900ms): catches immediate Codex active-writer lock conflicts synchronously
             // so we can seamlessly route via `codex queue` and return an accurate toast without a red error.
-            let early = tokio::time::timeout(
-                std::time::Duration::from_millis(900),
-                child.wait(),
-            )
-            .await;
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(900), child.wait()).await;
 
             match early {
                 Ok(wait_res) => {
@@ -2788,7 +2909,8 @@ pub async fn send_prompt_to_session(
                             });
                         }
                         Ok(status) => {
-                            if provider == ProviderKind::Codex && is_codex_writer_conflict(&err_txt) {
+                            if provider == ProviderKind::Codex && is_codex_writer_conflict(&err_txt)
+                            {
                                 match try_codex_queue_fallback(
                                     &bin,
                                     &path_env,
@@ -2869,8 +2991,7 @@ pub async fn send_prompt_to_session(
                             Ok(status) => {
                                 if provider == ProviderKind::Codex
                                     && is_codex_writer_conflict(&err_txt)
-                                {
-                                    if try_codex_queue_fallback(
+                                    && try_codex_queue_fallback(
                                         &bin,
                                         &path_env,
                                         cwd.as_deref(),
@@ -2879,12 +3000,11 @@ pub async fn send_prompt_to_session(
                                     )
                                     .await
                                     .is_ok()
-                                    {
-                                        if let Ok(mut g) = run_tracker().lock() {
-                                            g.last_error.remove(&tracker_key);
-                                        }
-                                        return;
+                                {
+                                    if let Ok(mut g) = run_tracker().lock() {
+                                        g.last_error.remove(&tracker_key);
                                     }
+                                    return;
                                 }
                                 let msg = format_cli_error(provider, bin_name, status, &err_txt);
                                 if let Ok(mut g) = run_tracker().lock() {
@@ -3048,6 +3168,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn parse_claude_transcript(
+        path: &Path,
+        mtime: SystemTime,
+        detail: bool,
+        desktop: &HashMap<String, ClaudeDesktopMeta>,
+        runtime: &HashMap<String, String>,
+    ) -> Option<SessionDetail> {
+        let file = TranscriptFile {
+            path: path.to_owned(),
+            version: FileVersion {
+                modified: mtime,
+                len: fs::metadata(path).ok()?.len(),
+            },
+        };
+        file.detail(
+            ProviderKind::Claude,
+            "",
+            &SessionIndexes {
+                claude_desktop: desktop.clone(),
+                claude_runtime: runtime.clone(),
+                ..Default::default()
+            },
+            detail,
+        )
+    }
+
     struct Fixture {
         root: PathBuf,
         now: DateTime<Utc>,
@@ -3095,6 +3241,191 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn unchanged_unified_scans_reuse_summaries_and_skip_every_transcript_open() {
+        use std::time::Instant;
+
+        let f = Fixture::new();
+        let padding = json!({"type":"attachment", "data":"x".repeat(256 * 1024)});
+        for i in 0..40 {
+            let codex = json!({"type":"event_msg","payload":{"type":"user_message","message":"Review changes"}});
+            let header = json!({"type":"session_meta","payload":{"id":format!("thread-{i}"),"thread_source":if i % 3 == 0 { "subagent" } else { "user" }}});
+            f.write(
+                &format!(".codex/sessions/day/{i}.jsonl"),
+                &[header, padding.clone(), codex],
+                i,
+            );
+            let claude = json!({"type":"user","message":{"content":"Review changes"}});
+            f.write(
+                &format!(".claude/projects/demo/{i}.jsonl"),
+                &[padding.clone(), claude],
+                i,
+            );
+            let ag = json!({"type":"USER_INPUT","content":"Review changes"});
+            let child = json!({"type":"GENERIC","tool_result":{"conversationId":"e797d774-712c-4466-8899-664189b01639"}});
+            f.write(
+                &format!(".gemini/antigravity/brain/{i}/.system_generated/logs/transcript.jsonl"),
+                &[padding.clone(), ag, child],
+                i,
+            );
+        }
+        let indexes = SessionIndexes::default();
+        let scan = || list_sessions_in(&f.root, 40, &indexes, f.now);
+        let start = Instant::now();
+        let first = scan();
+        let cold = start.elapsed();
+        assert_eq!(first.len(), 40);
+        for provider in [
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+        ] {
+            assert!(first.iter().any(|s| s.provider == provider));
+        }
+        let expected = serde_json::to_value(first).unwrap();
+        let opens = TRANSCRIPT_OPENS.get();
+        assert!(opens > 0);
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let warm = scan();
+            times.push(start.elapsed());
+            assert_eq!(serde_json::to_value(warm).unwrap(), expected);
+        }
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!(
+            "120 synthetic transcripts, limit 40: cold {cold:?}, warm median {median:?}, {:.1}x",
+            cold.as_secs_f64() / median.as_secs_f64()
+        );
+        assert!(median < cold);
+    }
+
+    #[test]
+    fn same_mtime_append_immediately_refreshes_summary_and_turn() {
+        use std::io::Write;
+        let f = Fixture::new();
+        let rows = [
+            json!({"type":"user","message":{"content":"Review changes"}}),
+            json!({"type":"assistant","message":{"content":"Working","stop_reason":"tool_use"}}),
+        ];
+        let path = f.write(".claude/projects/demo/chat.jsonl", &rows, 0);
+        let scan = || {
+            list_sessions_in(&f.root, 40, &SessionIndexes::default(), f.now)
+                .pop()
+                .unwrap()
+        };
+        let before = scan();
+        assert_eq!(before.status, "active");
+        assert!(!before.turn_completed);
+        let mut file = File::options().append(true).open(path).unwrap();
+        let original = file.metadata().unwrap().modified().unwrap();
+        let final_row = json!({"type":"assistant","timestamp":f.now,"message":{"content":"Finished review","stop_reason":"end_turn"}});
+        writeln!(file, "{final_row}").unwrap();
+        file.set_modified(original).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), original);
+        let after = scan();
+        assert_eq!(after.message_count, before.message_count + 1);
+        assert_eq!(
+            after.last_assistant_message.as_deref(),
+            Some("Finished review")
+        );
+        assert_eq!(after.status, "recent");
+        assert!(after.turn_completed);
+    }
+
+    #[test]
+    fn cached_tool_activity_expires_and_status_keeps_aging() {
+        let f = Fixture::new();
+        f.write(".codex/sessions/day/chat.jsonl", &[
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Review changes"}}),
+            json!({"type":"response_item","payload":{"type":"function_call"}}),
+        ], 0);
+        let scan = |elapsed| {
+            list_sessions_in(
+                &f.root,
+                40,
+                &SessionIndexes::default(),
+                f.now + chrono::Duration::seconds(elapsed),
+            )
+            .pop()
+            .unwrap()
+        };
+        assert_eq!(scan(0).status, "active");
+        let opens = TRANSCRIPT_OPENS.get();
+        assert_eq!(scan(LIVE_ACTIVITY_SECS).status, "active");
+        let expired = scan(LIVE_ACTIVITY_SECS + 1);
+        assert_eq!(expired.status, "recent");
+        assert!(!expired.turn_completed);
+        assert_eq!(scan(1860).status, "idle");
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
+    }
+
+    #[test]
+    fn cached_parent_tracks_external_work_and_runtime_without_reopening() {
+        let f = Fixture::new();
+        let id = "e797d774-712c-4466-8899-664189b01639";
+        f.write(
+            ".gemini/antigravity/brain/parent/.system_generated/logs/transcript.jsonl",
+            &[
+                json!({"type":"USER_INPUT","content":"Run review"}),
+                json!({"type":"GENERIC","tool_result":{"conversationId":id}}),
+                json!({"type":"PLANNER_RESPONSE","content":"Waiting for results"}),
+            ],
+            2000,
+        );
+        let session = uuid::Uuid::new_v4().to_string();
+        let path = format!(".claude/projects/demo/{session}.jsonl");
+        f.write(
+            &path,
+            &[json!({"type":"user","message":{"content":"Run review"}})],
+            2000,
+        );
+        let mut indexes = SessionIndexes::default();
+        let scan = |indexes: &SessionIndexes| list_sessions_in(&f.root, 40, indexes, f.now);
+        assert!(scan(&indexes).iter().all(|s| s.status == "idle"));
+        let opens = TRANSCRIPT_OPENS.get();
+        f.write(
+            &format!(".gemini/antigravity/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            &[],
+            10,
+        );
+        let subagent = f.write(
+            &format!(".claude/projects/demo/{session}/subagents/agent-worker.jsonl"),
+            &[],
+            10,
+        );
+        let rows = scan(&indexes);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|s| s.status == "active"));
+        // The newly discovered empty sibling was scanned once. Neither parent was reopened.
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens + 1);
+        fs::remove_file(subagent).unwrap();
+        indexes
+            .claude_runtime
+            .insert(session.clone(), "busy".into());
+        assert!(scan(&indexes).iter().all(|s| s.status == "active"));
+        indexes
+            .claude_runtime
+            .insert(session.clone(), "idle".into());
+        let claude = scan(&indexes)
+            .into_iter()
+            .find(|s| s.provider == ProviderKind::Claude)
+            .unwrap();
+        assert_eq!(claude.status, "idle");
+        let tracker_key = format!("claude:{session}");
+        run_tracker()
+            .lock()
+            .unwrap()
+            .running
+            .insert(tracker_key.clone(), true);
+        let tracked = scan(&indexes);
+        run_tracker().lock().unwrap().running.remove(&tracker_key);
+        assert!(tracked.iter().all(|s| s.status == "active"));
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens + 1);
     }
 
     #[test]
