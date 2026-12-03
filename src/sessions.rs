@@ -45,6 +45,10 @@ pub struct SessionSummary {
     /// (excluded from session-done notifications so parallel swarms never spam alerts).
     #[serde(default)]
     pub is_background_worker: bool,
+    /// True ONLY when the transcript visibly reached a clean terminal completion with ZERO
+    /// pending background subagents/tasks and NOT a timeout, abort, or recurring cron wakeup.
+    #[serde(default)]
+    pub turn_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -272,9 +276,169 @@ fn event_age_secs(obj: &Value, now: DateTime<Utc>, fallback: i64) -> i64 {
 }
 
 const LIVE_ACTIVITY_SECS: i64 = 240;
+const PENDING_TASK_MAX_SECS: i64 = 1800;
 const CHILD_REFERENCE_SECS: i64 = 7200;
 
-/// Check the latest meaningful turn event, including work delegated by an Antigravity parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionTurnState {
+    is_live: bool,
+    turn_completed: bool,
+}
+
+fn claude_extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let rest = &text[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+fn claude_observe_task_notifications(value: &Value, pending_ids: &mut HashSet<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.contains("<task-notification>") {
+                return;
+            }
+            for block in text.split("<task-notification>").skip(1) {
+                let block = block.split("</task-notification>").next().unwrap_or(block);
+                if let Some(id) = claude_extract_xml_tag(block, "task-id") {
+                    let status = claude_extract_xml_tag(block, "status")
+                        .map(|s| s.to_ascii_lowercase());
+                    let still_running = matches!(
+                        status.as_deref(),
+                        Some("running" | "in_progress" | "pending" | "started")
+                    );
+                    if !still_running {
+                        pending_ids.remove(id);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                claude_observe_task_notifications(item, pending_ids);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "content" | "text" | "message") {
+                    claude_observe_task_notifications(v, pending_ids);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn claude_has_recent_subagent_file(path: &Path, now: DateTime<Utc>) -> bool {
+    let subagents_dir = path.with_extension("").join("subagents");
+    let Ok(entries) = fs::read_dir(&subagents_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|mt| (now - system_time_to_utc(mt)).num_seconds() <= LIVE_ACTIVITY_SECS)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects Claude Code async Agent subagents (`toolUseResult.isAsync`/`agentId`), background Bash
+/// commands (`toolUseResult.backgroundTaskId`/`backgroundOutputPath`), `<task-notification>`
+/// completions, and live `<session-dir>/subagents/agent-*.jsonl` files.
+/// Returns `(has_live_work, has_unclosed_async)`.
+fn claude_has_pending_work(
+    tail: &[String],
+    path: &Path,
+    now: DateTime<Utc>,
+    mtime_age_secs: i64,
+) -> (bool, bool) {
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut output_paths: Vec<PathBuf> = Vec::new();
+
+    for line in tail {
+        if !line.contains("toolUseResult")
+            && !line.contains("<task-notification>")
+            && !line.contains("backgroundTaskId")
+            && !line.contains("async_launched")
+        {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(tur) = obj.get("toolUseResult").and_then(Value::as_object) {
+            let is_async = tur.get("isAsync").and_then(Value::as_bool) == Some(true)
+                || tur.get("status").and_then(Value::as_str) == Some("async_launched");
+            if is_async {
+                if let Some(id) = tur
+                    .get("agentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    pending_ids.insert(id.to_owned());
+                }
+                if let Some(out) = tur
+                    .get("outputFile")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    output_paths.push(PathBuf::from(out));
+                }
+            }
+            if let Some(bg_id) = tur
+                .get("backgroundTaskId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pending_ids.insert(bg_id.to_owned());
+            }
+            if let Some(out) = tur
+                .get("backgroundOutputPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                output_paths.push(PathBuf::from(out));
+            }
+        }
+        claude_observe_task_notifications(&obj, &mut pending_ids);
+    }
+
+    let recent_subagent = claude_has_recent_subagent_file(path, now);
+    let recent_bg_output = output_paths.iter().any(|p| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|mt| (now - system_time_to_utc(mt)).num_seconds() <= LIVE_ACTIVITY_SECS)
+    });
+    let has_unclosed = !pending_ids.is_empty() || recent_subagent || recent_bg_output;
+    let has_live = recent_subagent
+        || recent_bg_output
+        || (!pending_ids.is_empty() && mtime_age_secs <= PENDING_TASK_MAX_SECS);
+    (has_live, has_unclosed)
+}
+
+/// Check the latest meaningful turn event, including work delegated by Claude/Antigravity parents.
+fn detect_turn_state(
+    provider: ProviderKind,
+    path: &Path,
+    mtime: SystemTime,
+    active_run: bool,
+) -> SessionTurnState {
+    detect_turn_state_at(provider, path, mtime, Utc::now(), active_run)
+}
+
+#[cfg(test)]
 fn detect_is_live(
     provider: ProviderKind,
     path: &Path,
@@ -282,9 +446,10 @@ fn detect_is_live(
     _last_msg_at: DateTime<Utc>,
     active_run: bool,
 ) -> bool {
-    detect_is_live_at(provider, path, mtime, Utc::now(), active_run)
+    detect_turn_state_at(provider, path, mtime, Utc::now(), active_run).is_live
 }
 
+#[cfg(test)]
 fn detect_is_live_at(
     provider: ProviderKind,
     path: &Path,
@@ -292,21 +457,44 @@ fn detect_is_live_at(
     now: DateTime<Utc>,
     active_run: bool,
 ) -> bool {
+    detect_turn_state_at(provider, path, mtime, now, active_run).is_live
+}
+
+fn detect_turn_state_at(
+    provider: ProviderKind,
+    path: &Path,
+    mtime: SystemTime,
+    now: DateTime<Utc>,
+    active_run: bool,
+) -> SessionTurnState {
     if active_run {
-        return true;
+        return SessionTurnState {
+            is_live: true,
+            turn_completed: false,
+        };
     }
     let mtime_age_secs = (now - system_time_to_utc(mtime)).num_seconds();
 
     if mtime_age_secs > LIVE_ACTIVITY_SECS {
-        // A quiet Antigravity parent can still have a recent child or a task writing its log.
-        if provider != ProviderKind::Antigravity
-            || (mtime_age_secs > CHILD_REFERENCE_SECS
-                && !path
-                    .parent()
-                    .and_then(Path::parent)
-                    .is_some_and(|dir| dir.join("tasks").is_dir()))
-        {
-            return false;
+        // Quiet Antigravity / Claude parents can still have pending background tasks or subagents.
+        let keep_scanning = match provider {
+            ProviderKind::Antigravity => {
+                mtime_age_secs <= CHILD_REFERENCE_SECS
+                    || path
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(|dir| dir.join("tasks").is_dir())
+            }
+            ProviderKind::Claude => {
+                mtime_age_secs <= PENDING_TASK_MAX_SECS || claude_has_recent_subagent_file(path, now)
+            }
+            ProviderKind::Codex => false,
+        };
+        if !keep_scanning {
+            return SessionTurnState {
+                is_live: false,
+                turn_completed: false,
+            };
         }
     }
 
@@ -315,6 +503,14 @@ fn detect_is_live_at(
     let tail = read_tail_lines(path, 1024 * 1024);
     match provider {
         ProviderKind::Claude => {
+            let (pending_live, has_unclosed) =
+                claude_has_pending_work(&tail, path, now, mtime_age_secs);
+            if pending_live {
+                return SessionTurnState {
+                    is_live: true,
+                    turn_completed: false,
+                };
+            }
             // Walk backwards skipping housekeeping metadata entries
             for line in tail.iter().rev() {
                 let Ok(obj) = serde_json::from_str::<Value>(line) else {
@@ -346,7 +542,10 @@ fn detect_is_live_at(
                 if kind == "system" {
                     let sub = obj.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
                     if matches!(sub, "stop_hook_summary" | "turn_duration") {
-                        return false;
+                        return SessionTurnState {
+                            is_live: false,
+                            turn_completed: !has_unclosed,
+                        };
                     }
                     continue;
                 }
@@ -368,19 +567,37 @@ fn detect_is_live_at(
                                 })
                         });
                     if thinking_only {
-                        return ev_age <= LIVE_ACTIVITY_SECS;
+                        return SessionTurnState {
+                            is_live: ev_age <= LIVE_ACTIVITY_SECS
+                                && mtime_age_secs <= LIVE_ACTIVITY_SECS,
+                            turn_completed: false,
+                        };
                     }
                     if matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) {
-                        return false;
+                        return SessionTurnState {
+                            is_live: false,
+                            turn_completed: !has_unclosed,
+                        };
                     }
-                    // tool_use or streaming (None) -> active if recent
-                    return ev_age <= LIVE_ACTIVITY_SECS;
+                    // tool_use or streaming (None) -> active if recent, never terminal
+                    return SessionTurnState {
+                        is_live: ev_age <= LIVE_ACTIVITY_SECS
+                            && mtime_age_secs <= LIVE_ACTIVITY_SECS,
+                        turn_completed: false,
+                    };
                 }
                 if matches!(kind, "api-request" | "user" | "progress") {
-                    return ev_age <= LIVE_ACTIVITY_SECS;
+                    return SessionTurnState {
+                        is_live: ev_age <= LIVE_ACTIVITY_SECS
+                            && mtime_age_secs <= LIVE_ACTIVITY_SECS,
+                        turn_completed: false,
+                    };
                 }
             }
-            false
+            SessionTurnState {
+                is_live: false,
+                turn_completed: false,
+            }
         }
         ProviderKind::Codex => {
             for line in tail.iter().rev() {
@@ -402,8 +619,17 @@ fn detect_is_live_at(
                 ) {
                     continue;
                 }
-                if matches!(ptype, "task_complete" | "turn_aborted" | "final_answer") {
-                    return false;
+                if ptype == "turn_aborted" {
+                    return SessionTurnState {
+                        is_live: false,
+                        turn_completed: false,
+                    };
+                }
+                if matches!(ptype, "task_complete" | "final_answer") {
+                    return SessionTurnState {
+                        is_live: false,
+                        turn_completed: true,
+                    };
                 }
                 if matches!(
                     (kind, ptype),
@@ -414,14 +640,25 @@ fn detect_is_live_at(
                         .and_then(|v| v.as_str())
                         == Some("final_answer")
                 {
-                    return false;
+                    return SessionTurnState {
+                        is_live: false,
+                        turn_completed: true,
+                    };
                 }
                 let ev_age = event_age_secs(&obj, now, mtime_age_secs);
-                return ev_age <= LIVE_ACTIVITY_SECS;
+                return SessionTurnState {
+                    is_live: ev_age <= LIVE_ACTIVITY_SECS,
+                    turn_completed: false,
+                };
             }
-            false
+            SessionTurnState {
+                is_live: false,
+                turn_completed: false,
+            }
         }
         ProviderKind::Antigravity => {
+            let (pending_live, has_unclosed) =
+                antigravity_has_pending_work(&tail, path, now, mtime_age_secs);
             for line in tail.iter().rev() {
                 let Ok(obj) = serde_json::from_str::<Value>(line) else {
                     continue;
@@ -431,10 +668,14 @@ fn detect_is_live_at(
                     continue;
                 }
                 if kind == "ERROR_MESSAGE" {
-                    return false;
+                    return SessionTurnState {
+                        is_live: false,
+                        turn_completed: false,
+                    };
                 }
                 let ev_age = event_age_secs(&obj, now, mtime_age_secs);
                 let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let mut is_terminal_text = false;
                 let activity_window = match kind {
                     "PLANNER_RESPONSE" => {
                         let has_tool_calls = obj
@@ -447,6 +688,7 @@ fn detect_is_live_at(
                                 .and_then(|c| extract_content_text(c, false))
                                 .is_some()
                         {
+                            is_terminal_text = true;
                             15
                         } else {
                             LIVE_ACTIVITY_SECS
@@ -462,10 +704,21 @@ fn detect_is_live_at(
                     "USER_INPUT" => 20,
                     _ => continue,
                 };
-                return (ev_age <= activity_window && mtime_age_secs <= activity_window)
-                    || antigravity_has_pending_work(&tail, path, now, mtime_age_secs);
+                let is_live =
+                    (ev_age <= activity_window && mtime_age_secs <= activity_window) || pending_live;
+                let turn_completed = is_terminal_text
+                    && !pending_live
+                    && !has_unclosed
+                    && !antigravity_is_cron_turn(&tail);
+                return SessionTurnState {
+                    is_live,
+                    turn_completed,
+                };
             }
-            false
+            SessionTurnState {
+                is_live: false,
+                turn_completed: false,
+            }
         }
     }
 }
@@ -911,7 +1164,8 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             )
         })
         .unwrap_or((false, None));
-    let is_live = detect_is_live(ProviderKind::Codex, path, mtime, updated_at, active_run);
+    let turn = detect_turn_state(ProviderKind::Codex, path, mtime, active_run);
+    let is_live = turn.is_live;
     let updated_at = if is_live {
         system_time_to_utc(mtime).max(updated_at)
     } else {
@@ -935,6 +1189,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
             model: None,
             native_app,
             is_background_worker,
+            turn_completed: turn.turn_completed,
         },
         messages,
         active_run,
@@ -1320,15 +1575,18 @@ fn parse_claude_transcript(
             )
         })
         .unwrap_or((false, None));
+    let turn = detect_turn_state(ProviderKind::Claude, path, mtime, active_run);
     let is_live = if active_run {
         true
     } else if let Some(runtime_status) = runtime_statuses.get(&id) {
         // Authoritative runtime state from Claude Code (`~/.claude/sessions/<pid>.json`):
-        // "busy" -> Live; "idle" (finished or merely re-opened/viewed) -> NOT Live!
-        is_claude_runtime_status_live(runtime_status)
+        // "busy" -> Live; when "idle", STILL keep live if background Agent subagents or Bash tasks
+        // are actively running (parent main loop idles while waiting for <task-notification>)!
+        is_claude_runtime_status_live(runtime_status) || (turn.is_live && !turn.turn_completed)
     } else {
-        detect_is_live(ProviderKind::Claude, path, mtime, updated_at, false)
+        turn.is_live
     };
+    let turn_completed = !is_live && turn.turn_completed;
     let updated_at = if is_live {
         system_time_to_utc(mtime).max(updated_at)
     } else {
@@ -1357,6 +1615,7 @@ fn parse_claude_transcript(
             model,
             native_app: "Claude".into(),
             is_background_worker: claude_is_bg,
+            turn_completed,
         },
         messages,
         active_run,
@@ -1437,6 +1696,22 @@ impl AntigravityWork {
                         }
                     }
                 }
+                // Also clear explicitly killed/cancelled background tasks (e.g. manage_task kill)
+                if text.contains("Killed task")
+                    || text.contains("killed task")
+                    || text.contains("Task cancelled")
+                    || text.contains("terminated")
+                {
+                    let to_remove: Vec<String> = self
+                        .tasks
+                        .iter()
+                        .filter(|id| text.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    for id in to_remove {
+                        self.tasks.remove(&id);
+                    }
+                }
                 // Tool results can also embed a JSON object inside a text block.
                 if recent_reference {
                     for field in text.split("\"conversationId\"").skip(1) {
@@ -1457,17 +1732,105 @@ impl AntigravityWork {
     }
 }
 
+/// Detects Antigravity recurring scheduled/cron wakeups (e.g. a `/schedule` cron firing every 2h
+/// via `SYSTEM_MESSAGE` with `sender=<conv>/task-<N>` without command-completion keywords and
+/// without a fresh `USER_INPUT`), so automated health-check ticks never spam "✅ 작업 완료".
+fn antigravity_is_cron_turn(tail: &[String]) -> bool {
+    let mut parsed: Vec<(String, String, bool)> = Vec::new();
+    for line in tail {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "USER_INPUT" | "SYSTEM_MESSAGE" | "PLANNER_RESPONSE") {
+            continue;
+        }
+        let has_tools = obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty());
+        let content = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        parsed.push((kind.to_owned(), content, has_tools));
+    }
+
+    // Find the turn initiator (USER_INPUT or SYSTEM_MESSAGE) immediately preceding the final response
+    let mut idx = parsed.len();
+    let mut initiator: Option<(usize, &str, &str)> = None;
+    while idx > 0 {
+        idx -= 1;
+        let (ref kind, ref content, _) = parsed[idx];
+        if kind == "USER_INPUT" {
+            return false; // Directly user-initiated turn
+        }
+        if kind == "SYSTEM_MESSAGE" {
+            initiator = Some((idx, kind.as_str(), content.as_str()));
+            break;
+        }
+    }
+    let Some((init_idx, _, init_content)) = initiator else {
+        return false;
+    };
+
+    // Real background command completions are NOT cron ticks
+    if (init_content.contains("Task id \"") && init_content.contains("\" finished"))
+        || init_content.contains("Command exited")
+        || init_content.contains("exited with")
+    {
+        return false;
+    }
+
+    // Extract `sender=<id>`; subagent replies have a bare UUID (no `/task-`), while cron/timers have `/task-<N>`
+    let sender_task_id = init_content
+        .split("sender=")
+        .nth(1)
+        .and_then(|s| antigravity_task_id(s.trim_start_matches(['"', '\''])));
+    let Some(task_id) = sender_task_id else {
+        return false;
+    };
+
+    // Confirm this is a recurring or idle-waking scheduled timer (either the same timer sender fired
+    // earlier in the tail, OR there was already a completed text-only PLANNER_RESPONSE before it
+    // with no USER_INPUT in between).
+    let mut saw_prior_final_text = false;
+    for (kind, content, has_tools) in parsed[..init_idx].iter().rev() {
+        if kind == "SYSTEM_MESSAGE" && content.contains(task_id) {
+            return true;
+        }
+        if kind == "PLANNER_RESPONSE" && !has_tools && !content.trim().is_empty() {
+            saw_prior_final_text = true;
+        }
+        if kind == "USER_INPUT" {
+            return saw_prior_final_text;
+        }
+    }
+    saw_prior_final_text
+}
+
+/// Returns `(has_live_work, has_unclosed_tasks)` for an Antigravity transcript.
 fn antigravity_has_pending_work(
     tail: &[String],
     path: &Path,
     now: DateTime<Utc>,
     mtime_age_secs: i64,
-) -> bool {
+) -> (bool, bool) {
     let mut work = AntigravityWork::default();
     for line in tail {
-        if ![TASK_START, "Task id ", "sender=", "conversationId"]
-            .iter()
-            .any(|s| line.contains(s))
+        if ![
+            TASK_START,
+            "Task id ",
+            "sender=",
+            "conversationId",
+            "Killed task",
+            "killed task",
+            "Task cancelled",
+            "terminated",
+        ]
+        .iter()
+        .any(|s| line.contains(s))
         {
             continue;
         }
@@ -1478,8 +1841,9 @@ fn antigravity_has_pending_work(
             work.observe(&event, generic, recent_reference);
         }
     }
-    if !work.tasks.is_empty() && mtime_age_secs <= 300 {
-        return true;
+    let has_unclosed = !work.tasks.is_empty();
+    if has_unclosed && mtime_age_secs <= PENDING_TASK_MAX_SECS {
+        return (true, true);
     }
 
     let Some(brain_dir) = path
@@ -1487,7 +1851,7 @@ fn antigravity_has_pending_work(
         .nth(3)
         .filter(|_| path.ends_with(".system_generated/logs/transcript.jsonl"))
     else {
-        return false;
+        return (false, has_unclosed);
     };
     let recently_written = |path: PathBuf, window| {
         fs::metadata(path)
@@ -1500,11 +1864,11 @@ fn antigravity_has_pending_work(
                 .join(".system_generated/tasks")
                 .join(format!("{name}.log"));
             if recently_written(log, LIVE_ACTIVITY_SECS) {
-                return true;
+                return (true, true);
             }
         }
     }
-    brain_dir.parent().is_some_and(|root| {
+    let child_active = brain_dir.parent().is_some_and(|root| {
         work.children.iter().any(|id| {
             let sibling = root.join(id.to_string());
             sibling != brain_dir
@@ -1513,7 +1877,8 @@ fn antigravity_has_pending_work(
                     LIVE_ACTIVITY_SECS,
                 )
         })
-    })
+    });
+    (child_active, has_unclosed || child_active)
 }
 
 fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)> {
@@ -1621,7 +1986,8 @@ fn parse_antigravity_file(
         .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
 
     let updated_at = last_message_timestamp(&messages, mtime);
-    let is_live = detect_is_live(ProviderKind::Antigravity, path, mtime, updated_at, false);
+    let turn = detect_turn_state(ProviderKind::Antigravity, path, mtime, false);
+    let is_live = turn.is_live;
     let updated_at = if is_live {
         system_time_to_utc(mtime).max(updated_at)
     } else {
@@ -1649,6 +2015,7 @@ fn parse_antigravity_file(
             model,
             native_app: "Antigravity".into(),
             is_background_worker: false,
+            turn_completed: turn.turn_completed,
         },
         messages,
         active_run: false,
@@ -2564,6 +2931,11 @@ mod tests {
             let mtime = fs::metadata(path).unwrap().modified().unwrap();
             detect_is_live_at(provider, path, mtime, self.now, false)
         }
+
+        fn turn_state(&self, provider: ProviderKind, path: &Path) -> SessionTurnState {
+            let mtime = fs::metadata(path).unwrap().modified().unwrap();
+            detect_turn_state_at(provider, path, mtime, self.now, false)
+        }
     }
 
     impl Drop for Fixture {
@@ -2661,12 +3033,17 @@ mod tests {
     fn antigravity_pending_task_needs_a_recent_parent_write_or_its_own_recent_log() {
         let f = Fixture::new();
         let rows = [
-            json!({"type":"GENERIC","created_at":f.time(900),"content":"Tool is running as a background task with task id: conv/task-4854"}),
-            json!({"type":"PLANNER_RESPONSE","created_at":f.time(800),"content":"Building"}),
+            json!({"type":"GENERIC","created_at":f.time(2100),"content":"Tool is running as a background task with task id: conv/task-4854"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(2000),"content":"Building"}),
         ];
-        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 300)));
-        assert!(!f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 301)));
-        let path = f.write(PARENT, &rows, 800);
+        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 1800)));
+        let timed_out = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 1801));
+        assert!(!timed_out.is_live);
+        assert!(
+            !timed_out.turn_completed,
+            "Unclosed background task timing out at >30m must never mark turn_completed=true"
+        );
+        let path = f.write(PARENT, &rows, 2000);
         f.write("brain/conv/.system_generated/tasks/task-99.log", &[], 1);
         let log = "brain/conv/.system_generated/tasks/task-4854.log";
         f.write(log, &[], 241);
@@ -2675,7 +3052,139 @@ mod tests {
         assert!(f.is_live(ProviderKind::Antigravity, &path));
         let mut rows = rows.to_vec();
         rows.push(json!({"type":"ERROR_MESSAGE","created_at":f.now,"content":"Cancelled"}));
-        assert!(!f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &rows, 0)));
+        let errored = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 0));
+        assert!(!errored.is_live);
+        assert!(!errored.turn_completed);
+    }
+
+    #[test]
+    fn claude_pending_async_subagents_and_bg_bash_stay_live_across_stop_hook() {
+        let f = Fixture::new();
+        let mut rows = vec![
+            json!({"type":"user","timestamp":f.time(120),"message":{"role":"user","content":"Score all 433 applicants"}}),
+            json!({
+                "type":"user","timestamp":f.time(110),
+                "toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a3767b45bf3acb268"},
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Launched"}]}
+            }),
+            json!({
+                "type":"user","timestamp":f.time(100),
+                "toolUseResult":{"backgroundTaskId":"b2yqponh0"},
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu2","content":"Running"}]}
+            }),
+            json!({"type":"assistant","timestamp":f.time(60),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Waiting for remaining batches."}]}}),
+            json!({"type":"system","subtype":"stop_hook_summary","timestamp":f.time(60)}),
+        ];
+        let path = f.write("proj/sess.jsonl", &rows, 60);
+        let st = f.turn_state(ProviderKind::Claude, &path);
+        assert!(st.is_live, "Pending async agent + bg bash must keep Claude live across stop_hook_summary");
+        assert!(!st.turn_completed);
+
+        // First subagent completes, bg bash still pending -> STILL live!
+        rows.push(json!({
+            "type":"user","timestamp":f.time(40),
+            "message":{"role":"user","content":"<task-notification>\n<task-id>a3767b45bf3acb268</task-id>\n<status>completed</status>\n</task-notification>"}
+        }));
+        rows.push(json!({"type":"assistant","timestamp":f.time(38),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"1 left"}]}}));
+        rows.push(json!({"type":"system","subtype":"stop_hook_summary","timestamp":f.time(38)}));
+        let st2 = f.turn_state(ProviderKind::Claude, &f.write("proj/sess.jsonl", &rows, 38));
+        assert!(st2.is_live, "Still-pending background Bash must keep Claude live");
+        assert!(!st2.turn_completed);
+
+        // Background Bash completes and parent emits final answer -> done & turn_completed=true!
+        rows.push(json!({
+            "type":"queue-operation","operation":"enqueue","timestamp":f.time(20),
+            "content":"<task-notification>\n<task-id>b2yqponh0</task-id>\n<status>completed</status>\n</task-notification>"
+        }));
+        rows.push(json!({"type":"assistant","timestamp":f.time(10),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All 433 scored!"}]}}));
+        rows.push(json!({"type":"system","subtype":"stop_hook_summary","timestamp":f.time(10)}));
+        let st3 = f.turn_state(ProviderKind::Claude, &f.write("proj/sess.jsonl", &rows, 10));
+        assert!(!st3.is_live);
+        assert!(st3.turn_completed);
+    }
+
+    #[test]
+    fn claude_active_subagent_jsonl_keeps_parent_live_even_when_launch_is_outside_tail() {
+        let f = Fixture::new();
+        let rows = [
+            json!({"type":"assistant","timestamp":f.time(400),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Running batches"}]}}),
+            json!({"type":"system","subtype":"stop_hook_summary","timestamp":f.time(400)}),
+        ];
+        let path = f.write("proj/sess.jsonl", &rows, 400);
+        f.write("proj/sess/subagents/agent-abc123.jsonl", &[], 30);
+        let st = f.turn_state(ProviderKind::Claude, &path);
+        assert!(st.is_live, "Recently written subagent JSONL must keep parent live even after parent is quiet");
+        assert!(!st.turn_completed);
+
+        f.write("proj/sess/subagents/agent-abc123.jsonl", &[], 241);
+        let st2 = f.turn_state(ProviderKind::Claude, &path);
+        assert!(!st2.is_live);
+        assert!(st2.turn_completed);
+    }
+
+    #[test]
+    fn antigravity_recurring_cron_turn_never_marks_turn_completed() {
+        let f = Fixture::new();
+        let rows = [
+            json!({"type":"SYSTEM_MESSAGE","created_at":f.time(7200),"content":"<SYSTEM_MESSAGE> [Message] sender=conv/task-2174 content=Check release status"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(7180),"content":"*(07:10 KST 정기 체크)* OK"}),
+            json!({"type":"SYSTEM_MESSAGE","created_at":f.time(60),"content":"<SYSTEM_MESSAGE> [Message] sender=conv/task-2174 content=Check release status"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(45),"content":"*(09:10 KST 정기 체크)* OK"}),
+        ];
+        let st = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 45));
+        assert!(!st.is_live);
+        assert!(!st.turn_completed, "Recurring cron turn must not fire session-done alert");
+
+        // Contrast: real user turn with background command completion DOES mark turn_completed=true
+        let real_rows = [
+            json!({"type":"USER_INPUT","created_at":f.time(300),"content":"Run the scan"}),
+            json!({"type":"GENERIC","created_at":f.time(280),"content":"Tool is running as a background task with task id: conv/task-2114"}),
+            json!({"type":"SYSTEM_MESSAGE","created_at":f.time(60),"content":"Task id \"conv/task-2114\" finished with result: Command exited with code 0."}),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(45),"content":"Scan complete!"}),
+        ];
+        let real = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &real_rows, 45));
+        assert!(!real.is_live);
+        assert!(real.turn_completed, "User-initiated task finishing via SYSTEM_MESSAGE must mark turn_completed=true");
+    }
+
+    #[test]
+    fn timed_out_tool_call_never_marks_turn_completed() {
+        let f = Fixture::new();
+        // Codex tool call aged past 240s without task_complete
+        let codex = f.write(
+            "codex.jsonl",
+            &[json!({"type":"response_item","timestamp":f.time(260),"payload":{"type":"function_call","name":"exec_command"}})],
+            260,
+        );
+        let st_codex = f.turn_state(ProviderKind::Codex, &codex);
+        assert!(!st_codex.is_live && !st_codex.turn_completed);
+
+        // Codex turn_aborted must never mark turn_completed
+        let aborted = f.write(
+            "codex_aborted.jsonl",
+            &[json!({"type":"event_msg","timestamp":f.time(20),"payload":{"type":"turn_aborted"}})],
+            20,
+        );
+        let st_aborted = f.turn_state(ProviderKind::Codex, &aborted);
+        assert!(!st_aborted.is_live && !st_aborted.turn_completed);
+
+        // Claude tool_use aged past 240s without end_turn
+        let claude = f.write(
+            "claude.jsonl",
+            &[json!({"type":"assistant","timestamp":f.time(260),"message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash"}]}})],
+            260,
+        );
+        let st_claude = f.turn_state(ProviderKind::Claude, &claude);
+        assert!(!st_claude.is_live && !st_claude.turn_completed);
+
+        // Antigravity tool_calls aged past 240s without text-only PLANNER_RESPONSE
+        let agy = f.write(
+            PARENT,
+            &[json!({"type":"PLANNER_RESPONSE","created_at":f.time(260),"tool_calls":[{"name":"run_command"}]})],
+            260,
+        );
+        let st_agy = f.turn_state(ProviderKind::Antigravity, &agy);
+        assert!(!st_agy.is_live && !st_agy.turn_completed);
     }
 
     #[test]
