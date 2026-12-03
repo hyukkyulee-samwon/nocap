@@ -2459,8 +2459,9 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                 .or_insert_with(|| (s.clone(), 1, 0, None));
         }
 
-        // Detect interactive sessions that worked >= 30s (2+ active ticks) and then stayed visibly
-        // non-active for 45s (3 ticks). Never notify if displaced from the list or reclassified as worker!
+        // Detect interactive sessions that worked >= 60s (4+ active ticks) and then reached an
+        // explicitly verified `turn_completed == true` state for 60s (4 ticks). Never notify on
+        // timeouts, aborts, recurring crons, pending subagents/tasks, or worker reclassification!
         let now = Utc::now();
         let mut remove_keys: Vec<String> = Vec::new();
 
@@ -2476,17 +2477,25 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                     remove_keys.push(k.clone());
                 }
                 Some(present) => {
-                    // Visibly present and genuinely non-active
+                    // Visibly present and currently non-active
                     *summary = present.clone();
                     *missing_since = None;
                     *misses = misses.saturating_add(1);
-                    if *misses >= 3 {
+                    if !present.turn_completed {
+                        // Stopped being live due to a stale timeout, error/abort, recurring cron
+                        // wakeup, or unclosed background work -> NEVER fire a false "✅ 작업 완료"!
+                        if *misses >= 4 {
+                            remove_keys.push(k.clone());
+                        }
+                        continue;
+                    }
+                    if *misses >= 4 {
                         remove_keys.push(k.clone());
                         let same_turn_already_sent = last_notified.get(k).is_some_and(|(sent_at, sent_upd)| {
-                            *sent_upd == summary.updated_at || (now - *sent_at).num_seconds() < 300
+                            *sent_upd == summary.updated_at || (now - *sent_at).num_seconds() < 600
                         });
                         let already_queued = pending_batch.iter().any(|(pk, _)| pk == k);
-                        if *active_ticks >= 2 && !same_turn_already_sent && !already_queued {
+                        if *active_ticks >= 4 && !same_turn_already_sent && !already_queued {
                             if pending_batch.is_empty() {
                                 pending_deadline = Some(
                                     std::time::Instant::now() + std::time::Duration::from_secs(30),
