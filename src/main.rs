@@ -44,6 +44,7 @@ struct AppState {
     updater: Arc<updater::UpdateManager>,
     account_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     codex_switch_lock: tokio::sync::Mutex<()>,
+    auto_start_pass_lock: tokio::sync::Mutex<()>,
     auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
     telegram_last_error: RwLock<Option<String>>,
@@ -221,6 +222,7 @@ async fn main() {
         updater: Arc::new(updater::UpdateManager::new()),
         account_locks: tokio::sync::Mutex::new(HashMap::new()),
         codex_switch_lock: tokio::sync::Mutex::new(()),
+        auto_start_pass_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
         last_codex_failover: tokio::sync::Mutex::new(None),
         telegram_last_error: RwLock::new(None),
@@ -300,29 +302,92 @@ async fn main() {
         });
     }
 
-    // Background local reset-timer watcher (runs every 15s using cached resets_at — ZERO API calls!)
-    // Fires depleted waiting countdowns (60m/30m/15m/5m/1m/done) and unused-quota evaporation warnings,
-    // and triggers a single refresh right after a depleted window finishes resetting.
+    // Background local reset-timer & instant 5h auto-start watcher (runs every 15s locally — ZERO API calls while ticking!)
+    // Immediately refreshes any window whose `resets_at` just passed (even if remaining > 5%!) and auto-starts idle 5h clocks.
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut expired_sync_not_before: HashMap<String, DateTime<Utc>> = HashMap::new();
             loop {
                 ticker.tick().await;
+                let now = Utc::now();
+                if expired_sync_not_before.len() > 128 {
+                    expired_sync_not_before.retain(|_, nb| (*nb - now).num_minutes() > -60);
+                }
+
                 let persisted = st.store.snapshot().await;
                 let upcoming = st.news.read().await.upcoming_resets.clone();
-                let to_refresh = st
+                let mut to_refresh = st
                     .notifier
                     .evaluate_reset_timers(&persisted.accounts, &upcoming, &persisted.notifications)
                     .await;
-                if !to_refresh.is_empty() {
+
+                // Refresh ANY enabled account whose cached window `resets_at` has passed (not only rem <= 5%!),
+                // so resetting 5h / 7d windows flip immediately instead of waiting up to 30m for sync_interval_mins.
+                for acc in &persisted.accounts {
+                    if !acc.enabled {
+                        continue;
+                    }
+                    for win in &acc.windows {
+                        if let Some(reset_at) = win.resets_at {
+                            if reset_at <= now {
+                                let exp_key = format!("{}:{}:{}", acc.id, win.id, reset_at.timestamp());
+                                let ready_to_sync = expired_sync_not_before
+                                    .get(&exp_key)
+                                    .is_none_or(|&nb| now >= nb);
+                                if ready_to_sync {
+                                    expired_sync_not_before
+                                        .insert(exp_key, now + chrono::Duration::seconds(45));
+                                    if !to_refresh.contains(&acc.id) {
+                                        to_refresh.push(acc.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Also check if any account already has an unstarted idle 5h window ready to kick off right now
+                let mut has_ready_idle_5h = false;
+                if persisted.auto_start_5h.enabled {
+                    let cooldowns = st.auto_start_last.lock().await;
+                    for acc in &persisted.accounts {
+                        if !acc.enabled {
+                            continue;
+                        }
+                        let provider_on = match acc.provider {
+                            ProviderKind::Claude => persisted.auto_start_5h.claude,
+                            ProviderKind::Antigravity => persisted.auto_start_5h.antigravity,
+                            ProviderKind::Codex => persisted.auto_start_5h.codex,
+                        };
+                        if !provider_on {
+                            continue;
+                        }
+                        for (win_id, _) in providers::find_idle_5h_windows(acc, now) {
+                            let ck = format!("{}:{}", acc.id, win_id);
+                            if cooldowns.get(&ck).is_none_or(|&nb| now >= nb) {
+                                has_ready_idle_5h = true;
+                                break;
+                            }
+                        }
+                        if has_ready_idle_5h {
+                            break;
+                        }
+                    }
+                }
+
+                if !to_refresh.is_empty() || has_ready_idle_5h {
                     let st_ref = Arc::clone(&st);
                     tokio::spawn(async move {
-                        // Brief grace delay so upstream servers flip 0% -> 100% before refreshing
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        for acc_id in to_refresh {
-                            let _ = sync_account_serialized(&st_ref, &acc_id).await;
+                        if !to_refresh.is_empty() {
+                            // Brief grace delay so upstream servers flip resets_at cleanly before refreshing
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            for acc_id in to_refresh {
+                                let _ = sync_account_serialized(&st_ref, &acc_id).await;
+                            }
+                            evaluate_notifications_now(&st_ref).await;
                         }
                         run_auto_start_5h_pass(&st_ref).await;
                     });
@@ -756,6 +821,8 @@ async fn post_refresh_all(
     *state.news.write().await = latest_news;
     *state.service_status.write().await = latest_status;
     evaluate_notifications_now(&state).await;
+    run_codex_auto_failover(&state).await;
+    run_auto_start_5h_pass(&state).await;
     Json(build_dashboard_full(&state, lang).await)
 }
 
@@ -1115,6 +1182,7 @@ async fn post_refresh_one(
     if sync_account_serialized(&state, &id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    run_auto_start_5h_pass(&state).await;
     Json(build_dashboard_full(&state, lang).await).into_response()
 }
 
@@ -2063,9 +2131,10 @@ async fn post_use_banked_reset(
 
     match redeem_res {
         Ok(outcome) => {
-            // Immediately refresh account quotas & remaining credits after redeeming
+            // Immediately refresh account quotas & remaining credits after redeeming, and re-arm 5h timer
             providers::sync_account(&state.http, &mut target).await;
             let _ = state.store.upsert_account(target).await;
+            run_auto_start_5h_pass(&state).await;
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
                 "ok": true,
@@ -2107,6 +2176,7 @@ fn accounts_match(existing: &AccountRecord, candidate: &AccountRecord) -> bool {
 }
 
 async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
+    let _pass_guard = state.auto_start_pass_lock.lock().await;
     let persisted = state.store.snapshot().await;
     let cfg = &persisted.auto_start_5h;
     if !cfg.enabled {
@@ -2136,12 +2206,13 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
             let cooldown_key = format!("{}:{}", acc.id, win_id);
             {
                 let mut guard = state.auto_start_last.lock().await;
-                if let Some(last) = guard.get(&cooldown_key) {
-                    if (now - *last).num_minutes() < 270 {
+                if let Some(&not_before) = guard.get(&cooldown_key) {
+                    if now < not_before {
                         continue;
                     }
                 }
-                guard.insert(cooldown_key.clone(), now);
+                // Short 3-minute retry guard (never blocks Claude's hour-truncated 241..269m windows or Banked Resets!)
+                guard.insert(cooldown_key.clone(), now + chrono::Duration::seconds(180));
             }
 
             tracing::info!(
@@ -2156,6 +2227,38 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     if let Some(synced) = sync_account_serialized(state, &acc.id).await {
                         acc = synced;
+                    }
+                    // Absorb 2-3s upstream eventual-consistency lag if resets_at hasn't populated on first poll
+                    let clock_started = acc
+                        .windows
+                        .iter()
+                        .find(|w| w.id == win_id)
+                        .and_then(|w| w.resets_at)
+                        .is_some_and(|r| r > Utc::now());
+                    if !clock_started {
+                        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                        if let Some(synced) = sync_account_serialized(state, &acc.id).await {
+                            acc = synced;
+                        }
+                    }
+
+                    let final_started = acc
+                        .windows
+                        .iter()
+                        .find(|w| w.id == win_id)
+                        .and_then(|w| w.resets_at)
+                        .is_some_and(|r| r > Utc::now());
+                    {
+                        let mut guard = state.auto_start_last.lock().await;
+                        let backoff = if final_started {
+                            // `w.resets_at > now` already marks the window non-idle until exact expiry;
+                            // keep only a 60s guard so early Banked/Global resets can immediately re-arm!
+                            chrono::Duration::seconds(60)
+                        } else {
+                            // Upstream accepted ping without exposing a 5h resets_at timestamp -> wait 15m
+                            chrono::Duration::minutes(15)
+                        };
+                        guard.insert(cooldown_key.clone(), Utc::now() + backoff);
                     }
 
                     if persisted.notifications.enabled {
@@ -2179,7 +2282,7 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
                 Err(err) => {
                     tracing::warn!("5h auto-start failed for {} ({}): {}", acc.label, win_label, err);
                     let mut guard = state.auto_start_last.lock().await;
-                    guard.insert(cooldown_key, now - chrono::Duration::minutes(240));
+                    guard.insert(cooldown_key, Utc::now() + chrono::Duration::seconds(120));
                 }
             }
         }
