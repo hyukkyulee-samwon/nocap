@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 import SwiftUI
 import UserNotifications
 import WebKit
@@ -61,14 +62,22 @@ struct TRRec: Decodable, Identifiable {
     let banked_count: Int
 }
 
+struct TRBillingInfo: Decodable {
+    let renewal_day: Int?
+    let next_renewal_date: String?
+    let renewal_source: String?
+}
+
 struct TRAccount: Decodable, Identifiable {
     let id: String
     let provider: String
     let label: String
+    let email: String?
     let enabled: Bool
     let is_active_local: Bool?
     let has_credentials: Bool?
     let earliest_banked_expiry_hours: Double?
+    let billing: TRBillingInfo?
     let token_estimate: TRTokenEstimate
     let windows: [TRWindow]
     let banked_resets: [TRBanked]
@@ -867,16 +876,341 @@ struct MenuBarPopoverView: View {
 
 // MARK: - WKWebView Window Delegate
 
+final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    let accountId: String
+    let email: String?
+    let interactive: Bool
+    var onFinished: (([String: Any]?) -> Void)?
+
+    private var window: NSWindow?
+    private var statusLabel: NSTextField?
+    private var webView: WKWebView?
+    private var pollTimer: Timer?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var isCompleted = false
+    private var inFlightParse = false
+    private var notFoundChecks = 0
+    private var triedGoogleOneFallback = false
+
+    init(accountId: String, email: String?, interactive: Bool) {
+        self.accountId = accountId
+        self.email = email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.interactive = interactive
+        super.init()
+    }
+
+    private static func dataStoreUUID(for key: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data("nocap-google-billing:\(key.lowercased())".utf8)))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    func start() {
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let storeKey = (email?.isEmpty == false ? email! : accountId)
+        if #available(macOS 14.0, *) {
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.dataStoreUUID(for: storeKey))
+        }
+
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 540, height: 640), configuration: config)
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        self.webView = wv
+
+        if interactive {
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 684))
+            let banner = NSView(frame: NSRect(x: 0, y: 640, width: 540, height: 44))
+            banner.wantsLayer = true
+            banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            banner.autoresizingMask = [.width, .minYMargin]
+
+            let label = NSTextField(labelWithString: bannerInitialText())
+            label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            label.textColor = NSColor.labelColor
+            label.lineBreakMode = .byTruncatingTail
+            label.frame = NSRect(x: 14, y: 12, width: 512, height: 20)
+            label.autoresizingMask = [.width]
+            banner.addSubview(label)
+            self.statusLabel = label
+
+            wv.frame = NSRect(x: 0, y: 0, width: 540, height: 640)
+            wv.autoresizingMask = [.width, .height]
+            container.addSubview(wv)
+            container.addSubview(banner)
+
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 540, height: 684),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.minSize = NSSize(width: 440, height: 520)
+            let emailSuffix = (email?.isEmpty == false) ? " — \(email!)" : ""
+            win.title = "Google 구독 결제일 자동 인식\(emailSuffix)"
+            win.center()
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            win.contentView = container
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            self.window = win
+        } else {
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.finish(result: nil)
+            }
+            self.timeoutWorkItem = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: timeout)
+        }
+
+        let targetPlay = "https://play.google.com/store/account/subscriptions?hl=en"
+        let initialURLString: String
+        if interactive, let em = email, !em.isEmpty,
+           let encEmail = em.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let encCont = targetPlay.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            initialURLString = "https://accounts.google.com/AccountChooser?Email=\(encEmail)&continue=\(encCont)"
+        } else {
+            initialURLString = targetPlay
+        }
+        if let url = URL(string: initialURLString) {
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
+        }
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.3, repeats: true) { [weak self] _ in
+            self?.inspectCurrentPageIfReady()
+        }
+    }
+
+    private func bannerInitialText() -> String {
+        if let em = email, !em.isEmpty {
+            return "🔐 \(em) 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+        }
+        return "🔐 Google 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if !isCompleted {
+            finish(result: nil)
+        }
+    }
+
+    func cancel() {
+        finish(result: nil)
+    }
+
+    private func finish(result: [String: Any]?) {
+        guard !isCompleted else { return }
+        isCompleted = true
+        pollTimer?.invalidate()
+        pollTimer = nil
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView?.uiDelegate = nil
+        let win = window
+        window = nil
+        webView = nil
+        if let win = win {
+            win.delegate = nil
+            win.orderOut(nil)
+            win.close()
+        }
+        let cb = onFinished
+        onFinished = nil
+        cb?(result)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let host = url.host?.lowercased() ?? ""
+        if !interactive && host.contains("accounts.google.com") {
+            // Silent background sync must never hang on login screen when unauthenticated
+            decisionHandler(.cancel)
+            DispatchQueue.main.async { [weak self] in
+                self?.finish(result: nil)
+            }
+            return
+        }
+        if scheme == "https" || url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let host = webView.url?.host?.lowercased() ?? ""
+        if host.contains("accounts.google.com") {
+            statusLabel?.stringValue = bannerInitialText()
+        } else if host.contains("play.google.com") || host.contains("one.google.com") {
+            statusLabel?.stringValue = "🔎 Google 정기 결제 내역에서 결제일을 읽는 중..."
+            inspectCurrentPageIfReady()
+        }
+    }
+
+    private func inspectCurrentPageIfReady() {
+        guard !isCompleted, !inFlightParse, let wv = webView else { return }
+        let host = wv.url?.host?.lowercased() ?? ""
+        guard host == "play.google.com" || host == "one.google.com" else { return }
+
+        let script = """
+        (() => {
+          const emailEl = document.querySelector('button[aria-label*="@"], a[aria-label*="@"]');
+          const emailLabel = emailEl ? (emailEl.getAttribute('aria-label') || '') : '';
+          const rows = Array.from(document.querySelectorAll("tr, [role='row'], [role='dialog'], [role='listitem']"))
+            .map(el => (el.innerText || '').trim())
+            .filter(Boolean)
+            .slice(0, 40);
+          const bodyText = document.body ? (document.body.innerText || '').slice(0, 12000) : '';
+          return {
+            ready: document.readyState || '',
+            hasSignInLink: Boolean(document.querySelector('a[href*="ServiceLogin"], a[href*="accounts.google.com/v3/signin"]')) && !emailLabel,
+            emailLabel,
+            rows,
+            bodyText
+          };
+        })()
+        """
+        inFlightParse = true
+        wv.evaluateJavaScript(script) { [weak self] value, _ in
+            guard let self = self, !self.isCompleted else { return }
+            guard let dict = value as? [String: Any] else {
+                self.inFlightParse = false
+                return
+            }
+            let hasSignIn = (dict["hasSignInLink"] as? Bool) ?? false
+            if hasSignIn {
+                self.inFlightParse = false
+                if !self.interactive {
+                    self.finish(result: nil)
+                } else if let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fplay.google.com%2Fstore%2Faccount%2Fsubscriptions%3Fhl%3Den") {
+                    wv.load(URLRequest(url: signInURL))
+                }
+                return
+            }
+
+            let ready = (dict["ready"] as? String) ?? ""
+            let emailLabel = (dict["emailLabel"] as? String) ?? ""
+            let rows = (dict["rows"] as? [String]) ?? []
+            let bodyText = (dict["bodyText"] as? String) ?? ""
+            self.submitExtractedBilling(ready: ready, emailLabel: emailLabel, rows: rows, bodyText: bodyText)
+        }
+    }
+
+    private func submitExtractedBilling(ready: String, emailLabel: String, rows: [String], bodyText: String) {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        guard let encodedId = accountId.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "http://127.0.0.1:4747/api/accounts/\(encodedId)/google-billing-parse") else {
+            inFlightParse = false
+            return
+        }
+        let payload: [String: Any] = [
+            "rows": rows,
+            "body_text": bodyText,
+            "detected_email": emailLabel,
+            "force_override_manual": interactive
+        ]
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            DispatchQueue.main.async {
+                guard let self = self, !self.isCompleted else { return }
+                self.inFlightParse = false
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let status = obj["status"] as? String else {
+                    return
+                }
+
+                if status == "matched" {
+                    let iso = (obj["next_renewal_date"] as? String) ?? ""
+                    self.statusLabel?.stringValue = "✅ 결제일 자동 연동 완료! (\(iso))"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (self.interactive ? 0.35 : 0.0)) {
+                        self.finish(result: obj)
+                    }
+                } else if status == "email_mismatch" {
+                    let expected = (obj["expected_email"] as? String) ?? ""
+                    let detected = (obj["detected_email"] as? String) ?? ""
+                    if !self.interactive {
+                        self.finish(result: nil)
+                    } else {
+                        self.statusLabel?.stringValue = "⚠️ 현재 \(detected) 로그인됨 — 우측 상단에서 \(expected) 계정을 선택해 주세요"
+                    }
+                } else if ready == "complete" {
+                    self.notFoundChecks += 1
+                    if !self.triedGoogleOneFallback && self.notFoundChecks >= 3 {
+                        self.triedGoogleOneFallback = true
+                        self.notFoundChecks = 0
+                        if let fallbackURL = URL(string: "https://one.google.com/settings?hl=en") {
+                            self.webView?.load(URLRequest(url: fallbackURL))
+                        }
+                    } else if self.triedGoogleOneFallback && self.notFoundChecks >= 4 {
+                        if !self.interactive {
+                            self.finish(result: nil)
+                        } else {
+                            self.statusLabel?.stringValue = "ℹ️ 이 계정에서 활성 Google AI / Google One 정기 결제를 찾지 못했습니다"
+                        }
+                    }
+                }
+            }
+        }.resume()
+    }
+}
+
 final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var retryCount = 0
     private var healAttempts = 0
     var onSyncRequested: (() -> Void)?
+    var onGoogleBillingRequested: ((String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "nocapSync" {
             DispatchQueue.main.async { [weak self] in
                 self?.onSyncRequested?()
+            }
+        } else if message.name == "nocapGoogleBilling" {
+            guard let body = message.body as? [String: Any],
+                  let accountId = body["accountId"] as? String,
+                  !accountId.isEmpty else { return }
+            let email = body["email"] as? String
+            let interactive = (body["interactive"] as? Bool) ?? true
+            DispatchQueue.main.async { [weak self] in
+                self?.onGoogleBillingRequested?(accountId, email, interactive)
             }
         }
     }
@@ -1071,6 +1405,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var backendProcess: Process?
     private var lastBackendRestart = Date.distantPast
     private var notificationTimer: Timer?
+    private var activeGoogleBillingSyncs: [String: GoogleBillingSyncController] = [:]
+    private var lastSilentGoogleBillingSync: [String: Date] = [:]
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -1112,6 +1448,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         notificationTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.drainPendingNotifications()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            self?.maybeRunSilentGoogleBillingSync()
+        }
+        Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
+            self?.maybeRunSilentGoogleBillingSync()
+        }
+    }
+
+    private func startGoogleBillingSync(accountId: String, email: String?, interactive: Bool) {
+        if let existing = activeGoogleBillingSyncs[accountId] {
+            if !interactive {
+                return
+            }
+            existing.cancel()
+            activeGoogleBillingSyncs.removeValue(forKey: accountId)
+        }
+
+        let controller = GoogleBillingSyncController(accountId: accountId, email: email, interactive: interactive)
+        activeGoogleBillingSyncs[accountId] = controller
+        controller.onFinished = { [weak self] matched in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.activeGoogleBillingSyncs.removeValue(forKey: accountId)
+                var payload: [String: Any] = matched ?? ["status": "cancelled", "account_id": accountId]
+                if payload["account_id"] == nil {
+                    payload["account_id"] = accountId
+                }
+                if matched != nil {
+                    self.store.refresh(forceBackend: false)
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: payload),
+                   let jsonStr = String(data: data, encoding: .utf8) {
+                    let js = "typeof window.__nocapOnGoogleBillingSynced === 'function' && window.__nocapOnGoogleBillingSynced(\(jsonStr));"
+                    self.webView?.evaluateJavaScript(js, completionHandler: nil)
+                }
+            }
+        }
+        controller.start()
+    }
+
+    private func maybeRunSilentGoogleBillingSync() {
+        guard let dash = store.dashboard else { return }
+        let now = Date()
+        for acc in dash.accounts where acc.enabled && acc.provider == "antigravity" {
+            let src = acc.billing?.renewal_source ?? ""
+            if src == "manual" { continue }
+            if let last = lastSilentGoogleBillingSync[acc.id], now.timeIntervalSince(last) < 12 * 3600 {
+                continue
+            }
+            lastSilentGoogleBillingSync[acc.id] = now
+            startGoogleBillingSync(accountId: acc.id, email: acc.email, interactive: false)
         }
     }
 
@@ -1304,6 +1692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         notificationTimer = nil
         store.stopPolling()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapSync")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapGoogleBilling")
         backendQueue.sync {
             if let proc = backendProcess, proc.isRunning {
                 proc.terminate()
@@ -1451,10 +1840,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
 
         let config = WKWebViewConfiguration()
+        let bridgeScript = WKUserScript(
+            source: "window.__nocapNativeGoogleBilling = true;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        config.userContentController.addUserScript(bridgeScript)
         config.userContentController.add(webDelegate, name: "nocapSync")
+        config.userContentController.add(webDelegate, name: "nocapGoogleBilling")
         webDelegate.onSyncRequested = { [weak self] in
             self?.store.refresh(forceBackend: false)
             self?.drainPendingNotifications()
+        }
+        webDelegate.onGoogleBillingRequested = { [weak self] accountId, email, interactive in
+            self?.startGoogleBillingSync(accountId: accountId, email: email, interactive: interactive)
         }
         webDelegate.onBackendBroken = { [weak self] done in
             guard let self = self else { done(); return }

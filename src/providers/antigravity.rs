@@ -829,3 +829,373 @@ pub async fn start_5h_window(
 
     Err(last_err)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GooglePlayBillingMatch {
+    pub next_renewal_date: String,
+    pub renewal_day: u8,
+    pub auto_renew: bool,
+    pub plan_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GooglePlayBillingParseOutcome {
+    Matched(GooglePlayBillingMatch),
+    EmailMismatch {
+        expected_email: String,
+        detected_email: String,
+    },
+    NotFound,
+}
+
+fn extract_email_from_label(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';')
+    }) {
+        let trimmed = token.trim();
+        if let Some((local, domain)) = trimmed.split_once('@') {
+            if !local.is_empty() && domain.contains('.') && domain.len() >= 3 {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn month_from_english_prefix(word: &str) -> Option<u32> {
+    match word.to_ascii_lowercase().get(..3)? {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn extract_calendar_date_iso(text: &str) -> Option<(String, u8)> {
+    // 1. Numeric YYYY.MM.DD / YYYY-MM-DD / YYYY년 MM월 DD일
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i + 3 < n {
+        if chars[i] == '2'
+            && chars[i + 1] == '0'
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 3].is_ascii_digit()
+            && (i == 0 || !chars[i - 1].is_ascii_digit())
+        {
+            let year_str: String = chars[i..i + 4].iter().collect();
+            if let Ok(year) = year_str.parse::<i32>() {
+                let mut j = i + 4;
+                let mut sep1 = false;
+                while j < n && matches!(chars[j], '.' | '-' | '/' | '년' | ' ') {
+                    sep1 = true;
+                    j += 1;
+                }
+                if sep1 {
+                    let m_start = j;
+                    while j < n && chars[j].is_ascii_digit() && j - m_start < 2 {
+                        j += 1;
+                    }
+                    if j > m_start {
+                        let month_str: String = chars[m_start..j].iter().collect();
+                        let mut sep2 = false;
+                        while j < n && matches!(chars[j], '.' | '-' | '/' | '월' | ' ') {
+                            sep2 = true;
+                            j += 1;
+                        }
+                        if sep2 {
+                            let d_start = j;
+                            while j < n && chars[j].is_ascii_digit() && j - d_start < 2 {
+                                j += 1;
+                            }
+                            if j > d_start && (j == n || !chars[j].is_ascii_digit()) {
+                                let day_str: String = chars[d_start..j].iter().collect();
+                                if let (Ok(month), Ok(day)) =
+                                    (month_str.parse::<u32>(), day_str.parse::<u32>())
+                                {
+                                    if let Some(nd) =
+                                        chrono::NaiveDate::from_ymd_opt(year, month, day)
+                                    {
+                                        return Some((
+                                            nd.format("%Y-%m-%d").to_string(),
+                                            day as u8,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. English Month-Day-Year ("Dec 30, 2026") or Day-Month-Year ("30 Dec 2026")
+    let tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '\t'))
+        .map(|t| t.trim_matches('.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for w in tokens.windows(3) {
+        if let (Some(month), Ok(day), Ok(year)) = (
+            month_from_english_prefix(w[0]),
+            w[1].parse::<u32>(),
+            w[2].parse::<i32>(),
+        ) {
+            if (2024..=2100).contains(&year) {
+                if let Some(nd) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
+                    return Some((nd.format("%Y-%m-%d").to_string(), day as u8));
+                }
+            }
+        }
+        if let (Ok(day), Some(month), Ok(year)) = (
+            w[0].parse::<u32>(),
+            month_from_english_prefix(w[1]),
+            w[2].parse::<i32>(),
+        ) {
+            if (2024..=2100).contains(&year) {
+                if let Some(nd) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
+                    return Some((nd.format("%Y-%m-%d").to_string(), day as u8));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn score_google_ai_subscription_block(block: &str) -> u32 {
+    let low = block.to_ascii_lowercase();
+    if low.contains("google ai ultra")
+        || low.contains("google ai pro")
+        || low.contains("ai ultra")
+        || low.contains("ai pro")
+        || low.contains("gemini advanced")
+        || low.contains("g1.ai.")
+    {
+        100
+    } else if low.contains("google one") || low.contains("subscriptions.red") {
+        50
+    } else {
+        0
+    }
+}
+
+fn infer_auto_renew_from_block(block: &str) -> bool {
+    let low = block.to_ascii_lowercase();
+    if low.contains("next payment")
+        || low.contains("next billing")
+        || low.contains("renews")
+        || block.contains("다음 결제")
+        || block.contains("결제 예정")
+        || block.contains("자동 갱신")
+    {
+        return true;
+    }
+    if low.contains("expires")
+        || low.contains("canceled")
+        || low.contains("cancelled")
+        || low.contains("ends on")
+        || block.contains("만료")
+        || block.contains("취소됨")
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_plan_title(block: &str) -> Option<String> {
+    for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let low = line.to_ascii_lowercase();
+        if low.contains("google ai ultra")
+            || low.contains("google ai pro")
+            || low.contains("gemini advanced")
+        {
+            return Some(line.to_owned());
+        }
+    }
+    for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.eq_ignore_ascii_case("google one") {
+            return Some(line.to_owned());
+        }
+    }
+    None
+}
+
+pub fn parse_google_play_billing(
+    expected_email: Option<&str>,
+    detected_email_raw: Option<&str>,
+    rows: &[String],
+    body_text: Option<&str>,
+) -> GooglePlayBillingParseOutcome {
+    if let (Some(exp), Some(det_raw)) = (
+        expected_email.map(str::trim).filter(|s| !s.is_empty()),
+        detected_email_raw.and_then(extract_email_from_label),
+    ) {
+        if !exp.eq_ignore_ascii_case(&det_raw) {
+            return GooglePlayBillingParseOutcome::EmailMismatch {
+                expected_email: exp.to_ascii_lowercase(),
+                detected_email: det_raw,
+            };
+        }
+    }
+
+    let mut best: Option<(u32, GooglePlayBillingMatch)> = None;
+    for row in rows {
+        let score = score_google_ai_subscription_block(row);
+        if score == 0 {
+            continue;
+        }
+        // Prefer parsing the specific line mentioning payment/renewal/expiry first
+        let payment_line = row.lines().find(|line| {
+            let low = line.to_ascii_lowercase();
+            low.contains("next payment")
+                || low.contains("next billing")
+                || low.contains("renews")
+                || low.contains("expires")
+                || low.contains("ends on")
+                || line.contains("다음 결제")
+                || line.contains("결제 예정")
+                || line.contains("만료")
+        });
+        let parsed_date = payment_line
+            .and_then(extract_calendar_date_iso)
+            .or_else(|| extract_calendar_date_iso(row));
+        if let Some((iso, day)) = parsed_date {
+            let candidate = GooglePlayBillingMatch {
+                next_renewal_date: iso,
+                renewal_day: day,
+                auto_renew: infer_auto_renew_from_block(payment_line.unwrap_or(row)),
+                plan_title: extract_plan_title(row),
+            };
+            if best.as_ref().map_or(true, |(b_score, _)| score > *b_score) {
+                best = Some((score, candidate));
+            }
+        }
+    }
+
+    if let Some((_, matched)) = best {
+        return GooglePlayBillingParseOutcome::Matched(matched);
+    }
+
+    // Fallback for Google One settings / compact views where subscription card isn't a <tr>
+    if let Some(body) = body_text {
+        let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        for idx in 0..lines.len() {
+            let start = idx.saturating_sub(2);
+            let end = (idx + 4).min(lines.len());
+            let window = lines[start..end].join("\n");
+            let score = score_google_ai_subscription_block(&window);
+            if score == 0 {
+                continue;
+            }
+            let line = lines[idx];
+            let low = line.to_ascii_lowercase();
+            let has_billing_cue = low.contains("next payment")
+                || low.contains("next billing")
+                || low.contains("renews")
+                || low.contains("expires")
+                || line.contains("다음 결제")
+                || line.contains("갱신")
+                || line.contains("만료");
+            if has_billing_cue {
+                if let Some((iso, day)) = extract_calendar_date_iso(line) {
+                    return GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                        next_renewal_date: iso,
+                        renewal_day: day,
+                        auto_renew: infer_auto_renew_from_block(line),
+                        plan_title: extract_plan_title(&window),
+                    });
+                }
+            }
+        }
+    }
+
+    GooglePlayBillingParseOutcome::NotFound
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_play_store_english_and_korean_ai_ultra_rows() {
+        let en_rows = vec![
+            "YouTube Premium\nNext payment: ₩14,900 on Dec 12, 2026\nManage".to_owned(),
+            "Google One\nGoogle AI Ultra (30 TB)\n\t\nNext payment: ₩300,000 on Dec 30, 2026\n\t\nManage".to_owned(),
+        ];
+        assert_eq!(
+            parse_google_play_billing(
+                Some("ai@baeksaneng.co.kr"),
+                Some("Google Account: 에이아이 (ai@baeksaneng.co.kr)"),
+                &en_rows,
+                None,
+            ),
+            GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                next_renewal_date: "2026-12-30".into(),
+                renewal_day: 30,
+                auto_renew: true,
+                plan_title: Some("Google AI Ultra (30 TB)".into()),
+            })
+        );
+
+        let ko_dialog = vec![
+            "Google One\nGoogle AI Ultra (30 TB)\n다음 결제: 2026. 12. 30.에 ₩300,000 결제 예정\n청구 예정 요금\n시작일: 2026. 12. 30.\n₩300,000/개월\n정기 결제 취소\n닫기".to_owned(),
+        ];
+        assert_eq!(
+            parse_google_play_billing(
+                Some("ai@baeksaneng.co.kr"),
+                Some("Google 계정: 에이아이(ai@baeksaneng.co.kr)"),
+                &ko_dialog,
+                None,
+            ),
+            GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                next_renewal_date: "2026-12-30".into(),
+                renewal_day: 30,
+                auto_renew: true,
+                plan_title: Some("Google AI Ultra (30 TB)".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn detects_canceled_subscription_and_email_mismatch() {
+        let canceled = vec![
+            "Google One\nGoogle AI Pro (2 TB)\nCanceled\nExpires: Jan 5, 2027\nResubscribe".to_owned(),
+        ];
+        assert_eq!(
+            parse_google_play_billing(None, None, &canceled, None),
+            GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                next_renewal_date: "2027-01-05".into(),
+                renewal_day: 5,
+                auto_renew: false,
+                plan_title: Some("Google AI Pro (2 TB)".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_google_play_billing(
+                Some("ai@baeksaneng.co.kr"),
+                Some("Google Account: Personal (hyukkyulee@gmail.com)"),
+                &canceled,
+                None,
+            ),
+            GooglePlayBillingParseOutcome::EmailMismatch {
+                expected_email: "ai@baeksaneng.co.kr".into(),
+                detected_email: "hyukkyulee@gmail.com".into(),
+            }
+        );
+    }
+}

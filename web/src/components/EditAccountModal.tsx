@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import { TASK_OPTIONS, type Lang } from '../i18n';
 import type { BankedResetCredit, InstalledBrowser, PublicAccount } from '../types';
@@ -79,6 +79,52 @@ function EditAccountInner({
   );
   const [currency, setCurrency] = useState(account.billing.currency || 'USD');
   const [autoRenew, setAutoRenew] = useState(account.billing.auto_renew ?? true);
+  const [renewalSource, setRenewalSource] = useState(account.billing.renewal_source ?? null);
+  const [syncingGoogleBilling, setSyncingGoogleBilling] = useState(false);
+  const hasNativeGooglePopup = Boolean(
+    typeof window !== 'undefined' &&
+      (window.__nocapNativeGoogleBilling || window.webkit?.messageHandlers?.nocapGoogleBilling),
+  );
+
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as {
+        status?: string;
+        account_id?: string;
+        next_renewal_date?: string;
+        renewal_day?: number;
+        auto_renew?: boolean;
+      } | undefined;
+      if (!detail || detail.account_id !== account.id) return;
+      setSyncingGoogleBilling(false);
+      if (detail.status === 'matched') {
+        if (detail.renewal_day) setRenewalDay(String(detail.renewal_day));
+        if (detail.next_renewal_date) setNextRenewalDate(detail.next_renewal_date);
+        if (typeof detail.auto_renew === 'boolean') setAutoRenew(detail.auto_renew);
+        setRenewalSource('play_store');
+        onSaved();
+      }
+    };
+    window.addEventListener('nocap-google-billing-synced', handler);
+    return () => window.removeEventListener('nocap-google-billing-synced', handler);
+  }, [account.id, onSaved]);
+
+  const handleOpenGoogleBillingPopup = () => {
+    if (window.webkit?.messageHandlers?.nocapGoogleBilling) {
+      setSyncingGoogleBilling(true);
+      window.webkit.messageHandlers.nocapGoogleBilling.postMessage({
+        accountId: account.id,
+        email: account.email ?? null,
+        interactive: true,
+      });
+    } else {
+      window.open(
+        'https://play.google.com/store/account/subscriptions?docId=subs:com.google.android.apps.subscriptions.red:g1.ai.pro',
+        '_blank',
+        'noopener,noreferrer',
+      );
+    }
+  };
 
   const apiResets = account.banked_resets.filter((b) => b.source !== 'manual');
   const [manualResets, setManualResets] = useState<BankedResetCredit[]>(
@@ -476,14 +522,14 @@ function EditAccountInner({
               </div>
             )}
 
-            {/* Renewal date (separate from Plan Auto-Tracking; Codex & Claude auto-sync, Antigravity manual) */}
+            {/* Renewal date (separate from Plan Auto-Tracking; Codex, Claude & Google Play auto-sync) */}
             <div className="space-y-2.5 border-t pt-3.5" style={{ borderColor: 'var(--border)' }}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <h4 className="text-xs font-semibold">
                     {ko ? '재결제일 · 구독 갱신' : 'Billing Renewal Date'}
                   </h4>
-                  {account.billing.renewal_source === 'api' && (
+                  {renewalSource === 'api' && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                       style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
@@ -491,7 +537,7 @@ function EditAccountInner({
                       {ko ? 'API 자동 동기화' : 'API synced'}
                     </span>
                   )}
-                  {account.billing.renewal_source === 'api_anchor' && (
+                  {renewalSource === 'api_anchor' && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                       style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
@@ -499,7 +545,15 @@ function EditAccountInner({
                       {ko ? '구독 시작일 자동 추정' : 'Auto-inferred'}
                     </span>
                   )}
-                  {account.billing.renewal_source === 'manual' && (
+                  {renewalSource === 'play_store' && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                    >
+                      {ko ? 'Google Play 자동 동기화' : 'Google Play synced'}
+                    </span>
+                  )}
+                  {renewalSource === 'manual' && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                       style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
@@ -507,16 +561,42 @@ function EditAccountInner({
                       {ko ? '수동 지정' : 'Manual'}
                     </span>
                   )}
-                  {!account.billing.renewal_source && (
+                  {!renewalSource && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                       style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-muted)' }}
                     >
-                      {ko ? '수동 입력' : 'Manual input'}
+                      {ko ? '미연동' : 'Not synced'}
                     </span>
                   )}
                 </div>
-                {account.billing.renewal_source === 'manual' &&
+                {account.provider === 'antigravity' && (
+                  <button
+                    type="button"
+                    disabled={syncingGoogleBilling}
+                    onClick={handleOpenGoogleBillingPopup}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${syncingGoogleBilling ? 'animate-spin' : ''}`} />
+                    {syncingGoogleBilling
+                      ? ko
+                        ? '팝업에서 확인 중...'
+                        : 'Checking popup...'
+                      : hasNativeGooglePopup
+                        ? ko
+                          ? 'Google 구독 팝업으로 자동 인식'
+                          : 'Auto-detect via Google popup'
+                        : ko
+                          ? 'Google Play 정기 결제 열기 ↗'
+                          : 'Open Google Play ↗'}
+                  </button>
+                )}
+                {renewalSource === 'manual' &&
                   (account.provider === 'codex' || account.provider === 'claude') && (
                     <button
                       type="button"
@@ -541,23 +621,13 @@ function EditAccountInner({
                     ? ko
                       ? 'Claude 구독 시작일(Stripe 결제 앵커)로 매월 결제일을 자동 추정합니다. 실제 결제일이 다르면 직접 수정하세요.'
                       : 'Monthly billing day is inferred from your Claude subscription start date. Edit below if your billing day differs.'
-                    : ko
-                      ? 'Google One 결제일은 API에서 제공되지 않습니다. Google One 설정에서 결제일을 확인해 한 번만 입력해 두세요.'
-                      : 'Google One does not expose billing dates over API. Enter your monthly renewal day once below.'}
-                {account.provider === 'antigravity' && (
-                  <>
-                    {' '}
-                    <a
-                      href="https://one.google.com/settings"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="underline hover:opacity-80"
-                      style={{ color: 'var(--ink-secondary)' }}
-                    >
-                      {ko ? 'Google One 결제일 확인 ↗' : 'Check Google One ↗'}
-                    </a>
-                  </>
-                )}
+                    : hasNativeGooglePopup
+                      ? ko
+                        ? '우측 버튼으로 Google 정기 결제 팝업에서 1회 로그인하면 다음 결제일을 자동으로 읽어 오고, 이후 백그라운드에서 계속 갱신합니다.'
+                        : 'Sign in once via the Google subscription popup to auto-read your next billing date and keep it updated silently in the background.'
+                      : ko
+                        ? 'nocap.app에서는 팝업 로그인으로 자동 인식하며, 웹 브라우저에서는 Google Play 정기 결제 페이지에서 확인해 입력할 수 있습니다.'
+                        : 'Use the nocap.app popup to auto-detect, or check Google Play Subscriptions and enter below.'}
               </p>
 
               <div className="grid grid-cols-2 gap-2.5">

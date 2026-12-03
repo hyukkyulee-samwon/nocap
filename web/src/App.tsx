@@ -17,11 +17,27 @@ import { SetupGuideModal, type SettingsTab } from './components/SetupGuideModal'
 
 declare global {
   interface Window {
+    __nocapNativeGoogleBilling?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions') => void;
+    __nocapOnGoogleBillingSynced?: (payload: {
+      status?: string;
+      account_id?: string;
+      next_renewal_date?: string;
+      renewal_day?: number;
+      auto_renew?: boolean;
+      plan_title?: string | null;
+    }) => void;
     webkit?: {
       messageHandlers?: {
         nocapSync?: { postMessage: (msg: string) => void };
+        nocapGoogleBilling?: {
+          postMessage: (msg: {
+            accountId: string;
+            email?: string | null;
+            interactive?: boolean;
+          }) => void;
+        };
       };
     };
   }
@@ -236,6 +252,12 @@ export default function App() {
     window.__nocapOpenView = (v: 'quotas' | 'sessions') => {
       setView(v);
     };
+    window.__nocapOnGoogleBillingSynced = (payload) => {
+      window.dispatchEvent(new CustomEvent('nocap-google-billing-synced', { detail: payload }));
+      if (payload?.status === 'matched') {
+        loadDashboard();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -246,9 +268,10 @@ export default function App() {
     return () => {
       delete window.__nocapOpenSettings;
       delete window.__nocapOpenView;
+      delete window.__nocapOnGoogleBillingSynced;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [openSettings]);
+  }, [openSettings, loadDashboard]);
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
