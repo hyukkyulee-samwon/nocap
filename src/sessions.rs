@@ -1218,6 +1218,10 @@ struct ClaudeDesktopMeta {
 /// Fast read-only index of Claude Desktop's `claude-code-sessions/*/*/local_*.json`
 /// mapping `cliSessionId` -> (`local_<id>`, official clean title, archive state), cached for 10s.
 fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
+    load_claude_desktop_index_inner(false)
+}
+
+fn load_claude_desktop_index_inner(force_refresh: bool) -> HashMap<String, ClaudeDesktopMeta> {
     static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, ClaudeDesktopMeta>)>> =
         OnceLock::new();
     let lock = CACHE.get_or_init(|| {
@@ -1226,9 +1230,11 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
             HashMap::new(),
         ))
     });
-    if let Ok(g) = lock.lock() {
-        if g.0.elapsed() < std::time::Duration::from_secs(10) && !g.1.is_empty() {
-            return g.1.clone();
+    if !force_refresh {
+        if let Ok(g) = lock.lock() {
+            if g.0.elapsed() < std::time::Duration::from_secs(10) && !g.1.is_empty() {
+                return g.1.clone();
+            }
         }
     }
 
@@ -2169,6 +2175,75 @@ fn resolve_native_app_candidates(provider: ProviderKind, app_override: Option<&s
     }
 }
 
+fn extract_codex_thread_uuid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(u) = uuid::Uuid::parse_str(trimmed) {
+        return Some(u.to_string());
+    }
+    // Handle `rollout-YYYY-MM-DDTHH-MM-SS-<36-char-UUID>` filenames when session_meta was truncated
+    if trimmed.len() > 37 {
+        let tail = &trimmed[trimmed.len() - 36..];
+        if trimmed.as_bytes().get(trimmed.len() - 37) == Some(&b'-') {
+            if let Ok(u) = uuid::Uuid::parse_str(tail) {
+                return Some(u.to_string());
+            }
+        }
+    }
+    if is_valid_session_id(trimmed) && !trimmed.starts_with("rollout-") {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+fn find_live_claude_host_session_id(cli_session_id: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let dir = home.join(".claude/sessions");
+    let entries = fs::read_dir(&dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if obj.get("sessionId").and_then(Value::as_str) == Some(cli_session_id) {
+            if let Some(host_id) = obj
+                .get("hostSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("local_") && is_valid_session_id(s))
+            {
+                return Some(host_id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_claude_desktop_local_id(cli_session_id: &str) -> Option<String> {
+    if cli_session_id.starts_with("local_") && is_valid_session_id(cli_session_id) {
+        return Some(cli_session_id.to_owned());
+    }
+    if let Some(meta) = load_claude_desktop_index_inner(false).get(cli_session_id) {
+        if !meta.is_archived {
+            return Some(meta.desktop_session_id.clone());
+        }
+    }
+    if let Some(host_id) = find_live_claude_host_session_id(cli_session_id) {
+        return Some(host_id);
+    }
+    if let Some(meta) = load_claude_desktop_index_inner(true).get(cli_session_id) {
+        if !meta.is_archived {
+            return Some(meta.desktop_session_id.clone());
+        }
+    }
+    None
+}
+
 fn build_session_deep_link(
     provider: ProviderKind,
     resume_id: Option<&str>,
@@ -2177,18 +2252,20 @@ fn build_session_deep_link(
     let rid = resume_id.map(str::trim).filter(|s| is_valid_session_id(s))?;
 
     match provider {
-        ProviderKind::Codex => Some((format!("codex://threads/{rid}"), "Codex".into())),
+        ProviderKind::Codex => {
+            let thread_id = extract_codex_thread_uuid(rid)?;
+            Some((format!("codex://threads/{thread_id}"), "Codex".into()))
+        }
         ProviderKind::Claude => {
-            // Verified empirically against Claude.app main.log:
-            // - Non-archived Claude Desktop session -> `claude://code/continue?session=local_<id>` focuses it directly
-            // - Archived or pure CLI session -> `claude://resume?session=<cli_uuid>` imports/unarchives & focuses it directly
-            if let Some(meta) = load_claude_desktop_index().get(rid) {
-                if !meta.is_archived {
-                    let mut url = url::Url::parse("claude://code/continue").ok()?;
-                    url.query_pairs_mut()
-                        .append_pair("session", &meta.desktop_session_id);
-                    return Some((url.to_string(), "Claude".into()));
-                }
+            // Verified against Claude.app (`app.asar` `claudeURLHandler`):
+            // - Non-archived Claude Desktop session -> `claude://code/continue?session=local_<id>&source=desktop_action`
+            // - Archived or pure CLI session -> `claude://resume?session=<cli_uuid>&cwd=<dir>`
+            if let Some(desktop_id) = resolve_claude_desktop_local_id(rid) {
+                let mut url = url::Url::parse("claude://code/continue").ok()?;
+                url.query_pairs_mut()
+                    .append_pair("session", &desktop_id)
+                    .append_pair("source", "desktop_action");
+                return Some((url.to_string(), "Claude".into()));
             }
             let mut url = url::Url::parse("claude://resume").ok()?;
             {
@@ -2202,6 +2279,31 @@ fn build_session_deep_link(
         }
         ProviderKind::Antigravity => None,
     }
+}
+
+/// Precomputes `(bundle_id, deep_link_url)` for macOS notifications so `nocap.app` can jump
+/// directly to the target AI conversation from the active GUI process via `NSWorkspace` with
+/// zero daemon focus-stealing issues.
+pub fn resolve_notification_launch_info(
+    provider: ProviderKind,
+    session_id: &str,
+    resume_id: Option<&str>,
+    cwd: Option<&str>,
+) -> (String, Option<String>) {
+    let effective_rid = resume_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let sid = session_id.trim();
+            (!sid.is_empty()).then_some(sid)
+        });
+    let bundle_id = match provider {
+        ProviderKind::Codex => "com.openai.codex",
+        ProviderKind::Claude => "com.anthropic.claudefordesktop",
+        ProviderKind::Antigravity => "com.google.antigravity",
+    };
+    let deep_url = build_session_deep_link(provider, effective_rid, cwd).map(|(u, _)| u);
+    (bundle_id.to_owned(), deep_url)
 }
 
 pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp, String> {
@@ -2239,6 +2341,11 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             };
             let mut opened = false;
             if let Some(bid) = bundle_id {
+                if deep_url.starts_with("claude://resume") {
+                    // `claude://resume` requires Claude's main window to be open on screen first
+                    let _ = Command::new("/usr/bin/open").args(["-b", bid]).status().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+                }
                 opened = Command::new("/usr/bin/open")
                     .args(["-b", bid, &deep_url])
                     .status()
@@ -3430,5 +3537,41 @@ mod tests {
             false
         ));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn notification_launch_info_extracts_codex_uuid_and_bundle_ids() {
+        let (bid, url) = resolve_notification_launch_info(
+            ProviderKind::Codex,
+            "rollout-2026-12-03T14-05-22-01a23a4a-fb82-7fe2-98e5-f561d7d92748",
+            None,
+            Some("/tmp/wt"),
+        );
+        assert_eq!(bid, "com.openai.codex");
+        assert_eq!(
+            url.as_deref(),
+            Some("codex://threads/01a23a4a-fb82-7fe2-98e5-f561d7d92748")
+        );
+
+        let (ag_bid, ag_url) = resolve_notification_launch_info(
+            ProviderKind::Antigravity,
+            "92ca2577-3c24-4226-aea8-338a2d4836a8",
+            Some("92ca2577-3c24-4226-aea8-338a2d4836a8"),
+            None,
+        );
+        assert_eq!(ag_bid, "com.google.antigravity");
+        assert_eq!(ag_url, None);
+
+        let (cl_bid, cl_url) = resolve_notification_launch_info(
+            ProviderKind::Claude,
+            "local_b38a32db-0fa4-48a9-af86-3a77e2a4e7a8",
+            Some("local_b38a32db-0fa4-48a9-af86-3a77e2a4e7a8"),
+            None,
+        );
+        assert_eq!(cl_bid, "com.anthropic.claudefordesktop");
+        assert_eq!(
+            cl_url.as_deref(),
+            Some("claude://code/continue?session=local_b38a32db-0fa4-48a9-af86-3a77e2a4e7a8&source=desktop_action")
+        );
     }
 }

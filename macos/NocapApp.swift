@@ -10,6 +10,8 @@ struct TRNotificationSessionTarget: Decodable {
     let session_id: String
     let resume_id: String?
     let cwd: String?
+    let bundle_id: String?
+    let deep_link_url: String?
 }
 
 struct TRPendingNotification: Decodable {
@@ -1407,6 +1409,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var notificationTimer: Timer?
     private var activeGoogleBillingSyncs: [String: GoogleBillingSyncController] = [:]
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
+    private var suppressReopenUntil = Date.distantPast
+    private var pendingReopenWorkItem: DispatchWorkItem?
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -1547,17 +1551,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                   !items.isEmpty else { return }
 
             let center = UNUserNotificationCenter.current()
-            let isSessionAction: (String) -> Bool = { $0 == "open_sessions" || $0 == "open_session_chat" }
-            let sessionAlerts = items.filter { isSessionAction($0.action) }
-            let latestSessionID = sessionAlerts.last?.id
-            for item in items where !isSessionAction(item.action) || item.id == latestSessionID {
+            // Preserve per-session `open_session_chat` actions so clicking any "✅ 작업 완료" banner
+            // always jumps directly to that conversation in Codex / Claude / Antigravity!
+            let openSessionsOnly = items.filter { $0.action == "open_sessions" }
+            let latestOpenSessionsID = openSessionsOnly.last?.id
+            for item in items where item.action != "open_sessions" || item.id == latestOpenSessionsID {
                 let content = UNMutableNotificationContent()
-                let grouped = isSessionAction(item.action) && sessionAlerts.count > 1
-                let effectiveAction = grouped ? "open_sessions" : item.action
-                content.title = grouped ? "✅ 에이전트 작업 완료" : item.title
-                content.body = grouped
-                    ? "대기 중이던 세션 완료 알림 \(sessionAlerts.count)건을 모았습니다 — 클릭해서 Sessions 탭에서 확인하세요."
-                    : item.body
+                let effectiveAction = item.action
+                content.title = item.title
+                content.body = item.body
                 content.sound = .default
                 var userInfo: [AnyHashable: Any] = ["action": effectiveAction]
                 if effectiveAction == "open_session_chat", let target = item.session_target {
@@ -1568,6 +1570,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                     }
                     if let cwd = target.cwd, !cwd.isEmpty {
                         userInfo["cwd"] = cwd
+                    }
+                    if let bid = target.bundle_id, !bid.isEmpty {
+                        userInfo["bundle_id"] = bid
+                    }
+                    if let dl = target.deep_link_url, !dl.isEmpty {
+                        userInfo["deep_link_url"] = dl
                     }
                     content.categoryIdentifier = "NOCAP_SESSION"
                 } else if effectiveAction == "open_update" {
@@ -1600,26 +1608,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let userInfo = response.notification.request.content.userInfo
         let action = userInfo["action"] as? String ?? "open_dashboard"
         let actionId = response.actionIdentifier
+        let isDirectChatJump = (action == "open_session_chat" && actionId != "OPEN_IN_NOCAP")
+        if isDirectChatJump {
+            // Block AppKit's automatic kAEReopenApplication / window raise from popping open nocap!
+            suppressReopenUntil = Date().addingTimeInterval(4.0)
+            pendingReopenWorkItem?.cancel()
+            pendingReopenWorkItem = nil
+        }
+
         DispatchQueue.main.async { [weak self] in
-            if actionId == "OPEN_UPDATE" || action == "open_update" {
-                self?.openSettingsInWindow(tab: "general", checkUpdate: true)
-            } else if action == "open_session_chat" && actionId != "OPEN_IN_NOCAP" {
-                self?.openSessionChatInNativeApp(userInfo: userInfo)
+            guard let self = self else {
+                completionHandler()
+                return
+            }
+            if isDirectChatJump {
+                self.pendingReopenWorkItem?.cancel()
+                self.pendingReopenWorkItem = nil
+                if let win = self.mainWindow, win.isVisible {
+                    win.orderBack(nil)
+                }
+                self.openSessionChatInNativeApp(userInfo: userInfo, completion: completionHandler)
+            } else if actionId == "OPEN_UPDATE" || action == "open_update" {
+                self.openSettingsInWindow(tab: "general", checkUpdate: true)
+                completionHandler()
             } else if action == "open_sessions" || actionId == "OPEN_IN_NOCAP" {
-                self?.openDashboardWindow()
-                self?.openSessionsWithRetry(attempt: 0)
+                self.openDashboardWindow()
+                self.openSessionsWithRetry(attempt: 0)
+                completionHandler()
             } else {
-                self?.openDashboardWindow()
+                self.openDashboardWindow()
+                completionHandler()
             }
         }
-        completionHandler()
     }
 
-    private func openSessionChatInNativeApp(userInfo: [AnyHashable: Any]) {
-        guard let provider = userInfo["provider"] as? String, !provider.isEmpty,
-              let url = URL(string: "http://127.0.0.1:4747/api/sessions/open") else {
-            openDashboardWindow()
-            openSessionsWithRetry(attempt: 0)
+    private static func extractCodexUUID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if UUID(uuidString: trimmed) != nil {
+            return trimmed.lowercased()
+        }
+        if trimmed.count > 37 {
+            let suffix = String(trimmed.suffix(36))
+            if UUID(uuidString: suffix) != nil {
+                return suffix.lowercased()
+            }
+        }
+        return nil
+    }
+
+    private func focusTargetBundleApp(_ bundleId: String) {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: app)
+                app.activate(options: [.activateAllWindows])
+            } else {
+                app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+        }
+        if mainWindow?.isVisible != true {
+            NSApp.hide(nil)
+        } else {
+            mainWindow?.orderBack(nil)
+        }
+    }
+
+    private func schedulePostLaunchFocus(_ bundleId: String) {
+        for delay in [0.15, 0.42] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.focusTargetBundleApp(bundleId)
+            }
+        }
+    }
+
+    private func openSessionChatInNativeApp(userInfo: [AnyHashable: Any], completion: @escaping () -> Void) {
+        let provider = (userInfo["provider"] as? String ?? "").lowercased()
+        guard !provider.isEmpty else {
+            completion()
+            return
+        }
+
+        let bundleId: String = (userInfo["bundle_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? {
+            switch provider {
+            case "codex": return "com.openai.codex"
+            case "claude": return "com.anthropic.claudefordesktop"
+            case "antigravity": return "com.google.antigravity"
+            default: return ""
+            }
+        }()
+
+        var deepLinkStr = (userInfo["deep_link_url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if deepLinkStr == nil && provider == "codex" {
+            let rid = (userInfo["resume_id"] as? String) ?? (userInfo["session_id"] as? String) ?? ""
+            if let uuid = Self.extractCodexUUID(rid) {
+                deepLinkStr = "codex://threads/\(uuid)"
+            }
+        }
+
+        // Fast & authoritative path: open directly from the active GUI app (`nocap.app`) via NSWorkspace
+        // so macOS Sonoma/Sequoia Cooperative Activation transfers window focus cleanly to the target chat!
+        if !bundleId.isEmpty, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            let wsConfig = NSWorkspace.OpenConfiguration()
+            wsConfig.activates = true
+
+            if let dl = deepLinkStr, let deepURL = URL(string: dl) {
+                if dl.hasPrefix("claude://resume") {
+                    // `claude://resume` requires Claude Desktop's main window on screen first
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: wsConfig) { [weak self] _, _ in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                            NSWorkspace.shared.open([deepURL], withApplicationAt: appURL, configuration: wsConfig) { _, _ in
+                                DispatchQueue.main.async {
+                                    self?.focusTargetBundleApp(bundleId)
+                                    self?.schedulePostLaunchFocus(bundleId)
+                                    completion()
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+
+                NSWorkspace.shared.open([deepURL], withApplicationAt: appURL, configuration: wsConfig) { [weak self] _, err in
+                    DispatchQueue.main.async {
+                        if err == nil {
+                            self?.focusTargetBundleApp(bundleId)
+                            self?.schedulePostLaunchFocus(bundleId)
+                            completion()
+                        } else {
+                            self?.fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
+                        }
+                    }
+                }
+                return
+            }
+
+            if provider == "antigravity" {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: wsConfig) { [weak self] _, err in
+                    DispatchQueue.main.async {
+                        if err == nil {
+                            self?.focusTargetBundleApp(bundleId)
+                            self?.schedulePostLaunchFocus(bundleId)
+                            completion()
+                        } else {
+                            self?.fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        // Fallback (e.g. older pre-existing Claude notification without precomputed deep_link_url)
+        fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
+    }
+
+    private func fallbackOpenViaBackend(
+        provider: String,
+        userInfo: [AnyHashable: Any],
+        bundleId: String,
+        completion: @escaping () -> Void
+    ) {
+        guard let url = URL(string: "http://127.0.0.1:4747/api/sessions/open") else {
+            completion()
             return
         }
         var payload: [String: Any] = [
@@ -1636,21 +1785,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             payload["cwd"] = cwd
         }
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            openDashboardWindow()
-            openSessionsWithRetry(attempt: 0)
+            completion()
             return
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
-            let ok = err == nil && (resp as? HTTPURLResponse)?.statusCode == 200
-            if !ok {
-                DispatchQueue.main.async {
-                    self?.openDashboardWindow()
-                    self?.openSessionsWithRetry(attempt: 0)
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                if !bundleId.isEmpty {
+                    self?.focusTargetBundleApp(bundleId)
+                    self?.schedulePostLaunchFocus(bundleId)
                 }
+                completion()
             }
         }.resume()
     }
@@ -1670,6 +1818,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     func applicationDidBecomeActive(_ notification: Notification) {
         syncAccessibilityStatus()
+        if Date() < suppressReopenUntil {
+            pendingReopenWorkItem?.cancel()
+            pendingReopenWorkItem = nil
+            if let win = mainWindow, win.isVisible {
+                win.orderBack(nil)
+            }
+        }
     }
 
     private func syncAccessibilityStatus() {
@@ -1683,8 +1838,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openDashboardWindow()
-        return true
+        if Date() < suppressReopenUntil {
+            return false
+        }
+        // Debounce 140ms so if macOS sent kAEReopenApplication right before UNUserNotificationCenter
+        // `didReceive` (which happens when clicking a notification banner while nocap has no open window),
+        // `didReceive` cancels this work item and nocap's dashboard NEVER pops open!
+        pendingReopenWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingReopenWorkItem = nil
+            if Date() >= self.suppressReopenUntil {
+                self.openDashboardWindow()
+            }
+        }
+        pendingReopenWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
