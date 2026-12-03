@@ -370,6 +370,8 @@ final class RadarStore: ObservableObject {
     private var timer: Timer?
     private var latestRequestID: UInt64 = 0
     private var inFlightRegularRefresh = false
+    private var inFlightForceRefresh = false
+    private var pendingRegularRefresh = false
 
     func startPolling() {
         timer?.invalidate()
@@ -466,24 +468,34 @@ final class RadarStore: ObservableObject {
     }
 
     func refresh(forceBackend: Bool) {
-        if !forceBackend && inFlightRegularRefresh {
-            return
-        }
         if !forceBackend {
+            if inFlightForceRefresh {
+                return
+            }
+            if inFlightRegularRefresh {
+                pendingRegularRefresh = true
+                return
+            }
             inFlightRegularRefresh = true
+        } else {
+            inFlightForceRefresh = true
         }
         latestRequestID &+= 1
         let requestID = latestRequestID
         loading = true
         let endpoint = forceBackend ? "http://127.0.0.1:4747/api/refresh" : "http://127.0.0.1:4747/api/dashboard"
         guard let url = URL(string: endpoint) else {
-            if !forceBackend { inFlightRegularRefresh = false }
+            if forceBackend {
+                inFlightForceRefresh = false
+            } else {
+                inFlightRegularRefresh = false
+            }
             loading = false
             return
         }
         var req = URLRequest(url: url)
         req.httpMethod = forceBackend ? "POST" : "GET"
-        req.timeoutInterval = 12
+        req.timeoutInterval = forceBackend ? 60 : 12
 
         URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
             // Decode off the main thread so 30s background polls never stall UI responsiveness
@@ -494,25 +506,38 @@ final class RadarStore: ObservableObject {
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if !forceBackend {
+                if forceBackend {
+                    self.inFlightForceRefresh = false
+                } else {
                     self.inFlightRegularRefresh = false
                 }
-                guard requestID == self.latestRequestID else { return }
-                self.loading = false
-                guard let decodedResult = decodedResult else { return }
-                switch decodedResult {
-                case .success(let decoded):
-                    self.dashboard = decoded
-                    self.errorText = nil
-                    self.onStatusChange?(formatMenuBarTitle(decoded))
-                case .failure(let error):
-                    if err != nil {
-                        self.errorText = error.localizedDescription
-                        self.onStatusChange?("--%")
-                        self.onConnectionLost?()
-                    } else {
-                        self.errorText = "Parse error"
+                let shouldFollowUp = self.pendingRegularRefresh && !self.inFlightForceRefresh
+                if shouldFollowUp {
+                    self.pendingRegularRefresh = false
+                }
+                if requestID == self.latestRequestID {
+                    self.loading = false
+                    if let decodedResult = decodedResult {
+                        switch decodedResult {
+                        case .success(let decoded):
+                            self.dashboard = decoded
+                            self.errorText = nil
+                            self.onStatusChange?(formatMenuBarTitle(decoded))
+                        case .failure(let error):
+                            if let nsErr = err as NSError? {
+                                self.errorText = error.localizedDescription
+                                if !forceBackend || nsErr.code != NSURLErrorTimedOut {
+                                    self.onStatusChange?("--%")
+                                    self.onConnectionLost?()
+                                }
+                            } else {
+                                self.errorText = "Parse error"
+                            }
+                        }
                     }
+                }
+                if shouldFollowUp {
+                    self.refresh(forceBackend: false)
                 }
             }
         }.resume()
@@ -1032,6 +1057,11 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         finish(result: nil)
     }
 
+    deinit {
+        pollTimer?.invalidate()
+        timeoutWorkItem?.cancel()
+    }
+
     private func finish(result: [String: Any]?) {
         guard !isCompleted else { return }
         isCompleted = true
@@ -1491,16 +1521,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             if !interactive {
                 return
             }
+            existing.onFinished = nil
             existing.cancel()
             activeGoogleBillingSyncs.removeValue(forKey: accountId)
         }
 
         let controller = GoogleBillingSyncController(accountId: accountId, email: email, interactive: interactive)
         activeGoogleBillingSyncs[accountId] = controller
-        controller.onFinished = { [weak self] matched in
+        controller.onFinished = { [weak self, weak controller] matched in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.activeGoogleBillingSyncs.removeValue(forKey: accountId)
+                if let controller = controller, self.activeGoogleBillingSyncs[accountId] === controller {
+                    self.activeGoogleBillingSyncs.removeValue(forKey: accountId)
+                }
                 var payload: [String: Any] = matched ?? ["status": "cancelled", "account_id": accountId]
                 if payload["account_id"] == nil {
                     payload["account_id"] = accountId
@@ -1642,7 +1675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let isDirectChatJump = (action == "open_session_chat" && actionId != "OPEN_IN_NOCAP")
         if isDirectChatJump {
             // Block AppKit's automatic kAEReopenApplication / window raise from popping open nocap!
-            suppressReopenUntil = Date().addingTimeInterval(4.0)
+            suppressReopenUntil = Date().addingTimeInterval(1.5)
             pendingReopenWorkItem?.cancel()
             pendingReopenWorkItem = nil
         }
@@ -2031,6 +2064,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func openDashboardWindow() {
+        suppressReopenUntil = .distantPast
+        pendingReopenWorkItem?.cancel()
+        pendingReopenWorkItem = nil
         if let win = mainWindow {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

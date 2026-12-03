@@ -1,14 +1,25 @@
 use crate::models::{
-    AccountRecord, AccountSource, AccountUsageLedger, AutoStart5hSettings, DailyQuotaDelta,
-    NotificationSettings, PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
+    AccountCredentials, AccountRecord, AccountSource, AccountUsageLedger, AutoStart5hSettings,
+    DailyQuotaDelta, NotificationSettings, PersistedStore, PromoEvent, ProviderKind,
+    TelegramSettings,
 };
 use chrono::{DateTime, Duration, Utc};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 use tokio::sync::RwLock;
 
 pub struct Store {
     path: PathBuf,
     data: RwLock<PersistedStore>,
+    load_failed: AtomicBool,
+    write_seq: AtomicU64,
+    persist_gate: Arc<StdMutex<u64>>,
 }
 
 impl Store {
@@ -48,7 +59,9 @@ impl Store {
                     }
                 },
                 Err(e) => {
-                    tracing::error!("Failed to read store.json: {e}");
+                    tracing::error!("Failed to read store.json: {e}; refusing unguarded overwrites");
+                    let bak = path.with_extension(format!("json.readerr.{}.bak", Utc::now().timestamp()));
+                    let _ = std::fs::copy(&path, &bak);
                     load_failed = true;
                     let mut def = PersistedStore::default();
                     def.ledger_version = 2;
@@ -86,6 +99,9 @@ impl Store {
         Self {
             path,
             data: RwLock::new(data),
+            load_failed: AtomicBool::new(load_failed),
+            write_seq: AtomicU64::new(0),
+            persist_gate: Arc::new(StdMutex::new(0)),
         }
     }
 
@@ -93,12 +109,35 @@ impl Store {
         &self.path
     }
 
-    async fn persist_locked(path: &PathBuf, data: &PersistedStore) -> Result<(), String> {
+    async fn persist_locked(&self, data: &PersistedStore) -> Result<(), String> {
+        if self.load_failed.load(Ordering::Acquire) {
+            // Back up existing store.json before allowing any write after a startup read/parse error
+            if self.path.exists() {
+                let bak = self
+                    .path
+                    .with_extension(format!("json.recovery.{}.bak", Utc::now().timestamp()));
+                if std::fs::copy(&self.path, &bak).is_err() {
+                    return Err("store.json 복구 백업 실패로 덮어쓰기를 중단했습니다".into());
+                }
+            }
+            self.load_failed.store(false, Ordering::Release);
+        }
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        let path_owned = path.clone();
-        tokio::task::spawn_blocking(move || write_raw_json_atomic_0600(&path_owned, &json))
-            .await
-            .map_err(|e| e.to_string())?
+        let path_owned = self.path.clone();
+        let gate = Arc::clone(&self.persist_gate);
+        tokio::task::spawn_blocking(move || {
+            let mut latest = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if seq < *latest {
+                // A newer snapshot already persisted while this task was queued/cancelled
+                return Ok(());
+            }
+            write_raw_json_atomic_0600(&path_owned, &json)?;
+            *latest = seq;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub async fn snapshot(&self) -> PersistedStore {
@@ -140,14 +179,23 @@ impl Store {
         } else {
             guard.accounts.push(account.clone());
         }
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(account)
     }
 
     /// Safely merges background/manual sync output into an existing account without overwriting
-    /// concurrent user edits (`label`, `billing`, `manual_banked_resets`, `task_tags`, `enabled`)
-    /// and without resurrecting an account deleted while sync was in flight.
+    /// concurrent user edits (`label`, `billing`, `manual_banked_resets`, `task_tags`, `enabled`),
+    /// without clobbering fresh out-of-band OAuth re-logins, and without resurrecting deleted accounts.
     pub async fn merge_sync_result(&self, synced: &AccountRecord) -> Result<Option<AccountRecord>, String> {
+        self.merge_sync_result_guarded(synced, None, false).await
+    }
+
+    pub async fn merge_sync_result_guarded(
+        &self,
+        synced: &AccountRecord,
+        pre_sync_creds: Option<&AccountCredentials>,
+        check_pre_creds: bool,
+    ) -> Result<Option<AccountRecord>, String> {
         let mut guard = self.data.write().await;
         let Some(idx) = guard.accounts.iter().position(|a| a.id == synced.id) else {
             return Ok(None);
@@ -166,7 +214,9 @@ impl Store {
             if synced.email.is_some() {
                 existing.email = synced.email.clone();
             }
-            if synced.credentials.is_some() {
+            if synced.credentials.is_some()
+                && (!check_pre_creds || existing.credentials.as_ref() == pre_sync_creds)
+            {
                 existing.credentials = synced.credentials.clone();
             }
             // Merge provider-synced billing renewal date & auto_renew unless user manually pinned it
@@ -195,14 +245,35 @@ impl Store {
             existing.clone()
         };
         record_account_usage_delta(&mut guard.usage_ledger, &merged, Utc::now());
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(Some(merged))
+    }
+
+    /// Persists rotated OAuth credentials even when a downstream provider call returns an `Err`
+    /// (e.g. `not_limited`), without overwriting fresh credentials if the user re-logged concurrently.
+    pub async fn persist_rotated_credentials(
+        &self,
+        id: &str,
+        pre_creds: Option<&AccountCredentials>,
+        post_creds: Option<&AccountCredentials>,
+    ) {
+        if post_creds.is_none() || post_creds == pre_creds {
+            return;
+        }
+        let mut guard = self.data.write().await;
+        let Some(existing) = guard.accounts.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        if existing.credentials.as_ref() == pre_creds {
+            existing.credentials = post_creds.cloned();
+            let _ = self.persist_locked(&guard).await;
+        }
     }
 
     pub async fn dedup_codex_now(&self) -> Result<bool, String> {
         let mut guard = self.data.write().await;
         if dedup_codex_accounts(&mut guard) {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.persist_locked(&guard).await?;
             Ok(true)
         } else {
             Ok(false)
@@ -221,7 +292,7 @@ impl Store {
             None
         };
         if updated.is_some() {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.persist_locked(&guard).await?;
         }
         Ok(updated)
     }
@@ -233,7 +304,7 @@ impl Store {
         let removed = guard.accounts.len() < before;
         if removed {
             guard.usage_ledger.remove(id);
-            Self::persist_locked(&self.path, &guard).await?;
+            self.persist_locked(&guard).await?;
         }
         Ok(removed)
     }
@@ -241,7 +312,7 @@ impl Store {
     pub async fn add_promo_event(&self, event: PromoEvent) -> Result<PromoEvent, String> {
         let mut guard = self.data.write().await;
         guard.promo_events.push(event.clone());
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(event)
     }
 
@@ -251,7 +322,7 @@ impl Store {
         guard.promo_events.retain(|e| e.id != id);
         let removed = guard.promo_events.len() < before;
         if removed {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.persist_locked(&guard).await?;
         }
         Ok(removed)
     }
@@ -262,7 +333,7 @@ impl Store {
     ) -> Result<NotificationSettings, String> {
         let mut guard = self.data.write().await;
         guard.notifications = settings.clone();
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(settings)
     }
 
@@ -274,14 +345,14 @@ impl Store {
         settings.active_end_hour = settings.active_end_hour.min(23);
         let mut guard = self.data.write().await;
         guard.auto_start_5h = settings.clone();
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(settings)
     }
 
     pub async fn set_auto_failover_codex(&self, enabled: bool) -> Result<bool, String> {
         let mut guard = self.data.write().await;
         guard.auto_failover_codex = enabled;
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(enabled)
     }
 
@@ -291,7 +362,7 @@ impl Store {
     ) -> Result<TelegramSettings, String> {
         let mut guard = self.data.write().await;
         guard.telegram = settings.clone();
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(settings)
     }
 
@@ -302,7 +373,7 @@ impl Store {
         };
         let mut guard = self.data.write().await;
         guard.menu_bar_mode = normalized.clone();
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(normalized)
     }
 
@@ -313,7 +384,7 @@ impl Store {
         };
         let mut guard = self.data.write().await;
         guard.sync_interval_mins = normalized;
-        Self::persist_locked(&self.path, &guard).await?;
+        self.persist_locked(&guard).await?;
         Ok(normalized)
     }
 }
