@@ -476,44 +476,128 @@ function EditAccountInner({
               </div>
             )}
 
-            {/* Renewal date (always editable regardless of Auto/Manual pricing) */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '매월 결제일 (1~31)' : 'Monthly Renewal Day (1–31)'}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={31}
-                  placeholder="15"
-                  value={renewalDay}
-                  onChange={(e) => setRenewalDay(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
+            {/* Renewal date (separate from Plan Auto-Tracking; Codex & Claude auto-sync, Antigravity manual) */}
+            <div className="space-y-2.5 border-t pt-3.5" style={{ borderColor: 'var(--border)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h4 className="text-xs font-semibold">
+                    {ko ? '재결제일 · 구독 갱신' : 'Billing Renewal Date'}
+                  </h4>
+                  {account.billing.renewal_source === 'api' && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                    >
+                      {ko ? 'API 자동 동기화' : 'API synced'}
+                    </span>
+                  )}
+                  {account.billing.renewal_source === 'api_anchor' && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                    >
+                      {ko ? '구독 시작일 자동 추정' : 'Auto-inferred'}
+                    </span>
+                  )}
+                  {account.billing.renewal_source === 'manual' && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
+                    >
+                      {ko ? '수동 지정' : 'Manual'}
+                    </span>
+                  )}
+                  {!account.billing.renewal_source && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-muted)' }}
+                    >
+                      {ko ? '수동 입력' : 'Manual input'}
+                    </span>
+                  )}
+                </div>
+                {account.billing.renewal_source === 'manual' &&
+                  (account.provider === 'codex' || account.provider === 'claude') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenewalDay('');
+                        setNextRenewalDate('');
+                      }}
+                      className="text-[10.5px] font-medium underline hover:opacity-80 cursor-pointer"
+                      style={{ color: 'var(--ink-secondary)' }}
+                    >
+                      {ko ? '비우고 자동 동기화로 되돌리기' : 'Reset to auto-sync'}
+                    </button>
+                  )}
               </div>
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '다음 결제일 지정 (선택)' : 'Next Renewal Date (optional)'}
-                </label>
-                <input
-                  type="date"
-                  value={nextRenewalDate}
-                  onChange={(e) => setNextRenewalDate(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
+
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                {account.provider === 'codex'
+                  ? ko
+                    ? 'OpenAI 구독 API에서 다음 결제일과 자동 갱신 여부를 자동 동기화합니다. 직접 입력하면 수동 값으로 고정됩니다.'
+                    : 'Auto-synced from OpenAI subscription API. Editing below pins a manual override.'
+                  : account.provider === 'claude'
+                    ? ko
+                      ? 'Claude 구독 시작일(Stripe 결제 앵커)로 매월 결제일을 자동 추정합니다. 실제 결제일이 다르면 직접 수정하세요.'
+                      : 'Monthly billing day is inferred from your Claude subscription start date. Edit below if your billing day differs.'
+                    : ko
+                      ? 'Google One 결제일은 API에서 제공되지 않습니다. Google One 설정에서 결제일을 확인해 한 번만 입력해 두세요.'
+                      : 'Google One does not expose billing dates over API. Enter your monthly renewal day once below.'}
+                {account.provider === 'antigravity' && (
+                  <>
+                    {' '}
+                    <a
+                      href="https://one.google.com/settings"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:opacity-80"
+                      style={{ color: 'var(--ink-secondary)' }}
+                    >
+                      {ko ? 'Google One 결제일 확인 ↗' : 'Check Google One ↗'}
+                    </a>
+                  </>
+                )}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {ko ? '매월 결제일 (1~31)' : 'Monthly Renewal Day (1–31)'}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    placeholder="15"
+                    value={renewalDay}
+                    onChange={(e) => setRenewalDay(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {ko ? '다음 결제일 지정 (선택)' : 'Next Renewal Date (optional)'}
+                  </label>
+                  <input
+                    type="date"
+                    value={nextRenewalDate}
+                    onChange={(e) => setNextRenewalDate(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </div>
               </div>
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                <input
+                  type="checkbox"
+                  checked={autoRenew}
+                  onChange={(e) => setAutoRenew(e.target.checked)}
+                />
+                {ko ? '구독 자동 갱신 중 (해지 예정이면 체크 해제)' : 'Subscription auto-renews (uncheck if cancelling)'}
+              </label>
             </div>
-            <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
-              <input
-                type="checkbox"
-                checked={autoRenew}
-                onChange={(e) => setAutoRenew(e.target.checked)}
-              />
-              {ko ? '자동 재결제 활성' : 'Auto-renew enabled'}
-            </label>
           </div>
 
           {/* Banked Resets */}

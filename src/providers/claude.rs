@@ -1,6 +1,6 @@
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use chrono::{Datelike, DateTime, Local, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -313,9 +313,36 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 creds.external_account_id = Some(org_uuid.to_owned());
             }
         }
+        apply_profile_billing(&profile, account);
     }
 
     Ok(())
+}
+
+/// Infers Claude's monthly Stripe billing anchor day and active status from `/api/oauth/profile`
+/// (`organization.subscription_created_at` & `subscription_status`). Never overwrites manual edits.
+fn apply_profile_billing(profile: &Value, account: &mut AccountRecord) {
+    if account.billing.renewal_source.as_deref() == Some("manual") {
+        return;
+    }
+    let Some(org) = profile.get("organization").and_then(Value::as_object) else {
+        return;
+    };
+    let status = org
+        .get("subscription_status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(created_str) = org.get("subscription_created_at").and_then(Value::as_str) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(created_str) {
+            let local_dt = dt.with_timezone(&Local);
+            account.billing.renewal_day = Some(local_dt.day() as u8);
+            account.billing.next_renewal_date = None;
+            account.billing.renewal_source = Some("api_anchor".into());
+            if let Some(ref st) = status {
+                account.billing.auto_renew = st == "active" || st == "trialing";
+            }
+        }
+    }
 }
 
 /// Redeem a Claude `cedar_ember` Banked Reset credit via Anthropic's reset_rate_limits endpoint.
@@ -832,5 +859,46 @@ mod tests {
         assert!(resets[0].label.contains("Bonus Reset"));
         assert!(resets[0].label.contains("#1"));
         assert!(resets[1].label.contains("#2"));
+    }
+
+    #[test]
+    fn applies_claude_profile_billing_anchor_and_respects_manual_override() {
+        let mut acc = AccountRecord {
+            id: "claude-test".into(),
+            provider: ProviderKind::Claude,
+            source: AccountSource::OAuth,
+            label: "test".into(),
+            email: None,
+            plan: None,
+            native_app_note: None,
+            preferred_browser: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: vec![],
+            windows: vec![],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: None,
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        };
+        let profile = json!({
+            "organization": {
+                "subscription_status": "active",
+                "subscription_created_at": "2024-08-15T11:05:31.220216Z"
+            }
+        });
+        apply_profile_billing(&profile, &mut acc);
+        assert_eq!(acc.billing.renewal_day, Some(15));
+        assert!(acc.billing.auto_renew);
+        assert_eq!(acc.billing.renewal_source.as_deref(), Some("api_anchor"));
+
+        // Manual edit must never be overwritten by sync
+        acc.billing.renewal_day = Some(22);
+        acc.billing.renewal_source = Some("manual".into());
+        apply_profile_billing(&profile, &mut acc);
+        assert_eq!(acc.billing.renewal_day, Some(22));
     }
 }
