@@ -138,6 +138,21 @@ impl Store {
             if synced.credentials.is_some() {
                 existing.credentials = synced.credentials.clone();
             }
+            // Merge provider-synced billing renewal date & auto_renew unless user manually pinned it
+            if existing.billing.renewal_source.as_deref() != Some("manual")
+                && matches!(
+                    synced.billing.renewal_source.as_deref(),
+                    Some("api" | "api_anchor")
+                )
+            {
+                existing.billing.renewal_day = synced.billing.renewal_day;
+                existing.billing.next_renewal_date = synced.billing.next_renewal_date.clone();
+                existing.billing.auto_renew = synced.billing.auto_renew;
+                existing.billing.renewal_source = synced.billing.renewal_source.clone();
+                if existing.billing.currency.is_none() && synced.billing.currency.is_some() {
+                    existing.billing.currency = synced.billing.currency.clone();
+                }
+            }
             // Upgrade auto-generated default placeholder labels to synced email/label if user never renamed it
             let is_default_label = matches!(
                 existing.label.as_str(),
