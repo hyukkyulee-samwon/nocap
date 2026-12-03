@@ -18,7 +18,7 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export function AddAccountModal({ open, browsers, lang, onClose, onSuccess }: Props) {
+export default function AddAccountModal({ open, browsers, lang, onClose, onSuccess }: Props) {
   const ko = lang === 'ko';
   const [tab, setTab] = useState<'oauth' | 'local' | 'manual'>('oauth');
   const [provider, setProvider] = useState<ProviderKind>('codex');

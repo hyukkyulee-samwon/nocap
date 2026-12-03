@@ -37,7 +37,7 @@ import type {
 } from '../types';
 import { formatUserFriendlyError } from '../utils';
 import { LogoMark } from './Logo';
-import { MarkdownContent } from './MarkdownContent';
+import { LazyMarkdownContent } from './LazyMarkdownContent';
 
 export type SettingsTab = 'general' | 'notifications' | 'setup';
 
@@ -71,7 +71,7 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-export function SetupGuideModal({
+export default function SetupGuideModal({
   open,
   initialTab = 'general',
   autoCheckUpdateSeq = 0,
@@ -121,7 +121,7 @@ export function SetupGuideModal({
   const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
   const [checkingServiceStatus, setCheckingServiceStatus] = useState(false);
   const serviceStatusInFlightRef = useRef(false);
-  const lastAutoCheckSeq = useRef<number>(autoCheckUpdateSeq);
+  const lastAutoCheckSeq = useRef(0);
 
   useEffect(() => {
     if (serviceStatus.length > 0) {
@@ -881,7 +881,7 @@ export function SetupGuideModal({
                       borderColor: 'var(--border)',
                     }}
                   >
-                    <MarkdownContent text={updateStatus.release_notes} compact />
+                    <LazyMarkdownContent text={updateStatus.release_notes} compact />
                   </div>
                 )}
 

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { BarChart3, ChevronDown, ChevronUp, Database, Download, Flame, Zap } from 'lucide-react';
 import { api } from '../api';
 import type { AccountEfficiencyRow, AnalyticsRange, ProviderSpendRow, UsageAnalytics } from '../types';
@@ -184,7 +184,7 @@ function ServiceCard({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
   );
 }
 
-export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang, privacy }: Props) {
+export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang, privacy }: Props) {
   const ko = lang === 'ko';
   const [expanded, setExpanded] = useState(true);
   const [selectedTab, setTab] = useState<Tab | null>(null);
@@ -585,4 +585,4 @@ export function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang,
       </div>
     </section>
   );
-}
+});

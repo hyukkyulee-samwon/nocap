@@ -94,11 +94,42 @@ impl Store {
     }
 
     async fn persist_locked(path: &PathBuf, data: &PersistedStore) -> Result<(), String> {
-        write_json_atomic_0600(path, data)
+        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+        let path_owned = path.clone();
+        tokio::task::spawn_blocking(move || write_raw_json_atomic_0600(&path_owned, &json))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     pub async fn snapshot(&self) -> PersistedStore {
         self.data.read().await.clone()
+    }
+
+    pub async fn telegram_settings(&self) -> TelegramSettings {
+        self.data.read().await.telegram.clone()
+    }
+
+    pub async fn notifications_enabled(&self) -> bool {
+        self.data.read().await.notifications.enabled
+    }
+
+    pub async fn session_done_enabled(&self) -> bool {
+        let g = self.data.read().await;
+        g.notifications.enabled && g.notifications.session_done
+    }
+
+    pub async fn account_by_id(&self, id: &str) -> Option<AccountRecord> {
+        let g = self.data.read().await;
+        g.accounts.iter().find(|a| a.id == id).cloned()
+    }
+
+    pub async fn enabled_account_ids(&self) -> Vec<String> {
+        let g = self.data.read().await;
+        g.accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.id.clone())
+            .collect()
     }
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
@@ -293,11 +324,15 @@ pub fn write_json_atomic_0600<T: serde::Serialize>(
     path: &std::path::Path,
     data: &T,
 ) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    write_raw_json_atomic_0600(path, &json)
+}
+
+fn write_raw_json_atomic_0600(path: &std::path::Path, json: &str) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     let unique_ext = format!(
         "json.{}.{}.tmp",
         std::process::id(),

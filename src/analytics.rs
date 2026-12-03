@@ -10,8 +10,8 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::Instant,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Instant, SystemTime},
 };
 
 const HISTORY_SCHEMA_VERSION: u32 = 3;
@@ -498,15 +498,16 @@ pub fn claude_speed_multiplier(
 fn estimate_cost_usd(
     provider: ProviderKind,
     model: &str,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
+    [input, output, cache_read, cache_write]: [u64; 4],
     speed_multiplier: f64,
     long_context_codex: bool,
 ) -> f64 {
     let (in_p, out_p, cr_p, cw_p) = model_pricing_per_million(provider, model);
-    let (in_lc, out_lc) = if long_context_codex { (2.0, 1.5) } else { (1.0, 1.0) };
+    let (in_lc, out_lc) = if long_context_codex {
+        (2.0, 1.5)
+    } else {
+        (1.0, 1.0)
+    };
     let base = (input as f64 * in_p * in_lc
         + output as f64 * out_p * out_lc
         + cache_read as f64 * cr_p * in_lc
@@ -520,10 +521,11 @@ fn clean_model_name(raw: &str) -> String {
     if s.is_empty() {
         return "unknown".into();
     }
-    if let Some((prefix, tail)) = s.rsplit_once('-') {
-        if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) {
-            return prefix.to_owned();
-        }
+    if let Some((prefix, tail)) = s.rsplit_once('-')
+        && tail.len() == 8
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        return prefix.to_owned();
     }
     s.to_owned()
 }
@@ -541,35 +543,68 @@ fn project_name_from_cwd(cwd: Option<&str>) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn collect_jsonl_files(
-    root: &Path,
-    max_depth: usize,
-    cutoff_secs: Option<u64>,
-    out: &mut Vec<(PathBuf, std::time::SystemTime)>,
-) {
-    if max_depth == 0 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+fn collect_jsonl_files(root: &Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp)>) {
+    if depth == 0 {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let now_sys = std::time::SystemTime::now();
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_jsonl_files(&p, max_depth - 1, cutoff_secs, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            if let Ok(meta) = fs::metadata(&p) {
-                if let Ok(mtime) = meta.modified() {
-                    if let Some(limit) = cutoff_secs {
-                        if let Ok(age) = now_sys.duration_since(mtime) {
-                            if age.as_secs() > limit {
-                                continue;
-                            }
-                        }
-                    }
-                    out.push((p, mtime));
-                }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+            collect_jsonl_files(&path, depth - 1, out);
+        } else if path.extension().is_some_and(|e| e == "jsonl")
+            && let Some(stamp) = fs::metadata(&path).ok().and_then(FileStamp::from_metadata)
+        {
+            out.push((path, stamp));
+        }
+    }
+}
+
+// The same buffer serves even exceptionally long tool-output lines. A failed read
+// retains the old scanner's partial result for this request only.
+struct TranscriptLines<R> {
+    reader: R,
+    buf: String,
+    failed: bool,
+}
+
+impl<R: BufRead> TranscriptLines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: String::new(),
+            failed: false,
+        }
+    }
+
+    fn next(&mut self) -> Option<&str> {
+        self.buf.clear();
+        match self.reader.read_line(&mut self.buf) {
+            Ok(0) => None,
+            Ok(_) => Some(&self.buf),
+            Err(_) => {
+                self.failed = true;
+                None
             }
         }
     }
@@ -588,6 +623,7 @@ fn project_archive_key(provider: ProviderKind, project: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct CodexTurnDelta {
+    timestamp: Option<DateTime<Utc>>,
     day_key: String,
     model: String,
     speed_tier: Option<&'static str>,
@@ -598,11 +634,28 @@ struct CodexTurnDelta {
 
 /// Parses a Codex rollout JSONL stream per-turn, tracking mid-session `model` and `service_tier`
 /// (`default` / `priority` / `ultrafast` / `flex`) switches as well as >272K long-context turns.
+#[cfg(test)]
 fn parse_codex_rollout_reader<R: BufRead>(
     reader: R,
     cutoff_utc: Option<DateTime<Utc>>,
     fallback_day: &str,
 ) -> (Option<String>, Option<String>, Vec<CodexTurnDelta>) {
+    let mut deltas = Vec::new();
+    let (cwd, day) = parse_codex_lines(
+        &mut TranscriptLines::new(reader),
+        cutoff_utc,
+        fallback_day,
+        |d| deltas.push(d),
+    );
+    (cwd, day, deltas)
+}
+
+fn parse_codex_lines<R: BufRead>(
+    lines: &mut TranscriptLines<R>,
+    cutoff_utc: Option<DateTime<Utc>>,
+    fallback_day: &str,
+    mut on_delta: impl FnMut(CodexTurnDelta),
+) -> (Option<String>, Option<String>) {
     let mut cwd: Option<String> = None;
     let mut session_day: Option<String> = None;
     let mut cur_model = "gpt-6-codex".to_owned();
@@ -611,9 +664,8 @@ fn parse_codex_rollout_reader<R: BufRead>(
     let mut prev_in: u64 = 0;
     let mut prev_cached: u64 = 0;
     let mut prev_out: u64 = 0;
-    let mut deltas = Vec::new();
 
-    for line in reader.lines().map_while(Result::ok) {
+    while let Some(line) = lines.next() {
         if !line.contains("\"token_count\"")
             && !line.contains("\"session_meta\"")
             && !line.contains("\"turn_context\"")
@@ -621,7 +673,7 @@ fn parse_codex_rollout_reader<R: BufRead>(
         {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
 
@@ -631,20 +683,20 @@ fn parse_codex_rollout_reader<R: BufRead>(
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&Utc));
 
-        if session_day.is_none() {
-            if let Some(ts) = event_ts {
-                session_day = Some(ts.format("%Y-%m-%d").to_string());
-            }
+        if session_day.is_none()
+            && let Some(ts) = event_ts
+        {
+            session_day = Some(ts.date_naive().to_string());
         }
 
         let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = v.get("payload").unwrap_or(&v);
         let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
 
-        if cwd.is_none() {
-            if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
-                cwd = Some(c.to_owned());
-            }
+        if cwd.is_none()
+            && let Some(c) = payload.get("cwd").and_then(Value::as_str)
+        {
+            cwd = Some(c.to_owned());
         }
 
         if top_type == "turn_context" {
@@ -675,7 +727,10 @@ fn parse_codex_rollout_reader<R: BufRead>(
                 .get("cached_input_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let outp = tot.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let outp = tot
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let tt = tot
                 .get("total_tokens")
                 .and_then(Value::as_u64)
@@ -693,10 +748,10 @@ fn parse_codex_rollout_reader<R: BufRead>(
             prev_cached = cached;
             prev_out = outp;
 
-            if let (Some(cut), Some(ts)) = (cutoff_utc, event_ts) {
-                if ts < cut {
-                    continue;
-                }
+            if let (Some(cut), Some(ts)) = (cutoff_utc, event_ts)
+                && ts < cut
+            {
+                continue;
             }
 
             let last_in = payload
@@ -710,10 +765,7 @@ fn parse_codex_rollout_reader<R: BufRead>(
                 estimate_cost_usd(
                     ProviderKind::Codex,
                     &cur_model,
-                    d_fresh,
-                    d_out,
-                    d_cached,
-                    0,
+                    [d_fresh, d_out, d_cached, 0],
                     tier_mult,
                     is_long_ctx,
                 )
@@ -726,7 +778,8 @@ fn parse_codex_rollout_reader<R: BufRead>(
                 .or_else(|| session_day.clone())
                 .unwrap_or_else(|| fallback_day.to_owned());
 
-            deltas.push(CodexTurnDelta {
+            on_delta(CodexTurnDelta {
+                timestamp: event_ts,
                 day_key,
                 model: cur_model.clone(),
                 speed_tier: tier_label,
@@ -737,441 +790,651 @@ fn parse_codex_rollout_reader<R: BufRead>(
         }
     }
 
-    (cwd, session_day, deltas)
+    (cwd, session_day)
 }
 
-/// Scans local Claude, Codex, and Antigravity logs into daily rollups.
-/// When `lookback_days` is `None`, scans full on-disk history for initial archive backfill.
-fn scan_local_logs_by_day(
-    now: DateTime<Utc>,
-    lookback_days: Option<i64>,
-) -> BTreeMap<String, DailyArchive> {
-    let mut days: BTreeMap<String, DailyArchive> = BTreeMap::new();
-    let cutoff_utc = lookback_days.map(|d| now - Duration::days(d));
-    let cutoff_secs = lookback_days.map(|d| ((d + 2) as u64) * 86_400);
-    let fallback_day = now.format("%Y-%m-%d").to_string();
+// Consecutive turns with the same day and attribution share one set of archive
+// keys. Keep the individual charges for an intraday cutoff and for adding costs
+// to a nonempty bucket in the original floating-point order.
+#[derive(PartialEq)]
+struct Attribution {
+    day: String,
+    model: String,
+    tier: Option<&'static str>,
+    fast: bool,
+    project: Option<String>,
+}
 
-    let Some(home) = dirs::home_dir() else {
-        return days;
-    };
+struct Charge {
+    timestamp: Option<DateTime<Utc>>,
+    tokens: u64,
+    usd: f64,
+    // Claude streaming revisions may refer to a message in another file.
+    message: Option<Arc<str>>,
+    output: u64,
+}
 
-    // 1. Scan Claude Code JSONL logs (~/.claude/projects/*/*.jsonl AND */subagents/*.jsonl)
-    let mut claude_files = Vec::new();
-    collect_jsonl_files(&home.join(".claude/projects"), 5, cutoff_secs, &mut claude_files);
-    claude_files.sort_by(|a, b| b.1.cmp(&a.1));
+struct DailyRun {
+    key: Attribution,
+    model_key: String,
+    project_key: Option<String>,
+    charges: Vec<Charge>,
+    tokens: u64,
+    usd: f64,
+    earliest: Option<DateTime<Utc>>,
+    latest: Option<DateTime<Utc>>,
+    undated: bool,
+    superseded: Vec<usize>,
+}
 
-    struct ClaudeTurn {
-        proj: String,
-        model: String,
-        speed_tier: Option<&'static str>,
-        is_fast_tier: bool,
-        day_key: String,
-        total: u64,
-        output: u64,
-        usd: f64,
-    }
-    let mut claude_turns_by_id: HashMap<String, ClaudeTurn> = HashMap::new();
-    let mut claude_turns_no_id: Vec<ClaudeTurn> = Vec::new();
-    let mut claude_sessions_by_day: HashMap<String, usize> = HashMap::new();
-    let mut claude_proj_sessions_by_day: HashMap<(String, String), usize> = HashMap::new();
-
-    for (path, _) in claude_files.iter().take(2000) {
-        let Ok(file) = File::open(path) else {
-            continue;
-        };
-        let is_subagent = path.components().any(|c| c.as_os_str() == "subagents");
-        let reader = BufReader::new(file);
-        let mut cwd: Option<String> = None;
-        let mut first_turn_day: Option<String> = None;
-
-        for line in reader.lines().map_while(Result::ok) {
-            if !line.contains("\"usage\"") && !line.contains("\"cwd\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if cwd.is_none() {
-                if let Some(c) = v.get("cwd").and_then(Value::as_str) {
-                    cwd = Some(c.to_owned());
-                }
-            }
-            let Some(ts_str) = v.get("timestamp").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) else {
-                continue;
-            };
-            let ts_utc = ts.with_timezone(&Utc);
-            if let Some(cut) = cutoff_utc {
-                if ts_utc < cut {
-                    continue;
-                }
-            }
-            let Some(msg) = v.get("message") else {
-                continue;
-            };
-            let raw_model = msg
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("claude-sonnet");
-            if raw_model.starts_with('<') {
-                // Skip `<synthetic>` placeholder entries
-                continue;
-            }
-            let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
-                continue;
-            };
-            let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cache_read = usage
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_write = usage
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let total = input + output + cache_read + cache_write;
-            if total == 0 {
-                continue;
-            }
-
-            let day_key = ts_utc.format("%Y-%m-%d").to_string();
-            if first_turn_day.is_none() {
-                first_turn_day = Some(day_key.clone());
-            }
-            let model = clean_model_name(raw_model);
-            let (speed_mult, speed_tier) = claude_speed_multiplier(
-                usage.get("speed").and_then(Value::as_str),
-                usage.get("service_tier").and_then(Value::as_str),
-                usage.get("inference_geo").and_then(Value::as_str),
-            );
-            let usd = estimate_cost_usd(
-                ProviderKind::Claude,
-                &model,
-                input,
-                output,
-                cache_read,
-                cache_write,
-                speed_mult,
-                false,
-            );
-            let proj = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Claude".into());
-            let turn = ClaudeTurn {
-                proj,
-                model,
-                speed_tier,
-                is_fast_tier: speed_mult >= 1.5,
-                day_key,
-                total,
-                output,
-                usd,
-            };
-            if let Some(mid) = msg.get("id").and_then(Value::as_str) {
-                let entry = claude_turns_by_id.get(mid);
-                if entry.is_none_or(|prev| turn.output > prev.output || turn.total > prev.total) {
-                    claude_turns_by_id.insert(mid.to_owned(), turn);
-                }
-            } else {
-                claude_turns_no_id.push(turn);
-            }
-        }
-
-        if let Some(day_key) = first_turn_day {
-            if !is_subagent {
-                *claude_sessions_by_day.entry(day_key.clone()).or_insert(0) += 1;
-                let proj = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Claude".into());
-                *claude_proj_sessions_by_day
-                    .entry((day_key, proj))
-                    .or_insert(0) += 1;
-            }
-        }
-    }
-
-    for turn in claude_turns_by_id
-        .into_values()
-        .chain(claude_turns_no_id.into_iter())
-    {
-        let day_entry = days.entry(turn.day_key).or_default();
-        let pe = day_entry.providers.entry(ProviderKind::Claude).or_default();
-        pe.local_tokens = pe.local_tokens.saturating_add(turn.total);
-        pe.local_api_usd += turn.usd;
-        if turn.is_fast_tier {
-            pe.fast_tokens = pe.fast_tokens.saturating_add(turn.total);
-            pe.fast_api_usd += turn.usd;
-        }
-
-        let mk = model_archive_key(ProviderKind::Claude, &turn.model, turn.speed_tier);
-        let me = day_entry.models.entry(mk).or_insert_with(|| DailyModelArchive {
-            provider: ProviderKind::Claude,
-            model: turn.model.clone(),
-            speed_tier: turn.speed_tier.map(str::to_owned),
+impl DailyRun {
+    fn new(provider: ProviderKind, key: Attribution) -> Self {
+        Self {
+            model_key: model_archive_key(provider, &key.model, key.tier),
+            project_key: key
+                .project
+                .as_ref()
+                .map(|p| project_archive_key(provider, p)),
+            key,
+            charges: Vec::new(),
             tokens: 0,
-            api_usd: 0.0,
+            usd: 0.0,
+            earliest: None,
+            latest: None,
+            undated: false,
+            superseded: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, charge: Charge) {
+        if let Some(t) = charge.timestamp {
+            self.earliest = Some(self.earliest.map_or(t, |prev| prev.min(t)));
+            self.latest = self.latest.max(Some(t));
+        } else {
+            self.undated = true;
+        }
+        self.tokens = self.tokens.saturating_add(charge.tokens);
+        self.usd += charge.usd;
+        self.charges.push(charge);
+    }
+
+    fn add_matching(
+        &self,
+        days: &mut BTreeMap<String, DailyArchive>,
+        day: &str,
+        provider: ProviderKind,
+        cutoff: Option<DateTime<Utc>>,
+    ) {
+        let whole = self.earliest.is_none_or(|t| Some(t) >= cutoff);
+        if whole && self.superseded.is_empty() {
+            self.add_charges(
+                days,
+                day,
+                provider,
+                self.charges.iter(),
+                Some((self.tokens, self.usd)),
+            );
+        } else {
+            let mut superseded = self.superseded.iter().copied().peekable();
+            let eligible = self.charges.iter().enumerate().filter_map(move |(i, c)| {
+                let hidden = superseded.next_if_eq(&i).is_some();
+                (!hidden && c.timestamp.is_none_or(|t| Some(t) >= cutoff)).then_some(c)
+            });
+            self.add_charges(days, day, provider, eligible, None);
+        }
+    }
+
+    fn add_charges<'a>(
+        &self,
+        days: &mut BTreeMap<String, DailyArchive>,
+        day_key: &str,
+        provider: ProviderKind,
+        charges: impl Iterator<Item = &'a Charge> + Clone,
+        totals: Option<(u64, f64)>,
+    ) {
+        let (tokens, usd) = totals.unwrap_or_else(|| {
+            charges.clone().fold((0u64, 0.0), |(n, usd), c| {
+                (n.saturating_add(c.tokens), usd + c.usd)
+            })
         });
-        me.tokens = me.tokens.saturating_add(turn.total);
-        me.api_usd += turn.usd;
-
-        let pk = project_archive_key(ProviderKind::Claude, &turn.proj);
-        let pre = day_entry
-            .projects
-            .entry(pk)
-            .or_insert_with(|| DailyProjectArchive {
-                provider: ProviderKind::Claude,
-                project: turn.proj.clone(),
-                tokens: 0,
-                api_usd: 0.0,
-                sessions: 0,
-            });
-        pre.tokens = pre.tokens.saturating_add(turn.total);
-        pre.api_usd += turn.usd;
-    }
-    for (day_key, cnt) in claude_sessions_by_day {
-        let day_entry = days.entry(day_key).or_default();
-        day_entry
-            .providers
-            .entry(ProviderKind::Claude)
-            .or_default()
-            .sessions += cnt;
-    }
-    for ((day_key, proj), cnt) in claude_proj_sessions_by_day {
-        let day_entry = days.entry(day_key).or_default();
-        let pk = project_archive_key(ProviderKind::Claude, &proj);
-        if let Some(pre) = day_entry.projects.get_mut(&pk) {
-            pre.sessions += cnt;
+        if tokens == 0 {
+            return;
         }
-    }
-
-    // 2. Scan Codex rollout JSONL logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl), per-turn model & service_tier
-    let mut codex_files = Vec::new();
-    collect_jsonl_files(&home.join(".codex/sessions"), 5, cutoff_secs, &mut codex_files);
-    codex_files.sort_by(|a, b| b.1.cmp(&a.1));
-
-    for (path, _) in codex_files.iter().take(2000) {
-        let Ok(file) = File::open(path) else {
-            continue;
-        };
-        let reader = BufReader::new(file);
-        let (cwd, session_day, deltas) = parse_codex_rollout_reader(reader, cutoff_utc, &fallback_day);
-        if deltas.is_empty() {
-            continue;
-        }
-        let proj = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Codex".into());
-        let primary_day = session_day
-            .filter(|d| deltas.iter().any(|t| &t.day_key == d))
-            .unwrap_or_else(|| deltas[0].day_key.clone());
-
-        for t in deltas {
-            let day_entry = days.entry(t.day_key).or_default();
-            let pe = day_entry.providers.entry(ProviderKind::Codex).or_default();
-            pe.local_tokens = pe.local_tokens.saturating_add(t.tokens);
-            pe.local_api_usd += t.usd;
-            if t.is_fast_tier {
-                pe.fast_tokens = pe.fast_tokens.saturating_add(t.tokens);
-                pe.fast_api_usd += t.usd;
+        let add_usd = |initial: f64| {
+            if initial == 0.0 {
+                usd
+            } else {
+                charges.clone().fold(initial, |usd, c| usd + c.usd)
             }
-
-            let mk = model_archive_key(ProviderKind::Codex, &t.model, t.speed_tier);
-            let me = day_entry.models.entry(mk).or_insert_with(|| DailyModelArchive {
-                provider: ProviderKind::Codex,
-                model: t.model.clone(),
-                speed_tier: t.speed_tier.map(str::to_owned),
+        };
+        let day = days.entry(day_key.to_owned()).or_default();
+        let p = day.providers.entry(provider).or_default();
+        p.local_tokens = p.local_tokens.saturating_add(tokens);
+        p.local_api_usd = add_usd(p.local_api_usd);
+        if self.key.fast {
+            p.fast_tokens = p.fast_tokens.saturating_add(tokens);
+            p.fast_api_usd = add_usd(p.fast_api_usd);
+        }
+        let m = day
+            .models
+            .entry(self.model_key.clone())
+            .or_insert_with(|| DailyModelArchive {
+                provider,
+                model: self.key.model.clone(),
+                speed_tier: self.key.tier.map(str::to_owned),
                 tokens: 0,
                 api_usd: 0.0,
             });
-            me.tokens = me.tokens.saturating_add(t.tokens);
-            me.api_usd += t.usd;
-
-            let pk = project_archive_key(ProviderKind::Codex, &proj);
-            let pre = day_entry
+        m.tokens = m.tokens.saturating_add(tokens);
+        m.api_usd = add_usd(m.api_usd);
+        if let (Some(key), Some(project)) = (&self.project_key, &self.key.project) {
+            let p = day
                 .projects
-                .entry(pk)
+                .entry(key.clone())
                 .or_insert_with(|| DailyProjectArchive {
-                    provider: ProviderKind::Codex,
-                    project: proj.clone(),
+                    provider,
+                    project: project.clone(),
                     tokens: 0,
                     api_usd: 0.0,
                     sessions: 0,
                 });
-            pre.tokens = pre.tokens.saturating_add(t.tokens);
-            pre.api_usd += t.usd;
+            p.tokens = p.tokens.saturating_add(tokens);
+            p.api_usd = add_usd(p.api_usd);
         }
+    }
+}
 
-        let p_day_entry = days.entry(primary_day).or_default();
-        p_day_entry
-            .providers
-            .entry(ProviderKind::Codex)
-            .or_default()
-            .sessions += 1;
-        let pk = project_archive_key(ProviderKind::Codex, &proj);
-        p_day_entry
-            .projects
-            .entry(pk)
-            .or_insert_with(|| DailyProjectArchive {
-                provider: ProviderKind::Codex,
-                project: proj,
-                tokens: 0,
-                api_usd: 0.0,
-                sessions: 0,
-            })
-            .sessions += 1;
+#[derive(Default)]
+struct CachedFileRollup {
+    runs: Vec<DailyRun>,
+    session_day: Option<String>,
+    session_project: Option<String>,
+    estimate: Option<DailyRun>,
+    message_ids: HashSet<Arc<str>>,
+    internal_revisions: bool,
+    earliest_revision: Option<DateTime<Utc>>,
+}
+
+impl CachedFileRollup {
+    fn push(&mut self, provider: ProviderKind, key: Attribution, charge: Charge) {
+        if let Some(id) = &charge.message
+            && !self.message_ids.insert(id.clone())
+        {
+            self.internal_revisions = true;
+        }
+        if self.runs.last().is_none_or(|r| {
+            r.key != key || r.charges[0].message.is_some() != charge.message.is_some()
+        }) {
+            self.runs.push(DailyRun::new(provider, key));
+        }
+        self.runs.last_mut().unwrap().push(charge);
     }
 
-    // 3. Scan Antigravity transcripts (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl)
-    let agy_root = home.join(".gemini/antigravity/brain");
-    if let Ok(entries) = fs::read_dir(&agy_root) {
-        let now_sys = std::time::SystemTime::now();
-        let mut agy_files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
-        for entry in entries.flatten() {
-            let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
-            let Ok(meta) = fs::metadata(&transcript) else {
-                continue;
-            };
-            let Ok(mtime) = meta.modified() else {
-                continue;
-            };
-            if let Some(limit) = cutoff_secs {
-                if let Ok(age) = now_sys.duration_since(mtime) {
-                    if age.as_secs() > limit {
-                        continue;
-                    }
+    fn resolve_local_revisions(&mut self) {
+        if !self.internal_revisions {
+            return;
+        }
+        self.earliest_revision = self.runs.iter().filter_map(|r| r.earliest).min();
+        let mut winners = HashMap::<&str, (usize, usize)>::new();
+        let mut superseded = Vec::new();
+        for (r, run) in self.runs.iter().enumerate() {
+            for (i, c) in run.charges.iter().enumerate() {
+                let Some(id) = &c.message else { continue };
+                let prev = winners.entry(id).or_insert((r, i));
+                if *prev == (r, i) {
+                    continue;
+                }
+                let earlier = &self.runs[prev.0].charges[prev.1];
+                if c.output > earlier.output || c.tokens > earlier.tokens {
+                    superseded.push(*prev);
+                    *prev = (r, i);
+                } else {
+                    superseded.push((r, i));
                 }
             }
-            agy_files.push((transcript, mtime, meta.len()));
         }
-        agy_files.sort_by(|a, b| b.1.cmp(&a.1));
+        // Record positions in transcript order for a linear merge on cache hits.
+        superseded.sort_unstable();
+        for (r, i) in superseded {
+            self.runs[r].superseded.push(i);
+        }
+    }
+}
 
-        for (transcript, mtime, file_len) in agy_files.into_iter().take(1500) {
-            let Ok(file) = File::open(&transcript) else {
-                continue;
-            };
-            let mtime_day = DateTime::<Utc>::from(mtime).format("%Y-%m-%d").to_string();
-            let reader = BufReader::new(file);
-            let mut saw_real_tokens = false;
-            let mut primary_day: Option<String> = None;
+fn parse_claude<R: BufRead>(lines: &mut TranscriptLines<R>, path: &Path) -> CachedFileRollup {
+    let mut rollup = CachedFileRollup::default();
+    let mut cwd_seen = false;
+    let mut project = "Claude".to_owned();
+    while let Some(line) = lines.next() {
+        // After discovering cwd, ordinary tool messages carrying just cwd can
+        // skip the DOM too. A Unicode escape could spell a usage key.
+        if !line.contains("\"usage\"")
+            && (!line.contains("\"cwd\"") || (cwd_seen && !line.contains("\\u")))
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !cwd_seen && let Some(cwd) = v.get("cwd").and_then(Value::as_str) {
+            cwd_seen = true;
+            project = project_name_from_cwd(Some(cwd)).unwrap_or_else(|| "Claude".into());
+        }
+        let Some(ts) = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        else {
+            continue;
+        };
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        let raw_model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("claude-sonnet");
+        if raw_model.starts_with('<') {
+            continue;
+        }
+        let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let input = count("input_tokens");
+        let output = count("output_tokens");
+        let read = count("cache_read_input_tokens");
+        let write = count("cache_creation_input_tokens");
+        let tokens = input + output + read + write;
+        if tokens == 0 {
+            continue;
+        }
+        let model = clean_model_name(raw_model);
+        let (speed, tier) = claude_speed_multiplier(
+            usage.get("speed").and_then(Value::as_str),
+            usage.get("service_tier").and_then(Value::as_str),
+            usage.get("inference_geo").and_then(Value::as_str),
+        );
+        let provider = ProviderKind::Claude;
+        let usd = estimate_cost_usd(provider, &model, [input, output, read, write], speed, false);
+        let ts = ts.with_timezone(&Utc);
+        rollup.push(
+            provider,
+            Attribution {
+                day: ts.date_naive().to_string(),
+                model,
+                tier,
+                fast: speed >= 1.5,
+                project: Some(project.clone()),
+            },
+            Charge {
+                timestamp: Some(ts),
+                tokens,
+                usd,
+                output,
+                message: msg.get("id").and_then(Value::as_str).map(Arc::from),
+            },
+        );
+    }
+    rollup.resolve_local_revisions();
+    if !path.components().any(|c| c.as_os_str() == "subagents") {
+        rollup.session_project = Some(project);
+    }
+    rollup
+}
 
-            for line in reader.lines().map_while(Result::ok) {
-                if !line.contains("_tokens") {
+fn parse_codex<R: BufRead>(lines: &mut TranscriptLines<R>) -> CachedFileRollup {
+    // An empty day marks an undated turn before the first timestamp. Resolve
+    // that marker at refresh time, since an unchanged file can survive midnight.
+    let provider = ProviderKind::Codex;
+    let mut rollup = CachedFileRollup::default();
+    let (cwd, day) = parse_codex_lines(lines, None, "", |delta| {
+        rollup.push(
+            provider,
+            Attribution {
+                day: delta.day_key,
+                model: delta.model,
+                tier: delta.speed_tier,
+                fast: delta.is_fast_tier,
+                project: None,
+            },
+            Charge {
+                timestamp: delta.timestamp,
+                tokens: delta.tokens,
+                usd: delta.usd,
+                message: None,
+                output: 0,
+            },
+        );
+    });
+    let project = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Codex".into());
+    for run in &mut rollup.runs {
+        run.project_key = Some(project_archive_key(provider, &project));
+        run.key.project = Some(project.clone());
+    }
+    rollup.session_day = day;
+    rollup.session_project = Some(project);
+    rollup
+}
+
+fn parse_antigravity<R: BufRead>(
+    lines: &mut TranscriptLines<R>,
+    stamp: FileStamp,
+) -> CachedFileRollup {
+    let mut rollup = CachedFileRollup::default();
+    let mtime_day = DateTime::<Utc>::from(stamp.modified)
+        .date_naive()
+        .to_string();
+    let provider = ProviderKind::Antigravity;
+    while let Some(line) = lines.next() {
+        if !line.contains("_tokens") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let input = count("input_tokens");
+        let read = count("cache_read_tokens");
+        let write = count("cache_write_tokens");
+        let output = count("output_tokens");
+        let tokens = input + read + write + output;
+        if tokens == 0 {
+            continue;
+        }
+        let ts = v
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc));
+        let day = ts.map_or_else(|| mtime_day.clone(), |t| t.date_naive().to_string());
+        let model = clean_model_name(
+            v.get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("gemini-4-neon"),
+        );
+        let usd = estimate_cost_usd(provider, &model, [input, output, read, write], 1.0, false);
+        rollup.push(
+            provider,
+            Attribution {
+                day,
+                model,
+                tier: None,
+                fast: false,
+                project: None,
+            },
+            Charge {
+                timestamp: ts,
+                tokens,
+                usd,
+                message: None,
+                output,
+            },
+        );
+    }
+    if stamp.len > 0 {
+        let tokens = (stamp.len / 3).max(500);
+        let model = "gemini-3-pro".to_owned();
+        let usd = estimate_cost_usd(
+            provider,
+            &model,
+            [tokens * 8 / 10, tokens * 2 / 10, 0, 0],
+            1.0,
+            false,
+        );
+        let mut run = DailyRun::new(
+            provider,
+            Attribution {
+                day: mtime_day,
+                model,
+                tier: None,
+                fast: false,
+                project: None,
+            },
+        );
+        run.push(Charge {
+            timestamp: None,
+            tokens,
+            usd,
+            output: 0,
+            message: None,
+        });
+        rollup.estimate = Some(run);
+    }
+    rollup
+}
+
+struct CachedTranscript {
+    stamp: Option<FileStamp>,
+    rollup: Arc<CachedFileRollup>,
+}
+
+#[derive(Default)]
+struct TranscriptCache {
+    files: HashMap<PathBuf, CachedTranscript>,
+    // Track collisions incrementally. Files with exclusively unique message IDs
+    // can use their day/model rollups directly, including on warm scans.
+    message_files: HashMap<Arc<str>, usize>,
+    shared_ids: HashSet<Arc<str>>,
+    #[cfg(test)]
+    parses: usize,
+}
+
+impl TranscriptCache {
+    fn forget(&mut self, entry: CachedTranscript) {
+        for id in &entry.rollup.message_ids {
+            let count = self.message_files.get_mut(id).unwrap();
+            *count -= 1;
+            match *count {
+                0 => {
+                    self.message_files.remove(id);
+                }
+                1 => {
+                    self.shared_ids.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read(
+        &mut self,
+        path: &Path,
+        provider: ProviderKind,
+        stamp: FileStamp,
+    ) -> Option<CachedTranscript> {
+        let file = File::open(path).ok()?;
+        let mut lines = TranscriptLines::new(BufReader::with_capacity(64 * 1024, file));
+        let rollup = match provider {
+            ProviderKind::Codex => parse_codex(&mut lines),
+            ProviderKind::Claude => parse_claude(&mut lines, path),
+            ProviderKind::Antigravity => parse_antigravity(&mut lines, stamp),
+        };
+        #[cfg(test)]
+        {
+            self.parses += 1;
+        }
+        let stable = !lines.failed
+            && lines
+                .reader
+                .get_ref()
+                .metadata()
+                .ok()
+                .and_then(FileStamp::from_metadata)
+                == Some(stamp);
+        for id in &rollup.message_ids {
+            let count = self.message_files.entry(id.clone()).or_default();
+            *count += 1;
+            if *count == 2 {
+                self.shared_ids.insert(id.clone());
+            }
+        }
+        Some(CachedTranscript {
+            stamp: stable.then_some(stamp),
+            rollup: Arc::new(rollup),
+        })
+    }
+
+    fn scan(
+        &mut self,
+        home: &Path,
+        now: DateTime<Utc>,
+        lookback: Option<i64>,
+    ) -> BTreeMap<String, DailyArchive> {
+        let max_age = lookback.map(|d| ((d + 2) as u64) * 86_400);
+        let clock = SystemTime::now();
+        let mut previous = std::mem::take(&mut self.files);
+        let mut selected = Vec::new();
+        for (provider, root, limit) in [
+            (ProviderKind::Claude, ".claude/projects", 2000),
+            (ProviderKind::Codex, ".codex/sessions", 2000),
+            (ProviderKind::Antigravity, ".gemini/antigravity/brain", 1500),
+        ] {
+            let mut files = Vec::new();
+            if provider == ProviderKind::Antigravity {
+                if let Ok(entries) = fs::read_dir(home.join(root)) {
+                    for entry in entries.flatten() {
+                        let path = entry.path().join(".system_generated/logs/transcript.jsonl");
+                        if let Some(stamp) =
+                            fs::metadata(&path).ok().and_then(FileStamp::from_metadata)
+                        {
+                            files.push((path, stamp));
+                        }
+                    }
+                }
+            } else {
+                collect_jsonl_files(&home.join(root), 5, &mut files);
+            }
+            files.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.modified));
+            // Age eligibility is monotonic in this order, so capping before
+            // filtering selects the same files and bounds retained entries.
+            for (path, stamp) in files.into_iter().take(limit) {
+                let mut cached = previous.remove(&path);
+                if cached.as_ref().is_some_and(|c| c.stamp != Some(stamp)) {
+                    self.forget(cached.take().unwrap());
+                }
+                let too_old = max_age.is_some_and(|limit| {
+                    clock
+                        .duration_since(stamp.modified)
+                        .is_ok_and(|age| age.as_secs() > limit)
+                });
+                if !too_old {
+                    cached = cached.or_else(|| self.read(&path, provider, stamp));
+                    if let Some(c) = &cached {
+                        selected.push((provider, c.rollup.clone()));
+                    }
+                }
+                if let Some(entry) = cached {
+                    self.files.insert(path, entry);
+                }
+            }
+        }
+        for entry in previous.into_values() {
+            self.forget(entry);
+        }
+        self.aggregate(&selected, now, lookback)
+    }
+
+    fn aggregate(
+        &self,
+        selected: &[(ProviderKind, Arc<CachedFileRollup>)],
+        now: DateTime<Utc>,
+        lookback: Option<i64>,
+    ) -> BTreeMap<String, DailyArchive> {
+        let cutoff = lookback.map(|d| now - Duration::days(d));
+        let today = now.date_naive().to_string();
+        let mut days = BTreeMap::<String, DailyArchive>::new();
+        let mut revisions = HashMap::<&str, (&DailyRun, &Charge)>::new();
+        let mut sessions = Vec::new();
+        let mut anonymous = Vec::new();
+        for (provider, file) in selected {
+            // A cutoff through a locally deduplicated stream, or a competing
+            // file, requires replaying the original revision order.
+            let check_ids = file.earliest_revision.is_some_and(|t| Some(t) < cutoff)
+                || !file.message_ids.is_disjoint(&self.shared_ids);
+            let mut primary_day = None;
+            for run in &file.runs {
+                if !run.undated && run.latest < cutoff {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+                let day = if run.key.day.is_empty() {
+                    &today
+                } else {
+                    &run.key.day
                 };
-                let input = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cache_read = v
-                    .get("cache_read_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_write = v
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let total = input + cache_read + cache_write + output;
-                if total == 0 {
-                    continue;
+                // Runs stay in transcript order, including nonchronological logs.
+                if primary_day.is_none() || file.session_day.as_ref() == Some(day) {
+                    primary_day = Some(day);
                 }
-                let ts_utc = v
-                    .get("created_at")
-                    .and_then(Value::as_str)
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.with_timezone(&Utc));
-                if let (Some(cut), Some(t)) = (cutoff_utc, ts_utc) {
-                    if t < cut {
-                        continue;
+                if *provider == ProviderKind::Claude && run.charges[0].message.is_none() {
+                    anonymous.push((day, run));
+                } else if !check_ids {
+                    run.add_matching(&mut days, day, *provider, cutoff);
+                } else {
+                    for c in &run.charges {
+                        if c.timestamp.is_some_and(|t| Some(t) < cutoff) {
+                            continue;
+                        }
+                        let id = c.message.as_deref().unwrap();
+                        let prev = revisions.entry(id).or_insert((run, c));
+                        if c.output > prev.1.output || c.tokens > prev.1.tokens {
+                            *prev = (run, c);
+                        }
                     }
                 }
-
-                saw_real_tokens = true;
-                let day_key = ts_utc
-                    .map(|t| t.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| mtime_day.clone());
-                if primary_day.is_none() {
-                    primary_day = Some(day_key.clone());
-                }
-
-                let model_name = clean_model_name(
-                    v.get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("gemini-4-neon"),
-                );
-                let usd = estimate_cost_usd(
-                    ProviderKind::Antigravity,
-                    &model_name,
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    1.0,
-                    false,
-                );
-
-                let day_entry = days.entry(day_key).or_default();
-                let pe = day_entry
-                    .providers
-                    .entry(ProviderKind::Antigravity)
-                    .or_default();
-                pe.local_tokens = pe.local_tokens.saturating_add(total);
-                pe.local_api_usd += usd;
-
-                let mk = model_archive_key(ProviderKind::Antigravity, &model_name, None);
-                let me = day_entry.models.entry(mk).or_insert_with(|| DailyModelArchive {
-                    provider: ProviderKind::Antigravity,
-                    model: model_name,
-                    speed_tier: None,
-                    tokens: 0,
-                    api_usd: 0.0,
-                });
-                me.tokens = me.tokens.saturating_add(total);
-                me.api_usd += usd;
             }
-
-            if !saw_real_tokens && file_len > 0 {
-                let est_tokens = (file_len / 3).max(500);
-                let model_name = "gemini-3-pro".to_owned();
-                let usd = estimate_cost_usd(
-                    ProviderKind::Antigravity,
-                    &model_name,
-                    (est_tokens * 8) / 10,
-                    (est_tokens * 2) / 10,
-                    0,
-                    0,
-                    1.0,
-                    false,
-                );
-                let day_entry = days.entry(mtime_day.clone()).or_default();
-                let pe = day_entry
-                    .providers
-                    .entry(ProviderKind::Antigravity)
-                    .or_default();
-                pe.local_tokens = pe.local_tokens.saturating_add(est_tokens);
-                pe.local_api_usd += usd;
-                let mk = model_archive_key(ProviderKind::Antigravity, &model_name, None);
-                let me = day_entry.models.entry(mk).or_insert_with(|| DailyModelArchive {
-                    provider: ProviderKind::Antigravity,
-                    model: model_name,
-                    speed_tier: None,
-                    tokens: 0,
-                    api_usd: 0.0,
-                });
-                me.tokens = me.tokens.saturating_add(est_tokens);
-                me.api_usd += usd;
-                primary_day = Some(mtime_day);
+            if primary_day.is_none()
+                && let Some(est) = &file.estimate
+            {
+                est.add_matching(&mut days, &est.key.day, *provider, None);
+                primary_day = Some(&est.key.day);
             }
-
-            if let Some(day_key) = primary_day {
-                days.entry(day_key)
-                    .or_default()
-                    .providers
-                    .entry(ProviderKind::Antigravity)
-                    .or_default()
-                    .sessions += 1;
+            if let Some(day) = primary_day
+                && (*provider != ProviderKind::Claude || file.session_project.is_some())
+            {
+                sessions.push((*provider, day, file.session_project.as_deref()));
             }
         }
+        for (run, c) in revisions.into_values() {
+            run.add_charges(
+                &mut days,
+                &run.key.day,
+                ProviderKind::Claude,
+                std::iter::once(c),
+                Some((c.tokens, c.usd)),
+            );
+        }
+        for (day, run) in anonymous {
+            run.add_matching(&mut days, day, ProviderKind::Claude, cutoff);
+        }
+        for (provider, day, project) in sessions {
+            let entry = days.entry(day.clone()).or_default();
+            entry.providers.entry(provider).or_default().sessions += 1;
+            if let Some(project) = project
+                && let Some(p) = entry
+                    .projects
+                    .get_mut(&project_archive_key(provider, project))
+            {
+                p.sessions += 1;
+            }
+        }
+        days
     }
+}
 
-    days
+fn scan_local_logs_by_day(
+    now: DateTime<Utc>,
+    lookback_days: Option<i64>,
+) -> BTreeMap<String, DailyArchive> {
+    static FILES: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
+    let Some(home) = dirs::home_dir() else {
+        return BTreeMap::new();
+    };
+    FILES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scan(&home, now, lookback_days)
 }
 
 /// Price cross-device remote tokens using the user's own observed local $/M rate for that
@@ -1226,10 +1489,9 @@ fn period_subscription_for_provider(
             .get(&key)
             .and_then(|da| da.providers.get(&provider))
             .and_then(|p| p.monthly_sub_usd_snapshot)
+            && snap > 0.0
         {
-            if snap > 0.0 {
-                last_known = snap;
-            }
+            last_known = snap;
         }
         total_usd += last_known / 30.4375;
     }
@@ -2230,6 +2492,257 @@ mod tests {
     use super::*;
 
     use crate::models::{AccountUsageLedger, DailyQuotaDelta};
+
+    struct TranscriptFixture(PathBuf);
+
+    impl TranscriptFixture {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("nocap-analytics-{}", uuid::Uuid::new_v4())))
+        }
+
+        fn write(&self, relative: &str, data: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, data).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TranscriptFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn synthetic_transcript_refresh_timing() {
+        use std::io::Write;
+        let fixture = TranscriptFixture::new();
+        let usage = r#"{"cwd":"/fixture","timestamp":"2026-12-02T12:00:00Z","message":{"usage":{"output_tokens":10}}}"#;
+        let output = format!(
+            r#"{{"cwd":"/fixture","type":"tool_result","content":"{}"}}"#,
+            "x".repeat(3900)
+        );
+        let transcript = format!("{usage}\n{output}\n").repeat(64);
+        for n in 0..32 {
+            fixture.write(&format!(".claude/projects/example/{n}.jsonl"), &transcript);
+        }
+        let active = fixture.write(".claude/projects/example/active.jsonl", usage);
+        let now = fixture_now();
+        let start = Instant::now();
+        let mut cache = TranscriptCache::default();
+        let cold = cache.scan(&fixture.0, now, None);
+        let cold_time = start.elapsed();
+        let start = Instant::now();
+        let warm = cache.scan(&fixture.0, now, Some(35));
+        let warm_time = start.elapsed();
+        let mut f = fs::OpenOptions::new().append(true).open(active).unwrap();
+        writeln!(f, "\n{usage}\n{output}").unwrap();
+        let start = Instant::now();
+        let changed = cache.scan(&fixture.0, now, Some(35));
+        let changed_time = start.elapsed();
+        let read = |days: &BTreeMap<String, DailyArchive>| {
+            days["2026-12-02"].providers[&ProviderKind::Claude].local_tokens
+        };
+        assert_eq!(read(&cold), (32 * 64 + 1) * 10);
+        assert_eq!(read(&warm), read(&cold));
+        assert_eq!(read(&changed), read(&warm) + 10);
+        assert_eq!(cache.parses, 34);
+        let history = PersistedAnalyticsHistory {
+            days: changed,
+            ..Default::default()
+        };
+        for range in [
+            AnalyticsRange::Days30,
+            AnalyticsRange::Days90,
+            AnalyticsRange::Days365,
+            AnalyticsRange::Days1095,
+            AnalyticsRange::All,
+        ] {
+            let start = Instant::now();
+            let report = report_from_history(
+                &Default::default(),
+                range,
+                0.0,
+                &HashMap::new(),
+                &[],
+                now,
+                &history,
+            );
+            let elapsed = start.elapsed();
+            assert_eq!(report.total_tokens_30d, read(&warm) + 10);
+            eprintln!("{} report from daily archive: {elapsed:?}", range.as_str());
+        }
+        eprintln!(
+            "synthetic scan (97 files): cold {cold_time:?}, unchanged {warm_time:?}, ~4 KB append {changed_time:?}"
+        );
+    }
+
+    #[test]
+    fn cached_transcripts_match_cold_reports_for_every_range() {
+        let fixture = TranscriptFixture::new();
+        let now = fixture_now();
+        let mut log = String::new();
+        for (ago, tokens) in [(1200, 1), (400, 2), (150, 4), (45, 8), (0, 16)] {
+            let ts = now - Duration::days(ago);
+            let tokens = tokens * 1_000_000;
+            log += &format!(
+                r#"{{"timestamp":"{}","message":{{"id":"id-{ago}","usage":{{"input_tokens":{tokens}}}}}}}"#,
+                ts.to_rfc3339()
+            );
+            log.push('\n');
+        }
+        fixture.write(".claude/projects/example/history.jsonl", &log);
+        let mut cache = TranscriptCache::default();
+        // A short initial scan must cache even the out-of-range events in this file.
+        let short = cache.scan(&fixture.0, now, Some(35));
+        assert_eq!(short.len(), 1);
+        let cold = TranscriptCache::default().scan(&fixture.0, now, None);
+        for (range, expected) in [
+            (AnalyticsRange::Days30, 16),
+            (AnalyticsRange::Days90, 24),
+            (AnalyticsRange::Days365, 28),
+            (AnalyticsRange::Days1095, 30),
+            (AnalyticsRange::All, 31),
+            (AnalyticsRange::Days30, 16),
+        ] {
+            let days = cache.scan(&fixture.0, now, None);
+            assert_eq!(cache.parses, 1);
+            let report = |days| {
+                let history = PersistedAnalyticsHistory {
+                    days,
+                    ..Default::default()
+                };
+                report_from_history(
+                    &Default::default(),
+                    range,
+                    0.0,
+                    &HashMap::new(),
+                    &[],
+                    now,
+                    &history,
+                )
+            };
+            let actual = report(days);
+            assert_eq!(actual.total_tokens_30d, expected * 1_000_000);
+            assert_eq!(actual.api_equivalent_usd_30d, expected as f64 * 3.0);
+            assert_eq!(
+                actual.total_sessions_30d,
+                usize::from(range == AnalyticsRange::All)
+            );
+            assert_eq!(actual.daily_14d.last().unwrap().tokens, 16_000_000);
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&report(cold.clone())).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn same_mtime_append_reparses_only_the_changed_file_and_prunes_deleted_files() {
+        use std::io::Write;
+        let fixture = TranscriptFixture::new();
+        let active = fixture.write(
+            ".claude/projects/example/active.jsonl",
+            r#"{"cwd":"/fixture/app"}"#,
+        );
+        let other = fixture.write(".claude/projects/example/subagents/other.jsonl",
+            r#"{"timestamp":"2026-12-06T00:00:00Z","message":{"id":"shared","usage":{"input_tokens":20}}}"#);
+        let mut cache = TranscriptCache::default();
+        let now = fixture_now();
+        let totals = |cache: &mut TranscriptCache| {
+            let days = cache.scan(&fixture.0, now, None);
+            let p = &days["2026-12-06"].providers[&ProviderKind::Claude];
+            (p.local_tokens, p.sessions)
+        };
+        assert_eq!(totals(&mut cache), (20, 0));
+        assert_eq!(cache.parses, 2);
+        let mut file = fs::OpenOptions::new().append(true).open(active).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        writeln!(file).unwrap();
+        let revision = r#"{"timestamp":"2026-12-06T01:00:00Z","message":{"id":"shared","usage":{"input_tokens":40}}}"#;
+        writeln!(file, "{revision}").unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(totals(&mut cache), (40, 1));
+        assert_eq!(cache.parses, 3);
+        assert!(cache.shared_ids.contains("shared"));
+        fs::remove_file(other).unwrap();
+        assert_eq!(totals(&mut cache), (40, 1));
+        assert_eq!(cache.parses, 3);
+        assert_eq!(cache.files.len(), 1);
+        assert!(cache.shared_ids.is_empty());
+    }
+
+    #[test]
+    fn cached_cutoffs_keep_session_attribution_and_antigravity_estimates() {
+        let fixture = TranscriptFixture::new();
+        let codex = ProviderKind::Codex;
+        let claude = ProviderKind::Claude;
+        let ag = ProviderKind::Antigravity;
+        fixture.write(".codex/sessions/mixed.jsonl", r#"{"type":"session_meta","timestamp":"2026-11-01T08:00:00Z","payload":{"cwd":"/tmp/old"}}
+{"type":"event_msg","timestamp":"2026-11-01T11:59:59Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":60}}}}
+{"type":"event_msg","timestamp":"2026-11-01T12:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":90}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100}}}}"#);
+        fixture.write(".claude/projects/test/mixed.jsonl", r#"{"timestamp":"2026-10-31T00:00:00Z","message":{"id":"turn","usage":{"input_tokens":100}}}
+{"cwd":"/tmp/chosen"}
+{"timestamp":"2026-11-01T11:00:00Z","message":{"id":"turn","usage":{"input_tokens":80}}}
+{"timestamp":"2026-11-01T12:00:00Z","cwd":"/tmp/chosen","message":{"id":"turn","us\u0061ge":{"input_tokens":70}}}
+{"timestamp":"2026-11-01T11:59:59Z","message":{"usage":{"input_tokens":9}}}
+{"timestamp":"2026-11-01T12:00:00Z","message":{"usage":{"input_tokens":5}}}"#);
+        let path = fixture.write(
+            ".gemini/antigravity/brain/a/.system_generated/logs/transcript.jsonl",
+            r#"{"created_at":"2026-11-01T11:59:59Z","model":"gemini-old","cache_write_tokens":27}"#,
+        );
+        let mtime_day = DateTime::<Utc>::from(fs::metadata(path).unwrap().modified().unwrap())
+            .date_naive()
+            .to_string();
+        let mut cache = TranscriptCache::default();
+        let now = fixture_now();
+        let all = cache.scan(&fixture.0, now, None);
+        assert_eq!(all["2026-10-31"].providers[&claude].local_tokens, 100);
+        assert_eq!(all["2026-11-01"].providers[&ag].local_tokens, 27);
+        assert_eq!(all["2026-11-01"].providers[&codex].local_tokens, 100);
+        let clipped = cache.scan(&fixture.0, now, Some(35));
+        let day = &clipped["2026-11-01"];
+        assert_eq!(cache.parses, 3);
+        assert_eq!(
+            (
+                day.providers[&codex].local_tokens,
+                day.providers[&codex].sessions
+            ),
+            (40, 1)
+        );
+        assert_eq!(day.projects["claude|chosen"].sessions, 1);
+        assert_eq!(day.providers[&claude].local_tokens, 75);
+        let estimate = &clipped[&mtime_day].providers[&ag];
+        assert_eq!((estimate.local_tokens, estimate.sessions), (500, 1));
+    }
+
+    #[test]
+    fn mtime_eligibility_and_undated_codex_turns_follow_each_refresh() {
+        let fixture = TranscriptFixture::new();
+        let path = fixture.write(".codex/sessions/undated.jsonl", r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10}}}}"#);
+        let old = SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let now = fixture_now();
+        let mut cache = TranscriptCache::default();
+        assert!(cache.scan(&fixture.0, now, Some(35)).is_empty());
+        assert_eq!(cache.parses, 0);
+        for offset in [0, 1] {
+            let date = now + Duration::days(offset);
+            let days = cache.scan(&fixture.0, date, None);
+            let p = &days[&date.date_naive().to_string()].providers[&ProviderKind::Codex];
+            assert_eq!((p.local_tokens, p.sessions), (10, 1));
+            assert_eq!(cache.parses, 1);
+            assert!(cache.scan(&fixture.0, date, Some(35)).is_empty());
+        }
+    }
 
     fn fixture_now() -> DateTime<Utc> {
         "2026-12-06T12:00:00Z".parse().unwrap() // Sunday

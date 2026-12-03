@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { DashboardSummary } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import { formatMoney, formatTokens } from '../utils';
@@ -7,7 +8,7 @@ interface Props {
   lang: Lang;
 }
 
-export function AlertsStrip({ summary, lang }: Props) {
+export const AlertsStrip = memo(function AlertsStrip({ summary, lang }: Props) {
   const t = TEXT[lang];
   const costParts: string[] = [];
   if (summary.monthly_cost_krw > 0) costParts.push(formatMoney(summary.monthly_cost_krw, 'KRW'));
@@ -115,4 +116,4 @@ export function AlertsStrip({ summary, lang }: Props) {
       ))}
     </section>
   );
-}
+});

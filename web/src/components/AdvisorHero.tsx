@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ArrowUpRight, Flame, Plus, Radar } from 'lucide-react';
 import type { BurnRecommendation } from '../types';
 import { TASK_OPTIONS, TEXT, type Lang } from '../i18n';
@@ -14,7 +15,7 @@ interface Props {
   onSelectAccount: (id: string) => void;
 }
 
-export function AdvisorHero({
+export const AdvisorHero = memo(function AdvisorHero({
   recommendations,
   taskFilter,
   onTaskFilterChange,
@@ -303,4 +304,4 @@ export function AdvisorHero({
       )}
     </section>
   );
-}
+});
