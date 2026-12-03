@@ -166,6 +166,12 @@ function EditAccountInner({
         return Number.isFinite(n) ? Math.max(min, n) : null;
       };
       const parsedDay = renewalDay.trim() ? parseInt(renewalDay, 10) : NaN;
+      const normalizedDay = Number.isFinite(parsedDay) ? Math.max(1, Math.min(31, parsedDay)) : null;
+      const normalizedNextDate = nextRenewalDate.trim() || null;
+      const renewalEdited =
+        normalizedDay !== (account.billing.renewal_day ?? null) ||
+        normalizedNextDate !== (account.billing.next_renewal_date ?? null) ||
+        autoRenew !== (account.billing.auto_renew ?? true);
       const parsedWeeklyB = safeNum(customWeeklyB, 0);
       await api.patchAccount(account.id, {
         label: label.trim() || account.label,
@@ -174,8 +180,8 @@ function EditAccountInner({
         task_tags: taskTags,
         enabled,
         billing: {
-          renewal_day: Number.isFinite(parsedDay) ? Math.max(1, Math.min(31, parsedDay)) : null,
-          next_renewal_date: nextRenewalDate.trim() || null,
+          renewal_day: normalizedDay,
+          next_renewal_date: normalizedNextDate,
           monthly_cost: manualPricing ? safeNum(monthlyCost, 0) : null,
           currency,
           plan_name: manualPricing && planOverride.trim() !== '' ? planOverride.trim() : null,
@@ -184,6 +190,7 @@ function EditAccountInner({
               ? Math.round(parsedWeeklyB * 1_000_000_000)
               : null,
           auto_renew: autoRenew,
+          renewal_source: renewalEdited ? undefined : renewalSource,
         },
         manual_banked_resets: manualResets,
         session_remaining: sessionOverride.trim() !== '' ? (safeNum(sessionOverride, 0) ?? undefined) : undefined,

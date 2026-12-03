@@ -1040,10 +1040,11 @@ pub fn parse_google_play_billing(
     rows: &[String],
     body_text: Option<&str>,
 ) -> GooglePlayBillingParseOutcome {
-    if let (Some(exp), Some(det_raw)) = (
-        expected_email.map(str::trim).filter(|s| !s.is_empty()),
-        detected_email_raw.and_then(extract_email_from_label),
-    ) {
+    if let Some(exp) = expected_email.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(det_raw) = detected_email_raw.and_then(extract_email_from_label) else {
+            // Wait until the page header/avatar renders the active email before matching
+            return GooglePlayBillingParseOutcome::NotFound;
+        };
         if !exp.eq_ignore_ascii_case(&det_raw) {
             return GooglePlayBillingParseOutcome::EmailMismatch {
                 expected_email: exp.to_ascii_lowercase(),
@@ -1090,17 +1091,11 @@ pub fn parse_google_play_billing(
         return GooglePlayBillingParseOutcome::Matched(matched);
     }
 
-    // Fallback for Google One settings / compact views where subscription card isn't a <tr>
+    // Fallback for Google One settings / compact views where subscription card isn't a <tr>:
+    // Look ONLY backwards from the payment line and stop at any preceding subscription boundary!
     if let Some(body) = body_text {
         let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         for idx in 0..lines.len() {
-            let start = idx.saturating_sub(2);
-            let end = (idx + 4).min(lines.len());
-            let window = lines[start..end].join("\n");
-            let score = score_google_ai_subscription_block(&window);
-            if score == 0 {
-                continue;
-            }
             let line = lines[idx];
             let low = line.to_ascii_lowercase();
             let has_billing_cue = low.contains("next payment")
@@ -1110,15 +1105,37 @@ pub fn parse_google_play_billing(
                 || line.contains("다음 결제")
                 || line.contains("갱신")
                 || line.contains("만료");
-            if has_billing_cue {
-                if let Some((iso, day)) = extract_calendar_date_iso(line) {
-                    return GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
-                        next_renewal_date: iso,
-                        renewal_day: day,
-                        auto_renew: infer_auto_renew_from_block(line),
-                        plan_title: extract_plan_title(&window),
-                    });
+            if !has_billing_cue {
+                continue;
+            }
+            let mut preceding: Vec<&str> = vec![line];
+            for back in (idx.saturating_sub(3)..idx).rev() {
+                let prev = lines[back];
+                let plow = prev.to_ascii_lowercase();
+                if plow == "manage"
+                    || prev == "관리"
+                    || plow.contains("next payment")
+                    || plow.contains("next billing")
+                    || plow.contains("expires")
+                    || prev.contains("다음 결제")
+                    || prev.contains("만료")
+                {
+                    break;
                 }
+                preceding.push(prev);
+            }
+            preceding.reverse();
+            let window = preceding.join("\n");
+            if score_google_ai_subscription_block(&window) == 0 {
+                continue;
+            }
+            if let Some((iso, day)) = extract_calendar_date_iso(line) {
+                return GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                    next_renewal_date: iso,
+                    renewal_day: day,
+                    auto_renew: infer_auto_renew_from_block(line),
+                    plan_title: extract_plan_title(&window),
+                });
             }
         }
     }
@@ -1196,6 +1213,24 @@ mod tests {
                 expected_email: "ai@baeksaneng.co.kr".into(),
                 detected_email: "hyukkyulee@gmail.com".into(),
             }
+        );
+
+        // P2-2: When an email is expected, wait until header renders email before matching
+        assert_eq!(
+            parse_google_play_billing(Some("ai@baeksaneng.co.kr"), None, &canceled, None),
+            GooglePlayBillingParseOutcome::NotFound
+        );
+
+        // P2-3: Body-text fallback must never leak an earlier subscription's payment date
+        let body = "YouTube Premium\nNext payment: Dec 12, 2026\nManage\nGoogle One\nGoogle AI Ultra (30 TB)\nNext payment: Dec 30, 2026\nManage";
+        assert_eq!(
+            parse_google_play_billing(None, None, &[], Some(body)),
+            GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch {
+                next_renewal_date: "2026-12-30".into(),
+                renewal_day: 30,
+                auto_renew: true,
+                plan_title: Some("Google AI Ultra (30 TB)".into()),
+            })
         );
     }
 }

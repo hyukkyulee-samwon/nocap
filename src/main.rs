@@ -309,12 +309,12 @@ async fn main() {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
-            let mut expired_sync_not_before: HashMap<String, DateTime<Utc>> = HashMap::new();
+            let mut expired_sync_not_before: HashMap<String, (DateTime<Utc>, u32)> = HashMap::new();
             loop {
                 ticker.tick().await;
                 let now = Utc::now();
                 if expired_sync_not_before.len() > 128 {
-                    expired_sync_not_before.retain(|_, nb| (*nb - now).num_minutes() > -60);
+                    expired_sync_not_before.retain(|_, (nb, _)| (*nb - now).num_minutes() > -60);
                 }
 
                 let persisted = st.store.snapshot().await;
@@ -325,21 +325,26 @@ async fn main() {
                     .await;
 
                 // Refresh ANY enabled account whose cached window `resets_at` has passed (not only rem <= 5%!),
-                // so resetting 5h / 7d windows flip immediately instead of waiting up to 30m for sync_interval_mins.
+                // with exponential backoff (45s -> 90s -> ... -> 15m) if offline/401/429 keeps resets_at in the past.
                 for acc in &persisted.accounts {
-                    if !acc.enabled {
+                    if !acc.enabled || (acc.source == AccountSource::Manual && acc.credentials.is_none()) {
                         continue;
                     }
                     for win in &acc.windows {
                         if let Some(reset_at) = win.resets_at {
                             if reset_at <= now {
                                 let exp_key = format!("{}:{}:{}", acc.id, win.id, reset_at.timestamp());
-                                let ready_to_sync = expired_sync_not_before
-                                    .get(&exp_key)
-                                    .is_none_or(|&nb| now >= nb);
+                                let (ready_to_sync, prev_attempts) = match expired_sync_not_before.get(&exp_key) {
+                                    None => (true, 0),
+                                    Some(&(nb, att)) => (now >= nb, att),
+                                };
                                 if ready_to_sync {
-                                    expired_sync_not_before
-                                        .insert(exp_key, now + chrono::Duration::seconds(45));
+                                    let shift = prev_attempts.min(5);
+                                    let delay_secs = (45_i64.saturating_mul(1_i64 << shift)).min(900);
+                                    expired_sync_not_before.insert(
+                                        exp_key,
+                                        (now + chrono::Duration::seconds(delay_secs), prev_attempts.saturating_add(1)),
+                                    );
                                     if !to_refresh.contains(&acc.id) {
                                         to_refresh.push(acc.id.clone());
                                     }
@@ -738,14 +743,28 @@ fn resolve_web_dist() -> Option<PathBuf> {
     None
 }
 
-/// Serializes provider sync per account so concurrent refreshes never race rotating OAuth refresh
-/// tokens, never clobber user edits (`billing`, `label`, etc.), and never resurrect deleted accounts.
+/// Serializes provider sync per account inside a spawned task so client disconnects never abort
+/// mid-rotation, concurrent refreshes never race OAuth refresh tokens, and out-of-band OAuth
+/// re-logins are never overwritten by stale in-flight syncs.
 async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
     let acc_lock = state.lock_for_account(account_id).await;
-    let _guard = acc_lock.lock().await;
-    let mut acc = state.store.account_by_id(account_id).await?;
-    providers::sync_account(&state.http, &mut acc).await;
-    state.store.merge_sync_result(&acc).await.ok().flatten()
+    let store = Arc::clone(&state.store);
+    let http = state.http.clone();
+    let id = account_id.to_owned();
+    tokio::spawn(async move {
+        let _guard = acc_lock.lock().await;
+        let mut acc = store.account_by_id(&id).await?;
+        let pre_creds = acc.credentials.clone();
+        providers::sync_account(&http, &mut acc).await;
+        store
+            .merge_sync_result_guarded(&acc, pre_creds.as_ref(), true)
+            .await
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn refresh_all_accounts(state: &AppState) {
@@ -884,6 +903,20 @@ async fn post_discover(
             }
             if prev.native_app_note.is_some() {
                 acc.native_app_note = prev.native_app_note.clone();
+            }
+            if prev.preferred_browser.is_some() {
+                acc.preferred_browser = prev.preferred_browser.clone();
+            }
+            if acc.last_error.is_some() {
+                if acc.windows.is_empty() && !prev.windows.is_empty() {
+                    acc.windows = prev.windows.clone();
+                }
+                if acc.api_banked_resets.is_empty() && !prev.api_banked_resets.is_empty() {
+                    acc.api_banked_resets = prev.api_banked_resets.clone();
+                }
+                if acc.last_synced_at.is_none() {
+                    acc.last_synced_at = prev.last_synced_at;
+                }
             }
             let _ = state.store.upsert_account(acc).await;
             updated += 1;
@@ -1490,8 +1523,7 @@ async fn post_probe_account_reset(
     let acc_lock = state.lock_for_account(&id).await;
     let _guard = acc_lock.lock().await;
 
-    let snap = state.store.snapshot().await;
-    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+    let Some(mut acc) = state.store.account_by_id(&id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": if ko { "계정을 찾을 수 없습니다" } else { "Account not found" } })),
@@ -1508,12 +1540,17 @@ async fn post_probe_account_reset(
             .into_response();
     }
 
+    let pre_creds = acc.credentials.clone();
     let before_remaining = primary_weekly_remaining(&acc);
     let before_credits = acc.extra_credits_balance;
 
     let probe = match providers::codex::probe_reset_direct(&state.http, &mut acc).await {
         Ok(res) => res,
         Err(e) => {
+            state
+                .store
+                .persist_rotated_credentials(&id, pre_creds.as_ref(), acc.credentials.as_ref())
+                .await;
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e })),
@@ -1529,7 +1566,7 @@ async fn post_probe_account_reset(
     providers::sync_account(&state.http, &mut acc).await;
     let merged = state
         .store
-        .merge_sync_result(&acc)
+        .merge_sync_result_guarded(&acc, pre_creds.as_ref(), true)
         .await
         .ok()
         .flatten()
@@ -2130,6 +2167,7 @@ async fn post_use_banked_reset(
             )
                 .into_response();
         };
+        let pre_creds = target.credentials.clone();
 
         let res = match target.provider {
             ProviderKind::Codex => {
@@ -2142,7 +2180,15 @@ async fn post_use_banked_reset(
         };
         if res.is_ok() {
             providers::sync_account(&state.http, &mut target).await;
-            let _ = state.store.merge_sync_result(&target).await;
+            let _ = state
+                .store
+                .merge_sync_result_guarded(&target, pre_creds.as_ref(), true)
+                .await;
+        } else {
+            state
+                .store
+                .persist_rotated_credentials(&id, pre_creds.as_ref(), target.credentials.as_ref())
+                .await;
         }
         res
     };
@@ -2199,11 +2245,11 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
     }
 
     let now = Utc::now();
-    for mut acc in persisted.accounts {
-        if !acc.enabled {
+    for snapshot_acc in persisted.accounts {
+        if !snapshot_acc.enabled {
             continue;
         }
-        let provider_on = match acc.provider {
+        let provider_on = match snapshot_acc.provider {
             ProviderKind::Claude => cfg.claude,
             ProviderKind::Antigravity => cfg.antigravity,
             ProviderKind::Codex => cfg.codex,
@@ -2212,33 +2258,59 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
             continue;
         }
 
-        let idle_windows = providers::find_idle_5h_windows(&acc, now);
-        if idle_windows.is_empty() {
+        let candidate_windows = providers::find_idle_5h_windows(&snapshot_acc, now);
+        if candidate_windows.is_empty() {
             continue;
         }
 
-        for (win_id, win_label) in idle_windows {
-            let cooldown_key = format!("{}:{}", acc.id, win_id);
+        for (win_id, win_label) in candidate_windows {
+            let cooldown_key = format!("{}:{}", snapshot_acc.id, win_id);
             {
                 let mut guard = state.auto_start_last.lock().await;
                 if let Some(&not_before) = guard.get(&cooldown_key) {
-                    if now < not_before {
+                    if Utc::now() < not_before {
                         continue;
                     }
                 }
-                // Short 3-minute retry guard (never blocks Claude's hour-truncated 241..269m windows or Banked Resets!)
-                guard.insert(cooldown_key.clone(), now + chrono::Duration::seconds(180));
+                guard.insert(cooldown_key.clone(), Utc::now() + chrono::Duration::seconds(180));
             }
 
-            tracing::info!(
-                "Auto-starting idle 5h window: {} [{} / {}]",
-                acc.label,
-                acc.provider.display_name(),
-                win_label
-            );
+            // Acquire per-account lock & reload fresh credentials so any token rotation inside
+            // `start_5h_window` is serialized and persisted before releasing the lock!
+            let start_res = {
+                let acc_lock = state.lock_for_account(&snapshot_acc.id).await;
+                let _acc_guard = acc_lock.lock().await;
+                let Some(mut live_acc) = state.store.account_by_id(&snapshot_acc.id).await else {
+                    continue;
+                };
+                if !live_acc.enabled
+                    || !providers::find_idle_5h_windows(&live_acc, Utc::now())
+                        .iter()
+                        .any(|(id, _)| id == &win_id)
+                {
+                    continue;
+                }
+                tracing::info!(
+                    "Auto-starting idle 5h window: {} [{} / {}]",
+                    live_acc.label,
+                    live_acc.provider.display_name(),
+                    win_label
+                );
+                let pre_creds = live_acc.credentials.clone();
+                let res = providers::start_5h_window(&state.http, &mut live_acc, Some(&win_id)).await;
+                state
+                    .store
+                    .persist_rotated_credentials(
+                        &live_acc.id,
+                        pre_creds.as_ref(),
+                        live_acc.credentials.as_ref(),
+                    )
+                    .await;
+                res.map(|via| (via, live_acc))
+            };
 
-            match providers::start_5h_window(&state.http, &mut acc, Some(&win_id)).await {
-                Ok(via) => {
+            match start_res {
+                Ok((via, mut acc)) => {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     if let Some(synced) = sync_account_serialized(state, &acc.id).await {
                         acc = synced;
@@ -2270,13 +2342,13 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
                             // keep only a 60s guard so early Banked/Global resets can immediately re-arm!
                             chrono::Duration::seconds(60)
                         } else {
-                            // Upstream accepted ping without exposing a 5h resets_at timestamp -> wait 15m
-                            chrono::Duration::minutes(15)
+                            // Upstream accepted ping without exposing a 5h resets_at timestamp -> back off 60m
+                            chrono::Duration::minutes(60)
                         };
                         guard.insert(cooldown_key.clone(), Utc::now() + backoff);
                     }
 
-                    if persisted.notifications.enabled {
+                    if final_started && persisted.notifications.enabled {
                         let reset_str = acc
                             .windows
                             .iter()
@@ -2295,7 +2367,12 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!("5h auto-start failed for {} ({}): {}", acc.label, win_label, err);
+                    tracing::warn!(
+                        "5h auto-start failed for {} ({}): {}",
+                        snapshot_acc.label,
+                        win_label,
+                        err
+                    );
                     let mut guard = state.auto_start_last.lock().await;
                     guard.insert(cooldown_key, Utc::now() + chrono::Duration::seconds(120));
                 }
@@ -2328,6 +2405,7 @@ async fn post_start_5h_window(
             .into_response();
     };
 
+    let pre_creds = target.credentials.clone();
     let target_win_id = req_window_id.or_else(|| {
         providers::find_idle_5h_windows(&target, Utc::now())
             .into_iter()
@@ -2354,7 +2432,10 @@ async fn post_start_5h_window(
             }
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             providers::sync_account(&state.http, &mut target).await;
-            let _ = state.store.merge_sync_result(&target).await;
+            let _ = state
+                .store
+                .merge_sync_result_guarded(&target, pre_creds.as_ref(), true)
+                .await;
             drop(_guard);
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
@@ -2365,11 +2446,17 @@ async fn post_start_5h_window(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            state
+                .store
+                .persist_rotated_credentials(&id, pre_creds.as_ref(), target.credentials.as_ref())
+                .await;
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 

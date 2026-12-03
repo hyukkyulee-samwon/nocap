@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
@@ -16,6 +16,38 @@ const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
 const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
 const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
 const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel'));
+
+class LazyChunkBoundary extends Component<
+  { children: ReactNode; lang: Lang },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="bento-card mx-auto my-6 max-w-md px-5 py-4 text-center text-xs space-y-2">
+          <p className="font-semibold">
+            {this.props.lang === 'ko'
+              ? '앱 업데이트로 화면 모듈이 갱신되었습니다.'
+              : 'UI module updated after app upgrade.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="rounded-lg px-3 py-1.5 font-semibold cursor-pointer"
+            style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+          >
+            {this.props.lang === 'ko' ? '새로고침' : 'Reload'}
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 declare global {
   interface Window {
@@ -261,7 +293,23 @@ export default function App() {
           !wl.includes('fable');
         if (!is5h) return false;
         const stopped = !w.resets_at || new Date(w.resets_at).getTime() <= nowMs;
-        return stopped && w.remaining_percent !== null && w.remaining_percent >= 99;
+        if (!stopped || w.remaining_percent === null || w.remaining_percent < 99) return false;
+        const weeklyExhausted = acc.windows.some((ow) => {
+          const owl = ow.label.toLowerCase();
+          if (owl.includes('spark') || owl.includes('fable')) return false;
+          const isWk =
+            (ow.window_seconds !== null && ow.window_seconds >= 86400) ||
+            owl.includes('weekly') ||
+            owl.includes('7d');
+          if (!isWk) return false;
+          if (acc.provider === 'antigravity') {
+            const targetIs3p = wl.includes('3p') || wl.includes('claude');
+            const owIs3p = owl.includes('3p') || owl.includes('claude');
+            if (targetIs3p !== owIs3p) return false;
+          }
+          return ow.remaining_percent !== null && ow.remaining_percent <= 1;
+        });
+        return !weeklyExhausted;
       });
     });
     if (!hasPendingIdle5h) return;
@@ -954,15 +1002,17 @@ export default function App() {
 
       {/* Main Workspace */}
       {view === 'sessions' ? (
-        <Suspense fallback={<div role="status" className="py-24 text-center text-xs">{t.loading}</div>}>
-          <SessionsView
-            lang={lang}
-            privacy={privacy}
-            accounts={data?.accounts ?? []}
-            onOpenSetup={() => openSettings('setup', false)}
-            onToast={showToast}
-          />
-        </Suspense>
+        <LazyChunkBoundary lang={lang}>
+          <Suspense fallback={<div role="status" className="py-24 text-center text-xs">{t.loading}</div>}>
+            <SessionsView
+              lang={lang}
+              privacy={privacy}
+              accounts={data?.accounts ?? []}
+              onOpenSetup={() => openSettings('setup', false)}
+              onToast={showToast}
+            />
+          </Suspense>
+        </LazyChunkBoundary>
       ) : (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (
@@ -1197,16 +1247,18 @@ export default function App() {
                 )}
 
                 {analytics && (
-                  <Suspense fallback={null}>
-                    <AnalyticsPanel
-                      analytics={analytics}
-                      range={analyticsRange}
-                      onChangeRange={handleChangeAnalyticsRange}
-                      onToast={showToast}
-                      lang={lang}
-                      privacy={privacy}
-                    />
-                  </Suspense>
+                  <LazyChunkBoundary lang={lang}>
+                    <Suspense fallback={null}>
+                      <AnalyticsPanel
+                        analytics={analytics}
+                        range={analyticsRange}
+                        onChangeRange={handleChangeAnalyticsRange}
+                        onToast={showToast}
+                        lang={lang}
+                        privacy={privacy}
+                      />
+                    </Suspense>
+                  </LazyChunkBoundary>
                 )}
               </section>
 
@@ -1250,40 +1302,45 @@ export default function App() {
       )}
 
       {addOpen && (
-        <Suspense fallback={null}>
-          <AddAccountModal
-            open={addOpen}
-            browsers={installedBrowsers}
-            lang={lang}
-            onClose={() => setAddOpen(false)}
-            onSuccess={() => {
-              loadDashboard();
-              refreshAnalytics();
-            }}
-          />
-        </Suspense>
+        <LazyChunkBoundary lang={lang}>
+          <Suspense fallback={null}>
+            <AddAccountModal
+              open={addOpen}
+              browsers={installedBrowsers}
+              lang={lang}
+              onClose={() => setAddOpen(false)}
+              onSuccess={() => {
+                loadDashboard();
+                refreshAnalytics();
+              }}
+            />
+          </Suspense>
+        </LazyChunkBoundary>
       )}
 
       {editing && (
-        <Suspense fallback={null}>
-          <EditAccountModal
-            account={editing}
-            browsers={installedBrowsers}
-            lang={lang}
-            privacy={privacy}
-            onClose={() => setEditing(null)}
-            onSaved={() => {
-              loadDashboard();
-              refreshAnalytics();
-              showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
-            }}
-          />
-        </Suspense>
+        <LazyChunkBoundary lang={lang}>
+          <Suspense fallback={null}>
+            <EditAccountModal
+              account={editing}
+              browsers={installedBrowsers}
+              lang={lang}
+              privacy={privacy}
+              onClose={() => setEditing(null)}
+              onSaved={() => {
+                loadDashboard();
+                refreshAnalytics();
+                showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
+              }}
+            />
+          </Suspense>
+        </LazyChunkBoundary>
       )}
 
       {setupOpen !== null && (
-        <Suspense fallback={null}>
-          <SetupGuideModal
+        <LazyChunkBoundary lang={lang}>
+          <Suspense fallback={null}>
+            <SetupGuideModal
             open={setupOpen}
             initialTab={settingsTab}
             autoCheckUpdateSeq={autoCheckUpdateSeq}
@@ -1312,10 +1369,11 @@ export default function App() {
             }}
             onDiscover={handleDiscover}
             onOpenAddAccount={openAddAccount}
-            onStatusUpdated={setSetupStatus}
-            onToast={showToast}
-          />
-        </Suspense>
+              onStatusUpdated={setSetupStatus}
+              onToast={showToast}
+            />
+          </Suspense>
+        </LazyChunkBoundary>
       )}
 
       {confirmDialog && (

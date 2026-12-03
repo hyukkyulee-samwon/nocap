@@ -1582,6 +1582,7 @@ struct CachedHistory {
     scanned_at: Instant,
     history: PersistedAnalyticsHistory,
     needs_write: bool,
+    allow_persist: bool,
 }
 
 fn ensure_fresh_history(
@@ -1596,10 +1597,21 @@ fn ensure_fresh_history(
     let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     let today = now.date_naive();
     let path = history_archive_path();
-    let cached = cache.take().filter(|c| c.needs_write || c.scanned_at.elapsed().as_secs() < 45);
-    let (scanned_at, mut history, scanned, backfill, retry_write, allow_persist) = match cached {
-        Some(c) => (c.scanned_at, c.history, BTreeMap::new(), false, c.needs_write, true),
-        None => {
+    let existing = cache.take();
+    let (scanned_at, mut history, scanned, backfill, retry_write, allow_persist) = match existing {
+        Some(c) if c.scanned_at.elapsed().as_secs() < 45 => (
+            c.scanned_at,
+            c.history,
+            BTreeMap::new(),
+            false,
+            c.needs_write,
+            c.allow_persist,
+        ),
+        Some(c) if c.needs_write => {
+            let scan = scan_local_logs_by_day(now, Some(35));
+            (Instant::now(), c.history, scan, false, true, c.allow_persist)
+        }
+        _ => {
             let (history, backfill, allow_persist) = load_history_archive(&path);
             let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
             (Instant::now(), history, scan, backfill, false, allow_persist)
@@ -1621,7 +1633,12 @@ fn ensure_fresh_history(
             needs_write = true;
         }
     }
-    *cache = Some(CachedHistory { scanned_at, history: history.clone(), needs_write });
+    *cache = Some(CachedHistory {
+        scanned_at,
+        history: history.clone(),
+        needs_write,
+        allow_persist,
+    });
     history
 }
 
