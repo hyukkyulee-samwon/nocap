@@ -1,6 +1,7 @@
 use crate::advisor::format_local_reset_ko_en;
 use crate::models::{
-    AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow, UpcomingGlobalReset,
+    AccountRecord, DashboardResponse, NotificationSettings, ProviderKind, QuotaWindow,
+    UpcomingGlobalReset,
 };
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
@@ -9,14 +10,28 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct NotificationSessionTarget {
+    pub provider: ProviderKind,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PendingNotification {
     pub id: String,
     pub title: String,
     pub body: String,
     /// Action routed by native macOS NocapApp when the user clicks the notification:
     /// - "open_update" -> opens Settings -> General & Updates
+    /// - "open_session_chat" -> jumps directly into that session's chat in Codex/Claude/Antigravity
+    /// - "open_sessions" -> opens nocap Sessions tab (for grouped multi-session alerts)
     /// - "open_dashboard" -> brings nocap window to front
     pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_target: Option<NotificationSessionTarget>,
 }
 
 fn pending_queue() -> &'static StdMutex<Vec<PendingNotification>> {
@@ -27,6 +42,25 @@ fn pending_queue() -> &'static StdMutex<Vec<PendingNotification>> {
 /// Enqueue a native macOS notification to be delivered by `nocap.app` via `UNUserNotificationCenter`
 /// (with nocap's own app icon and click-to-open routing — never Script Editor / osascript!).
 pub fn enqueue_notification(title: &str, body: &str, action: &str) {
+    enqueue_notification_with_target(title, body, action, None);
+}
+
+/// Enqueue a single-session completion notification that jumps directly to that conversation in
+/// the native AI app (Codex / Claude / Antigravity) when clicked on macOS.
+pub fn enqueue_session_notification(
+    title: &str,
+    body: &str,
+    target: NotificationSessionTarget,
+) {
+    enqueue_notification_with_target(title, body, "open_session_chat", Some(target));
+}
+
+fn enqueue_notification_with_target(
+    title: &str,
+    body: &str,
+    action: &str,
+    session_target: Option<NotificationSessionTarget>,
+) {
     if let Ok(mut q) = pending_queue().lock() {
         // Bound queue size in case nocap is running headless without the macOS app wrapper
         if q.len() >= 20 {
@@ -37,6 +71,7 @@ pub fn enqueue_notification(title: &str, body: &str, action: &str) {
             title: title.to_owned(),
             body: body.to_owned(),
             action: action.to_owned(),
+            session_target,
         });
     }
     // Mirror alert to paired Telegram bot if configured (non-blocking)
