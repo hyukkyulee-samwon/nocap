@@ -217,6 +217,31 @@ export default function App() {
     return () => clearInterval(interval);
   }, [loadDashboard, refreshAnalytics]);
 
+  // Fast 6s UI poll while any enabled account has an expired/idle 5h window awaiting auto-start
+  useEffect(() => {
+    const auto5h = data?.auto_start_5h;
+    if (!data || !auto5h?.enabled) return;
+    const nowMs = Date.now();
+    const hasPendingIdle5h = data.accounts.some((acc) => {
+      if (!acc.enabled || !auto5h[acc.provider]) return false;
+      return acc.windows.some((w) => {
+        const wl = w.label.toLowerCase();
+        const is5h =
+          ((w.window_seconds !== null && w.window_seconds <= 21600) ||
+            wl.includes('5h') ||
+            wl.includes('session')) &&
+          !wl.includes('spark') &&
+          !wl.includes('fable');
+        if (!is5h) return false;
+        const stopped = !w.resets_at || new Date(w.resets_at).getTime() <= nowMs;
+        return stopped && w.remaining_percent !== null && w.remaining_percent >= 99;
+      });
+    });
+    if (!hasPendingIdle5h) return;
+    const fast = setInterval(loadDashboard, 6000);
+    return () => clearInterval(fast);
+  }, [data, loadDashboard]);
+
   // Check setup status & installed browsers once on mount; only auto-open onboarding when zero accounts are connected yet
   useEffect(() => {
     api
@@ -1098,6 +1123,9 @@ export default function App() {
                               probingReset={probingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
                               starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
+                              autoStart5hEnabled={Boolean(
+                                data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
+                              )}
                               onRefresh={() => handleRefreshOne(acc.id)}
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
@@ -1126,6 +1154,9 @@ export default function App() {
                         probingReset={probingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
                         starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
+                        autoStart5hEnabled={Boolean(
+                          data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
+                        )}
                         onRefresh={() => handleRefreshOne(acc.id)}
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}

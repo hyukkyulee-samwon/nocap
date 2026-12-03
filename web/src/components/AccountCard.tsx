@@ -25,6 +25,7 @@ interface Props {
   probingReset?: boolean;
   redeemingCreditId?: string | null;
   starting5hWindowId?: string | null;
+  autoStart5hEnabled?: boolean;
   onRefresh: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -57,6 +58,7 @@ export function AccountCard({
   probingReset = false,
   redeemingCreditId = null,
   starting5hWindowId = null,
+  autoStart5hEnabled = false,
   onRefresh,
   onEdit,
   onDelete,
@@ -421,25 +423,45 @@ export function AccountCard({
                             onStart5hWindow?.(w.id);
                           }}
                           title={
-                            lang === 'ko'
-                              ? '최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다'
-                              : 'Send a tiny 1-token ping to start this 5h rolling reset clock right now'
+                            autoStart5hEnabled
+                              ? lang === 'ko'
+                                ? '자동 시동이 켜져 있어 수 초 내 백그라운드에서 자동 시작됩니다 (클릭 시 즉시 실행)'
+                                : 'Auto-start is enabled and will start automatically within seconds (click to run immediately)'
+                              : lang === 'ko'
+                                ? '최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다'
+                                : 'Send a tiny 1-token ping to start this 5h rolling reset clock right now'
                           }
                           className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-sans text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
-                          style={{
-                            backgroundColor: 'var(--surface)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--ink)',
-                          }}
+                          style={
+                            autoStart5hEnabled
+                              ? {
+                                  backgroundColor: 'var(--ok-bg)',
+                                  borderColor: 'transparent',
+                                  color: 'var(--ok-ink)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--surface)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--ink)',
+                                }
+                          }
                         >
-                          <Play className="h-2.5 w-2.5 fill-current" />
+                          {startingThis || autoStart5hEnabled ? (
+                            <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <Play className="h-2.5 w-2.5 fill-current" />
+                          )}
                           {startingThis
                             ? lang === 'ko'
                               ? '시동 중...'
                               : 'Starting...'
-                            : lang === 'ko'
-                              ? '5h 시동'
-                              : 'Start 5h'}
+                            : autoStart5hEnabled
+                              ? lang === 'ko'
+                                ? '자동 시동 중...'
+                                : 'Auto-starting...'
+                              : lang === 'ko'
+                                ? '5h 시동'
+                                : 'Start 5h'}
                         </button>
                       ) : (
                         w.resets_at && (

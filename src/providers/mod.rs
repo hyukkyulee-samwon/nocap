@@ -75,12 +75,15 @@ pub async fn discover_local_accounts(client: &Client, include_keychain: bool) ->
 
 /// Returns true if a quota window represents a 5-hour rolling session bucket.
 pub fn is_5h_session_window(w: &QuotaWindow) -> bool {
+    let l = w.label.to_ascii_lowercase();
+    if l.contains("spark") || l.contains("fable") {
+        return false;
+    }
     if let Some(secs) = w.window_seconds {
         if secs <= 21_600 {
             return true;
         }
     }
-    let l = w.label.to_ascii_lowercase();
     l.contains("5h") || l.contains("session")
 }
 
@@ -89,7 +92,7 @@ pub fn is_5h_window_idle(w: &QuotaWindow, now: DateTime<Utc>) -> bool {
     if !is_5h_session_window(w) {
         return false;
     }
-    let rem_full = w.remaining_percent.is_some_and(|r| r >= 99.5);
+    let rem_full = w.remaining_percent.is_some_and(|r| r >= 99.0);
     let clock_stopped = w.resets_at.is_none_or(|r| r <= now);
     rem_full && clock_stopped
 }
