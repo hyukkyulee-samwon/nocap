@@ -4,11 +4,19 @@ import SwiftUI
 import UserNotifications
 import WebKit
 
+struct TRNotificationSessionTarget: Decodable {
+    let provider: String
+    let session_id: String
+    let resume_id: String?
+    let cwd: String?
+}
+
 struct TRPendingNotification: Decodable {
     let id: String
     let title: String
     let body: String
     let action: String
+    let session_target: TRNotificationSessionTarget?
 }
 
 // MARK: - API Models
@@ -1122,7 +1130,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([updateCategory])
+        let openInNocapBtn = UNNotificationAction(
+            identifier: "OPEN_IN_NOCAP",
+            title: "nocap에서 보기",
+            options: [.foreground]
+        )
+        let sessionCategory = UNNotificationCategory(
+            identifier: "NOCAP_SESSION",
+            actions: [openInNocapBtn],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([updateCategory, sessionCategory])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -1140,20 +1159,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                   !items.isEmpty else { return }
 
             let center = UNUserNotificationCenter.current()
-            let sessionAlerts = items.filter { $0.action == "open_sessions" }
+            let isSessionAction: (String) -> Bool = { $0 == "open_sessions" || $0 == "open_session_chat" }
+            let sessionAlerts = items.filter { isSessionAction($0.action) }
             let latestSessionID = sessionAlerts.last?.id
-            for item in items where item.action != "open_sessions" || item.id == latestSessionID {
+            for item in items where !isSessionAction(item.action) || item.id == latestSessionID {
                 let content = UNMutableNotificationContent()
-                let grouped = item.action == "open_sessions" && sessionAlerts.count > 1
+                let grouped = isSessionAction(item.action) && sessionAlerts.count > 1
+                let effectiveAction = grouped ? "open_sessions" : item.action
                 content.title = grouped ? "✅ 에이전트 작업 완료" : item.title
                 content.body = grouped
                     ? "대기 중이던 세션 완료 알림 \(sessionAlerts.count)건을 모았습니다 — 클릭해서 Sessions 탭에서 확인하세요."
                     : item.body
                 content.sound = .default
-                content.userInfo = ["action": item.action]
-                if item.action == "open_update" {
+                var userInfo: [AnyHashable: Any] = ["action": effectiveAction]
+                if effectiveAction == "open_session_chat", let target = item.session_target {
+                    userInfo["provider"] = target.provider
+                    userInfo["session_id"] = target.session_id
+                    if let rid = target.resume_id, !rid.isEmpty {
+                        userInfo["resume_id"] = rid
+                    }
+                    if let cwd = target.cwd, !cwd.isEmpty {
+                        userInfo["cwd"] = cwd
+                    }
+                    content.categoryIdentifier = "NOCAP_SESSION"
+                } else if effectiveAction == "open_update" {
                     content.categoryIdentifier = "NOCAP_UPDATE"
                 }
+                content.userInfo = userInfo
                 let req = UNNotificationRequest(
                     identifier: item.id,
                     content: content,
@@ -1177,11 +1209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let action = response.notification.request.content.userInfo["action"] as? String ?? "open_dashboard"
+        let userInfo = response.notification.request.content.userInfo
+        let action = userInfo["action"] as? String ?? "open_dashboard"
+        let actionId = response.actionIdentifier
         DispatchQueue.main.async { [weak self] in
-            if response.actionIdentifier == "OPEN_UPDATE" || action == "open_update" {
+            if actionId == "OPEN_UPDATE" || action == "open_update" {
                 self?.openSettingsInWindow(tab: "general", checkUpdate: true)
-            } else if action == "open_sessions" {
+            } else if action == "open_session_chat" && actionId != "OPEN_IN_NOCAP" {
+                self?.openSessionChatInNativeApp(userInfo: userInfo)
+            } else if action == "open_sessions" || actionId == "OPEN_IN_NOCAP" {
                 self?.openDashboardWindow()
                 self?.openSessionsWithRetry(attempt: 0)
             } else {
@@ -1189,6 +1225,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             }
         }
         completionHandler()
+    }
+
+    private func openSessionChatInNativeApp(userInfo: [AnyHashable: Any]) {
+        guard let provider = userInfo["provider"] as? String, !provider.isEmpty,
+              let url = URL(string: "http://127.0.0.1:4747/api/sessions/open") else {
+            openDashboardWindow()
+            openSessionsWithRetry(attempt: 0)
+            return
+        }
+        var payload: [String: Any] = [
+            "provider": provider,
+            "auto_paste": false,
+            "auto_send": false
+        ]
+        if let rid = userInfo["resume_id"] as? String, !rid.isEmpty {
+            payload["resume_id"] = rid
+        } else if let sid = userInfo["session_id"] as? String, !sid.isEmpty {
+            payload["resume_id"] = sid
+        }
+        if let cwd = userInfo["cwd"] as? String, !cwd.isEmpty {
+            payload["cwd"] = cwd
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            openDashboardWindow()
+            openSessionsWithRetry(attempt: 0)
+            return
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+            let ok = err == nil && (resp as? HTTPURLResponse)?.statusCode == 200
+            if !ok {
+                DispatchQueue.main.async {
+                    self?.openDashboardWindow()
+                    self?.openSessionsWithRetry(attempt: 0)
+                }
+            }
+        }.resume()
     }
 
     private func openSessionsWithRetry(attempt: Int) {

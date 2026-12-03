@@ -245,7 +245,8 @@ async fn main() {
                 ) else {
                     continue;
                 };
-                let is_session = ev.action == "open_sessions";
+                let is_session =
+                    ev.action == "open_sessions" || ev.action == "open_session_chat";
                 if is_session && !cfg.notify_sessions {
                     continue;
                 }
@@ -2543,13 +2544,20 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                     .filter(|p| !p.is_empty())
                     .unwrap_or(&s.provider_name);
                 let short_title: String = s.title.chars().take(60).collect();
-                notifier::enqueue_notification(
+                let click_hint = match s.provider {
+                    ProviderKind::Codex => "클릭하면 Codex 해당 대화창으로 바로 이동합니다.",
+                    ProviderKind::Claude => "클릭하면 Claude 해당 대화창으로 바로 이동합니다.",
+                    ProviderKind::Antigravity => "클릭하면 Antigravity 앱으로 바로 이동합니다.",
+                };
+                notifier::enqueue_session_notification(
                     &format!("✅ {} 작업 완료 · {}", s.provider_name, proj),
-                    &format!(
-                        "\"{}\" 세션이 응답을 마쳤습니다 — 클릭해서 바로 확인하세요.",
-                        short_title
-                    ),
-                    "open_sessions",
+                    &format!("\"{}\" 응답 완료 — {}", short_title, click_hint),
+                    notifier::NotificationSessionTarget {
+                        provider: s.provider,
+                        session_id: s.id.clone(),
+                        resume_id: s.resume_id.clone(),
+                        cwd: s.cwd.clone(),
+                    },
                 );
             } else if ready.len() > 1 {
                 let names: Vec<String> = ready

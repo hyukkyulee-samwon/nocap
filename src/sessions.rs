@@ -2230,16 +2230,29 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
             req.resume_id.as_deref(),
             req.cwd.as_deref(),
         ) {
-            // Use bundle ID (`-b com.openai.codex`) for Codex so macOS sends the proper `open-url` (GURL)
-            // AppleEvent to the active ChatGPT/Codex app (never a trashed app copy).
-            let mut cmd = Command::new("/usr/bin/open");
-            if req.provider == ProviderKind::Codex {
-                cmd.args(["-b", "com.openai.codex", &deep_url]);
-            } else {
-                cmd.arg(&deep_url);
+            // Prefer explicit bundle ID (`-b`) so macOS delivers the GURL AppleEvent to the real
+            // active app rather than a stale/trashed copy, with plain `open <url>` fallback.
+            let bundle_id = match req.provider {
+                ProviderKind::Codex => Some("com.openai.codex"),
+                ProviderKind::Claude => Some("com.anthropic.claudefordesktop"),
+                ProviderKind::Antigravity => None,
+            };
+            let mut opened = false;
+            if let Some(bid) = bundle_id {
+                opened = Command::new("/usr/bin/open")
+                    .args(["-b", bid, &deep_url])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
             }
-            let status = cmd.status().await;
-            if status.is_ok_and(|s| s.success()) {
+            if !opened {
+                opened = Command::new("/usr/bin/open")
+                    .arg(&deep_url)
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+            }
+            if opened {
                 return Ok(OpenNativeAppResp {
                     ok: true,
                     app_opened: app_label,
@@ -2250,6 +2263,27 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
                     paste_hint: None,
                 });
             }
+        }
+    }
+
+    // For Antigravity (which may run from a mounted volume like /Volumes/Antigravity/Antigravity.app),
+    // try bundle ID activation first so LaunchServices always focuses the running instance.
+    if req.app_override.is_none() && req.provider == ProviderKind::Antigravity {
+        if Command::new("/usr/bin/open")
+            .args(["-b", "com.google.antigravity"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(OpenNativeAppResp {
+                ok: true,
+                app_opened: "Antigravity".into(),
+                deep_linked: false,
+                copied_prompt,
+                auto_pasted: false,
+                auto_sent: false,
+                paste_hint: None,
+            });
         }
     }
 
