@@ -2,15 +2,20 @@ package com.nocap.mobile.core
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.serialization.Serializable
 
 @Serializable
-internal class PairedDevice(val endpoint: String, val bearerToken: String, val deviceId: String)
+internal class PairingRecord(
+    val endpoint: String, val bearerToken: String, val deviceId: String,
+    val allowWrite: Boolean = false, val allowApprovals: Boolean = false,
+)
 
 internal class KeystoreVault(context: Context) {
     private val preferences = context.getSharedPreferences("paired_device", Context.MODE_PRIVATE)
@@ -30,34 +35,37 @@ internal class KeystoreVault(context: Context) {
         return generator.generateKey()
     }
 
-    fun load(): PairedDevice? = synchronized(lock) {
+    fun load(): PairingRecord? = synchronized(lock) {
         try {
             val encoded = preferences.getString("frame", null) ?: return null
             val key = store().getKey(alias, null) as SecretKey
             val bytes = CipherFrame.decrypt(key, Base64.getDecoder().decode(encoded))
             try {
-                WireJson.decodeFromString<PairedDevice>(bytes.decodeToString()).also {
+                WireJson.decodeFromString<PairingRecord>(bytes.decodeToString()).also {
                     PairingUriParser.validateEndpoint(it.endpoint)
                     require(it.deviceId.isNotBlank() && it.bearerToken.isNotBlank())
                 }
             } finally { bytes.fill(0) }
-        } catch (_: Exception) {
-            // Always require pairing after a failed read, including when the
-            // keystore service is temporarily unavailable during cleanup.
-            runCatching { clear() }
+        } catch (_: AEADBadTagException) {
+            clear()
+            null
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            clear()
             null
         }
     }
 
-    fun save(device: PairedDevice) = synchronized(lock) {
+    fun save(device: PairingRecord) = synchronized(lock) {
         val bytes = WireJson.encodeToString(device).encodeToByteArray()
         try {
             val key = store().getKey(alias, null) as? SecretKey ?: newKey()
             val encoded = Base64.getEncoder().encodeToString(CipherFrame.encrypt(key, bytes))
-            check(preferences.edit().putString("frame", encoded).commit()) { "Could not save paired device" }
-        } catch (failure: Exception) {
-            clear()
-            throw failure
+            val previous = preferences.getString("frame", null)
+            if (!preferences.edit().putString("frame", encoded).commit()) {
+                // SharedPreferences updates its in-memory map before writing to disk.
+                preferences.edit().putString("frame", previous).commit()
+                error("Could not save paired device")
+            }
         } finally { bytes.fill(0) }
     }
 

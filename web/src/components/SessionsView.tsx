@@ -48,6 +48,42 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function useComposerGuard() {
+  const composing = useRef<EventTarget | null>(null);
+  const imeKey = useRef(false);
+  const composingTap = useRef(false);
+  const isComposing = () => composing.current instanceof Element && composing.current.isConnected;
+  const formEvents = {
+    onCompositionStart: (e: React.CompositionEvent) => { composing.current = e.target; },
+    onCompositionEnd: () => { composing.current = null; },
+    onKeyDownCapture: (e: React.KeyboardEvent) => {
+      composingTap.current = false;
+      imeKey.current = e.nativeEvent.isComposing || e.keyCode === 229;
+    },
+    onKeyUpCapture: () => { imeKey.current = false; },
+    onPointerDownCapture: () => {
+      // A submit button may blur the field and end composition before its click.
+      composingTap.current = isComposing() || imeKey.current;
+      imeKey.current = false;
+    },
+    onClickCapture: (e: React.MouseEvent) => {
+      if (composingTap.current && e.target instanceof Element && e.target.closest('button[type="submit"]')) {
+        e.preventDefault();
+      }
+      composingTap.current = false;
+    },
+    onBlur: (e: React.FocusEvent) => {
+      if (composing.current === e.target) composing.current = null;
+      imeKey.current = false;
+    },
+  };
+  const blocked = () => isComposing() || imeKey.current;
+  return { formEvents, blocked, submit: (event: React.FormEvent, action: () => void) => {
+    event.preventDefault();
+    if (!blocked()) action();
+  } };
+}
+
 function stripMarkdownPreview(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, ' [code] ')
@@ -91,9 +127,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     () => localStorage.getItem('nocap-sessions-selected') || null,
   );
   const liveId = selectedKey?.startsWith('live:') ? selectedKey.slice(5) : null;
-  const stream = useHarnessStream(liveId);
+  const clearMissingThread = useCallback((id: string) => {
+    setSelectedKey(key => key === 'live:' + id ? null : key);
+  }, []);
+  const stream = useHarnessStream(liveId, clearMissingThread);
   const command = useCommandId();
-  const top = (stream.connected && stream.cookOrder !== null ? stream.cookOrder : recommendations).find(r => r.rank === 1);
+  const top = recommendations.find(r => r.rank === 1);
   const remaining = top?.session_remaining ?? top?.weekly_remaining;
   const topAccount = accounts.find(a => a.id === top?.account_id);
   const visibleThreads = stream.threads.filter(t =>
@@ -101,7 +140,15 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     [t.title, t.cwd, t.provider].some(s => s?.toLowerCase().includes(query.trim().toLowerCase())));
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [draftPrompt, setDraftPrompt] = useState('');
+  const [liveDrafts, setLiveDrafts] = useState<Record<string, string>>({});
+  const [archiveDrafts, setArchiveDrafts] = useState<Record<string, string>>({});
+  const draftPrompt = selectedKey ? archiveDrafts[selectedKey] ?? '' : '';
+  function setDraftPrompt(update: React.SetStateAction<string>) {
+    if (selectedKey) setArchiveDrafts(previous => ({ ...previous, [selectedKey]:
+      typeof update === 'function' ? update(previous[selectedKey] ?? '') : update }));
+  }
+  const archivedComposer = useComposerGuard();
+  const newComposer = useComposerGuard();
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -180,7 +227,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   useEffect(() => {
     if (selectedKey) {
       localStorage.setItem('nocap-sessions-selected', selectedKey);
-    }
+    } else localStorage.removeItem('nocap-sessions-selected');
   }, [selectedKey]);
 
   // Provider burn-priority score map (highest enabled account score per provider)
@@ -888,7 +935,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               </div>
               {top ? <div className="flex items-center gap-2 text-xs">
                 <strong>#1</strong><span className="truncate">{maskIdentity(top.label, privacy)}</span>
-                <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : Math.round(remaining) + '%'}</span>
+                <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : (top.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%'}</span>
                 {topAccount?.provider === 'codex' && !topAccount.is_active_local && <button type="button" className="underline" onClick={() => onActivateCodex(topAccount)}>{ko ? '전환' : 'Switch'}</button>}
               </div> : <p className="text-[11px] text-[var(--ink-muted)]">{ko ? '추천 계정 없음' : 'No recommendation'}</p>}
             </div>
@@ -1088,6 +1135,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       )}
 
       {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
+        draft={liveDrafts[liveId] ?? ''} setDraft={update => setLiveDrafts(previous => ({ ...previous,
+          [liveId]: typeof update === 'function' ? update(previous[liveId] ?? '') : update }))}
         toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
         {/* Minimal Airy Header */}
         <div
@@ -1557,10 +1606,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         {selectedSummary && (
           <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
             <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleOpenApp(selectedSummary.provider, draftPrompt);
-              }}
+              {...archivedComposer.formEvents}
+              onSubmit={e => archivedComposer.submit(e, () => handleOpenApp(selectedSummary.provider, draftPrompt))}
               className="mx-auto max-w-[740px]"
             >
               {selectedSummary.provider === 'antigravity' &&
@@ -1598,11 +1645,11 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   value={draftPrompt}
                   onChange={(e) => setDraftPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (archivedComposer.blocked()) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       if (!launching && draftPrompt.trim()) {
-                        handleOpenApp(selectedSummary.provider, draftPrompt);
+                        e.currentTarget.form?.requestSubmit();
                       }
                     }
                   }}
@@ -1744,10 +1791,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             </div>
 
             <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleStartNewChat();
-              }}
+              {...newComposer.formEvents}
+              onSubmit={e => newComposer.submit(e, handleStartNewChat)}
               className="space-y-4 p-5"
             >
               <div className="grid grid-cols-3 gap-2">
@@ -1844,10 +1889,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   value={newChatPrompt}
                   onChange={(e) => setNewChatPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (newComposer.blocked()) return;
                     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                       e.preventDefault();
-                      handleStartNewChat();
+                      e.currentTarget.form?.requestSubmit();
                     }
                   }}
                   placeholder={ko ? '어떤 작업을 시작할까요?' : 'What would you like to cook?'}
@@ -1907,7 +1952,8 @@ function statusLabel(status: ThreadRunStatus, ko: boolean) {
   return labels[status][ko ? 1 : 0];
 }
 
-function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
+function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSidebar, onToast }: {
+  draft: string; setDraft: React.Dispatch<React.SetStateAction<string>>;
   threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
   toggleSidebar: () => void; onToast: (message: string) => void;
 }) {
@@ -1917,7 +1963,7 @@ function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
     ? listed : snapshot?.thread;
   const cap = capabilities.find(c => c.provider === thread?.provider);
   const brand = thread && providerStyle[thread.provider];
-  const [draft, setDraft] = useState('');
+  const composer = useComposerGuard();
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [following, setFollowing] = useState(true);
@@ -1969,9 +2015,9 @@ function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
     const prompt = draft.trim();
     const turn = thread.active_turn_id;
     void perform(async () => {
-      const result = await command([threadId, turn, prompt], command_id => turn
+      const result = await command([threadId, turn, prompt, thread.settings], command_id => turn
         ? api.steerHarnessTurn(threadId, { expected_turn_id: turn, prompt, command_id })
-        : api.sendHarnessTurn(threadId, { prompt, command_id }));
+        : api.sendHarnessTurn(threadId, { prompt, settings: thread.settings, command_id }));
       if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
       setDraft(previous => previous === draft ? '' : previous);
     });
@@ -2030,7 +2076,7 @@ function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
 
     {thread && brand && <div className="mx-auto w-full max-w-[790px] shrink-0 space-y-2 px-4 py-3">
       <AvailabilityBanner cap={cap} ko={ko} onError={onToast}/>
-      <form onSubmit={e => { e.preventDefault(); sendDraft(); }}
+      <form {...composer.formEvents} onSubmit={e => composer.submit(e, sendDraft)}
         style={{ borderTopColor: brand.color }}
         className={'space-y-2.5 border border-[var(--border)] border-t-2 bg-[var(--surface-subtle)] px-4 py-3 shadow-sm ' + brand.composer}>
         {(cap?.cli_version || rate) && <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
@@ -2047,8 +2093,8 @@ function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
             : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
           className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm outline-none"
           onKeyDown={e => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendDraft(); }
+            if (composer.blocked()) return;
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
             if (e.key === 'Tab' && !e.shiftKey && slash.length) { e.preventDefault(); setDraft(slash[0] + ' '); }
           }}/>
         </div>
@@ -2062,7 +2108,7 @@ function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
               stream.remember(await api.updateHarnessSettings(threadId, settings));
             })}/>
           <div className="ml-auto flex gap-1">
-            {active && cap?.supports_interrupt && <button type="button" disabled={!ready || busy || thread.status === 'stopping'}
+            {active && cap?.supports_interrupt && <button type="button" disabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}
               className={actionClass} onClick={() => void perform(async () => {
                 const turn_id = thread.active_turn_id;
                 const result = await command(['interrupt', threadId, turn_id], command_id => api.interruptHarnessTurn(threadId, { turn_id, command_id }));

@@ -29,6 +29,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val scope = rememberCoroutineScope()
     val drafts = rememberSaveableStateHolder()
     val online = state.connection.status == "connected"
+    val canWrite = online && session.allowWrite && !studio.commandPending
+    val canApprove = online && session.allowApprovals && !studio.commandPending
     val snapshot = state.activeSnapshot?.takeIf { it.thread.threadId == state.selectedThreadId }
     val thread = state.threads.find { it.threadId == state.selectedThreadId } ?: snapshot?.thread
     val capability = state.capabilities.find { it.provider == thread?.provider }
@@ -51,7 +53,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 Button(onClick = {
                     closeDrawer()
                     newChat = true
-                }, enabled = online,
+                }, enabled = canWrite,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                     Icon(Icons.Default.Add, null)
                     Text("New chat")
@@ -97,6 +99,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     thread?.let { Text(it.provider.label, color = it.provider.accent(), style = MaterialTheme.typography.labelSmall) }
                 }
+                if (!session.allowWrite) Pill(if (session.allowApprovals) "Approvals only" else "Read only", amber())
                 if (thread?.provider == Provider.Codex) TextButton(onClick = { showDiff = true }) { Text("Diff") }
             }
             QuotaStrip(state.cookOrder)
@@ -134,7 +137,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(if (!online) "Connect to load threads" else if (state.threads.isEmpty()) "No threads yet" else "Select a thread",
                         style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { newChat = true }, enabled = online) { Text("New chat") }
+                    TextButton(onClick = { newChat = true }, enabled = canWrite) { Text("New chat") }
                 }
             } else {
                 key(thread.threadId) { ChatCanvas(snapshot, thread.provider, Modifier.weight(1f)) }
@@ -147,13 +150,13 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 }
                 UnavailableBanner(capability)
                 val liveSettings = capability?.supportsLiveSettings == true
-                var nextTurnSettings by remember(thread.threadId, thread.settings) { mutableStateOf(thread.settings) }
-                SettingsRibbon(if (liveSettings) thread.settings else nextTurnSettings, capability,
-                    online && capability?.available == true && (liveSettings || thread.status == "idle"), snapshot?.rateLimit) {
-                    if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it
-                }
                 drafts.SaveableStateProvider(thread.threadId) {
-                    Composer(thread, capability, online, if (liveSettings) null else nextTurnSettings, studio)
+                    var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
+                    SettingsRibbon(if (liveSettings) thread.settings else nextTurnSettings, capability,
+                        canWrite && capability?.available == true && (liveSettings || thread.status in setOf("idle", "error")), snapshot?.rateLimit) {
+                        if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it
+                    }
+                    Composer(thread, capability, canWrite, if (liveSettings) null else nextTurnSettings, studio)
                 }
             }
         }
@@ -163,9 +166,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         val lastChange = snapshot?.items?.lastOrNull { it.diff != null || it.kind == "diff" }
         DiffBottomSheet(snapshot?.latestDiff ?: lastChange?.diff ?: lastChange?.text) { showDiff = false }
     }
-    if (reviewThread == thread?.threadId && approvals.isNotEmpty()) ApprovalBottomSheet(approvals, online,
-        onDismiss = { reviewThread = null }, onResolve = studio::resolveApproval)
-    if (newChat) NewThreadDialog(state.capabilities, online, { newChat = false }, studio::createThread)
+    if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null) {
+        ApprovalBottomSheet(approvals, session.allowApprovals, canApprove, onDismiss = {
+            reviewThread = null
+            studio.closeApproval()
+        }, submitted = studio.submittedApproval?.takeIf { it.threadId == reviewThread },
+            ack = studio.commandFor("approval")?.ack, onResolve = studio::resolveApproval)
+    }
+    if (newChat) NewThreadDialog(state.capabilities, canWrite, studio.commandFor("create")?.ack, { newChat = false }, studio::createThread)
     if (preferences) {
         val reconnect = state.connection.status in setOf("disconnected", "error")
         AlertDialog(onDismissRequest = { preferences = false }, title = { Text("Connection settings") }, text = {
