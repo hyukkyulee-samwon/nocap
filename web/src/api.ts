@@ -22,6 +22,14 @@ import type {
   UsageAnalytics,
 } from './types';
 
+interface ActivateAccountResponse {
+  ok: boolean;
+  activated_label: string;
+  daemon_restarted: boolean;
+  daemon_note?: string | null;
+  dashboard: DashboardResponse;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -227,14 +235,13 @@ export const api = {
       body: JSON.stringify(prefs),
     }),
   activateCodexAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
-    request<{
-      ok: boolean;
-      activated_label: string;
-      daemon_restarted?: boolean;
-      daemon_note?: string | null;
-      dashboard: DashboardResponse;
-    }>(
+    request<ActivateAccountResponse>(
       `/api/accounts/${encodeURIComponent(id)}/activate-codex?lang=${lang}`,
+      { method: 'POST' },
+    ),
+  activateClaudeAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
+    request<ActivateAccountResponse>(
+      `/api/accounts/${encodeURIComponent(id)}/activate-claude?lang=${lang}`,
       { method: 'POST' },
     ),
   useBankedReset: (accountId: string, creditId: string, lang: 'en' | 'ko' = 'en') =>

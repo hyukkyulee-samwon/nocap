@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  LoaderCircle,
   MoreHorizontal,
   Play,
   RefreshCw,
@@ -45,6 +46,7 @@ interface Props {
   onEdit: () => void;
   onDelete: () => void;
   onActivateCodex?: () => void;
+  onActivateClaude?: () => void;
   onProbeReset?: () => void;
   onOpenUsage?: () => void;
   onUseBankedReset?: (creditId: string) => void;
@@ -92,6 +94,7 @@ export function AccountCard({
   onEdit,
   onDelete,
   onActivateCodex,
+  onActivateClaude,
   onProbeReset,
   onOpenUsage,
   onUseBankedReset,
@@ -152,6 +155,10 @@ export function AccountCard({
     !account.is_active_local &&
     account.has_credentials &&
     Boolean(onActivateCodex);
+  const isClaude = account.provider === 'claude';
+  const canSwitchClaude =
+    isClaude && !account.is_active_local && account.has_credentials && Boolean(onActivateClaude);
+  const switchLabel = isClaude ? 'Claude CLI' : 'CLI';
 
   return (
     <article
@@ -189,18 +196,20 @@ export function AccountCard({
               >
                 {account.token_estimate.tier_label}
               </span>
-              {account.provider === 'codex' && account.is_active_local && (
+              {(isClaude || account.provider === 'codex') && account.is_active_local && (
                 <span
                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
                   style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
                   title={
-                    ko
+                    isClaude
+                      ? ko ? '현재 Claude Code CLI에서 활성화된 계정입니다' : 'Currently active in Claude Code CLI'
+                      : ko
                       ? '현재 ~/.codex/auth.json에 활성화된 Codex 계정입니다'
                       : 'Currently active account in ~/.codex/auth.json'
                   }
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
-                  {ko ? '활성' : 'Active'}
+                  {isClaude ? (ko ? 'Claude CLI 활성' : 'Claude CLI') : (ko ? '활성' : 'Active')}
                 </span>
               )}
             </div>
@@ -210,13 +219,15 @@ export function AccountCard({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {canSwitchCodex && (
+            {(canSwitchCodex || canSwitchClaude) && (
               <button
                 type="button"
                 disabled={activating}
-                onClick={onActivateCodex}
+                onClick={canSwitchClaude ? onActivateClaude : onActivateCodex}
                 title={
-                  ko
+                  isClaude
+                    ? ko ? 'Claude Code CLI를 이 계정으로 전환합니다' : 'Switch Claude Code CLI to this account'
+                    : ko
                     ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다'
                     : 'Switch ~/.codex/auth.json and restart local Codex background daemon'
                 }
@@ -227,14 +238,14 @@ export function AccountCard({
                   color: 'var(--ink)',
                 }}
               >
-                <ArrowLeftRight className="h-3 w-3" />
+                {activating ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <ArrowLeftRight className="h-3 w-3" />}
                 {activating
                   ? ko
                     ? '전환 중...'
                     : 'Switching...'
                   : ko
-                    ? 'CLI 전환'
-                    : 'Switch CLI'}
+                    ? `${switchLabel} 전환`
+                    : `Switch ${switchLabel}`}
               </button>
             )}
 
