@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -14,13 +14,14 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Smartphone,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { ProviderKind, PublicAccount, SessionDetail, SessionSummary } from '../types';
+import type { BurnRecommendation, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionSummary, ThreadRunStatus } from '../types';
 import {
   formatCountdown,
   formatShortDate,
@@ -31,11 +32,19 @@ import {
 } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 
+import { useCommandId, useHarnessStream } from './studio/useHarnessStream';
+import ProviderControlsBar, { AvailabilityBanner, providerStyle } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { PlanCard } from './studio/ChatItemRenderer';
+import ApprovalCard from './studio/ApprovalCard';
+import DiffDrawer from './studio/DiffDrawer';
+
 interface Props {
   lang: Lang;
   privacy: boolean;
   accounts: PublicAccount[];
-  onOpenSetup: () => void;
+  recommendations: BurnRecommendation[];
+  onActivateCodex: (account: PublicAccount) => void;
+  onOpenPairing: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -61,7 +70,7 @@ function groupBucket(iso: string, ko: boolean): string {
   return ko ? '이전' : 'Earlier';
 }
 
-export default function SessionsView({ lang, privacy, accounts, onToast }: Props) {
+export default function SessionsView({ lang, privacy, accounts, recommendations, onActivateCodex, onOpenPairing, onToast }: Props) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,13 +90,24 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
   const [selectedKey, setSelectedKey] = useState<string | null>(
     () => localStorage.getItem('nocap-sessions-selected') || null,
   );
+  const liveId = selectedKey?.startsWith('live:') ? selectedKey.slice(5) : null;
+  const stream = useHarnessStream(liveId);
+  const command = useCommandId();
+  const top = (stream.connected && stream.cookOrder !== null ? stream.cookOrder : recommendations).find(r => r.rank === 1);
+  const remaining = top?.session_remaining ?? top?.weekly_remaining;
+  const topAccount = accounts.find(a => a.id === top?.account_id);
+  const visibleThreads = stream.threads.filter(t =>
+    (providerFilter === 'all' || t.provider === providerFilter) &&
+    [t.title, t.cwd, t.provider].some(s => s?.toLowerCase().includes(query.trim().toLowerCase())));
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [newChatOpen, setNewChatOpen] = useState(false);
-  const [newChatProvider, setNewChatProvider] = useState<'codex' | 'claude'>('codex');
+  const [newSettings, setNewSettings] = useState<ProviderSettings>({ provider: 'codex' });
+  const newChatProvider = newSettings.provider;
+  const newCap = stream.capabilities.find(c => c.provider === newChatProvider);
   const [newChatCwd, setNewChatCwd] = useState('');
   const [newChatPrompt, setNewChatPrompt] = useState('');
   const [startingNewChat, setStartingNewChat] = useState(false);
@@ -116,9 +136,9 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distanceFromBottom < 120;
+    const near = distanceFromBottom <= 3;
     isNearBottomRef.current = near;
-    setShowScrollBottom(distanceFromBottom > 160);
+    setShowScrollBottom(!near);
   }, []);
 
   // Global ChatGPT-like keyboard shortcuts (Cmd+K search, Cmd+\ sidebar toggle)
@@ -180,6 +200,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
       const list = await api.getSessions(50);
       setSessions(list);
       setSelectedKey((prev) => {
+        if (prev?.startsWith('live:')) return prev;
         if (prev && list.some((s) => `${s.provider}:${s.id}` === prev)) return prev;
         // Default selection: prefer actively running session first
         const running = list.find((s) => s.status === 'active') ?? list[0];
@@ -288,7 +309,10 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
     const isNewThread = lastSessionIdRef.current !== key;
     lastSessionIdRef.current = key;
     if (isNewThread || isNearBottomRef.current) {
-      requestAnimationFrame(() => scrollToBottom(false));
+      const frame = requestAnimationFrame(() => {
+        if (isNewThread || isNearBottomRef.current) scrollToBottom(false);
+      });
+      return () => cancelAnimationFrame(frame);
     } else {
       handleThreadScroll();
     }
@@ -436,72 +460,15 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
 
     if (launching) return;
 
-    // Instant 0ms optimistic render ONLY for Codex/Claude where CLI delivers directly to exact UUID
-    if (isDirectThreadSend && selectedSummary && isCliDirect) {
-      // Invalidate any already in-flight poll response so it can't clobber optimistic message
-      detailReqSeqRef.current += 1;
-      setDraftPrompt('');
-      setDetail((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          active_run: true,
-          last_run_error: null,
-          messages: [
-            ...prev.messages,
-            {
-              role: 'user',
-              text: trimmedPrompt,
-              timestamp: new Date().toISOString(),
-              model: null,
-            },
-          ],
-        };
-      });
-      requestAnimationFrame(() => scrollToBottom(true));
-    }
-
     setLaunching(true);
     try {
-      if (isDirectThreadSend && selectedSummary) {
-        const res = await api.sendSessionPrompt({
-          provider,
-          session_id: selectedSummary.id,
-          resume_id: selectedSummary.resume_id,
-          cwd: selectedSummary.cwd,
-          prompt: trimmedPrompt,
-          auto_send: false,
-        });
-        if (res.mode === 'native_cli_queued') {
-          setDetail((prev) => (prev ? { ...prev, active_run: false, last_run_error: null } : prev));
-          onToast(
-            ko
-              ? 'Codex 앱에서 열려 있는 스레드라 대기열(queue)로 안전하게 전달했습니다 — Codex 앱이 이어서 실행합니다.'
-              : res.hint || 'Thread is open in Codex Desktop — queued your prompt directly into that live thread.',
-          );
-        } else if (res.mode === 'native_cli') {
-          onToast(
-            ko
-              ? `${res.target} 해당 세션(${selectedSummary.project || '원본 프로젝트'})으로 직접 실행 중...`
-              : `Resumed exact ${res.target} thread${selectedSummary.project ? ` (${selectedSummary.project})` : ''}...`,
-          );
-        } else {
-          setDraftPrompt('');
-          onToast(
-            ko
-              ? '프롬프트를 안전하게 복사하고 Antigravity를 열었습니다. 해당 대화를 선택한 뒤 ⌘V로 붙여넣어 주세요.'
-              : res.hint || 'Copied safely — select the matching chat in Antigravity, then press ⌘V.',
-          );
-        }
-        const p = selectedSummary.provider;
-        const sid = selectedSummary.id;
-        if (isCliDirect) {
-          scheduleTimer(() => {
-            loadSessions(false);
-            loadDetail(p, sid, false);
-          }, 1200);
-          scheduleTimer(() => loadDetail(p, sid, false), 3000);
-        }
+      if (isDirectThreadSend && sessionCtx && isCliDirect) {
+        if (!sessionCtx.resume_id) throw Error(ko ? '이 기록에 원본 대화 ID가 없습니다.' : 'This transcript has no native resume ID.');
+        const body = { provider, cwd: sessionCtx.cwd ?? undefined, resume_id: sessionCtx.resume_id, initial_prompt: trimmedPrompt };
+        const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+        stream.remember(thread);
+        setSelectedKey(prev => prev === selectedKey ? 'live:' + thread.thread_id : prev);
+        setDraftPrompt(prev => prev === prompt ? '' : prev);
         return;
       }
 
@@ -514,8 +481,11 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
         auto_paste: false,
         auto_send: false,
       });
+      if (res.copied_prompt) setDraftPrompt(prev => prev === prompt ? '' : prev);
       onToast(
-        res.deep_linked
+        provider === 'antigravity' && res.copied_prompt
+          ? (ko ? '프롬프트를 복사했습니다. 앱에서 대화를 선택하고 붙여넣으세요.' : 'Prompt copied. Select the conversation in Antigravity and paste.')
+          : res.deep_linked
           ? ko
             ? `${res.app_opened}의 해당 대화로 바로 이동했습니다.`
             : `Opened exact thread in ${res.app_opened}.`
@@ -528,12 +498,6 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               : `Opened ${res.app_opened}`,
       );
     } catch (e) {
-      if (isDirectThreadSend && isCliDirect && trimmedPrompt) {
-        setDraftPrompt(trimmedPrompt);
-        if (selectedSummary) {
-          loadDetail(selectedSummary.provider, selectedSummary.id, false);
-        }
-      }
       const rawMsg = e instanceof Error ? e.message : 'Failed to send prompt';
       if (rawMsg.startsWith('CODEX_ACTIVE_WRITER:') || rawMsg.includes('already has an active writer')) {
         onToast(
@@ -650,42 +614,16 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
 
   const handleStartNewChat = async () => {
     const prompt = newChatPrompt.trim();
-    if (!prompt || startingNewChat) return;
+    if (startingNewChat || !newCap?.available) return;
     setStartingNewChat(true);
     try {
-      const targetProvider = newChatProvider;
-      const res = await api.startNewSession({
-        provider: targetProvider,
-        cwd: newChatCwd.trim() || null,
-        prompt,
-      });
+      const body = { provider: newChatProvider, cwd: newChatCwd.trim() || undefined,
+        initial_prompt: prompt || undefined, settings: newSettings };
+      const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+      stream.remember(thread);
+      setSelectedKey('live:' + thread.thread_id);
       setNewChatPrompt('');
       setNewChatOpen(false);
-      onToast(
-        ko
-          ? `새 ${targetProvider === 'codex' ? 'Codex' : 'Claude'} 대화를 시작했습니다 (${privacy ? 'workspace' : res.cwd}). 잠시 후 목록에 표시됩니다.`
-          : `Started a new ${targetProvider === 'codex' ? 'Codex' : 'Claude'} chat in ${privacy ? 'workspace' : res.cwd}.`,
-      );
-      const beforeIds = new Set(sessions.map((s) => `${s.provider}:${s.id}`));
-      let selectedCreated = false;
-      const pollForNew = async () => {
-        if (selectedCreated) return;
-        try {
-          const list = await api.getSessions(50);
-          setSessions(list);
-          const created = list.find(
-            (s) => s.provider === targetProvider && !beforeIds.has(`${s.provider}:${s.id}`),
-          );
-          if (created) {
-            selectedCreated = true;
-            setSelectedKey(`${created.provider}:${created.id}`);
-          }
-        } catch {
-          // ignore
-        }
-      };
-      scheduleTimer(pollForNew, 1800);
-      scheduleTimer(pollForNew, 4200);
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Failed to start new chat');
     } finally {
@@ -733,10 +671,10 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               <button
                 type="button"
                 onClick={() => {
-                  if (!newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
+                  if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
                   setNewChatOpen(true);
                 }}
-                title={ko ? '새 대화 시작 (Codex / Claude)' : 'New Chat (Codex / Claude)'}
+                title={ko ? '새 대화' : 'New Chat'}
                 className="rounded-xl border p-2 transition hover:opacity-80 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--btn-primary-bg)',
@@ -748,7 +686,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               </button>
               <button
                 type="button"
-                onClick={() => loadSessions(true)}
+                onClick={() => { loadSessions(true); stream.refresh(); }}
                 disabled={refreshing}
                 title={ko ? '새로고침' : 'Refresh'}
                 className="rounded-xl border p-2 transition hover:opacity-75 cursor-pointer"
@@ -838,12 +776,33 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
 
           {/* Grouped Chat List */}
           <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
+            {(['needs_approval', 'running', 'other'] as const).map(group => {
+              const bucket = visibleThreads.filter(t => (t.pending_approval_count || t.status === 'needs_approval'
+                ? 'needs_approval' : ['running', 'stopping'].includes(t.status) ? 'running' : 'other') === group)
+                .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+              if (!bucket.length) return null;
+              return <section key={group}>
+                <h3 className="flex items-center gap-2 px-2.5 pb-1 text-[11px] font-semibold text-[var(--ink-muted)]">
+                  {group !== 'other' && <span className={'h-2 w-2 animate-pulse rounded-full ' +
+                    (group === 'needs_approval' ? 'bg-amber-500' : 'bg-emerald-500')}/>}
+                  {group === 'needs_approval' ? (ko ? '승인 필요' : 'Needs Approval') : group === 'running'
+                    ? (ko ? '스트리밍 중' : 'Live Streaming') : (ko ? '라이브 대화' : 'Harness threads')}
+                </h3>
+                {bucket.map(t => <button type="button" key={t.thread_id} onClick={() => setSelectedKey('live:' + t.thread_id)}
+                  aria-pressed={liveId === t.thread_id}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-[var(--surface-hover)] aria-pressed:bg-[var(--surface-hover)]">
+                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: providerStyle[t.provider].color }}/>
+                  <span className="truncate">{maskText(t.title, providerStyle[t.provider].name)}</span>
+                  {t.pending_approval_count > 0 && <span className="ml-auto rounded-full bg-amber-500/15 px-2">{t.pending_approval_count}</span>}
+                </button>)}
+              </section>;
+            })}
             {loading ? (
               <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
                 {ko ? '세션 불러오는 중...' : 'Loading sessions...'}
               </div>
             ) : groupedSessions.length === 0 ? (
-              <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+              <div hidden={visibleThreads.length > 0} className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
                 {ko ? '표시할 대화가 없습니다.' : 'No sessions found.'}
               </div>
             ) : (
@@ -920,6 +879,19 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
 
           {/* Expandable Live Quota Mini-Strip + Terminal-Only Dock */}
           <div className="border-t p-2.5 space-y-2" style={{ borderColor: 'var(--border)' }}>
+            <div className="space-y-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-[11px]">{ko ? '소진 순서' : 'Cook Order'}</strong>
+                <button type="button" onClick={onOpenPairing} className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] hover:bg-[var(--surface-hover)]">
+                  <Smartphone size={12}/>{ko ? '모바일 페어링' : 'Mobile Pair'}
+                </button>
+              </div>
+              {top ? <div className="flex items-center gap-2 text-xs">
+                <strong>#1</strong><span className="truncate">{maskIdentity(top.label, privacy)}</span>
+                <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : Math.round(remaining) + '%'}</span>
+                {topAccount?.provider === 'codex' && !topAccount.is_active_local && <button type="button" className="underline" onClick={() => onActivateCodex(topAccount)}>{ko ? '전환' : 'Switch'}</button>}
+              </div> : <p className="text-[11px] text-[var(--ink-muted)]">{ko ? '추천 계정 없음' : 'No recommendation'}</p>}
+            </div>
             {providerQuotaSummary.length > 0 && (
               <div
                 className="max-h-[260px] space-y-1 overflow-y-auto rounded-xl border p-2"
@@ -1115,8 +1087,8 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
         </aside>
       )}
 
-      {/* Right Main ChatGPT-style Conversation Canvas */}
-      <section className="relative flex min-w-0 flex-1 flex-col">
+      {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
+        toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
         {/* Minimal Airy Header */}
         <div
           className="flex h-12 shrink-0 items-center justify-between gap-3 px-4"
@@ -1514,7 +1486,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                         ? ko
                           ? '이 스레드가 Codex 앱(또는 다른 터미널)에서 이미 열려 있어 직접 쓰기가 충돌했습니다. Codex 앱에서 해당 스레드를 열어 바로 보내시거나, 앱에서 스레드를 닫은 뒤 다시 시도해 주세요.'
                           : 'This thread is already active in Codex Desktop (or another CLI). Open this thread in Codex Desktop to continue directly, or close it there first.'
-                        : detail.last_run_error}
+                        : privacy ? (ko ? '실행 실패' : 'Run failed') : detail.last_run_error}
                     </span>
                     {selectedSummary.provider === 'codex' &&
                       (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') ||
@@ -1591,6 +1563,8 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               }}
               className="mx-auto max-w-[740px]"
             >
+              {selectedSummary.provider === 'antigravity' &&
+                <AvailabilityBanner cap={stream.capabilities.find(c => c.provider === 'antigravity')} ko={ko} onError={onToast}/>}
               {selectedSummary.provider === 'antigravity' && (
                 <div
                   className="mb-2 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[11px]"
@@ -1624,7 +1598,8 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                   value={draftPrompt}
                   onChange={(e) => setDraftPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       if (!launching && draftPrompt.trim()) {
                         handleOpenApp(selectedSummary.provider, draftPrompt);
@@ -1729,7 +1704,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
             </form>
           </div>
         )}
-      </section>
+      </section>}
 
       {/* New Chat Modal (Codex / Claude via Native CLI) */}
       {newChatOpen && (
@@ -1754,13 +1729,13 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                 </h3>
                 <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
                   {ko
-                    ? '선택한 프로젝트 폴더에서 Codex 또는 Claude 새 스레드를 바로 시작합니다.'
-                    : 'Starts a fresh Codex or Claude thread directly inside your chosen project directory.'}
+                    ? '프로젝트와 모델 설정을 선택하세요.'
+                    : 'Choose a workspace and model settings.'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setNewChatOpen(false)}
+                disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
                 className="rounded-lg p-1.5 transition hover:opacity-70 cursor-pointer"
                 style={{ color: 'var(--ink-muted)' }}
               >
@@ -1775,11 +1750,12 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               }}
               className="space-y-4 p-5"
             >
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 {(
                   [
                     { id: 'codex', label: 'OpenAI Codex', dot: '#10b981' },
-                    { id: 'claude', label: 'Claude Code', dot: '#d97706' },
+                    { id: 'claude', label: 'Claude Code', dot: '#c77750' },
+                    { id: 'antigravity', label: 'Antigravity', dot: '#6366f1' },
                   ] as const
                 ).map((p) => {
                   const active = newChatProvider === p.id;
@@ -1787,7 +1763,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                     <button
                       key={p.id}
                       type="button"
-                      onClick={() => setNewChatProvider(p.id)}
+                      disabled={startingNewChat} onClick={() => setNewSettings({ provider: p.id })}
                       className="flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-semibold transition cursor-pointer"
                       style={
                         active
@@ -1810,13 +1786,19 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                 })}
               </div>
 
+              <ProviderControlsBar settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
+              <AvailabilityBanner cap={newCap} ko={ko} onError={onToast}/>
+              {!newCap && <p role="status" className="text-xs">{stream.error
+                ? (ko ? '하네스에 연결할 수 없습니다. 데몬 상태를 확인하세요.' : 'Harness unavailable. Check the daemon connection.')
+                : (ko ? '하네스 연결 대기 중…' : 'Waiting for harness capabilities…')}</p>}
               <div className="space-y-1.5">
                 <label className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
                   <FolderOpen className="h-3.5 w-3.5" />
-                  <span>{ko ? '프로젝트 경로 (선택, 비우면 홈 디렉토리)' : 'Project directory (optional, defaults to ~)'}</span>
+                  <span>{ko ? '프로젝트 경로 (선택)' : 'Workspace directory (optional)'}</span>
                 </label>
                 <input
-                  type="text"
+                  type={privacy ? 'password' : 'text'}
+                  autoComplete="off" disabled={startingNewChat}
                   value={newChatCwd}
                   onChange={(e) => setNewChatCwd(e.target.value)}
                   placeholder="~/Documents/my-project"
@@ -1854,14 +1836,16 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
 
               <div className="space-y-1.5">
                 <label className="block text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-                  {ko ? '첫 프롬프트' : 'First prompt'}
+                  {ko ? '첫 프롬프트 (선택)' : 'First prompt (optional)'}
                 </label>
                 <textarea
                   rows={3}
+                  disabled={startingNewChat}
                   value={newChatPrompt}
                   onChange={(e) => setNewChatPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                       e.preventDefault();
                       handleStartNewChat();
                     }
@@ -1879,7 +1863,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setNewChatOpen(false)}
+                  disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
                   className="rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
                   style={{
                     backgroundColor: 'var(--surface)',
@@ -1891,7 +1875,7 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
                 </button>
                 <button
                   type="submit"
-                  disabled={startingNewChat || !newChatPrompt.trim()}
+                  disabled={startingNewChat || !newCap?.available}
                   className="rounded-lg px-4 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-40"
                   style={{
                     backgroundColor: 'var(--btn-primary-bg)',
@@ -1913,4 +1897,185 @@ export default function SessionsView({ lang, privacy, accounts, onToast }: Props
       )}
     </div>
   );
+}
+
+function statusLabel(status: ThreadRunStatus, ko: boolean) {
+  const labels = {
+    idle: ['Ready', '준비됨'], running: ['Streaming', '스트리밍 중'], stopping: ['Stopping', '중단 중'],
+    needs_approval: ['Needs approval', '승인 필요'], error: ['Failed', '실패'],
+  };
+  return labels[status][ko ? 1 : 0];
+}
+
+function LivePane({ threadId, stream, ko, privacy, toggleSidebar, onToast }: {
+  threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
+  toggleSidebar: () => void; onToast: (message: string) => void;
+}) {
+  const { snapshot, connected, capabilities } = stream;
+  const listed = stream.threads.find(t => t.thread_id === threadId);
+  const thread = listed && (!snapshot || (listed.epoch === snapshot.epoch && listed.last_seq >= snapshot.seq))
+    ? listed : snapshot?.thread;
+  const cap = capabilities.find(c => c.provider === thread?.provider);
+  const brand = thread && providerStyle[thread.provider];
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+  const [following, setFollowing] = useState(true);
+  const follow = useRef(true);
+  const viewport = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const draftField = useRef<HTMLTextAreaElement>(null);
+  const pending = useRef(false);
+  const command = useCommandId();
+  const diff = snapshot?.latest_diff ?? '';
+  const lines = useMemo(() => diff ? diff.trimEnd().split('\n').length : 0, [diff]);
+  const rate = snapshot?.rate_limit;
+  const ready = !!(connected && stream.synchronized && cap?.available && snapshot);
+  const active = !!thread?.active_turn_id || thread?.status === 'running' || thread?.status === 'needs_approval' || thread?.status === 'stopping';
+  const canSteer = thread?.status === 'running' && !!thread.active_turn_id && cap?.supports_steer;
+  const canSend = ready && !busy && draft.trim().length > 0 && (!active || canSteer);
+  const slash = thread?.provider === 'claude' && /^\/[^\s]*$/.test(draft)
+    ? (cap?.slash_commands ?? []).map(c => c.startsWith('/') ? c : '/' + c).filter(c => c.startsWith(draft)).slice(0, 8) : [];
+
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    const body = content.current;
+    if (!el || !body) return;
+    // Includes delayed Markdown layout, expanding approvals, and composer resize.
+    const observer = new ResizeObserver(() => {
+      if (follow.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(body);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+  }, [snapshot]);
+  useLayoutEffect(() => {
+    const el = draftField.current;
+    if (el) { el.style.height = 'auto'; el.style.height = Math.min(144, el.scrollHeight) + 'px'; }
+  }, [draft, thread?.thread_id]);
+  async function perform(action: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    try { await action(); await stream.refresh(); }
+    catch (e) { onToast(privacy ? (ko ? '요청 실패' : 'Request failed') : e instanceof Error ? e.message : String(e)); }
+    finally { pending.current = false; setBusy(false); }
+  }
+  function sendDraft() {
+    if (!thread || !canSend) return;
+    const prompt = draft.trim();
+    const turn = thread.active_turn_id;
+    void perform(async () => {
+      const result = await command([threadId, turn, prompt], command_id => turn
+        ? api.steerHarnessTurn(threadId, { expected_turn_id: turn, prompt, command_id })
+        : api.sendHarnessTurn(threadId, { prompt, command_id }));
+      if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
+      setDraft(previous => previous === draft ? '' : previous);
+    });
+  }
+  const actionClass = 'inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 hover:bg-[var(--surface-hover)]';
+  return <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--surface)]">
+    <header className="flex min-h-12 flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-2">
+      <button type="button" onClick={toggleSidebar} title={ko ? '사이드바 전환 (⌘\\)' : 'Toggle sidebar (⌘\\)'} className="p-1"><PanelLeftOpen size={16}/></button>
+      {thread && brand && <>
+        <span className={'rounded-full px-2.5 py-1 text-[11px] font-semibold ' + brand.badge}>{brand.name}</span>
+        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{privacy ? (ko ? '라이브 대화' : 'Live thread') : thread.title}</h2>
+        <span className="text-[11px] text-[var(--ink-muted)]">{connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
+        {thread.provider === 'codex' && !privacy && <button type="button" className={actionClass} onClick={() => setShowDiff(true)}>
+          {ko ? '턴 변경 사항' : 'Turn Diff'}{lines > 0 && <span className="rounded bg-[var(--surface-subtle)] px-1 font-mono">{lines}</span>}
+        </button>}
+        <button type="button" className={actionClass} title={ko ? '앱 열기' : 'Open native app'}
+          onClick={() => api.openNativeApp({ provider: thread.provider, cwd: thread.cwd, auto_paste: false, auto_send: false })
+            .catch(e => onToast(String(e)))}><ArrowUpRight size={14}/></button>
+      </>}
+    </header>
+
+    <div ref={viewport} onScroll={e => {
+      const el = e.currentTarget;
+      follow.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 3;
+      setFollowing(follow.current);
+    }} className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-6">
+      <div ref={content} className="mx-auto max-w-[740px] space-y-4 py-6">
+        {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
+        {!snapshot ? <p role="status" hidden={!!stream.error} className="py-10 text-center text-sm text-[var(--ink-muted)]">
+          {connected ? (ko ? '대화 불러오는 중…' : 'Loading conversation…') : (ko ? '하네스 연결 대기 중…' : 'Waiting for harness connection…')}
+        </p> : privacy ? <p className="text-center text-sm text-[var(--ink-muted)]">
+          {ko ? '프라이버시 모드에서 대화와 승인 세부 정보를 숨깁니다.' : 'Conversation and approval details are hidden in privacy mode.'}
+        </p> : <>
+          {!snapshot.items.length && !snapshot.pending_approvals.length &&
+            <div className="py-14 text-center"><h3 className={'text-xl ' + (thread?.provider === 'claude' ? 'font-serif' : 'font-semibold')}>
+              {brand?.name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread?.cwd || (ko ? '새 대화' : 'New conversation')}</p></div>}
+          <ChatItemRenderer items={snapshot.items} provider={snapshot.thread.provider} ko={ko}/>
+          {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
+            <PlanCard steps={snapshot.latest_plan} ko={ko}/>}
+          {snapshot.pending_approvals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
+            approval={a} ko={ko} disabled={!ready} resolve={async resolution => {
+              const result = await api.resolveHarnessApproval(a.approval_id, resolution);
+              if (!result.ok) throw Error(ko ? '승인 처리 실패' : 'Approval request failed');
+              stream.refresh();
+            }}/>)}
+          {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
+            <p role="alert" className="text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
+        </>}
+      </div>
+    </div>
+    {!following && <button type="button" className={actionClass + ' mx-auto'} onClick={() => {
+      follow.current = true;
+      if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+      setFollowing(true);
+    }}><ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}</button>}
+
+    {thread && brand && <div className="mx-auto w-full max-w-[790px] shrink-0 space-y-2 px-4 py-3">
+      <AvailabilityBanner cap={cap} ko={ko} onError={onToast}/>
+      <form onSubmit={e => { e.preventDefault(); sendDraft(); }}
+        style={{ borderTopColor: brand.color }}
+        className={'space-y-2.5 border border-[var(--border)] border-t-2 bg-[var(--surface-subtle)] px-4 py-3 shadow-sm ' + brand.composer}>
+        {(cap?.cli_version || rate) && <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
+          {cap?.cli_version && <span className="font-mono">{thread.provider === 'antigravity' ? 'agy' : thread.provider} {cap.cli_version}</span>}
+          {rate && <span className="ml-auto rounded-full bg-[var(--surface)] px-2 py-1" title={rate.resets_at}>
+            {ko ? '사용 제한' : 'Rate limit'} · {[rate.status, rate.window_label].filter(Boolean).join(' · ')}{rate.utilization != null && ' · ' + rate.utilization}
+          </span>}
+        </div>}
+        <div className="flex items-baseline gap-2">
+          {thread.provider === 'claude' && <span aria-hidden="true" className="font-mono text-[var(--warn-ink)]">❯</span>}
+          <textarea ref={draftField} rows={1} value={draft} onChange={e => setDraft(e.target.value)}
+          aria-label={ko ? '메시지' : 'Message'} placeholder={thread.provider === 'claude'
+            ? (ko ? 'Claude에 요청하거나 / 명령을 입력하세요' : 'Ask Claude, or type / for commands')
+            : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
+          className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm outline-none"
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendDraft(); }
+            if (e.key === 'Tab' && !e.shiftKey && slash.length) { e.preventDefault(); setDraft(slash[0] + ' '); }
+          }}/>
+        </div>
+        {!!slash.length && <div className="flex flex-wrap gap-1">
+          {slash.map(c => <button type="button" key={c} className={actionClass} onClick={() => { setDraft(c + ' '); draftField.current?.focus(); }}>{c}</button>)}
+        </div>}
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <ProviderControlsBar cap={cap} settings={thread.settings} ko={ko}
+            disabled={!ready || busy || (active && !cap?.supports_live_settings)}
+            onChange={settings => void perform(async () => {
+              stream.remember(await api.updateHarnessSettings(threadId, settings));
+            })}/>
+          <div className="ml-auto flex gap-1">
+            {active && cap?.supports_interrupt && <button type="button" disabled={!ready || busy || thread.status === 'stopping'}
+              className={actionClass} onClick={() => void perform(async () => {
+                const turn_id = thread.active_turn_id;
+                const result = await command(['interrupt', threadId, turn_id], command_id => api.interruptHarnessTurn(threadId, { turn_id, command_id }));
+                if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
+              })}><Square size={12}/>{ko ? '중단' : 'Stop'}</button>}
+            {(!active || canSteer) && <button type="submit" disabled={!canSend}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] disabled:opacity-40">
+              <ArrowUp size={14}/>{active ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send')}
+            </button>}
+          </div>
+        </div>
+      </form>
+    </div>}
+    {showDiff && !privacy && <DiffDrawer diff={diff} ko={ko} onClose={() => setShowDiff(false)}/>}
+  </section>;
 }
