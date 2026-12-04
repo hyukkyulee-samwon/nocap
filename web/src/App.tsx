@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sun } from 'lucide-react';
 import { api } from './api';
 import { TEXT, type Lang } from './i18n';
 import type { AnalyticsRange, AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
@@ -11,6 +11,7 @@ import { NewsPanel } from './components/NewsPanel';
 import { LogoMark } from './components/Logo';
 import type { SettingsTab } from './components/SetupGuideModal';
 
+const RemotePairingModal = lazy(() => import('./components/studio/RemotePairingModal'));
 const SessionsView = lazy(() => import('./components/SessionsView'));
 const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
 const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
@@ -123,6 +124,7 @@ export default function App() {
   const [groupByProvider, setGroupByProvider] = useState<boolean>(
     () => localStorage.getItem('nocap-quotas-group') === '1',
   );
+  const [pairingOpen, setPairingOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   // Keep Settings mounted after its first open so pending operations survive dismissal.
   const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
@@ -886,6 +888,11 @@ export default function App() {
               </button>
             )}
 
+            <button type="button" onClick={() => setPairingOpen(true)}
+              title={lang === 'ko' ? '모바일 페어링' : 'Mobile pairing'}
+              className="rounded-lg border border-[var(--border)] p-2 text-[var(--ink-secondary)]">
+              <Smartphone size={14}/>
+            </button>
             <button
               onClick={() => openSettings()}
               title={lang === 'ko' ? '설정 (⌘,)' : 'Settings (⌘,)'}
@@ -1028,6 +1035,10 @@ export default function App() {
         </div>
       )}
 
+      {pairingOpen && <LazyChunkBoundary lang={lang}><Suspense fallback={null}>
+        <RemotePairingModal lang={lang} privacy={privacy} onClose={() => setPairingOpen(false)}/>
+      </Suspense></LazyChunkBoundary>}
+
       {/* Main Workspace */}
       {view === 'sessions' ? (
         <LazyChunkBoundary lang={lang}>
@@ -1036,7 +1047,9 @@ export default function App() {
               lang={lang}
               privacy={privacy}
               accounts={data?.accounts ?? []}
-              onOpenSetup={() => openSettings('setup', false)}
+              recommendations={data?.recommendations ?? []}
+              onActivateCodex={handleActivateCodex}
+              onOpenPairing={() => setPairingOpen(true)}
               onToast={showToast}
             />
           </Suspense>
