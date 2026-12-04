@@ -1,0 +1,266 @@
+package com.nocap.mobile.core
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+
+val WireJson = Json {
+    ignoreUnknownKeys = true
+    classDiscriminator = "provider"
+}
+
+@Serializable
+enum class Provider(val label: String) {
+    @SerialName("codex") Codex("Codex"),
+    @SerialName("claude") Claude("Claude Code"),
+    @SerialName("antigravity") Antigravity("Antigravity"),
+}
+
+@Serializable
+sealed interface ProviderSettings {
+    val model: String?
+    val effort: String?
+
+    @Serializable @SerialName("codex")
+    data class Codex(
+        override val model: String? = null,
+        override val effort: String? = null,
+        @SerialName("service_tier") val serviceTier: String? = null,
+        @SerialName("approval_policy") val approvalPolicy: String? = null,
+        @SerialName("sandbox_mode") val sandboxMode: String? = null,
+    ) : ProviderSettings
+
+    @Serializable @SerialName("claude")
+    data class Claude(
+        override val model: String? = null,
+        override val effort: String? = null,
+        @SerialName("permission_mode") val permissionMode: String? = null,
+        @SerialName("allowed_tools") val allowedTools: List<String> = emptyList(),
+    ) : ProviderSettings
+
+    @Serializable @SerialName("antigravity")
+    data class Antigravity(
+        override val model: String? = null,
+        override val effort: String? = null,
+        val mode: String? = null,
+    ) : ProviderSettings
+}
+
+fun Provider.defaultSettings(): ProviderSettings = when (this) {
+    Provider.Codex -> ProviderSettings.Codex()
+    Provider.Claude -> ProviderSettings.Claude()
+    Provider.Antigravity -> ProviderSettings.Antigravity()
+}
+
+@Serializable
+data class ServiceTierOption(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+)
+
+@Serializable
+data class ModelOption(
+    val id: String,
+    @SerialName("display_name") val displayName: String,
+    val description: String? = null,
+    @SerialName("default_effort") val defaultEffort: String? = null,
+    @SerialName("supported_efforts") val supportedEfforts: List<String> = emptyList(),
+    @SerialName("service_tiers") val serviceTiers: List<ServiceTierOption> = emptyList(),
+    @SerialName("is_default") val isDefault: Boolean = false,
+)
+
+@Serializable
+data class ProviderCapabilities(
+    val provider: Provider,
+    val available: Boolean,
+    val surface: String,
+    @SerialName("cli_version") val cliVersion: String? = null,
+    @SerialName("unavailable_reason") val unavailableReason: String? = null,
+    @SerialName("install_hint") val installHint: String? = null,
+    @SerialName("supports_streaming") val supportsStreaming: Boolean,
+    @SerialName("supports_steer") val supportsSteer: Boolean,
+    @SerialName("supports_interrupt") val supportsInterrupt: Boolean,
+    @SerialName("supports_approvals") val supportsApprovals: Boolean,
+    @SerialName("supports_live_settings") val supportsLiveSettings: Boolean,
+    val models: List<ModelOption> = emptyList(),
+    @SerialName("permission_modes") val permissionModes: List<String> = emptyList(),
+    @SerialName("approval_policies") val approvalPolicies: List<String> = emptyList(),
+    @SerialName("sandbox_modes") val sandboxModes: List<String> = emptyList(),
+    @SerialName("slash_commands") val slashCommands: List<String> = emptyList(),
+    @SerialName("observed_at") val observedAt: String,
+)
+
+@Serializable
+data class HarnessThreadSummary(
+    @SerialName("thread_id") val threadId: String,
+    val provider: Provider,
+    val title: String,
+    val cwd: String? = null,
+    val status: String,
+    @SerialName("active_turn_id") val activeTurnId: String? = null,
+    val settings: ProviderSettings,
+    @SerialName("pending_approval_count") val pendingApprovalCount: ULong = 0uL,
+    val epoch: String,
+    @SerialName("last_seq") val lastSeq: ULong,
+    @SerialName("updated_at") val updatedAt: String,
+    val model: String? = null,
+    @SerialName("last_error") val lastError: String? = null,
+    @SerialName("remote_shared") val remoteShared: Boolean = false,
+)
+
+@Serializable
+data class PlanStep(
+    val step: String,
+    val status: String,
+)
+
+@Serializable
+data class ChatItem(
+    val id: String,
+    @SerialName("turn_id") val turnId: String? = null,
+    val role: String,
+    val kind: String,
+    val text: String = "",
+    val title: String? = null,
+    val status: String? = null,
+    @SerialName("tool_name") val toolName: String? = null,
+    val command: String? = null,
+    val cwd: String? = null,
+    val diff: String? = null,
+    @SerialName("parent_tool_use_id") val parentToolUseId: String? = null,
+    @SerialName("plan_steps") val planSteps: List<PlanStep> = emptyList(),
+    val metadata: JsonElement? = null,
+    val timestamp: String,
+)
+
+@Serializable
+data class TurnTokenUsage(
+    @SerialName("input_tokens") val inputTokens: ULong,
+    @SerialName("cached_input_tokens") val cachedInputTokens: ULong = 0uL,
+    @SerialName("output_tokens") val outputTokens: ULong,
+    @SerialName("reasoning_tokens") val reasoningTokens: ULong = 0uL,
+    @SerialName("total_tokens") val totalTokens: ULong,
+    @SerialName("model_context_window") val modelContextWindow: ULong? = null,
+    @SerialName("total_cost_usd") val totalCostUsd: Double? = null,
+)
+
+@Serializable
+data class LiveRateLimit(
+    val status: String,
+    @SerialName("window_label") val windowLabel: String? = null,
+    val utilization: Double? = null,
+    @SerialName("resets_at") val resetsAt: String? = null,
+)
+
+@Serializable
+data class ApprovalOption(
+    val id: String,
+    val label: String,
+    val style: String,
+)
+
+@Serializable
+data class UserInputOption(
+    val label: String,
+    val description: String? = null,
+)
+
+@Serializable
+data class UserInputQuestion(
+    val id: String,
+    val header: String,
+    val question: String,
+    @SerialName("is_secret") val isSecret: Boolean = false,
+    val options: List<UserInputOption> = emptyList(),
+)
+
+@Serializable
+data class ApprovalRequest(
+    @SerialName("approval_id") val approvalId: String,
+    @SerialName("thread_id") val threadId: String,
+    @SerialName("turn_id") val turnId: String? = null,
+    @SerialName("item_id") val itemId: String? = null,
+    val provider: Provider,
+    val kind: String,
+    val title: String,
+    val description: String? = null,
+    val command: String? = null,
+    val cwd: String? = null,
+    val diff: String? = null,
+    @SerialName("tool_name") val toolName: String? = null,
+    @SerialName("tool_input") val toolInput: JsonElement? = null,
+    val questions: List<UserInputQuestion> = emptyList(),
+    val options: List<ApprovalOption> = emptyList(),
+    val revision: ULong,
+    @SerialName("created_at") val createdAt: String,
+)
+
+@Serializable
+data class ApprovalResolution(
+    val decision: String,
+    val answers: Map<String, List<String>>? = null,
+    @SerialName("updated_input") val updatedInput: JsonElement? = null,
+    val revision: ULong? = null,
+)
+
+@Serializable
+data class ThreadSnapshot(
+    val thread: HarnessThreadSummary,
+    val items: List<ChatItem> = emptyList(),
+    @SerialName("pending_approvals") val pendingApprovals: List<ApprovalRequest> = emptyList(),
+    @SerialName("latest_diff") val latestDiff: String? = null,
+    @SerialName("latest_plan") val latestPlan: List<PlanStep> = emptyList(),
+    @SerialName("token_usage") val tokenUsage: TurnTokenUsage? = null,
+    @SerialName("rate_limit") val rateLimit: LiveRateLimit? = null,
+    val epoch: String,
+    val seq: ULong,
+)
+
+@Serializable
+data class CookOrderProjection(
+    val rank: ULong,
+    @SerialName("account_id") val accountId: String,
+    val provider: Provider,
+    val label: String,
+    @SerialName("tier_label") val tierLabel: String,
+    val urgency: String,
+    @SerialName("session_remaining") val sessionRemaining: Double? = null,
+    @SerialName("weekly_remaining") val weeklyRemaining: Double? = null,
+    val headline: String,
+    @SerialName("is_active_local") val isActiveLocal: Boolean = false,
+)
+
+@Serializable
+data class CommandAckState(
+    @SerialName("command_id") val commandId: String,
+    val ok: Boolean,
+    val error: String? = null,
+    @SerialName("thread_id") val threadId: String? = null,
+    @SerialName("turn_id") val turnId: String? = null,
+)
+
+@Serializable
+data class ConnectionStatus(
+    val status: String = "disconnected",
+    val attempt: UInt? = null,
+    @SerialName("retry_in_ms") val retryInMs: ULong? = null,
+    val message: String? = null,
+)
+
+@Serializable
+data class MobileUiState(
+    val version: ULong = 0uL,
+    val connection: ConnectionStatus = ConnectionStatus(),
+    val endpoint: String? = null,
+    val epoch: String? = null,
+    val capabilities: List<ProviderCapabilities> = emptyList(),
+    @SerialName("cook_order") val cookOrder: List<CookOrderProjection> = emptyList(),
+    val threads: List<HarnessThreadSummary> = emptyList(),
+    @SerialName("selected_thread_id") val selectedThreadId: String? = null,
+    @SerialName("active_snapshot") val activeSnapshot: ThreadSnapshot? = null,
+    @SerialName("pending_approvals_total") val pendingApprovalsTotal: ULong = 0uL,
+    @SerialName("last_error") val lastError: String? = null,
+    @SerialName("last_command_ack") val lastCommandAck: CommandAckState? = null,
+)
