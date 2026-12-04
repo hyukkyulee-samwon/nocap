@@ -13,15 +13,19 @@ import com.nocap.mobile.core.*
 @Composable
 internal fun ChoiceChip(
     title: String, selected: String?, choices: List<String>, enabled: Boolean = true,
-    labels: Map<String, String> = emptyMap(), onChoose: (String) -> Unit,
+    labels: Map<String, String> = emptyMap(), allowDefault: Boolean = true, onChoose: (String?) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         AssistChip(
-            onClick = { expanded = true }, enabled = enabled && choices.isNotEmpty(),
+            onClick = { expanded = true }, enabled = enabled && (allowDefault || choices.isNotEmpty()),
             label = { Text("$title · ${selected?.let { labels[it] ?: it } ?: "Default"}") },
         )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (allowDefault) DropdownMenuItem(text = { Text("Auto / Default") }, onClick = {
+                expanded = false
+                onChoose(null)
+            })
             choices.distinct().forEach { value ->
                 DropdownMenuItem(text = { Text(labels[value] ?: value) }, onClick = {
                     expanded = false
@@ -38,22 +42,26 @@ internal fun SettingsRibbon(
     rateLimit: LiveRateLimit? = null, onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
-    val model = models.find { it.id == settings.model } ?: models.find { settings.model == null && it.isDefault }
+    fun modelFor(id: String?) = if (id == null) models.find { it.isDefault } else models.find { it.id == id }
+    val model = modelFor(settings.model)
+    fun claudeEfforts(option: ModelOption?) = option?.supportedEfforts ?: listOf("low", "medium", "high", "xhigh", "max")
     val slugs = models.map { it.id }
     val names = models.associate { it.id to it.displayName }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         when (settings) {
             is ProviderSettings.Codex -> {
-                ChoiceChip("Model", settings.model ?: model?.id, slugs, enabled, names) {
-                    onChange(settings.copy(model = it, effort = null, serviceTier = null))
+                ChoiceChip("Model", settings.model, slugs, enabled, names) { id ->
+                    val target = modelFor(id)
+                    onChange(settings.copy(model = id,
+                        effort = settings.effort?.takeIf { it in target?.supportedEfforts.orEmpty() },
+                        serviceTier = settings.serviceTier?.takeIf { tier -> target?.serviceTiers.orEmpty().any { it.id == tier } }))
                 }
-                ChoiceChip("Effort", settings.effort ?: model?.defaultEffort,
-                    model?.supportedEfforts.orEmpty().ifEmpty { listOf("low", "medium", "high", "xhigh", "ultra") }, enabled) {
+                ChoiceChip("Effort", settings.effort, model?.supportedEfforts.orEmpty(), enabled) {
                     onChange(settings.copy(effort = it))
                 }
                 ChoiceChip("Speed", settings.serviceTier,
-                    model?.serviceTiers.orEmpty().map { it.id }.ifEmpty { listOf("default", "priority", "ultrafast") },
+                    model?.serviceTiers.orEmpty().map { it.id },
                     enabled, model?.serviceTiers.orEmpty().associate { it.id to it.name }) {
                     onChange(settings.copy(serviceTier = it))
                 }
@@ -67,11 +75,10 @@ internal fun SettingsRibbon(
                 }
             }
             is ProviderSettings.Claude -> {
-                ChoiceChip("Model", settings.model ?: model?.id, slugs + listOf("fable", "opus", "sonnet"), enabled, names) {
-                    onChange(settings.copy(model = it, effort = null))
+                ChoiceChip("Model", settings.model, slugs + listOf("fable", "opus", "sonnet"), enabled, names) { id ->
+                    onChange(settings.copy(model = id, effort = settings.effort?.takeIf { it in claudeEfforts(modelFor(id)) }))
                 }
-                ChoiceChip("Effort", settings.effort ?: model?.defaultEffort, model?.supportedEfforts.orEmpty()
-                    .ifEmpty { listOf("low", "medium", "high", "max") }, enabled) {
+                ChoiceChip("Effort", settings.effort, claudeEfforts(model), enabled) {
                     onChange(settings.copy(effort = it))
                 }
                 ChoiceChip("Permission", settings.permissionMode, capability?.permissionModes.orEmpty()
@@ -85,8 +92,8 @@ internal fun SettingsRibbon(
             }
             is ProviderSettings.Antigravity -> {
                 ChoiceChip("Model", settings.model ?: model?.id, slugs, enabled, names) { onChange(settings.copy(model = it)) }
-                ChoiceChip("Mode", settings.mode, capability?.permissionModes.orEmpty()
-                    .ifEmpty { listOf("plan", "fast") }, enabled) { onChange(settings.copy(mode = it)) }
+                val modes = capability?.permissionModes.orEmpty()
+                ChoiceChip("Mode", settings.mode?.takeIf { it in modes }, modes, enabled) { onChange(settings.copy(mode = it)) }
             }
         }
     }

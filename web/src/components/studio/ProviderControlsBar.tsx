@@ -1,6 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { api } from '../../api';
-import type { ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
+import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
 
 export const providerStyle = {
   codex: { name: 'OpenAI Codex', color: '#10b981', composer: 'rounded-3xl', badge: 'bg-emerald-500/10 text-emerald-700 [.dark_&]:text-emerald-300' },
@@ -29,16 +29,18 @@ export function AvailabilityBanner({ cap, ko, onError }: {
 }
 
 type Choice = { id: string; label: string };
-function Select({ name, value, choices, onChange, ko, fallback }: {
+function Select({ name, value, choices, onChange, ko, fallback, advertisedOnly }: {
   name: string; value?: string; choices: (string | Choice)[]; ko: boolean;
-  fallback?: string; onChange: (value?: string) => void;
+  fallback?: string; advertisedOnly?: boolean; onChange: (value?: string) => void;
 }) {
   const entries = choices.map(v => typeof v === 'string' ? { id: v, label: v } : v);
-  if (value && !entries.some(v => v.id === value)) entries.push({ id: value, label: value });
+  const missing = !!value && !entries.some(v => v.id === value);
+  if (missing && !advertisedOnly) entries.push({ id: value, label: value });
   return <label className="flex min-w-0 flex-col gap-0.5 text-[10px] font-medium text-[var(--ink-muted)]">
     {name}
-    <select value={value ?? ''} onChange={e => onChange(e.target.value || undefined)}
+    <select value={missing && advertisedOnly ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
       className="max-w-44 rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-[11px] text-[var(--ink)]">
+      {missing && advertisedOnly && <option disabled hidden value="__unavailable__">{ko ? '사용 불가' : 'Unavailable'}</option>}
       <option value="">{fallback || (ko ? '자동' : 'Auto')}</option>
       {entries.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
     </select>
@@ -57,15 +59,16 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
     for (const id of ['fable', 'opus', 'sonnet', 'claude-fable-5-2', 'claude-opus-5-5'])
       if (!modelsById.has(id)) modelsById.set(id, id);
   }
+  const supportedEfforts = (option?: ModelOption) => option?.supported_efforts
+    ?? (settings.provider === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : []);
   const changeModel = (model?: string) => {
     const next = { ...settings, model };
     const option = model ? models.find(m => m.id === model) : defaultModel;
-    if (option && next.effort && !option.supported_efforts.includes(next.effort)) delete next.effort;
-    if (next.provider === 'codex' && next.service_tier && option?.service_tiers.length
-      && !option.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
+    if (next.effort && !supportedEfforts(option).includes(next.effort)) delete next.effort;
+    if (next.provider === 'codex' && !option?.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
     onChange(next);
   };
-  const efforts = settings.provider === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : selected?.supported_efforts ?? [];
+  const efforts = supportedEfforts(selected);
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
     className="flex flex-wrap items-end gap-x-2 gap-y-1.5 disabled:opacity-55">
     <Select name={ko ? '모델' : 'Model'} value={settings.model} ko={ko} fallback={defaultModel?.display_name}
@@ -74,9 +77,8 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
       <Select name={ko ? '추론 강도' : 'Reasoning effort'} choices={efforts} fallback={selected?.default_effort}
         value={efforts.find(e => e === settings.effort)} ko={ko} onChange={effort => onChange({ ...settings, effort })}/>}
     {settings.provider === 'codex' && <>
-      <Select name={ko ? '속도' : 'Speed'} value={settings.service_tier} ko={ko}
-        choices={selected?.service_tiers.length ? selected.service_tiers.map(t => ({ id: t.id, label: t.name }))
-          : ['default', { id: 'priority', label: ko ? '빠르게' : 'Fast' }, 'ultrafast']}
+      <Select name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly ko={ko}
+        choices={selected?.service_tiers.map(t => ({ id: t.id, label: t.name })) ?? []}
         onChange={service_tier => onChange({ ...settings, service_tier })}/>
       <Select name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} ko={ko}
         choices={cap?.approval_policies.length ? cap.approval_policies : ['untrusted', 'on-request', 'never']}

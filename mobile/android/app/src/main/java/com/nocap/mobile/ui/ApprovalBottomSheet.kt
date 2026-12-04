@@ -24,21 +24,30 @@ private val standardDecisions = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ApprovalBottomSheet(
-    approvals: List<ApprovalRequest>, online: Boolean, onDismiss: () -> Unit,
-    onResolve: (String, String, Map<String, List<String>>?, ULong) -> Boolean,
+    approvals: List<ApprovalRequest>, allowApprovals: Boolean, enabled: Boolean, onDismiss: () -> Unit,
+    submitted: ApprovalRequest?, ack: CommandAckState?,
+    onResolve: (ApprovalRequest, String, Map<String, List<String>>?) -> Unit,
 ) {
-    var selected by remember { mutableStateOf(approvals.first().approvalId) }
-    val request = approvals.find { it.approvalId == selected } ?: approvals.first()
+    val remaining = if (submitted != null && ack?.ok == true) approvals.filterNot { it.approvalId == submitted.approvalId } else approvals
+    var selected by remember { mutableStateOf<String?>(null) }
+    val request = remaining.find { it.approvalId == selected }
+        ?: submitted?.takeUnless { ack?.ok == true } ?: remaining.firstOrNull()
+    if (request == null) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
     val answers = remember(request.approvalId, request.revision) { mutableStateMapOf<String, String>() }
     val choices = request.options.ifEmpty { standardDecisions }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Pill("Needs approval · ${request.provider.label}", amber())
-            if (approvals.size > 1) {
+            if (!allowApprovals) Text("Tool approvals are read only for this pairing.")
+            if (remaining.size > 1) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    approvals.forEachIndexed { index, approval ->
+                    remaining.forEachIndexed { index, approval ->
                         FilterChip(approval.approvalId == request.approvalId, { selected = approval.approvalId },
+                            enabled = submitted == null || ack != null,
                             label = { Text("Request ${index + 1}") })
                     }
                 }
@@ -58,25 +67,31 @@ internal fun ApprovalBottomSheet(
                 Text(q.question)
                 for (option in q.options) {
                     FilterChip(selected = answers[q.id] == option.label, onClick = { answers[q.id] = option.label },
+                        enabled = enabled,
                         label = { Text(listOfNotNull(option.label, option.description).joinToString(" · ")) })
                 }
                 OutlinedTextField(answers[q.id].orEmpty(), { answers[q.id] = it }, Modifier.fillMaxWidth(),
+                    readOnly = !enabled,
                     label = { Text("Answer") }, visualTransformation = if (q.isSecret) PasswordVisualTransformation() else VisualTransformation.None,
                     keyboardOptions = KeyboardOptions(keyboardType = if (q.isSecret) KeyboardType.Password else KeyboardType.Text))
             }
             HorizontalDivider()
+            if (submitted?.approvalId == request.approvalId) {
+                if (ack == null) Text("Waiting for the Mac…")
+                else if (!ack.ok) Text(ack.error ?: "The Mac declined the resolution.", color = MaterialTheme.colorScheme.error)
+            }
             for (option in choices) {
                 val rejecting = option.id in setOf("cancel", "decline")
-                val enabled = online && (rejecting || request.questions.all { !answers[it.id].isNullOrBlank() })
+                val canResolve = enabled && (rejecting || request.questions.all { !answers[it.id].isNullOrBlank() })
                 val action = {
                     val values = if (rejecting || answers.isEmpty()) null else answers.mapValues { listOf(it.value) }
-                    if (onResolve(request.approvalId, option.id, values, request.revision)) onDismiss()
+                    onResolve(request, option.id, values)
                 }
                 val label = standardDecisions.find { it.id == option.id }?.label ?: option.label
                 if (option.style == "primary") {
-                    Button(onClick = action, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(label) }
-                } else OutlinedButton(onClick = action, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-                    Text(label, color = if (option.style == "danger" && enabled) MaterialTheme.colorScheme.error else LocalContentColor.current)
+                    Button(onClick = action, enabled = canResolve, modifier = Modifier.fillMaxWidth()) { Text(label) }
+                } else OutlinedButton(onClick = action, enabled = canResolve, modifier = Modifier.fillMaxWidth()) {
+                    Text(label, color = if (option.style == "danger" && canResolve) MaterialTheme.colorScheme.error else LocalContentColor.current)
                 }
             }
         }
