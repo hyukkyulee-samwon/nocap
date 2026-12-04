@@ -14,6 +14,7 @@ interface Props {
   onAddAccount: () => void;
   onSelectAccount: (id: string) => void;
   onActivateCodex?: (acc: PublicAccount) => void;
+  onActivateClaude?: (acc: PublicAccount) => void;
   onOpenUsage?: (acc: PublicAccount) => void;
   onJumpToValue?: () => void;
 }
@@ -42,6 +43,7 @@ export const AdvisorHero = memo(function AdvisorHero({
   onAddAccount,
   onSelectAccount,
   onActivateCodex,
+  onActivateClaude,
   onOpenUsage,
   onJumpToValue,
 }: Props) {
@@ -91,13 +93,17 @@ export const AdvisorHero = memo(function AdvisorHero({
   const topMeta = providerMeta(top.provider);
   const topAcc = accounts.find((a) => a.id === top.account_id);
   const activeCodexAcc = accounts.find((a) => a.provider === 'codex' && a.is_active_local);
+  const activeClaudeAcc = accounts.find((a) => a.provider === 'claude' && a.is_active_local);
+  const activeCliAcc = top.provider === 'claude' && activeClaudeAcc ? activeClaudeAcc : activeCodexAcc;
+  const cliName = top.provider === 'claude' ? 'Claude CLI' : 'Codex CLI';
 
-  const canSwitchCodex =
-    Boolean(topAcc) &&
-    top.provider === 'codex' &&
-    !topAcc!.is_active_local &&
-    topAcc!.has_credentials &&
-    Boolean(onActivateCodex);
+  const canSwitchCodex = Boolean(
+    topAcc?.provider === 'codex' && !topAcc.is_active_local && topAcc.has_credentials && onActivateCodex,
+  );
+  const canSwitchClaude = Boolean(
+    topAcc?.provider === 'claude' && !topAcc.is_active_local && topAcc.has_credentials && onActivateClaude,
+  );
+  const onActivate = canSwitchClaude ? onActivateClaude : onActivateCodex;
   const switchingThis = Boolean(topAcc && activatingId === topAcc.id);
 
   // Build concise, intuitive human-readable reason chips instead of cryptic numeric score
@@ -188,19 +194,17 @@ export const AdvisorHero = memo(function AdvisorHero({
           ))}
         </div>
 
-        {top.provider === 'codex' && topAcc?.is_active_local ? (
+        {(top.provider === 'claude' || top.provider === 'codex') && topAcc?.is_active_local ? (
           <span
             className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
             style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
           >
             <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
-            {ko ? '현재 Codex CLI 연결됨' : 'Active in Codex CLI'}
+            {ko ? `현재 활성 ${cliName} 계정` : `Active ${cliName}`}
           </span>
-        ) : activeCodexAcc ? (
+        ) : activeCliAcc ? (
           <span className="font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-            {ko
-              ? `현재 Codex CLI: ${maskIdentity(activeCodexAcc.label, privacy)}`
-              : `Codex CLI: ${maskIdentity(activeCodexAcc.label, privacy)}`}
+            {ko ? '현재 ' : ''}{activeCliAcc.provider === 'claude' ? 'Claude CLI' : 'Codex CLI'}: {maskIdentity(activeCliAcc.label, privacy)}
           </span>
         ) : null}
       </div>
@@ -249,11 +253,11 @@ export const AdvisorHero = memo(function AdvisorHero({
 
           {/* 1-Click Primary Action Row */}
           <div className="mt-3.5 flex flex-wrap items-center gap-2">
-            {canSwitchCodex && topAcc ? (
+            {(canSwitchCodex || canSwitchClaude) && topAcc && (
               <button
                 type="button"
                 disabled={switchingThis}
-                onClick={() => onActivateCodex?.(topAcc)}
+                onClick={() => onActivate?.(topAcc)}
                 className="inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
                 style={{
                   backgroundColor: 'var(--btn-primary-bg)',
@@ -264,11 +268,11 @@ export const AdvisorHero = memo(function AdvisorHero({
                 <span>
                   {switchingThis
                     ? ko
-                      ? 'Codex CLI 전환 중...'
-                      : 'Switching Codex CLI...'
+                      ? `${cliName} 전환 중...`
+                      : `Switching ${cliName}...`
                     : ko
-                      ? '이 계정으로 Codex CLI 전환'
-                      : 'Switch Codex CLI to #1'}
+                      ? `이 계정으로 ${cliName} 전환`
+                      : `Switch ${cliName} to #1`}
                 </span>
                 <kbd
                   className="hidden sm:inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold opacity-80"
@@ -277,12 +281,17 @@ export const AdvisorHero = memo(function AdvisorHero({
                   ⌘↵
                 </kbd>
               </button>
-            ) : topAcc && onOpenUsage ? (
+            )}
+            {!canSwitchCodex && topAcc && onOpenUsage && (
               <button
                 type="button"
                 onClick={() => onOpenUsage(topAcc)}
-                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer"
-                style={{
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs transition hover:opacity-90 cursor-pointer ${canSwitchClaude ? 'border font-medium' : 'font-semibold'}`}
+                style={canSwitchClaude ? {
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                } : {
                   backgroundColor: 'var(--btn-primary-bg)',
                   color: 'var(--btn-primary-ink)',
                 }}
@@ -290,7 +299,7 @@ export const AdvisorHero = memo(function AdvisorHero({
                 <span>{ko ? `${topMeta.name} 공식 사용량 열기` : `Open ${topMeta.name} Usage`}</span>
                 <ExternalLink className="h-3.5 w-3.5" />
               </button>
-            ) : null}
+            )}
 
             {onJumpToValue && top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (
               <button
