@@ -618,8 +618,228 @@ pub async fn run_cli_cook(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SwitchAccount {
+    id: String,
+    provider: ProviderKind,
+    label: String,
+    email: Option<String>,
+    enabled: bool,
+    has_credentials: bool,
+    is_active_local: bool,
+    windows: Vec<QuotaWindow>,
+}
+
+impl SwitchAccount {
+    fn is_switchable(&self) -> bool {
+        self.enabled
+            && self.has_credentials
+            && matches!(self.provider, ProviderKind::Codex | ProviderKind::Claude)
+    }
+}
+
+fn find_switch_account<'a>(
+    accounts: &'a [SwitchAccount],
+    query: &str,
+) -> Result<&'a SwitchAccount, &'static str> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("계정 이메일, 라벨 또는 ID를 입력하세요");
+    }
+    if let Some(exact) = accounts.iter().find(|a| a.id == query) {
+        return Ok(exact);
+    }
+    let query = query.to_lowercase();
+    let mut exact = accounts
+        .iter()
+        .filter(|a| {
+            a.label.to_lowercase() == query || a.email.as_ref().is_some_and(|e| e.to_lowercase() == query)
+        })
+        .peekable();
+    if exact.peek().is_some() {
+        return crate::unique_switch_match(exact);
+    }
+    crate::unique_switch_match(accounts.iter().filter(|a| {
+        [&a.id, &a.label]
+            .into_iter()
+            .chain(a.email.iter())
+            .any(|s| s.to_lowercase().contains(&query))
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct SwitchResult {
+    ok: bool,
+    activated_label: String,
+    daemon_note: Option<String>,
+}
+
+enum SwitchError {
+    Unreachable(reqwest::Error),
+    Failed(String),
+}
+
+impl std::fmt::Display for SwitchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(err) => write!(formatter, "로컬 데몬에 연결할 수 없습니다 ({err})"),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+fn daemon_unreachable(error: &reqwest::Error) -> bool {
+    error.is_connect() && !error.is_timeout()
+}
+
+async fn request_switch(
+    http: &reqwest::Client,
+    provider: ProviderKind,
+    id: &str,
+) -> Result<SwitchResult, SwitchError> {
+    let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
+    url.path_segments_mut().expect("HTTP URL").extend([
+        "api",
+        "accounts",
+        id,
+        &format!("activate-{}", provider.as_str()),
+    ]);
+    url.set_query(Some("lang=ko"));
+    let response = http
+        .post(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| {
+            if daemon_unreachable(&e) {
+                SwitchError::Unreachable(e)
+            } else {
+                SwitchError::Failed(e.to_string())
+            }
+        })?;
+    decode_switch_response(response).await
+}
+
+async fn decode_switch_response(response: reqwest::Response) -> Result<SwitchResult, SwitchError> {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let json = serde_json::from_str::<Value>(&body).ok();
+        let detail = json
+            .as_ref()
+            .and_then(|v| v["error"].as_str())
+            .unwrap_or(body.trim());
+        return Err(SwitchError::Failed(format!("HTTP {status} {detail}")));
+    }
+    let result: SwitchResult = response
+        .json()
+        .await
+        .map_err(|e| SwitchError::Failed(e.to_string()))?;
+    if !result.ok {
+        return Err(SwitchError::Failed(
+            "데몬이 계정 전환을 확인하지 못했습니다".into(),
+        ));
+    }
+    Ok(result)
+}
+
+pub async fn run_switch_cli(query: Option<&str>) {
+    if let Err(error) = switch_cli(query).await {
+        eprintln!("❌ nocap switch: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn switch_cli(query: Option<&str>) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Accounts {
+        accounts: Vec<SwitchAccount>,
+    }
+    let http = providers::build_http_client();
+    let dash: Accounts = http
+        .get(format!("{SERVER_URL}/api/dashboard?lang=ko"))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let accounts: Vec<_> = dash
+        .accounts
+        .into_iter()
+        .filter(SwitchAccount::is_switchable)
+        .collect();
+    if let Some(query) = query {
+        let target = find_switch_account(&accounts, query)?;
+        let result = request_switch(&http, target.provider, &target.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!(
+            "✅ {} CLI · {}",
+            target.provider.display_name(),
+            result.activated_label
+        );
+        if let Some(note) = result.daemon_note {
+            println!("{note}");
+        }
+    } else {
+        if accounts.is_empty() {
+            println!("전환 가능한 Codex 또는 Claude 계정이 없습니다.");
+        }
+        for acc in &accounts {
+            let mark = if acc.is_active_local { "✅" } else { "⚡" };
+            let weekly = advisor::switch_weekly_percent(acc.provider, &acc.windows);
+            println!(
+                "{mark} {} · {} · {} · 주간 {weekly} · {}",
+                acc.provider.display_name(),
+                acc.label,
+                acc.email.as_deref().unwrap_or("—"),
+                acc.id
+            );
+        }
+        println!("nocap switch <email|label|id>");
+    }
+    Ok(())
+}
+
+async fn switch_claude_for_run(http: &reqwest::Client, id: &str) -> Result<(), String> {
+    match request_switch(http, ProviderKind::Claude, id).await {
+        Ok(result) => {
+            if let Some(note) = result.daemon_note {
+                println!("{note}");
+            }
+            return Ok(());
+        }
+        Err(SwitchError::Unreachable(_)) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+
+    // Independent offline CLI processes must snapshot the vault after taking this lock.
+    #[cfg(unix)]
+    let _offline_lock = {
+        let directory = dirs::config_dir()
+            .ok_or("설정 디렉터리를 찾을 수 없습니다")?
+            .join("nocap");
+        let lock = std::fs::File::open(directory).map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|e| format!("오프라인 전환 잠금 실패 ({e})"))?;
+        lock
+    };
+    let store = Store::load();
+    let snapshot = store.snapshot().await;
+    let active = providers::claude::read_active_local_full_identity();
+    if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() != Some(id) {
+        let (_, _, note) = crate::switch_claude_account(&store, http, &Default::default(), id).await?;
+        if let Some(note) = note {
+            println!("{note}");
+        }
+    }
+    Ok(())
+}
+
 /// Smart Cook-Order router (`nocap run [--task coding|writing|reasoning] [--dry-run] [prompt]`).
-/// Picks the live #1 account to burn first, auto-switches Codex CLI if needed, and launches the native CLI.
+/// Picks the live #1 account to burn first, auto-switches Codex or Claude CLI if needed, and launches the native CLI.
 pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Option<String>) {
     let http = providers::build_http_client();
     let dash_val: Value = match http
@@ -629,11 +849,19 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
         .await
     {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        _ => {
+        Err(ref e) if daemon_unreachable(e) => {
             let store = Store::load();
             let persisted = store.snapshot().await;
             let dash = advisor::build_dashboard(&persisted, NewsSnapshot::default(), "ko");
             serde_json::to_value(dash).unwrap_or(Value::Null)
+        }
+        Ok(r) => {
+            eprintln!("nocap: 대시보드 조회 실패 (HTTP {})", r.status());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("nocap: 대시보드 조회 실패 ({e})");
+            std::process::exit(1);
         }
     };
 
@@ -682,16 +910,13 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
         return;
     }
 
+    let is_active = dash_val["accounts"].as_array()
+        .and_then(|accounts| accounts.iter().find(|a| a["id"].as_str() == Some(acc_id)))
+        .and_then(|a| a["is_active_local"].as_bool())
+        .unwrap_or(false);
     match provider {
         "codex" => {
             // Ensure ~/.codex/auth.json points to this exact #1 Codex account
-            let is_active = dash_val
-                .get("accounts")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(acc_id)))
-                .and_then(|a| a.get("is_active_local"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             if !is_active && !acc_id.is_empty() {
                 println!("⚡ Codex CLI 계정 자동 전환 중 → {label} ...");
                 let switched_via_daemon = match http
@@ -735,6 +960,13 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
             }
         }
         "claude" => {
+            if !is_active && !acc_id.is_empty() {
+                println!("⚡ Claude CLI 계정 자동 전환 중 → {label} ...");
+                if let Err(error) = switch_claude_for_run(&http, acc_id).await {
+                    eprintln!("❌ Claude 계정 전환 실패: {error}");
+                    std::process::exit(1);
+                }
+            }
             let mut cmd = std::process::Command::new("claude");
             if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.arg(p);
@@ -905,6 +1137,62 @@ pub async fn run_mcp_stdio() {
         if let Ok(serialized) = serde_json::to_string(&response) {
             let _ = writeln!(stdout, "{serialized}");
             let _ = stdout.flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    fn account(id: &str, label: &str, email: &str) -> SwitchAccount {
+        SwitchAccount {
+            id: id.into(),
+            provider: ProviderKind::Claude,
+            label: label.into(),
+            email: Some(email.into()),
+            enabled: true,
+            has_credentials: true,
+            is_active_local: false,
+            windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn switch_query_prioritizes_id_then_exact_fields_then_unique_substrings() {
+        let accounts = [
+            account("a123", "Work", "One@example.test"),
+            account("a1234", "Work 2", "two@example.test"),
+        ];
+        for q in ["a123", "wOrK", " Work ", "ONE@EXAMPLE.TEST"] {
+            assert_eq!(find_switch_account(&accounts, q).unwrap().id, "a123");
+        }
+        assert_eq!(find_switch_account(&accounts, "o@Ex").unwrap().id, "a1234");
+        for q in ["@example", "123", "missing", " "] {
+            assert!(find_switch_account(&accounts, q).is_err());
+        }
+    }
+
+    #[test]
+    fn switch_query_refuses_duplicate_emails_and_labels() {
+        let accounts = [account("a", "Work", "a@x"), account("b", "WORK", "A@x")];
+        for q in ["Work", "a@x"] {
+            assert!(find_switch_account(&accounts, q).err().unwrap().contains("여러"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_activation_responses_never_authorize_an_offline_retry() {
+        for (status, body) in [
+            (400, r#"{"error":"denied"}"#),
+            (503, "unavailable"),
+            (200, "invalid"),
+        ] {
+            let response = axum::http::Response::builder().status(status).body(body).unwrap();
+            assert!(matches!(
+                decode_switch_response(response.into()).await,
+                Err(SwitchError::Failed(_))
+            ));
         }
     }
 }
