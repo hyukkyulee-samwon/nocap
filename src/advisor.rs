@@ -1,4 +1,5 @@
 use crate::models::*;
+use crate::providers::claude::{ActiveLocalIdentity, matches_active_local_identity};
 use chrono::{Datelike, Local, NaiveDate, Utc};
 
 pub fn local_tz_short() -> String {
@@ -212,6 +213,14 @@ fn find_primary_windows(
         })
         .or_else(|| primary_weeklies.first().copied());
     (session, weekly)
+}
+
+pub(crate) fn switch_weekly_percent(provider: ProviderKind, windows: &[QuotaWindow]) -> String {
+    let (_, weekly) = find_primary_windows(provider, windows);
+    weekly
+        .and_then(|w| w.remaining_percent)
+        .map(|percent| format!("{percent:.0}%"))
+        .unwrap_or_else(|| "—".into())
 }
 
 /// Returns (human_tier_name, default_monthly_usd, baseline_weekly_tokens)
@@ -477,10 +486,53 @@ fn build_token_estimate(
     }
 }
 
+pub(crate) fn resolve_active_claude_account_id(
+    accounts: &[AccountRecord],
+    active: &ActiveLocalIdentity,
+) -> Option<String> {
+    // Multiple equally strong identifiers must leave the dashboard unselected.
+    let mut best = None;
+    let mut best_rank = 0;
+    for acc in accounts
+        .iter()
+        .filter(|a| a.enabled && a.provider == ProviderKind::Claude)
+    {
+        if !matches_active_local_identity(acc, active) {
+            continue;
+        }
+        let uuid_matches = acc
+            .id
+            .strip_prefix("claude-oauth-")
+            .zip(active.account_uuid.as_deref())
+            .is_some_and(|(id, local)| !id.is_empty() && id.eq_ignore_ascii_case(local));
+        let org_matches = acc
+            .credentials
+            .as_ref()
+            .and_then(|c| c.external_account_id.as_deref())
+            .zip(active.org_uuid.as_deref())
+            .is_some_and(|(id, local)| !id.trim().is_empty() && id.trim() == local.trim());
+        let rank = if uuid_matches || org_matches { 2 } else { 1 };
+        if rank > best_rank {
+            best = Some(&acc.id);
+            best_rank = rank;
+        } else if rank == best_rank {
+            best = None;
+        }
+    }
+    best.cloned()
+}
+
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
     let ko = lang.eq_ignore_ascii_case("ko");
     let now = Utc::now();
+    #[cfg(not(test))]
     let active_codex_account_id = crate::providers::codex::read_active_local_account_id();
+    #[cfg(not(test))]
+    let active_claude_identity = crate::providers::claude::read_active_local_full_identity();
+    // Dashboard and notifier unit tests must never consult the user's native logins.
+    #[cfg(test)]
+    let (active_codex_account_id, active_claude_identity) = (None::<String>, ActiveLocalIdentity::default());
+    let active_claude_account_id = resolve_active_claude_account_id(&store.accounts, &active_claude_identity);
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
@@ -1557,13 +1609,15 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             });
         }
 
-        let is_active_local = acc.provider == ProviderKind::Codex
+        let is_active_codex = acc.provider == ProviderKind::Codex
             && active_codex_account_id.as_deref().is_some_and(|aid| {
                 acc.credentials
                     .as_ref()
                     .and_then(|c| c.external_account_id.as_deref())
                     .is_some_and(|ext| ext == aid)
             });
+        let is_active_local = is_active_codex
+            || (acc.provider == ProviderKind::Claude && active_claude_account_id.as_ref() == Some(&acc.id));
 
         public_accounts.push(PublicAccount {
             id: acc.id.clone(),
@@ -1780,6 +1834,72 @@ mod tests {
             enabled: true,
             credentials: None,
         }
+    }
+
+    fn claude_login(id: &str) -> AccountRecord {
+        let mut acc = make_account(id, ProviderKind::Claude, "Pro", 75.0, 48, &[]);
+        acc.email = Some("user@example.test".into());
+        acc
+    }
+
+    fn local_identity() -> ActiveLocalIdentity {
+        ActiveLocalIdentity {
+            account_uuid: Some("12345678-1234-4234-8234-123456789abc".into()),
+            email: Some("USER@example.test".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn active_claude_single_enabled_match() {
+        let mut disabled = claude_login("disabled");
+        disabled.enabled = false;
+        let mut codex = claude_login("codex");
+        codex.provider = ProviderKind::Codex;
+        let accounts = [disabled, codex, claude_login("local")];
+        assert_eq!(
+            resolve_active_claude_account_id(&accounts, &local_identity()).as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn ambiguous_claude_identity_has_no_active_row() {
+        let accounts = [claude_login("local"), claude_login("other")];
+        assert_eq!(
+            resolve_active_claude_account_id(&accounts, &local_identity()),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_uuid_beats_email_only_in_either_order() {
+        let id = "claude-oauth-12345678-1234-4234-8234-123456789abc";
+        let mut accounts = [claude_login("local"), claude_login(id), claude_login("other")];
+        for _ in 0..accounts.len() {
+            assert_eq!(
+                resolve_active_claude_account_id(&accounts, &local_identity()).as_deref(),
+                Some(id)
+            );
+            accounts.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn claude_shared_organization_breaks_only_unambiguous_ties() {
+        let mut active = local_identity();
+        active.org_uuid = Some("org-a".into());
+        let mut org = claude_login("organization");
+        org.credentials =
+            Some(serde_json::from_value(serde_json::json!({"external_account_id": "org-a"})).unwrap());
+        let mut accounts = vec![claude_login("email"), org.clone()];
+        assert_eq!(
+            resolve_active_claude_account_id(&accounts, &active).as_deref(),
+            Some("organization")
+        );
+        org.id = "another-in-org".into();
+        accounts.push(org);
+        assert_eq!(resolve_active_claude_account_id(&accounts, &active), None);
     }
 
     #[test]

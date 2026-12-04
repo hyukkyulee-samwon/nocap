@@ -28,7 +28,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use store::Store;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -42,8 +42,9 @@ struct AppState {
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
-    account_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    account_locks: AccountLocks,
     codex_switch_lock: tokio::sync::Mutex<()>,
+    claude_switch_lock: Arc<Mutex<()>>,
     auto_start_pass_lock: tokio::sync::Mutex<()>,
     auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
@@ -53,15 +54,17 @@ struct AppState {
     web_dist: Option<PathBuf>,
 }
 
-impl AppState {
-    async fn lock_for_account(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.account_locks.lock().await;
-        Arc::clone(
-            map.entry(account_id.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
+#[derive(Default)]
+struct AccountLocks(Mutex<HashMap<String, Arc<Mutex<()>>>>);
 
+impl AccountLocks {
+    async fn lock_for_account(&self, account_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.0.lock().await;
+        Arc::clone(map.entry(account_id.to_owned()).or_default())
+    }
+}
+
+impl AppState {
     async fn current_pairing_nonce(&self) -> Option<String> {
         let now = Utc::now();
         let guard = self.telegram_pairing_nonce.read().await;
@@ -118,6 +121,11 @@ async fn main() {
                     }
                 }
                 mcp::run_cli_cook(task, full, bar, refresh, &lang).await;
+                return;
+            }
+            "switch" => {
+                let query = args[1..].join(" ");
+                mcp::run_switch_cli((args.len() > 1).then_some(query.as_str())).await;
                 return;
             }
             "run" => {
@@ -178,6 +186,7 @@ async fn main() {
                        nocap status [--ko]\n  \
                        nocap refresh [--ko]\n  \
                        nocap run [--task T] [--dry-run] [prompt]\n  \
+                       nocap switch [email|label|id]   List or switch CLI accounts\n  \
                        nocap open                  Open dashboard in browser\n  \
                        nocap update [--check]      Check or install latest update\n  \
                        nocap --mcp                 Run stdio MCP server\n  \
@@ -220,8 +229,9 @@ async fn main() {
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
-        account_locks: tokio::sync::Mutex::new(HashMap::new()),
+        account_locks: AccountLocks::default(),
         codex_switch_lock: tokio::sync::Mutex::new(()),
+        claude_switch_lock: Arc::new(Mutex::new(())),
         auto_start_pass_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
         last_codex_failover: tokio::sync::Mutex::new(None),
@@ -417,12 +427,8 @@ async fn main() {
             let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
 
-            let discovered = providers::discover_local_accounts(&st.http, false).await;
-            let existing = st.store.snapshot().await;
-            for acc in discovered {
-                if !existing.accounts.iter().any(|a| accounts_match(a, &acc)) {
-                    let _ = st.store.upsert_account(acc).await;
-                }
+            if let Err(error) = discover_accounts(&st, false, true).await {
+                tracing::warn!("Local account discovery failed: {error}");
             }
             // Refresh all existing accounts once, then evaluate alerts, Codex auto-failover & idle 5h auto-start
             refresh_all_accounts(&st).await;
@@ -494,6 +500,7 @@ async fn main() {
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/refresh", post(post_refresh_one))
         .route("/accounts/{id}/activate-codex", post(post_activate_codex))
+        .route("/accounts/{id}/activate-claude", post(post_activate_claude))
         .route("/accounts/{id}/start-5h", post(post_start_5h_window))
         .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
         .route("/accounts/{id}/open-usage", post(post_open_account_usage))
@@ -747,7 +754,7 @@ fn resolve_web_dist() -> Option<PathBuf> {
 /// mid-rotation, concurrent refreshes never race OAuth refresh tokens, and out-of-band OAuth
 /// re-logins are never overwritten by stale in-flight syncs.
 async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
-    let acc_lock = state.lock_for_account(account_id).await;
+    let acc_lock = state.account_locks.lock_for_account(account_id).await;
     let store = Arc::clone(&state.store);
     let http = state.http.clone();
     let id = account_id.to_owned();
@@ -873,15 +880,153 @@ async fn post_discover(
         None => (true, None),
     };
     let lang = body_lang.as_deref().or(q.lang.as_deref()).unwrap_or("en");
-    let discovered = providers::discover_local_accounts(&state.http, include_keychain).await;
-    let existing = state.store.snapshot().await;
-    let mut added = 0usize;
-    let mut updated = 0usize;
+    let worker = Arc::clone(&state);
+    let result = tokio::spawn(async move { discover_accounts(&worker, include_keychain, false).await }).await;
+    match result.unwrap_or_else(|_| Err("계정 검색 작업이 중단되었습니다".into())) {
+        Ok((added, updated)) => Json(serde_json::json!({
+            "added": added,
+            "updated": updated,
+            "dashboard": build_dashboard_full(&state, lang).await,
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
 
+fn matches_claude_oauth(acc: &AccountRecord, org: Option<&str>, email: Option<&str>) -> bool {
+    if acc.provider != ProviderKind::Claude
+        || !(acc.source == AccountSource::OAuth || acc.id.starts_with("claude-oauth-"))
+    {
+        return false;
+    }
+    let saved_org = acc
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.as_deref());
+    saved_org
+        .zip(org)
+        .is_some_and(|(a, b)| !b.trim().is_empty() && a.trim() == b.trim())
+        || acc
+            .email
+            .as_deref()
+            .zip(email)
+            .is_some_and(|(a, b)| !b.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()))
+}
+
+async fn discover_accounts(
+    state: &Arc<AppState>,
+    include_keychain: bool,
+    startup: bool,
+) -> Result<(usize, usize), String> {
+    // The local-default ID changes owners on switch. Keep the identity read and import together.
+    let _switch_guard = state.claude_switch_lock.lock().await;
+    let existing = state.store.snapshot().await;
+    let known_claude = existing
+        .accounts
+        .iter()
+        .any(|a| a.provider == ProviderKind::Claude);
+    let mut updated = 0;
+    let mut added = 0;
+    let discovered = if known_claude {
+        // The bulk discovery helper syncs immediately. Classify Claude before allowing
+        // it to rotate a refresh token shared with an existing OAuth account.
+        let mut found = Vec::new();
+        if let Some(mut acc) = providers::codex::discover_local() {
+            providers::sync_account(&state.http, &mut acc).await;
+            found.push(acc);
+        }
+        if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
+            found.push(acc);
+        } else if include_keychain {
+            if let Some(mut acc) = providers::antigravity::discover_keychain().await {
+                providers::sync_account(&state.http, &mut acc).await;
+                found.push(acc);
+            }
+        }
+        let (org, email) = providers::claude::read_active_local_identity();
+        let already_registered = existing
+            .accounts
+            .iter()
+            .any(|a| matches_claude_oauth(a, org.as_deref(), email.as_deref()));
+        if !already_registered && let Some(acc) = providers::claude::discover_local(include_keychain).await {
+            found.push(acc);
+        }
+        found
+    } else {
+        providers::discover_local_accounts(&state.http, include_keychain).await
+    };
     for mut acc in discovered {
-        if let Some(prev) = existing.accounts.iter().find(|a| accounts_match(a, &acc)) {
+        let snapshot = state.store.snapshot().await;
+        // Check the discovered credentials too. Some installations lack identity metadata.
+        let claude_lock = if acc.provider == ProviderKind::Claude {
+            let org = acc
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.as_deref());
+            let active = providers::claude::read_active_local_full_identity();
+            let oauth_id = active.account_uuid.map(|uuid| format!("claude-oauth-{uuid}"));
+            if snapshot.accounts.iter().any(|a| {
+                matches_claude_oauth(a, org, acc.email.as_deref())
+                    || (a.provider == ProviderKind::Claude
+                        && (oauth_id.as_ref() == Some(&a.id)
+                            || (a.id == acc.id && a.source == AccountSource::OAuth)))
+            }) {
+                continue;
+            }
+            Some(
+                state
+                    .account_locks
+                    .lock_for_account(&acc.id)
+                    .await
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+        let previous = if claude_lock.is_some() {
+            state.store.account_by_id(&acc.id).await
+        } else {
+            snapshot.accounts.into_iter().find(|a| accounts_match(a, &acc))
+        };
+        if startup && previous.is_some() {
+            continue;
+        }
+        if known_claude && acc.provider == ProviderKind::Claude {
+            // If the CLI is still using the saved login, retain newer vault rotations.
+            if let Some(prev) = previous.as_ref() {
+                let same_email = prev
+                    .email
+                    .as_deref()
+                    .zip(acc.email.as_deref())
+                    .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b));
+                let same_org = prev
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.external_account_id.as_ref())
+                    .zip(
+                        acc.credentials
+                            .as_ref()
+                            .and_then(|c| c.external_account_id.as_ref()),
+                    )
+                    .is_none_or(|(saved, live)| saved == live);
+                if same_email
+                    && same_org
+                    && let Some(live) = acc.credentials.take()
+                {
+                    acc.credentials = prev.credentials.clone();
+                    merge_live_claude_credentials(&mut acc, live);
+                }
+            }
+            providers::sync_account(&state.http, &mut acc).await;
+        }
+        if let Some(prev) = previous {
             if prev.id != acc.id && prev.source == AccountSource::OAuth {
-                let _ = sync_account_serialized(&state, &prev.id).await;
+                let _ = sync_account_serialized(state, &prev.id).await;
                 updated += 1;
                 continue;
             }
@@ -918,19 +1063,13 @@ async fn post_discover(
                     acc.last_synced_at = prev.last_synced_at;
                 }
             }
-            let _ = state.store.upsert_account(acc).await;
             updated += 1;
         } else {
-            let _ = state.store.upsert_account(acc).await;
             added += 1;
         }
+        state.store.upsert_account(acc).await?;
     }
-
-    Json(serde_json::json!({
-        "added": added,
-        "updated": updated,
-        "dashboard": build_dashboard_full(&state, lang).await,
-    }))
+    Ok((added, updated))
 }
 
 #[derive(Deserialize)]
@@ -1520,7 +1659,7 @@ async fn post_probe_account_reset(
     let lang = q.lang.as_deref().unwrap_or("en");
     let ko = lang == "ko";
 
-    let acc_lock = state.lock_for_account(&id).await;
+    let acc_lock = state.account_locks.lock_for_account(&id).await;
     let _guard = acc_lock.lock().await;
 
     let Some(mut acc) = state.store.account_by_id(&id).await else {
@@ -2149,6 +2288,37 @@ async fn post_activate_codex(
     }
 }
 
+async fn post_activate_claude(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    // Complete credential rotation and native activation even if the client times out.
+    let worker = Arc::clone(&state);
+    let result = tokio::spawn(async move { activate_claude_internal(&worker, &id).await }).await;
+    match result.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into())) {
+        Ok((activated_label, _, note)) => {
+            let dash = build_dashboard_full(&state, q.lang.as_deref().unwrap_or("en")).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "activated_label": activated_label,
+                "daemon_restarted": false,
+                "daemon_note": note,
+                "dashboard": dash,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let status = if e == CLAUDE_ACCOUNT_NOT_FOUND {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+    }
+}
+
 async fn post_use_banked_reset(
     State(state): State<Arc<AppState>>,
     Path((id, credit_id)): Path<(String, String)>,
@@ -2156,7 +2326,7 @@ async fn post_use_banked_reset(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     let redeem_res = {
-        let acc_lock = state.lock_for_account(&id).await;
+        let acc_lock = state.account_locks.lock_for_account(&id).await;
         let _guard = acc_lock.lock().await;
         let Some(mut target) = state.store.account_by_id(&id).await.filter(|a| {
             matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
@@ -2236,6 +2406,29 @@ fn accounts_match(existing: &AccountRecord, candidate: &AccountRecord) -> bool {
     false
 }
 
+async fn start_idle_window(
+    state: &AppState,
+    account_id: &str,
+    window_id: &str,
+) -> Option<Result<(String, AccountRecord), String>> {
+    let lock = state.account_locks.lock_for_account(account_id).await;
+    let _guard = lock.lock().await;
+    let mut acc = state.store.account_by_id(account_id).await?;
+    if !providers::find_idle_5h_windows(&acc, Utc::now())
+        .iter()
+        .any(|(id, _)| id == window_id)
+    {
+        return None;
+    }
+    let previous = acc.credentials.clone();
+    let result = providers::start_5h_window(&state.http, &mut acc, Some(window_id)).await;
+    state
+        .store
+        .persist_rotated_credentials(account_id, previous.as_ref(), acc.credentials.as_ref())
+        .await;
+    Some(result.map(|via| (via, acc)))
+}
+
 async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
     let _pass_guard = state.auto_start_pass_lock.lock().await;
     let persisted = state.store.snapshot().await;
@@ -2275,40 +2468,9 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
                 guard.insert(cooldown_key.clone(), Utc::now() + chrono::Duration::seconds(180));
             }
 
-            // Acquire per-account lock & reload fresh credentials so any token rotation inside
-            // `start_5h_window` is serialized and persisted before releasing the lock!
-            let start_res = {
-                let acc_lock = state.lock_for_account(&snapshot_acc.id).await;
-                let _acc_guard = acc_lock.lock().await;
-                let Some(mut live_acc) = state.store.account_by_id(&snapshot_acc.id).await else {
-                    continue;
-                };
-                if !live_acc.enabled
-                    || !providers::find_idle_5h_windows(&live_acc, Utc::now())
-                        .iter()
-                        .any(|(id, _)| id == &win_id)
-                {
-                    continue;
-                }
-                tracing::info!(
-                    "Auto-starting idle 5h window: {} [{} / {}]",
-                    live_acc.label,
-                    live_acc.provider.display_name(),
-                    win_label
-                );
-                let pre_creds = live_acc.credentials.clone();
-                let res = providers::start_5h_window(&state.http, &mut live_acc, Some(&win_id)).await;
-                state
-                    .store
-                    .persist_rotated_credentials(
-                        &live_acc.id,
-                        pre_creds.as_ref(),
-                        live_acc.credentials.as_ref(),
-                    )
-                    .await;
-                res.map(|via| (via, live_acc))
+            let Some(start_res) = start_idle_window(state, &snapshot_acc.id, &win_id).await else {
+                continue;
             };
-
             match start_res {
                 Ok((via, mut acc)) => {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -2395,7 +2557,7 @@ async fn post_start_5h_window(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     let req_window_id = body.and_then(|Json(b)| b.window_id);
-    let acc_lock = state.lock_for_account(&id).await;
+    let acc_lock = state.account_locks.lock_for_account(&id).await;
     let _guard = acc_lock.lock().await;
     let Some(mut target) = state.store.account_by_id(&id).await else {
         return (
@@ -2482,6 +2644,123 @@ async fn patch_auto_start_5h(
     }
 }
 
+const CLAUDE_ACCOUNT_NOT_FOUND: &str = "Claude 계정을 찾을 수 없습니다";
+
+async fn activate_claude_internal(
+    state: &Arc<AppState>,
+    target_id: &str,
+) -> Result<(String, bool, Option<String>), String> {
+    let _switch_guard = state.claude_switch_lock.lock().await;
+    switch_claude_account(&state.store, &state.http, &state.account_locks, target_id).await
+}
+
+fn merge_live_claude_credentials(account: &mut AccountRecord, live: AccountCredentials) {
+    let Some(saved) = account.credentials.as_mut() else {
+        account.credentials = Some(live);
+        return;
+    };
+    // Background sync can have a newer refresh-token pair than the native client.
+    if live
+        .expires_at
+        .zip(saved.expires_at)
+        .is_some_and(|(local, vault)| local < vault)
+    {
+        return;
+    }
+    if let Some(token) = live.access_token.filter(|s| !s.trim().is_empty()) {
+        saved.access_token = Some(token);
+    }
+    if let Some(token) = live.refresh_token.filter(|s| !s.trim().is_empty()) {
+        saved.refresh_token = Some(token);
+    }
+    if let Some(org) = live.external_account_id.filter(|s| !s.trim().is_empty()) {
+        saved.external_account_id = Some(org);
+    }
+    saved.expires_at = live.expires_at.or(saved.expires_at);
+}
+
+fn is_auth_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["401", "403", "토큰", "refresh", "unauthorized"]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
+fn validate_claude_target(target: &AccountRecord) -> Result<(), String> {
+    if target.provider != ProviderKind::Claude || !target.enabled || target.credentials.is_none() {
+        return Err("전환 가능한 Claude 계정이 아닙니다".into());
+    }
+    Ok(())
+}
+
+async fn switch_claude_account(
+    store: &Store,
+    http: &Client,
+    locks: &AccountLocks,
+    target_id: &str,
+) -> Result<(String, bool, Option<String>), String> {
+    let snapshot = store.snapshot().await;
+    let target = snapshot
+        .accounts
+        .iter()
+        .find(|acc| acc.id == target_id)
+        .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
+    validate_claude_target(target)?;
+    let active = providers::claude::read_active_local_full_identity();
+    if let Some(outgoing) = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active) {
+        let lock = locks.lock_for_account(&outgoing).await;
+        let _guard = lock.lock().await;
+        let live_local = providers::claude::read_local_auth_credentials().await;
+        if active != providers::claude::read_active_local_full_identity() {
+            return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
+        }
+        if let Some((live, email)) = live_local {
+            let observed = providers::claude::ActiveLocalIdentity {
+                org_uuid: live.external_account_id.clone().or(active.org_uuid),
+                email: email.or(active.email),
+                account_uuid: active.account_uuid,
+            };
+            let fresh = store.snapshot().await;
+            if advisor::resolve_active_claude_account_id(&fresh.accounts, &observed).as_ref()
+                != Some(&outgoing)
+            {
+                return Err("로컬 Claude 자격 증명의 소유자를 확인할 수 없습니다".into());
+            }
+            store
+                .update_account(&outgoing, |acc| {
+                    if providers::claude::matches_active_local_identity(acc, &observed) {
+                        merge_live_claude_credentials(acc, live);
+                    }
+                })
+                .await?
+                .ok_or("기존 Claude 계정을 저장할 수 없습니다")?;
+        }
+    }
+
+    let lock = locks.lock_for_account(target_id).await;
+    let _guard = lock.lock().await;
+    let mut target = store
+        .account_by_id(target_id)
+        .await
+        .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
+    validate_claude_target(&target)?;
+    let previous = target.credentials.clone();
+    providers::sync_account(http, &mut target).await;
+    let merged = store
+        .merge_sync_result_guarded(&target, previous.as_ref(), true)
+        .await?
+        .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
+    if merged.credentials != target.credentials || !merged.enabled {
+        return Err("Claude 계정이 변경되었습니다. 다시 시도하세요".into());
+    }
+    if let Some(error) = merged.last_error.as_deref().filter(|e| is_auth_error(e)) {
+        return Err(format!("대상 Claude 계정 인증에 실패했습니다 ({error})"));
+    }
+    let profile = providers::claude::fetch_profile_for_account(http, &merged).await;
+    let note = providers::claude::activate_local_account(&merged, profile.as_ref()).await?;
+    Ok((merged.label, false, note))
+}
+
 /// Shared internal helper for switching `~/.codex/auth.json` + restarting the Codex local daemon.
 /// Reused by UI 1-click button, automatic 0% failover, and Telegram `/switch`.
 async fn activate_codex_internal(
@@ -2543,8 +2822,7 @@ async fn activate_codex_internal(
         }
         // Abort activation if token refresh/auth failed so we never write a revoked token to ~/.codex/auth.json
         if let Some(ref err) = target.last_error {
-            let low = err.to_ascii_lowercase();
-            if low.contains("401") || low.contains("403") || low.contains("토큰") || low.contains("refresh") || low.contains("unauthorized") {
+            if is_auth_error(err) {
                 return Err(format!("대상 Codex 계정 인증이 만료되어 전환을 중단했습니다 ({err})"));
             }
         }
@@ -2953,6 +3231,43 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
     }
 }
 
+fn unique_switch_match<T>(mut matches: impl Iterator<Item = T>) -> Result<T, &'static str> {
+    let first = matches.next().ok_or("전환할 계정을 찾을 수 없습니다")?;
+    if matches.next().is_some() {
+        return Err("여러 계정이 일치합니다. 전체 계정 ID를 사용하세요");
+    }
+    Ok(first)
+}
+
+fn telegram_switch_callback(id: &str) -> String {
+    if "cb:sw:".len() + id.len() <= 64 {
+        format!("cb:sw:{id}")
+    } else {
+        // A truncated ID must never select a different account whose full ID equals the prefix.
+        let end = id.floor_char_boundary(64 - "cb:swp:".len());
+        format!("cb:swp:{}", &id[..end])
+    }
+}
+
+fn resolve_telegram_switch<'a>(
+    accounts: &'a [AccountRecord],
+    key: &str,
+    prefix_only: bool,
+) -> Result<&'a AccountRecord, &'static str> {
+    let supported = accounts
+        .iter()
+        .filter(|a| matches!(a.provider, ProviderKind::Claude | ProviderKind::Codex));
+    if !prefix_only && let Some(exact) = supported.clone().find(|a| a.id == key) {
+        return (exact.enabled && exact.credentials.is_some())
+            .then_some(exact)
+            .ok_or("전환할 수 없는 계정입니다");
+    }
+    unique_switch_match(
+        supported
+            .filter(|a| a.enabled && a.credentials.is_some() && !key.is_empty() && a.id.starts_with(key)),
+    )
+}
+
 async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_json::Value) {
     let mut cfg = state.store.snapshot().await.telegram;
 
@@ -2968,30 +3283,35 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
             return;
         }
         telegram::answer_callback_query(&state.http, token, cb_id, "실행 중...").await;
-        if let Some(target_key) = data
-            .strip_prefix("cb:sw:")
+        let switch_key = data.strip_prefix("cb:sw:")
             .or_else(|| data.strip_prefix("cb:switch:"))
-        {
-            // Resolve either exact account ID or short prefix (keeps callback_data well under Telegram's 64-byte limit!)
+            .map(|key| (key, false))
+            .or_else(|| data.strip_prefix("cb:swp:").map(|key| (key, true)));
+        if let Some((target_key, prefix_only)) = switch_key {
             let snap = state.store.snapshot().await;
-            let resolved_id = snap
-                .accounts
-                .iter()
-                .find(|a| {
-                    a.provider == ProviderKind::Codex
-                        && (a.id == target_key || a.id.starts_with(target_key))
-                })
-                .map(|a| a.id.clone())
-                .unwrap_or_else(|| target_key.to_owned());
-
-            match activate_codex_internal(state, &resolved_id).await {
-                Ok((label, restarted, _)) => {
+            let result = match resolve_telegram_switch(&snap.accounts, target_key, prefix_only) {
+                Ok(acc) => {
+                    let result = match acc.provider {
+                        ProviderKind::Codex => activate_codex_internal(state, &acc.id).await,
+                        ProviderKind::Claude => activate_claude_internal(state, &acc.id).await,
+                        ProviderKind::Antigravity => unreachable!(),
+                    };
+                    result.map(|switched| (acc.provider.display_name(), switched))
+                }
+                Err(e) => Err(e.into()),
+            };
+            match result {
+                Ok((provider, (label, restarted, note))) => {
                     let d_note = if restarted { " · 백그라운드 서버 재시작 완료" } else { "" };
-                    let msg = format!(
-                        "⚡ <b>Codex CLI 전환 완료</b>\n대상: <code>{}</code>{}",
+                    let mut msg = format!(
+                        "⚡ <b>{provider} CLI 전환 완료</b>\n대상: <code>{}</code>{}",
                         telegram::escape_html(&label),
                         d_note
                     );
+                    if let Some(note) = note {
+                        msg.push('\n');
+                        msg.push_str(&telegram::escape_html(&note));
+                    }
                     if let Err(e) = telegram::send_message(
                         &state.http,
                         token,
@@ -3167,13 +3487,16 @@ async fn handle_telegram_command(
             let now = Utc::now();
             let mut started: Vec<String> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
-            for mut acc in persisted.accounts {
+            for acc in persisted.accounts {
                 if !acc.enabled {
                     continue;
                 }
                 for (wid, wlabel) in providers::find_idle_5h_windows(&acc, now) {
-                    match providers::start_5h_window(&state.http, &mut acc, Some(&wid)).await {
-                        Ok(via) => {
+                    let Some(result) = start_idle_window(state, &acc.id, &wid).await else {
+                        continue;
+                    };
+                    match result {
+                        Ok((via, _)) => {
                             state
                                 .auto_start_last
                                 .lock()
@@ -3220,39 +3543,31 @@ async fn handle_telegram_command(
         }
         "/switch" => {
             let dash = build_dashboard_full(state, "ko").await;
-            let codex_accs: Vec<&PublicAccount> = dash
+            let accounts: Vec<&PublicAccount> = dash
                 .accounts
                 .iter()
-                .filter(|a| a.provider == ProviderKind::Codex && a.has_credentials)
+                .filter(|a| matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude) && a.enabled && a.has_credentials)
                 .collect();
-            if codex_accs.is_empty() {
+            if accounts.is_empty() {
                 let _ = telegram::send_message(
                     &state.http,
                     token,
                     chat_id,
-                    "전환 가능한 Codex 계정이 없습니다.",
+                    "전환 가능한 Codex 또는 Claude 계정이 없습니다.",
                     None,
                 )
                 .await;
                 return;
             }
             let mut rows: Vec<serde_json::Value> = Vec::new();
-            for acc in &codex_accs {
-                let rem = acc
-                    .windows
-                    .iter()
-                    .find(|w| w.window_seconds.is_some_and(|s| s >= 86_400))
-                    .or_else(|| acc.windows.first())
-                    .and_then(|w| w.remaining_percent)
-                    .map(|r| format!("{:.0}%", r))
-                    .unwrap_or_else(|| "—".into());
+            for acc in accounts {
+                let rem = advisor::switch_weekly_percent(acc.provider, &acc.windows);
+                let badge = if acc.provider == ProviderKind::Claude { "CLD" } else { "CDX" };
                 let mark = if acc.is_active_local { "✅ " } else { "⚡ " };
-                // Keep callback_data <= 64 bytes strictly (Telegram BUTTON_DATA_INVALID limit)
-                let short_id: String = acc.id.chars().take(54).collect();
                 rows.push(serde_json::json!([
                     {
-                        "text": format!("{mark}{} ({rem})", acc.label),
-                        "callback_data": format!("cb:sw:{short_id}")
+                        "text": format!("{mark}{badge} · {} ({rem})", acc.label),
+                        "callback_data": telegram_switch_callback(&acc.id)
                     }
                 ]));
             }
@@ -3260,7 +3575,7 @@ async fn handle_telegram_command(
                 &state.http,
                 token,
                 chat_id,
-                "⚡ <b>전환할 Codex CLI 계정을 선택하세요</b>\n(선택 시 ~/.codex/auth.json 교체 + 백그라운드 서버 자동 재시작)",
+                "⚡ <b>전환할 Codex 또는 Claude CLI 계정을 선택하세요</b>",
                 Some(serde_json::json!({ "inline_keyboard": rows })),
             )
             .await
@@ -3317,7 +3632,7 @@ async fn handle_telegram_command(
 /cook — 🔥 지금 먼저 태울 1순위 & 잔여량\n\
 /status — 📊 전체 계정 상세 현황\n\
 /start5h — ⏱️ 유휴 5시간 타이머 즉시 시동\n\
-/switch — ⚡ Codex CLI 계정 원격 전환\n\
+/switch — ⚡ Codex / Claude CLI 계정 원격 전환\n\
 /sessions — 💻 실행 중/최근 코딩 세션\n\
 /refresh — 🔄 전체 쿼터·리셋 뉴스 강제 새로고침";
             let _ = telegram::send_message(
@@ -3518,5 +3833,124 @@ async fn delete_telegram(State(state): State<Arc<AppState>>) -> impl IntoRespons
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod account_switch_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn account(id: &str, provider: ProviderKind) -> AccountRecord {
+        serde_json::from_value(json!({
+            "id": id, "provider": provider, "source": AccountSource::OAuth,
+            "label": "Work", "enabled": true, "email": "User@example.test",
+            "credentials": {
+                "access_token": "saved-access", "refresh_token": "saved-refresh",
+                "external_account_id": "org", "expires_at": 200
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn telegram_resolves_exact_ids_before_unique_prefixes_across_both_providers() {
+        let mut disabled = account("key-disabled", ProviderKind::Codex);
+        disabled.enabled = false;
+        let accounts = [
+            account("key-long", ProviderKind::Claude),
+            account("key", ProviderKind::Codex),
+            disabled,
+            account("key-longer", ProviderKind::Antigravity),
+        ];
+        assert_eq!(resolve_telegram_switch(&accounts, "key", false).unwrap().id, "key");
+        assert_eq!(
+            resolve_telegram_switch(&accounts, "key-l", false).unwrap().id,
+            "key-long"
+        );
+        assert!(
+            resolve_telegram_switch(&accounts, "ke", false)
+                .unwrap_err()
+                .contains("여러")
+        );
+        for key in ["key-d", "key-longer", ""] {
+            assert!(resolve_telegram_switch(&accounts, key, false).is_err());
+        }
+    }
+
+    #[test]
+    fn multibyte_callback_prefixes_never_alias_an_exact_account_id() {
+        let long_id = "계정".repeat(12);
+        let callback = telegram_switch_callback(&long_id);
+        assert!(callback.len() <= 64);
+        let prefix = callback.strip_prefix("cb:swp:").unwrap();
+        let accounts = [
+            account(prefix, ProviderKind::Claude),
+            account(&long_id, ProviderKind::Codex),
+        ];
+        assert!(
+            resolve_telegram_switch(&accounts, prefix, true)
+                .unwrap_err()
+                .contains("여러")
+        );
+        assert_eq!(
+            resolve_telegram_switch(&accounts, prefix, false).unwrap().id,
+            prefix
+        );
+    }
+
+    #[test]
+    fn discovery_recognizes_oauth_before_reusing_the_local_default_id() {
+        let mut local = account("claude-local-default", ProviderKind::Claude);
+        local.source = AccountSource::LocalAuto;
+        let mut oauth = account("claude-oauth-test", ProviderKind::Claude);
+        // Legacy imports can have an OAuth ID but a local source.
+        oauth.source = AccountSource::LocalAuto;
+        let rows = [local, oauth];
+        for (org, email) in [(Some("org"), None), (None, Some("USER@example.test"))] {
+            let matched = rows
+                .iter()
+                .find(|row| matches_claude_oauth(row, org, email))
+                .unwrap();
+            assert_eq!(matched.id, "claude-oauth-test");
+        }
+        assert!(!matches_claude_oauth(&rows[1], Some(" "), None));
+    }
+
+    #[test]
+    fn outgoing_merge_saves_rotations_and_preserves_missing_fields_and_newer_pairs() {
+        let mut acc = account("a", ProviderKind::Claude);
+        let saved = acc.credentials.clone().unwrap();
+        let mut live = saved.clone();
+        live.access_token = Some("rotated-access".into());
+        live.refresh_token = Some(" ".into());
+        live.external_account_id = None;
+        live.expires_at = Some(300);
+        merge_live_claude_credentials(&mut acc, live);
+        let merged = acc.credentials.clone().unwrap();
+        assert_eq!(merged.access_token.as_deref(), Some("rotated-access"));
+        assert_eq!(merged.refresh_token, saved.refresh_token);
+        assert_eq!(merged.external_account_id, saved.external_account_id);
+        assert_eq!(merged.expires_at, Some(300));
+        merge_live_claude_credentials(&mut acc, saved);
+        assert_eq!(acc.credentials.as_ref(), Some(&merged));
+        let mut next = merged;
+        next.refresh_token = Some("rotated-refresh".into());
+        merge_live_claude_credentials(&mut acc, next.clone());
+        assert_eq!(acc.credentials, Some(next));
+    }
+
+    #[test]
+    fn auth_failures_block_native_activation() {
+        for error in [
+            "HTTP 401",
+            "HTTP 403",
+            "토큰 파싱 오류",
+            "REFRESH failed",
+            "Unauthorized",
+        ] {
+            assert!(is_auth_error(error));
+        }
+        assert!(!is_auth_error("HTTP 429"));
     }
 }
