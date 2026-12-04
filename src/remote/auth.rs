@@ -418,6 +418,7 @@ impl RateLimiter {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn source_count(&self) -> usize {
         self.buckets.lock().unwrap().1.len()
     }

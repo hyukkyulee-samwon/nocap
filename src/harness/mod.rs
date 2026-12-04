@@ -1190,6 +1190,7 @@ impl HarnessManager {
         }
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn stderr_bytes(&self, id: &str) -> Result<usize> {
         Ok(lock(&self.pipe(id)?.stderr).len())
     }
