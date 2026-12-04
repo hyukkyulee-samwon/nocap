@@ -563,7 +563,14 @@ async fn main() {
             "/harness/threads/{id}",
             get(chat_api::get_harness_thread_snapshot),
         )
-        .route("/harness/threads/{id}/turns", post(chat_api::post_harness_turn))
+        .route(
+            "/harness/threads/{id}/share",
+            patch(chat_api::patch_harness_share),
+        )
+        .route(
+            "/harness/threads/{id}/turns",
+            post(chat_api::post_harness_turn),
+        )
         .route(
             "/harness/threads/{id}/steer",
             post(chat_api::post_harness_steer),
@@ -629,6 +636,17 @@ async fn main() {
         .expect("failed to bind 127.0.0.1:4747");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut terminate =
+                    signal(SignalKind::terminate()).expect("install SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown_state.remote.stop().await;
             shutdown_state.harness.shutdown().await;
@@ -2616,6 +2634,7 @@ async fn activate_codex_internal(
     }
 
     providers::codex::activate_local_account(&target)?;
+    state.harness.reset_codex_runtime().await;
     let (daemon_restarted, daemon_note) = match providers::codex::restart_local_daemon().await {
         Ok(restarted) => (restarted, None),
         Err(e) => (false, Some(e)),

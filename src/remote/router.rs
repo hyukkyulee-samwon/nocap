@@ -240,14 +240,20 @@ async fn snapshot(State(s): State<GatewayState>, Path(id): Path<String>) -> Resp
     }
 }
 
-fn command_failed() -> Response {
+fn command_failed(reason: &str) -> Response {
+    if matches!(
+        reason,
+        "forbidden" | "thread_not_found" | "approval_not_pending"
+    ) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
     error(StatusCode::CONFLICT, "command failed")
 }
 
 fn ack(result: Result<(), String>) -> Response {
     match result {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(_) => command_failed(),
+        Err(e) => command_failed(&e),
     }
 }
 
@@ -275,7 +281,8 @@ async fn create_thread(State(s): State<GatewayState>, Payload(p): Payload<Create
         .await
     {
         Ok(thread) if thread.remote_shared => Json(thread).into_response(),
-        _ => command_failed(),
+        Ok(_) => command_failed("thread_not_found"),
+        Err(e) => command_failed(&e),
     }
 }
 
@@ -297,7 +304,7 @@ async fn send_turn(
         .await
     {
         Ok(turn_id) => Json(json!({"turn_id": turn_id})).into_response(),
-        Err(_) => command_failed(),
+        Err(e) => command_failed(&e),
     }
 }
 

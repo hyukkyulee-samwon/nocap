@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     sync::{
@@ -37,6 +38,64 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
+
+fn cli_dirs() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        paths.extend(
+            [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"].map(|dir| home.join(dir)),
+        );
+    }
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+    }
+    paths
+}
+
+fn cli_binary(bin: &Path) -> Option<PathBuf> {
+    let executable = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if bin.components().count() > 1 {
+        return executable(bin).then(|| bin.to_owned());
+    }
+    cli_dirs()
+        .into_iter()
+        .map(|dir| dir.join(bin))
+        .find(|p| executable(p))
+}
+
+fn cli_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    if let Ok(path) = std::env::join_paths(cli_dirs()) {
+        cmd.env("PATH", path);
+    }
+    cmd.env("LANG", "en_US.UTF-8").env("LC_ALL", "en_US.UTF-8");
+    cmd
+}
+
+fn resolve_cwd(cwd: Option<String>) -> Result<Option<String>> {
+    let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let path = if let Ok(rest) = Path::new(&cwd).strip_prefix("~") {
+        dirs::home_dir()
+            .ok_or("cannot resolve home directory")?
+            .join(rest)
+    } else {
+        PathBuf::from(&cwd)
+    };
+    if !path.is_dir() {
+        return Err(format!(
+            "cwd is not an existing directory: {}",
+            path.display()
+        ));
+    }
+    let path = std::path::absolute(path).map_err(|e| format!("could not resolve cwd: {e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
 
 fn now() -> String {
     Utc::now().to_rfc3339()
@@ -138,6 +197,7 @@ struct Pipe {
     pending: Mutex<HashMap<String, Reply>>,
     next: AtomicU64,
     revision: AtomicU64,
+    retired: AtomicBool,
     stop: watch::Sender<bool>,
     reaped: watch::Receiver<bool>,
     stderr: Mutex<VecDeque<u8>>,
@@ -152,7 +212,7 @@ impl Pipe {
         thread: Option<&str>,
         mut frame: impl FnMut(&HarnessManager, &Arc<Pipe>, Value) + Send + 'static,
     ) -> Result<Arc<Self>> {
-        if owner.0.closed.load(Ordering::Acquire) {
+        if owner.inner.closed.load(Ordering::Acquire) {
             return Err("shutdown".into());
         }
         let mut child = cmd
@@ -174,14 +234,15 @@ impl Pipe {
             pending: Mutex::default(),
             next: AtomicU64::new(1),
             revision: AtomicU64::new(1),
+            retired: AtomicBool::default(),
             stop,
             reaped,
             stderr: Mutex::new(VecDeque::with_capacity(STDERR_CAP)),
         });
-        let weak = Arc::downgrade(&owner.0);
+        let weak = Arc::downgrade(&owner.inner);
         {
-            let mut children = lock(&owner.0.children);
-            if owner.0.closed.load(Ordering::Acquire) {
+            let mut children = lock(&owner.inner.children);
+            if owner.inner.closed.load(Ordering::Acquire) {
                 return Err("shutdown".into());
             }
             children.insert(pipe.generation.clone(), pipe.clone());
@@ -225,7 +286,7 @@ impl Pipe {
                     line = lines.next_line() => match line {
                         Ok(Some(s)) => {
                             let Some(owner)=weak.upgrade() else {break};
-                            if let Ok(msg)=serde_json::from_str(&s) { frame(&HarnessManager(owner), &p,msg); }
+                            if let Ok(msg)=serde_json::from_str(&s) { frame(&HarnessManager::local(owner), &p,msg); }
                             else { break; }
                         },
                         _ => break,
@@ -235,7 +296,7 @@ impl Pipe {
             p.stop.send_replace(true);
             lock(&p.pending).clear();
             if let Some(owner) = weak.upgrade() {
-                HarnessManager(owner).disconnected(&p);
+                HarnessManager::local(owner).disconnected(&p);
             }
             write_task.abort();
             let _ = child.start_kill();
@@ -334,6 +395,7 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 enum Receipt {
     Created(Box<HarnessThreadSummary>),
     Turn(TurnDispatchReceipt),
+    ApprovalResolved(String),
     Done,
 }
 type ReceiptTx = watch::Sender<Option<Result<Receipt>>>;
@@ -392,6 +454,7 @@ struct ThreadRuntime {
     generation: String,
     native_id: Option<String>,
     last_started: Option<String>,
+    codex_applied: Option<CodexSettings>,
 }
 struct PendingApproval {
     generation: String,
@@ -400,6 +463,7 @@ struct PendingApproval {
     revision: u64,
     deadline: Instant,
     permissions: Option<Value>,
+    claude_questions: Option<Vec<UserInputQuestion>>,
     cancelled: Arc<AtomicBool>,
     options: Vec<ApprovalOption>,
     tx: oneshot::Sender<ApprovalResolution>,
@@ -420,6 +484,8 @@ struct Inner {
     approvals: ApprovalRegistry,
     global_commands: Mutex<Commands>,
     children: Mutex<HashMap<String, Arc<Pipe>>>,
+    capability_cache: Mutex<Option<(Instant, Vec<ProviderCapabilities>)>>,
+    probing: tokio::sync::Mutex<()>,
     closed: AtomicBool,
 }
 impl Drop for Inner {
@@ -430,22 +496,34 @@ impl Drop for Inner {
     }
 }
 #[derive(Clone)]
-pub struct HarnessManager(Arc<Inner>);
+pub struct HarnessManager {
+    inner: Arc<Inner>,
+    remote_only: bool,
+}
 impl Default for HarnessManager {
     fn default() -> Self {
         Self::new()
     }
 }
 impl HarnessManager {
+    fn local(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            remote_only: false,
+        }
+    }
+
     pub fn new() -> Self {
-        Self::with_binaries("codex", "claude", "agy")
+        let resolve =
+            |name: &str| cli_binary(Path::new(name)).unwrap_or_else(|| PathBuf::from(name));
+        Self::with_binaries(resolve("codex"), resolve("claude"), resolve("agy"))
     }
     pub fn with_binaries(
         codex_bin: impl Into<PathBuf>,
         claude_bin: impl Into<PathBuf>,
         agy_bin: impl Into<PathBuf>,
     ) -> Self {
-        Self(Arc::new(Inner {
+        Self::local(Arc::new(Inner {
             epoch: uid(),
             codex: CodexSupervisor::new(codex_bin.into()),
             claude: ClaudeManager::new(claude_bin.into()),
@@ -455,46 +533,109 @@ impl HarnessManager {
             approvals: ApprovalRegistry::default(),
             global_commands: Mutex::default(),
             children: Mutex::default(),
+            capability_cache: Mutex::default(),
+            probing: tokio::sync::Mutex::default(),
             closed: AtomicBool::new(false),
         }))
     }
     fn threads(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, ThreadRuntime>> {
-        self.0.threads.read().unwrap_or_else(|e| e.into_inner())
+        self.inner.threads.read().unwrap_or_else(|e| e.into_inner())
     }
     fn threads_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, ThreadRuntime>> {
-        self.0.threads.write().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .threads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
     }
+    pub fn remote_only(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            remote_only: true,
+        }
+    }
+
+    fn visible(&self, thread: &ThreadRuntime) -> bool {
+        !self.remote_only || (thread.ready && thread.state.snapshot.thread.remote_shared)
+    }
+
+    fn ensure_visible(&self, id: &str) -> Result<()> {
+        if self.threads().get(id).is_some_and(|t| self.visible(t)) {
+            Ok(())
+        } else {
+            Err("thread_not_found".into())
+        }
+    }
+
+    fn cached_capabilities(&self, fresh: bool) -> Option<Vec<ProviderCapabilities>> {
+        lock(&self.inner.capability_cache)
+            .as_ref()
+            .filter(|(at, _)| !fresh || at.elapsed() < Duration::from_secs(30))
+            .map(|(_, caps)| caps.clone())
+    }
+
     pub async fn probe_capabilities(&self) -> Vec<ProviderCapabilities> {
-        let (cx, cl) = tokio::join!(self.0.codex.probe(self), self.0.claude.probe());
-        vec![cx, cl, self.0.antigravity.probe()]
+        if let Some(caps) = self.cached_capabilities(true) {
+            return caps;
+        }
+        let _guard = self.inner.probing.lock().await;
+        if let Some(caps) = self.cached_capabilities(true) {
+            return caps;
+        }
+        self.refresh_capabilities().await
     }
+
+    pub async fn probe_capabilities_fresh(&self) -> Vec<ProviderCapabilities> {
+        let _guard = self.inner.probing.lock().await;
+        self.refresh_capabilities().await
+    }
+
+    async fn refresh_capabilities(&self) -> Vec<ProviderCapabilities> {
+        let _guard = self.inner.codex.lifecycle.read().await;
+        let (cx, cl) = tokio::join!(self.inner.codex.probe(self), self.inner.claude.probe());
+        let caps = vec![cx, cl, self.inner.antigravity.probe()];
+        *lock(&self.inner.capability_cache) = Some((Instant::now(), caps.clone()));
+        caps
+    }
+
     pub fn list_threads(&self) -> Vec<HarnessThreadSummary> {
         let mut list: Vec<_> = self
             .threads()
             .values()
-            .filter(|t| t.ready)
+            .filter(|t| t.ready && self.visible(t))
             .map(|t| t.state.snapshot.thread.clone())
             .collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
     }
     pub fn get_snapshot(&self, id: &str) -> Option<ThreadSnapshot> {
-        self.threads().get(id).map(|t| t.state.snapshot.clone())
+        self.threads()
+            .get(id)
+            .filter(|t| self.visible(t))
+            .map(|t| t.state.snapshot.clone())
     }
     fn summary(&self, id: &str) -> Result<HarnessThreadSummary> {
         self.threads()
             .get(id)
+            .filter(|r| self.visible(r))
             .map(|r| r.state.snapshot.thread.clone())
             .ok_or_else(|| "thread_not_found".into())
+    }
+    pub fn set_remote_shared(&self, id: &str, shared: bool) -> Result<HarnessThreadSummary> {
+        if self.remote_only {
+            return Err("forbidden".into());
+        }
+        self.modify_summary(id, |t| t.remote_shared = shared);
+        self.summary(id)
     }
     fn pipe(&self, id: &str) -> Result<Arc<Pipe>> {
         let generation = self
             .threads()
             .get(id)
+            .filter(|t| self.visible(t))
             .ok_or("thread_not_found")?
             .generation
             .clone();
-        lock(&self.0.children)
+        lock(&self.inner.children)
             .get(&generation)
             .filter(|p| p.alive())
             .cloned()
@@ -517,20 +658,23 @@ impl HarnessManager {
             .is_some_and(|r| r.generation == p.generation)
     }
     pub fn subscribe_thread(&self, id: &str) -> Option<broadcast::Receiver<HarnessEvent>> {
-        self.threads().get(id).map(|r| r.events.subscribe())
+        self.threads()
+            .get(id)
+            .filter(|r| self.visible(r))
+            .map(|r| r.events.subscribe())
     }
     pub fn replay_since(&self, id: &str, epoch: Option<&str>, after_seq: u64) -> ReplayResult {
         let threads = self.threads();
-        let Some(r) = threads.get(id) else {
+        let Some(r) = threads.get(id).filter(|r| self.visible(r)) else {
             return ReplayResult::NotFound;
         };
         let earliest = r.history.front().map_or(1, |e| e.seq);
-        if epoch.is_some_and(|ep| ep != self.0.epoch)
+        if epoch.is_some_and(|ep| ep != self.inner.epoch)
             || after_seq.saturating_add(1) < earliest
             || after_seq > r.state.last_seq()
         {
             return ReplayResult::HistoryExpired {
-                epoch: self.0.epoch.clone(),
+                epoch: self.inner.epoch.clone(),
                 earliest_seq: earliest,
             };
         }
@@ -551,7 +695,7 @@ impl HarnessManager {
         turn: Option<&str>,
         make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>,
     ) {
-        let _order = lock(&self.0.publication);
+        let _order = lock(&self.inner.publication);
         let (tx, event) = {
             let mut threads = self.threads_mut();
             let Some(r) = threads.get_mut(id) else { return };
@@ -572,11 +716,19 @@ impl HarnessManager {
                     r.last_started = Some(turn_id.clone());
                 }
                 Payload::TurnCompleted { turn_id, .. } => {
-                    r.last_started = Some(turn_id.clone());
+                    if r.state
+                        .snapshot
+                        .thread
+                        .active_turn_id
+                        .as_ref()
+                        .is_none_or(|active| active == turn_id)
+                    {
+                        r.last_started = Some(turn_id.clone());
+                    }
                     for a in &r.state.snapshot.pending_approvals {
                         if a.turn_id.as_ref() == Some(turn_id)
                             && let Some(pending) =
-                                lock(&self.0.approvals.pending).remove(&a.approval_id)
+                                lock(&self.inner.approvals.pending).remove(&a.approval_id)
                         {
                             pending.cancelled.store(true, Ordering::Release);
                         }
@@ -586,7 +738,7 @@ impl HarnessManager {
             }
             let event = HarnessEvent {
                 v: PROTOCOL_VERSION,
-                epoch: self.0.epoch.clone(),
+                epoch: self.inner.epoch.clone(),
                 seq: r.state.last_seq() + 1,
                 thread_id: id.into(),
                 provider: r.state.snapshot.thread.provider,
@@ -628,13 +780,17 @@ impl HarnessManager {
                 job.await;
             }
         });
+        let codex_applied = match &thread.settings {
+            ProviderSettings::Codex(settings) => Some(settings.clone()),
+            _ => None,
+        };
         threads.insert(
             thread.thread_id.clone(),
             ThreadRuntime {
                 ready: false,
                 state: OrderedThreadState::from_snapshot(ThreadSnapshot {
                     thread,
-                    epoch: self.0.epoch.clone(),
+                    epoch: self.inner.epoch.clone(),
                     seq: 0,
                     items: vec![],
                     pending_approvals: vec![],
@@ -650,6 +806,7 @@ impl HarnessManager {
                 generation,
                 native_id: native,
                 last_started: None,
+                codex_applied,
             },
         );
         Ok(())
@@ -661,20 +818,31 @@ impl HarnessManager {
         let rx = {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).ok_or("thread_not_found")?;
+            if !self.visible(r) {
+                return Err("thread_not_found".into());
+            }
             if !r.ready {
                 return Err("thread_initializing".into());
             }
             let (rx, tx) = r.commands.reserve(cmd, args.to_string())?;
             if let Some(tx) = tx {
+                let manager = self.clone();
+                let id = id.to_owned();
                 r.jobs
                     .try_send(Box::pin(async move {
-                        tx.send_replace(Some(job.await));
+                        let result = match manager.ensure_visible(&id) {
+                            Ok(()) => job.await,
+                            Err(e) => Err(e),
+                        };
+                        tx.send_replace(Some(result));
                     }))
                     .map_err(|_| "command_queue_full")?;
             }
             rx
         };
-        receipt(rx).await
+        let result = receipt(rx).await?;
+        self.ensure_visible(id)?;
+        Ok(result)
     }
     pub async fn create_thread(
         &self,
@@ -689,8 +857,27 @@ impl HarnessManager {
         if settings.provider() != provider {
             return Err("settings_provider_mismatch".into());
         }
-        let args = json!([provider, cwd, resume_id, settings, initial_prompt]).to_string();
-        let (rx, tx) = lock(&self.0.global_commands).reserve(command_id, args)?;
+        let cwd = resolve_cwd(cwd)?;
+        if self.remote_only
+            && let Some(native) = &resume_id
+            && self.threads().values().any(|t| {
+                t.state.snapshot.thread.provider == provider
+                    && t.native_id.as_ref() == Some(native)
+                    && !self.visible(t)
+            })
+        {
+            return Err("thread_not_found".into());
+        }
+        let args = json!([
+            self.remote_only,
+            provider,
+            cwd,
+            resume_id,
+            settings,
+            initial_prompt
+        ])
+        .to_string();
+        let (rx, tx) = lock(&self.inner.global_commands).reserve(command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
             tokio::spawn(async move {
@@ -699,7 +886,10 @@ impl HarnessManager {
             });
         }
         match receipt(rx).await? {
-            Receipt::Created(t) => Ok(*t),
+            Receipt::Created(t) => {
+                self.ensure_visible(&t.thread_id)?;
+                Ok(*t)
+            }
             _ => Err("command_id_conflict".into()),
         }
     }
@@ -710,7 +900,7 @@ impl HarnessManager {
         settings: ProviderSettings,
         prompt: Option<String>,
     ) -> Result<HarnessThreadSummary> {
-        if self.0.closed.load(Ordering::Acquire) {
+        if self.inner.closed.load(Ordering::Acquire) {
             return Err("shutdown".into());
         }
         let provider = settings.provider();
@@ -719,8 +909,13 @@ impl HarnessManager {
         let mut native = resume.clone();
         let mut model = settings.model().map(str::to_owned);
         let mut history = Value::Null;
+        let codex_guard = if provider == Provider::Codex {
+            Some(self.inner.codex.lifecycle.read().await)
+        } else {
+            None
+        };
         if let ProviderSettings::Codex(s) = &settings {
-            let p = self.0.codex.connection(self).await?;
+            let p = self.inner.codex.connection(self).await?;
             let result = codex::open(&p, cwd.as_deref(), resume.as_deref(), s).await?;
             id = string(&result["thread"], "id").ok_or("missing thread.id")?;
             history = result["thread"]["turns"].clone();
@@ -740,24 +935,24 @@ impl HarnessManager {
             active_turn_id: None,
             settings: settings.clone(),
             pending_approval_count: 0,
-            epoch: self.0.epoch.clone(),
+            epoch: self.inner.epoch.clone(),
             last_seq: 0,
             updated_at: now(),
             model,
             last_error: None,
-            remote_shared: false,
+            remote_shared: true,
         };
         self.insert(thread.clone(), native, generation)?;
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
         let launched = match &settings {
             ProviderSettings::Claude(s) => {
-                self.0
+                self.inner
                     .claude
                     .launch(self, &id, cwd.as_deref(), resume.as_deref(), s)
                     .await
             }
             ProviderSettings::Antigravity(s) => {
-                self.0
+                self.inner
                     .antigravity
                     .launch(self, &id, cwd.as_deref(), resume.as_deref(), s)
             }
@@ -774,6 +969,7 @@ impl HarnessManager {
             .get_mut(&id)
             .ok_or("thread_not_found")?
             .ready = true;
+        drop(codex_guard);
         if let Some(prompt) = prompt {
             self.send_turn(&id, &prompt, None, &uid()).await?;
         }
@@ -820,7 +1016,8 @@ impl HarnessManager {
         let thread = self.summary(id)?;
         let cwd = thread.cwd.as_deref();
         if let ProviderSettings::Codex(settings) = &thread.settings {
-            let pipe = self.0.codex.connection(self).await?;
+            let _guard = self.inner.codex.lifecycle.read().await;
+            let pipe = self.inner.codex.connection(self).await?;
             if !self.belongs(id, &pipe) {
                 let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
                 if restored["thread"]["id"] != id {
@@ -828,27 +1025,49 @@ impl HarnessManager {
                 }
                 self.bind(id, &pipe, Some(id.into()));
             }
-            return codex::start(&pipe, id, prompt, cwd, settings).await;
+            let previous = self
+                .threads()
+                .get(id)
+                .and_then(|t| t.codex_applied.clone())
+                .unwrap_or_default();
+            let turn = codex::start(self, &pipe, id, prompt, cwd, settings, &previous).await?;
+            if let Some(t) = self.threads_mut().get_mut(id) {
+                t.codex_applied = Some(settings.clone());
+            }
+            return Ok(turn);
         }
         let pipe = match self.pipe(id) {
             Ok(pipe) => pipe,
             Err(_) => {
-                let resume = self.native_id(id).ok_or("session_unavailable")?;
+                let resume = self.native_id(id);
+                if resume.is_none()
+                    && self
+                        .threads()
+                        .get(id)
+                        .is_some_and(|r| r.last_started.is_some())
+                {
+                    return Err("session_unavailable".into());
+                }
                 match &thread.settings {
                     ProviderSettings::Claude(s) => {
-                        self.0
+                        self.inner
                             .claude
-                            .launch(self, id, cwd, Some(&resume), s)
+                            .launch(self, id, cwd, resume.as_deref(), s)
                             .await?
                     }
-                    ProviderSettings::Antigravity(s) => {
-                        self.0.antigravity.launch(self, id, cwd, Some(&resume), s)?
-                    }
+                    ProviderSettings::Antigravity(s) => self.inner.antigravity.launch(
+                        self,
+                        id,
+                        cwd,
+                        Some(resume.as_deref().ok_or("session_unavailable")?),
+                        s,
+                    )?,
                     _ => return Err("unsupported_provider".into()),
                 }
                 self.pipe(id)?
             }
         };
+        self.ensure_visible(id)?;
         let turn = uid();
         self.publish_event(
             id,
@@ -1000,25 +1219,43 @@ impl HarnessManager {
         resolution: ApprovalResolution,
         cmd: &str,
     ) -> Result<()> {
-        let args = json!(["resolve", id, resolution]).to_string();
-        let (rx, tx) = lock(&self.0.global_commands).reserve(cmd, args)?;
+        let args = json!(["resolve", self.remote_only, id, resolution]).to_string();
+        let (rx, tx) = lock(&self.inner.global_commands).reserve(cmd, args)?;
         if let Some(tx) = tx {
             tx.send_replace(Some(
-                self.resolve_approval(id, resolution)
-                    .map(|()| Receipt::Done),
+                self.resolve_owned_approval(id, resolution)
+                    .map(Receipt::ApprovalResolved),
             ));
         }
-        receipt(rx).await.map(|_| ())
+        match receipt(rx).await? {
+            Receipt::ApprovalResolved(thread_id) => self.ensure_visible(&thread_id),
+            _ => Err("command_id_conflict".into()),
+        }
     }
     pub fn resolve_approval(&self, id: &str, resolution: ApprovalResolution) -> Result<()> {
+        self.resolve_owned_approval(id, resolution).map(|_| ())
+    }
+    fn resolve_owned_approval(&self, id: &str, resolution: ApprovalResolution) -> Result<String> {
         let (thread, decision) = {
             let threads = self.threads();
-            let mut pending = lock(&self.0.approvals.pending);
-            let a = pending.get(id).ok_or("approval_not_pending")?;
+            let mut pending = lock(&self.inner.approvals.pending);
+            let a = pending.get(id).ok_or(if self.remote_only {
+                "thread_not_found"
+            } else {
+                "approval_not_pending"
+            })?;
+            if !threads.get(&a.thread).is_some_and(|t| self.visible(t)) {
+                return Err("thread_not_found".into());
+            }
             if resolution.revision != Some(a.revision)
                 || !a.options.iter().any(|o| o.id == resolution.decision)
             {
                 return Err("invalid_approval_decision".into());
+            }
+            if resolution.decision == "accept"
+                && let Some(questions) = &a.claude_questions
+            {
+                claude::validate_answers(questions, &resolution)?;
             }
             if let (Some(requested), Some(grant)) = (&a.permissions, &resolution.updated_input)
                 && (!grant.is_object() || !permission_subset(grant, requested))
@@ -1029,7 +1266,7 @@ impl HarnessManager {
                 .get(&a.thread)
                 .is_some_and(|t| t.generation == a.generation)
                 || Instant::now() >= a.deadline
-                || !lock(&self.0.children)
+                || !lock(&self.inner.children)
                     .get(&a.generation)
                     .is_some_and(|p| p.alive())
             {
@@ -1048,10 +1285,10 @@ impl HarnessManager {
                 decision,
             },
         );
-        Ok(())
+        Ok(thread)
     }
     fn cancel_native(&self, p: &Pipe, native: &Value, thread: Option<&str>) {
-        let mut pending = lock(&self.0.approvals.pending);
+        let mut pending = lock(&self.inner.approvals.pending);
         let id = pending
             .iter()
             .find(|(_, a)| {
@@ -1083,7 +1320,7 @@ impl HarnessManager {
             .map(|(id, r)| (id.clone(), r.state.snapshot.thread.active_turn_id.clone()))
             .collect();
         for (id, turn) in threads {
-            let native: Vec<_> = lock(&self.0.approvals.pending)
+            let native: Vec<_> = lock(&self.inner.approvals.pending)
                 .values()
                 .filter(|a| a.generation == p.generation && a.thread == id)
                 .map(|a| a.native.clone())
@@ -1124,6 +1361,8 @@ impl HarnessManager {
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = PendingApproval {
             cancelled: cancelled.clone(),
+            claude_questions: (a.provider == Provider::Claude && a.kind == ApprovalKind::UserInput)
+                .then(|| a.questions.clone()),
             permissions: if a.kind == ApprovalKind::Permissions {
                 a.tool_input.clone()
             } else {
@@ -1145,11 +1384,11 @@ impl HarnessManager {
             {
                 return None;
             }
-            lock(&self.0.approvals.pending).insert(id.clone(), pending);
+            lock(&self.inner.approvals.pending).insert(id.clone(), pending);
             opened = true;
             Some(Payload::ApprovalOpened { approval: a })
         });
-        let owner = Arc::downgrade(&self.0);
+        let owner = Arc::downgrade(&self.inner);
         let p = p.clone();
         tokio::spawn(async move {
             let decision = if opened {
@@ -1160,7 +1399,7 @@ impl HarnessManager {
                         let inner=owner.upgrade();
                         let expired=inner.as_ref().is_some_and(|i|lock(&i.approvals.pending).remove(&id).is_some());
                         if expired && let Some(inner)=inner {
-                            HarnessManager(inner).publish_event(&thread,None,Payload::ApprovalResolved{approval_id:id,decision:"decline".into()});
+                            HarnessManager::local(inner).publish_event(&thread,None,Payload::ApprovalResolved{approval_id:id,decision:"decline".into()});
                             None
                         } else {
                             // Another task claimed the entry first. Honor its terminal decision.
@@ -1179,9 +1418,15 @@ impl HarnessManager {
             let _ = p.send(reply(decision)).await;
         });
     }
+    pub async fn reset_codex_runtime(&self) {
+        let _guard = self.inner.codex.lifecycle.write().await;
+        *lock(&self.inner.capability_cache) = None;
+        self.inner.codex.retire(self).await;
+    }
+
     pub async fn shutdown(&self) {
-        self.0.closed.store(true, Ordering::Release);
-        let pipes: Vec<_> = lock(&self.0.children).values().cloned().collect();
+        self.inner.closed.store(true, Ordering::Release);
+        let pipes: Vec<_> = lock(&self.inner.children).values().cloned().collect();
         for p in &pipes {
             p.stop.send_replace(true);
         }
