@@ -119,9 +119,6 @@ export default function App() {
     const saved = localStorage.getItem('nocap-quotas-filter');
     return saved === 'codex' || saved === 'claude' || saved === 'antigravity' ? saved : 'all';
   });
-  const [taskFilter, setTaskFilter] = useState<string>(
-    () => localStorage.getItem('nocap-quotas-task') || 'all',
-  );
   // Default to Burn Order so the 2x2 Bento Grid has zero dead whitespace and top priority is always top-left
   const [groupByProvider, setGroupByProvider] = useState<boolean>(
     () => localStorage.getItem('nocap-quotas-group') === '1',
@@ -144,6 +141,11 @@ export default function App() {
     if (account) setEditing(account);
   }, []);
   const openAddAccount = useCallback(() => setAddOpen(true), []);
+  const jumpToAnalytics = useCallback(() => {
+    document
+      .getElementById('nocap-analytics-anchor')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
 
   const [toast, setToast] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -198,10 +200,6 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('nocap-quotas-filter', filter);
   }, [filter]);
-
-  useEffect(() => {
-    localStorage.setItem('nocap-quotas-task', taskFilter);
-  }, [taskFilter]);
 
   useEffect(() => {
     localStorage.setItem('nocap-quotas-group', groupByProvider ? '1' : '0');
@@ -485,6 +483,24 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (view !== 'quotas' || addOpen || setupOpen || editing || confirmDialog || activatingId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!data || data.recommendations.length === 0) return;
+      const top = data.recommendations[0];
+      const topAcc = data.accounts.find((a) => a.id === top.account_id);
+      if (topAcc && topAcc.provider === 'codex' && !topAcc.is_active_local && topAcc.has_credentials) {
+        e.preventDefault();
+        handleActivateCodex(topAcc);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   const handleProbeReset = (acc: PublicAccount) => {
     const hasCredits = (acc.extra_credits_balance ?? 0) > 0;
     const creditsWarnKo = hasCredits
@@ -725,9 +741,8 @@ export default function App() {
     if (!data) return [];
     let list = data.accounts;
     if (filter !== 'all') list = list.filter((a) => a.provider === filter);
-    if (taskFilter !== 'all') list = list.filter((a) => a.task_tags.includes(taskFilter));
     return list;
-  }, [data, filter, taskFilter]);
+  }, [data, filter]);
 
   const groupedAccounts = useMemo(() => {
     const order: ProviderKind[] = ['codex', 'claude', 'antigravity'];
@@ -779,13 +794,13 @@ export default function App() {
             </div>
 
             <nav
-              className="flex items-center gap-0.5 rounded-lg p-0.5 text-xs"
+              className="flex items-center gap-0.5 rounded-xl p-1 text-xs"
               style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
             >
               {(
                 [
-                  { id: 'quotas', label: lang === 'ko' ? '쿼터' : 'Quotas' },
-                  { id: 'sessions', label: lang === 'ko' ? '통합 세션' : 'Sessions' },
+                  { id: 'quotas', label: lang === 'ko' ? '쿼터' : 'Quotas', badge: counts.all > 0 ? String(counts.all) : null },
+                  { id: 'sessions', label: lang === 'ko' ? '통합 세션' : 'Sessions', badge: null },
                 ] as const
               ).map((tab) => {
                 const active = view === tab.id;
@@ -794,7 +809,7 @@ export default function App() {
                     key={tab.id}
                     type="button"
                     onClick={() => setView(tab.id)}
-                    className="rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition cursor-pointer"
                     style={
                       active
                         ? {
@@ -805,7 +820,18 @@ export default function App() {
                         : { color: 'var(--ink-muted)' }
                     }
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    {tab.badge && (
+                      <span
+                        className="font-mono-num rounded px-1.5 py-0.2 text-[10px]"
+                        style={{
+                          backgroundColor: active ? 'var(--surface-subtle)' : 'transparent',
+                          color: active ? 'var(--ink-secondary)' : 'var(--ink-muted)',
+                        }}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -888,20 +914,22 @@ export default function App() {
               )}
             </button>
 
-            <button
-              onClick={handleDiscover}
-              disabled={discovering}
-              title={t.discover}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-40"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              <Radar className={`h-3.5 w-3.5 ${discovering ? 'animate-spin' : ''}`} />
-              <span className="hidden md:inline">{t.discover}</span>
-            </button>
+            {counts.all === 0 && (
+              <button
+                onClick={handleDiscover}
+                disabled={discovering}
+                title={t.discover}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <Radar className={`h-3.5 w-3.5 ${discovering ? 'animate-spin' : ''}`} />
+                <span className="hidden md:inline">{t.discover}</span>
+              </button>
+            )}
 
             <button
               onClick={handleRefreshAll}
@@ -1049,17 +1077,25 @@ export default function App() {
               <div className="lg:col-span-8">
                 <AdvisorHero
                   recommendations={data.recommendations}
-                  taskFilter={taskFilter}
-                  onTaskFilterChange={setTaskFilter}
+                  accounts={data.accounts}
                   lang={lang}
                   privacy={privacy}
+                  activatingId={activatingId}
                   onDiscover={handleDiscover}
                   onAddAccount={openAddAccount}
                   onSelectAccount={selectAccount}
+                  onActivateCodex={handleActivateCodex}
+                  onOpenUsage={handleOpenUsage}
+                  onJumpToValue={analytics ? jumpToAnalytics : undefined}
                 />
               </div>
               <div className="lg:col-span-4">
-                <AlertsStrip summary={data.summary} lang={lang} />
+                <AlertsStrip
+                  summary={data.summary}
+                  analytics={analytics}
+                  lang={lang}
+                  onJumpToValue={analytics ? jumpToAnalytics : undefined}
+                />
               </div>
             </div>
 
@@ -1109,40 +1145,113 @@ export default function App() {
                     })}
                   </div>
 
-                  <div
-                    className="flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
-                    style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
-                  >
-                    <button
-                      onClick={() => setGroupByProvider(false)}
-                      className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
-                      style={
-                        !groupByProvider
-                          ? {
-                              backgroundColor: 'var(--surface)',
-                              color: 'var(--ink)',
-                              boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                            }
-                          : { color: 'var(--ink-muted)' }
-                      }
+                  <div className="flex items-center gap-2.5">
+                    <div className="group relative inline-flex">
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition hover:opacity-85 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        <span className="text-[9px] leading-none" style={{ color: 'var(--ink)' }}>▼</span>
+                        <span>{lang === 'ko' ? '남은 시간 기준선 ?' : 'Time-left marker ?'}</span>
+                      </button>
+
+                      <div
+                        className="pointer-events-none invisible absolute right-0 top-8 z-30 w-72 rounded-2xl border p-3.5 text-xs opacity-0 shadow-xl transition group-hover:pointer-events-auto group-hover:visible group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:visible group-focus-within:opacity-100"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink)',
+                        }}
+                      >
+                        <div className="font-bold">
+                          {lang === 'ko'
+                            ? '▼ 남은 시간 기준선 vs 7일 평균 속도'
+                            : '▼ Time-Left Marker vs 7d Average'}
+                        </div>
+                        <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                          {lang === 'ko'
+                            ? '막대 위 ▼ 핀은 이번 주 리셋까지 남은 시간 비율(%)입니다. (예: 7일 중 3.5일 남았으면 50% 지점)'
+                            : 'The ▼ pin marks the % of the current 7-day cycle remaining (e.g. 50% with 3.5 days left).'}
+                        </p>
+                        <div className="mt-2.5 space-y-1.5 text-[11px]">
+                          <div className="flex items-start gap-2">
+                            <span
+                              className="shrink-0 rounded px-1.5 py-0.2 font-semibold"
+                              style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                            >
+                              {lang === 'ko' ? '▼ 오른쪽' : 'Right of ▼'}
+                            </span>
+                            <span style={{ color: 'var(--ink-secondary)' }}>
+                              {lang === 'ko'
+                                ? '이번 주 남은 시간보다 쿼터가 많이 남음 → 리셋 전 더 써도 됩니다.'
+                                : 'More quota left than time left — burn freely before reset.'}
+                            </span>
+                          </div>
+                          <div className="flex items-start gap-2">
+                            <span
+                              className="shrink-0 rounded px-1.5 py-0.2 font-semibold"
+                              style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
+                            >
+                              {lang === 'ko' ? '▼ 왼쪽' : 'Left of ▼'}
+                            </span>
+                            <span style={{ color: 'var(--ink-secondary)' }}>
+                              {lang === 'ko'
+                                ? '이번 주 시작 후 시간보다 쿼터를 먼저 사용한 상태입니다.'
+                                : 'Burning ahead of elapsed time in this current cycle.'}
+                            </span>
+                          </div>
+                          <div
+                            className="mt-2 border-t pt-2 text-[10.5px] leading-relaxed"
+                            style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+                          >
+                            {lang === 'ko'
+                              ? '※ 카드 위 "7일 평균 · 권장"은 최근 7일 실측 평균 속도이고, 막대 위 ▼는 이번 주 현재 시점의 남은 시간 기준이라 오늘 몰아 쓰면 둘이 다를 수 있습니다.'
+                              : 'Note: "7d avg vs target" reflects your past 7-day average, while ▼ tracks elapsed time in the current cycle.'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]"
+                      style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
                     >
-                      {t.byPriority}
-                    </button>
-                    <button
-                      onClick={() => setGroupByProvider(true)}
-                      className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
-                      style={
-                        groupByProvider
-                          ? {
-                              backgroundColor: 'var(--surface)',
-                              color: 'var(--ink)',
-                              boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                            }
-                          : { color: 'var(--ink-muted)' }
-                      }
-                    >
-                      {t.byService}
-                    </button>
+                      <button
+                        onClick={() => setGroupByProvider(false)}
+                        className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
+                        style={
+                          !groupByProvider
+                            ? {
+                                backgroundColor: 'var(--surface)',
+                                color: 'var(--ink)',
+                                boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                              }
+                            : { color: 'var(--ink-muted)' }
+                        }
+                      >
+                        {t.byPriority}
+                      </button>
+                      <button
+                        onClick={() => setGroupByProvider(true)}
+                        className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
+                        style={
+                          groupByProvider
+                            ? {
+                                backgroundColor: 'var(--surface)',
+                                color: 'var(--ink)',
+                                boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+                              }
+                            : { color: 'var(--ink-muted)' }
+                        }
+                      >
+                        {t.byService}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -1163,7 +1272,6 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           setFilter('all');
-                          setTaskFilter('all');
                         }}
                         className="rounded-lg border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
                         style={{
@@ -1247,18 +1355,20 @@ export default function App() {
                 )}
 
                 {analytics && (
-                  <LazyChunkBoundary lang={lang}>
-                    <Suspense fallback={null}>
-                      <AnalyticsPanel
-                        analytics={analytics}
-                        range={analyticsRange}
-                        onChangeRange={handleChangeAnalyticsRange}
-                        onToast={showToast}
-                        lang={lang}
-                        privacy={privacy}
-                      />
-                    </Suspense>
-                  </LazyChunkBoundary>
+                  <div id="nocap-analytics-anchor" className="scroll-mt-16">
+                    <LazyChunkBoundary lang={lang}>
+                      <Suspense fallback={null}>
+                        <AnalyticsPanel
+                          analytics={analytics}
+                          range={analyticsRange}
+                          onChangeRange={handleChangeAnalyticsRange}
+                          onToast={showToast}
+                          lang={lang}
+                          privacy={privacy}
+                        />
+                      </Suspense>
+                    </LazyChunkBoundary>
+                  </div>
                 )}
               </section>
 

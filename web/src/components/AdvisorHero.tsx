@@ -1,42 +1,58 @@
 import { memo } from 'react';
-import { ArrowUpRight, Flame, Plus, Radar } from 'lucide-react';
-import type { BurnRecommendation } from '../types';
-import { TASK_OPTIONS, TEXT, type Lang } from '../i18n';
-import { formatTokens, maskIdentity, providerMeta } from '../utils';
+import { ArrowDownRight, ArrowLeftRight, ExternalLink, Flame, Plus, Radar, Ticket } from 'lucide-react';
+import type { BurnRecommendation, PublicAccount } from '../types';
+import { TEXT, type Lang } from '../i18n';
+import { formatCountdown, formatShortDate, formatTokens, maskIdentity, providerMeta } from '../utils';
 
 interface Props {
   recommendations: BurnRecommendation[];
-  taskFilter: string;
-  onTaskFilterChange: (task: string) => void;
+  accounts: PublicAccount[];
   lang: Lang;
   privacy: boolean;
+  activatingId?: string | null;
   onDiscover: () => void;
   onAddAccount: () => void;
   onSelectAccount: (id: string) => void;
+  onActivateCodex?: (acc: PublicAccount) => void;
+  onOpenUsage?: (acc: PublicAccount) => void;
+  onJumpToValue?: () => void;
+}
+
+function computeWeeklyPacePin(acc?: PublicAccount): number | null {
+  if (!acc) return null;
+  const wk = acc.windows.find((w) => {
+    const wl = w.label.toLowerCase();
+    if (wl.includes('spark') || wl.includes('fable') || wl.includes('sonnet')) return false;
+    return (w.window_seconds !== null && w.window_seconds >= 86400) || wl.includes('weekly') || wl.includes('7d');
+  });
+  if (!wk || !wk.resets_at) return null;
+  const totalSec = wk.window_seconds && wk.window_seconds >= 86400 ? wk.window_seconds : 7 * 86400;
+  const remSec = (new Date(wk.resets_at).getTime() - Date.now()) / 1000;
+  if (!Number.isFinite(remSec) || remSec <= 0 || remSec >= totalSec) return null;
+  return Math.max(3, Math.min(97, Math.round((remSec / totalSec) * 100)));
 }
 
 export const AdvisorHero = memo(function AdvisorHero({
   recommendations,
-  taskFilter,
-  onTaskFilterChange,
+  accounts,
   lang,
   privacy,
+  activatingId = null,
   onDiscover,
   onAddAccount,
   onSelectAccount,
+  onActivateCodex,
+  onOpenUsage,
+  onJumpToValue,
 }: Props) {
   const t = TEXT[lang];
-
-  const filtered =
-    taskFilter === 'all'
-      ? recommendations
-      : recommendations.filter((r) => r.task_tags.includes(taskFilter));
+  const ko = lang === 'ko';
 
   if (recommendations.length === 0) {
     return (
       <section className="bento-card flex h-full flex-col items-center justify-center px-6 py-10 text-center">
         <p className="text-sm font-semibold">
-          {lang === 'ko' ? '연결된 계정이 없습니다' : 'No accounts connected yet'}
+          {ko ? '연결된 계정이 없습니다' : 'No accounts connected yet'}
         </p>
         <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
           {t.noAccounts}
@@ -70,77 +86,128 @@ export const AdvisorHero = memo(function AdvisorHero({
     );
   }
 
-  const top = filtered[0] ?? recommendations[0];
-  const rest = filtered.slice(1, 3);
+  const top = recommendations[0];
+  const rest = recommendations.slice(1, 3);
   const topMeta = providerMeta(top.provider);
+  const topAcc = accounts.find((a) => a.id === top.account_id);
+  const activeCodexAcc = accounts.find((a) => a.provider === 'codex' && a.is_active_local);
 
-  const isCritical = top.urgency === 'critical';
-  const isHigh = top.urgency === 'high';
-  const badgeStyle = isCritical
-    ? { backgroundColor: 'var(--danger-bg)', color: 'var(--danger-ink)', borderColor: 'var(--danger-border)' }
-    : isHigh
-      ? { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)', borderColor: 'var(--warn-border)' }
-      : { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)', borderColor: 'transparent' };
+  const canSwitchCodex =
+    Boolean(topAcc) &&
+    top.provider === 'codex' &&
+    !topAcc!.is_active_local &&
+    topAcc!.has_credentials &&
+    Boolean(onActivateCodex);
+  const switchingThis = Boolean(topAcc && activatingId === topAcc.id);
 
-  const urgentReset =
-    top.earliest_banked_expiry_hours !== null && top.earliest_banked_expiry_hours <= 120;
+  // Build concise, intuitive human-readable reason chips instead of cryptic numeric score
+  const reasonChips: string[] = [];
+  if (top.weekly_remaining !== null) {
+    reasonChips.push(
+      ko ? `주간 ${Math.round(top.weekly_remaining)}% 여유` : `${Math.round(top.weekly_remaining)}% weekly left`,
+    );
+  }
+  if (topAcc?.renewal_days_left !== null && topAcc?.renewal_days_left !== undefined && topAcc.renewal_days_left <= 10) {
+    const dStr = topAcc.renewal_days_left <= 0 ? 'D-Day' : `D-${topAcc.renewal_days_left}`;
+    reasonChips.push(ko ? `${dStr} 재결제` : `Renews ${dStr}`);
+  }
+  if (top.banked_count > 0) {
+    const urgentBanked =
+      top.earliest_banked_expiry_hours !== null && top.earliest_banked_expiry_hours <= 120;
+    reasonChips.push(
+      urgentBanked
+        ? ko
+          ? `리셋권 ${top.banked_count}장 만료 임박`
+          : `${top.banked_count} Reset expiring soon`
+        : ko
+          ? `리셋권 ${top.banked_count}장 보유`
+          : `${top.banked_count} Banked Resets`,
+    );
+  }
+
+  const weeklyWin = topAcc?.windows.find((w) => {
+    const wl = w.label.toLowerCase();
+    if (wl.includes('spark') || wl.includes('fable') || wl.includes('sonnet')) return false;
+    return (w.window_seconds !== null && w.window_seconds >= 86400) || wl.includes('weekly') || wl.includes('7d');
+  });
+  const s5Win = topAcc?.windows.find((w) => {
+    const wl = w.label.toLowerCase();
+    if (wl.includes('spark') || wl.includes('fable')) return false;
+    return (w.window_seconds !== null && w.window_seconds <= 21600) || wl.includes('5h') || wl.includes('session');
+  });
+  const pacePin = computeWeeklyPacePin(topAcc);
+  const weeklyPct =
+    top.weekly_remaining !== null
+      ? Math.max(0, Math.min(100, Math.round(top.weekly_remaining)))
+      : null;
+
+  const s5Summary = (() => {
+    if (!s5Win) return null;
+    const stopped = !s5Win.resets_at || new Date(s5Win.resets_at).getTime() <= Date.now();
+    if (stopped && s5Win.remaining_percent !== null && s5Win.remaining_percent >= 99) {
+      return ko ? '5h 타이머 대기' : '5h timer idle';
+    }
+    if (s5Win.remaining_percent !== null) {
+      return ko ? `5h 세션 ${Math.round(s5Win.remaining_percent)}%` : `5h ${Math.round(s5Win.remaining_percent)}%`;
+    }
+    return null;
+  })();
 
   return (
-    <section className="bento-card flex h-full flex-col justify-between overflow-hidden">
-      {/* Top Bar: Status Badge + Task-Fit Pill Switcher */}
+    <section
+      className="bento-hero flex h-full flex-col justify-between overflow-hidden"
+      style={{
+        borderColor: `${topMeta.dotColor}48`,
+        backgroundImage: `linear-gradient(135deg, ${topMeta.dotColor}12 0%, transparent 58%)`,
+      }}
+    >
+      {/* Top Bar: Clear Recommendation Chips + Active CLI Status */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-5 py-3"
         style={{ borderBottom: '1px solid var(--border)' }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide"
-            style={badgeStyle}
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-wide"
+            style={{
+              backgroundColor: `${topMeta.dotColor}18`,
+              color: topMeta.dotColor,
+            }}
           >
             <Flame className="h-3 w-3" />
-            {t.nextToBurn}
+            {ko ? '지금 1순위 추천' : t.nextToBurn}
           </span>
-          <span className="font-mono-num text-[11px] font-medium" style={{ color: 'var(--ink-muted)' }}>
-            {t.priority} {Math.round(top.score)}
-          </span>
+          {reasonChips.slice(0, 3).map((chip) => (
+            <span
+              key={chip}
+              className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+              style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
+            >
+              {chip}
+            </span>
+          ))}
         </div>
 
-        <div
-          className="flex flex-wrap items-center gap-0.5 rounded-lg p-0.5"
-          style={{ backgroundColor: 'var(--surface-subtle)' }}
-        >
-          {TASK_OPTIONS.map((opt) => {
-            const active = taskFilter === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onTaskFilterChange(opt.id)}
-                className="rounded-md px-2.5 py-1 text-[11px] font-medium transition cursor-pointer"
-                style={
-                  active
-                    ? {
-                        backgroundColor: 'var(--surface)',
-                        color: 'var(--ink)',
-                        boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                      }
-                    : { color: 'var(--ink-muted)' }
-                }
-              >
-                {opt[lang]}
-              </button>
-            );
-          })}
-        </div>
+        {top.provider === 'codex' && topAcc?.is_active_local ? (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+            style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+          >
+            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
+            {ko ? '현재 Codex CLI 연결됨' : 'Active in Codex CLI'}
+          </span>
+        ) : activeCodexAcc ? (
+          <span className="font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+            {ko
+              ? `현재 Codex CLI: ${maskIdentity(activeCodexAcc.label, privacy)}`
+              : `Codex CLI: ${maskIdentity(activeCodexAcc.label, privacy)}`}
+          </span>
+        ) : null}
       </div>
 
-      {/* Main #1 Spotlight */}
-      <div
-        onClick={() => onSelectAccount(top.account_id)}
-        className="group flex flex-1 cursor-pointer flex-col justify-between gap-4 px-5 py-4 transition sm:flex-row sm:items-center"
-      >
+      {/* Main #1 Actionable Spotlight */}
+      <div className="flex flex-1 flex-col justify-between gap-5 px-5 py-4 sm:flex-row sm:items-center">
         <div className="min-w-0 flex-1">
-          {/* Identity line */}
           <div className="flex flex-wrap items-center gap-2">
             <span
               className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold"
@@ -155,9 +222,13 @@ export const AdvisorHero = memo(function AdvisorHero({
               />
               {topMeta.name}
             </span>
-            <span className="text-lg font-bold tracking-tight">
+            <button
+              type="button"
+              onClick={() => onSelectAccount(top.account_id)}
+              className="text-left text-xl font-bold tracking-tight transition hover:opacity-80 cursor-pointer"
+            >
               {maskIdentity(top.label, privacy)}
-            </span>
+            </button>
             <span
               className="rounded-md px-2 py-0.5 font-mono-num text-[11px] font-semibold"
               style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink)' }}
@@ -169,19 +240,96 @@ export const AdvisorHero = memo(function AdvisorHero({
             </span>
           </div>
 
-          {/* Punchy Headline & Tip */}
-          <p className="mt-2 text-sm font-medium leading-snug" style={{ color: 'var(--ink)' }}>
+          <p className="mt-2 text-[13.5px] font-medium leading-snug" style={{ color: 'var(--ink)' }}>
             {top.headline}
           </p>
-          <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+          <p className="mt-0.5 text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
             {top.action_tip}
           </p>
+
+          {/* 1-Click Primary Action Row */}
+          <div className="mt-3.5 flex flex-wrap items-center gap-2">
+            {canSwitchCodex && topAcc ? (
+              <button
+                type="button"
+                disabled={switchingThis}
+                onClick={() => onActivateCodex?.(topAcc)}
+                className="inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--btn-primary-bg)',
+                  color: 'var(--btn-primary-ink)',
+                }}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                <span>
+                  {switchingThis
+                    ? ko
+                      ? 'Codex CLI 전환 중...'
+                      : 'Switching Codex CLI...'
+                    : ko
+                      ? '이 계정으로 Codex CLI 전환'
+                      : 'Switch Codex CLI to #1'}
+                </span>
+                <kbd
+                  className="hidden sm:inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold opacity-80"
+                  style={{ backgroundColor: 'rgba(127, 127, 127, 0.22)' }}
+                >
+                  ⌘↵
+                </kbd>
+              </button>
+            ) : topAcc && onOpenUsage ? (
+              <button
+                type="button"
+                onClick={() => onOpenUsage(topAcc)}
+                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--btn-primary-bg)',
+                  color: 'var(--btn-primary-ink)',
+                }}
+              >
+                <span>{ko ? `${topMeta.name} 공식 사용량 열기` : `Open ${topMeta.name} Usage`}</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+
+            {onJumpToValue && top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (
+              <button
+                type="button"
+                onClick={onJumpToValue}
+                className="inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span>
+                  {ko
+                    ? `가용 가치 ≈ $${Math.round(top.total_available_value_usd)} · 본전 통계`
+                    : `≈ $${Math.round(top.total_available_value_usd)} value · Analytics`}
+                </span>
+                <ArrowDownRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Hero Right Metric */}
-        <div className="flex shrink-0 items-end justify-between gap-4 sm:flex-col sm:items-end sm:gap-1.5">
+        {/* Hero Right Capacity Meter */}
+        <div
+          onClick={() => onSelectAccount(top.account_id)}
+          className="flex shrink-0 cursor-pointer flex-col items-end gap-2 sm:w-56"
+        >
           <div className="flex items-baseline gap-1.5">
-            {top.total_available_tokens !== null ? (
+            {weeklyPct !== null ? (
+              <>
+                <span className="font-mono-num text-4xl font-bold tracking-tight">
+                  {weeklyPct}%
+                </span>
+                <span className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '주간 잔여' : 'weekly'}
+                </span>
+              </>
+            ) : top.total_available_tokens !== null ? (
               <>
                 <span className="font-mono-num text-3xl font-bold tracking-tight">
                   ~{formatTokens(top.total_available_tokens)}
@@ -191,44 +339,60 @@ export const AdvisorHero = memo(function AdvisorHero({
                 </span>
               </>
             ) : (
-              <span className="font-mono-num text-3xl font-bold tracking-tight">
-                {top.weekly_remaining !== null ? `${Math.round(top.weekly_remaining)}%` : '—'}
-              </span>
+              <span className="font-mono-num text-3xl font-bold tracking-tight">—</span>
             )}
-            <ArrowUpRight
-              className="ml-0.5 h-4 w-4 opacity-30 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
-              style={{ color: 'var(--ink)' }}
-            />
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5 font-mono-num text-[11px]">
-            {top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (
-              <span style={{ color: 'var(--ink-secondary)' }}>
-                ≈ ${Math.round(top.total_available_value_usd)}
-              </span>
-            )}
-            {top.weekly_remaining !== null && (
-              <>
-                {top.total_available_value_usd !== null && top.total_available_value_usd > 0 && (
-                  <span style={{ color: 'var(--border-strong)' }}>·</span>
-                )}
-                <span style={{ color: 'var(--ink-secondary)' }}>
-                  {lang === 'ko' ? '주간' : 'Wk'} {Math.round(top.weekly_remaining)}%
-                </span>
-              </>
-            )}
-            {top.banked_count > 0 && (
-              <span
-                className="ml-1 rounded-full px-2 py-0.5 font-semibold"
-                style={
-                  urgentReset
-                    ? { backgroundColor: 'var(--danger-bg)', color: 'var(--danger-ink)' }
-                    : { backgroundColor: 'var(--surface-subtle)', color: 'var(--ink)' }
-                }
-              >
-                {top.banked_count} {lang === 'ko' ? '리셋권' : top.banked_count === 1 ? 'Reset' : 'Resets'}
-              </span>
-            )}
+          {weeklyPct !== null && (
+            <div
+              className="relative mt-1 h-2.5 w-full overflow-visible rounded-full"
+              style={{ backgroundColor: 'var(--surface-subtle)' }}
+            >
+              {pacePin !== null && weeklyPct < pacePin && (
+                <div
+                  className="absolute top-0 bottom-0 rounded-r-full"
+                  style={{
+                    left: `${weeklyPct}%`,
+                    width: `${pacePin - weeklyPct}%`,
+                    backgroundColor: 'var(--warn-bg)',
+                  }}
+                />
+              )}
+              <div
+                className="relative z-[1] h-full rounded-full transition-all duration-300"
+                style={{ width: `${weeklyPct}%`, backgroundColor: topMeta.dotColor }}
+              />
+              {pacePin !== null && (
+                <span
+                  className="pace-pin"
+                  style={{ left: `${pacePin}%` }}
+                  title={
+                    ko
+                      ? `권장 잔여선 ${pacePin}% (남은 시간 비율) · 현재 ${weeklyPct}%`
+                      : `Target remaining pace ${pacePin}% · Current ${weeklyPct}%`
+                  }
+                />
+              )}
+            </div>
+          )}
+
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 font-mono-num text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+            <span>
+              {s5Summary
+                ? s5Summary
+                : top.total_available_tokens !== null
+                  ? `~${formatTokens(top.total_available_tokens)} tok`
+                  : ''}
+            </span>
+            <span>
+              {weeklyWin?.resets_at
+                ? `${formatCountdown(weeklyWin.resets_at, lang)} ${ko ? '남음' : 'left'}`
+                : weeklyWin?.resets_at
+                  ? formatShortDate(weeklyWin.resets_at, lang)
+                  : top.banked_count > 0
+                    ? `${top.banked_count} ${ko ? '리셋권' : 'Resets'}`
+                    : ''}
+            </span>
           </div>
         </div>
       </div>
@@ -254,48 +418,39 @@ export const AdvisorHero = memo(function AdvisorHero({
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className="font-mono-num text-[10px] font-semibold"
+                    className="font-mono-num text-[10.5px] font-bold"
                     style={{ color: 'var(--ink-muted)' }}
                   >
                     #{idx + 2}
                   </span>
                   <span
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                    style={{
-                      backgroundColor: `${meta.dotColor}18`,
-                      color: meta.dotColor,
-                    }}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: meta.dotColor }}
-                    />
-                    {meta.name}
-                  </span>
-                  <span className="truncate font-medium">
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: meta.dotColor }}
+                  />
+                  <span className="truncate font-semibold">
                     {maskIdentity(rec.label, privacy)}
                   </span>
-                  <span
-                    className="hidden shrink-0 font-mono-num text-[10px] md:inline"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    {rec.tier_label}
+                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {rec.tier_label.split('·')[0].trim()}
                   </span>
                 </div>
+
                 <div className="flex shrink-0 items-center gap-2 font-mono-num text-[11px]">
-                  {rec.total_available_tokens !== null && (
-                    <span style={{ color: 'var(--ink-secondary)' }}>
-                      ~{formatTokens(rec.total_available_tokens)}
-                    </span>
-                  )}
                   {rec.weekly_remaining !== null && (
-                    <span style={{ color: 'var(--ink-muted)' }}>
-                      {Math.round(rec.weekly_remaining)}%
+                    <span className="font-semibold">
+                      {ko ? '주간' : 'Wk'} {Math.round(rec.weekly_remaining)}%
                     </span>
                   )}
-                  <span className="font-semibold" style={{ color: 'var(--ink)' }}>
-                    {Math.round(rec.score)}
-                  </span>
+                  {rec.total_available_value_usd !== null && rec.total_available_value_usd > 0 ? (
+                    <span style={{ color: 'var(--ink-muted)' }}>
+                      ≈ ${Math.round(rec.total_available_value_usd)}
+                    </span>
+                  ) : rec.banked_count > 0 ? (
+                    <span className="inline-flex items-center gap-0.5" style={{ color: 'var(--ink-muted)' }}>
+                      <Ticket className="h-3 w-3" />
+                      {rec.banked_count}
+                    </span>
+                  ) : null}
                 </div>
               </button>
             );
