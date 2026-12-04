@@ -13,8 +13,10 @@ function upsert(items: ChatItem[], item: ChatItem) {
   return next;
 }
 
+type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
+
 // Called only for the next contiguous event, following OrderedThreadState in Rust.
-export function applyHarnessEvent(previous: ThreadSnapshot, event: HarnessEvent): ThreadSnapshot {
+export function applyHarnessEvent(previous: StudioSnapshot, event: HarnessEvent): StudioSnapshot {
   const p = event.payload;
   const thread = { ...previous.thread, updated_at: event.timestamp, last_seq: event.seq };
   const next = { ...previous, thread, seq: event.seq };
@@ -24,15 +26,19 @@ export function applyHarnessEvent(previous: ThreadSnapshot, event: HarnessEvent)
       next.thread = { ...p.thread, last_seq: event.seq };
       break;
     case 'turn_started':
+      next.latest_diff = null;
+      next.latest_plan = [];
       Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined });
       if (p.model) thread.model = p.model;
       break;
     case 'turn_completed':
-      if (thread.active_turn_id === p.turn_id) delete thread.active_turn_id;
       next.pending_approvals = next.pending_approvals.filter(a => a.turn_id !== p.turn_id);
       thread.pending_approval_count = next.pending_approvals.length;
-      thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
-      thread.last_error = p.error;
+      if (!thread.active_turn_id || thread.active_turn_id === p.turn_id) {
+        delete thread.active_turn_id;
+        thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
+        thread.last_error = p.error;
+      }
       break;
     case 'item_upserted':
       next.items = upsert(next.items, p.item);
@@ -108,11 +114,11 @@ export function useCommandId() {
   }, []);
 }
 
-export function useHarnessStream(threadId: string | null) {
+export function useHarnessStream(threadId: string | null, onMissing: (id: string) => void) {
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]);
   const [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]);
   const [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
-  const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<StudioSnapshot | null>(null);
   const [synchronized, setSynchronized] = useState(false);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState('');
@@ -132,12 +138,13 @@ export function useHarnessStream(threadId: string | null) {
     let serverEpoch: string | undefined;
     let threadEpoch: string | undefined;
     const retired = new Set<string>();
-    let current: ThreadSnapshot | null = null;
+    let current: StudioSnapshot | null = null;
     let synced = false;
     let cursorTarget = 0;
     let fetching: Promise<void> | undefined;
     let generation = 0;
     let listVersion = 0;
+    let capsVersion = 0;
     let retry = 0;
     let lastReceived = Date.now();
     let reconnectTimer: number;
@@ -201,8 +208,12 @@ export function useHarnessStream(threadId: string | null) {
         if (!disposed && version === generation) {
           synced = false;
           setSynchronized(false);
-          setError(e instanceof Error ? e.message : String(e));
-          if (!(e instanceof HttpError && e.status === 404)) socket?.close();
+          if (e instanceof HttpError && e.status === 404) {
+            onMissing(threadId);
+          } else {
+            setError(e instanceof Error ? e.message : String(e));
+            socket?.close();
+          }
         }
       }).finally(() => { if (version === generation) fetching = undefined; });
       return fetching;
@@ -240,6 +251,10 @@ export function useHarnessStream(threadId: string | null) {
         const list = await api.getHarnessThreads();
         if (disposed || version !== listVersion) return;
         setThreads(list);
+        if (threadId && !list.some(t => t.thread_id === threadId)) {
+          onMissing(threadId);
+          return;
+        }
         if (current) {
           const head = list.find(t => t.thread_id === threadId);
           if (head && (head.epoch !== current.epoch || head.last_seq > current.seq)) {
@@ -249,10 +264,17 @@ export function useHarnessStream(threadId: string | null) {
       } catch { /* The next poll or hello supplies the index. */ }
     }
     void loadIndex();
-    api.getHarnessCapabilities().then(caps => {
-      if (!disposed && !serverEpoch) setCapabilities(caps);
-    }).catch(e => { if (!disposed && !serverEpoch) setError(String(e)); });
-    refreshRef.current = async () => { await Promise.all([loadIndex(), sync()]); };
+    async function loadCapabilities() {
+      const version = ++capsVersion;
+      try {
+        const caps = await api.getHarnessCapabilities();
+        if (!disposed && version === capsVersion) setCapabilities(caps);
+      } catch (e) {
+        if (!disposed && version === capsVersion) setError(String(e));
+      }
+    }
+    void loadCapabilities();
+    refreshRef.current = async () => { await Promise.all([loadIndex(), sync(), loadCapabilities()]); };
 
     function connect() {
       if (disposed) return;
@@ -268,12 +290,14 @@ export function useHarnessStream(threadId: string | null) {
           case 'hello': {
             if (msg.v !== 1) { setError('Unsupported chat protocol v' + msg.v); ws.close(); return; }
             const advertised = msg.threads.find(t => t.thread_id === threadId);
-            if ((serverEpoch && serverEpoch !== msg.epoch) || (advertised && current?.epoch !== advertised.epoch)) {
+            if (serverEpoch !== msg.epoch || !advertised || current?.epoch !== advertised.epoch) {
               generation++;
               fetching = undefined;
               if (threadEpoch && threadEpoch !== advertised?.epoch) retired.add(threadEpoch);
               current = null;
               synced = false;
+              window.clearTimeout(gapTimer);
+              gapTimer = undefined;
               gaps.clear();
               setSnapshot(null);
               setSynchronized(false);
@@ -283,12 +307,15 @@ export function useHarnessStream(threadId: string | null) {
             serverEpoch = msg.epoch;
             retry = 0;
             ++listVersion;
+            ++capsVersion;
             setCapabilities(msg.capabilities);
             setCookOrder(msg.cook_order);
             setThreads(msg.threads);
             setConnected(true);
             setError('');
-            if (current && synced) {
+            if (!advertised) {
+              if (threadId) onMissing(threadId);
+            } else if (current && synced) {
               subscribe();
               setSynchronized(!gaps.size && current.seq >= cursorTarget);
             } else void sync();
@@ -334,7 +361,7 @@ export function useHarnessStream(threadId: string | null) {
       socket?.close();
       refreshRef.current = async () => {};
     };
-  }, [threadId, remember]);
+  }, [threadId, remember, onMissing]);
   return {
     capabilities, threads, cookOrder, connected, synchronized, error, refresh, remember,
     snapshot: snapshot?.thread.thread_id === threadId ? snapshot : null,

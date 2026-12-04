@@ -66,6 +66,34 @@ class CoreModelsTest {
         assertFalse(ComposerRules.submitOnEnter(true, 0, false, false, true))
     }
 
+    @Test fun tapToSendRequiresCommittedNonblankText() {
+        assertFalse(ComposerRules.canSubmit("ㅎ", composing = true))
+        assertTrue(ComposerRules.canSubmit("한", composing = false))
+        assertFalse(ComposerRules.canSubmit(" ", composing = false))
+    }
+
+    @Test fun steerRequiresAnActiveRunningCodexTurnAndCapability() {
+        assertTrue(ComposerRules.canSteer(Provider.Codex, "running", "turn", true))
+        for (status in listOf("idle", "needs_approval", "stopping", "error"))
+            assertFalse(ComposerRules.canSteer(Provider.Codex, status, "turn", true))
+        assertFalse(ComposerRules.canSteer(Provider.Codex, "running", null, true))
+        assertFalse(ComposerRules.canSteer(Provider.Codex, "running", "turn", false))
+        assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
+    }
+
+    @Test fun pairingRecordPreservesIndependentGrantsAndReadsLegacyRecordsAsReadOnly() {
+        val legacy = WireJson.decodeFromString<PairingRecord>(
+            """{"endpoint":"https://mac.example","deviceId":"test","bearerToken":"fixture"}""")
+        assertFalse(legacy.allowWrite)
+        assertFalse(legacy.allowApprovals)
+        for (write in listOf(false, true)) for (approvals in listOf(false, true)) {
+            val saved = PairingRecord(legacy.endpoint, legacy.bearerToken, legacy.deviceId, write, approvals)
+            val restored = WireJson.decodeFromString<PairingRecord>(WireJson.encodeToString(saved))
+            assertEquals(write, restored.allowWrite)
+            assertEquals(approvals, restored.allowApprovals)
+        }
+    }
+
     private val time = "2026-12-05T00:00:00Z"
     private fun thread(id: String, provider: String, extra: String, status: String = "idle") = """
         {"thread_id":"$id","provider":"$provider","title":"작업","status":"$status","settings":{"provider":"$provider",$extra},
