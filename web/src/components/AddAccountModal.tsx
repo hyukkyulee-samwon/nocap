@@ -312,7 +312,7 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
                 [
                   { id: 'codex', name: 'OpenAI Codex', sub: ko ? '쿼터 + 리셋권' : 'Quotas + Resets', dot: '#10b981' },
                   { id: 'antigravity', name: 'Antigravity', sub: 'Google OAuth', dot: '#2563eb' },
-                  { id: 'claude', name: 'Claude', sub: ko ? '코드 붙여넣기' : 'Paste Code', dot: '#d97706' },
+                  { id: 'claude', name: 'Claude', sub: ko ? 'OAuth 자동 연결' : 'Auto OAuth', dot: '#d97706' },
                 ] as const
               ).map((p) => (
                 <button
@@ -466,18 +466,35 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
                             ? '로그인 완료 대기 중...'
                             : 'Waiting for browser sign-in...'}
                       </span>
-                      <a
-                        href={session.auth_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="underline"
-                        style={{ color: 'var(--ink-secondary)' }}
-                      >
-                        {ko ? '다시 열기' : 'Reopen'}
-                      </a>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        <a
+                          href={session.auth_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline"
+                          style={{ color: 'var(--ink-secondary)' }}
+                        >
+                          {ko ? '다시 열기' : 'Reopen'}
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSession(null);
+                            setManualCode('');
+                            setError(null);
+                            setInfo(null);
+                          }}
+                          className="underline cursor-pointer"
+                          style={{ color: 'var(--ink-muted)' }}
+                        >
+                          {ko ? '새로 시작' : 'Restart'}
+                        </button>
+                      </div>
                     </div>
 
-                    {(session.workflow === 'manual_code' || session.provider === 'codex') && (
+                    {(session.workflow === 'manual_code' ||
+                      session.provider === 'codex' ||
+                      session.provider === 'claude') && (
                       <form onSubmit={handleSubmitCode} className="space-y-2">
                         <input
                           type="text"
@@ -485,9 +502,13 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
                           onChange={(e) => setManualCode(e.target.value)}
                           placeholder={
                             session.provider === 'claude'
-                              ? ko
-                                ? 'Anthropic 화면의 code#state 붙여넣기'
-                                : 'Paste code#state shown by Anthropic'
+                              ? session.workflow === 'manual_code'
+                                ? ko
+                                  ? 'Anthropic 화면의 code#state 또는 콜백 URL 붙여넣기'
+                                  : 'Paste code#state or callback URL from Anthropic'
+                                : ko
+                                  ? '(자동 완료 안 될 때) 콜백 URL 또는 code#state 붙여넣기'
+                                  : '(Optional) Paste callback URL or code#state if needed'
                               : ko
                                 ? '(자동 완료 안 될 때) 콜백 URL 붙여넣기'
                                 : '(Optional) Paste callback URL if needed'
