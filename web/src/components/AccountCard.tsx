@@ -1,6 +1,21 @@
-import { useState } from 'react';
-import { Activity, AlertCircle, ArrowLeftRight, ChevronDown, ChevronUp, ExternalLink, Play, RefreshCw, Settings2, Trash2, WifiOff, Zap } from 'lucide-react';
-import type { PublicAccount } from '../types';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  MoreHorizontal,
+  Play,
+  RefreshCw,
+  Settings2,
+  Ticket,
+  Trash2,
+  WifiOff,
+  Zap,
+} from 'lucide-react';
+import type { PublicAccount, QuotaWindow } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
   formatCalendarDate,
@@ -48,6 +63,20 @@ const BROWSER_SHORT_NAMES: Record<string, string> = {
   zen: 'Zen',
 };
 
+function computeWindowPacePin(w: QuotaWindow): number | null {
+  const wl = w.label.toLowerCase();
+  if (wl.includes('spark') || wl.includes('fable')) return null;
+  const isLongWindow =
+    (w.window_seconds !== null && w.window_seconds >= 86400) ||
+    wl.includes('weekly') ||
+    wl.includes('7d');
+  if (!isLongWindow || !w.resets_at) return null;
+  const totalSec = w.window_seconds && w.window_seconds >= 86400 ? w.window_seconds : 7 * 86400;
+  const remSec = (new Date(w.resets_at).getTime() - Date.now()) / 1000;
+  if (!Number.isFinite(remSec) || remSec <= 0 || remSec >= totalSec) return null;
+  return Math.max(3, Math.min(97, Math.round((remSec / totalSec) * 100)));
+}
+
 export function AccountCard({
   account,
   rank,
@@ -69,11 +98,34 @@ export function AccountCard({
   onStart5hWindow,
 }: Props) {
   const [showResets, setShowResets] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   const t = TEXT[lang];
+  const ko = lang === 'ko';
   const meta = providerMeta(account.provider);
   const browserLabel = account.preferred_browser
     ? (BROWSER_SHORT_NAMES[account.preferred_browser] ?? account.preferred_browser)
     : null;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
+
   const primaryCodexAtZero =
     account.provider === 'codex' &&
     account.windows.some((w) => {
@@ -92,13 +144,21 @@ export function AccountCard({
 
   const pace = account.token_estimate.burn_pace;
   const maxDaily = pace ? Math.max(...pace.daily_history.map((d) => d.tokens), 1) : 1;
+  const valUsd = account.token_estimate.total_available_value_usd;
+  const totalTok = account.token_estimate.total_available_tokens;
+
+  const canSwitchCodex =
+    account.provider === 'codex' &&
+    !account.is_active_local &&
+    account.has_credentials &&
+    Boolean(onActivateCodex);
 
   return (
     <article
-      className={`bento-card flex flex-col justify-between overflow-hidden transition ${!account.enabled ? 'opacity-50' : ''}`}
+      className={`bento-card flex flex-col justify-between transition ${!account.enabled ? 'opacity-50' : ''}`}
     >
       <div className="p-4 sm:p-5">
-        {/* Row 1: Identity & Actions */}
+        {/* Layer 1: Clean Identity & Primary Action */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -134,110 +194,122 @@ export function AccountCard({
                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
                   style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
                   title={
-                    lang === 'ko'
+                    ko
                       ? '현재 ~/.codex/auth.json에 활성화된 Codex 계정입니다'
                       : 'Currently active account in ~/.codex/auth.json'
                   }
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
-                  {lang === 'ko' ? '활성' : 'Active'}
+                  {ko ? '활성' : 'Active'}
                 </span>
               )}
-              {account.provider === 'codex' &&
-                !account.is_active_local &&
-                account.has_credentials &&
-                onActivateCodex && (
-                  <button
-                    type="button"
-                    disabled={activating}
-                    onClick={onActivateCodex}
-                    title={
-                      lang === 'ko'
-                        ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다 (새 Codex CLI 세션 즉시 적용 · Codex 앱은 재시작 필요)'
-                        : 'Switch ~/.codex/auth.json and restart local Codex background daemon (new CLI sessions apply immediately · restart Codex App if open)'
-                    }
-                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--ink-secondary)',
-                    }}
-                  >
-                    <ArrowLeftRight className="h-2.5 w-2.5" />
-                    {activating
-                      ? lang === 'ko'
-                        ? '전환 중...'
-                        : 'Switching...'
-                      : lang === 'ko'
-                        ? 'Codex CLI 전환'
-                        : 'Switch CLI'}
-                  </button>
-                )}
             </div>
-            <h3 className="mt-1.5 truncate text-sm font-semibold tracking-tight">
+            <h3 className="mt-1.5 truncate text-[15px] font-bold tracking-tight">
               {maskIdentity(account.label, privacy)}
             </h3>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-              <span className="truncate">{account.native_app_note}</span>
-              {onOpenUsage && (
-                <>
-                  <span>·</span>
-                  <button
-                    type="button"
-                    onClick={onOpenUsage}
-                    className="inline-flex shrink-0 items-center gap-0.5 font-medium transition hover:underline cursor-pointer"
-                    style={{ color: 'var(--ink-secondary)' }}
-                    title={
-                      lang === 'ko'
-                        ? browserLabel
-                          ? `${browserLabel}에서 이 계정의 공식 사용량 페이지를 엽니다`
-                          : '기본 브라우저에서 공식 사용량 페이지를 엽니다 (설정에서 계정별 브라우저 지정 가능)'
-                        : browserLabel
-                          ? `Open official Usage page in ${browserLabel}`
-                          : 'Open official Usage page in default browser (assign per-account browser in Edit)'
-                    }
-                  >
-                    {browserLabel ? `${browserLabel} Usage` : 'Usage'}
-                    <ExternalLink className="h-2.5 w-2.5" />
-                  </button>
-                </>
-              )}
-            </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            <span
-              className="mr-1 rounded-md px-1.5 py-0.5 font-mono-num text-[11px] font-bold"
-              style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink)' }}
-              title={t.priority}
-            >
-              {Math.round(account.burn_score)}
-            </span>
+          <div className="flex shrink-0 items-center gap-1">
+            {canSwitchCodex && (
+              <button
+                type="button"
+                disabled={activating}
+                onClick={onActivateCodex}
+                title={
+                  ko
+                    ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다'
+                    : 'Switch ~/.codex/auth.json and restart local Codex background daemon'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                style={{
+                  backgroundColor: 'var(--surface-subtle)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink)',
+                }}
+              >
+                <ArrowLeftRight className="h-3 w-3" />
+                {activating
+                  ? ko
+                    ? '전환 중...'
+                    : 'Switching...'
+                  : ko
+                    ? 'CLI 전환'
+                    : 'Switch CLI'}
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={onRefresh}
               disabled={refreshing}
               title={t.refresh}
-              className="rounded-md p-1.5 transition hover:opacity-75 cursor-pointer disabled:opacity-40"
+              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer disabled:opacity-40"
               style={{ color: 'var(--ink-muted)' }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
-            <button
-              onClick={onEdit}
-              title="Edit"
-              className="rounded-md p-1.5 transition hover:opacity-75 cursor-pointer"
-              style={{ color: 'var(--ink-muted)' }}
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={onDelete}
-              title="Delete"
-              className="rounded-md p-1.5 transition hover:text-red-500 cursor-pointer"
-              style={{ color: 'var(--ink-muted)' }}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                title={ko ? '계정 메뉴' : 'Account options'}
+                className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+              </button>
+
+              {menuOpen && (
+                <div
+                  className="absolute right-0 top-8 z-20 w-44 overflow-hidden rounded-xl border py-1 text-xs shadow-lg"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  {onOpenUsage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenUsage();
+                      }}
+                      className="flex w-full items-center justify-between px-3 py-2 text-left font-medium transition hover:opacity-80 cursor-pointer"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      <span>{browserLabel ? `${browserLabel} Usage` : ko ? '공식 Usage 열기' : 'Open Usage'}</span>
+                      <ExternalLink className="h-3 w-3 opacity-60" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onEdit();
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    <span>{ko ? '계정 설정 편집' : 'Edit account'}</span>
+                    <Settings2 className="h-3 w-3 opacity-60" />
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onDelete();
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{ color: 'var(--danger-ink)' }}
+                  >
+                    <span>{ko ? '계정 삭제' : 'Delete account'}</span>
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -278,96 +350,114 @@ export function AccountCard({
                   color: 'var(--ink)',
                 }}
               >
-                {lang === 'ko' ? '다시 시도' : 'Retry'}
+                {ko ? '다시 시도' : 'Retry'}
               </button>
             </div>
           );
         })()}
 
-        {/* Row 2: Big Scannable Token Figure + Inline 7d Sparkline */}
-        {account.token_estimate.total_available_tokens !== null && (
-          <div className="mt-4 flex items-end justify-between gap-3">
+        {/* Layer 2: Scannable Value ($) + Token Readout & 7d Sparkline */}
+        {totalTok !== null && (
+          <div
+            className="mt-3.5 flex items-end justify-between gap-3 pb-3"
+            style={{ borderBottom: '1px solid var(--border)' }}
+          >
             <div>
               <div className="flex items-baseline gap-1.5">
-                <span className="font-mono-num text-2xl font-bold tracking-tight">
-                  ~{formatTokens(account.token_estimate.total_available_tokens)}
-                </span>
-                <span className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
-                  tok
-                </span>
-                {account.token_estimate.total_available_value_usd !== null &&
-                  account.token_estimate.total_available_value_usd > 0 && (
-                    <span
-                      className="ml-1 font-mono-num text-xs font-medium"
-                      style={{ color: 'var(--ink-secondary)' }}
-                    >
-                      ≈ ${Math.round(account.token_estimate.total_available_value_usd)}
-                    </span>
-                  )}
-              </div>
-              <div className="mt-0.5 font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                {account.token_estimate.banked_reset_tokens > 0 &&
-                account.token_estimate.remaining_weekly_tokens !== null ? (
+                {valUsd !== null && valUsd > 0 ? (
                   <>
-                    {lang === 'ko' ? '현재' : 'Now'} ~{formatTokens(account.token_estimate.remaining_weekly_tokens)} +{' '}
-                    {lang === 'ko' ? '리셋권' : 'Resets'} ~{formatTokens(account.token_estimate.banked_reset_tokens)}
+                    <span className="font-mono-num text-2xl font-bold tracking-tight">
+                      ≈ ${Math.round(valUsd)}
+                    </span>
+                    <span className="font-mono-num text-xs" style={{ color: 'var(--ink-muted)' }}>
+                      (~{formatTokens(totalTok)} tok)
+                    </span>
                   </>
-                ) : account.token_estimate.estimation_source === 'calibrated' ? (
-                  lang === 'ko' ? '실측 보정됨' : 'Calibrated from usage'
                 ) : (
-                  lang === 'ko' ? '플랜 티어 기준 추정' : 'Estimated from tier'
+                  <>
+                    <span className="font-mono-num text-2xl font-bold tracking-tight">
+                      ~{formatTokens(totalTok)}
+                    </span>
+                    <span className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                      tok
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {pace ? (
+                  <span
+                    className="font-mono-num"
+                    title={
+                      ko
+                        ? `최근 7일 로컬 로그 평균(${formatTokens(pace.avg_daily_tokens)}/d)과 이번 주 남은 한도를 리셋 전까지 다 쓰기 위한 일일 권장량(${formatTokens(pace.required_daily_tokens)}/d) 비교입니다. 막대 위 ▼ 핀은 이번 주 남은 시간 비율(%)을 뜻합니다.`
+                        : `Compares your 7-day actual daily average (${formatTokens(pace.avg_daily_tokens)}/d) against the daily burn needed (${formatTokens(pace.required_daily_tokens)}/d) to finish this weekly window before reset.`
+                    }
+                  >
+                    <span
+                      className="font-sans font-medium"
+                      style={{
+                        color:
+                          pace.status === 'under_burning'
+                            ? 'var(--warn-ink)'
+                            : pace.status === 'over_burning'
+                              ? 'var(--danger-ink)'
+                              : 'var(--ok-ink)',
+                      }}
+                    >
+                      {pace.status === 'under_burning'
+                        ? ko
+                          ? `7일 평균 ${formatTokens(pace.avg_daily_tokens)}/d`
+                          : `7d avg ${formatTokens(pace.avg_daily_tokens)}/d`
+                        : pace.status === 'over_burning'
+                          ? ko
+                            ? `7일 평균 ${formatTokens(pace.avg_daily_tokens)}/d · ${pace.projected_days_to_empty ? `~${pace.projected_days_to_empty}일 뒤 소진` : '조기 소진'}`
+                            : `7d avg ${formatTokens(pace.avg_daily_tokens)}/d · ${pace.projected_days_to_empty ? `~${pace.projected_days_to_empty}d left` : 'fast'}`
+                          : ko
+                            ? `7일 평균 ${formatTokens(pace.avg_daily_tokens)}/d · 적정`
+                            : `7d avg ${formatTokens(pace.avg_daily_tokens)}/d · on pace`}
+                    </span>
+                    {pace.status === 'under_burning' && pace.required_daily_tokens > 0 && (
+                      <span style={{ color: 'var(--ink-muted)' }}>
+                        {' '}
+                        · {ko ? `권장 ${formatTokens(pace.required_daily_tokens)}/d` : `target ${formatTokens(pace.required_daily_tokens)}/d`}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span>{account.native_app_note}</span>
                 )}
               </div>
             </div>
 
             {pace && (
-              <div className="flex flex-col items-end gap-1">
-                <div className="flex h-7 items-end gap-0.5" title="7-day daily usage">
-                  {pace.daily_history.map((b, idx) => {
-                    const h = Math.max(16, Math.round((b.tokens / maxDaily) * 100));
-                    const isLatest = idx === pace.daily_history.length - 1;
-                    return (
-                      <div
-                        key={b.date}
-                        title={`${b.date}: ${formatTokens(b.tokens)} tok`}
-                        className="w-1.5 rounded-t-xs transition-all"
-                        style={{
-                          height: `${h}%`,
-                          backgroundColor: isLatest ? meta.dotColor : 'var(--ink-muted)',
-                          opacity: isLatest ? 0.95 : 0.45,
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-                <span
-                  className="font-mono-num text-[10px] font-medium"
-                  style={{
-                    color:
-                      pace.status === 'under_burning'
-                        ? 'var(--warn-ink)'
-                        : pace.status === 'over_burning'
-                          ? 'var(--danger-ink)'
-                          : 'var(--ok-ink)',
-                  }}
-                >
-                  {formatTokens(pace.avg_daily_tokens)}/d ·{' '}
-                  {pace.status === 'under_burning'
-                    ? t.underBurning
-                    : pace.status === 'over_burning'
-                      ? `${t.overBurning}${pace.projected_days_to_empty ? ` ~${pace.projected_days_to_empty}d` : ''}`
-                      : t.onTrack}
-                </span>
+              <div className="flex h-6 items-end gap-0.5 shrink-0" title="7-day daily usage">
+                {pace.daily_history.map((b, idx) => {
+                  const h = Math.max(16, Math.round((b.tokens / maxDaily) * 100));
+                  const isLatest = idx === pace.daily_history.length - 1;
+                  return (
+                    <div
+                      key={b.date}
+                      title={`${b.date}: ${formatTokens(b.tokens)} tok`}
+                      className="w-1.5 rounded-t-xs transition-all"
+                      style={{
+                        height: `${h}%`,
+                        backgroundColor: isLatest ? meta.dotColor : 'var(--ink-muted)',
+                        opacity: isLatest ? 0.95 : 0.3,
+                      }}
+                    />
+                  );
+                })}
               </div>
             )}
           </div>
         )}
 
-        {/* Row 3: Thick, Crisp Quota Progress Bars */}
-        <div className="mt-4 space-y-2.5">
+        {/* Layer 3: Crisp Quota Progress Bars with Pace Marker */}
+        <div className="mt-3 space-y-2.5">
           {account.windows.length === 0 ? (
             <div className="py-1 text-xs" style={{ color: 'var(--ink-muted)' }}>
-              {lang === 'ko' ? '조회된 쿼터 없음' : 'No quota windows'}
+              {ko ? '조회된 쿼터 없음' : 'No quota windows'}
             </div>
           ) : (
             account.windows.map((w) => {
@@ -404,16 +494,29 @@ export function AccountCard({
                 w.remaining_percent >= 99 &&
                 Boolean(onStart5hWindow);
               const startingThis = starting5hWindowId === w.id;
+              const pacePin = computeWindowPacePin(w);
+              const paceDiff = pacePin !== null && pct !== null ? pct - pacePin : null;
               const localResetTip = w.resets_at
-                ? `${lang === 'ko' ? '리셋: ' : 'Resets '}${formatShortDate(w.resets_at, lang, true)}`
+                ? `${ko ? '리셋: ' : 'Resets '}${formatShortDate(w.resets_at, lang, true)}${
+                    pacePin !== null && pct !== null
+                      ? ko
+                        ? ` · 이번 주 남은 시간 ${pacePin}% vs 남은 쿼터 ${pct}% (${
+                            paceDiff! >= 0
+                              ? `시간 대비 +${paceDiff}% 여유`
+                              : `시간 대비 ${Math.abs(paceDiff!)}% 먼저 사용`
+                          })`
+                        : ` · Time left ${pacePin}% vs Quota left ${pct}% (${paceDiff! >= 0 ? `+${paceDiff}%` : `${paceDiff}%`})`
+                      : ''
+                  }`
                 : undefined;
+
               return (
                 <div key={w.id} title={localResetTip}>
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="min-w-0 truncate font-medium" style={{ color: 'var(--ink-secondary)' }}>
                       {w.label}
                     </span>
-                    <div className="flex shrink-0 items-center gap-2 font-mono-num">
+                    <div className="flex shrink-0 items-center gap-1.5 font-mono-num">
                       {canStart5h ? (
                         <button
                           type="button"
@@ -424,10 +527,10 @@ export function AccountCard({
                           }}
                           title={
                             autoStart5hEnabled
-                              ? lang === 'ko'
+                              ? ko
                                 ? '자동 시동이 켜져 있어 수 초 내 백그라운드에서 자동 시작됩니다 (클릭 시 즉시 실행)'
                                 : 'Auto-start is enabled and will start automatically within seconds (click to run immediately)'
-                              : lang === 'ko'
+                              : ko
                                 ? '최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다'
                                 : 'Send a tiny 1-token ping to start this 5h rolling reset clock right now'
                           }
@@ -452,23 +555,43 @@ export function AccountCard({
                             <Play className="h-2.5 w-2.5 fill-current" />
                           )}
                           {startingThis
-                            ? lang === 'ko'
+                            ? ko
                               ? '시동 중...'
                               : 'Starting...'
                             : autoStart5hEnabled
-                              ? lang === 'ko'
+                              ? ko
                                 ? '자동 시동 중...'
                                 : 'Auto-starting...'
-                              : lang === 'ko'
+                              : ko
                                 ? '5h 시동'
                                 : 'Start 5h'}
                         </button>
                       ) : (
-                        w.resets_at && (
-                          <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-                            {formatCountdown(w.resets_at, lang)} · {formatShortDate(w.resets_at, lang)}
-                          </span>
-                        )
+                        <>
+                          {paceDiff !== null && Math.abs(paceDiff) >= 8 && (
+                            <span
+                              className="rounded px-1.5 py-0.2 font-sans text-[10px] font-semibold"
+                              style={
+                                paceDiff >= 8
+                                  ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+                                  : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }
+                              }
+                            >
+                              {paceDiff >= 8
+                                ? ko
+                                  ? `시간 대비 +${paceDiff}% 여유`
+                                  : `+${paceDiff}% vs time`
+                                : ko
+                                  ? `시간 대비 ${paceDiff}%`
+                                  : `${paceDiff}% vs time`}
+                            </span>
+                          )}
+                          {w.resets_at && (
+                            <span className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                              {formatCountdown(w.resets_at, lang)}
+                            </span>
+                          )}
+                        </>
                       )}
                       <span className="w-9 text-right text-xs font-bold">
                         {pct !== null ? `${pct}%` : '—'}
@@ -476,16 +599,32 @@ export function AccountCard({
                     </div>
                   </div>
                   <div
-                    className="mt-1.5 h-2 w-full overflow-hidden rounded-full"
+                    className={`relative mt-2 w-full overflow-visible rounded-full ${is5hWin ? 'h-1.5' : 'h-2'}`}
                     style={{ backgroundColor: 'var(--surface-subtle)' }}
                   >
+                    {pacePin !== null && pct !== null && pct < pacePin && (
+                      <div
+                        className="absolute top-0 bottom-0 rounded-r-full"
+                        style={{
+                          left: `${Math.max(0, pct)}%`,
+                          width: `${Math.min(100, pacePin) - Math.max(0, pct)}%`,
+                          backgroundColor: 'var(--warn-bg)',
+                        }}
+                      />
+                    )}
                     <div
-                      className="h-full rounded-full transition-all duration-300"
+                      className="relative z-[1] h-full rounded-full transition-all duration-300"
                       style={{
                         width: `${Math.max(0, Math.min(100, pct ?? 0))}%`,
                         backgroundColor: quotaFillColor(w.remaining_percent),
                       }}
                     />
+                    {pacePin !== null && (
+                      <span
+                        className="pace-pin"
+                        style={{ left: `${pacePin}%` }}
+                      />
+                    )}
                   </div>
                 </div>
               );
@@ -495,9 +634,12 @@ export function AccountCard({
 
         {/* Depleted Codex Reset-Check Action Strip (CLI untouched) */}
         {primaryCodexAtZero && account.has_credentials && onProbeReset && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}>
+          <div
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+          >
             <span className="text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
-              {lang === 'ko' ? 'CLI 미전환 · 리셋 반영 확인' : 'Check reset (CLI untouched)'}
+              {ko ? 'CLI 미전환 · 리셋 반영 확인' : 'Check reset (CLI untouched)'}
             </span>
             <div className="flex items-center gap-1.5">
               {onOpenUsage && (
@@ -510,18 +652,9 @@ export function AccountCard({
                     borderColor: 'var(--border-strong)',
                     color: 'var(--ink-secondary)',
                   }}
-                  title={
-                    lang === 'ko'
-                      ? browserLabel
-                        ? `${browserLabel}에서 공식 Usage 페이지 열기 (크레딧 차감 없음)`
-                        : '브라우저에서 공식 Usage 페이지 열기 (크레딧 차감 없음)'
-                      : browserLabel
-                        ? `Open Usage page in ${browserLabel} (zero credits used)`
-                        : 'Open Usage page in browser (zero credits used)'
-                  }
                 >
                   <ExternalLink className="h-2.5 w-2.5" />
-                  {browserLabel ? `${browserLabel}` : 'Usage'}
+                  {browserLabel ? browserLabel : 'Usage'}
                 </button>
               )}
               <button
@@ -534,29 +667,18 @@ export function AccountCard({
                   borderColor: 'var(--border-strong)',
                   color: 'var(--ink)',
                 }}
-                title={
-                  lang === 'ko'
-                    ? 'Codex CLI 계정은 바꾸지 않고 이 계정 토큰으로 1토큰(store:false) 확인 요청을 보내 리셋 반영 여부를 확인합니다'
-                    : 'Send a 1-token direct probe (store:false) with this account token without switching Codex CLI'
-                }
               >
                 <Activity className={`h-2.5 w-2.5 ${probingReset ? 'animate-pulse' : ''}`} />
-                {probingReset
-                  ? lang === 'ko'
-                    ? '확인 중...'
-                    : 'Probing...'
-                  : lang === 'ko'
-                    ? '1토큰 리셋 확인'
-                    : 'Probe Reset'}
+                {probingReset ? (ko ? '확인 중...' : 'Probing...') : ko ? '1토큰 리셋 확인' : 'Probe Reset'}
               </button>
             </div>
           </div>
         )}
 
-        {/* Row 4: Sleek Banked Reset Pill Bar (if any) */}
+        {/* Expandable Banked Reset Capsule (if any) */}
         {account.banked_resets.length > 0 && (
           <div
-            className="mt-4 overflow-hidden rounded-xl border"
+            className="mt-3.5 overflow-hidden rounded-xl border"
             style={{
               borderColor: earliestUrgent ? 'var(--danger-border)' : 'var(--border)',
               backgroundColor: earliestUrgent ? 'var(--danger-bg)' : 'var(--surface-subtle)',
@@ -568,13 +690,16 @@ export function AccountCard({
               className="flex w-full items-center justify-between px-3 py-2 text-left text-xs cursor-pointer"
             >
               <div className="flex items-center gap-1.5 font-semibold">
+                <Ticket
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: earliestUrgent ? 'var(--danger-ink)' : 'var(--ink-secondary)' }}
+                />
                 <span style={{ color: earliestUrgent ? 'var(--danger-ink)' : 'var(--ink)' }}>
-                  {account.banked_resets.length}{' '}
-                  {lang === 'ko'
-                    ? 'Banked Reset'
-                    : account.banked_resets.length === 1
-                      ? 'Banked Reset'
-                      : 'Banked Resets'}
+                  {ko
+                    ? `리셋권 ${account.banked_resets.length}장`
+                    : `${account.banked_resets.length} ${
+                        account.banked_resets.length === 1 ? 'Banked Reset' : 'Banked Resets'
+                      }`}
                 </span>
               </div>
               <div className="flex items-center gap-1 font-mono-num text-[11px]">
@@ -583,8 +708,8 @@ export function AccountCard({
                   style={{ color: earliestUrgent ? 'var(--danger-ink)' : 'var(--ink-secondary)' }}
                 >
                   {earliestReset?.expires_at
-                    ? `${lang === 'ko' ? '최단' : 'Next'} ${formatCountdown(earliestReset.expires_at, lang)} (${formatShortDate(earliestReset.expires_at, lang)})`
-                    : lang === 'ko'
+                    ? `${ko ? '최단' : 'Next'} ${formatCountdown(earliestReset.expires_at, lang)}`
+                    : ko
                       ? '만료 미지정'
                       : 'No expiry'}
                 </span>
@@ -629,7 +754,7 @@ export function AccountCard({
                             disabled={redeemingCreditId === br.id}
                             onClick={() => onUseBankedReset(br.id)}
                             title={
-                              lang === 'ko'
+                              ko
                                 ? '이 Banked Reset 크레딧 1개를 즉시 사용하여 현재 한도를 초기화합니다'
                                 : 'Redeem this Banked Reset credit now to reset current quota'
                             }
@@ -650,10 +775,10 @@ export function AccountCard({
                           >
                             <Zap className="h-2.5 w-2.5" />
                             {redeemingCreditId === br.id
-                              ? lang === 'ko'
+                              ? ko
                                 ? '적용 중...'
                                 : 'Applying...'
-                              : lang === 'ko'
+                              : ko
                                 ? '사용'
                                 : 'Redeem'}
                           </button>
@@ -664,7 +789,7 @@ export function AccountCard({
                         br.use_requires_limit !== false && (
                           <span
                             title={
-                              lang === 'ko'
+                              ko
                                 ? '5시간 또는 주간 한도가 0%에 도달하면 자동으로 사용 버튼이 활성화됩니다'
                                 : 'Unlocks automatically when your 5h or weekly quota hits 0%'
                             }
@@ -675,7 +800,7 @@ export function AccountCard({
                               color: 'var(--ink-muted)',
                             }}
                           >
-                            {lang === 'ko' ? '한도 도달 시 사용' : 'At limit'}
+                            {ko ? '한도 도달 시 사용' : 'At limit'}
                           </span>
                         )}
                     </div>
@@ -687,7 +812,7 @@ export function AccountCard({
         )}
       </div>
 
-      {/* Minimal Footer */}
+      {/* Clean 1-line Footer */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[11px] sm:px-5"
         style={{
@@ -695,7 +820,7 @@ export function AccountCard({
           color: 'var(--ink-muted)',
         }}
       >
-        <div className="flex items-center gap-2 font-mono-num">
+        <div className="flex items-center gap-1.5 font-mono-num">
           {account.next_renewal_iso ? (
             <button
               type="button"
@@ -703,15 +828,15 @@ export function AccountCard({
               className="hover:underline cursor-pointer text-left"
               title={
                 account.billing.renewal_source === 'api'
-                  ? lang === 'ko'
+                  ? ko
                     ? 'OpenAI 구독 API 자동 동기화 (클릭해서 편집)'
                     : 'Auto-synced from OpenAI subscription API (click to edit)'
                   : account.billing.renewal_source === 'api_anchor'
-                    ? lang === 'ko'
+                    ? ko
                       ? 'Claude 구독 시작일 기준 자동 추정 (결제일이 다르면 클릭해서 수정)'
                       : 'Inferred from Claude subscription start date (click to edit)'
                     : account.billing.renewal_source === 'play_store'
-                      ? lang === 'ko'
+                      ? ko
                         ? 'Google Play 정기 결제 자동 동기화 (클릭해서 편집)'
                         : 'Auto-synced from Google Play Subscriptions (click to edit)'
                       : undefined
@@ -720,10 +845,10 @@ export function AccountCard({
               {(account.billing.renewal_source === 'api' ||
                 account.billing.renewal_source === 'play_store') &&
               !account.billing.auto_renew
-                ? lang === 'ko'
+                ? ko
                   ? '구독 만료'
                   : 'Ends'
-                : lang === 'ko'
+                : ko
                   ? '재결제'
                   : 'Renews'}{' '}
               {formatCalendarDate(account.next_renewal_iso, lang)}
@@ -753,17 +878,30 @@ export function AccountCard({
                 })
               }
               className="hover:underline cursor-pointer"
-              title={
-                lang === 'ko'
-                  ? 'Google 정기 결제 팝업을 열어 결제일을 자동으로 읽어 옵니다'
-                  : 'Open Google Subscriptions popup to auto-detect renewal date'
-              }
             >
-              {lang === 'ko' ? '재결제일 자동 인식' : 'Auto-detect renewal'}
+              {ko ? '재결제일 자동 인식' : 'Auto-detect renewal'}
             </button>
           ) : (
             <button type="button" onClick={onEdit} className="hover:underline cursor-pointer">
-              {lang === 'ko' ? '재결제일 설정' : 'Set renewal'}
+              {ko ? '재결제일 설정' : 'Set renewal'}
+            </button>
+          )}
+
+          {(account.billing.monthly_cost !== null ||
+            Boolean(account.billing.plan_name) ||
+            account.billing.custom_weekly_tokens != null) && (
+            <button
+              type="button"
+              onClick={onEdit}
+              title={
+                ko
+                  ? '플랜/가격 수동 고정 중 (클릭해 자동 감지로 전환 가능)'
+                  : 'Manual plan/price override active (click to switch back to Auto)'
+              }
+              className="rounded px-1 py-0.5 font-sans text-[9.5px] font-semibold cursor-pointer hover:opacity-80"
+              style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
+            >
+              {ko ? '수동' : 'Manual'}
             </button>
           )}
         </div>
@@ -780,65 +918,55 @@ export function AccountCard({
                 wl.includes('session');
               return isPrimary && w.remaining_percent !== null && w.remaining_percent <= 1;
             });
+            if (!primaryAtZero) return null;
             const isClaudeUsd = account.provider === 'claude';
             const balanceLabel = isClaudeUsd
               ? `$${account.extra_credits_balance.toFixed(2)}`
               : `${Math.round(account.extra_credits_balance).toLocaleString()} cr`;
             return (
               <span
-                className={primaryAtZero ? 'rounded-full border px-1.5 py-0.5 text-[10px] font-semibold' : undefined}
-                style={
-                  primaryAtZero
-                    ? {
-                        backgroundColor: 'var(--warn-bg)',
-                        borderColor: 'var(--warn-border)',
-                        color: 'var(--warn-ink)',
-                      }
-                    : { color: 'var(--ink-secondary)' }
-                }
+                className="rounded-full border px-1.5 py-0.5 text-[10px] font-semibold"
+                style={{
+                  backgroundColor: 'var(--warn-bg)',
+                  borderColor: 'var(--warn-border)',
+                  color: 'var(--warn-ink)',
+                }}
                 title={
-                  primaryAtZero
-                    ? lang === 'ko'
-                      ? isClaudeUsd
-                        ? '한도 0% 도달 — 현재 Claude Extra Usage(USD)가 차감되고 있습니다!'
-                        : '한도 0% 도달 — 현재 Extra Credits가 차감되고 있습니다!'
-                      : isClaudeUsd
-                        ? 'Quota at 0% — requests are currently drawing down Claude Extra Usage (USD)!'
-                        : 'Quota at 0% — requests are currently drawing down Extra Credits!'
-                    : undefined
+                  ko
+                    ? `한도 0% 도달 — 현재 ${isClaudeUsd ? 'Claude Extra Usage(USD)' : 'Extra Credits'}가 차감되고 있습니다!`
+                    : 'Quota at 0% — drawing down Extra Credits!'
                 }
               >
-                {primaryAtZero ? '💳 ' : ''}
-                {balanceLabel}
-                {primaryAtZero ? (lang === 'ko' ? ' 차감 중' : ' overage') : ''}
+                💳 {balanceLabel} {ko ? '차감 중' : 'overage'}
               </span>
             );
           })()}
-          <span className="inline-flex items-center gap-1">
-            {account.billing.monthly_cost !== null
-              ? `${formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo`
-              : account.token_estimate.effective_monthly_usd > 0
-                ? `~$${Math.round(account.token_estimate.effective_monthly_usd)}/mo`
-                : ''}
-            {(account.billing.monthly_cost !== null ||
-              Boolean(account.billing.plan_name) ||
-              account.billing.custom_weekly_tokens != null) && (
+
+          {account.billing.monthly_cost !== null && account.billing.currency !== 'USD' && (
+            <span>{formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo ·</span>
+          )}
+
+          {onOpenUsage && (
+            <>
               <button
                 type="button"
-                onClick={onEdit}
+                onClick={onOpenUsage}
+                className="inline-flex items-center gap-0.5 font-sans font-medium transition hover:underline cursor-pointer"
+                style={{ color: 'var(--ink-secondary)' }}
                 title={
-                  lang === 'ko'
-                    ? '플랜/가격 수동 고정 중 (클릭해 자동 감지로 전환 가능)'
-                    : 'Manual plan/price override active (click to switch back to Auto)'
+                  ko
+                    ? browserLabel
+                      ? `${browserLabel}에서 공식 사용량 페이지 열기`
+                      : '기본 브라우저에서 공식 사용량 페이지 열기'
+                    : 'Open official Usage page'
                 }
-                className="rounded px-1 py-0.5 text-[9.5px] font-semibold cursor-pointer hover:opacity-80"
-                style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
               >
-                {lang === 'ko' ? '수동' : 'Manual'}
+                {browserLabel ? browserLabel : 'Usage'}
+                <ExternalLink className="h-2.5 w-2.5" />
               </button>
-            )}
-          </span>
-          <span>·</span>
+              <span>·</span>
+            </>
+          )}
           <span>{formatRelativeTime(account.last_synced_at, lang)}</span>
         </div>
       </div>
