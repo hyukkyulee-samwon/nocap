@@ -1,11 +1,14 @@
 mod advisor;
 mod analytics;
+mod chat_api;
+mod harness;
 mod mcp;
 mod models;
 mod news;
 mod notifier;
 mod oauth;
 mod providers;
+mod remote;
 mod sessions;
 mod setup;
 mod status;
@@ -42,6 +45,8 @@ struct AppState {
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
+    harness: harness::HarnessManager,
+    remote: Arc<remote::RemoteGateway>,
     account_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     codex_switch_lock: tokio::sync::Mutex<()>,
     auto_start_pass_lock: tokio::sync::Mutex<()>,
@@ -211,6 +216,17 @@ async fn main() {
     // so replacing the .app bundle on disk never breaks relative cwd resolution.
     let web_dist = resolve_web_dist();
 
+    let remote_devices_path = store
+        .store_path()
+        .parent()
+        .map(|dir| dir.join("remote_devices.json"));
+    let remote_auth = remote_devices_path
+        .as_deref()
+        .and_then(|p| remote::RemoteAuthStore::with_persistence(p).ok())
+        .unwrap_or_else(remote::RemoteAuthStore::new);
+    let harness_mgr = harness::HarnessManager::new();
+    let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
+
     // Bind port 4747 IMMEDIATELY (0ms) so cold reboots / slow Wi-Fi never block the UI or menu bar!
     let state = Arc::new(AppState {
         store,
@@ -220,6 +236,8 @@ async fn main() {
         oauth,
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
+        harness: harness_mgr,
+        remote: remote_gw,
         account_locks: tokio::sync::Mutex::new(HashMap::new()),
         codex_switch_lock: tokio::sync::Mutex::new(()),
         auto_start_pass_lock: tokio::sync::Mutex::new(()),
@@ -533,6 +551,43 @@ async fn main() {
         .route("/sessions/send", post(post_send_session_prompt))
         .route("/sessions/stop", post(post_stop_session_run))
         .route("/sessions/new", post(post_start_new_session))
+        .route(
+            "/harness/capabilities",
+            get(chat_api::get_harness_capabilities),
+        )
+        .route(
+            "/harness/threads",
+            get(chat_api::get_harness_threads).post(chat_api::post_harness_thread),
+        )
+        .route(
+            "/harness/threads/{id}",
+            get(chat_api::get_harness_thread_snapshot),
+        )
+        .route("/harness/threads/{id}/turns", post(chat_api::post_harness_turn))
+        .route(
+            "/harness/threads/{id}/steer",
+            post(chat_api::post_harness_steer),
+        )
+        .route(
+            "/harness/threads/{id}/interrupt",
+            post(chat_api::post_harness_interrupt),
+        )
+        .route(
+            "/harness/threads/{id}/settings",
+            patch(chat_api::patch_harness_settings),
+        )
+        .route(
+            "/harness/approvals/{approval_id}",
+            post(chat_api::post_harness_approval),
+        )
+        .route("/remote/status", get(chat_api::get_remote_status))
+        .route("/remote/enable", post(chat_api::post_remote_enable))
+        .route("/remote/disable", post(chat_api::post_remote_disable))
+        .route("/remote/pairings", post(chat_api::post_remote_pairing))
+        .route(
+            "/remote/devices/{device_id}",
+            delete(chat_api::delete_remote_device),
+        )
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli))
@@ -541,9 +596,12 @@ async fn main() {
         .route("/update/status", get(get_update_status))
         .route("/update/check", get(get_update_check))
         .route("/update/apply", post(post_update_apply))
-        .route("/update/prefs", patch(patch_update_prefs));
+        .route("/update/prefs", patch(patch_update_prefs))
+        .fallback(chat_api::api_not_found);
 
+    let shutdown_state = Arc::clone(&state);
     let mut app = Router::new()
+        .route("/ws/chat", axum::routing::any(chat_api::ws_chat))
         .nest("/api", api)
         .layer(cors)
         .with_state(state);
@@ -569,7 +627,14 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind 127.0.0.1:4747");
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = shutdown_state.remote.stop().await;
+            shutdown_state.harness.shutdown().await;
+        })
+        .await
+        .expect("server error");
 }
 
 fn allowed_local_origins() -> Vec<HeaderValue> {
@@ -641,8 +706,8 @@ async fn local_security_middleware(
         }
     }
 
-    // 3. Strict Sec-Fetch-Site check on `/api/*` — stops simple-request CSRF & other local ports
-    if path.starts_with("/api/") {
+    // 3. Strict Sec-Fetch-Site check on `/api/*` and `/ws/*` — stops simple-request CSRF & cross-site WS hijacking
+    if path.starts_with("/api/") || path.starts_with("/ws/") {
         if let Some(sfs) = req
             .headers()
             .get("sec-fetch-site")
