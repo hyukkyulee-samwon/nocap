@@ -264,8 +264,45 @@ impl RemoteGateway {
         Ok(self.status())
     }
 
+    pub async fn create_pairing(
+        &self,
+        endpoint: &str,
+        allow_loopback: bool,
+        ttl: u64,
+        write: bool,
+        approvals: bool,
+    ) -> Result<chat_protocol::RemotePairingInvite, String> {
+        let running = self.running.lock().await;
+        if !running.as_ref().is_some_and(|r| !r.server.is_finished()) {
+            return Err("remote listener is disabled".into());
+        }
+        let url = url::Url::parse(endpoint).map_err(|_| "invalid pairing endpoint")?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("invalid pairing endpoint".into());
+        }
+        let loopback = match url.host() {
+            Some(url::Host::Domain(host)) => host.trim_end_matches('.') == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => {
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+            }
+            None => false,
+        };
+        if loopback && !allow_loopback {
+            return Err("loopback pairing requires allow_loopback".into());
+        }
+        Ok(self.auth.create_invite(endpoint, ttl, write, approvals))
+    }
+
     pub async fn stop(&self) -> RemoteStatus {
         let mut running = self.running.lock().await;
+        self.auth.clear_invites();
         if let Some(active) = running.as_mut() {
             active.shutdown.send_replace(true);
             let _ = (&mut active.server).await;

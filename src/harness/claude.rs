@@ -15,7 +15,7 @@ impl ClaudeManager {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
         let result = timeout(
             Duration::from_secs(5),
-            Command::new(&self.bin)
+            cli_command(&self.bin)
                 .arg("--version")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -73,7 +73,7 @@ impl ClaudeManager {
         resume: Option<&str>,
         s: &ClaudeSettings,
     ) -> Result<()> {
-        let mut cmd = Command::new(&self.bin);
+        let mut cmd = cli_command(&self.bin);
         cmd.args([
             "-p",
             "--verbose",
@@ -127,10 +127,24 @@ pub(super) async fn live_settings(
     old: &ClaudeSettings,
     new: &ClaudeSettings,
 ) -> Result<()> {
-    if old.effort != new.effort || old.allowed_tools != new.allowed_tools {
+    if old.allowed_tools != new.allowed_tools {
         return Err("restart_required".into());
     }
-    let p = m.pipe(id)?;
+    let idle = m.summary(id)?.active_turn_id.is_none();
+    if old.effort != new.effort {
+        if !idle {
+            return Err("restart_required".into());
+        }
+        if let Ok(p) = m.pipe(id) {
+            p.close().await;
+        }
+        return Ok(());
+    }
+    let p = match m.pipe(id) {
+        Ok(p) => p,
+        Err(_) if idle => return Ok(()), // All settings will be applied on launch.
+        Err(e) => return Err(e),
+    };
     if old.model != new.model {
         control(&p, json!({"subtype":"set_model","model":new.model})).await?;
         m.modify_summary(id, |thread| {
@@ -141,6 +155,7 @@ pub(super) async fn live_settings(
         });
     }
     if old.permission_mode != new.permission_mode {
+        m.ensure_visible(id)?;
         let mode = new.permission_mode.as_deref().unwrap_or("default");
         control(&p, json!({"subtype":"set_permission_mode","mode":mode})).await?;
     }
@@ -232,7 +247,7 @@ impl Stream {
                     m.modify_summary(id, |s| s.model = Some(model));
                 }
                 if let Ok(commands) = serde_json::from_value(v["slash_commands"].clone()) {
-                    *lock(&m.0.claude.commands) = commands;
+                    *lock(&m.inner.claude.commands) = commands;
                 }
                 let mut i = item(
                     format!("session:{id}"),
@@ -444,23 +459,81 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
         return;
     }
     let name = r["tool_name"].as_str().unwrap_or("Tool");
+    let is_question = name == "AskUserQuestion";
     let mut a = request(
         id,
         turn.map(str::to_owned),
         Provider::Claude,
-        ApprovalKind::ToolUse,
+        if is_question {
+            ApprovalKind::UserInput
+        } else {
+            ApprovalKind::ToolUse
+        },
         name,
     );
     a.tool_name = Some(name.into());
     a.item_id = string(r, "tool_use_id");
     let input = r["input"].clone();
     a.tool_input = Some(input.clone());
-    m.approval(p,key.clone(),a,APPROVAL_TIMEOUT,move|d|{
-        let response=if let Some(d)=d.filter(|d|d.decision=="accept"){
-            let mut input=d.updated_input.unwrap_or(input);
-            if let Some(answers)=d.answers && input.is_object(){input["answers"]=json!(answers);}
-            json!({"behavior":"allow","updatedInput":input})
-        }else{json!({"behavior":"deny","message":"User declined","interrupt":false})};
+    if is_question {
+        a.questions = array(&input["questions"])
+            .map(|q| {
+                let question = string(q, "question")?;
+                Some(UserInputQuestion {
+                    id: question.clone(),
+                    question,
+                    header: string(q, "header").unwrap_or_default(),
+                    options: serde_json::from_value(q["options"].clone()).ok()?,
+                    is_secret: false,
+                    multi_select: q["multiSelect"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    }
+    m.approval(p, key.clone(), a, APPROVAL_TIMEOUT, move |decision| {
+        let response = match decision {
+            Some(d) if d.decision == "accept" => {
+                let mut input = input;
+                if is_question && let Some(answers) = d.answers {
+                    let answers: std::collections::BTreeMap<_, _> = answers.into_iter()
+                        .map(|(q, values)| (q, values.join(", "))).collect();
+                    input["answers"] = json!(answers);
+                }
+                json!({"behavior":"allow","updatedInput":input})
+            }
+            Some(d) if d.decision == "cancel" =>
+                json!({"behavior":"deny","message":"User cancelled","interrupt":true}),
+            _ => json!({"behavior":"deny","message":"User declined","interrupt":false}),
+        };
         json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":response}})
     });
+}
+
+pub(super) fn validate_answers(
+    questions: &[UserInputQuestion],
+    resolution: &ApprovalResolution,
+) -> Result<()> {
+    let answers = resolution.answers.as_ref().ok_or("missing_answers")?;
+    if questions.is_empty()
+        || answers.len() != questions.len()
+        || !answers
+            .keys()
+            .all(|key| questions.iter().any(|q| &q.id == key))
+    {
+        return Err("invalid_answers".into());
+    }
+    for q in questions {
+        let values = answers.get(&q.id).ok_or("missing_answers")?;
+        if values.is_empty()
+            || (!q.multi_select && values.len() != 1)
+            || values.iter().any(|v| {
+                v.trim().is_empty()
+                    || (!q.options.is_empty() && !q.options.iter().any(|o| o.label == *v))
+            })
+        {
+            return Err("invalid_answers".into());
+        }
+    }
+    Ok(())
 }

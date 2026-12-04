@@ -1,5 +1,4 @@
 use super::*;
-use std::{env, os::unix::fs::PermissionsExt, path::Path};
 
 pub(super) struct AntigravityManager {
     bin: PathBuf,
@@ -8,23 +7,8 @@ impl AntigravityManager {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self { bin }
     }
-    fn binary(&self) -> Option<PathBuf> {
-        fn executable(p: &Path) -> bool {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        }
-        if self.bin.components().count() > 1 {
-            return executable(&self.bin).then(|| self.bin.clone());
-        }
-        let path = env::var_os("PATH").unwrap_or_default();
-        env::split_paths(&path)
-            .chain(dirs::home_dir().map(|p| p.join(".local/bin")))
-            .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-            .map(|d| d.join(&self.bin))
-            .find(|p| executable(p))
-    }
     pub(super) fn probe(&self) -> ProviderCapabilities {
-        if self.binary().is_some() {
+        if cli_binary(&self.bin).is_some() {
             return capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
         }
         let mut c = unavailable(
@@ -43,7 +27,7 @@ impl AntigravityManager {
         resume: Option<&str>,
         s: &AntigravitySettings,
     ) -> Result<()> {
-        let mut cmd = Command::new(self.binary().ok_or("cli_missing")?);
+        let mut cmd = cli_command(&cli_binary(&self.bin).ok_or("cli_missing")?);
         if s.effort.is_some() || s.mode.is_some() {
             return Err("unsupported agy effort or mode".into());
         }

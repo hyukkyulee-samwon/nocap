@@ -57,23 +57,26 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
         .collect()
 }
 
-pub struct AppRemoteBridge(pub Arc<AppState>);
+struct AppRemoteBridge {
+    state: Arc<AppState>,
+    harness: harness::HarnessManager,
+}
 
 impl RemoteBridge for AppRemoteBridge {
     fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>> {
-        Box::pin(async move { self.0.harness.probe_capabilities().await })
+        Box::pin(async move { self.harness.probe_capabilities().await })
     }
 
     fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> {
-        Box::pin(async move { project_cook_order(&self.0).await })
+        Box::pin(async move { project_cook_order(&self.state).await })
     }
 
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> {
-        Box::pin(async move { self.0.harness.list_threads() })
+        Box::pin(async move { self.harness.list_threads() })
     }
 
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>> {
-        Box::pin(async move { self.0.harness.get_snapshot(&thread_id) })
+        Box::pin(async move { self.harness.get_snapshot(&thread_id) })
     }
 
     fn create_thread(
@@ -86,8 +89,7 @@ impl RemoteBridge for AppRemoteBridge {
         command_id: String,
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
         Box::pin(async move {
-            self.0
-                .harness
+            self.harness
                 .create_thread(
                     provider,
                     cwd,
@@ -109,7 +111,6 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> BridgeFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let receipt = self
-                .0
                 .harness
                 .send_turn(&thread_id, &prompt, settings, &command_id)
                 .await?;
@@ -125,8 +126,7 @@ impl RemoteBridge for AppRemoteBridge {
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.0
-                .harness
+            self.harness
                 .steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id)
                 .await
         })
@@ -139,8 +139,7 @@ impl RemoteBridge for AppRemoteBridge {
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.0
-                .harness
+            self.harness
                 .interrupt_turn(&thread_id, turn_id.as_deref(), &command_id)
                 .await
         })
@@ -151,7 +150,7 @@ impl RemoteBridge for AppRemoteBridge {
         approval_id: String,
         resolution: ApprovalResolution,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.0.harness.resolve_approval(&approval_id, resolution) })
+        Box::pin(async move { self.harness.resolve_approval(&approval_id, resolution) })
     }
 
     fn activate_codex_account(
@@ -159,7 +158,7 @@ impl RemoteBridge for AppRemoteBridge {
         account_id: String,
     ) -> BridgeFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            let (label, _, _) = activate_codex_internal(&self.0, &account_id).await?;
+            let (label, _, _) = activate_codex_internal(&self.state, &account_id).await?;
             Ok(label)
         })
     }
@@ -171,10 +170,10 @@ impl RemoteBridge for AppRemoteBridge {
         revoke_rx: broadcast::Receiver<String>,
     ) -> BridgeFuture<'_, ()> {
         Box::pin(async move {
-            let cook = project_cook_order(&self.0).await;
+            let cook = project_cook_order(&self.state).await;
             harness::ws::handle_harness_ws(
                 socket,
-                self.0.harness.clone(),
+                self.harness.clone(),
                 cook,
                 device.allow_write,
                 device.allow_approvals,
@@ -214,7 +213,7 @@ pub async fn ws_chat(
 }
 
 pub async fn get_harness_capabilities(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.harness.probe_capabilities().await)
+    Json(state.harness.probe_capabilities_fresh().await)
 }
 
 pub async fn get_harness_threads(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -379,6 +378,27 @@ pub async fn post_harness_interrupt(
 }
 
 #[derive(Deserialize)]
+pub struct ShareThreadReq {
+    #[serde(alias = "shared")]
+    remote_shared: bool,
+}
+
+pub async fn patch_harness_share(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ShareThreadReq>,
+) -> impl IntoResponse {
+    match state.harness.set_remote_shared(&id, req.remote_shared) {
+        Ok(thread) => Json(thread).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct UpdateSettingsReq {
     pub settings: ProviderSettings,
 }
@@ -458,7 +478,10 @@ pub async fn post_remote_enable(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = req.port.unwrap_or(4748);
-    let bridge: Arc<dyn RemoteBridge> = Arc::new(AppRemoteBridge(Arc::clone(&state)));
+    let bridge: Arc<dyn RemoteBridge> = Arc::new(AppRemoteBridge {
+        harness: state.harness.remote_only(),
+        state: Arc::clone(&state),
+    });
     match state.remote.start(bind_addr, port, bridge).await {
         Ok(status) => Json(status).into_response(),
         Err(err) => (
@@ -480,6 +503,8 @@ pub struct CreatePairingReq {
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default)]
+    pub allow_loopback: bool,
+    #[serde(default)]
     pub allow_write: Option<bool>,
     #[serde(default)]
     pub allow_approvals: Option<bool>,
@@ -495,15 +520,35 @@ pub async fn post_remote_pairing(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .or(status.suggested_endpoint)
-        .unwrap_or_else(|| format!("http://{}:{}", status.bind_address, status.port));
+        .unwrap_or_else(|| {
+            let host = status.bind_address;
+            if host.contains(':') {
+                format!("http://[{host}]:{}", status.port)
+            } else {
+                format!("http://{host}:{}", status.port)
+            }
+        });
     let ttl_secs = req.ttl_secs.unwrap_or(300).clamp(30, 900);
-    let allow_write = req.allow_write.unwrap_or(true);
-    let allow_approvals = req.allow_approvals.unwrap_or(true);
-    let invite = state
+    let allow_write = req.allow_write.unwrap_or(false);
+    let allow_approvals = req.allow_approvals.unwrap_or(false);
+    match state
         .remote
-        .auth
-        .create_invite(&endpoint, ttl_secs, allow_write, allow_approvals);
-    Json(invite)
+        .create_pairing(
+            &endpoint,
+            req.allow_loopback,
+            ttl_secs,
+            allow_write,
+            allow_approvals,
+        )
+        .await
+    {
+        Ok(invite) => Json(invite).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn delete_remote_device(
