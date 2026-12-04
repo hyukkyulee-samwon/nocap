@@ -470,6 +470,36 @@ export default function App() {
     });
   };
 
+  const handleActivateClaude = (acc: PublicAccount) => {
+    const ko = lang === 'ko';
+    setConfirmDialog({
+      title: ko ? 'Claude Code CLI 계정 전환' : 'Switch Claude Code CLI Account',
+      body: ko
+        ? `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code 세션에 즉시 적용되며, 이미 실행 중인 세션은 재시작 시 반영됩니다.`
+        : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${acc.label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code sessions use this account immediately. Restart open sessions to apply the switch.`,
+      confirmLabel: ko ? '지금 전환' : 'Switch Now',
+      onConfirm: async () => {
+        setActivatingId(acc.id);
+        const seq = ++dashboardSeqRef.current;
+        const failure = ko ? 'Claude CLI 계정 전환 실패' : 'Failed to switch Claude CLI account';
+        try {
+          const res = await api.activateClaudeAccount(acc.id, lang);
+          if (!res.ok) throw new Error(res.daemon_note || failure);
+          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          showToast(
+            ko
+              ? `Claude CLI 계정이 "${res.activated_label}"으로 전환되었습니다.`
+              : `Claude CLI switched to "${res.activated_label}".`,
+          );
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : failure);
+        } finally {
+          setActivatingId(null);
+        }
+      },
+    });
+  };
+
   const handleOpenUsage = async (acc: PublicAccount) => {
     try {
       const res = await api.openAccountUsage(acc.id);
@@ -492,9 +522,13 @@ export default function App() {
       if (!data || data.recommendations.length === 0) return;
       const top = data.recommendations[0];
       const topAcc = data.accounts.find((a) => a.id === top.account_id);
-      if (topAcc && topAcc.provider === 'codex' && !topAcc.is_active_local && topAcc.has_credentials) {
+      if (!topAcc || topAcc.is_active_local || !topAcc.has_credentials) return;
+      if (topAcc.provider === 'codex') {
         e.preventDefault();
         handleActivateCodex(topAcc);
+      } else if (topAcc.provider === 'claude') {
+        e.preventDefault();
+        handleActivateClaude(topAcc);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1085,6 +1119,7 @@ export default function App() {
                   onAddAccount={openAddAccount}
                   onSelectAccount={selectAccount}
                   onActivateCodex={handleActivateCodex}
+                  onActivateClaude={handleActivateClaude}
                   onOpenUsage={handleOpenUsage}
                   onJumpToValue={analytics ? jumpToAnalytics : undefined}
                 />
@@ -1314,6 +1349,7 @@ export default function App() {
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
+                              onActivateClaude={() => handleActivateClaude(acc)}
                               onProbeReset={() => handleProbeReset(acc)}
                               onOpenUsage={() => handleOpenUsage(acc)}
                               onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
@@ -1345,6 +1381,7 @@ export default function App() {
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
+                        onActivateClaude={() => handleActivateClaude(acc)}
                         onProbeReset={() => handleProbeReset(acc)}
                         onOpenUsage={() => handleOpenUsage(acc)}
                         onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
