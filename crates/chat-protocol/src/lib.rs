@@ -316,6 +316,8 @@ pub struct UserInputQuestion {
     pub question: String,
     #[serde(default)]
     pub is_secret: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
     #[serde(default)]
     pub options: Vec<UserInputOption>,
 }
@@ -706,6 +708,8 @@ impl OrderedThreadState {
                 self.snapshot.thread.last_seq = seq;
             }
             HarnessEventPayload::TurnStarted { turn_id, model } => {
+                self.snapshot.latest_diff = None;
+                self.snapshot.latest_plan.clear();
                 self.snapshot.thread.status = ThreadRunStatus::Running;
                 self.snapshot.thread.active_turn_id = Some(turn_id);
                 self.snapshot.thread.last_error = None;
@@ -718,13 +722,20 @@ impl OrderedThreadState {
                 status,
                 error,
             } => {
-                if self.snapshot.thread.active_turn_id.as_deref() == Some(turn_id.as_str()) {
-                    self.snapshot.thread.active_turn_id = None;
-                }
                 self.snapshot.pending_approvals.retain(|a| {
                     a.turn_id.as_deref() != Some(turn_id.as_str())
                 });
                 self.snapshot.thread.pending_approval_count = self.snapshot.pending_approvals.len();
+                if self
+                    .snapshot
+                    .thread
+                    .active_turn_id
+                    .as_ref()
+                    .is_some_and(|id| id != &turn_id)
+                {
+                    return;
+                }
+                self.snapshot.thread.active_turn_id = None;
                 self.snapshot.thread.status = if status == "failed" {
                     ThreadRunStatus::Error
                 } else if !self.snapshot.pending_approvals.is_empty() {
@@ -951,6 +962,46 @@ mod tests {
                 delta: delta.into(),
             },
         }
+    }
+
+    #[test]
+    fn new_turn_clears_artifacts_and_survives_a_late_completion() {
+        let mut snapshot = empty_snapshot("t", "epoch");
+        snapshot.latest_diff = Some("old diff".into());
+        snapshot.latest_plan.push(PlanStep {
+            step: "old plan".into(),
+            status: "done".into(),
+        });
+        let approval = |id| {
+            serde_json::from_value(serde_json::json!({
+                "approval_id": id, "thread_id": "t", "turn_id": id, "provider": "codex",
+                "kind": "permissions", "title": "Approve", "revision": 1, "created_at": ""
+            }))
+            .unwrap()
+        };
+        snapshot.pending_approvals = vec![approval("old"), approval("new")];
+        let mut state = OrderedThreadState::from_snapshot(snapshot);
+        let mut event = delta_event("t", "epoch", 1, "");
+        event.payload = HarnessEventPayload::TurnStarted {
+            turn_id: "new".into(),
+            model: None,
+        };
+        state.apply_event(event.clone());
+        assert!(state.snapshot.latest_diff.is_none());
+        assert!(state.snapshot.latest_plan.is_empty());
+        event.seq = 2;
+        event.payload = HarnessEventPayload::TurnCompleted {
+            turn_id: "old".into(),
+            status: "failed".into(),
+            error: Some("old failure".into()),
+        };
+        state.apply_event(event);
+        let t = &state.snapshot.thread;
+        assert_eq!(t.active_turn_id.as_deref(), Some("new"));
+        assert_eq!(t.status, ThreadRunStatus::Running);
+        assert!(t.last_error.is_none());
+        assert_eq!(t.pending_approval_count, 1);
+        assert_eq!(state.snapshot.pending_approvals[0].approval_id, "new");
     }
 
     #[test]

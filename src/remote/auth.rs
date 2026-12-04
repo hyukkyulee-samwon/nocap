@@ -194,6 +194,10 @@ impl RemoteAuthStore {
         result
     }
 
+    pub fn clear_invites(&self) {
+        self.0.records.lock().unwrap().invites.clear();
+    }
+
     pub fn create_invite(
         &self,
         endpoint: &str,

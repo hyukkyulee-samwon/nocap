@@ -234,6 +234,11 @@ impl MobileStateStore {
                 inner.ui.epoch = Some(epoch);
                 inner.ui.capabilities = capabilities;
                 inner.ui.cook_order = cook_order;
+                inner.ui.selected_thread_id = inner
+                    .ui
+                    .selected_thread_id
+                    .take()
+                    .filter(|id| threads.iter().any(|thread| &thread.thread_id == id));
                 inner.ui.threads = threads;
                 inner.ui.connection = ConnectionStatus::Connected;
                 inner.ui.last_error = None;
@@ -280,7 +285,22 @@ impl MobileStateStore {
                     ApplyOutcome::DuplicateIgnored => return Vec::new(),
                 }
             }
-            WsServerMsg::HistoryExpired { thread_id, .. } => return inner.resync(thread_id),
+            WsServerMsg::HistoryExpired {
+                thread_id,
+                epoch,
+                earliest_seq,
+            } => {
+                // A cold subscribe already has a snapshot on its way. A late reply
+                // to its preceding cursor can also arrive after that snapshot.
+                if inner
+                    .ordered
+                    .get(&thread_id)
+                    .is_some_and(|state| state.epoch() != epoch || state.last_seq() < earliest_seq)
+                {
+                    return inner.resync(thread_id);
+                }
+                inner.awaiting_snapshot.insert(thread_id);
+            }
             WsServerMsg::CommandAck {
                 command_id,
                 ok,
@@ -343,5 +363,49 @@ impl MobileStateStore {
         };
         snapshot.sort_threads();
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{hello, snapshot};
+
+    #[test]
+    fn cold_history_expiry_waits_for_the_promised_snapshot() {
+        let store = MobileStateStore::default();
+        store.select_thread(Some("t".into()));
+        let expired = WsServerMsg::HistoryExpired {
+            thread_id: "t".into(),
+            epoch: "a".into(),
+            earliest_seq: 10,
+        };
+        assert!(store.apply_server_msg(expired.clone()).is_empty());
+        assert!(store.apply_server_msg(expired.clone()).is_empty());
+        let mut fresh = snapshot("t");
+        fresh.seq = 20;
+        fresh.thread.last_seq = 20;
+        store.apply_server_msg(WsServerMsg::Snapshot {
+            snapshot: fresh.clone(),
+        });
+        assert!(store.apply_server_msg(expired).is_empty());
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: fresh });
+        assert_eq!(store.subscriptions_for_reconnect()[0].after_seq, 20);
+    }
+
+    #[test]
+    fn hello_clears_a_missing_selection_even_in_the_same_epoch() {
+        for epoch in ["a", "b"] {
+            let store = MobileStateStore::default();
+            store.apply_server_msg(hello(vec![snapshot("gone").thread]));
+            store.select_thread(Some("gone".into()));
+            let mut next = hello(vec![snapshot("other").thread]);
+            if let WsServerMsg::Hello { epoch: value, .. } = &mut next {
+                *value = epoch.into();
+            }
+            store.apply_server_msg(next);
+            assert!(store.lock().ui.selected_thread_id.is_none());
+            assert!(store.subscriptions_for_reconnect().is_empty());
+        }
     }
 }
