@@ -713,7 +713,20 @@ async fn default_status_and_errors_never_expose_the_issued_secret() {
             .unwrap_err();
         assert!(!error.contains(secret));
     }
+    assert!(
+        gateway
+            .create_pairing(endpoint, false, 60, false, false)
+            .await
+            .is_err()
+    );
+    let unredeemed = gateway.auth.create_invite(endpoint, 60, false, false);
     let status = gateway.stop().await;
+    assert!(
+        gateway
+            .auth
+            .redeem_invite(&unredeemed.code, "fixture")
+            .is_err()
+    );
     assert!(!status.enabled && !status.listening);
     assert_eq!(status.devices.len(), 1);
     let err = gateway

@@ -19,12 +19,23 @@ type Connection = Arc<OnceCell<Result<Arc<Pipe>>>>;
 pub(super) struct CodexSupervisor {
     bin: PathBuf,
     current: Mutex<Connection>,
+    pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self {
             bin,
             current: Mutex::default(),
+            lifecycle: Default::default(),
+        }
+    }
+    pub(super) async fn retire(&self, m: &HarnessManager) {
+        let old = std::mem::take(&mut *lock(&self.current));
+        if let Some(Ok(p)) = old.get() {
+            p.retired.store(true, Ordering::Release);
+            if idle(m, p) {
+                p.close().await;
+            }
         }
     }
     pub(super) async fn connection(&self, m: &HarnessManager) -> Result<Arc<Pipe>> {
@@ -39,7 +50,7 @@ impl CodexSupervisor {
             slot.clone()
         };
         cell.get_or_init(|| async {
-            let mut cmd = Command::new(&self.bin);
+            let mut cmd = cli_command(&self.bin);
             cmd.args(["app-server", "--listen", "stdio://"]);
             let p = Pipe::spawn(cmd, m, None, frame)?;
             let mut handshake = Handshake {
@@ -76,7 +87,10 @@ impl CodexSupervisor {
         loop {
             let page = call(&p, "model/list", params).await?;
             for v in page["data"].as_array().ok_or("invalid model list")? {
-                let id = string(v, "id").ok_or("missing model id")?;
+                let id = string(v, "model")
+                    .filter(|slug| !slug.trim().is_empty())
+                    .or_else(|| string(v, "id"))
+                    .ok_or("missing model id")?;
                 models.push(ModelOption {
                     display_name: string(v, "displayName").unwrap_or_else(|| id.clone()),
                     id,
@@ -171,11 +185,13 @@ pub(super) async fn open(
     call(p, method, v).await
 }
 pub(super) async fn start(
+    manager: &HarnessManager,
     p: &Pipe,
     id: &str,
     prompt: &str,
     cwd: Option<&str>,
     s: &CodexSettings,
+    previous: &CodexSettings,
 ) -> Result<String> {
     let mut v = params(cwd, s);
     v["threadId"] = json!(id);
@@ -186,6 +202,58 @@ pub(super) async fn start(
     if let Some(e) = &s.effort {
         v["effort"] = json!(e);
     }
+    if previous.service_tier.is_some() && s.service_tier.is_none() {
+        v["serviceTier"] = Value::Null;
+    }
+    let reset_sandbox = previous.sandbox_mode.is_some() && s.sandbox_mode.is_none();
+    let reset_policy = previous.approval_policy.is_some() && s.approval_policy.is_none();
+    let reset_model = previous.model.is_some() && s.model.is_none();
+    let reset_effort = previous.effort.is_some() && s.effort.is_none();
+    if reset_sandbox || reset_policy || reset_model || reset_effort {
+        // Codex resolves workspace trust, managed policy and model defaults at
+        // thread start. An ephemeral thread has no inherited turn overrides.
+        let mut params = json!({"ephemeral": true, "cwd": cwd});
+        if let Some(model) = &s.model {
+            params["model"] = json!(model);
+        }
+        let defaults = call(p, "thread/start", params).await?;
+        let temp_id = defaults["thread"]["id"]
+            .as_str()
+            .ok_or("missing ephemeral thread.id")?;
+        if temp_id == id {
+            return Err("expected a new ephemeral thread".into());
+        }
+        call(p, "thread/unsubscribe", json!({"threadId": temp_id})).await?;
+        for (reset, source, target) in [
+            (reset_sandbox, "sandbox", "sandboxPolicy"),
+            (reset_policy, "approvalPolicy", "approvalPolicy"),
+            (reset_model, "model", "model"),
+        ] {
+            if reset {
+                v[target] = defaults
+                    .get(source)
+                    .filter(|value| !value.is_null())
+                    .ok_or_else(|| format!("Codex did not resolve {source}"))?
+                    .clone();
+            }
+        }
+        if reset_effort {
+            let effort = match string(&defaults, "reasoningEffort") {
+                Some(effort) => effort,
+                None => manager
+                    .inner
+                    .codex
+                    .models(manager)
+                    .await?
+                    .into_iter()
+                    .find(|m| defaults["model"] == m.id)
+                    .and_then(|m| m.default_effort)
+                    .ok_or("missing Codex default effort")?,
+            };
+            v["effort"] = json!(effort);
+        }
+    }
+    manager.ensure_visible(id)?;
     string(&call(p, "turn/start", v).await?["turn"], "id").ok_or_else(|| "missing turn.id".into())
 }
 fn text_parts(v: &Value) -> String {
@@ -257,6 +325,12 @@ pub(super) fn restore(m: &HarnessManager, id: &str, turns: &Value) {
         }
     }
 }
+fn idle(m: &HarnessManager, p: &Pipe) -> bool {
+    !m.threads()
+        .values()
+        .any(|t| t.generation == p.generation && t.state.snapshot.thread.active_turn_id.is_some())
+}
+
 fn frame(m: &HarnessManager, p: &Arc<Pipe>, v: Value) {
     match (v.get("id"), v["method"].as_str()) {
         (Some(id), None) => {
@@ -343,6 +417,9 @@ fn notify(m: &HarnessManager, p: &Pipe, method: &str, v: &Value) {
     })();
     if let Some(ev) = payload {
         m.publish_event(id, turn, ev);
+        if method == "turn/completed" && p.retired.load(Ordering::Acquire) && idle(m, p) {
+            p.stop.send_replace(true);
+        }
     }
 }
 fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: &Value) {
@@ -392,6 +469,7 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
                 id: string(q, "id")?,
                 header: string(q, "header")?,
                 question: string(q, "question")?,
+                multi_select: false,
                 is_secret: q["isSecret"].as_bool().unwrap_or(false),
                 options: serde_json::from_value(q["options"].clone()).unwrap_or_default(),
             })

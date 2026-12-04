@@ -295,7 +295,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     let auth = RemoteAuthStore::new();
     let gateway = RemoteGateway::new(auth.clone());
     let bridge: Arc<dyn RemoteBridge> = Arc::new(LiveBridge {
-        harness: manager.clone(),
+        harness: manager.remote_only(),
     });
 
     let status = gateway
@@ -333,7 +333,8 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     assert_eq!(admin_resp.status().as_u16(), 404);
 
     // 3. Single-use pairing exchange
-    let invite = auth.create_invite(&base_http, 120, true, true);
+    assert!(gateway.create_pairing(&base_http, false, 120, true, true).await.is_err());
+    let invite = gateway.create_pairing(&base_http, true, 120, true, true).await.unwrap();
     let pair_resp = http
         .post(format!("{base_http}/api/remote/pair"))
         .json(&json!({ "code": invite.code, "device_name": "Pixel 9 Pro" }))

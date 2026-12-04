@@ -12,6 +12,11 @@ pub async fn handle_harness_ws(
     mut revoke_rx: Option<broadcast::Receiver<String>>,
     device_id: Option<String>,
 ) {
+    let manager = if device_id.is_some() {
+        manager.remote_only()
+    } else {
+        manager
+    };
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsServerMsg>(256);
     let revoked = async {
@@ -27,19 +32,40 @@ pub async fn handle_harness_ws(
         }
     };
     let read = async {
-        let hello = WsServerMsg::Hello {
+        let mut tasks = JoinSet::new();
+        let hello = |capabilities| WsServerMsg::Hello {
             v: PROTOCOL_VERSION,
-            epoch: manager.0.epoch.clone(),
-            capabilities: manager.probe_capabilities().await,
-            cook_order,
+            epoch: manager.inner.epoch.clone(),
+            capabilities,
+            cook_order: cook_order.clone(),
             threads: manager.list_threads(),
         };
-        if tx.send(hello).await.is_err() {
+        // Keep the handshake progressing even while a command waits for the same CLI.
+        let (complete, mut probe) = oneshot::channel();
+        let probe_manager = manager.clone();
+        tasks.spawn(async move {
+            let _ = complete.send(probe_manager.probe_capabilities().await);
+        });
+        let fast = timeout(Duration::from_millis(750), &mut probe).await;
+        let mut probing = fast.is_err();
+        let capabilities = fast
+            .ok()
+            .and_then(|result| result.ok())
+            .or_else(|| manager.cached_capabilities(false))
+            .unwrap_or_default();
+        if tx.send(hello(capabilities)).await.is_err() {
             return;
         }
         let mut subscriptions = HashMap::<String, AbortHandle>::new();
-        let mut tasks = JoinSet::new();
-        while let Some(Ok(frame)) = source.next().await {
+        loop {
+            let frame = tokio::select! {
+                caps = &mut probe, if probing => {
+                    probing = false;
+                    if let Ok(caps) = caps && tx.send(hello(caps)).await.is_err() { break; }
+                    continue;
+                }
+                frame = source.next() => match frame { Some(Ok(frame)) => frame, _ => break },
+            };
             while tasks.try_join_next().is_some() {}
             let data = match frame {
                 Message::Text(data) => data,
@@ -81,7 +107,23 @@ pub async fn handle_harness_ws(
         }
     };
     let write = async {
-        while let Some(msg) = rx.recv().await {
+        while let Some(mut msg) = rx.recv().await {
+            // Recheck queued frames at the socket boundary after a desktop unshare.
+            if manager.remote_only {
+                let id = match &mut msg {
+                    WsServerMsg::Hello { threads, .. } => {
+                        *threads = manager.list_threads();
+                        None
+                    }
+                    WsServerMsg::Snapshot { snapshot } => Some(&snapshot.thread.thread_id),
+                    WsServerMsg::HistoryExpired { thread_id, .. } => Some(&*thread_id),
+                    WsServerMsg::Event { event } => Some(&event.thread_id),
+                    _ => None,
+                };
+                if id.is_some_and(|id| manager.ensure_visible(id).is_err()) {
+                    continue;
+                }
+            }
             let Ok(data) = serde_json::to_string(&msg) else {
                 break;
             };
@@ -150,9 +192,16 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: Subscr
                 }
             }
         }
-        epoch = Some(m.0.epoch.clone());
+        epoch = Some(m.inner.epoch.clone());
         loop {
             match live.recv().await {
+                Ok(ref event)
+                    if m.remote_only
+                        && (m.ensure_visible(&id).is_err()
+                            || matches!(&event.payload, Payload::ThreadUpdated { thread } if !thread.remote_shared)) =>
+                {
+                    return;
+                }
                 Ok(event) if event.seq <= cursor => continue,
                 Ok(event) if event.seq == cursor + 1 => {
                     cursor = event.seq;
