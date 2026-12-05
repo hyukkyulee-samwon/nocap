@@ -21,6 +21,10 @@ pub struct NotificationSessionTarget {
     pub bundle_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deep_link_url: Option<String>,
+    /// Isolated per-account `Claude.app` profile (`--user-data-dir`) that owns this session, so a
+    /// notification click targets that exact window instead of whichever Claude instance macOS picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_profile_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
