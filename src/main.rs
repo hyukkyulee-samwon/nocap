@@ -304,12 +304,7 @@ async fn main() {
                 ) else {
                     continue;
                 };
-                let is_session =
-                    ev.action == "open_sessions" || ev.action == "open_session_chat";
-                if is_session && !cfg.notify_sessions {
-                    continue;
-                }
-                if !is_session && !cfg.notify_alerts {
+                if !telegram_notice_enabled(&ev.action, &ev.title, cfg.notify_sessions, cfg.notify_alerts) {
                     continue;
                 }
                 let html = format!(
@@ -714,6 +709,14 @@ async fn main() {
         })
         .await
         .expect("server error");
+}
+
+fn telegram_notice_enabled(action: &str, title: &str, sessions: bool, alerts: bool) -> bool {
+    if matches!(action, "open_sessions" | "open_session_chat") || harness::is_completion_notice(title) {
+        sessions
+    } else {
+        alerts
+    }
 }
 
 fn allowed_local_origins() -> Vec<HeaderValue> {
@@ -4250,6 +4253,14 @@ async fn delete_telegram(State(state): State<Arc<AppState>>) -> impl IntoRespons
 mod account_switch_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn harness_completion_and_approval_respect_independent_telegram_preferences() {
+        for (sessions, alerts) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(telegram_notice_enabled("open_thread:x", "✅ OpenAI Codex 응답 완료", sessions, alerts), sessions);
+            assert_eq!(telegram_notice_enabled("open_thread:x", "🔐 OpenAI Codex 승인 필요", sessions, alerts), alerts);
+        }
+    }
 
     fn account(id: &str, provider: ProviderKind) -> AccountRecord {
         serde_json::from_value(json!({

@@ -5,7 +5,6 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const MANUAL_MODE_SINCE: (u64, u64, u64) = (2, 1, 336);
 /// Changed lines of one side of an edit that an approval card shows.
 const DIFF_LINES: usize = 400;
-const LAUNCH_ERROR_CHARS: usize = 400;
 
 pub(super) struct ClaudeManager {
     bin: PathBuf,
@@ -238,27 +237,11 @@ fn manual_supported(cli_version: Option<&str>) -> bool {
 }
 /// Why the CLI did not come up, from what it wrote to stderr before it exited.
 fn launch_error(error: String, stderr: Option<String>) -> String {
-    let Some(stderr) = stderr else { return error };
-    if stderr.contains("No conversation found") {
-        return "session_unavailable".into();
+    if stderr.as_deref().is_some_and(|s| s.contains("No conversation found")) {
+        "session_unavailable".into()
+    } else {
+        error
     }
-    // An address or a credential in a CLI message must not travel to a paired device.
-    let secret = |word: &str| {
-        let opaque = word.len() >= 32
-            && word.chars().any(|c| c.is_ascii_digit())
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-.=+".contains(c));
-        word.contains('@') || word.starts_with("sk-") || opaque
-    };
-    let words: Vec<&str> = stderr
-        .split_whitespace()
-        .map(|word| if secret(word) { "[redacted]" } else { word })
-        .collect();
-    let text = words.join(" ");
-    let skip = text.chars().count().saturating_sub(LAUNCH_ERROR_CHARS);
-    let tail: String = text.chars().skip(skip).collect();
-    format!("{error}: {tail}")
 }
 pub(super) async fn control(p: &Pipe, request: Value) -> Result<Value> {
     let id = format!("c{}", p.next.fetch_add(1, Ordering::Relaxed));
@@ -735,7 +718,7 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
         describe_tool(&mut a, name, &input);
         suggestions = session_permissions(&r["permission_suggestions"]);
         // Only offered when the CLI named what it would stop asking about.
-        if !suggestions.is_empty() && !a.options.iter().any(|o| o.id == "accept_session") {
+        if !suggestions.is_empty() {
             let option = ApprovalOption {
                 id: "accept_session".into(),
                 label: "accept session".into(),
@@ -1083,10 +1066,10 @@ mod tests {
         );
         assert_eq!(
             error,
-            "transport_closed: Error: not logged in account [redacted] key [redacted] token [redacted]"
+            "transport_closed"
         );
         let long = launch_error("rpc_timeout".into(), Some("가".repeat(5000)));
-        assert_eq!(long.chars().count(), "rpc_timeout: ".len() + LAUNCH_ERROR_CHARS);
+        assert_eq!(long, "rpc_timeout");
     }
 
     #[tokio::test]
@@ -1237,7 +1220,7 @@ mod tests {
     async fn failed_launch_says_why() {
         for (stderr, expected) in [
             ("No conversation found with session ID: 0b1c", "session_unavailable"),
-            ("Error: not logged in", "transport_closed: Error: not logged in"),
+            ("Error: not logged in", "transport_closed"),
         ] {
             let cli = Cli::new("fixture 1.0", &format!("read -r _\necho '{stderr}' >&2\nexit 1\n"));
             let m = cli.manager();

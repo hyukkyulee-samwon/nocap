@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use chat_protocol::{ApprovalResolution, HarnessThreadSummary, Provider, ProviderSettings};
+use chat_protocol::{ApprovalResolution, ContinueFrom, HarnessThreadSummary, Provider, ProviderSettings};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -250,10 +250,14 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Payload<T> {
 struct Pair {
     code: String,
     device_name: String,
+    #[serde(default)]
+    client_nonce: Option<String>,
 }
 
 async fn pair(State(s): State<GatewayState>, Payload(p): Payload<Pair>) -> Response {
-    match tokio::task::spawn_blocking(move || s.auth.redeem_invite(&p.code, &p.device_name)).await {
+    match tokio::task::spawn_blocking(move || {
+        s.auth.redeem_invite_with_nonce(&p.code, &p.device_name, p.client_nonce.as_deref())
+    }).await {
         Ok(Ok(issued)) => Json(issued).into_response(),
         Ok(Err(AuthError::Unauthorized)) => unauthorized(),
         Ok(Err(AuthError::InvalidDeviceName)) => {
@@ -374,6 +378,9 @@ fn command_failed(reason: &str) -> Response {
         // The request asked for more than the device's scopes cover.
         "permission_denied" => error(StatusCode::FORBIDDEN, "access denied"),
         "approval_scope_required" => error(StatusCode::FORBIDDEN, "approval access required"),
+        "worktree_create_failed" => error(StatusCode::INTERNAL_SERVER_ERROR, "worktree_create_failed"),
+        "not_a_git_repo" => error(StatusCode::BAD_REQUEST, "not_a_git_repo"),
+        "git_repo_has_no_commits" => error(StatusCode::BAD_REQUEST, "git_repo_has_no_commits"),
         _ => error(StatusCode::CONFLICT, "command failed"),
     }
 }
@@ -386,13 +393,17 @@ fn ack(result: Result<(), String>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct Create {
-    provider: Provider,
-    cwd: Option<String>,
-    resume_id: Option<String>,
-    settings: Option<ProviderSettings>,
-    initial_prompt: Option<String>,
-    command_id: String,
+pub struct Create {
+    pub provider: Provider,
+    pub cwd: Option<String>,
+    pub resume_id: Option<String>,
+    #[serde(default)]
+    pub continue_from: Option<ContinueFrom>,
+    #[serde(default)]
+    pub create_worktree: bool,
+    pub settings: Option<ProviderSettings>,
+    pub initial_prompt: Option<String>,
+    pub command_id: String,
 }
 
 async fn create_thread(
@@ -402,15 +413,7 @@ async fn create_thread(
 ) -> Response {
     match s
         .bridge
-        .create_thread(
-            device,
-            p.provider,
-            p.cwd,
-            p.resume_id,
-            p.settings,
-            p.initial_prompt,
-            p.command_id,
-        )
+        .create_thread_from_request(device, p)
         .await
     {
         Ok(thread) if thread.remote_shared => Json(thread).into_response(),

@@ -76,12 +76,11 @@ fn login_required(stderr: &str) -> bool {
 }
 
 /// A stable code for the one startup failure the user can fix, so clients can
-/// localize it. Anything else keeps what the CLI printed.
+/// localize it without exposing CLI diagnostics.
 fn startup_error(stderr: Option<String>) -> String {
     match stderr {
         Some(tail) if login_required(&tail) => "agy_login_required".into(),
-        Some(tail) => format!("agy exited during startup: {tail}"),
-        None => "agy exited during startup".into(),
+        _ => "transport_closed".into(),
     }
 }
 
@@ -528,17 +527,17 @@ mod tests {
         ] {
             assert_eq!(startup_error(Some(stderr.into())), "agy_login_required");
         }
-        // Other failures keep what the CLI printed. A path is not a login prompt.
+        // A path is not a login prompt and must not leave the host.
         for stderr in [
             "unknown flag: --effort",
             "chdir /Users/loginov/blogin: no such file or directory",
         ] {
             assert_eq!(
                 startup_error(Some(stderr.into())),
-                format!("agy exited during startup: {stderr}")
+                "transport_closed"
             );
         }
-        assert_eq!(startup_error(None), "agy exited during startup");
+        assert_eq!(startup_error(None), "transport_closed");
     }
 
     #[test]

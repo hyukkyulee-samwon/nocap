@@ -279,6 +279,7 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: Subscr
             ReplayResult::NotFound => break,
             ReplayResult::Events(events) if epoch.is_some() || cursor > 0 => {
                 for event in events {
+                    epoch = Some(event.epoch.clone());
                     cursor = event.seq;
                     if tx.send(WsServerMsg::Event { event }).await.is_err() {
                         return;
@@ -304,13 +305,13 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: Subscr
                 let Some(snapshot) = m.get_snapshot(&id) else {
                     break;
                 };
+                epoch = Some(snapshot.epoch.clone());
                 cursor = snapshot.seq;
                 if tx.send(WsServerMsg::Snapshot { snapshot }).await.is_err() {
                     return;
                 }
             }
         }
-        epoch = Some(m.inner.epoch.clone());
         loop {
             match live.recv().await {
                 Ok(ref event)
@@ -322,6 +323,7 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: Subscr
                 }
                 Ok(event) if event.seq <= cursor => continue,
                 Ok(event) if event.seq == cursor + 1 => {
+                    epoch = Some(event.epoch.clone());
                     cursor = event.seq;
                     if tx.send(WsServerMsg::Event { event }).await.is_err() {
                         return;
@@ -444,7 +446,7 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             .await
             .map(|()| (None, None)),
         WsClientMsg::CloseThread { thread_id, .. } => m
-            .close_thread(&thread_id)
+            .close_command(&thread_id, &command_id)
             .await
             .map(|()| (tid.clone(), None)),
         _ => Err("invalid_command".into()),
