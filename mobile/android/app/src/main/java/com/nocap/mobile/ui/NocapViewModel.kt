@@ -1,6 +1,8 @@
 package com.nocap.mobile.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
 import androidx.annotation.StringRes
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,27 +78,80 @@ internal fun List<HarnessThreadSummary>.liveThreadFor(provider: Provider, sessio
 
 internal val RemoteRecentSession.rowKey get() = "$provider:$id"
 
-/** Pure bookkeeping of the inbox's "just finished" marks. */
+internal data class ThreadLink(val threadId: String, val approvalId: String? = null) {
+    /** A cached snapshot can predate both the thread index and the notification. */
+    fun readySnapshot(state: MobileUiState): ThreadSnapshot? {
+        if (state.selectedThreadId != threadId) return null
+        val head = state.threads.find { it.threadId == threadId } ?: return null
+        val snapshot = state.activeSnapshot ?: return null
+        if (snapshot.thread.threadId != threadId || snapshot.epoch != head.epoch || snapshot.seq < head.lastSeq) return null
+        if (approvalId != null && snapshot.pendingApprovals.none { it.approvalId == approvalId }) return null
+        if (head.pendingApprovalCount > 0uL && snapshot.pendingApprovals.isEmpty()) return null
+        return snapshot
+    }
+
+    companion object {
+        fun parse(threadExtra: String?, approvalExtra: String?, viewUri: String?): ThreadLink? {
+            val id = threadExtra?.takeIf(String::isNotBlank) ?: viewUri?.let { raw ->
+                val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return null
+                if (uri.scheme != "nocap" || uri.rawAuthority != "thread" ||
+                    !uri.rawPath.matches(Regex("/[^/]+"))) return null
+                uri.path.removePrefix("/").takeIf(String::isNotBlank)
+            } ?: return null
+            return ThreadLink(id, approvalExtra?.takeIf(String::isNotBlank))
+        }
+    }
+}
+
+/** Only the command whose originating screen is still current may navigate on acknowledgement. */
+internal class CreateNavigation {
+    var commandId: String? = null
+
+    fun consume(ack: CommandAckState): Boolean {
+        if (commandId != ack.commandId) return false
+        commandId = null
+        return true
+    }
+}
+
 internal object UnreadRules {
-    /**
-     * [current] after the Mac's thread list went from [previous] to [next]: a thread
-     * that was running and is now idle is marked, unless it is the chat on screen
-     * ([openThreadId]). Marks of threads that no longer exist are dropped.
-     */
+    fun preferencesName(endpoint: String, deviceId: String) =
+        "completed_" + UUID.nameUUIDFromBytes("$endpoint\u0000$deviceId".toByteArray())
+
+
+    private fun key(thread: HarnessThreadSummary) = "${thread.epoch.length}:${thread.epoch}${thread.threadId}"
+
     fun advance(
         current: Set<String>, previous: List<HarnessThreadSummary>, next: List<HarnessThreadSummary>, openThreadId: String?,
+        lastSeenCompletedSeq: (String) -> ULong? = { null }, rememberSeen: (String, ULong) -> Unit = { _, _ -> },
     ): Set<String> {
         val before = previous.associateBy { it.threadId }
-        val finished = next.filter { it.status == "idle" && it.threadId != openThreadId && before[it.threadId]?.status == "running" }
-            .map { it.threadId }
-        val alive = next.mapTo(HashSet()) { it.threadId }
-        val kept = current.filterTo(LinkedHashSet()) { it in alive && it != openThreadId }
-        kept += finished
-        return if (kept == current) current else kept
+        val unread = next.mapNotNullTo(LinkedHashSet()) { thread ->
+            val id = thread.threadId
+            val key = key(thread)
+            val completed = thread.lastCompletedSeq
+            val seen = lastSeenCompletedSeq(key)
+            val prior = before[id]?.takeIf { it.epoch == thread.epoch }
+            // Establish a baseline on first pairing, including zero before a thread's first turn.
+            val baseline = seen ?: prior?.let { it.lastCompletedSeq ?: 0uL } ?: completed ?: 0uL
+            val readThrough = if (id == openThreadId) maxOf(baseline, completed ?: 0uL) else baseline
+            if (seen != readThrough) rememberSeen(key, readThrough)
+            val finished = if (completed != null) completed > readThrough else
+                (id in current && prior != null) || (prior?.status == "running" && thread.status == "idle")
+            id.takeIf { finished && id != openThreadId }
+        }
+        return if (unread == current) current else unread
     }
 }
 
 class NocapViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
+    private val createNavigation = CreateNavigation()
+    private var readPositions: SharedPreferences? = null
+    private var foreground = false
+    internal var review by mutableStateOf(saved.get<String>(KEY_REVIEW)?.let { ThreadLink(it, saved[KEY_REVIEW_APPROVAL]) })
+        private set
+    internal var linkVersion by mutableStateOf(0)
+        private set
     private val vault = KeystoreVault(application)
     // The pairing in use, kept so a reconnect or a transcript fetch does not depend on the Keystore answering again.
     private var device: PairingRecord? = null
@@ -164,10 +219,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
                 if (next.lastError != previous.lastError || ack != previous.lastCommandAck) dismissedProblem = null
-                if (connected && previous.epoch == next.epoch) trackUnread(previous, next)
+                if (connected) trackUnread(previous, next)
+                if (next.connection.status == "auth_revoked") {
+                    cancelNavigation()
+                    closeSessionPreview()
+                    markHome(true)
+                }
                 if (ack != null && ack != previous.lastCommandAck) {
                     val message = acknowledge(ack)
-                    if (message is WsClientMsg.CreateThread && connected && previous.epoch == next.epoch) {
+                    if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && previous.epoch == next.epoch) {
                         if (ack.ok && ack.threadId != null) {
                             selectThread(ack.threadId)
                             continue
@@ -187,6 +247,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (previous.connection.status != "connected" || previous.epoch != next.epoch)
+                if (followThreadLink(next)) continue
                 if (hello && !home && session.value.previewSource == null &&
                     next.threads.none { it.threadId == next.selectedThreadId }) {
                     val wanted = saved.get<String>(KEY_SELECTED)
@@ -225,6 +286,51 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     /** Opens the pairing screen over the current pairing, which stays in place until a new QR is accepted. */
     fun openPairing() = sessionState.update { it.copy(openPairing = true) }
+
+    internal fun openThreadLink(link: ThreadLink) {
+        cancelNavigation()
+        linkVersion++
+        saved[KEY_LINK] = link.threadId
+        saved[KEY_LINK_APPROVAL] = link.approvalId
+        if (session.value.paired) closeInvite()
+        followThreadLink(state.value)
+    }
+
+    private fun followThreadLink(next: MobileUiState): Boolean {
+        val id = saved.get<String>(KEY_LINK) ?: return false
+        if (next.connection.status != "connected") return false
+        if (next.threads.none { it.threadId == id }) return false
+        if (home || session.value.previewSource != null || next.selectedThreadId != id) displayThread(id)
+        val link = ThreadLink(id, saved[KEY_LINK_APPROVAL])
+        val snapshot = link.readySnapshot(next) ?: return true
+        if (snapshot.pendingApprovals.isNotEmpty()) setReview(link)
+        clearThreadLink()
+        return true
+    }
+
+    private fun clearThreadLink() {
+        saved.remove<String>(KEY_LINK)
+        saved.remove<String>(KEY_LINK_APPROVAL)
+    }
+
+    private fun setReview(link: ThreadLink?) {
+        review = link
+        saved[KEY_REVIEW] = link?.threadId
+        saved[KEY_REVIEW_APPROVAL] = link?.approvalId
+    }
+
+    internal fun reviewThread(id: String) {
+        selectThread(id)
+        setReview(ThreadLink(id))
+    }
+
+    internal fun leaveCreate() { createNavigation.commandId = null }
+
+    private fun cancelNavigation() {
+        leaveCreate()
+        clearThreadLink()
+        closeApproval()
+    }
 
     fun openInvite(link: String) {
         val invite = try {
@@ -288,6 +394,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         check(handle != 0L)
         NativeCore.nativeConnect(handle, device.endpoint, device.bearerToken)
         this.device = device
+        readPositions = getApplication<Application>().getSharedPreferences(
+            UnreadRules.preferencesName(device.endpoint, device.deviceId), Context.MODE_PRIVATE,
+        )
         sessionState.update { it.copy(paired = true, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals) }
     }
 
@@ -299,6 +408,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         activeOwner = null
         commands.clear()
         submittedApproval = null
+        readPositions = null
+        cancelNavigation()
         device = null
         resumeTarget = null
         closeSessionPreview()
@@ -395,9 +506,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     /** Opens a live chat. This is the user's (or a new chat's) choice, so it also leaves the inbox and any preview, and reads the chat. */
     fun selectThread(threadId: String) {
+        cancelNavigation()
+        displayThread(threadId)
+    }
+
+    private fun displayThread(threadId: String) {
         if (threadId.isNotEmpty()) {
             markHome(false)
-            sessionState.update { if (threadId in it.unreadDoneIds) it.copy(unreadDoneIds = it.unreadDoneIds - threadId) else it }
+            trackUnread(state.value, state.value, threadId)
         }
         closeSessionPreview()
         NativeCore.nativeSelectThread(handle, threadId)
@@ -405,6 +521,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     /** Returns to the inbox, and keeps it across reconnects until a chat is opened. */
     fun showHome() {
+        cancelNavigation()
         markHome(true)
         closeSessionPreview()
         NativeCore.nativeSelectThread(handle, "")
@@ -421,12 +538,22 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         saved.remove<String>(KEY_SELECTED)
     }
 
-    private fun trackUnread(previous: MobileUiState, next: MobileUiState) {
-        val open = next.selectedThreadId?.takeIf { !home && session.value.previewSource == null }
-        sessionState.update {
-            val marks = UnreadRules.advance(it.unreadDoneIds, previous.threads, next.threads, open)
-            if (marks === it.unreadDoneIds) it else it.copy(unreadDoneIds = marks)
-        }
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        if (visible && state.value.connection.status == "connected") trackUnread(state.value, state.value)
+    }
+
+    private fun trackUnread(previous: MobileUiState, next: MobileUiState, open: String? =
+        next.selectedThreadId?.takeIf { foreground && !home && session.value.previewSource == null }) {
+        val positions = readPositions ?: return
+        var edits: SharedPreferences.Editor? = null
+        val marks = UnreadRules.advance(session.value.unreadDoneIds, previous.threads, next.threads, open,
+            lastSeenCompletedSeq = { positions.getString(it, null)?.toULongOrNull() },
+            rememberSeen = { key, seq ->
+                edits = (edits ?: positions.edit()).putString(key, seq.toString())
+            })
+        edits?.apply()
+        sessionState.update { if (it.unreadDoneIds == marks) it else it.copy(unreadDoneIds = marks) }
     }
 
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
@@ -478,6 +605,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         dismissedProblem = null
         commands[owner] = TrackedCommand(id, message)
         activeOwner = owner
+        if (owner == CREATE) createNavigation.commandId = id
         ackTimeout = viewModelScope.launch {
             delay(60_000)
             if (commands[owner]?.id == id && activeOwner == owner) markUnconfirmed()
@@ -488,13 +616,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** [createWorktree] asks the Mac to cut a Git worktree of [cwd] and run the chat there; it needs a folder. */
     fun createThread(
         provider: Provider, cwd: String?, settings: ProviderSettings, initialPrompt: String?, createWorktree: Boolean = false,
-    ): Boolean {
+    ): String? {
+        if (commandPending) return null
         val sent = submit(CREATE) {
             WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree && !cwd.isNullOrBlank(),
                 settings = settings, initialPrompt = initialPrompt)
         }
         if (sent) resumeTarget = null
-        return sent
+        return commands.getValue(CREATE).id
     }
 
     /**
@@ -527,6 +656,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      */
     fun openSessionPreview(recent: RemoteRecentSession) {
         val provider = recent.providerKind ?: return
+        cancelNavigation()
         val paired = device
         previewJob?.cancel()
         sessionState.update { it.copy(previewSource = recent, previewTranscript = null, previewError = null, homeVisible = false) }
@@ -595,6 +725,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     internal fun resolveApproval(request: ApprovalRequest, decision: String, answers: Map<String, List<String>>?) {
         if (commandPending) return
+        val snapshot = state.value.activeSnapshot ?: return
+        if (snapshot.thread.threadId != request.threadId || snapshot.pendingApprovals.none {
+                it.approvalId == request.approvalId && it.revision == request.revision
+            }) return
+        if (submittedApproval?.approvalId == request.approvalId && commands["approval"]?.ack?.ok == true) return
         submittedApproval = request
         submit("approval") {
             WsClientMsg.ResolveApproval(it, request.approvalId, ApprovalResolution(decision, answers, revision = request.revision))
@@ -602,6 +737,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     internal fun closeApproval() {
+        setReview(null)
+        if (activeOwner == "approval") return
         submittedApproval = null
         commands["approval"]?.takeUnless { it.uncertain }?.let { consumeCommand("approval", it.id) }
     }
@@ -617,6 +754,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private companion object {
         const val CREATE = "create"
         const val CLOSE = "close"
+        const val KEY_LINK = "link_thread"
+        const val KEY_LINK_APPROVAL = "link_approval"
+        const val KEY_REVIEW = "review_thread"
+        const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
         const val KEY_HOME = "home"
     }

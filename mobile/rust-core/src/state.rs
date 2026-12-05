@@ -187,6 +187,14 @@ enum Timestamp<'a> {
     Utc(i64, &'a str),
 }
 
+impl<'a> Timestamp<'a> {
+    fn of(raw: &'a str) -> Self {
+        timestamp_key(raw).map_or(Self::Raw(raw), |(seconds, fraction)| {
+            Self::Utc(seconds, fraction)
+        })
+    }
+}
+
 impl MobileUiState {
     fn sort_threads(&mut self) {
         fn key(t: &HarnessThreadSummary) -> (u8, Reverse<Timestamp<'_>>, &str) {
@@ -195,10 +203,7 @@ impl MobileUiState {
                 ThreadRunStatus::Running | ThreadRunStatus::Stopping => 1,
                 _ => 2,
             };
-            let time = timestamp_key(&t.updated_at)
-                .map_or(Timestamp::Raw(&t.updated_at), |(seconds, fraction)| {
-                    Timestamp::Utc(seconds, fraction)
-                });
+            let time = Timestamp::of(&t.updated_at);
             (rank, Reverse(time), &t.thread_id)
         }
         self.threads.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
@@ -208,23 +213,33 @@ impl MobileUiState {
     }
 
     // The folders of the listed chats, most recent first, for a gateway that sends no
-    // workspace list of its own. Expects `threads` to be sorted already.
+    // workspace list of its own.
     fn derive_recent_cwds(&mut self) {
-        let open = self
-            .threads
-            .iter()
-            .map(|t| (t.cwd.as_deref(), None, t.provider.as_str().to_owned()));
-        let recent = self
-            .recent_sessions
-            .iter()
-            .map(|s| (s.cwd.as_deref(), s.project.as_deref(), s.provider.clone()));
+        let open = self.threads.iter().map(|t| {
+            (
+                Timestamp::of(&t.updated_at),
+                t.cwd.as_deref(),
+                None,
+                t.provider.as_str(),
+            )
+        });
+        let recent = self.recent_sessions.iter().map(|s| {
+            (
+                Timestamp::of(s.updated_at.as_deref().unwrap_or_default()),
+                s.cwd.as_deref(),
+                s.project.as_deref(),
+                s.provider.as_str(),
+            )
+        });
+        let mut candidates: Vec<_> = open.chain(recent).collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
         let mut seen = HashSet::new();
         let mut workspaces = Vec::new();
-        for (path, project, provider) in open.chain(recent) {
+        for (_, path, project, provider) in candidates {
             let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
                 continue;
             };
-            if !seen.insert((path, provider.clone())) {
+            if !seen.insert((path, provider)) {
                 continue;
             }
             let folder = path.trim_end_matches('/').rsplit('/').next();
@@ -232,7 +247,7 @@ impl MobileUiState {
             workspaces.push(RecentWorkspace {
                 path: path.to_owned(),
                 project,
-                provider,
+                provider: provider.to_owned(),
             });
         }
         self.recent_cwds = workspaces;
@@ -336,6 +351,19 @@ impl MobileStateStore {
 
     pub fn set_connection(&self, status: ConnectionStatus) {
         let mut inner = self.lock();
+        if status == ConnectionStatus::AuthRevoked && inner.ui.connection != status {
+            let endpoint = inner.ui.endpoint.take();
+            let version = inner.ui.version + 1;
+            *inner = Inner::default();
+            inner.ui = MobileUiState {
+                endpoint,
+                version,
+                connection: status,
+                last_error: Some("Device authorization revoked".into()),
+                ..Default::default()
+            };
+            return;
+        }
         let ui = &mut inner.ui;
         let clear_permissions = status != ConnectionStatus::Connected
             && (ui.allow_write.is_some() || ui.allow_approvals.is_some());
@@ -347,9 +375,6 @@ impl MobileStateStore {
         if status_changed {
             match &status {
                 ConnectionStatus::Error { message } => ui.last_error = Some(message.clone()),
-                ConnectionStatus::AuthRevoked => {
-                    ui.last_error = Some("Device authorization revoked".into())
-                }
                 ConnectionStatus::UpdateRequired => ui.last_error = Some(UPDATE_REQUIRED.into()),
                 // The status itself drives the re-pairing prompt, so no banner competes with it.
                 ConnectionStatus::Connected | ConnectionStatus::RepairRequired { .. } => {
@@ -929,7 +954,7 @@ mod tests {
         assert_eq!(ui["recent_cwds"], json!([]));
 
         // An older gateway sends no workspace list, so one is derived from the chats it
-        // does list: open threads first, one entry per folder and provider.
+        // does list: newest first, one entry per folder and provider.
         let mut open = summary("open", "idle", "2026-12-05T03:00:00Z");
         open.cwd = Some("/Users/me/nocap/".into());
         let polled: RemoteBootstrap = serde_json::from_value(json!({
@@ -991,6 +1016,62 @@ mod tests {
         let nulled: RemoteBootstrap =
             serde_json::from_value(json!({"recent_sessions": null, "recent_cwds": null})).unwrap();
         assert!(nulled.recent_sessions.is_empty() && nulled.recent_cwds.is_empty());
+    }
+
+    #[test]
+    fn revocation_discards_all_conversations_and_replay_cursors() {
+        let store = MobileStateStore::default();
+        store.apply_bootstrap(serde_json::from_value(json!({
+            "threads": [snapshot("one").thread, snapshot("two").thread],
+            "recent_sessions": [{"id":"archive","provider":"codex","title":"Old","resume_id":"r"}],
+            "recent_cwds": [{"path":"/private-project"}]
+        })).unwrap());
+        for id in ["one", "two"] {
+            store.apply_server_msg(WsServerMsg::Snapshot {
+                snapshot: snapshot(id),
+            });
+        }
+        store.select_thread(Some("two".into()));
+        assert!(view(&store)["active_snapshot"].is_object());
+        store.set_connection(ConnectionStatus::AuthRevoked);
+        let ui = view(&store);
+        assert_eq!(ui["connection"]["status"], "auth_revoked");
+        for list in ["threads", "recent_sessions", "recent_cwds"] {
+            assert_eq!(ui[list], json!([]));
+        }
+        assert!(ui["selected_thread_id"].is_null() && ui["active_snapshot"].is_null());
+        assert!(store.subscriptions_for_reconnect().is_empty());
+        let inner = store.lock();
+        assert!(
+            inner.ordered.is_empty()
+                && inner.discovered.is_empty()
+                && inner.awaiting_snapshot.is_empty()
+        );
+    }
+
+    #[test]
+    fn fallback_folders_compare_live_and_archived_timestamps_before_deduplication() {
+        let store = MobileStateStore::default();
+        let mut old = summary("urgent", "needs_approval", "2026-12-01T00:00:00Z");
+        old.cwd = Some("/shared".into());
+        let mut idle = summary("idle", "idle", "2026-12-04T01:00:00Z");
+        idle.cwd = Some("/idle".into());
+        store.apply_bootstrap(serde_json::from_value(json!({
+            "threads": [old, idle],
+            "recent_sessions": [
+                {"id":"older","provider":"codex","title":"","resume_id":"a","cwd":"/shared","project":"Older",
+                 "updated_at":"2026-12-04T09:30:00+09:00"},
+                {"id":"latest","provider":"codex","title":"","resume_id":"b","cwd":"/shared","project":"Latest",
+                 "updated_at":"2026-12-04T02:00:00Z"}
+            ]
+        })).unwrap());
+        assert_eq!(
+            view(&store)["recent_cwds"],
+            json!([
+                {"path":"/shared","provider":"codex","project":"Latest"},
+                {"path":"/idle","provider":"codex","project":"idle"}
+            ])
+        );
     }
 
     #[test]
