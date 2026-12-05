@@ -6,6 +6,7 @@ pub enum DisconnectReason {
     ServerClose,
     AuthRevoked,
     TlsError,
+    UpdateRequired,
     ManualDisconnect,
 }
 
