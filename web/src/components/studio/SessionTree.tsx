@@ -1,5 +1,5 @@
-import { useMemo, useState, type MouseEvent } from 'react';
-import { Archive, ArrowUpRight, ChevronRight, Columns2, Folder, FolderGit2, FolderOpen, Plus } from 'lucide-react';
+import { useEffect, useMemo, useState, type MouseEvent } from 'react';
+import { Archive, ArrowUpRight, ChevronRight, Columns2, Folder, FolderGit2, FolderOpen, Plus, Trash2 } from 'lucide-react';
 import type { HarnessThreadSummary, ProviderKind, SessionSummary } from '../../types';
 import { ProviderMark, providerStyle } from './ProviderControlsBar';
 import { formatRelativeTime, StatusDot, useStoredState } from './sessionChrome';
@@ -35,6 +35,7 @@ export interface ChatRow {
 }
 
 export interface ProjectNode {
+  pathHint?: string;
   id: string;
   name: string;
   /** A real directory to start a new chat in, when the project has one. */
@@ -90,7 +91,7 @@ export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessTh
     const own = Date.parse(session.updated_at) || 0;
     const threadTime = thread ? Date.parse(thread.updated_at) || 0 : 0;
     const resolvedProject = projectName(session.project) || (isScratch(session.cwd) ? '' : projectName(baseName(session.cwd)));
-    if (session.cwd && resolvedProject) {
+    if (session.cwd && resolvedProject && resolvedProject !== projectName(baseName(session.cwd))) {
       const normCwd = session.cwd.normalize('NFC').replace(/\/+$/, '');
       if (normCwd) cwdProjectByProvider.set(`${session.provider}:${normCwd}`, resolvedProject);
     }
@@ -99,8 +100,8 @@ export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessTh
       updatedAt: thread && threadTime > own ? thread.updated_at : session.updated_at, time: Math.max(own, threadTime),
       title: stripMarkdownPreview(session.title),
       project: resolvedProject,
-      cwd: session.cwd,
-      state: live && live.state !== 'live' ? live.state : session.status === 'active' ? 'running' : live ? 'live' : 'idle',
+      cwd: session.cwd ?? thread?.cwd ?? null,
+      state: live?.state ?? (session.status === 'active' ? 'running' : 'idle'),
       approvals: live?.approvals ?? 0,
     };
   });
@@ -143,8 +144,10 @@ const statusRank: Record<AgentStatus, number> = { needs_you: 0, working: 1, done
  */
 export function classifyRowStatus(row: ChatRow, unreadDoneIds?: Set<string>): AgentStatus {
   if (row.state === 'approval') return 'needs_you';
-  if (row.state === 'running' || row.state === 'streaming') return 'working';
-  if (unreadDoneIds && (unreadDoneIds.has(row.key) || (!!row.thread && unreadDoneIds.has(row.thread.thread_id)))) return 'done';
+  if (row.state === 'streaming') return 'working';
+  const id = row.thread?.thread_id;
+  if (unreadDoneIds?.has(row.key) || (id && (unreadDoneIds?.has(id) || unreadDoneIds?.has('live:' + id)))) return 'done';
+  if (row.state === 'running') return 'working';
   return 'idle';
 }
 
@@ -169,11 +172,12 @@ export function worktreeBadge(cwd?: string | null): string | null {
   return worktree ? '🌿 ' + worktree.slug : null;
 }
 
-/** The name the General bucket goes by in `ProjectWorkspaceGroup.name`. */
-export const GENERAL_PROJECT = '기타';
+/** Default label for conversations with no workspace directory. */
+export const GENERAL_PROJECT = '워크스페이스 없음';
 const GENERAL_KEY = 'project:';
 
 export interface ProjectWorkspaceGroup {
+  pathHint?: string;
   key: string;
   name: string;
   /** A real directory to start a new chat in, when the project has one. */
@@ -188,37 +192,64 @@ export interface ProjectWorkspaceGroup {
   rows: ChatRow[];
 }
 
-const trimSlashes = (path: string) => path.normalize('NFC').replace(/\/+$/, '');
+function repoRoot(cwd: string | null) {
+  if (!cwd) return null;
+  const root = detectWorktree(cwd)?.repoRoot ?? cwd;
+  return root.normalize('NFC').replace(/\/+$/, '') || '/';
+}
 
-/**
- * Every provider's chats under the project they share, most urgent project
- * first and then the most recently active. A chat in a worktree files under
- * the repository it was cut from. `rows` arrive newest first.
- */
-export function buildProjectGroups(rows: ChatRow[], unreadDoneIds?: Set<string>): ProjectWorkspaceGroup[] {
-  // A repository may carry a renamed project label; its worktrees inherit it.
-  const nameByRoot = new Map<string, string>();
+type ProjectLabel = { name: string; pathHint?: string };
+
+function projectLabels(rows: ChatRow[]) {
+  const labels = new Map<string | null, ProjectLabel>();
+  const aliasPriority = new Map<string, number>();
   for (const row of rows) {
-    if (!row.cwd || !row.project || isScratch(row.cwd) || detectWorktree(row.cwd)) continue;
-    const root = trimSlashes(row.cwd);
-    if (!nameByRoot.has(root)) nameByRoot.set(root, row.project);
+    const root = repoRoot(row.cwd);
+    if (!labels.has(root)) {
+      const fallback = isScratch(root) ? 'Scratch' : baseName(root);
+      labels.set(root, { name: root ? fallback || root : GENERAL_PROJECT });
+    }
+    if (!root) continue;
+    const name = projectName(row.project);
+    if (!name || name === baseName(root) || name === projectName(baseName(row.cwd))) continue;
+    // Prefer a repository's own alias, then the newest alias from one of its worktrees.
+    const priority = detectWorktree(row.cwd) ? 1 : 2;
+    if (priority > (aliasPriority.get(root) ?? 0)) {
+      labels.set(root, { name });
+      aliasPriority.set(root, priority);
+    }
   }
+  const counts = new Map<string, number>();
+  const suffixCounts = new Map<string, number>();
+  const suffix = (root: string) => root.split('/').slice(-2).join('/');
+  for (const [root, { name }] of labels) {
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+    if (root) suffixCounts.set(suffix(root), (suffixCounts.get(suffix(root)) ?? 0) + 1);
+  }
+  for (const [root, label] of labels) {
+    if (root && counts.get(label.name)! > 1) {
+      const short = suffix(root);
+      label.pathHint = suffixCounts.get(short) === 1 ? short : root;
+    }
+  }
+  return labels;
+}
+
+/** Group newest-first rows by repository. Labels may come from rows outside the current provider filter. */
+export function buildProjectGroups(rows: ChatRow[], unreadDoneIds?: Set<string>, labels = projectLabels(rows)): ProjectWorkspaceGroup[] {
   const groups = new Map<string, ProjectWorkspaceGroup & { latest: number }>();
   for (const row of rows) {
-    const worktree = detectWorktree(row.cwd);
-    const root = worktree ? trimSlashes(worktree.repoRoot) : null;
-    const name = root ? nameByRoot.get(root) ?? (projectName(baseName(root)) || row.project) : row.project;
-    const key = GENERAL_KEY + name;
+    const root = repoRoot(row.cwd);
+    const key = GENERAL_KEY + (root ?? '');
     let group = groups.get(key);
     if (!group) {
-      group = { key, name: name || GENERAL_PROJECT, cwd: null, status: 'idle', activeCount: 0, needsYouCount: 0,
+      group = { key, ...labels.get(root)!, cwd: isScratch(root) ? null : root, status: 'idle', activeCount: 0, needsYouCount: 0,
         providers: [], rows: [], latest: row.time };
       groups.set(key, group);
     }
     const status = classifyRowStatus(row, unreadDoneIds);
     group.rows.push(row);
     group.latest = Math.max(group.latest, row.time);
-    group.cwd ??= root ?? (row.cwd && !isScratch(row.cwd) ? row.cwd : null);
     if (statusRank[status] < statusRank[group.status]) group.status = status;
     if (status === 'needs_you') group.needsYouCount++;
     if (status === 'needs_you' || status === 'working') group.activeCount++;
@@ -269,25 +300,26 @@ export function splitArchive(group: ProjectWorkspaceGroup, unreadDoneIds?: Set<s
 const OPEN_BY_DEFAULT = 3;
 
 export function buildTree(rows: ChatRow[], order: ProviderKind[], isSelected: (row: ChatRow) => boolean): ProviderNode[] {
+  const labels = projectLabels(rows);
   return order.map(provider => {
-    const byName = new Map<string, ProjectNode>();
+    const byRoot = new Map<string, ProjectNode>();
     for (const row of rows) {
       if (row.provider !== provider) continue;
-      let node = byName.get(row.project);
+      const root = repoRoot(row.cwd);
+      let node = byRoot.get(root ?? '');
       if (!node) {
-        node = { id: provider + '/' + row.project, name: row.project, cwd: null, rows: [], latest: row.time,
+        node = { id: provider + '/' + (root ?? ''), ...labels.get(root)!, cwd: isScratch(root) ? null : root, rows: [], latest: row.time,
           active: false, approvals: 0, selected: false, defaultOpen: false };
-        byName.set(row.project, node);
+        byRoot.set(root ?? '', node);
       }
       node.rows.push(row);
-      node.cwd ??= row.cwd && !isScratch(row.cwd) ? row.cwd : null;
       node.active ||= isBusy(row.state);
       node.approvals += row.approvals;
       node.selected ||= isSelected(row);
     }
     // Busy projects lead; General trails the named ones; otherwise newest first.
-    const projects = Array.from(byName.values()).sort((a, b) =>
-      Number(b.active) - Number(a.active) || Number(!a.name) - Number(!b.name) || b.latest - a.latest);
+    const projects = Array.from(byRoot.values()).sort((a, b) =>
+      Number(b.active) - Number(a.active) || Number(!a.cwd) - Number(!b.cwd) || b.latest - a.latest);
     projects.forEach((node, rank) => { node.defaultOpen = rank < OPEN_BY_DEFAULT || node.active || node.selected; });
     return {
       provider, projects,
@@ -369,6 +401,13 @@ export type TreeCollapse = ReturnType<typeof useTreeCollapse>;
 export const isProjectOpen = (node: ProjectNode, collapse: TreeCollapse, searching: boolean) =>
   searching || !(collapse.projects[node.id] ?? !node.defaultOpen);
 
+// Collapsing a search result or the selected chat is local to that search/selection.
+function useAutoExpansion(searching: boolean, selectedKey?: string) {
+  const [folded, setFolded] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => setFolded(prev => prev.size ? new Set() : prev), [searching, selectedKey]);
+  return { folded, toggle: (id: string) => setFolded(toggleIn(id)) };
+}
+
 // ── Rows ───────────────────────────────────────────────────────────────────
 
 export function ClaudeProfilePill({ session, privacy, ko, variant = 'header' }: {
@@ -440,15 +479,18 @@ export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: Ro
   onNewChat: (provider: ProviderKind, cwd?: string | null) => void;
 }) {
   const { ko, privacy, isSelected } = row;
+  const selectedProject = tree.find(node => node.selected)?.projects.find(project => project.selected);
+  const auto = useAutoExpansion(searching, selectedProject?.rows.find(isSelected)?.key);
   return <div className="space-y-1.5">
     {tree.map(node => {
       if (searching && !node.count) return null;
       const name = providerStyle[node.provider].short;
-      const open = searching || !collapse.providers.includes(node.provider);
+      const revealProvider = searching || node.selected;
+      const open = revealProvider ? !auto.folded.has(node.provider) : !collapse.providers.includes(node.provider);
       const fresh = ko ? `${name} 새 대화` : `New ${name} chat`;
       return <section key={node.provider} aria-label={name}>
         <div className="group/prov sticky top-0 z-10 flex items-center rounded-lg bg-[var(--bg)] transition-colors hover:bg-[var(--surface-hover)]">
-          <button type="button" aria-expanded={open} onClick={() => collapse.toggleProvider(node.provider)}
+          <button type="button" aria-expanded={open} onClick={() => revealProvider ? auto.toggle(node.provider) : collapse.toggleProvider(node.provider)}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pl-1 pr-1.5 text-left">
             <ChevronRight size={13} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform ' + (open ? 'rotate-90' : '')}/>
             <ProviderMark provider={node.provider} size={15} className="text-[var(--ink)]"/>
@@ -467,21 +509,24 @@ export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: Ro
         {open && <div className="pb-1">
           {!node.count && <p className="py-1.5 pl-[26px] text-[11.5px] text-[var(--ink-muted)]">{ko ? '대화 없음' : 'No chats yet'}</p>}
           {node.projects.map(project => {
-            const shown = isProjectOpen(project, collapse, searching);
-            const general = !project.name;
-            const label = general ? (ko ? '일반' : 'General') : privacy ? 'workspace' : project.name;
+            const revealProject = searching || project.selected;
+            const shown = revealProject ? !auto.folded.has(project.id) : isProjectOpen(project, collapse, false);
+            const general = project.id === node.provider + '/';
+            const label = general ? (ko ? GENERAL_PROJECT : 'No workspace') : privacy ? 'workspace' : project.name;
             const all = searching || collapse.unfolded.has(project.id) || project.rows.length <= ROWS_SHOWN + 1;
             // The open chat stays in view even when it sits below the fold.
             const rows = all ? project.rows : project.rows.filter((r, i) => i < ROWS_SHOWN || isSelected(r));
-            const add = ko ? `${label}에서 ${name} 새 대화` : `New ${name} chat in ${label}`;
+            const location = (!privacy && project.pathHint) || label;
+            const add = ko ? `${location}에서 ${name} 새 대화` : `New ${name} chat in ${location}`;
             const Icon = shown ? FolderOpen : Folder;
             return <div key={project.id}>
               <div className="group/proj flex items-center rounded-lg transition-colors hover:bg-[var(--surface-hover)]">
-                <button type="button" aria-expanded={shown} onClick={() => collapse.setProject(project.id, shown)}
+                <button type="button" aria-expanded={shown} onClick={() => revealProject ? auto.toggle(project.id) : collapse.setProject(project.id, shown)}
                   title={general || privacy ? undefined : project.cwd ?? project.name}
                   className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-1 pl-[22px] pr-1.5 text-left">
                   <Icon size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
                   <span className={'truncate text-[12px] ' + (project.selected && !shown ? 'font-semibold text-[var(--ink)]' : 'font-medium text-[var(--ink-secondary)]')}>{label}</span>
+                  {!privacy && project.pathHint && <span className="truncate text-[10px] text-[var(--ink-secondary)]">{project.pathHint}</span>}
                   {project.active && <StatusDot status="working" ko={ko}/>}
                   <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{project.rows.length}</span>
                 </button>
@@ -521,6 +566,8 @@ export interface OrcaHerdrSidebarProps extends RowActions {
   onFilterChange?: (filter: ProviderFilter) => void;
   /** Opens a chat in split pane B. Left out, the split affordances are not drawn. */
   onOpenSplit?: (row: ChatRow) => void;
+  /** Requests cleanup of an idle nocap-managed worktree. */
+  onRemoveWorktree?: (worktreeRoot: string) => void;
   /** The chat currently in pane B. */
   isSplit?: (row: ChatRow) => boolean;
   onNewChat: (provider: ProviderKind, cwd?: string | null) => void;
@@ -539,10 +586,16 @@ const rowAction = 'cursor-pointer rounded p-0.5 text-[var(--ink-muted)] transiti
 
 const isDesktopOnly = (row: ChatRow) => row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false;
 
-function WorkspaceRow({ row, status, projectLabel, inbox, ko, privacy, isSelected, isSplit, onOpen, onOpenSplit, onOpenNative }: RowActions & {
+function managedWorktreeRoot(cwd: string | null) {
+  if (!cwd?.startsWith('/') || /\/\.{1,2}(?:\/|$)/.test(cwd)) return null;
+  const match = WORKTREE_PATH.exec(cwd);
+  return match && match[0].endsWith('/.nocap-worktrees/' + match[2]) ? match[0] : null;
+}
+
+function WorkspaceRow({ row, status, projectLabel, inbox, ko, privacy, isSelected, isSplit, onOpen, onOpenSplit, onOpenNative, onCleanup }: RowActions & {
   row: ChatRow; status: AgentStatus;
   /** Set in the inbox, where a row is shown away from its project. */
-  projectLabel?: string; inbox?: boolean;
+  projectLabel?: string; inbox?: boolean; onCleanup?: () => void;
   isSplit?: (row: ChatRow) => boolean; onOpenSplit?: (row: ChatRow) => void;
 }) {
   const name = providerStyle[row.provider].short;
@@ -551,7 +604,8 @@ function WorkspaceRow({ row, status, projectLabel, inbox, ko, privacy, isSelecte
   const session = inbox ? undefined : row.session;
   const split = ko ? '분할 창에서 열기 (⌥+클릭)' : 'Open in split pane (⌥+Click)';
   const native = ko ? `${name} 앱에서 열기` : `Open in ${name}`;
-  const actions = !!onOpenSplit || !!session;
+  const remove = ko ? '워크트리 정리' : 'Remove worktree';
+  const actions = !!onOpenSplit || !!session || !!onCleanup;
   const open = (event: MouseEvent) => (event.altKey && onOpenSplit ? onOpenSplit : onOpen)(row);
   return <li className="group/row relative">
     <button type="button" aria-current={isSelected(row) ? 'true' : undefined} data-split={isSplit?.(row) || undefined}
@@ -574,7 +628,11 @@ function WorkspaceRow({ row, status, projectLabel, inbox, ko, privacy, isSelecte
         (actions ? 'group-focus-within/row:invisible group-hover/row:invisible' : '')}>{formatRelativeTime(row.updatedAt, ko)}</time>
     </button>
     {/* Takes the timestamp's place on hover. */}
-    {actions && <span className={revealOnHover + 'absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-md bg-[var(--bg)] group-focus-within/row:opacity-100 group-hover/row:opacity-100'}>
+    {actions && <span className={revealOnHover + 'pointer-events-none group-hover/row:pointer-events-auto group-focus-within/row:pointer-events-auto [@media(hover:none)]:pointer-events-auto absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-md bg-[var(--bg)] group-focus-within/row:opacity-100 group-hover/row:opacity-100'}>
+      {onCleanup && <button type="button" onClick={onCleanup}
+        title={remove} aria-label={privacy ? remove : remove + ' · ' + worktree?.slug} className={rowAction}>
+        <Trash2 size={13}/>
+      </button>}
       {onOpenSplit && <button type="button" onClick={() => onOpenSplit(row)} title={split} aria-label={split} className={rowAction}>
         <Columns2 size={13}/>
       </button>}
@@ -600,13 +658,14 @@ const toggleIn = (id: string) => (prev: ReadonlySet<string>) => {
  * tree: projects, each holding its Codex, Claude and Antigravity chats together.
  */
 export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filter, onFilterChange, onOpenSplit, isSplit, onNewChat,
-  newChatProvider, ...actions }: OrcaHerdrSidebarProps) {
+  newChatProvider, onRemoveWorktree, ...actions }: OrcaHerdrSidebarProps) {
   const { ko, privacy, isSelected } = actions;
   const [ownFilter, setOwnFilter] = useStoredState<ProviderFilter>('nocap-sessions-workspace-filter', readFilter, String);
   const [folded, setFolded] = useStoredState('nocap-sessions-collapsed-workspaces', readProjects, JSON.stringify);
   const [inboxOpen, setInboxOpen] = useState(true);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
   const [archives, setArchives] = useState<ReadonlySet<string>>(() => new Set());
+  const auto = useAutoExpansion(searching, rows.find(isSelected)?.key);
   const active = filter ?? ownFilter;
   const setFilter = (next: ProviderFilter) => { setOwnFilter(next); onFilterChange?.(next); };
 
@@ -616,15 +675,27 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
     return totals;
   }, [rows]);
   const inbox = useMemo(() => extractInboxRows(rows, unreadDoneIds), [rows, unreadDoneIds]);
-  const groups = useMemo(() => buildProjectGroups(active === 'all' ? rows : rows.filter(row => row.provider === active), unreadDoneIds),
-    [rows, active, unreadDoneIds]);
-
-  const label = (group: ProjectWorkspaceGroup) => group.key === GENERAL_KEY ? (ko ? '기타' : 'General') : privacy ? 'workspace' : group.name;
-  const projectOf = useMemo(() => {
-    const names = new Map<string, ProjectWorkspaceGroup>();
-    for (const group of buildProjectGroups(rows)) for (const row of group.rows) names.set(row.key, group);
-    return names;
-  }, [rows]);
+  const labels = useMemo(() => projectLabels(rows), [rows]);
+  const groups = useMemo(() => buildProjectGroups(active === 'all' ? rows : rows.filter(row => row.provider === active), unreadDoneIds, labels),
+    [rows, active, unreadDoneIds, labels]);
+  const busyWorktrees = useMemo(() => {
+    const busy = new Set<string>();
+    if (!onRemoveWorktree) return busy;
+    for (const row of rows) {
+      if (classifyRowStatus(row, unreadDoneIds) === 'idle') continue;
+      for (const cwd of [row.cwd, row.thread?.cwd]) {
+        const root = managedWorktreeRoot(cwd ?? null);
+        if (root) busy.add(root.normalize('NFC'));
+      }
+    }
+    return busy;
+  }, [rows, unreadDoneIds, onRemoveWorktree]);
+  const cleanupFor = (row: ChatRow) => {
+    if (!onRemoveWorktree) return undefined;
+    const root = managedWorktreeRoot(row.cwd);
+    return root && !busyWorktrees.has(root.normalize('NFC')) ? () => onRemoveWorktree(root) : undefined;
+  };
+  const label = (root: string | null) => !root ? (ko ? GENERAL_PROJECT : 'No workspace') : privacy ? 'workspace' : labels.get(root)!.name;
   const rowProps = { ...actions, isSplit, onOpenSplit };
   const inboxTotal = inbox.needsYou.length + inbox.working.length + inbox.done.length;
   const inboxSections: [AgentStatus, ChatRow[]][] = [['needs_you', inbox.needsYou], ['working', inbox.working], ['done', inbox.done]];
@@ -644,8 +715,9 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
       </button>
       {inboxOpen && <ul className="max-h-56 overflow-y-auto">
         {inboxSections.flatMap(([status, list]) => list.map(row => {
-          const group = projectOf.get(row.key);
-          return <WorkspaceRow key={row.key} row={row} status={status} inbox projectLabel={group ? label(group) : undefined} {...rowProps}/>;
+          const root = repoRoot(row.cwd);
+          const project = (!privacy && labels.get(root)?.pathHint) || label(root);
+          return <WorkspaceRow key={row.key} row={row} status={status} inbox projectLabel={project} {...rowProps}/>;
         }))}
       </ul>}
     </section>}
@@ -657,7 +729,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
         {(['all', ...workspaceProviders] as ProviderFilter[]).map(id => <button key={id} type="button" aria-pressed={active === id} onClick={() => setFilter(id)}
           className="flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md px-1 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] aria-pressed:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-pressed:text-[var(--ink)]">
           <span className="truncate">{filterLabel[id][ko ? 1 : 0]}</span>
-          <span className="font-mono-num text-[10px] font-normal opacity-70">{counts[id]}</span>
+          <span className="font-mono-num text-[10px] font-normal text-[var(--ink-secondary)]">{counts[id]}</span>
         </button>)}
       </div>
 
@@ -666,25 +738,30 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
       </p>}
       <div className="space-y-0.5">
         {groups.map((group, rank) => {
-          const name = label(group);
+          const name = label(repoRoot(group.rows[0].cwd));
           const holdsSelected = group.rows.some(isSelected);
-          const defaultOpen = rank < WORKSPACES_OPEN_BY_DEFAULT || group.status !== 'idle' || holdsSelected;
-          const open = searching || !(folded[group.key] ?? !defaultOpen);
+          const defaultOpen = rank < WORKSPACES_OPEN_BY_DEFAULT || group.status !== 'idle';
+          const revealGroup = searching || holdsSelected;
+          const open = revealGroup ? !auto.folded.has(group.key) : !(folded[group.key] ?? !defaultOpen);
           const { recent, archived } = splitArchive(group, unreadDoneIds);
           const all = searching || unfolded.has(group.key) || recent.length <= WORKSPACE_ROWS_SHOWN + 1;
           // The open chat stays in view even when it sits below the fold.
           const shown = all ? recent : recent.filter((row, i) => i < WORKSPACE_ROWS_SHOWN || isSelected(row));
-          const archiveOpen = searching || archives.has(group.key) || archived.some(isSelected);
+          const revealArchive = searching || archived.some(isSelected);
+          const archiveKey = 'archive:' + group.key;
+          const archiveOpen = revealArchive ? !auto.folded.has(archiveKey) : archives.has(group.key);
           const provider = newChatProvider ?? group.rows[0].provider;
-          const add = ko ? `${name}에서 ${providerStyle[provider].short} 새 대화` : `New ${providerStyle[provider].short} chat in ${name}`;
+          const location = (!privacy && group.pathHint) || name;
+          const add = ko ? `${location}에서 ${providerStyle[provider].short} 새 대화` : `New ${providerStyle[provider].short} chat in ${location}`;
           return <div key={group.key}>
             <div className="group/proj flex items-center rounded-md transition-colors hover:bg-[var(--surface-hover)]">
-              <button type="button" aria-expanded={open} onClick={() => setFolded(prev => ({ ...prev, [group.key]: open }))}
+              <button type="button" aria-expanded={open} onClick={() => revealGroup ? auto.toggle(group.key) : setFolded(prev => ({ ...prev, [group.key]: open }))}
                 title={group.key === GENERAL_KEY || privacy ? undefined : group.cwd ?? group.name}
                 className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-1.5 pl-1 pr-1 text-left">
                 <ChevronRight size={12} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform ' + (open ? 'rotate-90' : '')}/>
                 <FolderGit2 size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
                 <span className={'truncate text-[12.5px] text-[var(--ink)] ' + (holdsSelected && !open ? 'font-semibold' : 'font-medium')}>{name}</span>
+                {!privacy && group.pathHint && <span className="truncate text-[10px] text-[var(--ink-secondary)]">{group.pathHint}</span>}
                 {group.status !== 'idle' && <StatusDot status={group.status} ko={ko}/>}
                 {group.needsYouCount > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{group.needsYouCount}</span>}
                 <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{group.rows.length}</span>
@@ -695,7 +772,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
               </button>
             </div>
             {open && <ul className="mb-1.5 ml-[11px] border-l border-[var(--border)] pl-1.5">
-              {shown.map(row => <WorkspaceRow key={row.key} row={row} status={classifyRowStatus(row, unreadDoneIds)} {...rowProps}/>)}
+              {shown.map(row => <WorkspaceRow key={row.key} row={row} status={classifyRowStatus(row, unreadDoneIds)} onCleanup={cleanupFor(row)} {...rowProps}/>)}
               {!all && <li>
                 <button type="button" onClick={() => setUnfolded(addTo(group.key))}
                   className="w-full cursor-pointer rounded-md py-1 pl-[26px] pr-1.5 text-left text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
@@ -703,7 +780,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
                 </button>
               </li>}
               {archived.length > 0 && <li>
-                <button type="button" aria-expanded={archiveOpen} onClick={() => setArchives(toggleIn(group.key))}
+                <button type="button" aria-expanded={archiveOpen} onClick={() => revealArchive ? auto.toggle(archiveKey) : setArchives(toggleIn(group.key))}
                   className="flex w-full cursor-pointer items-center gap-1.5 rounded-md py-1 pl-1.5 pr-1.5 text-left text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
                   <span className="flex w-2 shrink-0 justify-center">
                     <ChevronRight size={11} aria-hidden="true" className={'transition-transform ' + (archiveOpen ? 'rotate-90' : '')}/>
@@ -713,7 +790,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
                   <span className="ml-auto font-mono-num text-[10.5px]">{archived.length}</span>
                 </button>
                 {archiveOpen && <ul>
-                  {archived.map(row => <WorkspaceRow key={row.key} row={row} status="idle" {...rowProps}/>)}
+                  {archived.map(row => <WorkspaceRow key={row.key} row={row} status="idle" onCleanup={cleanupFor(row)} {...rowProps}/>)}
                 </ul>}
               </li>}
             </ul>}

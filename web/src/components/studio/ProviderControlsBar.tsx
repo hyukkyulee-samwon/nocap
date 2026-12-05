@@ -52,9 +52,9 @@ export function ProviderMark({ provider, size = 20, streaming, className = '' }:
   </svg>;
 }
 
-export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, onStartNewCli }: {
+export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, onStartNewCli, privacy = false }: {
   cap?: ProviderCapabilities; ko: boolean; onError: (message: string) => void; safeCopy?: boolean;
-  desktopOnly?: boolean; onStartNewCli?: () => void;
+  privacy?: boolean; desktopOnly?: boolean; onStartNewCli?: () => void;
 }) {
   if (!cap) return null;
   if (cap.available && !desktopOnly) return null;
@@ -67,7 +67,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
           : 'Antigravity Desktop chat (CLI resume unsupported) · Copies prompt & opens app'}
       </span>
     ) : (
-      <span title={cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
+      <span title={privacy ? (ko ? 'CLI 상태를 확인할 수 없습니다.' : 'Could not verify CLI availability.') : cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
         ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
         {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
       </span>
@@ -80,7 +80,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
         </button>
       )}
       {agy && <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline cursor-pointer"
-        onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
+        onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(privacy ? (ko ? '앱을 열 수 없습니다.' : 'Could not open the app.') : String(e)))}>
         {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
       </button>}
     </div>
@@ -197,9 +197,9 @@ function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, ad
   </label>;
 }
 
-export default function ProviderControlsBar({ settings, cap, onChange, disabled, ko, observedModels = [], allowModelInput }: {
+export default function ProviderControlsBar({ settings, cap, onChange, disabled, ko, observedModels = [], allowModelInput, privacy = false }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; onChange: (next: ProviderSettings) => void;
-  disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean;
+  disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean; privacy?: boolean;
 }) {
   const suggestionsId = useId();
   const [confirm, setConfirm] = useState<{
@@ -228,7 +228,7 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
     // An alias row folds into the full id it resolves to, which is already listed.
     else if (canonical(m.id) === m.id) modelsById.set(m.id, claudeModelName(m.id, m.display_name));
   }
-  if (settings.provider === 'antigravity' && !models.length) {
+  if (agy && !privacy && !models.length) {
     for (const id of observedModels) modelsById.set(id, id);
   }
   const effortsFor = (model?: ModelOption) => {
@@ -260,16 +260,26 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   const glyph = (icon: LucideIcon) => agy ? icon : undefined;
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
     className={'flex min-w-0 flex-wrap items-center disabled:opacity-55 ' + (agy ? 'gap-1' : 'gap-px')}>
-    {settings.provider === 'antigravity' && allowModelInput && cap?.available && !models.length
+    {agy && allowModelInput && cap?.available && !models.length
       ? <label className={'inline-flex min-w-0 items-center gap-1 border focus-within:ring-2 focus-within:ring-current ' + trigger.antigravity.shape + ' ' + tinted}>
         <Cpu size={13} aria-hidden="true" className="shrink-0"/>
-        <input aria-label={ko ? '모델' : 'Model'} list={suggestionsId} value={settings.model ?? ''} autoComplete="off" spellCheck={false}
-          placeholder={ko ? '기본 모델' : 'Default model'} className="w-28 min-w-0 bg-transparent outline-none placeholder:text-current"
+        <input key={privacy ? 'private' : 'visible'} aria-label={ko ? '모델' : 'Model'} type={privacy ? 'password' : 'text'}
+          list={privacy ? undefined : suggestionsId} value={privacy ? undefined : settings.model ?? ''} autoComplete="off" spellCheck={false}
+          placeholder={privacy && settings.model ? (ko ? '모델 숨김' : 'Model hidden') : (ko ? '기본 모델' : 'Default model')}
+          className="w-28 min-w-0 bg-transparent outline-none placeholder:text-current"
+          onFocus={e => {
+            if (privacy) {
+              e.currentTarget.value = settings.model ?? '';
+              e.currentTarget.select();
+            }
+          }}
+          onBlur={e => { if (privacy) e.currentTarget.value = ''; }}
           onChange={e => changeModel(e.target.value || undefined)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
-        <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>
+        {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
       </label>
       : <Select variant={variant} accent={agy} icon={glyph(Cpu)} name={ko ? '모델' : 'Model'} value={model}
+        advertisedOnly={agy && privacy} unavailable={ko ? '모델 숨김' : 'Model hidden'}
         fallback={(defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? (ko ? '기본 모델' : 'Default model')}
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
     <Select variant={variant} icon={glyph(Brain)} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}

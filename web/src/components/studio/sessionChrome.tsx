@@ -409,14 +409,12 @@ export function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }:
 
 // ── Status ─────────────────────────────────────────────────────────────────
 
-const statusTone: Record<AgentStatus, { dot: string; pulse: boolean; label: [string, string] }> = {
-  needs_you: { dot: 'bg-amber-500', pulse: true, label: ['Needs you', '확인 필요'] },
-  working: { dot: 'bg-blue-500', pulse: true, label: ['Working', '작업 중'] },
-  done: { dot: 'bg-emerald-500', pulse: false, label: ['Done', '완료'] },
-  idle: { dot: 'bg-[var(--ink-muted)] opacity-35', pulse: false, label: ['Idle', '대기'] },
+const statusLabels: Record<AgentStatus, [string, string]> = {
+  needs_you: ['Needs you', '확인 필요'], working: ['Working', '작업 중'],
+  done: ['Done', '완료'], idle: ['Idle', '대기'],
 };
 
-export const statusLabel = (status: AgentStatus, ko: boolean) => statusTone[status].label[ko ? 1 : 0];
+export const statusLabel = (status: AgentStatus, ko: boolean) => statusLabels[status][ko ? 1 : 0];
 
 /**
  * A chat's status as one dot: amber and pulsing when it needs the reader, blue
@@ -427,12 +425,10 @@ export const statusLabel = (status: AgentStatus, ko: boolean) => statusTone[stat
 export function StatusDot({ status, ko = false, size = 6, still, decorative, className = '' }: {
   status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string;
 }) {
-  const tone = statusTone[status];
-  const label = statusLabel(status, ko);
-  const named = !decorative && status !== 'idle';
-  return <span role={named ? 'img' : undefined} aria-label={named ? label : undefined} aria-hidden={named ? undefined : true}
-    title={named ? label : undefined} data-status={status} style={{ width: size, height: size }}
-    className={'inline-block shrink-0 rounded-full ' + tone.dot + (tone.pulse && !still ? ' animate-pulse motion-reduce:animate-none ' : ' ') + className}/>;
+  const label = decorative ? undefined : statusLabel(status, ko);
+  return <span role={decorative ? undefined : 'img'} aria-label={label} aria-hidden={decorative || undefined}
+    title={label} data-status={status === 'needs_you' ? 'needs-you' : status} data-still={still || undefined}
+    style={{ width: size, height: size }} className={'status-dot ' + className}/>;
 }
 
 // ── Time ───────────────────────────────────────────────────────────────────
