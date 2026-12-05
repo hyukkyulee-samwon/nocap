@@ -711,6 +711,10 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<recommended_plugins")
         || t.starts_with("Base directory for this skill:")
         || t.starts_with("The following is a <SYSTEM_MESSAGE>")
+        || t.starts_with("The following is an <EPHEMERAL_MESSAGE>")
+        || t.starts_with("<EPHEMERAL_MESSAGE>")
+        || t.starts_with("<USER_SETTINGS_CHANGE>")
+        || t.starts_with("<message sender=")
 }
 
 fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
@@ -750,6 +754,16 @@ fn strip_user_request_tags(raw: &str) -> String {
     s = strip_tag_block(&s, "<system-reminder>", "</system-reminder>");
     s = strip_tag_block(&s, "<command-message>", "</command-message>");
     s = strip_tag_block(&s, "<command-name>", "</command-name>");
+    // Strip Antigravity injected blocks. The ephemeral preamble names its own tag, so it goes
+    // together with the block it introduces before any bare block is matched.
+    s = strip_tag_block(
+        &s,
+        "The following is an <EPHEMERAL_MESSAGE>",
+        "</EPHEMERAL_MESSAGE>",
+    );
+    s = strip_tag_block(&s, "<EPHEMERAL_MESSAGE>", "</EPHEMERAL_MESSAGE>");
+    s = strip_tag_block(&s, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+    s = strip_tag_block(&s, "<message sender=", "</message>");
     // Unwrap <pasted_content ...>...</pasted_content> keeping the real user text inside
     while let Some(start) = s.find("<pasted_content") {
         if let Some(gt) = s[start..].find('>') {
@@ -2704,9 +2718,16 @@ fn parse_antigravity_file(
                 .map(str::to_owned);
 
             if kind == "USER_INPUT" {
-                if let Some(cleaned) = obj
-                    .get("content")
-                    .and_then(|c| extract_content_text(c, true))
+                // Newer transcripts tag who produced the input; only `USER_EXPLICIT` was typed by
+                // the human. Older transcripts carry no `source` and are kept as they are.
+                let injected = obj
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|source| source != "USER_EXPLICIT");
+                if !injected
+                    && let Some(cleaned) = obj
+                        .get("content")
+                        .and_then(|c| extract_content_text(c, true))
                 {
                     messages.push(SessionMessage {
                         role: "user".into(),
@@ -6807,6 +6828,115 @@ mod tests {
             crowded
                 .iter()
                 .all(|s| s.provider == ProviderKind::Antigravity || s.is_background_worker)
+        );
+    }
+
+    const EPHEMERAL: &str = "The following is an <EPHEMERAL_MESSAGE> not actually sent by the user. Do not acknowledge it.\n<EPHEMERAL_MESSAGE>\nRemember the active plan.\n</EPHEMERAL_MESSAGE>";
+
+    #[test]
+    fn antigravity_system_xml_is_boilerplate_and_stripped_mid_text() {
+        for injected in [
+            EPHEMERAL,
+            "<EPHEMERAL_MESSAGE>\nRemember the active plan.\n</EPHEMERAL_MESSAGE>",
+            "<USER_SETTINGS_CHANGE>\nmodel: gemini-4-neon-high\n</USER_SETTINGS_CHANGE>",
+            "<message sender=conv/task-7>Command exited with code 0</message>",
+            "<message sender=\"0b6c1f0e\">Subagent finished</message>",
+            "  <EPHEMERAL_MESSAGE>unterminated reminder",
+        ] {
+            assert!(is_boilerplate_user_text(injected), "{injected}");
+            assert_eq!(strip_user_request_tags(injected), "", "{injected}");
+            assert_eq!(extract_content_text(&json!(injected), true), None);
+            // The assistant's own text is never rewritten.
+            assert_eq!(
+                extract_content_text(&json!(injected), false).as_deref(),
+                Some(injected.trim())
+            );
+        }
+
+        let mixed = format!(
+            "Ship it\n{EPHEMERAL}\nafter the tests pass\n<USER_SETTINGS_CHANGE>mode: plan</USER_SETTINGS_CHANGE>\n<message sender=conv/task-7>still running</message> today"
+        );
+        let cleaned = strip_user_request_tags(&mixed);
+        assert_eq!(clean_snippet(&cleaned, 80), "Ship it after the tests pass today");
+        assert!(!is_boilerplate_user_text(&cleaned));
+
+        let wrapped = format!("{EPHEMERAL}\n<USER_REQUEST>\nReal prompt\n</USER_REQUEST>");
+        assert_eq!(strip_user_request_tags(&wrapped), "Real prompt");
+        assert_eq!(
+            extract_content_text(&json!([{"type":"text","text":EPHEMERAL},{"type":"text","text":"Real prompt"}]), true)
+                .as_deref(),
+            Some("Real prompt")
+        );
+        // Ordinary prose and angle brackets are left alone.
+        for kept in ["message sender=me", "<message>hi</message>", "a < b"] {
+            assert!(!is_boilerplate_user_text(kept));
+            assert_eq!(strip_user_request_tags(kept), kept);
+        }
+    }
+
+    #[test]
+    fn antigravity_archive_keeps_only_explicit_or_untagged_user_input() {
+        let f = Fixture::new();
+        let input = |source: Option<&str>, content: &str| {
+            let mut row = json!({"type":"USER_INPUT","created_at":f.time(60),"content":content});
+            if let Some(source) = source {
+                row["source"] = json!(source);
+            }
+            row
+        };
+        let rows = [
+            input(Some("SYSTEM_INJECTED"), "Background command finished"),
+            input(Some("USER_EXPLICIT"), "Fix the build"),
+            input(Some("USER_IMPLICIT"), "Auto-continue"),
+            input(None, "Legacy prompt"),
+            input(Some(""), "Empty source is still not explicit"),
+            input(
+                Some("USER_EXPLICIT"),
+                "<message sender=conv/task-7>Command exited with code 0</message>",
+            ),
+            input(None, EPHEMERAL),
+            input(None, "<USER_SETTINGS_CHANGE>mode: plan</USER_SETTINGS_CHANGE>"),
+            input(Some("USER_EXPLICIT"), &format!("Ship it\n{EPHEMERAL}")),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(30),"model":"gemini-4-neon-high","content":"Done. <EPHEMERAL_MESSAGE> stays in my own reply."}),
+        ];
+        let path = f.write(PARENT, &rows, 30);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        for detail in [false, true] {
+            let parsed = parse_antigravity_file("conv", &path, mtime, detail)
+                .unwrap()
+                .unwrap();
+            let bubbles: Vec<_> = parsed
+                .messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.text.as_str()))
+                .collect();
+            assert_eq!(
+                bubbles,
+                [
+                    ("user", "Fix the build"),
+                    ("user", "Legacy prompt"),
+                    ("user", "Ship it"),
+                    ("assistant", "Done. <EPHEMERAL_MESSAGE> stays in my own reply."),
+                ]
+            );
+            let summary = &parsed.facts.base;
+            assert_eq!(summary.title, "Fix the build");
+            assert_eq!(summary.last_user_message.as_deref(), Some("Ship it"));
+            assert_eq!(summary.message_count, 4);
+        }
+
+        // A transcript whose every input was injected has no human prompt and is not a chat.
+        let rows = [
+            input(Some("SYSTEM_INJECTED"), "Scheduled wakeup"),
+            input(None, EPHEMERAL),
+            json!({"type":"PLANNER_RESPONSE","created_at":f.time(30),"content":"Nothing to do."}),
+        ];
+        let path = f.write("brain/auto/.system_generated/logs/transcript.jsonl", &rows, 30);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            parse_antigravity_file("auto", &path, mtime, true)
+                .unwrap()
+                .is_none()
         );
     }
 }
