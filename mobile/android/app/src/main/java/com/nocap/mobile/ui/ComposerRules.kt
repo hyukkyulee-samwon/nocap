@@ -7,6 +7,8 @@ import com.nocap.mobile.core.SlashCommandInfo
 
 internal sealed interface ChatCommand {
     data class SideChat(val question: String) : ChatCommand
+    /** Switches Claude or Antigravity into plan mode, optionally sending [prompt] right away. */
+    data class Plan(val prompt: String) : ChatCommand
     /** The draft is another provider's side command. [message] is a string resource naming the right one, given the provider's label. */
     data class Hint(val message: Int) : ChatCommand
     data object Diff : ChatCommand
@@ -58,19 +60,20 @@ internal object ComposerRules {
     // Each provider's commands, in the order its palette opens with. Nothing is shared between the lists.
     private val codex = listOf(
         own("/side", R.string.slash_side, QUESTION), own("/review", R.string.slash_review),
-        own("/compact", R.string.slash_compact), own("/fork", R.string.slash_fork), own("/plan", R.string.slash_plan),
+        own("/compact", R.string.slash_compact), own("/fork", R.string.slash_fork),
         own("/diff", R.string.slash_diff), own("/new", R.string.slash_new), own("/clear", R.string.slash_clear),
         own("/status", R.string.slash_status), own("/mcp", R.string.slash_mcp), own("/skills", R.string.slash_skills),
-        own("/init", R.string.slash_init),
+        own("/help", R.string.slash_help),
     )
     private val claude = listOf(
         own("/btw", R.string.slash_btw, QUESTION), own("/compact", R.string.slash_compact),
         own("/clear", R.string.slash_clear, null, "reset", "new"), own("/plan", R.string.slash_plan),
         own("/security-review", R.string.slash_security_review), own("/code-review", R.string.slash_code_review),
         own("/context", R.string.slash_context), own("/usage", R.string.slash_usage, null, "cost", "stats"),
-        own("/effort", R.string.slash_effort), own("/fast", R.string.slash_fast), own("/diff", R.string.slash_diff),
-        own("/fork", R.string.slash_fork), own("/branch", R.string.slash_branch), own("/rewind", R.string.slash_rewind),
-        own("/mcp", R.string.slash_mcp), own("/init", R.string.slash_init), own("/help", R.string.slash_help),
+        own("/status", R.string.slash_status), own("/effort", R.string.slash_effort), own("/fast", R.string.slash_fast),
+        own("/diff", R.string.slash_diff), own("/fork", R.string.slash_fork), own("/branch", R.string.slash_branch),
+        own("/mcp", R.string.slash_mcp), own("/skills", R.string.slash_skills), own("/init", R.string.slash_init),
+        own("/help", R.string.slash_help),
     )
     private val antigravity = listOf(
         own("/btw", R.string.slash_btw, QUESTION), own("/goal", R.string.slash_goal), own("/compact", R.string.slash_compact),
@@ -119,17 +122,19 @@ internal object ComposerRules {
             val command = SlashSuggestion(entry.trigger + entry.name.trim().trimStart('/', '$'),
                 description = entry.description.trim().ifEmpty { null },
                 argumentHint = entry.argumentHint?.trim()?.ifEmpty { null }, aliases = entry.aliases)
-            command to (entry.source == "builtin")
+            Triple(command, entry.source == "builtin", entry.execution)
         }
-        val named = advertised.map { SlashSuggestion(typed(it)) to true }
+        val named = advertised.map { Triple(SlashSuggestion(typed(it)), true, null) }
         val merged = LinkedHashMap<String, SlashSuggestion>()
         for (local in localCommands(provider)) merged[local.command] = local
         val seen = mutableSetOf<String>()
-        for ((remote, builtin) in described + named) {
+        for ((remote, builtin, execution) in described + named) {
             val key = remote.command.lowercase()
             // The other provider's side command is never offered: dispatch answers it with a hint instead of sending it.
             if (!usable(key, provider) || key == otherSide || (builtin && key in retired) || !seen.add(key)) continue
             val local = merged[key]
+            // Hide TUI-only local built-ins from the Mac catalog that mobile does not implement locally.
+            if (builtin && execution == "local" && local == null) continue
             merged[key] = if (local == null) remote else local.copy(description = remote.description,
                 argumentHint = remote.argumentHint ?: local.argumentHint, aliases = remote.aliases.ifEmpty { local.aliases })
         }
@@ -175,6 +180,11 @@ internal object ComposerRules {
         if (name == sideCommand(provider)) return ChatCommand.SideChat(args)
         if (name == "/btw") return ChatCommand.Hint(R.string.wrong_side_cmd_codex)
         if (name == "/side") return ChatCommand.Hint(R.string.wrong_side_cmd_btw)
+        if (name == "/plan" && provider != Provider.Codex) {
+            // Antigravity stacks prefixes like `/plan /grill-me ...`; let agy unpack those directly.
+            if (provider == Provider.Antigravity && args.startsWith('/')) return ChatCommand.Send
+            return ChatCommand.Plan(args)
+        }
         if (args.isNotEmpty()) return ChatCommand.Send
         return when (name) {
             "/diff" -> ChatCommand.Diff

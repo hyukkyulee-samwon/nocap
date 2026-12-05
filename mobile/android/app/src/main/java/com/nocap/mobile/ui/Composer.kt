@@ -81,6 +81,7 @@ internal fun Composer(
         is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
+        is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
         ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
     }
     val owner = "composer:${thread.threadId}"

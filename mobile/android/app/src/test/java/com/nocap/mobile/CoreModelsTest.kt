@@ -157,14 +157,29 @@ class CoreModelsTest {
 
     @Test fun eachProviderOffersItsOwnCommandsAndNoneOfAnothers() {
         val codex = palette(Provider.Codex)
-        assertEquals(listOf("/side", "/review", "/compact", "/fork", "/plan", "/diff", "/new", "/clear", "/status", "/mcp",
-            "/skills", "/init"), codex)
+        assertEquals(listOf("/side", "/review", "/compact", "/fork", "/diff", "/new", "/clear", "/status", "/mcp",
+            "/skills", "/help"), codex)
         assertFalse("/btw" in codex)
 
         val claude = palette(Provider.Claude)
         assertEquals(listOf("/btw", "/compact", "/clear", "/plan", "/security-review", "/code-review", "/context", "/usage",
-            "/effort", "/fast", "/diff", "/fork", "/branch", "/rewind", "/mcp", "/init", "/help"), claude)
-        for (absent in listOf("/side", "/review")) assertFalse(absent, absent in claude)
+            "/status", "/effort", "/fast", "/diff", "/fork", "/branch", "/mcp", "/skills", "/init", "/help"), claude)
+        for (absent in listOf("/side", "/review", "/rewind")) assertFalse(absent, absent in claude)
+
+        // TUI-only local builtins from the Mac catalog stay hidden on mobile.
+        val filtered = palette(Provider.Claude, entries = listOf(
+            SlashCommandInfo("hooks", "Inspect hooks", source = "builtin", execution = "local"),
+            SlashCommandInfo("status", "Show session status", source = "builtin", execution = "local"),
+        ))
+        assertFalse("/hooks" in filtered)
+        assertTrue("/status" in filtered)
+
+        // /plan dispatches locally on Claude and Antigravity, while keeping stacked Antigravity prefixes intact.
+        assertEquals(ChatCommand.Plan(""), ComposerRules.dispatch("/plan", Provider.Claude))
+        assertEquals(ChatCommand.Plan("refactor auth"), ComposerRules.dispatch("/plan refactor auth", Provider.Claude))
+        assertEquals(ChatCommand.Plan("design"), ComposerRules.dispatch("/plan design", Provider.Antigravity))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/plan /grill-me auth", Provider.Antigravity))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/plan", Provider.Codex))
 
         val antigravity = palette(Provider.Antigravity)
         assertEquals(listOf("/btw", "/goal", "/compact", "/plan", "/browser", "/computer", "/grill-me", "/teamwork", "/learn",
@@ -259,7 +274,7 @@ class CoreModelsTest {
         assertEquals(listOf("\$inspect-skill", "\$legacy-skill"), palette(Provider.Codex, "\$", entries, advertised).take(2))
         assertEquals(listOf("\$inspect-skill"), palette(Provider.Codex, "\$loo", entries, advertised))
         assertEquals(listOf("\$inspect-skill"), palette(Provider.Codex, "\$ins", entries, advertised))
-        assertEquals(listOf("/init"), palette(Provider.Codex, "/ini", entries, advertised))
+        assertEquals(listOf("/review"), palette(Provider.Codex, "/rev", entries, advertised))
         assertEquals(listOf("/deploy"), palette(Provider.Codex, "/DEP", entries, advertised))
 
         for (provider in listOf(Provider.Claude, Provider.Antigravity)) {
@@ -310,7 +325,7 @@ class CoreModelsTest {
             assertEquals(ChatCommand.Fork, ComposerRules.dispatch("/fork", provider))
             assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/clear ", provider))
             // With arguments, or by any other name, a command is the provider's to run.
-            for (draft in listOf("/review staged", "/compact", "/plan", "/forked", "/clear context", "/diff HEAD", "/new idea",
+            for (draft in listOf("/review staged", "/compact", "/forked", "/clear context", "/diff HEAD", "/new idea",
                 "/branch main", "say /diff", "/unknown --flag")) {
                 assertEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
             }

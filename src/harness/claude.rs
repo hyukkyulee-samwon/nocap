@@ -473,7 +473,26 @@ impl Stream {
                         .filter_map(Value::as_str)
                         .map(bare)
                         .collect();
-                    commands.retain(|name| !terminal.contains(&bare(name)));
+                    const INTERNAL_OR_TUI: &[&str] = &[
+                        "agents",
+                        "auto-mode-setup",
+                        "color",
+                        "config",
+                        "design-consent",
+                        "design-revoke",
+                        "doctor",
+                        "focus",
+                        "heapdump",
+                        "reload-plugins",
+                        "team-onboarding",
+                        "workflow-launch-exec",
+                    ];
+                    commands.retain(|name| {
+                        let key = bare(name);
+                        !key.starts_with("__")
+                            && !terminal.contains(&key)
+                            && !INTERNAL_OR_TUI.contains(&key.as_str())
+                    });
                     let mut known = lock(&m.inner.claude.commands);
                     if *known != commands {
                         *known = commands;

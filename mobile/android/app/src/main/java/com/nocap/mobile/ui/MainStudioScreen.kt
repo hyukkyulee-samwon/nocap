@@ -368,6 +368,18 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     studio = studio, skin = skin, draftState = draft, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
+                                            is ChatCommand.Plan -> {
+                                                val current = if (liveSettings) thread.settings else nextTurnSettings
+                                                val planned = when (current) {
+                                                    is ProviderSettings.Claude -> current.copy(permissionMode = "plan")
+                                                    is ProviderSettings.Antigravity -> current.copy(mode = "plan")
+                                                    is ProviderSettings.Codex -> current
+                                                }
+                                                if (liveSettings) studio.updateSettings(thread.threadId, planned) else nextTurnSettings = planned
+                                                if (action.prompt.isNotBlank()) {
+                                                    studio.sendTurn(thread.threadId, action.prompt, if (liveSettings) null else planned)
+                                                } else true
+                                            }
                                             ChatCommand.Fork -> studio.forkThread(thread)
                                             ChatCommand.Diff -> {
                                                 showDiff = true

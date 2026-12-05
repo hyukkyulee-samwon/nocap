@@ -2149,6 +2149,12 @@ impl HarnessManager {
             self.apply_settings(id, next).await?;
             thread = self.summary(id)?;
         }
+        if let Some(local_turn) = self
+            .try_handle_inline_slash(id, &thread, prompt, !images.is_empty())
+            .await?
+        {
+            return Ok(local_turn);
+        }
         let cwd = thread.cwd.as_deref();
         // The CLI is told about the earlier conversation. The transcript shows the prompt.
         let said = self.outgoing(id, prompt);
@@ -2257,6 +2263,355 @@ impl HarnessManager {
             t.preamble = None;
         }
         Ok(turn)
+    }
+
+    /// Publish a completed local slash-command exchange into the thread timeline without
+    /// spawning or billing a provider CLI. Updates both Mac Web and Android clients live.
+    fn publish_local_slash_turn(&self, id: &str, prompt: &str, reply: String) -> String {
+        let model = self.summary(id).ok().and_then(|t| t.model);
+        let turn = format!("local:{}", uid());
+        self.publish_event(
+            id,
+            Some(&turn),
+            Payload::TurnStarted {
+                turn_id: turn.clone(),
+                model,
+            },
+        );
+        let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
+        user.role = ChatRole::User;
+        user.text = prompt.into();
+        user.status = Some("completed".into());
+        self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: user });
+
+        let mut assistant = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
+        assistant.role = ChatRole::Assistant;
+        assistant.text = reply;
+        assistant.status = Some("completed".into());
+        self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: assistant });
+        self.finish(id, &turn, "completed", None);
+        turn
+    }
+
+    fn format_status_markdown(&self, id: &str, thread: &HarnessThreadSummary, usage_only: bool) -> String {
+        let snap = self.get_snapshot(id);
+        let provider_name = match thread.provider {
+            Provider::Codex => "OpenAI Codex",
+            Provider::Claude => "Claude Code",
+            Provider::Antigravity => "Google Antigravity",
+        };
+        let heading = if usage_only {
+            format!("## {provider_name} Usage")
+        } else {
+            format!("## {provider_name} Status")
+        };
+        let mut lines = vec![heading, String::new()];
+        if !usage_only {
+            let model = thread
+                .model
+                .as_deref()
+                .or_else(|| match &thread.settings {
+                    ProviderSettings::Codex(s) => s.model.as_deref(),
+                    ProviderSettings::Claude(s) => s.model.as_deref(),
+                    ProviderSettings::Antigravity(s) => s.model.as_deref(),
+                })
+                .unwrap_or("default");
+            lines.push(format!("- **Model**: `{model}`"));
+            match &thread.settings {
+                ProviderSettings::Codex(s) => {
+                    if let Some(e) = &s.effort {
+                        lines.push(format!("- **Effort**: `{e}`"));
+                    }
+                    if let Some(tier) = &s.service_tier {
+                        lines.push(format!("- **Speed tier**: `{tier}`"));
+                    }
+                    if let Some(ap) = &s.approval_policy {
+                        lines.push(format!("- **Approval policy**: `{ap}`"));
+                    }
+                    if let Some(sb) = &s.sandbox_mode {
+                        lines.push(format!("- **Sandbox**: `{sb}`"));
+                    }
+                }
+                ProviderSettings::Claude(s) => {
+                    if let Some(e) = &s.effort {
+                        lines.push(format!("- **Effort**: `{e}`"));
+                    }
+                    lines.push(format!(
+                        "- **Permission mode**: `{}`",
+                        s.permission_mode.as_deref().unwrap_or("default")
+                    ));
+                }
+                ProviderSettings::Antigravity(s) => {
+                    if let Some(e) = &s.effort {
+                        lines.push(format!("- **Effort**: `{e}`"));
+                    }
+                    lines.push(format!(
+                        "- **Mode**: `{}`",
+                        s.mode.as_deref().unwrap_or("default")
+                    ));
+                }
+            }
+            if let Some(cwd) = &thread.cwd {
+                lines.push(format!("- **Workspace**: `{cwd}`"));
+            }
+            let session_id = thread
+                .native_resume_id
+                .as_deref()
+                .unwrap_or(thread.thread_id.as_str());
+            lines.push(format!("- **Session ID**: `{session_id}`"));
+        }
+        if let Some(u) = snap.as_ref().and_then(|s| s.token_usage.as_ref()) {
+            let pct = u
+                .model_context_window
+                .filter(|&w| w > 0)
+                .map(|w| format!(" ({}% of {})", ((u.total_tokens * 100) / w).min(100), w))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- **Tokens**: total `{}` (in `{}`, out `{}`, cached `{}`){pct}",
+                u.total_tokens, u.input_tokens, u.output_tokens, u.cached_input_tokens
+            ));
+            if let Some(cost) = u.total_cost_usd {
+                lines.push(format!("- **Session cost**: `${cost:.4}`"));
+            }
+        } else if usage_only {
+            lines.push("- No token usage recorded in this session yet.".into());
+        }
+        if let Some(rl) = snap.as_ref().and_then(|s| s.rate_limit.as_ref()) {
+            let mut parts = Vec::new();
+            if let Some(label) = &rl.window_label {
+                parts.push(label.clone());
+            }
+            if let Some(util) = rl.utilization {
+                parts.push(format!("{:.0}% used", (util * 100.0).min(100.0)));
+            }
+            if !rl.status.is_empty() {
+                parts.push(rl.status.clone());
+            }
+            if !parts.is_empty() {
+                lines.push(format!("- **Rate limit**: {}", parts.join(" · ")));
+            }
+        }
+        lines.join("\n")
+    }
+
+    async fn format_help_markdown(&self, thread: &HarnessThreadSummary) -> String {
+        let live = if thread.provider == Provider::Claude {
+            self.inner.claude.live_commands()
+        } else {
+            Vec::new()
+        };
+        let entries =
+            commands::command_entries(thread.provider, self.inner.workspace_home.clone(), live)
+                .await;
+        let provider_name = match thread.provider {
+            Provider::Codex => "OpenAI Codex",
+            Provider::Claude => "Claude Code",
+            Provider::Antigravity => "Google Antigravity",
+        };
+        let mut lines = vec![format!("## {provider_name} Commands"), String::new()];
+        let builtins: Vec<_> = entries
+            .iter()
+            .filter(|e| {
+                e.source == "builtin"
+                    && !(e.execution.as_deref() == Some("local")
+                        && !matches!(
+                            e.name.as_str(),
+                            "side"
+                                | "btw"
+                                | "diff"
+                                | "fork"
+                                | "branch"
+                                | "clear"
+                                | "new"
+                                | "plan"
+                                | "status"
+                                | "help"
+                                | "skills"
+                                | "usage"
+                                | "copy"
+                                | "export"
+                                | "worktree"
+                        ))
+            })
+            .collect();
+        let skills: Vec<_> = entries.iter().filter(|e| e.source != "builtin").collect();
+        for e in builtins {
+            let hint = e
+                .argument_hint
+                .as_deref()
+                .map(|h| format!(" {h}"))
+                .unwrap_or_default();
+            let desc = if e.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", e.description)
+            };
+            lines.push(format!("- `{}{}{hint}`{desc}", e.trigger, e.name));
+        }
+        if !skills.is_empty() {
+            lines.push(String::new());
+            lines.push(format!("### Skills & Workflows ({})", skills.len()));
+            for e in skills.iter().take(20) {
+                let desc = e
+                    .description
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                let tail = if desc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {desc}")
+                };
+                lines.push(format!("- `{}{}`{tail}", e.trigger, e.name));
+            }
+            if skills.len() > 20 {
+                lines.push(format!("- … and {} more", skills.len() - 20));
+            }
+        }
+        lines.join("\n")
+    }
+
+    async fn format_skills_markdown(&self, thread: &HarnessThreadSummary) -> String {
+        let live = if thread.provider == Provider::Claude {
+            self.inner.claude.live_commands()
+        } else {
+            Vec::new()
+        };
+        let entries =
+            commands::command_entries(thread.provider, self.inner.workspace_home.clone(), live)
+                .await;
+        let skills: Vec<_> = entries.into_iter().filter(|e| e.source != "builtin").collect();
+        if skills.is_empty() {
+            return "No custom skills or workflows found in this workspace.".into();
+        }
+        let mut lines = vec![format!("## Available Skills ({})", skills.len()), String::new()];
+        for e in skills.iter().take(30) {
+            let desc = e.description.chars().take(120).collect::<String>();
+            let tail = if desc.is_empty() {
+                String::new()
+            } else {
+                format!(" — {desc}")
+            };
+            lines.push(format!("- `{}{}`{tail}", e.trigger, e.name));
+        }
+        if skills.len() > 30 {
+            lines.push(format!("- … and {} more", skills.len() - 30));
+        }
+        lines.join("\n")
+    }
+
+    /// Intercepts slash commands that work locally in nocap or via provider RPCs,
+    /// preventing headless CLI errors like Claude's `"/status isn't available in this environment."`
+    /// on both Mac Web and Android Mobile.
+    async fn try_handle_inline_slash(
+        &self,
+        id: &str,
+        thread: &HarnessThreadSummary,
+        prompt: &str,
+        has_images: bool,
+    ) -> Result<Option<String>> {
+        if has_images {
+            return Ok(None);
+        }
+        let trimmed = prompt.trim();
+        if !trimmed.starts_with('/') {
+            return Ok(None);
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let rest = parts.next().unwrap_or_default().trim();
+
+        match cmd.as_str() {
+            "/status" if rest.is_empty() => {
+                let body = self.format_status_markdown(id, thread, false);
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, body)));
+            }
+            "/help" if rest.is_empty() => {
+                let body = self.format_help_markdown(thread).await;
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, body)));
+            }
+            "/usage" if rest.is_empty() && thread.provider != Provider::Claude => {
+                let body = self.format_status_markdown(id, thread, true);
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, body)));
+            }
+            "/skills" if rest.is_empty() => {
+                if thread.provider == Provider::Codex
+                    && let Ok(resp) = self.thread_command(id, "skills", None).await
+                    && let Some(text) = resp.text.filter(|t| !t.trim().is_empty())
+                {
+                    return Ok(Some(self.publish_local_slash_turn(id, trimmed, text)));
+                }
+                let body = self.format_skills_markdown(thread).await;
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, body)));
+            }
+            "/compact" if rest.is_empty() && thread.provider == Provider::Codex => {
+                let text = match self.thread_command(id, "compact", None).await {
+                    Ok(resp) => resp
+                        .text
+                        .unwrap_or_else(|| "Context compaction started.".into()),
+                    Err(e) => format!("Could not compact this thread yet: `{e}`."),
+                };
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, text)));
+            }
+            "/review" if thread.provider == Provider::Codex => {
+                let arg = (!rest.is_empty()).then_some(rest);
+                match self.thread_command(id, "review", arg).await {
+                    Ok(_) => {
+                        let active = self
+                            .summary(id)
+                            .ok()
+                            .and_then(|t| t.active_turn_id)
+                            .unwrap_or_else(|| format!("review:{}", uid()));
+                        return Ok(Some(active));
+                    }
+                    Err(e) => {
+                        return Ok(Some(self.publish_local_slash_turn(
+                            id,
+                            trimmed,
+                            format!("Could not start review: `{e}`."),
+                        )));
+                    }
+                }
+            }
+            "/mcp" if rest.is_empty() && thread.provider == Provider::Codex => {
+                let text = match self.thread_command(id, "mcp", None).await {
+                    Ok(resp) => resp
+                        .text
+                        .unwrap_or_else(|| "No MCP servers configured.".into()),
+                    Err(e) => format!("Could not list MCP servers: `{e}`."),
+                };
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, text)));
+            }
+            "/model" if rest.is_empty() => {
+                let current = thread.model.as_deref().unwrap_or("default");
+                let msg = format!(
+                    "Current model: `{current}`.\n\nUse the **Model** selector below the composer to switch models."
+                );
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, msg)));
+            }
+            "/permissions" | "/allowed-tools" if rest.is_empty() => {
+                let mode = match &thread.settings {
+                    ProviderSettings::Codex(s) => s.approval_policy.as_deref().unwrap_or("default"),
+                    ProviderSettings::Claude(s) => s.permission_mode.as_deref().unwrap_or("default"),
+                    ProviderSettings::Antigravity(s) => s.mode.as_deref().unwrap_or("default"),
+                };
+                let msg = format!(
+                    "Current permission setting: `{mode}`.\n\nUse the **Permissions / Mode** selector below the composer to change it."
+                );
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, msg)));
+            }
+            "/hooks" | "/tasks" | "/bashes" | "/config" | "/settings" | "/rewind" | "/undo"
+            | "/checkpoint" | "/resume" | "/export" | "/doctor" | "/checkup"
+                if rest.is_empty() && thread.provider == Provider::Claude =>
+            {
+                let msg = format!(
+                    "`{cmd}` is an interactive terminal-only command in Claude Code and isn't supported in headless stream mode.\n\nTry `/status`, `/usage`, `/context`, `/mcp`, `/compact`, `/skills`, `/btw`, or `/help` here — or run `claude --resume` in a Mac terminal for interactive TUI commands."
+                );
+                return Ok(Some(self.publish_local_slash_turn(id, trimmed, msg)));
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     /// The app-server connection a Codex thread lives on. A thread opened on a process
