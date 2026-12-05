@@ -88,7 +88,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
 }
 
 const labels: Record<string, [string, string]> = {
-  low: ['Low', '낮음'], medium: ['Medium', '중간'], high: ['High', '높음'], xhigh: ['XHigh', '매우 높음'],
+  minimal: ['Minimal', '최소'], low: ['Low', '낮음'], medium: ['Medium', '중간'], high: ['High', '높음'], xhigh: ['XHigh', '매우 높음'],
   max: ['Max', '최대'], ultra: ['Ultra', '울트라'], priority: ['Fast', '빠르게'], ultrafast: ['Ultrafast', '초고속'],
   'read-only': ['Read-only', '읽기 전용'], 'workspace-write': ['Workspace', '작업공간 쓰기'], 'danger-full-access': ['Full Access', '전체 접근'],
   'on-request': ['On request', '요청 시'], untrusted: ['Untrusted', '신뢰하지 않음'], never: ['Never', '승인 요청 안 함'],
@@ -102,6 +102,8 @@ const agyLabels: Record<string, [string, string]> = {
 };
 const agyModes = ['default', 'plan', 'accept-edits', 'auto'];
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+// An agy model id may already name its effort (`gemini-4-neon-xhigh`); a second one would contradict it.
+const effortInId = /-(?:low|medium|high|xhigh)$/;
 // One row per Claude family, in menu order. The CLI advertises `fable` and `opus` both as
 // a bare alias and as the full id, so the alias folds into the id it resolves to.
 const claudeModels = new Map([
@@ -231,16 +233,18 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   if (agy && !privacy && !models.length) {
     for (const id of observedModels) modelsById.set(id, id);
   }
-  const effortsFor = (model?: ModelOption) => {
-    const advertised = model?.supported_efforts;
-    // agy advertises no efforts of its own, so an empty list means the ones `agy --effort` accepts.
-    if (advertised && (advertised.length || !agy)) return advertised;
+  const effortsFor = (option?: ModelOption, id = option?.id) => {
+    if (agy && id && effortInId.test(id)) return [];
+    // An advertised model takes exactly the efforts it lists, which may be none.
+    if (option) return option.supported_efforts;
+    // A model nobody advertised, such as a typed agy id, takes what the CLI's own flag accepts.
     return settings.provider === 'codex' ? [] : efforts;
   };
+  const effortChoices = effortsFor(selected, model);
   function changeModel(model?: string) {
     const next = { ...settings, model };
     const option = model ? advertised(model) : defaultModel;
-    if (next.effort && !effortsFor(option).includes(next.effort)) delete next.effort;
+    if (next.effort && !effortsFor(option, model).includes(next.effort)) delete next.effort;
     if (next.provider === 'codex' && !option?.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
     onChange(next);
   }
@@ -282,9 +286,10 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
         advertisedOnly={agy && privacy} unavailable={ko ? '모델 숨김' : 'Model hidden'}
         fallback={(defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? (ko ? '기본 모델' : 'Default model')}
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
-    <Select variant={variant} icon={glyph(Brain)} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
+    {/* An agy model with no effort left to choose shows no control, unless a stored one still needs clearing. */}
+    {(!agy || effortChoices.length > 0 || !!settings.effort) && <Select variant={variant} icon={glyph(Brain)} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortChoices)}
       fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
-      value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>
+      value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
     {settings.provider === 'codex' && <>
       {!!selected?.service_tiers.length && <Select variant={variant} icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
         fallback={resolved(ko ? '표준' : 'Standard')} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}

@@ -1,6 +1,6 @@
 import { Children, memo, useId, useMemo, useState, type ReactNode } from 'react';
 import {
-  Bot, Brain, Check, ChevronRight, Circle, CircleDot, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal,
+  Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal,
   TriangleAlert, Wrench, type LucideIcon,
 } from 'lucide-react';
 import type { ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
@@ -14,19 +14,61 @@ import { DiffStat, UnifiedDiff } from './DiffDrawer';
 const card = 'min-w-0 rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]';
 const providerNames: Record<ProviderKind, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 
+type StepState = 'done' | 'active' | 'skipped' | 'failed' | 'pending';
+// Antigravity's `update_steps` and the Codex and Claude plans spell the same states differently.
+function stepState(status: string): StepState {
+  const state = status.toLowerCase().replace(/[\s_-]/g, '');
+  if (['done', 'completed', 'complete'].includes(state)) return 'done';
+  if (['inprogress', 'running', 'active'].includes(state)) return 'active';
+  if (state === 'skipped') return 'skipped';
+  if (['failed', 'error'].includes(state)) return 'failed';
+  return 'pending';
+}
+// The active step has no icon: it is the pulsing accent dot.
+const stepLooks: Record<StepState, { icon?: LucideIcon; tone: string; text: string; label: [string, string] }> = {
+  done: { icon: Check, tone: 'text-[var(--ok-ink)]', text: 'text-[var(--ink-muted)]', label: ['Done', '완료'] },
+  active: { tone: '', text: 'font-medium text-[var(--ink)]', label: ['In progress', '진행 중'] },
+  skipped: { icon: CircleSlash, tone: 'text-[var(--ink-muted)]', text: 'text-[var(--ink-muted)] line-through', label: ['Skipped', '건너뜀'] },
+  failed: { icon: CircleX, tone: 'text-[var(--danger-ink)]', text: 'text-[var(--danger-ink)]', label: ['Failed', '실패'] },
+  pending: { icon: Circle, tone: 'text-[var(--ink-muted)]', text: '', label: ['Pending', '대기'] },
+};
+const planRows = 7;
+
 export function PlanCard({ steps, text, ko }: { steps: PlanStep[]; text?: string; ko: boolean }) {
+  const [all, setAll] = useState(false);
+  const states = steps.map(s => stepState(s.status));
+  const count = (state: StepState) => states.filter(s => s === state).length;
+  const skipped = count('skipped');
+  const failed = count('failed');
+  const hidden = Math.max(0, steps.length - planRows);
+  // Folded, the rows shown follow the step being worked on.
+  const current = states.includes('active') ? states.indexOf('active') : states.indexOf('pending');
+  const first = all ? 0 : Math.min(Math.max(current - 3, 0), hidden);
+  const rows = all ? steps : steps.slice(first, first + planRows);
   return <section className={card + ' space-y-2 px-3.5 py-3 text-[13px]'}>
-    <h3 className="text-[11px] font-medium uppercase tracking-wide text-[var(--ink-muted)]">{ko ? '계획' : 'Plan'}</h3>
+    <header className="flex flex-wrap items-baseline gap-x-2 text-[11px] font-medium text-[var(--ink-muted)]">
+      <h3 className="uppercase tracking-wide">{ko ? '계획' : 'Plan'}</h3>
+      {steps.length > 0 && <span className="font-mono-num text-[var(--ink-secondary)]">
+        {ko ? `${count('done')}/${steps.length} 단계` : `${count('done')}/${steps.length} steps`}
+      </span>}
+      {skipped > 0 && <span>· {ko ? `건너뜀 ${skipped}` : `${skipped} skipped`}</span>}
+      {failed > 0 && <span className="text-[var(--danger-ink)]">· {ko ? `실패 ${failed}` : `${failed} failed`}</span>}
+    </header>
     {text && <p className="whitespace-pre-wrap">{text}</p>}
-    <ol className="space-y-1.5">{steps.map((s, i) => {
-      const done = s.status === 'completed';
-      const active = ['inProgress', 'in_progress', 'running'].includes(s.status);
-      const Icon = done ? Check : active ? CircleDot : Circle;
-      return <li key={i} className="flex items-start gap-2">
-        <Icon aria-label={s.status} size={14} className={'mt-0.5 shrink-0 ' + (done ? 'text-[var(--ok-ink)]' : active ? 'text-[var(--chat-accent-ink)]' : 'text-[var(--ink-muted)]')}/>
-        <span className={done ? 'text-[var(--ink-muted)] line-through' : ''}>{s.step}</span>
+    <ol className="space-y-1.5">{rows.map((s, i) => {
+      const { icon: Icon, tone, text: style, label } = stepLooks[states[first + i]];
+      return <li key={first + i} className="flex items-start gap-2">
+        {Icon ? <Icon role="img" aria-label={label[ko ? 1 : 0]} size={14} className={'mt-0.5 shrink-0 ' + tone}/>
+          : <span role="img" aria-label={label[ko ? 1 : 0]} className="mt-0.5 grid size-3.5 shrink-0 place-items-center">
+            <span className="size-2 animate-pulse rounded-full bg-[var(--chat-accent)] motion-reduce:animate-none"/>
+          </span>}
+        <span className={'min-w-0 break-words ' + style}>{s.step}</span>
       </li>;
     })}</ol>
+    {hidden > 0 && <button type="button" aria-expanded={all} onClick={() => setAll(value => !value)}
+      className="rounded-md text-[11.5px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink)] hover:underline">
+      {all ? (ko ? '접기' : 'Show less') : (ko ? `더 보기 (+${hidden})` : `Show all (+${hidden})`)}
+    </button>}
   </section>;
 }
 
@@ -165,17 +207,22 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
   };
 }
 
+// A labelled rule across the transcript, where something other than a message happened.
+function Divider({ children }: { children: ReactNode }) {
+  return <div role="separator" className="flex items-center gap-3 text-[10.5px] font-medium text-[var(--ink-muted)]">
+    <span className="h-px flex-1 bg-[var(--border)]"/>
+    {children}
+    <span className="h-px flex-1 bg-[var(--border)]"/>
+  </div>;
+}
+
 export const PriorConversation = memo(function PriorConversation({ messages, provider, ko }: {
   messages: SessionMessage[]; provider: ProviderKind; ko: boolean;
 }) {
   if (!messages.length) return null;
   return <div className="space-y-5">
     <Transcript messages={messages} provider={provider} ko={ko}/>
-    <div role="separator" className="flex items-center gap-3 text-[10.5px] font-medium text-[var(--ink-muted)]">
-      <span className="h-px flex-1 bg-[var(--border)]"/>
-      {ko ? '여기서부터 라이브 대화' : 'Live conversation continues here'}
-      <span className="h-px flex-1 bg-[var(--border)]"/>
-    </div>
+    <Divider>{ko ? '여기서부터 라이브 대화' : 'Live conversation continues here'}</Divider>
   </div>;
 });
 
@@ -235,13 +282,46 @@ function lineNumber(value: JsonValue | undefined) {
   return typeof value === 'string' && /^\d+$/.test(value) ? value : undefined;
 }
 
-function durationOf(item: ChatItem) {
-  const value = record(item.metadata)?.duration_seconds;
-  const seconds = typeof value === 'number' ? value : Number(string(value));
-  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+function amount(value: JsonValue | undefined) {
+  const number = typeof value === 'number' ? value : Number(string(value));
+  return Number.isFinite(number) && number >= 0 ? number : undefined;
 }
 
-const durationLabel = (seconds: number) => `${Number(seconds.toFixed(1))}s`;
+const durationOf = (item: ChatItem) => amount(record(item.metadata)?.duration_seconds);
+
+function durationLabel(seconds: number) {
+  if (seconds < 60) return `${Number(seconds.toFixed(1))}s`;
+  const whole = Math.round(seconds);
+  return `${Math.floor(whole / 60)}m ${whole % 60}s`;
+}
+
+const subagentTools = new Set(['invoke_subagent', 'Task', 'Agent']);
+const isSubagentCall = (item: ChatItem) =>
+  item.kind === 'subagent' || (item.kind === 'tool_call' && subagentTools.has(item.tool_name ?? ''));
+const subagentsLabel = (count: number, ko: boolean) => ko ? `에이전트 ${count}개 실행` : `Started ${count} subagents`;
+
+// What a finished subagent cost, as its CLI reports it: `Done (3 tools · 12.4k tok · 8s)`.
+// The harness publishes the three figures; Claude's own tool result is the fallback.
+function subagentStats(item: ChatItem, ko: boolean) {
+  const phase = phaseOf(item.status);
+  if (!isSubagentCall(item) || (phase && phase !== 'done')) return undefined;
+  const meta = record(item.metadata);
+  const native = record(meta?.tool_use_result);
+  const tools = amount(meta?.tool_uses) ?? amount(native?.totalToolUseCount);
+  const tokens = amount(meta?.tokens) ?? amount(native?.totalTokens);
+  const millis = amount(native?.totalDurationMs);
+  const seconds = amount(meta?.duration) ?? (millis === undefined ? undefined : millis / 1000);
+  const parts: string[] = [];
+  if (tools !== undefined) parts.push(ko ? `도구 ${tools}개` : `${tools} tool${tools === 1 ? '' : 's'}`);
+  if (tokens !== undefined) parts.push((tokens >= 1000 ? Number((tokens / 1000).toFixed(1)) + 'k' : tokens) + (ko ? ' 토큰' : ' tok'));
+  if (seconds !== undefined) parts.push(durationLabel(seconds));
+  return parts.length ? `${ko ? '완료' : 'Done'} (${parts.join(' · ')})` : undefined;
+}
+
+// Headless Antigravity refuses a tool by itself (`denied_actions`); nobody stopped it.
+const isAutoDenied = (item: ChatItem, provider: ProviderKind) =>
+  provider === 'antigravity' && item.status?.toLowerCase() === 'denied';
+const deniedLabel = (ko: boolean) => ko ? '자동 거부됨' : 'Auto-denied';
 
 function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean): StepSummary {
   const meta = record(item.metadata);
@@ -316,9 +396,15 @@ function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean): StepS
   }
   const icon = subagent ? Bot : toolIcons[item.tool_name ?? ''] ?? Wrench;
   if (provider === 'claude' && item.tool_name) {
-    const input = record(record(meta?.block)?.input);
+    const input = record(meta?.tool_input) ?? record(record(meta?.block)?.input);
     const key = claudeArguments.find(name => string(input?.[name]));
-    return { icon, name: item.tool_name, detail: key && string(input?.[key]), call: true, runsCommand: item.tool_name === 'Bash' };
+    const detail = key && string(input?.[key]);
+    // Claude Code names an edit by what it does to the file: replacing nothing creates it.
+    if (item.tool_name === 'Edit') {
+      const name = input?.old_string === '' ? (ko ? '파일 생성' : 'Create') : (ko ? '파일 수정' : 'Update');
+      return { icon, name, detail, call: !ko };
+    }
+    return { icon, name: item.tool_name, detail, call: true, runsCommand: item.tool_name === 'Bash' };
   }
   if (provider === 'codex') {
     const type = string(meta?.type);
@@ -356,16 +442,16 @@ function StatusNote({ status, ko }: { status?: string; ko: boolean }) {
 
 // One step of the assistant's work: a quiet row — status dot, icon, name, the
 // argument as a code chip, `+N −M` — that unfolds its body under a hairline rule.
-function Step({ ko, icon: Icon, name, detail, call, status, duration, stat, open, onToggle, preview, children }: {
-  ko: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string;
+function Step({ ko, icon: Icon, name, detail, call, status, denied, duration, stat, open, onToggle, preview, children }: {
+  ko: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string; denied?: boolean;
   duration?: number; stat?: ReactNode; open: boolean; onToggle: () => void; preview?: ReactNode; children?: ReactNode;
 }) {
   const phase = phaseOf(status);
-  const state = phase && phase !== 'other' ? phaseLabels[phase][ko ? 1 : 0] : undefined;
+  const state = denied ? deniedLabel(ko) : phase && phase !== 'other' ? phaseLabels[phase][ko ? 1 : 0] : undefined;
   const brief = detail?.trim().slice(0, 160).split('\n', 1)[0];
   const body = Children.toArray(children).length > 0 ? children : null;
   const below = open ? body : preview;
-  const dot = phase === 'active' ? 'animate-pulse motion-reduce:animate-none bg-[var(--chat-accent)]' : phase === 'failed' ? 'bg-[var(--danger-ink)]'
+  const dot = denied ? 'bg-[var(--warn-ink)]' : phase === 'active' ? 'animate-pulse motion-reduce:animate-none bg-[var(--chat-accent)]' : phase === 'failed' ? 'bg-[var(--danger-ink)]'
     : phase === 'done' ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]';
   const row = <>
     <span role={state ? 'img' : undefined} aria-label={state} aria-hidden={state ? undefined : true} className={'size-1.5 shrink-0 rounded-full ' + dot}/>
@@ -374,7 +460,8 @@ function Step({ ko, icon: Icon, name, detail, call, status, duration, stat, open
     {brief && <code title={detail} className="min-w-0 truncate rounded bg-[var(--surface-subtle)] px-1.5 py-px font-mono text-[11.5px] text-[var(--ink-secondary)]">{brief}</code>}
     {stat}
     {duration !== undefined && <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">{durationLabel(duration)}</span>}
-    <StatusNote status={status} ko={ko}/>
+    {denied ? <span className="shrink-0 rounded border border-[var(--warn-border)] bg-[var(--warn-bg)] px-1.5 font-[family-name:var(--chat-font)] text-[11px] font-medium text-[var(--warn-ink)]">{deniedLabel(ko)}</span>
+      : <StatusNote status={status} ko={ko}/>}
   </>;
   const rowClass = 'flex max-w-full min-w-0 items-center gap-2 rounded-md py-0.5 text-left text-[13px] text-[var(--ink-secondary)]';
   return <div className="min-w-0">
@@ -422,6 +509,7 @@ function WorkStep({ item, provider, ko, children }: {
   const tool = item.kind === 'tool_call' || item.kind === 'subagent';
   const file = item.kind === 'file_change' || item.kind === 'diff';
   const patch = itemDiff(item);
+  const stats = subagentStats(item, ko);
   const open = choice ?? (hasChildren || file || (item.kind === 'command' && (phase === 'active' || phase === 'failed')));
   const preview = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command')
     ? resultPreview(text, ko) : undefined;
@@ -436,8 +524,9 @@ function WorkStep({ item, provider, ko, children }: {
       : <pre className={output + ' max-h-60'}>{text}</pre>;
   }
 
-  return <Step ko={ko} icon={icon} name={name} detail={detail} call={call} status={item.status}
-    duration={durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : undefined}
+  return <Step ko={ko} icon={icon} name={name} detail={detail} call={call} status={item.status} denied={isAutoDenied(item, provider)}
+    duration={stats ? undefined : durationOf(item)} stat={patch ? <DiffStat diff={patch}/>
+      : stats && <span className="shrink-0 whitespace-nowrap font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
     open={open} onToggle={() => setChoice(!open)} preview={preview}>
     {content}
     {hasChildren && <div className="space-y-2">{children}</div>}
@@ -467,6 +556,7 @@ const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, c
     case 'plan':
       return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko}/> : null;
     case 'artifact':
+      if (isCompactBoundary(item)) return <Divider>{ko ? '대화 컨텍스트가 요약되었습니다' : 'Conversation compacted'}</Divider>;
       // Nested artifacts skip the root filter, so an empty one is dropped here too.
       if (!text?.trim()) return null;
       return <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]">
@@ -481,10 +571,18 @@ const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, c
 });
 
 const isPrompt = (item: ChatItem) => item.kind === 'message' && item.role === 'user';
+// Antigravity's `update_focus` says what the agent is doing right now. It is a live
+// status rather than a step: never counted, and gone once the turn ends.
+const isFocus = (item: ChatItem) =>
+  item.kind === 'artifact' && (item.title === 'focus' || record(item.metadata)?.focus === true);
+// Claude marks where it summarised the conversation so far; the marker carries no text.
+const isCompactBoundary = (item: ChatItem) => item.kind === 'artifact' && item.title === 'compact_boundary';
+// A prompt or a compaction ends what came before, so the next reply opens afresh.
+const isBreak = (item: ChatItem) => isPrompt(item) || isCompactBoundary(item);
 // Harnesses publish bookkeeping (session init, per-turn result, unknown item types) as
 // artifacts with no body. They stay in the snapshot for their metadata but are never drawn.
 const isHiddenArtifact = (item: ChatItem) =>
-  (item.kind === 'artifact' && (item.role === 'system' || !item.text?.trim()))
+  (item.kind === 'artifact' && !isCompactBoundary(item) && (item.role === 'system' || !item.text?.trim()))
   // Blocks that would draw nothing must not leave a header or a gap behind.
   || (item.kind === 'reasoning' && !item.text?.trim())
   || (item.kind === 'plan' && !item.plan_steps?.length && !item.text?.trim());
@@ -511,7 +609,7 @@ function activityRuns(items: ChatItem[]) {
 }
 
 function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, ko: boolean) {
-  let count = 0, commands = 0, reads = 0, edits = 0, failed = 0, stopped = 0;
+  let count = 0, commands = 0, reads = 0, searches = 0, edits = 0, failed = 0, denied = 0, stopped = 0;
   let duration: number | undefined;
   let active: { position: number; summary: StepSummary } | undefined;
   const patches: string[] = [];
@@ -521,11 +619,13 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
     const summary = toolSummary(item, provider, ko);
     if (summary.runsCommand) commands++;
     if (summary.icon === FileText) reads++;
+    if (summary.icon === Search) searches++;
     if (summary.icon === Pencil) edits++;
     const phase = phaseOf(item.status);
     if (phase === 'active') active = { position: count, summary };
     if (phase === 'failed') failed++;
-    if (phase === 'stopped') stopped++;
+    if (isAutoDenied(item, provider)) denied++;
+    else if (phase === 'stopped') stopped++;
     const seconds = durationOf(item);
     if (seconds !== undefined) duration = (duration ?? 0) + seconds;
     const patch = itemDiff(item);
@@ -536,10 +636,12 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
   const breakdown: string[] = [];
   if (commands) breakdown.push(ko ? `명령 ${commands}회` : `${commands} command${commands === 1 ? '' : 's'}`);
   if (reads) breakdown.push(ko ? `파일 읽기 ${reads}개` : `${reads} file${reads === 1 ? '' : 's'} read`);
+  if (searches) breakdown.push(ko ? `검색 ${searches}회` : `${searches} search${searches === 1 ? '' : 'es'}`);
   if (edits) breakdown.push(ko ? `수정 ${edits}개` : `${edits} edit${edits === 1 ? '' : 's'}`);
   if (failed) breakdown.push(ko ? `실패 ${failed}개` : `${failed} failed`);
+  if (denied) breakdown.push(ko ? `자동 거부 ${denied}개` : `${denied} auto-denied`);
   if (stopped) breakdown.push(ko ? `중단 ${stopped}개` : `${stopped} stopped`);
-  return { count, active, failed, stopped, breakdown, duration, diff: patches.join('\n') };
+  return { count, active, failed, denied, stopped, breakdown, duration, diff: patches.join('\n') };
 }
 
 function ActivityGroup({ items, descendants, provider, ko, children }: {
@@ -549,15 +651,18 @@ function ActivityGroup({ items, descendants, provider, ko, children }: {
   // disclosures and the user's group choice across streaming updates.
   const [open, setOpen] = useState<boolean>();
   const panel = useId();
-  const { count, active, failed, stopped, breakdown, duration, diff } = useMemo(
+  const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(
     () => summarizeActivity(items, descendants, provider, ko), [items, descendants, provider, ko]);
-  const outcome = ko ? `${count}개 단계${failed || stopped ? '' : ' 완료'}` : `${count} steps`;
-  const OutcomeIcon = failed || stopped ? TriangleAlert : Check;
+  const halted = failed || denied || stopped;
+  // A group that is nothing but agents launched together is named for them.
+  const outcome = items.every(isSubagentCall) ? subagentsLabel(items.length, ko)
+    : ko ? `${count}개 단계${halted ? '' : ' 완료'}` : `${count} steps`;
+  const OutcomeIcon = halted ? TriangleAlert : Check;
   return <section className={card}>
     <button type="button" aria-expanded={!!open} aria-controls={panel} onClick={() => setOpen(value => !value)}
       className="flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
       {active ? <span aria-label={ko ? '진행 중' : 'In progress'} role="img" className="mx-1 size-1.5 shrink-0 animate-pulse rounded-full bg-[var(--chat-accent)] motion-reduce:animate-none"/>
-        : <OutcomeIcon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : stopped ? 'text-[var(--ink-muted)]' : 'text-[var(--ok-ink)]')}/>}
+        : <OutcomeIcon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : denied ? 'text-[var(--warn-ink)]' : stopped ? 'text-[var(--ink-muted)]' : 'text-[var(--ok-ink)]')}/>}
       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
         <span className="max-w-full truncate font-medium text-[var(--ink)]">{active ? active.summary.name : outcome}</span>
         {active ? <>
@@ -578,6 +683,28 @@ function ActivityGroup({ items, descendants, provider, ko, children }: {
   </section>;
 }
 
+// Two or more subagent calls in a row travel together; every other step stands alone.
+function subagentFolds(run: ChatItem[]) {
+  const parts: ChatItem[][] = [];
+  for (const item of run) {
+    const last = parts[parts.length - 1];
+    if (last && isSubagentCall(item) && isSubagentCall(last[0])) last.push(item);
+    else parts.push([item]);
+  }
+  return parts;
+}
+
+// Agents launched together read as one line until someone asks for each of them.
+function SubagentFold({ items, ko, children }: { items: ChatItem[]; ko: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const phases = items.map(item => phaseOf(item.status));
+  const status = phases.includes('active') ? 'in_progress' : phases.includes('failed') ? 'failed'
+    : phases.every(phase => phase === 'done') ? 'completed' : undefined;
+  return <Step ko={ko} icon={Bot} name={subagentsLabel(items.length, ko)} status={status} open={open} onToggle={() => setOpen(value => !value)}>
+    {children}
+  </Step>;
+}
+
 export default function ChatItemRenderer({ items, provider, ko, streaming }: {
   items: ChatItem[]; provider: ProviderKind; ko: boolean;
   /** A turn is in flight, so the mark on the latest reply breathes. */
@@ -585,7 +712,7 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
 }) {
   // Native tool ids can differ from timeline item ids. Group by explicit
   // correlation, including children delivered before their parent.
-  const { rows, children } = useMemo(() => {
+  const { rows, children, focus } = useMemo(() => {
     const parents = new Map<string, ChatItem>();
     for (const item of items) {
       if (item.kind !== 'tool_call' && item.kind !== 'subagent') continue;
@@ -596,7 +723,14 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
     }
     const roots: ChatItem[] = [];
     const children = new Map<string, ChatItem[]>();
+    let focus: string | undefined;
     for (const item of items) {
+      // A focus belongs to its turn, and never takes a place in the timeline.
+      if (isPrompt(item)) focus = undefined;
+      if (isFocus(item)) {
+        focus = item.text?.trim().split('\n', 1)[0] || focus;
+        continue;
+      }
       if (isHiddenArtifact(item)) continue;
       const parent = item.parent_tool_use_id && parents.get(item.parent_tool_use_id);
       if (!parent || parent === item) roots.push(item);
@@ -606,7 +740,7 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
         children.set(parent.id, group);
       }
     }
-    return { rows: activityRuns(roots), children };
+    return { rows: activityRuns(roots), children, focus };
   }, [items]);
   function renderItem(item: ChatItem, bare: boolean, lead?: boolean, live?: boolean): ReactNode {
     const nested = children.get(item.id);
@@ -617,20 +751,30 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
   function renderRun(run: ChatItem[], bare: boolean, lead?: boolean, live?: boolean): ReactNode {
     if (run.length === 1) return renderItem(run[0], bare, lead, live);
     return <ActivityGroup key={run[0].id} items={run} descendants={children} provider={provider} ko={ko}>
-      {run.map(item => renderItem(item, true))}
+      {subagentFolds(run).map(part => part.length === 1 || part.length === run.length
+        ? part.map(item => renderItem(item, true))
+        : <SubagentFold key={part[0].id} items={part} ko={ko}>{part.map(item => renderItem(item, true))}</SubagentFold>)}
     </ActivityGroup>;
   }
   // The reply still being written is the one after the last prompt.
   let latest = -1;
-  if (streaming) for (let i = rows.length - 1; i >= 0 && !isPrompt(rows[i][0]); i--) latest = i;
-  return <div>{rows.map((run, i) => {
-    const item = run[0];
-    const before = rows[i - 1]?.[0];
-    const lead = !isPrompt(item) && (!before || isPrompt(before));
-    const gap = !before ? '' : isPrompt(item) || isPrompt(before) ? 'mt-6' : 'mt-3.5';
-    const block = renderRun(run, false, lead, i === latest);
-    return <div key={item.id} className={gap}>
-      {item.kind === 'message' ? block : <AssistantRow provider={provider} lead={lead} streaming={i === latest}>{block}</AssistantRow>}
-    </div>;
-  })}</div>;
+  if (streaming) for (let i = rows.length - 1; i >= 0 && !isBreak(rows[i][0]); i--) latest = i;
+  return <div>
+    {rows.map((run, i) => {
+      const item = run[0];
+      const before = rows[i - 1]?.[0];
+      const lead = !isBreak(item) && (!before || isBreak(before));
+      const gap = !before ? '' : isBreak(item) || isBreak(before) ? 'mt-6' : 'mt-3.5';
+      const block = renderRun(run, false, lead, i === latest);
+      return <div key={item.id} className={gap}>
+        {item.kind === 'message' || isCompactBoundary(item) ? block
+          : <AssistantRow provider={provider} lead={lead} streaming={i === latest}>{block}</AssistantRow>}
+      </div>;
+    })}
+    {streaming && focus && <p role="status" title={focus}
+      className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}>
+      <span aria-hidden="true" className="shrink-0 animate-pulse text-[var(--chat-accent)] motion-reduce:animate-none">✦</span>
+      <span className="min-w-0 truncate">{focus}</span>
+    </p>}
+  </div>;
 }
