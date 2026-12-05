@@ -598,10 +598,13 @@
   }
 }
 
-/* Orca 2-pane split workspace: side-by-side >= 640px, collapses to focused pane below 640px. */
-.ws-split-grid {
+/* Orca 2-pane split workspace: side-by-side when host >= 640px, collapses to focused pane below 640px.
+   CSS Container Queries only match descendants of the container, so `.ws-split-host` owns `ws` and `.ws-split-grid` queries it. */
+.ws-split-host {
   container-type: inline-size;
   container-name: ws;
+}
+.ws-split-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
