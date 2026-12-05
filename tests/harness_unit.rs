@@ -17,6 +17,65 @@ use std::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
+/// The harness reads the app's session archive from the crate root. This one holds
+/// what a test put in it.
+mod sessions {
+    use chat_protocol::Provider;
+    use std::sync::Mutex;
+    pub struct Summary {
+        pub title: String,
+        pub cwd: Option<String>,
+    }
+    pub struct Message {
+        pub role: String,
+        pub text: String,
+    }
+    pub struct Detail {
+        pub summary: Summary,
+        pub messages: Vec<Message>,
+    }
+    type Entry = (Provider, String, String, Vec<(String, String)>);
+    static ARCHIVE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    pub fn archive(provider: Provider, id: &str, title: &str, said: &[(&str, &str)]) {
+        let said = said.iter().map(|(role, text)| (role.to_string(), text.to_string()));
+        let entry = (provider, id.into(), title.into(), said.collect());
+        ARCHIVE.lock().unwrap().push(entry);
+    }
+    pub fn get_session_detail(provider: Provider, id: &str) -> Option<Detail> {
+        let archive = ARCHIVE.lock().unwrap();
+        let (_, _, title, said) = archive.iter().find(|e| e.0 == provider && e.1 == id)?;
+        Some(Detail {
+            summary: Summary {
+                title: title.clone(),
+                cwd: Some("/past/project".into()),
+            },
+            messages: said
+                .iter()
+                .map(|(role, text)| Message {
+                    role: role.clone(),
+                    text: text.clone(),
+                })
+                .collect(),
+        })
+    }
+}
+/// The notification queue the harness finds at the crate root.
+mod notifier {
+    use std::sync::Mutex;
+    static SENT: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+    pub fn enqueue_notification(title: &str, body: &str, action: &str) {
+        let sent = (title.into(), body.into(), action.into());
+        SENT.lock().unwrap().push(sent);
+    }
+    /// The title and body of every notification that opens `thread`.
+    pub fn sent(thread: &str) -> Vec<(String, String)> {
+        let action = format!("open_thread:{thread}");
+        let sent = SENT.lock().unwrap();
+        let about = sent.iter().filter(|n| n.2 == action);
+        about.map(|n| (n.0.clone(), n.1.clone())).collect()
+    }
+}
+
 // tempfile is not a direct dev-dependency. Atomically create a private fixture directory.
 struct Fixture(PathBuf);
 impl Fixture {
@@ -324,15 +383,15 @@ async fn finder_path_and_home_workspace() {
     let remote = m.with_remote_scope(true, false);
     let home = dirs::home_dir().unwrap();
     std::os::unix::fs::symlink(&home, home.join("home-link")).unwrap();
+    // A device that names no folder gets a workspace of its own. It is never the
+    // daemon's working directory, which the app launcher sets to `Contents/Resources`.
+    let implicit = PathBuf::from(harness::resolve_cwd(None, true).unwrap().unwrap());
+    assert!(implicit.is_absolute() && implicit.is_dir());
+    assert_ne!(implicit, std::env::current_dir().unwrap().canonicalize().unwrap());
+    assert_eq!(implicit, home.canonicalize().unwrap().join("nocap-workspace"));
+    assert_eq!(harness::resolve_cwd(None, false).unwrap(), None);
     for approvals in [false, true] {
         let device = m.with_remote_scope(true, approvals);
-        assert_eq!(
-            device
-                .create_thread(Provider::Codex, None, None, None, None, "implicit-home")
-                .await
-                .unwrap_err(),
-            "remote_cwd_not_allowed"
-        );
         for cwd in [
             "/",
             "~",
@@ -366,7 +425,8 @@ async fn finder_path_and_home_workspace() {
         )
         .await
         .unwrap_err();
-    assert!(err.contains("not an existing directory"));
+    // A wire code, not an English sentence with a Mac path in it.
+    assert_eq!(err, "cwd_not_found");
     let t = remote
         .create_thread(
             Provider::Codex,
@@ -1766,13 +1826,9 @@ async fn idle_cli_processes_are_reaped_and_threads_can_be_closed() {
     // The thread and its transcript stay, and the next turn brings the CLI back on
     // the session the old process reported.
     assert_eq!(m.list_threads().len(), 1);
-    let session = format!("session:{id}");
-    assert!(
-        m.get_snapshot(&id)
-            .unwrap()
-            .items
-            .iter()
-            .any(|i| i.id == session)
+    assert_eq!(
+        m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(),
+        Some("session-authoritative")
     );
     m.send_turn(&id, "hold", None, "after-reap").await.unwrap();
     let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
@@ -1782,13 +1838,11 @@ async fn idle_cli_processes_are_reaped_and_threads_can_be_closed() {
     // A thread with a running turn is never reaped.
     assert_eq!(m.reap_idle(Duration::ZERO), 0);
 
-    assert_eq!(
-        m.with_remote_scope(true, true)
-            .close_thread(&id)
-            .await
-            .unwrap_err(),
-        "forbidden"
-    );
+    // A device closes only what is shared with it, and only with the write scope.
+    m.set_remote_shared(&id, false).unwrap();
+    let close = async |write| m.with_remote_scope(write, true).close_thread(&id).await;
+    assert_eq!(close(true).await.unwrap_err(), "thread_not_found");
+    assert_eq!(close(false).await.unwrap_err(), "permission_denied");
     let mut rx = m.subscribe_thread(&id).unwrap();
     m.close_thread(&id).await.unwrap();
     exited(&second).await;
@@ -2114,6 +2168,336 @@ async fn websocket_commands_do_not_hold_up_the_socket() {
         ack,
         json!({"op":"command_ack","command_id":"slow","ok":true,"thread_id":"thread-x"})
     );
+    server.abort();
+    m.shutdown().await;
+}
+
+/// Asks before each of three shell commands. The last one is a pipeline.
+const CLAUDE_BASH: &str = r#"
+if sys.argv[1:]==['--version']:
+    print('fixture 1.0')
+    sys.exit(0)
+def ask(n, command):
+    emit(dict(type='control_request',request_id=n,request=dict(subtype='can_use_tool',tool_name='Bash',tool_use_id=n,input=dict(command=command))))
+def allowed(resp, command):
+    assert resp['response']==dict(behavior='allow',updatedInput=dict(command=command)), resp
+for r in frames():
+    if r['type']=='control_request':
+        if r['request']['subtype']=='initialize':
+            emit(dict(type='system',subtype='init',session_id='session-grants',model='sonnet',slash_commands=[]))
+        emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
+    elif r['type']=='user':
+        if r['message']['content'][0]['text']=='go': ask('a1','git status')
+    elif r['type']=='control_response':
+        resp=r['response']
+        if resp['request_id']=='a1':
+            allowed(resp,'git status')
+            ask('a2','git diff --stat')
+        elif resp['request_id']=='a2':
+            allowed(resp,'git diff --stat')
+            ask('a3','git log | head')
+        else:
+            assert resp['response']==dict(behavior='deny',message='User declined',interrupt=False), resp
+            emit(dict(type='result',subtype='success',is_error=False,result='done',usage=dict(input_tokens=1,output_tokens=1)))
+"#;
+
+#[tokio::test]
+async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
+    let f = Fixture::new();
+    f.install("claude", CLAUDE_BASH);
+    let m = f.manager();
+    let caps = m.probe_capabilities().await;
+    let claude = caps.iter().find(|c| c.provider == Provider::Claude).unwrap();
+    assert!(claude.available && claude.supports_steer);
+    let id = create(&m, &f, Provider::Claude).await;
+    let turn = m.send_turn(&id, "go", None, "go").await.unwrap().turn_id;
+    let command = |a: &ApprovalRequest| a.tool_input.as_ref().unwrap()["command"].clone();
+    let options = |a: &ApprovalRequest| a.options.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
+
+    let first = next_approval(&m, &id).await;
+    assert_eq!(command(&first), "git status");
+    assert_eq!(options(&first), ["accept", "accept_session", "decline", "cancel"]);
+    // Whoever looked away is told, without the arguments of the command.
+    let notice = ("🔐 Claude Code 승인 필요".to_string(), "git status".to_string());
+    assert_eq!(notifier::sent(&id), [notice.clone()]);
+
+    // Accepting for the session answers the next `git` call without asking. A pipeline
+    // is never covered, and cannot be accepted for the session either.
+    m.resolve_approval(&first.approval_id, decision(&first, "accept_session"))
+        .unwrap();
+    let piped = until(&m, &id, |s| {
+        s.pending_approvals.first().is_some_and(|a| a.approval_id != first.approval_id)
+    })
+    .await
+    .pending_approvals
+    .remove(0);
+    assert_eq!(command(&piped), "git log | head");
+    assert_eq!(options(&piped), ["accept", "decline", "cancel"]);
+    assert_eq!(notifier::sent(&id), [notice, ("🔐 Claude Code 승인 필요".into(), "git log".into())]);
+
+    // A message sent while the turn runs reaches the CLI and joins that turn.
+    assert_eq!(
+        m.steer_turn(&id, "stale", "x", "stale").await.unwrap_err(),
+        "turn_mismatch"
+    );
+    m.steer_turn(&id, &turn, "그리고 이것도", "steer").await.unwrap();
+    let said = |v: &Value| v["message"]["content"][0]["text"].clone();
+    let users = || {
+        let frames = log(&f, "claude");
+        let users = frames.iter().filter(|v| v["type"] == "user");
+        users.map(said).collect::<Vec<_>>()
+    };
+    // The write was acknowledged. The fixture logs the frame once it has read it.
+    for _ in 0..300 {
+        if users().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(users(), ["go", "그리고 이것도"]);
+    let snapshot = m.get_snapshot(&id).unwrap();
+    assert!(snapshot.items.iter().any(|i| {
+        i.role == ChatRole::User && i.text == "그리고 이것도" && i.turn_id.as_deref() == Some(&*turn)
+    }));
+    assert_eq!(snapshot.thread.active_turn_id.as_deref(), Some(&*turn));
+
+    m.resolve_approval(&piped.approval_id, decision(&piped, "decline"))
+        .unwrap();
+    until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(completion(&m, &id, &turn).0, "completed");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_recovers_from_a_refused_turn_and_a_hung_interrupt() {
+    let f = Fixture::new();
+    f.install(
+        "codex",
+        &CODEX
+            .replace(
+                "        prompt=params['input'][0]['text']\n",
+                "        prompt=params['input'][0]['text']\n        if params.get('model')=='refused':\n            emit(dict(id=r['id'],error=dict(code=-32000,message='model refused')))\n            continue\n",
+            )
+            .replace(
+                "        assert params==dict(threadId=t,turnId=turn)\n",
+                "        assert params==dict(threadId=t,turnId=turn)\n        if (root/'hang').exists(): continue\n",
+            ),
+    );
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let before = m.get_snapshot(&id).unwrap().thread;
+
+    // Settings that Codex turns down do not stay on the thread.
+    let refused = ProviderSettings::Codex(CodexSettings {
+        model: Some("refused".into()),
+        ..Default::default()
+    });
+    m.send_turn(&id, "hello", Some(refused), "refused").await.unwrap_err();
+    let after = m.get_snapshot(&id).unwrap().thread;
+    assert_eq!((after.settings, after.model), (before.settings, before.model));
+    assert_eq!(after.active_turn_id, None);
+
+    // An app-server that never answers the interrupt cannot keep the turn open.
+    let turn = m.send_turn(&id, "hold", None, "hold").await.unwrap().turn_id;
+    let pid = fs::read_to_string(f.0.join("owned.pid")).unwrap();
+    fs::write(f.0.join("hang"), []).unwrap();
+    m.set_rpc_timeout(Duration::from_millis(300));
+    m.interrupt_turn(&id, None, "stop").await.unwrap();
+    until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(completion(&m, &id, &turn), ("interrupted".into(), None));
+    exited(&pid).await;
+
+    // The next turn starts a new app-server and resumes the thread on it.
+    fs::remove_file(f.0.join("hang")).unwrap();
+    m.set_rpc_timeout(Duration::from_secs(20));
+    let next = m.send_turn(&id, "hold", None, "again").await.unwrap().turn_id;
+    assert_ne!(fs::read_to_string(f.0.join("owned.pid")).unwrap(), pid);
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.active_turn_id, Some(next));
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn continue_from_carries_a_bounded_preamble_into_a_fresh_chat() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    let past = format!("past-{}", Uuid::new_v4());
+    let long = "가".repeat(5000);
+    let mut said: Vec<(&str, String)> = (0..30)
+        .map(|n| (if n % 2 == 0 { "user" } else { "assistant" }, format!("turn-{n}. {long}")))
+        .collect();
+    said.push(("assistant", "마지막 답변".into()));
+    let borrowed: Vec<_> = said.iter().map(|(role, text)| (*role, text.as_str())).collect();
+    sessions::archive(Provider::Codex, &past, "지난 대화", &borrowed);
+    let from = |id: &str| {
+        Some(ContinueFrom {
+            provider: Provider::Codex,
+            session_id: id.into(),
+        })
+    };
+    const INTRO: &str = "This chat continues an earlier OpenAI Codex conversation.";
+    const CARRY_ON: &str = "이전 대화에 이어서 계속 진행해 주세요.";
+
+    // A continued chat is a new native conversation: `resume_id` is dropped.
+    let t = m
+        .create_thread_ext(Provider::Claude, f.cwd(), Some("resume".into()), from(&past), None, None, "continue")
+        .await
+        .unwrap();
+    assert_eq!(t.title, "지난 대화");
+    assert_eq!(t.native_resume_id.as_deref(), Some("session-authoritative"));
+    let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
+    assert!(!argv.contains("--resume"), "{argv}");
+    // The fixture asks for an approval once it has read the prompt.
+    next_approval(&m, &t.thread_id).await;
+    let frames = log(&f, "claude");
+    let sent = frames.iter().find(|v| v["type"] == "user").unwrap();
+    let text = sent["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with(INTRO) && text.ends_with(CARRY_ON), "{text}");
+    assert!(text.contains("Title: 지난 대화\nFolder: /past/project\n"));
+    // The newest turns are kept, each clipped, and the whole stays near 6 KB.
+    assert!(text.contains("[Assistant]\n마지막 답변") && text.contains("[Assistant]\nturn-29. "));
+    assert!(!text.contains("turn-0. ") && !text.contains(&long));
+    assert!(text.len() < 7 * 1024, "{}", text.len());
+    // The transcript shows the earlier conversation and what was asked, not the preamble.
+    let items = m.get_snapshot(&t.thread_id).unwrap().items;
+    assert!(items.iter().any(|i| i.id == "hist:0" && i.role == ChatRole::User && i.turn_id.is_none()));
+    assert!(items.iter().any(|i| i.id == "hist:30" && i.role == ChatRole::Assistant && i.text == "마지막 답변"));
+    assert!(items.iter().any(|i| i.role == ChatRole::User && i.turn_id.is_some() && i.text == CARRY_ON));
+    assert!(!items.iter().any(|i| i.text.contains(INTRO)));
+
+    // Antigravity gets no `--conversation=`, and only the first turn carries the context.
+    let t = m
+        .create_thread_ext(Provider::Antigravity, f.cwd(), Some("resume".into()), from(&past), None, Some("이어서".into()), "continue-agy")
+        .await
+        .unwrap();
+    assert_eq!(t.title, "지난 대화");
+    until(&m, &t.thread_id, |s| s.thread.active_turn_id.is_none()).await;
+    m.send_turn(&t.thread_id, "again", None, "again").await.unwrap();
+    until(&m, &t.thread_id, |s| s.thread.active_turn_id.is_none()).await;
+    let argv = fs::read_to_string(f.0.join("agy.argv")).unwrap();
+    assert!(!argv.contains("--conversation"), "{argv}");
+    let frames = log(&f, "agy");
+    let sent: Vec<_> = frames.iter().map(|v| v["message"]["content"].as_str().unwrap()).collect();
+    assert!(sent[0].starts_with(INTRO) && sent[0].ends_with("\n\n이어서"), "{}", sent[0]);
+    assert_eq!(sent[1], "again");
+
+    // A session nobody can read leaves no thread behind, and its ID is never a flag.
+    let open = m.list_threads().len();
+    for (id, code) in [("past-unknown", "session_unavailable"), ("--flag", "invalid_resume_id")] {
+        let err = m
+            .create_thread_ext(Provider::Claude, f.cwd(), None, from(id), None, None, id)
+            .await
+            .unwrap_err();
+        assert_eq!(err, code);
+    }
+    assert_eq!(m.list_threads().len(), open);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resumed_chat_shows_its_history_title_and_native_id() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    let native = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    f.install("codex", &CODEX.replace("t = 'thread-x'", &format!("t = '{native}'")));
+    let m = f.manager();
+    let session = format!("resumed-{}", Uuid::new_v4());
+    sessions::archive(Provider::Claude, &session, "예전 세션", &[("user", "질문"), ("assistant", "답")]);
+
+    // The worktree this chat ran in was removed after its branch merged.
+    let gone = f.0.join(".claude/worktrees/merged").display().to_string();
+    let fresh = m.create_thread(Provider::Claude, Some(gone.clone()), None, None, None, "fresh");
+    assert_eq!(fresh.await.unwrap_err(), "cwd_not_found");
+    let t = m
+        .create_thread(Provider::Claude, Some(gone), Some(session.clone()), None, None, "resume")
+        .await
+        .unwrap();
+    assert_eq!(t.cwd, f.cwd());
+    assert_eq!(t.title, "예전 세션");
+    let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
+    assert!(argv.contains(&format!(r#""--resume={session}""#)), "{argv}");
+    let said: Vec<_> = m
+        .get_snapshot(&t.thread_id)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|i| i.id.starts_with("hist:"))
+        .map(|i| (i.id, i.role, i.text, i.turn_id))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("hist:0".into(), ChatRole::User, "질문".into(), None),
+            ("hist:1".into(), ChatRole::Assistant, "답".into(), None)
+        ]
+    );
+    // The ID the CLI reported reaches clients on the thread itself.
+    let ReplayResult::Events(events) = m.replay_since(&t.thread_id, None, 0) else {
+        panic!()
+    };
+    assert!(events.iter().any(|e| matches!(&e.payload,
+        HarnessEventPayload::ThreadUpdated { thread }
+            if thread.native_resume_id.as_deref() == Some("session-authoritative"))));
+
+    // The session archive names a Codex chat by its rollout file. Codex wants the UUID.
+    let rollout = format!("rollout-2026-12-05T10-00-00-{native}");
+    let t = m
+        .create_thread(Provider::Codex, f.cwd(), Some(rollout), None, None, "rollout")
+        .await
+        .unwrap();
+    assert_eq!(t.native_resume_id.as_deref(), Some(native));
+    let resumed = log(&f, "codex").into_iter().find(|v| v["method"] == "thread/resume").unwrap();
+    assert_eq!(resumed["params"]["threadId"], native);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_closes_a_shared_thread_over_the_socket_only_with_write() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    let (revoke, _) = tokio::sync::broadcast::channel(4);
+    let write = Arc::new(AtomicBool::new(true));
+    let granted = write.clone();
+    let (mut ws, server) = ws_connect(&m, move || {
+        let granted = granted.clone();
+        Some(harness::ws::WsDevice {
+            id: "device".into(),
+            revocations: revoke.subscribe(),
+            scope: Box::new(move || {
+                Some(harness::RemoteScope {
+                    write: granted.load(Ordering::SeqCst),
+                    approvals: false,
+                })
+            }),
+        })
+    })
+    .await;
+    let mut close = async |command: &str| {
+        let frame = json!({"op":"close_thread","command_id":command,"thread_id":id});
+        ws_send(&mut ws, frame).await;
+        loop {
+            // The capability probe may announce itself again in between.
+            let reply = ws_recv(&mut ws).await;
+            if reply["op"] != "hello" {
+                assert_eq!(reply["op"], "command_ack");
+                assert_eq!((&reply["command_id"], &reply["thread_id"]), (&json!(command), &json!(id)));
+                return (reply["ok"].clone(), reply["error"].clone());
+            }
+        }
+    };
+    // What the desktop does not share is not there to close.
+    m.set_remote_shared(&id, false).unwrap();
+    assert_eq!(close("private").await, (json!(false), json!("thread_not_found")));
+    m.set_remote_shared(&id, true).unwrap();
+    write.store(false, Ordering::SeqCst);
+    assert_eq!(close("read-only").await, (json!(false), json!("permission_denied")));
+    assert!(m.get_snapshot(&id).is_some());
+    write.store(true, Ordering::SeqCst);
+    assert_eq!(close("write").await, (json!(true), Value::Null));
+    assert!(m.get_snapshot(&id).is_none() && m.list_threads().is_empty());
     server.abort();
     m.shutdown().await;
 }
