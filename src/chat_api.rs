@@ -281,12 +281,15 @@ fn project_transcript(
 }
 
 /// Size of the earlier-conversation context that seeds a continued thread.
+#[cfg(test)]
 const CONTINUE_PREAMBLE_BYTES: usize = 6 * 1024;
 /// One earlier message may take this much of it.
+#[cfg(test)]
 const CONTINUE_MESSAGE_CHARS: usize = 1_200;
 
 /// The first prompt of a fresh thread that picks up where `detail` left off: as many
 /// of its newest messages as fit the budget, oldest first, then the user's own prompt.
+#[cfg(test)]
 fn continuation_prompt(detail: &crate::sessions::SessionDetail, prompt: Option<&str>) -> String {
     let mut kept = Vec::new();
     let mut used = 0;
@@ -560,34 +563,15 @@ pub async fn post_harness_thread(
         .command_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let (mut cwd, mut resume_id, mut initial_prompt) = (req.cwd, req.resume_id, req.initial_prompt);
-    if let Some(from) = req.continue_from {
-        let kind = provider_kind(from.provider);
-        let lookup = tokio::task::spawn_blocking(move || {
-            crate::sessions::get_session_detail(kind, &from.session_id)
-        });
-        let Some(detail) = lookup.await.ok().flatten() else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "session_not_found" })),
-            )
-                .into_response();
-        };
-        // The earlier turns travel in the prompt, so the provider's CLI need not know the session.
-        initial_prompt = Some(continuation_prompt(&detail, initial_prompt.as_deref()));
-        resume_id = None;
-        if cwd.as_deref().is_none_or(|cwd| cwd.trim().is_empty()) {
-            cwd = detail.summary.cwd.filter(|cwd| FsPath::new(cwd).is_dir());
-        }
-    }
     match state
         .harness
-        .create_thread(
+        .create_thread_ext(
             req.provider,
-            cwd,
-            resume_id,
+            req.cwd,
+            req.resume_id,
+            req.continue_from,
             req.settings,
-            initial_prompt,
+            req.initial_prompt,
             &cmd_id,
         )
         .await
