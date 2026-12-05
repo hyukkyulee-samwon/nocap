@@ -1,14 +1,24 @@
 use super::*;
 
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The first CLI whose `--help` was seen to list `manual` under `--permission-mode`.
+const MANUAL_MODE_SINCE: (u64, u64, u64) = (2, 1, 336);
+/// Changed lines of one side of an edit that an approval card shows.
+const DIFF_LINES: usize = 400;
+const LAUNCH_ERROR_CHARS: usize = 400;
+
 pub(super) struct ClaudeManager {
     bin: PathBuf,
     commands: Mutex<Vec<String>>,
+    /// The model list of the last `initialize` reply. Empty until a CLI has answered one.
+    models: Mutex<Vec<ModelOption>>,
 }
 impl ClaudeManager {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self {
             bin,
             commands: Mutex::default(),
+            models: Mutex::default(),
         }
     }
     pub(super) async fn probe(&self) -> ProviderCapabilities {
@@ -32,26 +42,12 @@ impl ClaudeManager {
             }
             _ => return unavailable(cap, "version_probe_failed".into()),
         }
-        cap.models = [
-            "fable",
-            "opus",
-            "sonnet",
-            "claude-fable-5-2",
-            "claude-opus-5-5",
-        ]
-        .into_iter()
-        .map(|name| ModelOption {
-            id: name.into(),
-            display_name: name.into(),
-            description: None,
-            default_effort: None,
-            supported_efforts: ["low", "medium", "high", "xhigh", "max"]
-                .map(String::from)
-                .to_vec(),
-            service_tiers: vec![],
-            is_default: false,
-        })
-        .collect();
+        let learned = lock(&self.models).clone();
+        cap.models = if learned.is_empty() {
+            fallback_models()
+        } else {
+            learned
+        };
         cap.permission_modes = [
             "default",
             "acceptEdits",
@@ -62,8 +58,35 @@ impl ClaudeManager {
         ]
         .map(String::from)
         .to_vec();
+        if manual_supported(cap.cli_version.as_deref()) {
+            cap.permission_modes.insert(1, "manual".into());
+        }
         cap.slash_commands = lock(&self.commands).clone();
         cap
+    }
+    /// Keep what an `initialize` reply says about the CLI: its models and its commands.
+    fn learn(&self, m: &HarnessManager, response: &Value) {
+        let models = parse_models(&response["models"]);
+        let commands: Vec<String> = array(&response["commands"])
+            .filter_map(|c| c.as_str().map(str::to_owned).or_else(|| string(c, "name")))
+            .collect();
+        let mut changed = false;
+        if !models.is_empty() {
+            let mut known = lock(&self.models);
+            changed = *known != models;
+            *known = models;
+        }
+        // `system/init` carries the authoritative list once a turn has run.
+        if !commands.is_empty() {
+            let mut known = lock(&self.commands);
+            if known.is_empty() {
+                *known = commands;
+                changed = true;
+            }
+        }
+        if changed {
+            *lock(&m.inner.capability_cache) = None;
+        }
     }
     pub(super) async fn launch(
         &self,
@@ -111,12 +134,131 @@ impl ClaudeManager {
         let pipe = Pipe::spawn(cmd, m, Some(id), move |m, p, msg| {
             stream.frame(m, p, &tid, &msg)
         })?;
-        if let Err(e) = control(&pipe, json!({"subtype":"initialize","hooks":null})).await {
-            pipe.close().await;
-            return Err(e);
+        let response = match control(&pipe, json!({"subtype":"initialize","hooks":null})).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Closing waits for the CLI to exit, so its last stderr lines are in.
+                pipe.close().await;
+                return Err(launch_error(e, pipe.stderr_tail()));
+            }
+        };
+        self.learn(m, &response);
+        // An unset mode is whatever the CLI is configured for, which may never ask.
+        if s.permission_mode.is_none()
+            && let Some(mode) =
+                string(&response, "current_permission_mode").filter(|mode| valid_cli_value(mode))
+        {
+            m.modify_summary(id, |thread| {
+                if let ProviderSettings::Claude(settings) = &mut thread.settings
+                    && settings.permission_mode.is_none()
+                {
+                    settings.permission_mode = Some(mode);
+                }
+            });
         }
         Ok(())
     }
+}
+fn model(id: &str, name: &str, is_default: bool) -> ModelOption {
+    ModelOption {
+        id: id.into(),
+        display_name: name.into(),
+        description: None,
+        default_effort: None,
+        supported_efforts: EFFORTS.map(String::from).to_vec(),
+        service_tiers: vec![],
+        is_default,
+    }
+}
+/// Shown until a CLI has answered `initialize` with its own list.
+fn fallback_models() -> Vec<ModelOption> {
+    vec![
+        model("claude-fable-5-2", "Fable 5.2", false),
+        model("claude-opus-5-5", "Opus 5.5", true),
+        model("sonnet", "Sonnet", false),
+        model("haiku", "Haiku", false),
+    ]
+}
+/// The `models` of an `initialize` reply, one entry per model. The CLI lists `default`
+/// next to the alias it resolves to, and may list an alias next to its full ID.
+fn parse_models(models: &Value) -> Vec<ModelOption> {
+    // Each kept entry with the model it resolves to.
+    let mut out: Vec<(String, ModelOption)> = Vec::new();
+    for m in array(models) {
+        let Some(id) = string(m, "value")
+            .or_else(|| string(m, "id"))
+            .filter(|id| valid_cli_value(id))
+        else {
+            continue;
+        };
+        let resolved = string(m, "resolvedModel").unwrap_or_else(|| id.clone());
+        let option = ModelOption {
+            display_name: string(m, "displayName")
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| id.clone()),
+            description: string(m, "description"),
+            default_effort: None,
+            supported_efforts: array(&m["supportedEffortLevels"])
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect(),
+            service_tiers: vec![],
+            is_default: id == "default" || m["is_default"] == true || m["isDefault"] == true,
+            id,
+        };
+        let same = out.iter_mut().find(|(known_resolved, known)| {
+            *known_resolved == resolved || known.id == resolved || *known_resolved == option.id
+        });
+        let Some((_, known)) = same else {
+            out.push((resolved, option));
+            continue;
+        };
+        let is_default = known.is_default || option.is_default;
+        if known.id == "default" {
+            // Name the model itself and mark it, rather than list "Default" beside it.
+            *known = option;
+        } else if option.id != "default" && known.display_name == known.id {
+            known.display_name = option.display_name;
+        }
+        known.is_default = is_default;
+    }
+    out.into_iter().map(|(_, option)| option).collect()
+}
+fn manual_supported(cli_version: Option<&str>) -> bool {
+    let mut parts = cli_version
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or_default()
+        .split('.')
+        .map(|part| part.parse::<u64>().ok());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) => {
+            (major, minor, patch) >= MANUAL_MODE_SINCE
+        }
+        _ => false,
+    }
+}
+/// Why the CLI did not come up, from what it wrote to stderr before it exited.
+fn launch_error(error: String, stderr: Option<String>) -> String {
+    let Some(stderr) = stderr else { return error };
+    if stderr.contains("No conversation found") {
+        return "session_unavailable".into();
+    }
+    // An address or a credential in a CLI message must not travel to a paired device.
+    let secret = |word: &str| {
+        let opaque = word.len() >= 32
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.=+".contains(c));
+        word.contains('@') || word.starts_with("sk-") || opaque
+    };
+    let words: Vec<&str> = stderr
+        .split_whitespace()
+        .map(|word| if secret(word) { "[redacted]" } else { word })
+        .collect();
+    let text = words.join(" ");
+    let skip = text.chars().count().saturating_sub(LAUNCH_ERROR_CHARS);
+    let tail: String = text.chars().skip(skip).collect();
+    format!("{error}: {tail}")
 }
 pub(super) async fn control(p: &Pipe, request: Value) -> Result<Value> {
     let id = format!("c{}", p.next.fetch_add(1, Ordering::Relaxed));
@@ -247,21 +389,19 @@ impl Stream {
                 }
             }
             Some("system") if v["subtype"] == "init" => {
-                m.bind(id, p, string(v, "session_id"));
-                if let Some(model) = string(v, "model") {
-                    m.modify_summary(id, |s| s.model = Some(model));
+                // The session ID lives on the summary. It is not a transcript item.
+                if m.bind(id, p, string(v, "session_id")) {
+                    let model = string(v, "model");
+                    // Published even without a model, so clients learn the bound session.
+                    m.modify_summary(id, |s| {
+                        if model.is_some() {
+                            s.model = model;
+                        }
+                    });
                 }
                 if let Ok(commands) = serde_json::from_value(v["slash_commands"].clone()) {
                     *lock(&m.inner.claude.commands) = commands;
                 }
-                let mut i = item(
-                    format!("session:{id}"),
-                    None,
-                    ChatItemKind::Artifact,
-                    v.clone(),
-                );
-                i.role = ChatRole::System;
-                m.publish_event(id, None, Payload::ItemUpserted { item: i });
             }
             Some("stream_event") => self.partial(m, id, turn, v),
             Some("assistant") => self.assistant(m, id, turn, v),
@@ -289,8 +429,8 @@ impl Stream {
                             }
                             .into(),
                         );
-                        if let Some(output) = b["content"].as_str() {
-                            i.text = output.into();
+                        if let Some(output) = tool_result_text(&b["content"]) {
+                            i.text = output;
                         }
                         i.metadata["tool_result"] = b.clone();
                         i.metadata["tool_use_result"] = v["tool_use_result"].clone();
@@ -324,14 +464,7 @@ impl Stream {
             }
             Some("result") => {
                 if let Some(turn) = turn {
-                    let mut result = item(
-                        format!("result:{turn}"),
-                        Some(turn),
-                        ChatItemKind::Artifact,
-                        v.clone(),
-                    );
-                    result.role = ChatRole::System;
-                    m.publish_event(id, Some(turn), Payload::ItemUpserted { item: result });
+                    // Usage and cost are the whole of a result. It is not a transcript item.
                     let mut u = usage(&v["usage"]);
                     u.total_cost_usd = v["total_cost_usd"].as_f64();
                     m.publish_event(id, Some(turn), Payload::TokenUsageUpdated { usage: u });
@@ -374,7 +507,9 @@ impl Stream {
             Some("content_block_start") => {
                 stream.uncommitted.push_back(index);
                 let i = block(stream.block_id(index, b), turn, parent, b);
-                m.publish_event(id, turn, Payload::ItemUpserted { item: i });
+                if !empty_artifact(&i) {
+                    m.publish_event(id, turn, Payload::ItemUpserted { item: i });
+                }
             }
             Some("content_block_delta") => {
                 if !stream.ids.contains_key(&index) {
@@ -388,9 +523,8 @@ impl Stream {
                     }
                     Some("thinking_delta") => string(d, "thinking")
                         .map(|delta| Payload::ReasoningDelta { item_id, delta }),
-                    Some("input_json_delta") => {
-                        string(d, "partial_json").map(|delta| Payload::TextDelta { item_id, delta })
-                    }
+                    // A tool's input arrives whole in the assistant envelope. Its partial
+                    // JSON is not the tool's output and must not become the item's text.
                     _ => None,
                 };
                 if let Some(ev) = payload {
@@ -424,6 +558,9 @@ impl Stream {
                 index as u64
             };
             let mut i = block(stream.block_id(index, b), turn, parent.clone(), b);
+            if empty_artifact(&i) {
+                continue;
+            }
             i.status = Some("completed".into());
             let mut metadata = header.clone();
             metadata["block"] = b.clone();
@@ -465,6 +602,104 @@ fn block(id: String, turn: Option<&str>, parent: Option<String>, b: &Value) -> C
     i.parent_tool_use_id = parent;
     i
 }
+/// A block type this code does not know, with nothing to show for it.
+fn empty_artifact(i: &ChatItem) -> bool {
+    i.kind == ChatItemKind::Artifact && i.text.trim().is_empty()
+}
+/// A tool result is either a string or content blocks, of which only text is shown.
+fn tool_result_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.into());
+    }
+    let parts: Vec<&str> = array(content).filter_map(|b| b["text"].as_str()).collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+/// One hunk that replaces `old` with `new`. Line numbers are unknown, so it starts at 1.
+fn hunk(out: &mut String, old: &str, new: &str) {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (removed, added) = (old.len().min(DIFF_LINES), new.len().min(DIFF_LINES));
+    let start = |count: usize| usize::from(count > 0);
+    out.push_str(&format!(
+        "\n@@ -{},{removed} +{},{added} @@",
+        start(removed),
+        start(added)
+    ));
+    for (sign, lines) in [('-', &old[..removed]), ('+', &new[..added])] {
+        for line in lines {
+            out.push('\n');
+            out.push(sign);
+            out.push_str(line);
+        }
+    }
+    let hidden = old.len() + new.len() - removed - added;
+    if hidden > 0 {
+        out.push_str(&format!("\n\\ {hidden} more lines not shown"));
+    }
+}
+/// What an approval card shows in place of the raw tool input.
+fn describe_tool(a: &mut ApprovalRequest, name: &str, input: &Value) {
+    match name {
+        "Bash" => {
+            a.command = string(input, "command");
+            a.description = string(input, "description");
+        }
+        "Edit" | "MultiEdit" | "Write" => {
+            let Some(path) = string(input, "file_path") else {
+                return;
+            };
+            let mut diff = if name == "Write" {
+                format!("--- /dev/null\n+++ {path}")
+            } else {
+                format!("--- {path}\n+++ {path}")
+            };
+            let edit = |diff: &mut String, e: &Value| {
+                hunk(
+                    diff,
+                    e["old_string"].as_str().unwrap_or_default(),
+                    e["new_string"].as_str().unwrap_or_default(),
+                )
+            };
+            if name == "Write" {
+                hunk(&mut diff, "", input["content"].as_str().unwrap_or_default());
+            } else if let Some(edits) = input["edits"].as_array() {
+                edits.iter().for_each(|e| edit(&mut diff, e));
+            } else {
+                edit(&mut diff, input);
+            }
+            a.diff = Some(diff);
+            a.description = Some(path);
+        }
+        _ => {}
+    }
+}
+/// A question the CLI sent without options is asked as free text.
+fn questions(input: &Value) -> Vec<UserInputQuestion> {
+    array(&input["questions"])
+        .filter_map(|q| {
+            let question = string(q, "question")?;
+            Some(UserInputQuestion {
+                id: question.clone(),
+                question,
+                header: string(q, "header").unwrap_or_default(),
+                options: serde_json::from_value(q["options"].clone()).unwrap_or_default(),
+                is_secret: false,
+                multi_select: q["multiSelect"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+/// The rules the CLI offers for not asking again, kept to this session. An approval
+/// must not write lasting rules into the user's settings files.
+fn session_permissions(suggestions: &Value) -> Vec<Value> {
+    array(suggestions)
+        .filter(|s| s.is_object())
+        .cloned()
+        .map(|mut s| {
+            s["destination"] = json!("session");
+            s
+        })
+        .collect()
+}
 fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>, v: &Value) {
     let key = v["request_id"].clone();
     let r = &v["request"];
@@ -493,32 +728,37 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
     a.item_id = string(r, "tool_use_id");
     let input = r["input"].clone();
     a.tool_input = Some(input.clone());
+    let mut suggestions = vec![];
     if is_question {
-        a.questions = array(&input["questions"])
-            .map(|q| {
-                let question = string(q, "question")?;
-                Some(UserInputQuestion {
-                    id: question.clone(),
-                    question,
-                    header: string(q, "header").unwrap_or_default(),
-                    options: serde_json::from_value(q["options"].clone()).ok()?,
-                    is_secret: false,
-                    multi_select: q["multiSelect"].as_bool().unwrap_or(false),
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+        a.questions = questions(&input);
+    } else {
+        describe_tool(&mut a, name, &input);
+        suggestions = session_permissions(&r["permission_suggestions"]);
+        // Only offered when the CLI named what it would stop asking about.
+        if !suggestions.is_empty() && !a.options.iter().any(|o| o.id == "accept_session") {
+            let option = ApprovalOption {
+                id: "accept_session".into(),
+                label: "accept session".into(),
+                style: "secondary".into(),
+            };
+            a.options.insert(1.min(a.options.len()), option);
+        }
     }
     m.approval(p, key.clone(), a, APPROVAL_TIMEOUT, move |decision| {
         let response = match decision {
-            Some(d) if d.decision == "accept" => {
+            Some(d) if d.decision == "accept" || d.decision == "accept_session" => {
                 let mut input = input;
+                let mut allow = json!({"behavior":"allow"});
+                if d.decision == "accept_session" {
+                    allow["updatedPermissions"] = json!(suggestions);
+                }
                 if is_question && let Some(answers) = d.answers {
                     let answers: std::collections::BTreeMap<_, _> = answers.into_iter()
                         .map(|(q, values)| (q, values.join(", "))).collect();
                     input["answers"] = json!(answers);
                 }
-                json!({"behavior":"allow","updatedInput":input})
+                allow["updatedInput"] = input;
+                allow
             }
             Some(d) if d.decision == "cancel" =>
                 json!({"behavior":"deny","message":"User cancelled","interrupt":true}),
@@ -557,4 +797,453 @@ pub(super) fn validate_answers(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A stand-in CLI: a shell script that answers `--version` and then plays `body`.
+    struct Cli(PathBuf);
+    impl Cli {
+        fn new(version: &str, body: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = std::env::temp_dir().join(format!("nocap-claude-{}", uid()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\n{body}"
+            );
+            fs::write(dir.join("claude"), script).unwrap();
+            fs::set_permissions(dir.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir)
+        }
+        fn manager(&self) -> HarnessManager {
+            HarnessManager::with_binaries(
+                self.0.join("codex"),
+                self.0.join("claude"),
+                self.0.join("agy"),
+            )
+        }
+        async fn create(&self, m: &HarnessManager, prompt: Option<&str>) -> Result<String> {
+            let cwd = Some(self.0.display().to_string());
+            m.create_thread(
+                Provider::Claude,
+                cwd,
+                None,
+                None,
+                prompt.map(str::to_owned),
+                "create",
+            )
+            .await
+            .map(|thread| thread.thread_id)
+        }
+    }
+    impl Drop for Cli {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    /// A shell line that writes one frame to stdout.
+    fn emit(frame: Value) -> String {
+        let frame = frame.to_string();
+        assert!(!frame.contains('\''));
+        format!("printf '%s\\n' '{frame}'\n")
+    }
+    fn initialized(response: Value) -> String {
+        format!(
+            "read -r _\n{}",
+            emit(json!({"type":"control_response","response":
+                {"subtype":"success","request_id":"c1","response":response}}))
+        )
+    }
+    async fn until(
+        m: &HarnessManager,
+        id: &str,
+        done: impl Fn(&ThreadSnapshot) -> bool,
+    ) -> ThreadSnapshot {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = m.get_snapshot(id).unwrap();
+                if done(&snapshot) {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the thread never reached the expected state")
+    }
+    fn tool_approval(name: &str, input: Value) -> ApprovalRequest {
+        let mut a = request("thread", None, Provider::Claude, ApprovalKind::ToolUse, name);
+        describe_tool(&mut a, name, &input);
+        a
+    }
+
+    #[test]
+    fn fallback_models_are_unique_and_named() {
+        let models = fallback_models();
+        let rows: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.display_name.as_str(), m.is_default))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("claude-fable-5-2", "Fable 5.2", false),
+                ("claude-opus-5-5", "Opus 5.5", true),
+                ("sonnet", "Sonnet", false),
+                ("haiku", "Haiku", false),
+            ]
+        );
+        assert!(models.iter().all(|m| m.supported_efforts == EFFORTS));
+    }
+
+    #[test]
+    fn initialize_models_are_deduplicated_and_labelled() {
+        let efforts = json!(["low", "high"]);
+        let models = parse_models(&json!([
+            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)",
+             "description":"Opus 5.5 · Best","supportedEffortLevels":efforts},
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5",
+             "description":"For complex work","supportedEffortLevels":efforts},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2"},
+            {"value":"claude-fable-5-2","displayName":"claude-fable-5-2"},
+            {"id":"claude-opus-5-5","displayName":"Opus 5.5 (full ID)"},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5"},
+            {"value":"--flag","displayName":"Not a model"},
+            {"displayName":"No ID"},
+        ]));
+        let rows: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.display_name.as_str(), m.is_default))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("opus", "Opus 5.5", true),
+                ("fable", "Fable 5.2", false),
+                ("haiku", "haiku", false),
+            ]
+        );
+        assert_eq!(models[0].description.as_deref(), Some("For complex work"));
+        assert_eq!(models[0].supported_efforts, ["low", "high"]);
+        assert!(models[1].supported_efforts.is_empty());
+
+        // `default` stays when nothing else names the model it resolves to, in any order.
+        let lone = parse_models(&json!([
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5"},
+            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default"},
+        ]));
+        assert_eq!((lone.len(), &*lone[1].id, lone[1].is_default), (2, "default", true));
+        let late = parse_models(&json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"},
+            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default"},
+        ]));
+        assert_eq!(late.len(), 1);
+        assert_eq!((&*late[0].display_name, late[0].is_default), ("Opus 5.5", true));
+        assert!(parse_models(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn manual_mode_needs_a_cli_known_to_list_it() {
+        assert!(manual_supported(Some("2.1.336 (Claude Code)")));
+        assert!(manual_supported(Some("2.2.0")));
+        for old in [Some("2.1.335 (Claude Code)"), Some("fixture 1.0"), Some(""), None] {
+            assert!(!manual_supported(old), "{old:?}");
+        }
+    }
+
+    #[test]
+    fn array_tool_result_is_joined_text() {
+        let blocks = json!([
+            {"type":"text","text":"a.txt"},
+            {"type":"image","source":{"type":"base64","data":"AAAA"}},
+            {"type":"text","text":"b.txt"},
+        ]);
+        assert_eq!(tool_result_text(&blocks).as_deref(), Some("a.txt\nb.txt"));
+        assert_eq!(tool_result_text(&json!("plain")).as_deref(), Some("plain"));
+        assert_eq!(tool_result_text(&json!([{"type":"image"}])), None);
+        assert_eq!(tool_result_text(&Value::Null), None);
+    }
+
+    #[test]
+    fn bash_and_edit_approvals_are_readable() {
+        let bash = tool_approval(
+            "Bash",
+            json!({"command":"cargo test","description":"Run the tests"}),
+        );
+        assert_eq!(bash.command.as_deref(), Some("cargo test"));
+        assert_eq!(bash.description.as_deref(), Some("Run the tests"));
+        assert_eq!(bash.diff, None);
+
+        let edit = tool_approval(
+            "Edit",
+            json!({"file_path":"/w/src/a.rs","old_string":"let a = 1;\n-- b\n","new_string":"let a = 2;"}),
+        );
+        assert_eq!(edit.description.as_deref(), Some("/w/src/a.rs"));
+        assert_eq!(
+            edit.diff.as_deref(),
+            Some("--- /w/src/a.rs\n+++ /w/src/a.rs\n@@ -1,2 +1,1 @@\n-let a = 1;\n--- b\n+let a = 2;")
+        );
+        assert_eq!(edit.command, None);
+
+        let multi = tool_approval(
+            "MultiEdit",
+            json!({"file_path":"a.rs","edits":[
+                {"old_string":"x","new_string":"y"},{"old_string":"","new_string":"z"}]}),
+        );
+        assert_eq!(
+            multi.diff.as_deref(),
+            Some("--- a.rs\n+++ a.rs\n@@ -1,1 +1,1 @@\n-x\n+y\n@@ -0,0 +1,1 @@\n+z")
+        );
+
+        let write = tool_approval("Write", json!({"file_path":"new.txt","content":"one\ntwo\n"}));
+        assert_eq!(write.description.as_deref(), Some("new.txt"));
+        assert_eq!(
+            write.diff.as_deref(),
+            Some("--- /dev/null\n+++ new.txt\n@@ -0,0 +1,2 @@\n+one\n+two")
+        );
+
+        let long = "line\n".repeat(DIFF_LINES + 3);
+        let capped = tool_approval("Write", json!({"file_path":"big.txt","content":long}));
+        let diff = capped.diff.unwrap();
+        assert_eq!(diff.lines().filter(|l| l.starts_with("+line")).count(), DIFF_LINES);
+        assert!(diff.ends_with("\n\\ 3 more lines not shown"), "{diff}");
+
+        let other = tool_approval("Read", json!({"file_path":"a.rs"}));
+        assert_eq!((other.command, other.diff, other.description), (None, None, None));
+    }
+
+    #[test]
+    fn question_without_options_is_free_text() {
+        let asked = questions(&json!({"questions":[
+            {"header":"Pick","question":"Which?","multiSelect":true,
+             "options":[{"label":"A","description":"First"},{"label":"B"}]},
+            {"header":"Name","question":"What name?"},
+            {"header":"Broken","question":"Malformed?","options":[{"description":"no label"}]},
+            {"header":"No question text"},
+        ]}));
+        let rows: Vec<_> = asked
+            .iter()
+            .map(|q| (q.question.as_str(), q.options.len(), q.multi_select))
+            .collect();
+        assert_eq!(
+            rows,
+            [("Which?", 2, true), ("What name?", 0, false), ("Malformed?", 0, false)]
+        );
+        let answer = |name: &str| ApprovalResolution {
+            decision: "accept".into(),
+            answers: Some(
+                [
+                    ("Which?".to_owned(), vec!["A".to_owned()]),
+                    ("What name?".to_owned(), vec![name.to_owned()]),
+                    ("Malformed?".to_owned(), vec!["anything".to_owned()]),
+                ]
+                .into(),
+            ),
+            updated_input: None,
+            revision: None,
+        };
+        assert_eq!(validate_answers(&asked, &answer("nocap")), Ok(()));
+        assert!(validate_answers(&asked, &answer(" ")).is_err());
+    }
+
+    #[test]
+    fn session_permissions_never_outlive_the_session() {
+        let kept = session_permissions(&json!([
+            {"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}],
+             "behavior":"allow","destination":"localSettings"},
+            {"type":"setMode","mode":"acceptEdits","destination":"session"},
+            "not a rule",
+        ]));
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|rule| rule["destination"] == "session"));
+        assert_eq!(kept[0]["rules"][0]["ruleContent"], "ls:*");
+        assert!(session_permissions(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn launch_error_explains_and_redacts() {
+        assert_eq!(launch_error("transport_closed".into(), None), "transport_closed");
+        assert_eq!(
+            launch_error(
+                "transport_closed".into(),
+                Some("No conversation found with session ID: 0b1c".into())
+            ),
+            "session_unavailable"
+        );
+        let error = launch_error(
+            "transport_closed".into(),
+            Some(
+                "Error: not logged in\n  account someone@example.com\n  key sk-ant-abc123 \
+                 token 0123456789abcdef0123456789abcdef"
+                    .into(),
+            ),
+        );
+        assert_eq!(
+            error,
+            "transport_closed: Error: not logged in account [redacted] key [redacted] token [redacted]"
+        );
+        let long = launch_error("rpc_timeout".into(), Some("가".repeat(5000)));
+        assert_eq!(long.chars().count(), "rpc_timeout: ".len() + LAUNCH_ERROR_CHARS);
+    }
+
+    #[tokio::test]
+    async fn turn_has_no_empty_artifacts_and_readable_tools() {
+        let stream = |event: Value| {
+            emit(json!({"type":"stream_event","event":event,"parent_tool_use_id":null}))
+        };
+        let input = json!({"command":"ls -la","description":"List files"});
+        let tool = json!({"type":"tool_use","id":"tool-1","name":"Bash","input":input});
+        let body = [
+            initialized(json!({
+                "current_permission_mode":"auto",
+                "commands":[{"name":"help","description":"Get help"}],
+                "models":[
+                    {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},
+                    {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5",
+                     "supportedEffortLevels":["low","max"]},
+                    {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"},
+                ],
+            })),
+            "read -r _\n".into(),
+            emit(json!({"type":"system","subtype":"init","session_id":"native-1",
+                "model":"claude-opus-5-5","slash_commands":["help","clear"]})),
+            stream(json!({"type":"message_start","message":{"id":"m1"}})),
+            stream(json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"text","text":""}})),
+            stream(json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"안녕"}})),
+            stream(json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}})),
+            stream(json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls -la\"}"}})),
+            stream(json!({"type":"content_block_start","index":2,
+                "content_block":{"type":"block_added_later","data":{}}})),
+            emit(json!({"type":"assistant","message":{"id":"m1","content":[
+                {"type":"text","text":"안녕하세요"},tool,{"type":"block_added_later","data":{}}]}})),
+            emit(json!({"type":"control_request","request_id":"p1","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-1","input":input,
+                "permission_suggestions":[{"type":"addRules","behavior":"allow",
+                    "rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"destination":"localSettings"}]}})),
+            "read -r reply\nprintf '%s\\n' \"$reply\" > \"$0.reply\"\n".into(),
+            emit(json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"tool-1","content":[
+                    {"type":"text","text":"a.txt"},{"type":"text","text":"b.txt"}]}]}})),
+            emit(json!({"type":"result","subtype":"success","is_error":false,"result":"done",
+                "usage":{"input_tokens":3,"output_tokens":2},"total_cost_usd":0.02})),
+            "cat > /dev/null\n".into(),
+        ]
+        .concat();
+        let cli = Cli::new("2.1.336 (Claude Code)", &body);
+        let m = cli.manager();
+        // Before any CLI has answered `initialize`, the list is the static one.
+        assert_eq!(m.probe_capabilities().await[1].models, fallback_models());
+        let id = cli.create(&m, Some("hi")).await.unwrap();
+
+        let waiting = until(&m, &id, |s| !s.pending_approvals.is_empty()).await;
+        let approval = &waiting.pending_approvals[0];
+        assert_eq!(approval.command.as_deref(), Some("ls -la"));
+        assert_eq!(approval.description.as_deref(), Some("List files"));
+        let options: Vec<_> = approval.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(options, ["accept", "accept_session", "decline", "cancel"]);
+        // The running tool card has no output yet. Its input JSON is not output.
+        let running = waiting.items.iter().find(|i| i.id == "tool-1").unwrap();
+        assert_eq!(running.text, "");
+        assert_eq!(running.metadata["block"]["input"], input);
+        m.resolve_approval(
+            &approval.approval_id,
+            ApprovalResolution {
+                decision: "accept_session".into(),
+                answers: None,
+                updated_input: None,
+                revision: Some(approval.revision),
+            },
+        )
+        .unwrap();
+
+        let done = until(&m, &id, |s| s.token_usage.is_some()).await;
+        assert_eq!(done.thread.status, ThreadRunStatus::Idle);
+        assert_eq!(done.token_usage.unwrap().total_cost_usd, Some(0.02));
+        assert_eq!(done.thread.native_resume_id.as_deref(), Some("native-1"));
+        assert_eq!(done.thread.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            done.thread.settings,
+            ProviderSettings::Claude(ClaudeSettings {
+                permission_mode: Some("auto".into()),
+                ..Default::default()
+            })
+        );
+        let kinds: Vec<_> = done.items.iter().map(|i| (i.kind, i.text.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (ChatItemKind::Message, "hi"),
+                (ChatItemKind::Message, "안녕하세요"),
+                (ChatItemKind::ToolCall, "a.txt\nb.txt"),
+            ]
+        );
+        assert_eq!(done.items[2].status.as_deref(), Some("completed"));
+
+        let reply: Value =
+            serde_json::from_str(&fs::read_to_string(cli.0.join("claude.reply")).unwrap()).unwrap();
+        assert_eq!(
+            reply["response"]["response"],
+            json!({"behavior":"allow","updatedInput":input,"updatedPermissions":[
+                {"type":"addRules","behavior":"allow",
+                 "rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"destination":"session"}]})
+        );
+
+        let cap = &m.probe_capabilities().await[1];
+        let models: Vec<_> = cap
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.display_name.as_str(), m.is_default))
+            .collect();
+        assert_eq!(models, [("opus", "Opus 5.5", true), ("haiku", "Haiku 5.5", false)]);
+        assert_eq!(cap.slash_commands, ["help", "clear"]);
+        assert_eq!(cap.permission_modes[..2], ["default", "manual"]);
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_fills_commands_and_keeps_an_explicit_mode() {
+        let body = [
+            initialized(json!({"current_permission_mode":"auto","commands":[{"name":"help"},"clear"]})),
+            "cat > /dev/null\n".into(),
+        ]
+        .concat();
+        let cli = Cli::new("fixture 1.0", &body);
+        let m = cli.manager();
+        let settings = ProviderSettings::Claude(ClaudeSettings {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        });
+        let cwd = Some(cli.0.display().to_string());
+        let thread = m
+            .create_thread(Provider::Claude, cwd, None, Some(settings.clone()), None, "create")
+            .await
+            .unwrap();
+        assert_eq!(thread.settings, settings);
+        let cap = &m.probe_capabilities().await[1];
+        assert_eq!(cap.slash_commands, ["help", "clear"]);
+        assert_eq!(cap.models, fallback_models());
+        assert!(!cap.permission_modes.iter().any(|mode| mode == "manual"));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_launch_says_why() {
+        for (stderr, expected) in [
+            ("No conversation found with session ID: 0b1c", "session_unavailable"),
+            ("Error: not logged in", "transport_closed: Error: not logged in"),
+        ] {
+            let cli = Cli::new("fixture 1.0", &format!("read -r _\necho '{stderr}' >&2\nexit 1\n"));
+            let m = cli.manager();
+            assert_eq!(cli.create(&m, None).await.unwrap_err(), expected);
+            assert!(m.list_threads().is_empty());
+            m.shutdown().await;
+        }
+    }
 }
