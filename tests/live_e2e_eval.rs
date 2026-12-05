@@ -427,6 +427,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
             provider: Provider::Codex,
             cwd: Some("/tmp".into()),
             resume_id: None,
+            continue_from: None,
             settings: None,
             initial_prompt: Some("테스트".into()),
         })

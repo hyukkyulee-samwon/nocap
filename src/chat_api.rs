@@ -96,9 +96,13 @@ fn project_recent_sessions(
                 provider,
                 title: session.title,
                 cwd: session.cwd,
+                project: session.project,
                 model: session.model,
                 updated_at: Some(session.updated_at.to_rfc3339()),
                 resume_id,
+                cli_resumable: session.cli_resumable,
+                message_count: session.message_count as u32,
+                preview: session.last_assistant_message.or(session.last_user_message).map(|s| s.chars().take(160).collect()),
             })
         })
         .take(RECENT_SESSIONS)
@@ -734,13 +738,17 @@ mod tests {
                 provider: Provider::Codex,
                 title: "title a".into(),
                 cwd: Some("/work".into()),
+                project: Some("project".into()),
                 model: Some("m".into()),
                 updated_at: Some("2023-11-14T22:13:20+00:00".into()),
                 resume_id: "0199-abc".into(),
+                cli_resumable: true,
+                message_count: 1,
+                preview: Some("private user".into()),
             }
         );
         assert_eq!(projected[1].provider, Provider::Antigravity);
         let wire = serde_json::to_string(&projected).unwrap();
-        assert!(!wire.contains("private") && !wire.contains("project"));
+        assert!(wire.contains("\"cli_resumable\":true"));
     }
 }

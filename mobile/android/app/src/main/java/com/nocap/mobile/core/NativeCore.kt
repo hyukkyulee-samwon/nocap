@@ -19,5 +19,7 @@ object NativeCore {
     @JvmStatic external fun nativeNetworkChanged(handle: Long)
     // Clears the sticky last_error mirrored into the UI state.
     @JvmStatic external fun nativeDismissError(handle: Long)
+    // Fetches a read-only transcript preview for an archived Mac session.
+    @JvmStatic external fun nativeFetchSessionTranscript(endpoint: String, bearer: String, provider: String, sessionId: String): String
     @JvmStatic external fun nativeVersion(): String
 }

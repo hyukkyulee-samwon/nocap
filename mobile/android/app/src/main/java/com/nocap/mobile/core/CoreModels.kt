@@ -95,6 +95,7 @@ data class ProviderCapabilities(
 @Serializable
 data class HarnessThreadSummary(
     @SerialName("thread_id") val threadId: String,
+    @SerialName("native_resume_id") val nativeResumeId: String? = null,
     val provider: Provider,
     val title: String,
     val cwd: String? = null,
@@ -233,16 +234,20 @@ data class CookOrderProjection(
     @SerialName("is_active_local") val isActiveLocal: Boolean = false,
 )
 
-/** An archived session on the Mac that can be resumed as a live thread. */
+/** An archived session on the Mac that can be resumed as a live thread or continued in CLI. */
 @Serializable
 data class RemoteRecentSession(
     val id: String,
     val provider: String,
     val title: String,
     val cwd: String? = null,
+    val project: String? = null,
     val model: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("resume_id") val resumeId: String,
+    @SerialName("cli_resumable") val cliResumable: Boolean = true,
+    @SerialName("message_count") val messageCount: Int = 0,
+    val preview: String? = null,
 ) {
     /** Null when the Mac reports a provider this build does not know. */
     val providerKind: Provider?
@@ -253,6 +258,37 @@ data class RemoteRecentSession(
             else -> null
         }
 }
+
+@Serializable
+data class RecentWorkspace(
+    val path: String,
+    val project: String = "",
+    val provider: String = "",
+)
+
+@Serializable
+data class ContinueFrom(
+    val provider: Provider,
+    @SerialName("session_id") val sessionId: String,
+)
+
+@Serializable
+data class RemoteSessionTranscript(
+    val id: String,
+    val provider: Provider,
+    val title: String,
+    val cwd: String? = null,
+    val project: String? = null,
+    @SerialName("cli_resumable") val cliResumable: Boolean = true,
+    val items: List<ChatItem> = emptyList(),
+)
+
+@Serializable
+data class TranscriptReply(
+    val ok: Boolean = false,
+    val error: String? = null,
+    val transcript: RemoteSessionTranscript? = null,
+)
 
 @Serializable
 data class CommandAckState(
@@ -281,6 +317,7 @@ data class MobileUiState(
     @SerialName("cook_order") val cookOrder: List<CookOrderProjection> = emptyList(),
     val threads: List<HarnessThreadSummary> = emptyList(),
     @SerialName("recent_sessions") val recentSessions: List<RemoteRecentSession> = emptyList(),
+    @SerialName("recent_cwds") val recentCwds: List<RecentWorkspace> = emptyList(),
     @SerialName("selected_thread_id") val selectedThreadId: String? = null,
     @SerialName("active_snapshot") val activeSnapshot: ThreadSnapshot? = null,
     @SerialName("pending_approvals_total") val pendingApprovalsTotal: ULong = 0uL,
