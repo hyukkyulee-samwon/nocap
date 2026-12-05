@@ -355,6 +355,82 @@ struct TRUpdateStatus: Decodable {
     let updating: Bool
 }
 
+/// Local server origin shared by the web view, the health probe, and every API call.
+enum NocapEndpoint {
+    static let base = URL(string: "http://127.0.0.1:4747")!
+
+    static func api(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:4747/api/\(path)") ?? base
+    }
+}
+
+struct TRRemoteDevice: Decodable {
+    let device_id: String
+    let last_seen_at: String?
+}
+
+/// Mirrors `chat_protocol::RemoteStatus`. Everything beyond the two flags is optional so a
+/// server that is older or newer than this wrapper never breaks decoding.
+struct TRRemoteStatus: Decodable {
+    let enabled: Bool
+    let listening: Bool
+    let port: Int?
+    let bind_address: String?
+    let tailscale_ip: String?
+    let tailscale_dns: String?
+    let tunnel_mode: String?
+    let tunnel_url: String?
+    let cloudflared_installed: Bool?
+    let devices: [TRRemoteDevice]?
+    let last_error: String?
+}
+
+/// The slice of `chat_protocol::HarnessThreadSummary` the wrapper needs to know whether a turn is live.
+struct TRThreadActivity: Decodable {
+    let thread_id: String
+    let status: String?
+    let active_turn_id: String?
+    let pending_approval_count: Int?
+
+    var isActive: Bool {
+        if let turn = active_turn_id, !turn.isEmpty { return true }
+        return status == "running" || status == "stopping" || status == "needs_approval"
+    }
+}
+
+/// "Tailscale" / "Cloudflare" / "Direct" for an enabled gateway.
+func remoteModeLabel(_ status: TRRemoteStatus) -> String {
+    switch status.tunnel_mode ?? "none" {
+    case "cloudflare":
+        return "Cloudflare"
+    case "tailscale_serve":
+        return "Tailscale"
+    default:
+        if let ip = status.tailscale_ip, !ip.isEmpty, status.bind_address == ip {
+            return "Tailscale"
+        }
+        return "Direct"
+    }
+}
+
+/// One-line popover summary: "Off", "Tailscale · 2 devices · 1 active", "Cloudflare · starting…".
+func remoteStatusSummary(_ status: TRRemoteStatus?, now: Date = Date()) -> String {
+    guard let status = status else { return "Checking…" }
+    guard status.enabled else { return "Off" }
+    let mode = remoteModeLabel(status)
+    guard status.listening else { return "\(mode) · starting…" }
+    let devices = status.devices ?? []
+    var parts = [mode, devices.count == 1 ? "1 device" : "\(devices.count) devices"]
+    let active = devices.filter { device in
+        guard let seen = parseISO8601Date(device.last_seen_at) else { return false }
+        return now.timeIntervalSince(seen) < 120
+    }.count
+    if active > 0 {
+        parts.append("\(active) active")
+    }
+    return parts.joined(separator: " · ")
+}
+
 // MARK: - Store
 
 final class RadarStore: ObservableObject {
@@ -365,28 +441,167 @@ final class RadarStore: ObservableObject {
     @Published var updateAvailable = false
     @Published var latestVersion: String?
     @Published var isUpdating = false
+    @Published var remote: TRRemoteStatus?
+    @Published var remoteBusy = false
+    @Published var remoteError: String?
+    @Published var pendingApprovalCount = 0
+    @Published var pendingApprovalThreadID: String?
     var onStatusChange: ((String) -> Void)?
     var onConnectionLost: (() -> Void)?
+    /// Fired after every remote/turn poll with "should the Mac stay awake right now?".
+    var onKeepAwakeChange: ((Bool) -> Void)?
+    /// Fired when the quick toggle cannot pick a tunnel on its own and the pairing sheet must decide.
+    var onRemoteNeedsPairing: (() -> Void)?
 
     private var timer: Timer?
     private var latestRequestID: UInt64 = 0
     private var inFlightRegularRefresh = false
     private var inFlightForceRefresh = false
     private var pendingRegularRefresh = false
+    private var hasActiveTurn = false
+    private var remoteStatusFailures = 0
+    private var activityFailures = 0
+    /// A poll that fails this many times in a row stops counting as "still enabled / still running".
+    private let keepAwakeFailureLimit = 4
 
     func startPolling() {
         timer?.invalidate()
         refresh(forceBackend: false)
         fetchSetupStatus()
         fetchUpdateStatus()
+        refreshKeepAwakeSignals()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh(forceBackend: false)
+            self?.refreshKeepAwakeSignals()
         }
     }
 
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+    }
+
+    /// Remote gateway state plus live-turn state: the two inputs to the idle-sleep assertion.
+    func refreshKeepAwakeSignals() {
+        fetchRemoteStatus()
+        fetchThreadActivity()
+    }
+
+    private func publishKeepAwake() {
+        onKeepAwakeChange?((remote?.enabled ?? false) || hasActiveTurn)
+    }
+
+    func fetchRemoteStatus() {
+        var req = URLRequest(url: NocapEndpoint.api("remote/status"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        req.timeoutInterval = 8
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let decoded: TRRemoteStatus? = {
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data else { return nil }
+                return try? JSONDecoder().decode(TRRemoteStatus.self, from: data)
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let decoded = decoded {
+                    self.remoteStatusFailures = 0
+                    self.remote = decoded
+                    if decoded.enabled && decoded.listening {
+                        self.remoteError = nil
+                    }
+                } else {
+                    // One missed poll (server restarting, Mac just woke) must not drop the assertion.
+                    self.remoteStatusFailures += 1
+                    if self.remoteStatusFailures >= self.keepAwakeFailureLimit {
+                        self.remote = nil
+                    }
+                }
+                self.publishKeepAwake()
+            }
+        }.resume()
+    }
+
+    func fetchThreadActivity() {
+        var req = URLRequest(url: NocapEndpoint.api("harness/threads"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        req.timeoutInterval = 8
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let decoded: [TRThreadActivity]? = {
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data else { return nil }
+                return try? JSONDecoder().decode([TRThreadActivity].self, from: data)
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let threads = decoded {
+                    self.activityFailures = 0
+                    self.hasActiveTurn = threads.contains { $0.isActive }
+                    let waiting = threads.filter { ($0.pending_approval_count ?? 0) > 0 }
+                    self.pendingApprovalCount = waiting.reduce(0) { $0 + ($1.pending_approval_count ?? 0) }
+                    self.pendingApprovalThreadID = waiting.first?.thread_id
+                } else {
+                    self.activityFailures += 1
+                    if self.activityFailures >= self.keepAwakeFailureLimit {
+                        self.hasActiveTurn = false
+                        self.pendingApprovalCount = 0
+                        self.pendingApprovalThreadID = nil
+                    }
+                }
+                self.publishKeepAwake()
+            }
+        }.resume()
+    }
+
+    /// Quick toggle from the menu bar popover. Turning on reuses the stable Tailscale HTTPS name when
+    /// MagicDNS exists, then a Cloudflare tunnel; with neither available the pairing sheet has to choose.
+    func setRemoteEnabled(_ enabled: Bool) {
+        guard !remoteBusy else { return }
+        var req: URLRequest
+        if enabled {
+            let tunnel: String
+            if let dns = remote?.tailscale_dns, !dns.isEmpty {
+                tunnel = "tailscale_serve"
+            } else if remote?.cloudflared_installed == true {
+                tunnel = "cloudflare"
+            } else {
+                onRemoteNeedsPairing?()
+                return
+            }
+            var body: [String: Any] = ["bind_addr": "127.0.0.1", "tunnel": tunnel]
+            if let port = remote?.port, port > 0 {
+                body["port"] = port
+            }
+            req = URLRequest(url: NocapEndpoint.api("remote/enable"))
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        } else {
+            req = URLRequest(url: NocapEndpoint.api("remote/disable"))
+        }
+        req.httpMethod = "POST"
+        // Bringing a tunnel up can take a while; never leave the switch spinning forever.
+        req.timeoutInterval = 60
+        remoteBusy = true
+        remoteError = nil
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            let ok = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
+            let decoded = ok ? data.flatMap { try? JSONDecoder().decode(TRRemoteStatus.self, from: $0) } : nil
+            let failure: String? = {
+                if ok { return nil }
+                if let data = data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let message = obj["error"] as? String, !message.isEmpty {
+                    return message
+                }
+                return err?.localizedDescription ?? "Remote access could not be changed"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.remoteBusy = false
+                self.remoteError = failure
+                if let decoded = decoded {
+                    self.remoteStatusFailures = 0
+                    self.remote = decoded
+                    self.publishKeepAwake()
+                }
+                self.fetchRemoteStatus()
+            }
+        }.resume()
     }
 
     func fetchUpdateStatus() {
@@ -624,7 +839,71 @@ struct MenuBarPopoverView: View {
     let onOpenWindow: () -> Void
     let onOpenSettings: () -> Void
     let onOpenBrowser: () -> Void
+    let onOpenPairing: () -> Void
+    let onOpenThread: (String) -> Void
     let onQuit: () -> Void
+
+    private var remoteIsOn: Bool { store.remote?.enabled ?? false }
+
+    private var remoteDotColor: Color {
+        guard let remote = store.remote, remote.enabled else { return Color.primary.opacity(0.25) }
+        return remote.listening
+            ? Color(red: 0.09, green: 0.64, blue: 0.29)
+            : Color(red: 0.85, green: 0.47, blue: 0.02)
+    }
+
+    /// Remote mobile gateway: live state, on/off switch, and a shortcut to the pairing QR.
+    private var remoteRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: "iphone")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Mobile Remote")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(remoteDotColor)
+                            .frame(width: 5, height: 5)
+                        Text(store.remoteBusy ? "Working…" : remoteStatusSummary(store.remote))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button("Pair…", action: onOpenPairing)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Open mobile pairing (QR) in the dashboard")
+                Toggle("", isOn: Binding(
+                    get: { remoteIsOn },
+                    set: { store.setRemoteEnabled($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(store.remoteBusy || store.remote == nil)
+                .help(remoteIsOn ? "Turn off remote mobile access" : "Turn on remote mobile access")
+            }
+            if let problem = store.remoteError ?? (remoteIsOn ? store.remote?.last_error : nil), !problem.isEmpty {
+                Text(problem)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(Color(red: 0.86, green: 0.15, blue: 0.15))
+                    .lineLimit(2)
+            } else if remoteIsOn {
+                Text("Mac stays awake while remote is on (a closed lid on battery still sleeps).")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -875,6 +1154,32 @@ struct MenuBarPopoverView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+
+            Divider()
+
+            if store.pendingApprovalCount > 0, let threadID = store.pendingApprovalThreadID {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                    Text(store.pendingApprovalCount == 1
+                         ? "1 approval waiting"
+                         : "\(store.pendingApprovalCount) approvals waiting")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Button("Review") { onOpenThread(threadID) }
+                        .font(.system(size: 10, weight: .semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.12))
+
+                Divider()
+            }
+
+            remoteRow
 
             Divider()
 
@@ -1248,12 +1553,46 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
     }
 }
 
-final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     private var retryCount = 0
+    private var retryPending = false
+    /// Bumped on every successful load so a retry queued before it never reloads a healthy page.
+    private var loadGeneration = 0
+    /// The load generation the most recent failure belongs to.
+    private var retryGeneration = 0
     private var healAttempts = 0
+    private var activeDownloads: [WKDownload] = []
+    private var cancelledDownloads = Set<ObjectIdentifier>()
     var onSyncRequested: (() -> Void)?
     var onGoogleBillingRequested: ((String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
+    /// Asked (rate-limited by the owner) to make sure the server is up while the page keeps failing to load.
+    var onBackendUnreachable: (() -> Void)?
+
+    static func isLocalNocapURL(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return url.scheme?.lowercased() == "http"
+            && (host == "127.0.0.1" || host == "localhost")
+            && url.port == 4747
+    }
+
+    /// Only the dashboard's own files may be saved: its blob:/data: exports and its own HTTP endpoints.
+    private static func isLocalDownloadSource(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() ?? "" {
+        case "data":
+            return true
+        case "blob":
+            let raw = url.absoluteString.lowercased()
+            return raw.hasPrefix("blob:http://127.0.0.1:4747/") || raw.hasPrefix("blob:http://localhost:4747/")
+        default:
+            return isLocalNocapURL(url)
+        }
+    }
+
+    func loadDashboard(in webView: WKWebView) {
+        let req = URLRequest(url: NocapEndpoint.base, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        webView.load(req)
+    }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "nocapSync" {
@@ -1370,12 +1709,13 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             decisionHandler(.allow)
             return
         }
+        // `<a download href="blob:…">` ("Save as .md") arrives here: hand it to WKDownload instead of cancelling.
+        if navigationAction.shouldPerformDownload, Self.isLocalDownloadSource(url) {
+            decisionHandler(.download)
+            return
+        }
         let scheme = url.scheme?.lowercased() ?? ""
-        let host = url.host?.lowercased() ?? ""
-        let isLocalNocap = scheme == "http"
-            && (host == "127.0.0.1" || host == "localhost")
-            && url.port == 4747
-        if isLocalNocap {
+        if Self.isLocalNocapURL(url) {
             decisionHandler(.allow)
             return
         }
@@ -1399,12 +1739,10 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             healAttempts += 1
             decisionHandler(.cancel)
             if let heal = onBackendBroken {
-                heal {
+                heal { [weak self, weak webView] in
                     DispatchQueue.main.async {
-                        if let url = URL(string: "http://127.0.0.1:4747") {
-                            let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-                            webView.load(req)
-                        }
+                        guard let self = self, let webView = webView else { return }
+                        self.loadDashboard(in: webView)
                     }
                 }
             } else {
@@ -1412,12 +1750,105 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             }
             return
         }
+        // A local response the page cannot render (attachment / unknown MIME type) is a file export.
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           let responseURL = http.url,
+           Self.isLocalNocapURL(responseURL),
+           (200...299).contains(http.statusCode) {
+            let disposition = (http.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+            if disposition.hasPrefix("attachment") || !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+        }
         decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         retryCount = 0
         healAttempts = 0
+        loadGeneration &+= 1
+    }
+
+    /// The WebContent process was killed (memory pressure, long sleep): the window is blank until reloaded.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        retryCount = 0
+        loadGeneration &+= 1
+        loadDashboard(in: webView)
+    }
+
+    // MARK: Downloads
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        track(download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        track(download)
+    }
+
+    private func track(_ download: WKDownload) {
+        download.delegate = self
+        activeDownloads.append(download)
+    }
+
+    private func forget(_ download: WKDownload) {
+        activeDownloads.removeAll { $0 === download }
+        cancelledDownloads.remove(ObjectIdentifier(download))
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let cleaned = (suggestedFilename as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = cleaned.isEmpty || cleaned == "/" ? "nocap-export" : cleaned
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let destination = panel.url else {
+                self?.cancelledDownloads.insert(ObjectIdentifier(download))
+                completionHandler(nil)
+                return
+            }
+            // WKDownload refuses to write over an existing file; the save panel already asked to replace it.
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try? FileManager.default.removeItem(at: destination)
+            }
+            completionHandler(destination)
+        }
+        if let win = download.webView?.window, win.isVisible {
+            panel.beginSheetModal(for: win, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        forget(download)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let cancelledByUser = cancelledDownloads.contains(ObjectIdentifier(download))
+            || (error as NSError).code == NSURLErrorCancelled
+        let window = download.webView?.window
+        forget(download)
+        guard !cancelledByUser else { return }
+        let alert = NSAlert()
+        alert.messageText = "Couldn't save the file"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        if let win = window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
     }
 
     private func isBenignCancelError(_ error: Error) -> Bool {
@@ -1436,15 +1867,25 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         scheduleRetry(webView)
     }
 
+    /// Retry forever with capped exponential backoff: 0.5s for the first six tries (a normal cold boot
+    /// is up well inside that), then 1s, 2s, 4s, 8s and every 8s after, so a slow start never strands a
+    /// blank window.
     private func scheduleRetry(_ webView: WKWebView) {
-        guard retryCount < 15 else { return }
-        retryCount += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak webView] in
-            guard let _ = self, let webView = webView else { return }
-            if let url = URL(string: "http://127.0.0.1:4747") {
-                let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-                webView.load(req)
-            }
+        retryGeneration = loadGeneration
+        guard !retryPending else { return }
+        retryPending = true
+        let attempt = retryCount
+        retryCount = min(retryCount + 1, 1_000)
+        let delay = attempt < 6 ? 0.5 : min(8.0, pow(2.0, Double(attempt - 6)))
+        if attempt >= 6, attempt % 3 == 0 {
+            onBackendUnreachable?()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+            guard let self = self else { return }
+            self.retryPending = false
+            // A load already in flight reports its own outcome (and re-arms this retry if it fails).
+            guard let webView = webView, self.retryGeneration == self.loadGeneration, !webView.isLoading else { return }
+            self.loadDashboard(in: webView)
         }
     }
 }
@@ -1468,6 +1909,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var pendingReopenWorkItem: DispatchWorkItem?
     private var pendingFocusWorkItems: [DispatchWorkItem] = []
     private var isDrainingNotifications = false
+    /// Held while remote mobile access is on or a turn is running, so the Mac does not idle to sleep.
+    private var sleepAssertion: NSObjectProtocol?
+    private var lastUnreachableRecovery = Date.distantPast
+    private static let pageZoomDefaultsKey = "nocap.pageZoom"
+    private static let mainWindowAutosaveName = "nocap.main"
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -1491,6 +1937,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 }
             }
         }
+        store.onKeepAwakeChange = { [weak self] keepAwake in
+            self?.updateSleepAssertion(keepAwake: keepAwake)
+        }
+        store.onRemoteNeedsPairing = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.openPairingInWindow()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
         if !launchInBackground {
             openDashboardWindow()
         }
@@ -1501,9 +1960,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 self.syncAccessibilityStatus()
                 self.store.startPolling()
                 self.drainPendingNotifications()
-                if let wv = self.webView, let url = URL(string: "http://127.0.0.1:4747") {
-                    let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-                    wv.load(req)
+                if let wv = self.webView {
+                    self.webDelegate.loadDashboard(in: wv)
                 }
             }
         }
@@ -1516,6 +1974,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
             self?.maybeRunSilentGoogleBillingSync()
         }
+    }
+
+    // MARK: Sleep / wake
+
+    private func updateSleepAssertion(keepAwake: Bool) {
+        if keepAwake {
+            guard sleepAssertion == nil else { return }
+            sleepAssertion = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled],
+                reason: "nocap remote mobile gateway active"
+            )
+        } else if let assertion = sleepAssertion {
+            ProcessInfo.processInfo.endActivity(assertion)
+            sleepAssertion = nil
+        }
+    }
+
+    @objc private func handleSystemDidWake(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            // The server normally survives sleep: reconnect the page right away, then verify everything.
+            self.reconnectWebView()
+            self.backendQueue.async {
+                self.lastBackendRestart = Date()
+                self.ensureBackendRunningLocked(forceRestart: false)
+                self.postRemoteEnsure()
+                DispatchQueue.main.async {
+                    self.store.refresh(forceBackend: false)
+                    self.store.refreshKeepAwakeSignals()
+                    self.drainPendingNotifications()
+                    self.reconnectWebView()
+                }
+            }
+        }
+    }
+
+    /// Asks the server to bring the remote listener and tunnel back after sleep. Any failure (including an
+    /// older server without this route) is ignored; the next status poll shows the real state.
+    private func postRemoteEnsure() {
+        var req = URLRequest(url: NocapEndpoint.api("remote/ensure"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{}".utf8)
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.store.fetchRemoteStatus()
+            }
+        }.resume()
+    }
+
+    /// Forces the dashboard's WebSocket to reconnect now instead of waiting out its heartbeat backoff.
+    private func reconnectWebView() {
+        guard let wv = webView else { return }
+        guard wv.url != nil else {
+            webDelegate.loadDashboard(in: wv)
+            return
+        }
+        let js = "typeof window.__nocapReconnect === 'function' ? (window.__nocapReconnect(), true) : (window.dispatchEvent(new Event('online')), false)"
+        wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func startGoogleBillingSync(accountId: String, email: String?, interactive: Bool) {
@@ -1700,6 +2218,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             } else if actionId == "OPEN_UPDATE" || action == "open_update" {
                 self.openSettingsInWindow(tab: "general", checkUpdate: true)
                 completionHandler()
+            } else if let threadID = Self.threadID(fromAction: action) {
+                // "🔐 승인 필요" / "✅ 작업 완료" for a nocap chat: raise the window and jump to that thread.
+                self.openThreadInWindow(threadID)
+                completionHandler()
             } else if action == "open_sessions" || actionId == "OPEN_IN_NOCAP" {
                 self.openDashboardWindow()
                 self.openSessionsWithRetry(attempt: 0)
@@ -1709,6 +2231,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 completionHandler()
             }
         }
+    }
+
+    /// Extracts the id from an `open_thread:<id>` notification action. Anything that is not a plain
+    /// identifier is rejected, so the caller falls back to just opening the dashboard.
+    private static func threadID(fromAction action: String) -> String? {
+        let prefix = "open_thread:"
+        guard action.hasPrefix(prefix) else { return nil }
+        let raw = action.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw.count <= 128 else { return nil }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:")
+        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return raw
+    }
+
+    /// A JavaScript string literal for `value`, produced by JSON serialization (never raw interpolation).
+    private static func jsStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let array = String(data: data, encoding: .utf8) else { return nil }
+        return "(\(array))[0]"
+    }
+
+    /// Runs a `window.__nocap…` hook, retrying while the page is still loading. `js` must evaluate to
+    /// `true` once the hook exists and has been called.
+    private func runWebHook(_ js: String, attempt: Int = 0, maxAttempts: Int = 24) {
+        guard attempt < maxAttempts else { return }
+        let delay = attempt == 0 ? 0.0 : 0.35
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, let wv = self.webView else { return }
+            wv.evaluateJavaScript(js) { [weak self] result, _ in
+                if (result as? Bool) != true {
+                    self?.runWebHook(js, attempt: attempt + 1, maxAttempts: maxAttempts)
+                }
+            }
+        }
+    }
+
+    private func openThreadInWindow(_ threadID: String) {
+        openDashboardWindow()
+        guard let literal = Self.jsStringLiteral(threadID) else { return }
+        runWebHook("typeof window.__nocapOpenThread === 'function' ? (window.__nocapOpenThread(\(literal)), true) : false")
+    }
+
+    private func openPairingInWindow() {
+        openDashboardWindow()
+        runWebHook("typeof window.__nocapOpenPairing === 'function' ? (window.__nocapOpenPairing(), true) : false")
     }
 
     private static func extractCodexUUID(_ raw: String) -> String? {
@@ -2003,6 +2570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         notificationTimer?.invalidate()
         notificationTimer = nil
         store.stopPolling()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        updateSleepAssertion(keepAwake: false)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapSync")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapGoogleBilling")
         backendQueue.sync {
@@ -2047,10 +2616,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
-        // View menu (Cmd+R reload)
+        // View menu (Cmd+R reload, zoom, full screen, Cmd+N new chat)
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(withTitle: "New Chat", action: #selector(newChatFromMenu), keyEquivalent: "n")
+        viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "Reload", action: #selector(reloadWebView), keyEquivalent: "r")
+        viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(withTitle: "Actual Size", action: #selector(zoomActualSize), keyEquivalent: "0")
+        viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+")
+        // ⌘= (no Shift) also zooms in, like every browser.
+        let zoomInUnshifted = viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInUnshifted.isHidden = true
+        zoomInUnshifted.allowsKeyEquivalentWhenHidden = true
+        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-")
+        viewMenu.addItem(NSMenuItem.separator())
+        let fullScreen = viewMenu.addItem(
+            withTitle: "Toggle Full Screen",
+            action: #selector(NSWindow.toggleFullScreen(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
@@ -2067,7 +2653,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     @objc private func reloadWebView() {
-        webView?.reload()
+        guard let wv = webView else {
+            openDashboardWindow()
+            return
+        }
+        // `reload()` is a no-op when nothing was ever committed (cold boot, dead content process).
+        if wv.url == nil {
+            webDelegate.loadDashboard(in: wv)
+        } else {
+            wv.reload()
+        }
+    }
+
+    @objc private func newChatFromMenu() {
+        openDashboardWindow()
+        runWebHook("typeof window.__nocapNewChat === 'function' ? (window.__nocapNewChat(), true) : false")
+    }
+
+    private func setPageZoom(_ zoom: CGFloat) {
+        guard let wv = webView else { return }
+        let clamped = min(max(zoom, 0.5), 3.0)
+        wv.pageZoom = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: Self.pageZoomDefaultsKey)
+    }
+
+    @objc private func zoomIn() {
+        setPageZoom((webView?.pageZoom ?? 1.0) * 1.1)
+    }
+
+    @objc private func zoomOut() {
+        setPageZoom((webView?.pageZoom ?? 1.0) / 1.1)
+    }
+
+    @objc private func zoomActualSize() {
+        setPageZoom(1.0)
     }
 
     @objc private func openSettingsFromMenu() {
@@ -2120,6 +2739,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                         NSWorkspace.shared.open(url)
                     }
                 },
+                onOpenPairing: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.openPairingInWindow()
+                },
+                onOpenThread: { [weak self] threadID in
+                    self?.popover.performClose(nil)
+                    self?.openThreadInWindow(threadID)
+                },
                 onQuit: {
                     NSApp.terminate(nil)
                 }
@@ -2136,6 +2763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             store.refresh(forceBackend: false)
             store.fetchSetupStatus()
             store.fetchUpdateStatus()
+            store.refreshKeepAwakeSignals()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -2148,8 +2776,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if let win = mainWindow {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            if webView?.url == nil, let url = URL(string: "http://127.0.0.1:4747") {
-                webView?.load(URLRequest(url: url))
+            if let wv = webView, wv.url == nil, !wv.isLoading {
+                webDelegate.loadDashboard(in: wv)
             }
             return
         }
@@ -2165,6 +2793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         config.userContentController.add(webDelegate, name: "nocapGoogleBilling")
         webDelegate.onSyncRequested = { [weak self] in
             self?.store.refresh(forceBackend: false)
+            self?.store.refreshKeepAwakeSignals()
             self?.drainPendingNotifications()
         }
         webDelegate.onGoogleBillingRequested = { [weak self] accountId, email, interactive in
@@ -2173,17 +2802,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         webDelegate.onBackendBroken = { [weak self] done in
             guard let self = self else { done(); return }
             self.backendQueue.async {
-                self.ensureBackendRunningLocked(forceRestart: true)
+                // One 4xx page is not proof the server is broken: go through the hardened probe, which
+                // only restarts a server that keeps failing, instead of killing it (and its turns) outright.
+                self.ensureBackendRunningLocked(forceRestart: false)
                 done()
+            }
+        }
+        webDelegate.onBackendUnreachable = { [weak self] in
+            guard let self = self, Date().timeIntervalSince(self.lastUnreachableRecovery) > 10 else { return }
+            self.lastUnreachableRecovery = Date()
+            self.backendQueue.async {
+                self.ensureBackendRunningLocked(forceRestart: false)
             }
         }
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = webDelegate
         wv.uiDelegate = webDelegate
-        if let url = URL(string: "http://127.0.0.1:4747") {
-            let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-            wv.load(req)
+        let savedZoom = UserDefaults.standard.double(forKey: Self.pageZoomDefaultsKey)
+        if savedZoom >= 0.5, savedZoom <= 3.0 {
+            wv.pageZoom = CGFloat(savedZoom)
         }
+        webDelegate.loadDashboard(in: wv)
         webView = wv
 
         let win = NSWindow(
@@ -2194,7 +2833,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         )
         win.minSize = NSSize(width: 780, height: 540)
         win.title = "nocap"
-        win.center()
+        win.collectionBehavior.insert(.fullScreenPrimary)
+        // Restore the last size/position; only a first launch (nothing saved yet) centres the default frame.
+        if !win.setFrameUsingName(Self.mainWindowAutosaveName) {
+            win.center()
+        }
+        win.setFrameAutosaveName(Self.mainWindowAutosaveName)
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.contentView = wv
@@ -2227,8 +2871,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private enum BackendHealth {
+        /// Health and the UI both answered correctly.
         case ready
+        /// Something owns the port but this single probe failed (wrong status, wrong version, slow or no
+        /// answer). One such result is never enough to kill a server: see `confirmBackendStaleLocked`.
         case stale
+        /// Nothing is listening on the port (connection refused).
         case down
     }
 
@@ -2242,14 +2890,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let sem = DispatchSemaphore(value: 0)
         var healthStatus = 0
         var healthData: Data?
+        var connectionRefused = false
         var req = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.timeoutInterval = timeout
-        let healthTask = URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let healthTask = URLSession.shared.dataTask(with: req) { data, resp, err in
             lock.lock()
             if let http = resp as? HTTPURLResponse {
                 healthStatus = http.statusCode
             }
             healthData = data
+            if let nsErr = err as NSError?, nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCannotConnectToHost {
+                connectionRefused = true
+            }
             lock.unlock()
             sem.signal()
         }
@@ -2261,10 +2913,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         lock.lock()
         let statusSnapshot = healthStatus
         let dataSnapshot = healthData
+        let refusedSnapshot = connectionRefused
         lock.unlock()
 
         guard statusSnapshot == 200 else {
-            return statusSnapshot == 0 ? .down : .stale
+            // Only a refused connection proves nothing is listening. A timeout means a server may be alive
+            // but busy; calling that "down" would spawn a second server that cannot bind the port.
+            return refusedSnapshot ? .down : .stale
         }
 
         if let data = dataSnapshot,
@@ -2334,10 +2989,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         Thread.sleep(forTimeInterval: 0.2)
     }
 
+    /// A first probe already failed. Keep probing, with a patient timeout, and report `.stale` only after
+    /// 3 consecutive failures spread over at least 3 seconds. The first healthy answer wins, so a server
+    /// that was merely slow keeps its live turns and its tunnel.
+    private func confirmBackendStaleLocked() -> BackendHealth {
+        let started = Date()
+        var failures = 1
+        while true {
+            Thread.sleep(forTimeInterval: 1.5)
+            switch probeBackendHealth(timeout: 2.0) {
+            case .ready:
+                return .ready
+            case .down:
+                return .down
+            case .stale:
+                failures += 1
+                if failures >= 3, Date().timeIntervalSince(started) >= 3.0 {
+                    return .stale
+                }
+            }
+        }
+    }
+
     /// Must ONLY be called on `backendQueue` (serializes process spawn/stop cleanly).
     private func ensureBackendRunningLocked(forceRestart: Bool = false) {
         if !forceRestart {
-            switch probeBackendHealth(timeout: 0.5) {
+            var health = probeBackendHealth(timeout: 0.5)
+            if health == .stale {
+                health = confirmBackendStaleLocked()
+            }
+            switch health {
             case .ready:
                 return
             case .stale:
@@ -2369,11 +3050,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 }
             }
         }
-        try? proc.run()
+        let previous = backendProcess
+        do {
+            try proc.run()
+        } catch {
+            return
+        }
         backendProcess = proc
 
         // Wait briefly for 127.0.0.1:4747 to bind and serve / (usually <50ms) so WKWebView never hits 404/refused
         for _ in 0..<30 {
+            if !proc.isRunning {
+                // The child died straight away, which means another server already owns the port. Keep
+                // tracking the process we had so quitting still stops the real one.
+                if backendProcess === proc {
+                    backendProcess = previous?.isRunning == true ? previous : nil
+                }
+                return
+            }
             if probeBackendHealth(timeout: 0.2) == .ready {
                 return
             }
