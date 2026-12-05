@@ -75,6 +75,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   const input = asking ? undefined : approval.tool_input;
   const allow = choices.find(o => o.rank === 'allow');
   const decline = choices.find(o => o.rank === 'decline');
+  const card = useRef<HTMLElement>(null);
   const latest = useRef({ decide, allow, decline, answering });
   latest.current = { decide, allow, decline, answering };
   useEffect(() => {
@@ -82,6 +83,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     // A modal or the slash-command popup owns Esc and Enter while it is open, a
     // handler that already consumed the key keeps it, and IME keystrokes are never shortcuts.
     const usable = (e: KeyboardEvent) => !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 &&
+      !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]') && !card.current?.contains(e.target)) &&
       !document.querySelector(modal) && !shown('[role="listbox"]');
     // Capture ⌘↵ so the composer does not also submit its draft.
     const onEnter = (e: KeyboardEvent) => {
@@ -115,7 +117,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   }
 
   const skin = skins[approval.provider];
-  return <section aria-label={ko ? '승인 필요' : 'Approval needed'} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
+  return <section ref={card} aria-label={ko ? '승인 필요' : 'Approval needed'} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
     className={'flex max-h-[min(52vh,30rem)] flex-col overflow-hidden border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ' + skin.card}>
     <div className="min-h-0 space-y-3 overflow-y-auto p-4 pb-3">
       <header className="space-y-1.5">
