@@ -50,8 +50,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val drafts = rememberSaveableStateHolder()
     val status = state.connection.status
     val online = status == "connected"
-    val canWrite = online && session.allowWrite && !studio.commandPending
-    val canApprove = online && session.allowApprovals && !studio.commandPending
+    val effectiveAllowWrite = session.effectiveAllowWrite(state)
+    val effectiveAllowApprovals = session.effectiveAllowApprovals(state)
+    val canWrite = online && effectiveAllowWrite && !studio.commandPending
+    val canApprove = online && effectiveAllowApprovals && !studio.commandPending
     val snapshot = state.activeSnapshot?.takeIf { it.thread.threadId == state.selectedThreadId }
     val thread = state.threads.find { it.threadId == state.selectedThreadId } ?: snapshot?.thread
     val capability = state.capabilities.find { it.provider == thread?.provider }
@@ -171,7 +173,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                     thread?.let { ThreadStatusLine(it) }
                 }
                 // Read-only pairings are explained where the composer would be; this one still needs saying.
-                if (!session.allowWrite && session.allowApprovals) Pill(stringResource(R.string.approvals_only), amber())
+                if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
                 if (diffs.isNotEmpty()) TextButton(onClick = { showDiff = true }) {
                     Text(stringResource(R.string.diff))
                     Spacer(Modifier.width(6.dp))
@@ -220,7 +222,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 }
             }
             if (thread == null) {
-                EmptyState(online, state.threads.isNotEmpty(), canWrite, session.allowWrite, state.capabilities,
+                EmptyState(online, state.threads.isNotEmpty(), canWrite, effectiveAllowWrite, state.capabilities,
                     state.cookOrder.minByOrNull { it.rank }?.provider, Modifier.weight(1f),
                     onOpenMenu = { scope.launch { drawer.open() } }) { newChat = it?.name.orEmpty() }
             } else {
@@ -236,7 +238,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 val liveSettings = capability?.supportsLiveSettings == true
                 drafts.SaveableStateProvider(thread.threadId) {
                     var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
-                    Composer(thread, capability, session.allowWrite, canWrite,
+                    Composer(thread, capability, effectiveAllowWrite, canWrite,
                         settings = if (liveSettings) thread.settings else nextTurnSettings,
                         turnSettings = if (liveSettings) null else nextTurnSettings, rateLimit = snapshot?.rateLimit,
                         onSettings = { if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it },
@@ -248,7 +250,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
     if (showDiff) DiffBottomSheet(diffs) { showDiff = false }
     if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null) {
-        ApprovalBottomSheet(approvals, session.allowApprovals, canApprove, onDismiss = {
+        ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
             reviewThread = null
             studio.closeApproval()
         }, submitted = studio.submittedApproval?.takeIf { it.threadId == reviewThread },
@@ -401,6 +403,8 @@ private fun EmptyState(
 @Composable
 private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: () -> Unit, studio: NocapViewModel) {
     val status = state.connection.status
+    val effectiveAllowWrite = session.effectiveAllowWrite(state)
+    val effectiveAllowApprovals = session.effectiveAllowApprovals(state)
     AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.connection)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ConnectionPill(state.connection)
@@ -409,9 +413,9 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(stringResource(when {
-                session.allowWrite && session.allowApprovals -> R.string.grant_chat_approvals
-                session.allowWrite -> R.string.grant_chat
-                session.allowApprovals -> R.string.grant_approvals
+                effectiveAllowWrite && effectiveAllowApprovals -> R.string.grant_chat_approvals
+                effectiveAllowWrite -> R.string.grant_chat
+                effectiveAllowApprovals -> R.string.grant_approvals
                 else -> R.string.grant_read_only
             }), style = MaterialTheme.typography.bodyMedium)
             when (status) {
