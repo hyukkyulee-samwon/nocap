@@ -2047,7 +2047,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
         if (linkedThread) stream.remember(await api.updateHarnessSettings(linkedThread.thread_id, settings));
         else workspace.setArchivedSettingsByKey(prev => ({ ...prev, [paneKey]: settings }));
       }}
-      canSend={!launching && (!!cap?.available || safeCopy) && (!linkedActive || archiveCanSteer)}
+      canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive}
       onSend={handleOpenApp} onCommand={chrome.runCommand} privateDraft={chrome.privateDraft} onNotice={onToast}
       onStop={detail?.active_run || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined}
       stopDisabled={stopping || launching || linkedThread?.status === 'stopping'}
@@ -2247,7 +2247,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
       onSettingsChange={async settings => {
         stream.remember(await api.updateHarnessSettings(threadId, settings));
       }} tokenUsage={snapshot?.token_usage} onNotice={onToast} privateDraft={chrome.privateDraft} onCommand={chrome.runCommand}
-      canSend={!!canSend} steering={!!canSteer} onSend={sendDraft}
+      canSend={ready && !busy} active={active} steering={!!canSteer} onSend={sendDraft}
       onStop={active && cap?.supports_interrupt ? () => void perform(() => interruptThread(command, thread, ko)) : undefined}
       stopDisabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}
     />}
@@ -2326,7 +2326,7 @@ function isActiveThread(thread: HarnessThreadSummary) {
 async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, turn: ComposedTurn, ko: boolean) {
   const id = thread.thread_id;
   const running = thread.active_turn_id;
-  if (running) {
+  if (running && (turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt))) {
     // A steer is text alone, so its images go along as path notes.
     const prompt = flattenTurn(turn);
     const result = await command(['steer', id, running, prompt], command_id =>
@@ -2369,31 +2369,39 @@ const composerCommands: Record<ProviderKind, Record<string, LocalCommand | 'plan
 type ComposerCommand =
   | { kind: 'local'; name: LocalCommand; argument: string }
   | { kind: 'plan'; argument: string }
-  /** Another app's side command: answered with this app's own, never run as if it were. */
   | { kind: 'hint'; text: string };
+
+function isInlineCommand(provider: ProviderKind, text: string) {
+  const name = text.trim().toLowerCase();
+  return (provider === 'claude' && ['/status', '/help', '/skills'].includes(name)) ||
+    (provider === 'codex' && ['/usage', '/help'].includes(name));
+}
 
 function composerCommand(text: string, provider: ProviderKind, ko: boolean): ComposerCommand | undefined {
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
   if (!match) return;
   const [, typed, argument = ''] = match;
+  const lower = typed.toLowerCase();
   const side = sideCommandFor(provider);
-  if (typed === side) return { kind: 'local', name: 'side', argument };
-  if (typed === 'side' || typed === 'btw') {
+  if (lower === side) return { kind: 'local', name: 'side', argument };
+  if (lower === 'side' || lower === 'btw') {
     const app = providerStyle[provider].short;
     return { kind: 'hint', text: ko ? `${app}에서는 /${side} 명령을 사용하세요`
       : `In ${app}, use /${side} for a side ${side === 'side' ? 'conversation' : 'question'}.` };
   }
   // An own-property test: `/toString` is not a command.
-  const name = Object.prototype.hasOwnProperty.call(composerCommands[provider], typed) ? composerCommands[provider][typed] : undefined;
+  const name = Object.hasOwn(composerCommands[provider], lower) ? composerCommands[provider][lower] : undefined;
   if (!name) return;
   // agy stacks its own prefixes (`/plan /grill-me …`), and those are for its CLI to unpack.
   if (name === 'plan') return provider === 'antigravity' && argument.startsWith('/') ? undefined : { kind: 'plan', argument };
-  // Only a review takes instructions. Anything after another of these was meant for the CLI.
-  return argument && name !== 'review' ? undefined : { kind: 'local', name, argument };
+  if (argument.trim() && name !== 'review' && name !== 'export') {
+    return { kind: 'hint', text: ko ? `/${lower} 명령은 추가 인자 없이 사용하세요.` : `/${lower} takes no arguments.` };
+  }
+  return { kind: 'local', name, argument };
 }
 
 function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onContinueInCli, continueDisabled, wide,
-  settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError, onCommand, privateDraft, onNotice, tokenUsage }: {
+  settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, onError, onCommand, privateDraft, onNotice, tokenUsage }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
   draft: string; setDraft: (value: React.SetStateAction<string>) => void; cwd?: string | null; projectLabel?: string | null; ko: boolean; privacy: boolean;
   /** Matches the transcript's reading width. */
@@ -2404,7 +2412,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => Promise<void>;
   onCommand: PaneChrome['runCommand']; privateDraft: boolean; onNotice: (message: string) => void;
   tokenUsage?: TurnTokenUsage;
-  canSend: boolean; steering: boolean; onSend: (turn: ComposedTurn, settings?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
+  canSend: boolean; active: boolean; steering: boolean; onSend: (turn: ComposedTurn, settings?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
 }) {
   const provider = settings.provider;
@@ -2412,6 +2420,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const guard = useComposerGuard();
   const field = useRef<HTMLTextAreaElement>(null);
   const sendingRef = useRef(false);
+  const queuedInline = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const hiddenDraft = privacy && (privateDraft || draft.includes('[Diff review]') || draft.includes('[Attached image:'));
   const visibleDraft = hiddenDraft ? '' : draft;
@@ -2423,9 +2432,10 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const local = command?.kind === 'local' ? command : undefined;
   const hint = command?.kind === 'hint' ? command.text : undefined;
   const needsTurn = !local && !hint && (!plan || !!plan.argument || images.hasImages);
+  const inline = isInlineCommand(provider, text) && !images.hasImages;
   const disabled = hiddenDraft || images.pending || submitting || (!text && !images.hasImages) ||
-    (plan && settingsDisabled) || (needsTurn && !canSend);
-  const steer = steering && needsTurn;
+    (plan && settingsDisabled) || (needsTurn && (!canSend || (active && !steering && !inline)));
+  const steer = steering && needsTurn && !inline;
   const action = safeCopy && needsTurn ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steer
     ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send');
   // Each app greets its composer in its own words.
@@ -2446,11 +2456,25 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     el.style.height = 'auto';
     el.style.height = Math.min(144, el.scrollHeight) + 'px';
   }, [visibleDraft]);
+  // The backend's inline handler runs at turn start. Editing the pending draft cancels it.
+  useEffect(() => {
+    if (queuedInline.current === null) return;
+    if (!inline || draft !== queuedInline.current || hiddenDraft) queuedInline.current = null;
+    else if (!active && !disabled) {
+      queuedInline.current = null;
+      void submit();
+    }
+  });
   async function submit() {
     if (disabled || sendingRef.current) return;
     picker.dismiss();
     // The draft stays: one word of it is wrong, and the rest is still the question.
     if (hint) { onNotice(hint); return; }
+    if (active && inline) {
+      queuedInline.current = draft;
+      onNotice(ko ? '현재 턴이 끝나면 명령을 실행합니다. 초안을 수정하면 취소됩니다.' : 'This command will run when the turn finishes. Edit the draft to cancel.');
+      return;
+    }
     sendingRef.current = true;
     setSubmitting(true);
     try {
@@ -2467,7 +2491,8 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
           await onSettingsChange(nextSettings);
           onNotice(ko ? '계획 모드로 전환했습니다.' : 'Switched to plan mode.');
         }
-        const turn = composeTurn(provider, plan ? plan.argument : text, images.attachments);
+        const prompt = provider === 'antigravity' && text.toLowerCase() === '/quota' ? '/usage' : text;
+        const turn = composeTurn(provider, plan ? plan.argument : prompt, images.attachments);
         if ((turn.prompt || turn.attachments) && !await onSend(turn, nextSettings)) return;
         images.clearSent();
       }

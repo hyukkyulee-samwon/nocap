@@ -182,6 +182,8 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
               {row.items.map(item => <li key={item.id} className="flex min-w-0 items-baseline gap-1.5">
                 <span className="shrink-0 font-mono text-[var(--ink)]">{item.tool_name || item.kind}</span>
                 <span className="min-w-0 truncate text-[var(--ink-muted)]">{item.command || item.title}</span>
+                {provider === 'antigravity' && item.status?.toLowerCase() === 'denied' &&
+                  <span className="shrink-0 rounded bg-amber-500/10 px-1.5 text-[10px] text-[var(--warn-ink)]">{ko ? '자동 거부됨' : 'Auto-denied'}</span>}
               </li>)}
             </ul>
           </details>
@@ -203,7 +205,7 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
       <button type="button" className={tool} onClick={onPromote} disabled={busy || (!threadId && !exchanges.length)}>
         {claude ? <GitFork size={12}/> : <Columns2 size={12}/>}{promote}
       </button>
-      <button type="button" className={tool} disabled={busy} onClick={() => { setDraft(''); setShowEarlier(false); onClear(); }}>
+      <button type="button" className={tool} disabled={waiting || !!asking} onClick={() => { setDraft(''); setShowEarlier(false); onClear(); }}>
         <RotateCcw size={12}/>{ko ? '초기화' : 'Clear'}
       </button>
       <button type="button" className={tool + ' ml-auto'} onClick={onClose}>{ko ? 'Esc 닫기' : 'Esc to close'}</button>
