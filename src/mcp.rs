@@ -632,9 +632,7 @@ struct SwitchAccount {
 
 impl SwitchAccount {
     fn is_switchable(&self) -> bool {
-        self.enabled
-            && self.has_credentials
-            && matches!(self.provider, ProviderKind::Codex | ProviderKind::Claude)
+        self.enabled && self.has_credentials
     }
 }
 
@@ -647,11 +645,11 @@ fn find_switch_account<'a>(
         return Err("계정 이메일, 라벨 또는 ID를 입력하세요");
     }
     if let Some(exact) = accounts.iter().find(|a| a.id == query) {
-        return Ok(exact);
+        return exact.is_switchable().then_some(exact).ok_or("전환할 수 없는 계정입니다");
     }
     let query = query.to_lowercase();
-    let mut exact = accounts
-        .iter()
+    let eligible = accounts.iter().filter(|acc| acc.is_switchable());
+    let mut exact = eligible.clone()
         .filter(|a| {
             a.label.to_lowercase() == query || a.email.as_ref().is_some_and(|e| e.to_lowercase() == query)
         })
@@ -659,7 +657,7 @@ fn find_switch_account<'a>(
     if exact.peek().is_some() {
         return crate::unique_switch_match(exact);
     }
-    crate::unique_switch_match(accounts.iter().filter(|a| {
+    crate::unique_switch_match(eligible.filter(|a| {
         [&a.id, &a.label]
             .into_iter()
             .chain(a.email.iter())
@@ -692,11 +690,7 @@ fn daemon_unreachable(error: &reqwest::Error) -> bool {
     error.is_connect() && !error.is_timeout()
 }
 
-async fn request_switch(
-    http: &reqwest::Client,
-    provider: ProviderKind,
-    id: &str,
-) -> Result<SwitchResult, SwitchError> {
+fn switch_url(provider: ProviderKind, id: &str) -> reqwest::Url {
     let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
     url.path_segments_mut().expect("HTTP URL").extend([
         "api",
@@ -705,8 +699,16 @@ async fn request_switch(
         &format!("activate-{}", provider.as_str()),
     ]);
     url.set_query(Some("lang=ko"));
+    url
+}
+
+async fn request_switch(
+    http: &reqwest::Client,
+    provider: ProviderKind,
+    id: &str,
+) -> Result<SwitchResult, SwitchError> {
     let response = http
-        .post(url)
+        .post(switch_url(provider, id))
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
@@ -765,18 +767,13 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    let accounts: Vec<_> = dash
-        .accounts
-        .into_iter()
-        .filter(SwitchAccount::is_switchable)
-        .collect();
     if let Some(query) = query {
-        let target = find_switch_account(&accounts, query)?;
+        let target = find_switch_account(&dash.accounts, query)?;
         let result = request_switch(&http, target.provider, &target.id)
             .await
             .map_err(|e| e.to_string())?;
         println!(
-            "✅ {} CLI · {}",
+            "✅ {} · {}",
             target.provider.display_name(),
             result.activated_label
         );
@@ -784,10 +781,11 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
             println!("{note}");
         }
     } else {
-        if accounts.is_empty() {
-            println!("전환 가능한 Codex 또는 Claude 계정이 없습니다.");
+        let mut accounts = dash.accounts.iter().filter(|acc| acc.is_switchable()).peekable();
+        if accounts.peek().is_none() {
+            println!("전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.");
         }
-        for acc in &accounts {
+        for acc in accounts {
             let mark = if acc.is_active_local { "✅" } else { "⚡" };
             let weekly = advisor::switch_weekly_percent(acc.provider, &acc.windows);
             println!(
@@ -803,8 +801,8 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-async fn switch_claude_for_run(http: &reqwest::Client, id: &str) -> Result<(), String> {
-    match request_switch(http, ProviderKind::Claude, id).await {
+async fn switch_for_run(http: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<(), String> {
+    match request_switch(http, provider, id).await {
         Ok(result) => {
             if let Some(note) = result.daemon_note {
                 println!("{note}");
@@ -828,18 +826,32 @@ async fn switch_claude_for_run(http: &reqwest::Client, id: &str) -> Result<(), S
     };
     let store = Store::load();
     let snapshot = store.snapshot().await;
-    let active = providers::claude::read_active_local_full_identity();
-    if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() != Some(id) {
-        let (_, _, note) = crate::switch_claude_account(&store, http, &Default::default(), id).await?;
-        if let Some(note) = note {
-            println!("{note}");
+    let locks = Default::default();
+    let (_, _, note) = match provider {
+        ProviderKind::Claude => {
+            let active = providers::claude::read_active_local_full_identity();
+            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) {
+                return Ok(());
+            }
+            crate::switch_claude_account(&store, http, &locks, id).await?
         }
+        ProviderKind::Antigravity => {
+            let email = providers::antigravity::refresh_active_local_email_cache().await;
+            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) {
+                return Ok(());
+            }
+            crate::switch_antigravity_account(&store, http, &locks, id).await?
+        }
+        ProviderKind::Codex => return Err("Codex CLI 전환 경로를 확인하세요".into()),
+    };
+    if let Some(note) = note {
+        println!("{note}");
     }
     Ok(())
 }
 
 /// Smart Cook-Order router (`nocap run [--task coding|writing|reasoning] [--dry-run] [prompt]`).
-/// Picks the live #1 account to burn first, auto-switches Codex or Claude CLI if needed, and launches the native CLI.
+/// Switches to the recommended account before launching its native client.
 pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Option<String>) {
     let http = providers::build_http_client();
     let dash_val: Value = match http
@@ -962,7 +974,7 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
         "claude" => {
             if !is_active && !acc_id.is_empty() {
                 println!("⚡ Claude CLI 계정 자동 전환 중 → {label} ...");
-                if let Err(error) = switch_claude_for_run(&http, acc_id).await {
+                if let Err(error) = switch_for_run(&http, ProviderKind::Claude, acc_id).await {
                     eprintln!("❌ Claude 계정 전환 실패: {error}");
                     std::process::exit(1);
                 }
@@ -978,6 +990,13 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
             }
         }
         "antigravity" => {
+            if !is_active {
+                println!("⚡ Antigravity 계정 자동 전환 중 → {label} ...");
+                if let Err(error) = switch_for_run(&http, ProviderKind::Antigravity, acc_id).await {
+                    eprintln!("❌ Antigravity 계정 전환 실패: {error}");
+                    std::process::exit(1);
+                }
+            }
             if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
                 if let Ok(mut pb) = std::process::Command::new("pbcopy")
                     .stdin(std::process::Stdio::piped())
@@ -1179,6 +1198,19 @@ mod switch_tests {
         for q in ["Work", "a@x"] {
             assert!(find_switch_account(&accounts, q).err().unwrap().contains("여러"));
         }
+    }
+
+    #[test]
+    fn antigravity_switch_query_resolves_eligible_accounts_and_routes_the_full_id() {
+        let mut agy = account("agy/work", "Work", "agy@example.test");
+        agy.provider = ProviderKind::Antigravity;
+        let mut local = account("agy", "Work", "agy@example.test");
+        local.provider = ProviderKind::Antigravity;
+        local.has_credentials = false;
+        let accounts = [local, agy];
+        assert!(find_switch_account(&accounts, "agy").is_err());
+        let target = find_switch_account(&accounts, "AGY@example.test").unwrap();
+        assert_eq!(switch_url(target.provider, &target.id).path(), "/api/accounts/agy%2Fwork/activate-antigravity");
     }
 
     #[tokio::test]
