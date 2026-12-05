@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
@@ -93,16 +93,37 @@ function CodeBlock({
   );
 }
 
+function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string; title?: string; ko: boolean }) {
+  const [loaded, setLoaded] = useState(false);
+  // Browsers also accept protocol-relative URLs, backslashes and embedded ASCII tabs/newlines.
+  const remote = /^[\x00-\x20]*(?:https?:|[/\\]{2})/i.test(src.replace(/[\t\r\n]/g, ''));
+  if (remote && !loaded) {
+    return <button type="button" className="rounded border border-[var(--border)] px-2 py-1 text-[var(--ink-secondary)]"
+      onClick={event => {
+        // A Markdown image can itself be wrapped in a link.
+        event.preventDefault();
+        event.stopPropagation();
+        setLoaded(true);
+      }}>
+      {ko ? '외부 이미지 불러오기' : 'Load external image'}{alt && ` · ${alt}`}
+    </button>;
+  }
+  return <img src={src} alt={alt} title={title} referrerPolicy="no-referrer"/>;
+}
+
 // Code and tables scale with the prose around them (0.88em), and never drop below
 // the fixed sizes they had in compact 12px prose.
 export default function MarkdownContent({ text, compact = false, ko }: Props) {
   const documentKo = useSyncExternalStore(subscribeLang, documentIsKorean);
   const korean = ko ?? documentKo;
+  const image = useCallback(({ src, alt, title }: React.ComponentProps<'img'>) =>
+    typeof src === 'string' && src ? <MarkdownImage key={src} src={src} alt={alt} title={title} ko={korean}/> : null, [korean]);
   return (
     <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          img: image,
           a: ({ href, children }) => (
             <a
               href={href}

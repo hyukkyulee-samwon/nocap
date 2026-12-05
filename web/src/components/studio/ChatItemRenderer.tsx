@@ -55,7 +55,7 @@ function AssistantRow({ provider, lead, streaming, className = '', children }: {
 }) {
   return <div className={'min-w-0 ' + className}>
     {lead && <header className="mb-1.5 flex items-center gap-2 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-      <span aria-hidden="true" className={'size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ' + (streaming ? 'animate-pulse' : '')}/>
+      <span aria-hidden="true" className={'size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ' + (streaming ? 'animate-pulse motion-reduce:animate-none' : '')}/>
       {providerNames[provider]}
     </header>}
     {children}
@@ -193,8 +193,10 @@ function claudePatch(item: ChatItem) {
   for (const value of hunks) {
     const hunk = record(value);
     if (!hunk || !Array.isArray(hunk.lines)) continue;
-    lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
-      ...hunk.lines.filter((line): line is string => typeof line === 'string'));
+    lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`);
+    for (const line of hunk.lines) {
+      if (typeof line === 'string') lines.push(line);
+    }
   }
   return lines.length > 2 ? lines.join('\n') : '';
 }
@@ -271,7 +273,7 @@ function Step({ ko, icon: Icon, name, detail, call, status, stat, open, onToggle
   const brief = detail?.trim().split('\n')[0].slice(0, 160);
   const body = Children.count(children) > 0 ? children : null;
   const below = open ? body : preview;
-  const dot = phase === 'active' ? 'animate-pulse bg-[var(--chat-accent)]' : phase === 'failed' ? 'bg-[var(--danger-ink)]'
+  const dot = phase === 'active' ? 'animate-pulse motion-reduce:animate-none bg-[var(--chat-accent)]' : phase === 'failed' ? 'bg-[var(--danger-ink)]'
     : phase === 'done' ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]';
   const row = <>
     <span role={state ? 'img' : undefined} aria-label={state} aria-hidden={state ? undefined : true} className={'size-1.5 shrink-0 rounded-full ' + dot}/>
@@ -333,7 +335,7 @@ function ToolGroup({ item, provider, ko, children }: {
   return <Step ko={ko} icon={icon} name={name} detail={detail} call={call} status={item.status}
     stat={patch ? <DiffStat diff={patch}/> : undefined} open={open} onToggle={() => { chosen.current = true; setOpen(value => !value); }}
     preview={provider === 'claude' && !patch && !subagent && item.text ? resultPreview(item.text, ko) : undefined}>
-    {patch ? <UnifiedDiff diff={patch}/> : item.text && (subagent
+    {patch ? <UnifiedDiff diff={patch} ko={ko}/> : item.text && (subagent
       ? <LazyMarkdownContent compact text={item.text}/>
       : <pre className={output + ' max-h-60'}>{item.text}</pre>)}
     {hasChildren && <div className="space-y-2">{children}</div>}
@@ -379,7 +381,7 @@ function FileChange({ item, provider, ko }: { item: ChatItem; provider: Provider
   return <Step ko={ko} icon={Pencil} call={provider === 'claude' && !item.title && !!files}
     name={item.title || (files ? verb : (ko ? '파일 변경' : 'File changes'))} detail={item.title ? undefined : files || undefined}
     status={item.status} stat={<DiffStat diff={diff}/>} open={open} onToggle={() => setOpen(value => !value)}>
-    {diff && <UnifiedDiff diff={diff}/>}
+    {diff && <UnifiedDiff diff={diff} ko={ko}/>}
   </Step>;
 }
 
