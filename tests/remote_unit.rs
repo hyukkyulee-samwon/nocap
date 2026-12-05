@@ -12,6 +12,7 @@ use remote::{
     AuthenticatedDevice, BridgeFuture, RemoteAuthStore, RemoteBridge, RemoteGateway,
     auth::{AuthError, MAX_ENTRIES, PairedCredentials, RateLimiter},
     build_remote_router,
+    router::{DeviceScopes, ProxiedBy, patch_device_scopes},
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,8 +20,8 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -54,14 +55,27 @@ fn thread(id: &str) -> HarnessThreadSummary {
 }
 
 #[derive(Default)]
-struct Spy(AtomicUsize);
+struct Spy {
+    calls: AtomicUsize,
+    /// The device the gateway named for the last mutation.
+    acted_for: Mutex<Option<AuthenticatedDevice>>,
+    /// Close a revoked socket the way the real bridge does, instead of ignoring it.
+    announces_revocation: AtomicBool,
+}
 
 impl Spy {
     fn called(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
     }
     fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.calls.load(Ordering::SeqCst)
+    }
+    fn acting(&self, device: AuthenticatedDevice) {
+        self.called();
+        *self.acted_for.lock().unwrap() = Some(device);
+    }
+    fn acted_for(&self) -> AuthenticatedDevice {
+        self.acted_for.lock().unwrap().clone().unwrap()
     }
 }
 
@@ -107,53 +121,80 @@ impl RemoteBridge for Spy {
             })
         })
     }
+    fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> {
+        self.called();
+        Box::pin(async {
+            vec![RemoteRecentSession {
+                id: "native-1".into(),
+                provider: Provider::Claude,
+                title: "Fix the flaky test".into(),
+                cwd: Some("/work/app".into()),
+                model: Some("opus".into()),
+                updated_at: Some("2026-12-05T00:00:00+00:00".into()),
+                resume_id: "session-1".into(),
+            }]
+        })
+    }
     fn create_thread(
         &self,
+        device: AuthenticatedDevice,
         _: Provider,
         _: Option<String>,
         _: Option<String>,
-        _: Option<ProviderSettings>,
+        settings: Option<ProviderSettings>,
         _: Option<String>,
         _: String,
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
-        self.called();
-        Box::pin(async { Ok(thread("shared")) })
+        // Stands in for the harness policy: settings are refused without the approvals scope.
+        let refused = settings.is_some() && !device.allow_approvals;
+        self.acting(device);
+        Box::pin(async move {
+            if refused {
+                Err("approval_scope_required".into())
+            } else {
+                Ok(thread("shared"))
+            }
+        })
     }
     fn send_turn(
         &self,
+        device: AuthenticatedDevice,
         _: String,
         _: String,
         _: Option<ProviderSettings>,
         _: String,
     ) -> BridgeFuture<'_, Result<Option<String>, String>> {
-        self.called();
+        self.acting(device);
         Box::pin(async { Ok(Some("turn".into())) })
     }
     fn steer_turn(
         &self,
+        device: AuthenticatedDevice,
         _: String,
         _: String,
         _: String,
         _: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        self.called();
+        self.acting(device);
         Box::pin(async { Ok(()) })
     }
     fn interrupt_turn(
         &self,
+        device: AuthenticatedDevice,
         _: String,
         _: Option<String>,
         _: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        self.called();
+        self.acting(device);
         Box::pin(async { Err(PRIVATE.into()) })
     }
     fn resolve_approval(
         &self,
+        device: AuthenticatedDevice,
         _: String,
         _: ApprovalResolution,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        self.called();
+        self.acting(device);
         Box::pin(async { Ok(()) })
     }
     fn activate_codex_account(&self, _: String) -> BridgeFuture<'_, Result<String, String>> {
@@ -164,14 +205,24 @@ impl RemoteBridge for Spy {
         &self,
         mut socket: WebSocket,
         device: AuthenticatedDevice,
-        _rx: broadcast::Receiver<String>,
+        mut rx: broadcast::Receiver<String>,
     ) -> BridgeFuture<'_, ()> {
+        use axum::extract::ws::{CloseFrame, Message};
         Box::pin(async move {
             self.called();
             socket
-                .send(axum::extract::ws::Message::Text(device.device_id.into()))
+                .send(Message::Text(device.device_id.clone().into()))
                 .await
                 .unwrap();
+            if self.announces_revocation.load(Ordering::SeqCst) {
+                while rx.recv().await.is_ok_and(|id| id != device.device_id) {}
+                let frame = CloseFrame {
+                    code: 4401,
+                    reason: "auth_revoked".into(),
+                };
+                let _ = socket.send(Message::Close(Some(frame))).await;
+                return;
+            }
             // Deliberately ignore revocations here to exercise gateway-owned cancellation.
             while socket.recv().await.is_some() {}
         })
@@ -218,10 +269,31 @@ impl Reply {
 
 impl App {
     fn new() -> Self {
+        Self::serving(|auth, spy| build_remote_router(auth, spy))
+    }
+
+    /// The remote listener as the gateway builds it behind a managed tunnel.
+    fn proxied(by: ProxiedBy) -> Self {
+        Self::serving(move |auth, spy| build_remote_router(auth, spy).layer(Extension(by)))
+    }
+
+    /// The desktop's own device administration. The desktop mounts this handler on
+    /// its local router, never on the remote listener.
+    fn desktop_admin() -> Self {
+        use axum::{Json, extract::Path, routing::patch};
+        Self::serving(|auth, _| {
+            let edit = move |Path(id): Path<String>, Json(scopes): Json<DeviceScopes>| {
+                patch_device_scopes(auth.clone(), id, scopes)
+            };
+            axum::Router::new().route("/api/remote/devices/{device_id}", patch(edit))
+        })
+    }
+
+    fn serving(build: impl FnOnce(RemoteAuthStore, Arc<Spy>) -> axum::Router) -> Self {
         let auth = RemoteAuthStore::new();
         let spy = Arc::new(Spy::default());
         let (shutdown, stopped) = watch::channel(false);
-        let router = build_remote_router(auth.clone(), spy.clone())
+        let router = build(auth.clone(), spy.clone())
             .layer(Extension(ConnectInfo(PEER)))
             .layer(Extension(stopped));
         let (connections, rx) = mpsc::channel(8);
@@ -331,6 +403,7 @@ async fn expired_invite_is_rejected() {
 const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/remote/health"),
     ("GET", "/api/remote/bootstrap"),
+    ("GET", "/api/remote/sessions"),
     ("GET", "/api/remote/threads"),
     ("POST", "/api/remote/threads"),
     ("GET", "/api/remote/threads/shared"),
@@ -856,4 +929,324 @@ fn tailscale_discovery_parses_synthetic_cli_output() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn bootstrap_and_sessions_list_recent_desktop_sessions_for_any_paired_device() {
+    let app = App::new();
+    let paired = app.pair(false, false);
+    let bearer = format!("Bearer {}", paired.bearer_token);
+    let headers = [("Authorization", bearer.as_str())];
+    let expected = json!([{
+        "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
+        "cwd": "/work/app", "model": "opus",
+        "updated_at": "2026-12-05T00:00:00+00:00", "resume_id": "session-1"
+    }]);
+    let bootstrap = app
+        .request("GET", "/api/remote/bootstrap", &headers, "")
+        .await;
+    assert_eq!(bootstrap.status, 200);
+    let body = bootstrap.json();
+    assert_eq!(body["recent_sessions"], expected);
+    // The device also learns the scopes it holds right now.
+    assert_eq!(
+        body["device"],
+        json!({"device_id": paired.device_id, "allow_write": false, "allow_approvals": false})
+    );
+    assert_eq!(body["threads"].as_array().unwrap().len(), 1);
+    assert!(!bootstrap.body.contains(PRIVATE));
+    let sessions = app
+        .request("GET", "/api/remote/sessions", &headers, "")
+        .await;
+    assert_eq!(sessions.status, 200);
+    assert_eq!(sessions.json(), expected);
+    assert!(sessions.headers.contains("cache-control: no-store"));
+    // Listing is a read. Nothing about it can be written.
+    let post = app
+        .request("POST", "/api/remote/sessions", &headers, "{}")
+        .await;
+    assert_eq!(post.status, 405);
+}
+
+#[tokio::test]
+async fn patch_devices_edits_scopes_in_place_on_the_desktop_router() {
+    let app = App::desktop_admin();
+    let paired = app.pair(true, true);
+    let path = format!("/api/remote/devices/{}", paired.device_id);
+    let bearer = format!("Bearer {}", paired.bearer_token);
+
+    // One scope can change while the other keeps its value.
+    let reply = app
+        .request("PATCH", &path, &[], r#"{"allow_approvals":false}"#)
+        .await;
+    assert_eq!(reply.status, 200);
+    let device: RemoteDeviceInfo = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(device.device_id, paired.device_id);
+    assert_eq!(device.name, "fixture device");
+    assert!(device.allow_write && !device.allow_approvals);
+    assert_eq!(reply.json().as_object().unwrap().len(), 5);
+    assert!(!reply.body.contains(paired.bearer_token.split_once('.').unwrap().1));
+    // The same token now carries the new scopes. No new pairing is needed.
+    let now = app.auth.verify_bearer(&[&bearer]).unwrap();
+    assert!(now.allow_write && !now.allow_approvals);
+    assert_eq!(app.auth.device(&paired.device_id), Some(now));
+    assert!(!app.auth.devices()[0].allow_approvals);
+
+    let reply = app
+        .request(
+            "PATCH",
+            &path,
+            &[],
+            r#"{"allow_write":false,"allow_approvals":true}"#,
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["allow_write"], false);
+    assert_eq!(reply.json()["allow_approvals"], true);
+
+    for (path, body, status) in [
+        (path.as_str(), "{}", 400),
+        (path.as_str(), r#"{"allow_write":"yes"}"#, 422),
+        (path.as_str(), r#"{"allow_write":true,"name":"renamed"}"#, 422),
+        (
+            "/api/remote/devices/unknown",
+            r#"{"allow_write":true}"#,
+            404,
+        ),
+    ] {
+        let reply = app.request("PATCH", path, &[], body).await;
+        assert_eq!(reply.status, status, "{body}");
+    }
+    let unchanged = app.auth.device(&paired.device_id).unwrap();
+    assert!(!unchanged.allow_write && unchanged.allow_approvals);
+    assert_eq!(app.auth.devices().len(), 1);
+}
+
+#[tokio::test]
+async fn a_scope_edit_reaches_the_device_with_its_next_remote_request() {
+    let app = App::new();
+    let paired = app.pair(true, true);
+    let bearer = format!("Bearer {}", paired.bearer_token);
+    let headers = [("Authorization", bearer.as_str())];
+    let create = r#"{"provider":"claude","command_id":"c1","settings":{"provider":"claude","permission_mode":"bypassPermissions"}}"#;
+    let post = |body: &'static str| app.request("POST", "/api/remote/threads", &headers, body);
+    assert_eq!(post(create).await.status, 200);
+    assert!(app.spy.acted_for().allow_approvals);
+
+    // The approvals scope is withdrawn: the bridge is told so with the very next
+    // request, and its refusal reaches the device as 403 rather than a vague 409.
+    app.auth
+        .update_device_scopes(&paired.device_id, None, Some(false))
+        .unwrap();
+    let refused = post(create).await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json(), json!({"error":"approval access required"}));
+    let device = app.spy.acted_for();
+    assert_eq!(device.device_id, paired.device_id);
+    assert!(device.allow_write && !device.allow_approvals);
+    assert_eq!(
+        post(r#"{"provider":"claude","command_id":"c2"}"#).await.status,
+        200
+    );
+    let approve = app
+        .request(
+            "POST",
+            "/api/remote/approvals/review",
+            &headers,
+            r#"{"decision":"accept"}"#,
+        )
+        .await;
+    assert_eq!(approve.status, 403);
+
+    // Then the write scope goes too. The route refuses before the bridge is asked.
+    app.auth
+        .update_device_scopes(&paired.device_id, Some(false), None)
+        .unwrap();
+    let calls = app.spy.count();
+    let refused = post(r#"{"provider":"claude","command_id":"c3"}"#).await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json(), json!({"error":"write access required"}));
+    assert_eq!(app.spy.count(), calls);
+    let bootstrap = app
+        .request("GET", "/api/remote/bootstrap", &headers, "")
+        .await;
+    assert_eq!(bootstrap.json()["device"]["allow_write"], false);
+
+    // A paired device cannot edit a grant, its own included: the route is desktop-only.
+    let path = format!("/api/remote/devices/{}", paired.device_id);
+    let reply = app
+        .request("PATCH", &path, &headers, r#"{"allow_write":true}"#)
+        .await;
+    assert_eq!(reply.status, 404);
+    assert!(!app.auth.device(&paired.device_id).unwrap().allow_write);
+    assert_eq!(
+        app.auth
+            .update_device_scopes("unknown", Some(true), None)
+            .unwrap_err(),
+        AuthError::UnknownDevice
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scope_edits_and_last_seen_persist_and_a_failed_write_never_widens_a_grant() {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let root = std::env::temp_dir().join(format!("nocap-fixture-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let fixture = Fixture(root);
+    let active = fixture.0.join("active");
+    fs::create_dir(&active).unwrap();
+    let path = active.join("devices.json");
+    let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    let invite = auth.create_invite("https://fixture.invalid", 60, true, false);
+    let issued = auth.redeem_invite(&invite.code, "fixture device").unwrap();
+    let header = format!("Bearer {}", issued.bearer_token);
+    assert_eq!(auth.devices()[0].last_seen_at, None);
+
+    // Being seen is recorded, and reaches the disk.
+    auth.verify_bearer(&[&header]).unwrap();
+    let seen = auth.devices()[0].last_seen_at.clone().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(&seen).is_ok());
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored[&issued.device_id]["info"]["last_seen_at"], seen);
+
+    let updated = auth
+        .update_device_scopes(&issued.device_id, Some(false), Some(true))
+        .unwrap();
+    assert!(!updated.allow_write && updated.allow_approvals);
+    drop(auth);
+    let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    let device = auth.verify_bearer(&[&header]).unwrap();
+    assert!(!device.allow_write && device.allow_approvals);
+    assert!(auth.devices()[0].last_seen_at.is_some());
+
+    // With the disk gone, a wider grant is refused outright and a narrower one still
+    // applies in memory. Neither leaves the device holding more than was intended.
+    let offline = fixture.0.join("offline");
+    fs::rename(&active, &offline).unwrap();
+    assert_eq!(
+        auth.update_device_scopes(&issued.device_id, Some(true), Some(false)),
+        Err(AuthError::StorageUnavailable)
+    );
+    let device = auth.device(&issued.device_id).unwrap();
+    assert!(!device.allow_write && !device.allow_approvals);
+    fs::rename(&offline, &active).unwrap();
+    let updated = auth
+        .update_device_scopes(&issued.device_id, Some(true), None)
+        .unwrap();
+    assert!(updated.allow_write && !updated.allow_approvals);
+    drop(auth);
+    let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    let device = auth.device(&issued.device_id).unwrap();
+    assert!(device.allow_write && !device.allow_approvals);
+}
+
+#[tokio::test]
+async fn a_revoked_socket_is_closed_with_4401_through_the_production_router() {
+    use tokio_tungstenite::tungstenite::Message;
+    let app = App::new();
+    app.spy.announces_revocation.store(true, Ordering::SeqCst);
+    let kept = app.pair(true, true);
+    let revoked = app.pair(true, true);
+    let open = |device: &PairedCredentials| {
+        let mut request = "ws://fixture.invalid/ws/chat"
+            .into_client_request()
+            .unwrap();
+        let value = format!("Bearer {}", device.bearer_token).parse().unwrap();
+        request.headers_mut().insert("Authorization", value);
+        async {
+            let (mut ws, _) = client_async(request, app.connect().await).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws
+        }
+    };
+    let mut other = open(&kept).await;
+    let mut ws = open(&revoked).await;
+    assert!(app.auth.revoke_device(&revoked.device_id));
+    // The gateway cancels the socket itself, but first lets the bridge say why. The
+    // phone tells "pair again" from "reconnect" by this close code.
+    let Some(Ok(Message::Close(Some(close)))) =
+        timeout(Duration::from_secs(1), ws.next()).await.unwrap()
+    else {
+        panic!("expected a close frame that names the revocation");
+    };
+    assert_eq!(u16::from(close.code), 4401);
+    assert_eq!(close.reason.as_str(), "auth_revoked");
+    // Another device's socket is untouched.
+    assert!(
+        timeout(Duration::from_millis(400), other.next())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pairing_budget_is_per_client_behind_a_managed_tunnel() {
+    // Every tunnelled request arrives from loopback. Charged to that one address,
+    // five attempts a minute from anyone holding the URL would block all pairing.
+    let app = App::proxied(ProxiedBy::Cloudflare);
+    let attempt = |headers: &'static [(&'static str, &'static str)]| async {
+        app.request("POST", "/api/remote/pair", headers, "{")
+            .await
+            .status
+    };
+    for _ in 0..5 {
+        assert_eq!(attempt(&[("CF-Connecting-IP", "198.51.100.7")]).await, 400);
+    }
+    assert_eq!(attempt(&[("CF-Connecting-IP", "198.51.100.7")]).await, 429);
+    // Another client still has its own budget, and so does one seen through a
+    // forwarding list: only the hop the proxy appended counts.
+    assert_eq!(attempt(&[("CF-Connecting-IP", "198.51.100.8")]).await, 400);
+    let spoofed: &[(&str, &str)] = &[("X-Forwarded-For", "203.0.113.1, 198.51.100.7")];
+    assert_eq!(attempt(spoofed).await, 429);
+    assert_eq!(
+        attempt(&[("X-Forwarded-For", "198.51.100.7, 203.0.113.9")]).await,
+        400
+    );
+    // One IPv6 subscriber holds a whole /64 and gets one budget for it.
+    for _ in 0..5 {
+        assert_eq!(attempt(&[("CF-Connecting-IP", "2001:db8:1:2::1")]).await, 400);
+    }
+    assert_eq!(
+        attempt(&[("CF-Connecting-IP", "2001:db8:1:2:ffff::9")]).await,
+        429
+    );
+    // An unusable header falls back to the transport peer. The key is never empty.
+    for _ in 0..5 {
+        assert_eq!(attempt(&[("CF-Connecting-IP", "not-an-address")]).await, 400);
+    }
+    assert_eq!(attempt(&[("CF-Connecting-IP", "")]).await, 429);
+    assert_eq!(attempt(&[]).await, 429);
+    assert_eq!(app.spy.count(), 0);
+
+    // Tailscale Serve names the client in the forwarding list only.
+    let app = App::proxied(ProxiedBy::TailscaleServe);
+    for i in 0..6 {
+        let headers = [
+            ("CF-Connecting-IP", "198.51.100.200"),
+            ("X-Forwarded-For", "100.64.0.9"),
+        ];
+        let status = app
+            .request("POST", "/api/remote/pair", &headers, "{")
+            .await
+            .status;
+        assert_eq!(status, if i < 5 { 400 } else { 429 });
+    }
+}
+
+#[test]
+fn an_unloadable_grants_file_is_reported_until_fixed() {
+    let gateway = RemoteGateway::default();
+    assert_eq!(gateway.status().last_error, None);
+    gateway.set_storage_error("Paired devices could not be loaded".into());
+    assert_eq!(
+        gateway.status().last_error.as_deref(),
+        Some("Paired devices could not be loaded")
+    );
 }

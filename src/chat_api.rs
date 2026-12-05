@@ -13,7 +13,7 @@ use axum::{
 };
 use chat_protocol::{
     ApprovalResolution, CookOrderProjection, HarnessThreadSummary, Provider, ProviderCapabilities,
-    ProviderSettings, RemoteStatus, ThreadSnapshot,
+    ProviderSettings, RemoteRecentSession, RemoteStatus, ThreadSnapshot,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -57,9 +57,52 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
         .collect()
 }
 
+/// Recent native sessions offered to a paired device.
+const RECENT_SESSIONS: usize = 40;
+
 struct AppRemoteBridge {
     state: std::sync::Weak<AppState>,
+    /// The read-only remote view. Mutations go through `acting_for`.
     harness: harness::HarnessManager,
+    auth: remote::RemoteAuthStore,
+}
+
+impl AppRemoteBridge {
+    /// A handle limited to what this device's scopes allow.
+    fn acting_for(&self, device: &AuthenticatedDevice) -> harness::HarnessManager {
+        self.harness
+            .with_remote_scope(device.allow_write, device.allow_approvals)
+    }
+}
+
+/// Project native sessions for a paired device: title, workspace, model and the ID to
+/// resume with. Message text, account details and background workers stay behind, and
+/// so does any session `may_resume` refuses (one open in a thread the desktop unshared).
+fn project_recent_sessions(
+    sessions: Vec<crate::sessions::SessionSummary>,
+    may_resume: impl Fn(Provider, &str) -> bool,
+) -> Vec<RemoteRecentSession> {
+    sessions
+        .into_iter()
+        .filter(|session| !session.is_background_worker)
+        .filter_map(|session| {
+            let provider = map_provider(session.provider);
+            let resume_id = session.resume_id?;
+            if !harness::valid_resume_id(&resume_id) || !may_resume(provider, &resume_id) {
+                return None;
+            }
+            Some(RemoteRecentSession {
+                id: session.id,
+                provider,
+                title: session.title,
+                cwd: session.cwd,
+                model: session.model,
+                updated_at: Some(session.updated_at.to_rfc3339()),
+                resume_id,
+            })
+        })
+        .take(RECENT_SESSIONS)
+        .collect()
 }
 
 impl RemoteBridge for AppRemoteBridge {
@@ -84,8 +127,21 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move { self.harness.get_snapshot(&thread_id) })
     }
 
+    fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> {
+        Box::pin(async move {
+            let listed = tokio::task::spawn_blocking(|| {
+                crate::sessions::list_unified_sessions(RECENT_SESSIONS)
+            });
+            let sessions = listed.await.unwrap_or_default();
+            project_recent_sessions(sessions, |provider, id| {
+                self.harness.may_resume(provider, id)
+            })
+        })
+    }
+
     fn create_thread(
         &self,
+        device: AuthenticatedDevice,
         provider: Provider,
         cwd: Option<String>,
         resume_id: Option<String>,
@@ -94,7 +150,7 @@ impl RemoteBridge for AppRemoteBridge {
         command_id: String,
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .create_thread(
                     provider,
                     cwd,
@@ -109,6 +165,7 @@ impl RemoteBridge for AppRemoteBridge {
 
     fn send_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         prompt: String,
         settings: Option<ProviderSettings>,
@@ -116,7 +173,7 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> BridgeFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let receipt = self
-                .harness
+                .acting_for(&device)
                 .send_turn(&thread_id, &prompt, settings, &command_id)
                 .await?;
             Ok(Some(receipt.turn_id))
@@ -125,13 +182,14 @@ impl RemoteBridge for AppRemoteBridge {
 
     fn steer_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         expected_turn_id: String,
         prompt: String,
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id)
                 .await
         })
@@ -139,12 +197,13 @@ impl RemoteBridge for AppRemoteBridge {
 
     fn interrupt_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         turn_id: Option<String>,
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .interrupt_turn(&thread_id, turn_id.as_deref(), &command_id)
                 .await
         })
@@ -152,10 +211,14 @@ impl RemoteBridge for AppRemoteBridge {
 
     fn resolve_approval(
         &self,
+        device: AuthenticatedDevice,
         approval_id: String,
         resolution: ApprovalResolution,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.harness.resolve_approval(&approval_id, resolution) })
+        Box::pin(async move {
+            self.acting_for(&device)
+                .resolve_approval(&approval_id, resolution)
+        })
     }
 
     fn activate_codex_account(
@@ -177,14 +240,23 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> BridgeFuture<'_, ()> {
         Box::pin(async move {
             let cook = self.cook_order().await;
+            let (auth, id) = (self.auth.clone(), device.device_id.clone());
+            // Looked up per command, so a scope edit on the desktop applies at once.
+            let scope = move || {
+                auth.device(&id).map(|device| harness::RemoteScope {
+                    write: device.allow_write,
+                    approvals: device.allow_approvals,
+                })
+            };
             harness::ws::handle_harness_ws(
                 socket,
                 self.harness.clone(),
                 cook,
-                device.allow_write,
-                device.allow_approvals,
-                Some(revoke_rx),
-                Some(device.device_id),
+                Some(harness::ws::WsDevice {
+                    id: device.device_id,
+                    revocations: revoke_rx,
+                    scope: Box::new(scope),
+                }),
             )
             .await;
         })
@@ -204,16 +276,7 @@ pub async fn ws_chat(
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let cook = project_cook_order(&state).await;
-            harness::ws::handle_harness_ws(
-                socket,
-                state.harness.clone(),
-                cook,
-                true,
-                true,
-                None,
-                None,
-            )
-            .await;
+            harness::ws::handle_harness_ws(socket, state.harness.clone(), cook, None).await;
         })
         .into_response()
 }
@@ -279,6 +342,21 @@ pub async fn get_harness_thread_snapshot(
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "thread not found" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Close a thread for good: stop its turn, release its CLI process and forget it.
+pub async fn delete_harness_thread(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.harness.close_thread(&id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": err })),
         )
             .into_response(),
     }
@@ -489,6 +567,7 @@ pub async fn post_remote_enable(
     let port = req.port.unwrap_or(4748);
     let bridge: Arc<dyn RemoteBridge> = Arc::new(AppRemoteBridge {
         harness: state.harness.remote_only(),
+        auth: state.remote.auth.clone(),
         state: Arc::downgrade(&state),
     });
     let result = match req.tunnel {
@@ -582,9 +661,84 @@ pub async fn delete_remote_device(
     Json(serde_json::json!({ "ok": ok, "status": status }))
 }
 
+/// Edit a paired device's scopes in place. The device keeps its token, and its open
+/// socket and next request act under the new scopes straight away.
+pub async fn patch_remote_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Json(scopes): Json<remote::router::DeviceScopes>,
+) -> impl IntoResponse {
+    remote::router::patch_device_scopes(state.remote.auth.clone(), device_id, scopes).await
+}
+
 pub async fn api_not_found() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({ "error": "endpoint not found" })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::SessionSummary;
+
+    fn session(id: &str, resume_id: Option<&str>, provider: models::ProviderKind) -> SessionSummary {
+        SessionSummary {
+            id: id.into(),
+            resume_id: resume_id.map(str::to_owned),
+            provider,
+            provider_name: "fixture".into(),
+            title: format!("title {id}"),
+            project: Some("project".into()),
+            cwd: Some("/work".into()),
+            last_user_message: Some("private user text".into()),
+            last_assistant_message: Some("private assistant text".into()),
+            updated_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            status: "idle".into(),
+            message_count: 3,
+            model: Some("m".into()),
+            native_app: "fixture".into(),
+            is_background_worker: false,
+            turn_completed: true,
+        }
+    }
+
+    #[test]
+    fn recent_sessions_expose_only_resumable_shared_metadata() {
+        use models::ProviderKind::{Antigravity, Claude, Codex};
+        let mut worker = session("worker", Some("worker-1"), Claude);
+        worker.is_background_worker = true;
+        let mut sessions = vec![
+            session("a", Some("0199-abc"), Codex),
+            session("b", Some("--dangerously-skip-permissions"), Claude),
+            session("c", None, Claude),
+            worker,
+            session("d", Some("unshared"), Claude),
+            session("e", Some("conv_1"), Antigravity),
+        ];
+        sessions.extend((0..60).map(|i| session(&format!("n{i}"), Some("many"), Codex)));
+        let projected =
+            project_recent_sessions(sessions, |provider, id| {
+                !(provider == Provider::Claude && id == "unshared")
+            });
+        assert_eq!(projected.len(), RECENT_SESSIONS);
+        let ids: Vec<_> = projected.iter().take(3).map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "e", "n0"]);
+        assert_eq!(
+            projected[0],
+            RemoteRecentSession {
+                id: "a".into(),
+                provider: Provider::Codex,
+                title: "title a".into(),
+                cwd: Some("/work".into()),
+                model: Some("m".into()),
+                updated_at: Some("2023-11-14T22:13:20+00:00".into()),
+                resume_id: "0199-abc".into(),
+            }
+        );
+        assert_eq!(projected[1].provider, Provider::Antigravity);
+        let wire = serde_json::to_string(&projected).unwrap();
+        assert!(!wire.contains("private") && !wire.contains("project"));
+    }
 }

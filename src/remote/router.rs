@@ -7,7 +7,7 @@ use axum::{
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State, ws::WebSocketUpgrade,
     },
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,11 +17,14 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     future::pending,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, watch};
+
+/// How long a bridge gets to close a revoked device's socket by itself.
+const REVOCATION_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct GatewayState {
@@ -52,6 +55,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
             get(|| async { Json(json!({"ok": true})) }),
         )
         .route("/api/remote/bootstrap", get(bootstrap))
+        .route("/api/remote/sessions", get(recent_sessions))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/ws/chat", get(chat))
@@ -169,13 +173,55 @@ async fn require_approvals(
     }
 }
 
+/// The proxy this gateway started in front of its loopback listener, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxiedBy {
+    Direct,
+    Cloudflare,
+    TailscaleServe,
+}
+
+/// The address a pairing attempt is charged to. Forwarding headers are untrusted,
+/// with one exception: behind a managed tunnel every request arrives from loopback,
+/// which would let anyone holding the URL exhaust the one shared budget. Only then,
+/// and only for the header that proxy itself writes, the header names the client.
+fn pairing_source(peer: IpAddr, proxied: ProxiedBy, headers: &HeaderMap) -> IpAddr {
+    if !peer.is_loopback() {
+        return peer;
+    }
+    let parse = |value: &HeaderValue| value.to_str().ok()?.trim().parse::<IpAddr>().ok();
+    // A proxy appends to this list, so only the last hop is its own statement.
+    let forwarded = || {
+        let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+        last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+    };
+    let client = match proxied {
+        ProxiedBy::Direct => None,
+        ProxiedBy::Cloudflare => headers
+            .get("cf-connecting-ip")
+            .and_then(parse)
+            .or_else(forwarded),
+        ProxiedBy::TailscaleServe => forwarded(),
+    };
+    match client {
+        // One IPv6 subscriber holds a whole /64, so it shares one budget.
+        Some(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => IpAddr::V4(ip),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (!0u128 << 64))),
+        },
+        Some(ip) => ip,
+        None => peer,
+    }
+}
+
 async fn limit_pairing(State(s): State<GatewayState>, req: Request, next: Next) -> Response {
-    // A reverse proxy shares one transport-peer budget. Forwarding headers are untrusted.
-    let ip = req
+    let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let proxied = req.extensions().get::<ProxiedBy>().copied();
+    let ip = pairing_source(peer, proxied.unwrap_or(ProxiedBy::Direct), req.headers());
     if !s.pairing.allow_at(ip, Instant::now()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts");
     }
@@ -208,7 +254,44 @@ async fn pair(State(s): State<GatewayState>, Payload(p): Payload<Pair>) -> Respo
         Ok(Err(AuthError::InvalidDeviceName)) => {
             error(StatusCode::BAD_REQUEST, "invalid device name")
         }
-        Ok(Err(AuthError::StorageUnavailable)) | Err(_) => unavailable(),
+        Ok(Err(AuthError::StorageUnavailable | AuthError::UnknownDevice)) | Err(_) => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceScopes {
+    #[serde(default)]
+    pub allow_write: Option<bool>,
+    #[serde(default)]
+    pub allow_approvals: Option<bool>,
+}
+
+/// `PATCH /api/remote/devices/{id}` for the desktop's own router. It is never mounted
+/// on the remote listener: a device must not be able to edit a grant, its own included.
+/// Answers with the updated `RemoteDeviceInfo`. The device's open socket and its next
+/// request already act under the new scopes.
+pub async fn patch_device_scopes(
+    auth: RemoteAuthStore,
+    device_id: String,
+    scopes: DeviceScopes,
+) -> Response {
+    if scopes.allow_write.is_none() && scopes.allow_approvals.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected allow_write or allow_approvals",
+        );
+    }
+    let update = move || {
+        auth.update_device_scopes(&device_id, scopes.allow_write, scopes.allow_approvals)
+    };
+    match tokio::task::spawn_blocking(update).await {
+        Ok(Ok(device)) => Json(device).into_response(),
+        Ok(Err(AuthError::UnknownDevice)) => error(StatusCode::NOT_FOUND, "device not found"),
+        _ => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device storage unavailable",
+        ),
     }
 }
 
@@ -218,13 +301,33 @@ async fn shared_threads(s: &GatewayState) -> Vec<HarnessThreadSummary> {
     threads
 }
 
-async fn bootstrap(State(s): State<GatewayState>) -> Json<Value> {
-    let (capabilities, cook_order, threads) = tokio::join!(
+async fn bootstrap(
+    State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
+) -> Json<Value> {
+    let (capabilities, cook_order, threads, recent_sessions) = tokio::join!(
         s.bridge.capabilities(),
         s.bridge.cook_order(),
-        shared_threads(&s)
+        shared_threads(&s),
+        s.bridge.recent_sessions()
     );
-    Json(json!({ "capabilities": capabilities, "cook_order": cook_order, "threads": threads }))
+    // The scopes can change after pairing. This is where the device learns its current ones.
+    let device = json!({
+        "device_id": device.device_id,
+        "allow_write": device.allow_write,
+        "allow_approvals": device.allow_approvals,
+    });
+    Json(json!({
+        "capabilities": capabilities,
+        "cook_order": cook_order,
+        "threads": threads,
+        "recent_sessions": recent_sessions,
+        "device": device,
+    }))
+}
+
+async fn recent_sessions(State(s): State<GatewayState>) -> Response {
+    Json(s.bridge.recent_sessions().await).into_response()
 }
 
 async fn list_threads(State(s): State<GatewayState>) -> Json<Vec<HarnessThreadSummary>> {
@@ -241,13 +344,15 @@ async fn snapshot(State(s): State<GatewayState>, Path(id): Path<String>) -> Resp
 }
 
 fn command_failed(reason: &str) -> Response {
-    if matches!(
-        reason,
-        "forbidden" | "thread_not_found" | "approval_not_pending"
-    ) {
-        return error(StatusCode::NOT_FOUND, "not found");
+    match reason {
+        "forbidden" | "thread_not_found" | "approval_not_pending" => {
+            error(StatusCode::NOT_FOUND, "not found")
+        }
+        // The request asked for more than the device's scopes cover.
+        "permission_denied" => error(StatusCode::FORBIDDEN, "access denied"),
+        "approval_scope_required" => error(StatusCode::FORBIDDEN, "approval access required"),
+        _ => error(StatusCode::CONFLICT, "command failed"),
     }
-    error(StatusCode::CONFLICT, "command failed")
 }
 
 fn ack(result: Result<(), String>) -> Response {
@@ -267,10 +372,15 @@ struct Create {
     command_id: String,
 }
 
-async fn create_thread(State(s): State<GatewayState>, Payload(p): Payload<Create>) -> Response {
+async fn create_thread(
+    State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
+    Payload(p): Payload<Create>,
+) -> Response {
     match s
         .bridge
         .create_thread(
+            device,
             p.provider,
             p.cwd,
             p.resume_id,
@@ -295,12 +405,13 @@ struct Turn {
 
 async fn send_turn(
     State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
     Path(id): Path<String>,
     Payload(p): Payload<Turn>,
 ) -> Response {
     match s
         .bridge
-        .send_turn(id, p.prompt, p.settings, p.command_id)
+        .send_turn(device, id, p.prompt, p.settings, p.command_id)
         .await
     {
         Ok(turn_id) => Json(json!({"turn_id": turn_id})).into_response(),
@@ -317,12 +428,13 @@ struct Steer {
 
 async fn steer_turn(
     State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
     Path(id): Path<String>,
     Payload(p): Payload<Steer>,
 ) -> Response {
     ack(s
         .bridge
-        .steer_turn(id, p.expected_turn_id, p.prompt, p.command_id)
+        .steer_turn(device, id, p.expected_turn_id, p.prompt, p.command_id)
         .await)
 }
 
@@ -334,18 +446,23 @@ struct Interrupt {
 
 async fn interrupt_turn(
     State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
     Path(id): Path<String>,
     Payload(p): Payload<Interrupt>,
 ) -> Response {
-    ack(s.bridge.interrupt_turn(id, p.turn_id, p.command_id).await)
+    ack(s
+        .bridge
+        .interrupt_turn(device, id, p.turn_id, p.command_id)
+        .await)
 }
 
 async fn resolve_approval(
     State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
     Path(id): Path<String>,
     Payload(p): Payload<ApprovalResolution>,
 ) -> Response {
-    ack(s.bridge.resolve_approval(id, p).await)
+    ack(s.bridge.resolve_approval(device, id, p).await)
 }
 
 #[derive(Deserialize)]
@@ -388,11 +505,17 @@ async fn chat(
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |socket| async move {
+            let bridge = s.bridge.handle_ws(socket, device, bridge_rx);
+            tokio::pin!(bridge);
             tokio::select! {
                 biased;
                 () = stopped(shutdown.map(|s| s.0)) => {},
-                () = revoked(&s.auth, &device_id, guard) => {},
-                () = async { s.bridge.handle_ws(socket, device, bridge_rx).await } => {},
+                () = revoked(&s.auth, &device_id, guard) => {
+                    // The bridge hears the same revocation. Give it a moment to tell
+                    // the client why (close code 4401) before the socket is dropped.
+                    let _ = tokio::time::timeout(REVOCATION_GRACE, &mut bridge).await;
+                },
+                () = &mut bridge => {},
             }
         })
 }

@@ -53,6 +53,7 @@ pub enum AuthError {
     Unauthorized,
     InvalidDeviceName,
     StorageUnavailable,
+    UnknownDevice,
 }
 
 impl fmt::Display for AuthError {
@@ -61,6 +62,7 @@ impl fmt::Display for AuthError {
             Self::Unauthorized => "unauthorized",
             Self::InvalidDeviceName => "invalid device name",
             Self::StorageUnavailable => "device storage unavailable",
+            Self::UnknownDevice => "unknown device",
         })
     }
 }
@@ -86,7 +88,11 @@ struct Records {
     invites: HashMap<[u8; 32], Invite>,
     devices: HashMap<String, Grant>,
     unflushed_revocations: HashSet<String>,
+    seen_flushed: Option<Instant>,
 }
+
+/// How often `last_seen_at` reaches the disk at most.
+const LAST_SEEN_FLUSH: Duration = Duration::from_secs(60);
 
 struct Inner {
     records: Mutex<Records>,
@@ -301,18 +307,90 @@ impl RemoteAuthStore {
             .and_then(|s| s.split_once('.'))
             .map(|(id, _)| id);
         let presented = digest(token);
-        let records = self.0.records.lock().unwrap();
-        let grant = selector.and_then(|id| records.devices.get(id));
-        let expected = grant.map(|g| &g.digest).unwrap_or(&[0; 32]);
-        if !bool::from(presented.ct_eq(expected)) {
+        let mut records = self.0.records.lock().unwrap();
+        let grant = selector.and_then(|id| records.devices.get_mut(id));
+        let expected = grant.as_ref().map(|g| g.digest).unwrap_or([0; 32]);
+        if !bool::from(presented.ct_eq(&expected)) {
             return Err(AuthError::Unauthorized);
         }
-        let info = &grant.ok_or(AuthError::Unauthorized)?.info;
-        Ok(AuthenticatedDevice {
+        let info = &mut grant.ok_or(AuthError::Unauthorized)?.info;
+        info.last_seen_at = Some(Utc::now().to_rfc3339());
+        let device = AuthenticatedDevice {
+            device_id: info.device_id.clone(),
+            allow_write: info.allow_write,
+            allow_approvals: info.allow_approvals,
+        };
+        let now = Instant::now();
+        if records
+            .seen_flushed
+            .is_none_or(|at| now.saturating_duration_since(at) >= LAST_SEEN_FLUSH)
+        {
+            records.seen_flushed = Some(now);
+            drop(records);
+            self.flush_last_seen();
+        }
+        Ok(device)
+    }
+
+    /// `last_seen_at` is advisory: write it off the request path and ignore a failure.
+    fn flush_last_seen(&self) {
+        if self.0.path.is_none() {
+            return;
+        }
+        let store = self.clone();
+        let flush = move || {
+            let records = store.0.records.lock().unwrap();
+            let _ = store.persist(&records.devices);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(flush)),
+            Err(_) => flush(),
+        }
+    }
+
+    /// The device's scopes as they are now, or `None` once its grant is gone.
+    pub fn device(&self, device_id: &str) -> Option<AuthenticatedDevice> {
+        let records = self.0.records.lock().unwrap();
+        let info = &records.devices.get(device_id)?.info;
+        Some(AuthenticatedDevice {
             device_id: info.device_id.clone(),
             allow_write: info.allow_write,
             allow_approvals: info.allow_approvals,
         })
+    }
+
+    /// Change what a paired device may do. A scope passed as `None` keeps its value.
+    /// The device's next request and next WebSocket command already see the result,
+    /// with no reconnect and no new pairing.
+    pub fn update_device_scopes(
+        &self,
+        device_id: &str,
+        allow_write: Option<bool>,
+        allow_approvals: Option<bool>,
+    ) -> Result<RemoteDeviceInfo, AuthError> {
+        let mut records = self.0.records.lock().unwrap();
+        let info = &mut records
+            .devices
+            .get_mut(device_id)
+            .ok_or(AuthError::UnknownDevice)?
+            .info;
+        let before = (info.allow_write, info.allow_approvals);
+        let after = (
+            allow_write.unwrap_or(before.0),
+            allow_approvals.unwrap_or(before.1),
+        );
+        (info.allow_write, info.allow_approvals) = after;
+        let updated = info.clone();
+        if self.persist(&records.devices).is_err() {
+            // The disk still holds the old grant. Keep nothing in memory that it does
+            // not record, and do not hand back a scope that was just withdrawn.
+            if let Some(grant) = records.devices.get_mut(device_id) {
+                grant.info.allow_write = before.0 && after.0;
+                grant.info.allow_approvals = before.1 && after.1;
+            }
+            return Err(AuthError::StorageUnavailable);
+        }
+        Ok(updated)
     }
 
     pub fn devices(&self) -> Vec<RemoteDeviceInfo> {

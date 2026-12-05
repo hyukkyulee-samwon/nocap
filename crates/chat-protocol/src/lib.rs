@@ -31,6 +31,9 @@ impl Provider {
     }
 }
 
+/// The provider that owns a harness thread or a native session.
+pub type HarnessProvider = Provider;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessSurface {
@@ -509,6 +512,21 @@ pub struct RemoteStatus {
     pub last_error: Option<String>,
 }
 
+/// A native desktop session a paired device may resume with `CreateThread.resume_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteRecentSession {
+    pub id: String,
+    pub provider: HarnessProvider,
+    pub title: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    pub resume_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemotePairingInvite {
     pub invite_id: String,
@@ -732,6 +750,18 @@ impl OrderedThreadState {
                     a.turn_id.as_deref() != Some(turn_id.as_str())
                 });
                 self.snapshot.thread.pending_approval_count = self.snapshot.pending_approvals.len();
+                // No more events will arrive for this turn, so nothing in it is still running.
+                let terminal = match status.as_str() {
+                    "failed" | "interrupted" => status.as_str(),
+                    _ => "completed",
+                };
+                for item in &mut self.snapshot.items {
+                    if item.turn_id.as_deref() == Some(turn_id.as_str())
+                        && item.status.as_deref().is_some_and(is_in_progress)
+                    {
+                        item.status = Some(terminal.into());
+                    }
+                }
                 if self
                     .snapshot
                     .thread
@@ -919,10 +949,128 @@ impl OrderedThreadState {
     }
 }
 
+/// Providers spell a running item differently (`in_progress`, `inProgress`, `ACTIVE`).
+fn is_in_progress(status: &str) -> bool {
+    ["in_progress", "inprogress", "running", "active"]
+        .iter()
+        .any(|running| status.eq_ignore_ascii_case(running))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn turn_completion_gives_its_running_items_a_terminal_status() {
+        for (turn_status, expected) in [
+            ("completed", "completed"),
+            ("failed", "failed"),
+            ("interrupted", "interrupted"),
+        ] {
+            let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+            let mut seq = 0;
+            let mut apply = |state: &mut OrderedThreadState, turn: &str, payload| {
+                seq += 1;
+                let mut event = delta_event("t", "epoch", seq, "");
+                event.turn_id = Some(turn.into());
+                event.payload = payload;
+                assert_eq!(state.apply_event(event), ApplyOutcome::Applied(1));
+            };
+            let delta = |item: &str| HarnessEventPayload::TextDelta {
+                item_id: item.into(),
+                delta: "x".into(),
+            };
+            let started = |turn: &str| HarnessEventPayload::TurnStarted {
+                turn_id: turn.into(),
+                model: None,
+            };
+            apply(&mut state, "old", started("old"));
+            apply(&mut state, "old", delta("old-item"));
+            apply(&mut state, "new", started("new"));
+            apply(&mut state, "new", delta("new-item"));
+            let mut native: ChatItem = state.snapshot.items[1].clone();
+            native.id = "native".into();
+            native.status = Some("inProgress".into());
+            apply(
+                &mut state,
+                "new",
+                HarnessEventPayload::ItemUpserted { item: native },
+            );
+            let mut done = state.snapshot.items[1].clone();
+            done.id = "done".into();
+            done.status = Some("declined".into());
+            apply(
+                &mut state,
+                "new",
+                HarnessEventPayload::ItemUpserted { item: done },
+            );
+            apply(
+                &mut state,
+                "new",
+                HarnessEventPayload::TurnCompleted {
+                    turn_id: "new".into(),
+                    status: turn_status.into(),
+                    error: None,
+                },
+            );
+            let status = |id: &str| {
+                let item = state.snapshot.items.iter().find(|i| i.id == id).unwrap();
+                item.status.clone().unwrap()
+            };
+            assert_eq!(status("new-item"), expected);
+            assert_eq!(status("native"), expected);
+            assert_eq!(status("done"), "declined");
+            // Another turn's items are not this completion's to close.
+            assert_eq!(status("old-item"), "in_progress");
+        }
+    }
+
+    #[test]
+    fn late_completion_still_closes_its_own_items() {
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        let mut event = delta_event("t", "epoch", 1, "partial");
+        event.turn_id = Some("old".into());
+        state.apply_event(event.clone());
+        event.seq = 2;
+        event.turn_id = Some("new".into());
+        event.payload = HarnessEventPayload::TurnStarted {
+            turn_id: "new".into(),
+            model: None,
+        };
+        state.apply_event(event.clone());
+        event.seq = 3;
+        event.payload = HarnessEventPayload::TurnCompleted {
+            turn_id: "old".into(),
+            status: "interrupted".into(),
+            error: None,
+        };
+        state.apply_event(event);
+        assert_eq!(state.snapshot.items[0].status.as_deref(), Some("interrupted"));
+        assert_eq!(state.snapshot.thread.active_turn_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn recent_session_wire_shape_tolerates_missing_optionals() {
+        let session: RemoteRecentSession = serde_json::from_value(serde_json::json!({
+            "id": "s", "provider": "claude", "title": "Fix", "resume_id": "abc-1"
+        }))
+        .unwrap();
+        assert_eq!(session.provider, Provider::Claude);
+        assert_eq!((session.cwd, session.model, session.updated_at), (None, None, None));
+        let full = RemoteRecentSession {
+            id: "s".into(),
+            provider: Provider::Codex,
+            title: "Fix".into(),
+            cwd: Some("/work".into()),
+            model: Some("m".into()),
+            updated_at: Some("2026-12-05T00:00:00Z".into()),
+            resume_id: "abc-1".into(),
+        };
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(wire["provider"], "codex");
+        assert_eq!(serde_json::from_value::<RemoteRecentSession>(wire).unwrap(), full);
+    }
 
     #[test]
     fn legacy_remote_status_has_no_managed_tunnel() {

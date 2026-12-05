@@ -85,6 +85,11 @@ impl ClaudeManager {
             "--permission-prompt-tool",
             "stdio",
         ]);
+        if resume.is_some_and(|id| !valid_resume_id(id)) {
+            return Err("invalid_resume_id".into());
+        }
+        validate_settings(&ProviderSettings::Claude(s.clone()))?;
+        // One `--flag=value` token each: a value can never be parsed as a flag of its own.
         for (flag, value) in [
             ("--model", s.model.as_deref()),
             ("--effort", s.effort.as_deref()),
@@ -92,11 +97,11 @@ impl ClaudeManager {
             ("--resume", resume),
         ] {
             if let Some(value) = value {
-                cmd.arg(flag).arg(value);
+                cmd.arg(format!("{flag}={value}"));
             }
         }
         if !s.allowed_tools.is_empty() {
-            cmd.arg("--allowedTools").arg(s.allowed_tools.join(","));
+            cmd.arg(format!("--allowedTools={}", s.allowed_tools.join(",")));
         }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -334,16 +339,17 @@ impl Stream {
                         || v["subtype"]
                             .as_str()
                             .is_some_and(|s| s.starts_with("error"));
-                    let status = if error {
-                        "failed"
-                    } else if t.status == ThreadRunStatus::Stopping
+                    // The CLI may end an interrupted turn with an error subtype.
+                    let (status, error) = if t.status == ThreadRunStatus::Stopping
                         || v["stop_reason"] == "interrupted"
                     {
-                        "interrupted"
+                        ("interrupted", None)
+                    } else if error {
+                        ("failed", Some(failure(v)))
                     } else {
-                        "completed"
+                        ("completed", None)
                     };
-                    m.finish(id, turn, status, error.then(|| v["errors"].to_string()));
+                    m.finish(id, turn, status, error);
                 }
                 self.streams.remove(&None);
             }
@@ -429,6 +435,18 @@ impl Stream {
         }
     }
 }
+fn failure(result: &Value) -> String {
+    let errors: Vec<_> = array(&result["errors"])
+        .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned))
+        .collect();
+    if !errors.is_empty() {
+        return errors.join("\n");
+    }
+    string(result, "result")
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| string(result, "subtype"))
+        .unwrap_or_else(|| "error".into())
+}
 fn block(id: String, turn: Option<&str>, parent: Option<String>, b: &Value) -> ChatItem {
     let kind = match b["type"].as_str() {
         Some("text") => ChatItemKind::Message,
@@ -504,6 +522,9 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
             }
             Some(d) if d.decision == "cancel" =>
                 json!({"behavior":"deny","message":"User cancelled","interrupt":true}),
+            // Nobody refused. Stop the turn so the agent does not carry on as if they had.
+            Some(d) if d.decision == TIMEOUT_DECISION =>
+                json!({"behavior":"deny","message":"Approval request timed out with no answer from the user","interrupt":true}),
             _ => json!({"behavior":"deny","message":"User declined","interrupt":false}),
         };
         json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":response}})
