@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CircleCheck, Copy, QrCode, RefreshCw, Smartphone, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { CircleCheck, Copy, LoaderCircle, QrCode, RefreshCw, Smartphone, X } from 'lucide-react';
 import qrcode from 'qrcode-generator';
 import { api } from '../../api';
 import type { RemoteDeviceInfo, RemotePairingInvite, RemoteStatus } from '../../types';
@@ -9,14 +9,88 @@ qrcode.stringToBytes = value => Array.from(new TextEncoder().encode(value));
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-hover)] disabled:opacity-45';
 const install = 'brew install cloudflared';
+const tag = {
+  base: 'inline-flex items-center rounded-full border px-1.5 py-px text-[10px] font-medium leading-4',
+  ok: 'border-[var(--ok-ink)]/30 bg-[var(--ok-bg)] text-[var(--ok-ink)]',
+  warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]',
+  plain: 'border-[var(--border)] text-[var(--ink-muted)]',
+};
 
-// What a newly paired phone may do. Chat is the default: a phone that can
-// only watch has to be re-paired before it is of any use.
-const levels = [
-  { id: 'view', ko: '보기 전용', en: 'View only', allow_write: false, allow_approvals: false },
-  { id: 'chat', ko: '채팅', en: 'Chat', allow_write: true, allow_approvals: false },
-  { id: 'approve', ko: '채팅 + 승인', en: 'Chat + approvals', allow_write: true, allow_approvals: true },
-] as const;
+// What a newly paired phone may do. Chat with tool approvals is the default: without
+// approvals, a turn sent from the phone stops at the first tool call until someone is at the Mac.
+const levels = {
+  view: { ko: '보기 전용', en: 'View only' },
+  chat: { ko: '채팅만', en: 'Chat only' },
+  approve: { ko: '채팅 + 도구 승인', en: 'Chat + tool approvals' },
+};
+
+/** A device counts as online while its last authenticated request is this recent. */
+const ONLINE_MS = 60_000;
+
+function lastSeen(value: string | undefined, now: number, ko: boolean) {
+  const at = value ? Date.parse(value) : NaN;
+  if (Number.isNaN(at)) return { online: false, label: ko ? '아직 접속 안 함' : 'Never connected' };
+  const age = Math.max(0, now - at);
+  if (age < ONLINE_MS) return { online: true, label: ko ? '방금 접속' : 'Online' };
+  const minutes = Math.floor(age / 60_000);
+  const [count, unit] = minutes < 60 ? [minutes, ko ? '분' : 'm']
+    : minutes < 1440 ? [Math.floor(minutes / 60), ko ? '시간' : 'h'] : [Math.floor(minutes / 1440), ko ? '일' : 'd'];
+  return { online: false, label: ko ? `${count}${unit} 전 접속` : `Seen ${count}${unit} ago` };
+}
+
+// Gateway errors arrive as short English strings. Each known one becomes a sentence with a next step.
+const problems: [RegExp, string, string][] = [
+  [/rate.?limit|\b429\b/i,
+    'Cloudflare가 빠른 터널 생성을 잠시 제한했습니다. 1–2분 뒤 다시 시도하거나 Tailscale HTTPS를 사용하세요.',
+    'Cloudflare is rate-limiting new quick tunnels. Try again in a minute or two, or use Tailscale HTTPS.'],
+  [/MagicDNS/i,
+    'Tailscale MagicDNS를 사용할 수 없습니다. Mac에서 Tailscale에 로그인하고 관리 콘솔(DNS)에서 MagicDNS와 HTTPS 인증서를 켠 뒤 다시 시도하세요.',
+    'Tailscale MagicDNS is unavailable. Sign in to Tailscale on this Mac, turn on MagicDNS and HTTPS certificates in the admin console (DNS), then try again.'],
+  [/\b443\b/,
+    '이 Mac의 Tailscale Serve가 이미 443 포트를 다른 용도로 쓰고 있습니다. 터미널에서 `tailscale serve status`로 확인해 그 항목을 끄고 다시 시도하거나, Cloudflare 빠른 터널을 사용하세요.',
+    'Tailscale Serve on this Mac already uses port 443 for something else. Check `tailscale serve status` in a terminal and turn that entry off, or use the Cloudflare quick tunnel.'],
+  [/tailnet-only route|Tailscale Serve/i,
+    'Tailscale Serve 주소를 열지 못했습니다. Tailscale이 연결되어 있고 관리 콘솔에서 HTTPS 인증서가 켜져 있는지 확인한 뒤 다시 시도하세요.',
+    'Tailscale Serve could not publish the address. Check that Tailscale is connected and HTTPS certificates are on in the admin console, then try again.'],
+  [/could not start cloudflared/i,
+    'cloudflared를 실행하지 못했습니다. 터미널에서 `brew install cloudflared`로 설치한 뒤 다시 시도하세요.',
+    'cloudflared could not be started. Install it with `brew install cloudflared` in a terminal, then try again.'],
+  [/cloudflared stopped/i,
+    'Cloudflare 터널이 예기치 않게 끊겼습니다. 인터넷 연결을 확인하고 원격 접속을 다시 켜세요. 주소가 바뀌므로 휴대전화도 다시 페어링해야 합니다.',
+    'The Cloudflare tunnel stopped unexpectedly. Check your internet connection and enable remote access again. The address changes, so re-pair your phone.'],
+  [/cloudflared|cloudflare/i,
+    'Cloudflare 터널을 제시간에 열지 못했습니다. 인터넷 연결을 확인하고 다시 시도하거나 Tailscale HTTPS를 사용하세요.',
+    'The Cloudflare tunnel did not open in time. Check your internet connection and try again, or use Tailscale HTTPS.'],
+  [/listener is disabled/i,
+    '원격 접속이 꺼져 있습니다. 다시 켠 뒤 QR을 생성하세요.',
+    'Remote access is off. Enable it again, then generate a QR.'],
+  [/listener already running/i,
+    '원격 접속이 이미 켜져 있습니다. 창을 닫았다가 다시 열어 주세요.',
+    'Remote access is already on. Close and reopen this window.'],
+  [/invalid pairing endpoint|allow_loopback/i,
+    '휴대전화가 접속할 수 없는 주소입니다. HTTPS 주소 또는 Tailscale IP 주소를 입력하세요.',
+    'Your phone cannot reach that endpoint. Enter an HTTPS URL or a Tailscale IP address.'],
+  [/failed to fetch|networkerror|load failed/i,
+    'nocap 서버에 연결하지 못했습니다. nocap 앱이 실행 중인지 확인한 뒤 다시 시도하세요.',
+    'Could not reach the nocap server. Check that the nocap app is running, then try again.'],
+];
+
+/** `String(error)` without its "Error: " prefix, which is how the gateway reports the same failure. */
+const bare = (raw: string) => raw.replace(/^\w*Error:\s*/, '');
+
+function explain(raw: string, ko: boolean) {
+  const detail = bare(raw);
+  const known = problems.find(([pattern]) => pattern.test(detail));
+  return known ? { message: known[ko ? 1 : 2], detail } : { message: detail, detail: '' };
+}
+
+function Problem({ raw, ko, children }: { raw: string; ko: boolean; children?: ReactNode }) {
+  const { message, detail } = explain(raw, ko);
+  return <div role="alert" className="mt-2 flex items-start justify-between gap-2 text-[var(--danger-ink)]">
+    <p className="min-w-0">{message}{detail && <small className="block break-words text-[10px] opacity-70">{detail}</small>}</p>
+    {children}
+  </div>;
+}
 
 // The gateway can drop a device from its index before it saves the revocation.
 const failedRevocations = new Map<string, RemoteDeviceInfo>();
@@ -63,7 +137,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const [choice, setChoice] = useState<RemoteStatus['tunnel_mode']>();
   const [bind, setBind] = useState('');
   const [endpoint, setEndpoint] = useState('');
-  const [level, setLevel] = useState<typeof levels[number]['id']>('chat');
+  const [write, setWrite] = useState(true);
+  const [approvals, setApprovals] = useState(true);
   // Devices that existed when the visible QR was made; anything else joined through it.
   const [known, setKnown] = useState<string[]>([]);
   const [reveal, setReveal] = useState(false);
@@ -71,6 +146,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const [loadError, setLoadError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
+  // What the current action is waiting on, when it is worth naming.
+  const [stage, setStage] = useState('');
   const generation = useRef(0);
   const locked = useRef(false);
   const visible = !privacy || reveal;
@@ -92,8 +169,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     return () => { window.clearInterval(timer); ++generation.current; };
   }, [load]);
   useEffect(() => {
-    if (!invite) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    // The countdown needs half seconds; the "last seen" labels only need the poll cadence.
+    const timer = window.setInterval(() => setNow(Date.now()), invite ? 500 : 5000);
     return () => window.clearInterval(timer);
   }, [invite]);
   async function act(action: () => Promise<void>) {
@@ -105,19 +182,26 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     setError('');
     try { await action(); }
     catch (e) { setError(String(e)); }
-    finally { locked.current = false; setBusy(false); }
+    finally { locked.current = false; setBusy(false); setStage(''); setNow(Date.now()); }
   }
   const seconds = invite ? Math.max(0, Math.ceil((Date.parse(invite.expires_at) - now) / 1000)) : 0;
   const bindAddress = bind === '127.0.0.1' ? bind : status?.tailscale_ip || '127.0.0.1';
+  // Status only reports MagicDNS while the gateway is off, which is when a mode can be picked.
+  const tailscaleReady = !!status?.tailscale_dns;
+  const cloudflareReady = !!status?.cloudflared_installed;
+  // Tailscale Serve keeps one HTTPS name across restarts, so it wins whenever MagicDNS is there.
+  const picked = choice === 'tailscale_serve' && !tailscaleReady ? undefined : choice;
   const mode = status?.enabled ? status.tunnel_mode || 'none'
-    : choice ?? (status?.cloudflared_installed ? 'cloudflare' : 'none');
+    : picked ?? (tailscaleReady ? 'tailscale_serve' : 'cloudflare');
   const direct = mode === 'none';
+  const needsInstall = mode === 'cloudflare' && !status?.enabled && !cloudflareReady;
   const port = status?.port || 4748;
   const listenAddress = status?.enabled ? status.bind_address : bindAddress;
   const suggested = listenAddress === status?.tailscale_ip ? `http://${listenAddress}:${port}`
     : status?.tailscale_dns ? `https://${status.tailscale_dns}` : '';
   const phoneEndpoint = endpoint.trim() || suggested;
-  const grant = levels.find(l => l.id === level) ?? levels[1];
+  const grant = { allow_write: write, allow_approvals: write && approvals };
+  const level = !write ? 'view' : approvals ? 'approve' : 'chat';
   const joined = invite && status?.enabled ? status.devices.find(d => !known.includes(d.device_id)) : undefined;
   const awaiting = !!invite && !joined && seconds > 0;
   useEffect(() => {
@@ -126,6 +210,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     const timer = window.setInterval(load, 1500);
     return () => window.clearInterval(timer);
   }, [awaiting, load]);
+  // A failed enable is reported by the request and again by the next status poll.
+  const actionError = bare(error);
   const devices = new Map(status?.devices.map(d => [d.device_id, d]));
   for (const [id, device] of failedRevocations) devices.set(id, device);
   async function copy(value: string) {
@@ -154,17 +240,35 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           setStatus(await api.disableRemote()); setEndpoint(''); setInvite(null);
         })}>{ko ? '원격 접속 끄기' : 'Disable remote access'}</button>}
       </div>
-      <fieldset disabled={status.enabled} className="space-y-2">
+      <fieldset disabled={status.enabled} className="space-y-2.5">
         <legend className="mb-1 font-semibold">{ko ? '접속 방식' : 'Connection mode'}</legend>
         {([
-          ['cloudflare', ko ? '어디서나 접속' : 'Connect from anywhere',
-            ko ? 'Cloudflare HTTPS 터널 · 폰에 VPN 없이 QR 스캔' : 'Cloudflare HTTPS tunnel · scan the QR without a phone VPN'],
-          ['tailscale_serve', 'Tailscale HTTPS', ko ? 'tailscale serve · 내 테일넷 전용' : 'Tailscale Serve · your tailnet only'],
-          ['none', ko ? '로컬/직접 지정' : 'Local / custom endpoint', ''],
-        ] as const).map(([value, label, description]) => value === 'cloudflare' && !status.cloudflared_installed
-          ? <div key={value} className="space-y-1.5 rounded-lg border border-dashed border-[var(--border-strong)] p-2.5">
-            <p>{label}<small className="block text-[var(--ink-muted)]">{description}</small></p>
-            {!status.enabled && <>
+          ['tailscale_serve', 'Tailscale HTTPS', ko ? '영구' : 'Permanent', tag.ok,
+            ko ? '영구 HTTPS 주소 · Mac 재시작 후 자동 재연결 (폰에 Tailscale 필요)'
+              : 'Permanent HTTPS address · reconnects by itself after a Mac restart (phone needs Tailscale)'],
+          ['cloudflare', ko ? 'Cloudflare 빠른 터널' : 'Cloudflare quick tunnel', ko ? '임시' : 'Temporary', tag.warn,
+            ko ? '임시 주소 · 앱 설치 없이 어디서나 5G/Wi-Fi 접속 (Mac 재시작 시 재페어링 필요)'
+              : 'Temporary address · reach it anywhere on 5G/Wi-Fi with no extra app (re-pair after a Mac restart)'],
+          ['none', ko ? '로컬/직접 지정' : 'Local / custom endpoint', '', '',
+            ko ? '직접 준비한 HTTPS 주소나 Tailscale IP를 입력' : 'Enter your own HTTPS URL or Tailscale IP'],
+        ] as const).map(([value, label, badge, tone, description]) => {
+          // A running gateway keeps showing its own mode, whatever this Mac could offer now.
+          const missing = value === 'tailscale_serve' && !tailscaleReady && !status.enabled;
+          return <div key={value} className="space-y-1.5">
+            <label className={'flex items-start gap-2 ' + (missing ? 'text-[var(--ink-muted)]' : '')}>
+              <input type="radio" name="remote-mode" className="mt-0.5" checked={mode === value} disabled={missing}
+                onChange={() => { setChoice(value); setInvite(null); }}/>
+              <span className="min-w-0">
+                <span className="font-medium">{label}</span>
+                {badge && <span className={tag.base + ' ml-1.5 ' + tone}>{badge}</span>}
+                <small className="block text-[var(--ink-muted)]">{description}</small>
+                {missing && <small className="block text-[var(--warn-ink)]">
+                  {ko ? '이 Mac에서 Tailscale MagicDNS를 찾지 못해 선택할 수 없습니다. Tailscale에 로그인하고 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜면 사용할 수 있습니다.'
+                    : 'Unavailable: no Tailscale MagicDNS name on this Mac. Sign in to Tailscale and turn on MagicDNS and HTTPS certificates in the admin console to use it.'}</small>}
+              </span>
+            </label>
+            {value === 'cloudflare' && !cloudflareReady && !status.enabled
+              && <div className="ml-5 space-y-1.5 rounded-lg border border-dashed border-[var(--border-strong)] p-2.5">
               <p className="text-[var(--ink-secondary)]">{ko ? '이 방식은 cloudflared가 필요합니다. 터미널에서 설치한 뒤 다시 확인하세요.'
                 : 'This mode needs cloudflared. Install it in a terminal, then check again.'}</p>
               <div className="flex items-center gap-1.5">
@@ -177,19 +281,21 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                     : (ko ? '아직 cloudflared를 찾지 못했습니다.' : 'cloudflared is still not installed.'));
                 })}><RefreshCw size={13}/>{ko ? '다시 확인' : 'Check again'}</button>
               </div>
-            </>}
-          </div>
-          : <label key={value} className="flex items-start gap-2">
-            <input type="radio" name="remote-mode" checked={mode === value}
-              onChange={() => { setChoice(value); setInvite(null); }}/>
-            <span>{label}{description && <small className="block text-[var(--ink-muted)]">{description}</small>}</span>
-          </label>)}
+            </div>}
+          </div>;
+        })}
       </fieldset>
+      <p className="text-[11px] text-[var(--ink-muted)]">
+        {ko ? '한 번 켜 두면 Mac이나 nocap을 재시작해도 원격 접속이 자동으로 다시 켜집니다.'
+          : 'Once enabled, remote access turns itself back on whenever the Mac or nocap restarts.'}
+        {mode === 'cloudflare' && (ko ? ' Cloudflare 임시 주소는 그때 바뀌므로 휴대전화는 다시 페어링해야 합니다.'
+          : ' The temporary Cloudflare address changes then, so the phone has to be paired again.')}
+      </p>
       {direct && !status.enabled && <label className="flex items-center justify-between">{ko ? '수신 주소' : 'Listen address'}
         <select value={bindAddress} className={button + ' bg-[var(--surface)]'} onChange={e => setBind(e.target.value)}>
           <option>127.0.0.1</option>{status.tailscale_ip && <option>{status.tailscale_ip}</option>}
         </select></label>}
-      {status.last_error && <p role="alert" className="text-[var(--danger-ink)]">{status.last_error}</p>}
+      {status.last_error && status.last_error !== actionError && <Problem raw={status.last_error} ko={ko}/>}
       <div className="space-y-2.5">
         {direct && <label className="block">{ko ? '휴대전화에서 접속할 주소' : 'Endpoint reachable from your phone'}
           <input value={endpoint} onChange={e => setEndpoint(e.target.value)} placeholder={suggested || 'https://…'}
@@ -199,38 +305,59 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         {direct && !endpoint.trim() && !validEndpoint(phoneEndpoint) && <p role="status" className="text-[var(--ink-muted)]">
           {ko ? '휴대전화에서 접속할 주소를 입력하면 QR을 만들 수 있습니다.' : 'Enter an endpoint your phone can reach to generate a QR.'}</p>}
         <fieldset className="space-y-1.5">
-          <legend className="mb-1 font-medium">{ko ? '새 페어링 권한' : 'New pairing permissions'}</legend>
-          <div className="grid grid-cols-3 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5">
-            {levels.map(l => <label key={l.id} className="cursor-pointer rounded-md py-1.5 text-center font-medium text-[var(--ink-muted)] has-[:checked]:bg-[var(--surface)] has-[:checked]:text-[var(--ink)] has-[:checked]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ink)]">
-              <input type="radio" name="pair-level" className="sr-only" checked={level === l.id}
-                onChange={() => { setLevel(l.id); setInvite(null); }}/>{ko ? l.ko : l.en}
+          <legend className="mb-1 font-medium">
+            {ko ? '새 페어링 권한' : 'New pairing permissions'}
+            <span className={tag.base + ' ml-1.5 ' + (level === 'approve' ? tag.ok : level === 'chat' ? tag.warn : tag.plain)}>{levels[level][ko ? 'ko' : 'en']}</span>
+          </legend>
+          <div className="grid grid-cols-2 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5">
+            {([[false, levels.view], [true, { ko: '채팅', en: 'Chat' }]] as const).map(([value, text]) => <label key={String(value)}
+              className="cursor-pointer rounded-md py-1.5 text-center font-medium text-[var(--ink-muted)] has-[:checked]:bg-[var(--surface)] has-[:checked]:text-[var(--ink)] has-[:checked]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ink)]">
+              <input type="radio" name="pair-level" className="sr-only" checked={write === value}
+                onChange={() => { setWrite(value); setInvite(null); }}/>{ko ? text.ko : text.en}
             </label>)}
           </div>
-          <p className="text-[var(--ink-muted)]">{level === 'view' ? (ko ? '대화를 볼 수만 있습니다.' : 'The phone can only watch conversations.')
-            : level === 'chat' ? (ko ? '메시지 전송과 설정 변경을 할 수 있습니다. 도구 승인은 Mac에서 합니다.' : 'The phone can send messages and change settings. Tool approvals stay on the Mac.')
-            : (ko ? '메시지 전송과 도구 승인을 모두 휴대전화에서 할 수 있습니다.' : 'The phone can send messages and approve tool use.')}</p>
+          <button type="button" role="switch" aria-checked={grant.allow_approvals} disabled={!write}
+            className="flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--border)] px-2.5 py-2 text-left hover:bg-[var(--surface-hover)] disabled:opacity-45"
+            onClick={() => { setApprovals(value => !value); setInvite(null); }}>
+            <span className="font-medium">{ko ? '휴대전화에서 도구 승인 허용' : 'Allow tool approvals from the phone'}</span>
+            <span aria-hidden="true" className={'relative h-5 w-9 shrink-0 rounded-full transition-colors ' + (grant.allow_approvals ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]')}>
+              <span className={'absolute top-0.5 size-4 rounded-full bg-white shadow-sm transition-[left] ' + (grant.allow_approvals ? 'left-[18px]' : 'left-0.5')}/>
+            </span>
+          </button>
+          <p className={level === 'chat' ? 'text-[var(--warn-ink)]' : 'text-[var(--ink-muted)]'}>
+            {level === 'view' ? (ko ? '대화를 볼 수만 있습니다.' : 'The phone can only watch conversations.')
+              : level === 'chat' ? (ko ? '메시지는 보낼 수 있지만 도구 승인은 Mac에서만 합니다. Mac 앞에 없으면 휴대전화에서 보낸 작업이 승인 대기에서 멈춥니다.'
+                : 'The phone can send messages, but tool approvals stay on the Mac. Away from the Mac, a turn sent from the phone stops at the first approval.')
+              : (ko ? '메시지 전송과 도구 승인을 모두 휴대전화에서 할 수 있어 작업이 Mac을 기다리지 않습니다.'
+                : 'The phone can send messages and approve tool use, so a turn never waits on the Mac.')}</p>
         </fieldset>
-        <button type="button" className={button} disabled={(direct && !validEndpoint(phoneEndpoint)) || (status.enabled && !status.listening)} onClick={() => act(async () => {
+        <button type="button" className={button} disabled={(direct && !validEndpoint(phoneEndpoint)) || (status.enabled && !status.listening) || needsInstall} onClick={() => act(async () => {
           setInvite(null);
           let remote = status;
           if (!status.enabled) {
+            setStage(direct ? (ko ? '게이트웨이 시작 중…' : 'Starting the gateway…')
+              : (ko ? '터널 및 DNS 준비 중… 최대 20초' : 'Preparing the tunnel and DNS… up to 20 seconds'));
             remote = await api.enableRemote({ bind_addr: direct ? bindAddress : '127.0.0.1', port, tunnel: mode });
             setStatus(remote);
           }
+          setStage(ko ? '페어링 QR 생성 중…' : 'Generating the pairing QR…');
           const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined,
             allow_write: grant.allow_write, allow_approvals: grant.allow_approvals });
           setKnown(remote.devices.map(d => d.device_id));
           setNow(Date.now()); setInvite(value);
         })}><QrCode size={15}/>{status.enabled ? (ko ? '페어링 QR 생성' : 'Generate pairing QR')
           : (ko ? '원격 접속 켜기 & QR 생성' : 'Enable remote access & generate QR')}</button>
-        {busy && <p role="status">{ko ? '처리 중…' : 'Working…'}</p>}
+        {needsInstall && <p role="status" className="text-[var(--warn-ink)]">
+          {ko ? 'cloudflared를 설치하고 ‘다시 확인’을 누르면 켤 수 있습니다.' : 'Install cloudflared and press “Check again” to enable this.'}</p>}
+        {busy && <p role="status" className="flex items-center gap-1.5">
+          <LoaderCircle size={13} aria-hidden="true" className="shrink-0 animate-spin"/>{stage || (ko ? '처리 중…' : 'Working…')}</p>}
       </div>
       {invite && status.enabled && (joined ? <div role="status" className="flex items-center gap-3 rounded-xl border border-[var(--ok-ink)]/30 bg-[var(--ok-bg)] p-4">
         <CircleCheck size={28} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold">✓ {joined.name} {ko ? '연결됨' : 'connected'}</p>
           <p className="text-[var(--ink-secondary)]">{[joined.allow_write ? (ko ? '채팅' : 'Chat') : (ko ? '보기 전용' : 'View only'),
-            joined.allow_approvals && (ko ? '승인' : 'Approvals')].filter(Boolean).join(' · ')}
+            joined.allow_approvals && (ko ? '도구 승인' : 'Tool approvals')].filter(Boolean).join(' · ')}
             {ko ? ' — 권한은 아래에서 바로 바꿀 수 있습니다.' : ' — change permissions below at any time.'}</p>
         </div>
         <button type="button" className={button} onClick={() => setInvite(null)}>{ko ? '완료' : 'Done'}</button>
@@ -248,11 +375,24 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
             const revoking = failedRevocations.has(d.device_id);
             const toggles = [
               ['allow_write', ko ? '채팅' : 'Chat', d.allow_write],
-              ['allow_approvals', ko ? '승인' : 'Approvals', d.allow_approvals],
+              ['allow_approvals', ko ? '도구 승인' : 'Approvals', d.allow_approvals],
             ] as const;
+            const seen = lastSeen(d.last_seen_at, now, ko);
             return <li key={d.device_id} className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-[var(--border)] px-2.5 py-2">
-              <span className="min-w-0 flex-1 truncate font-medium">{d.name}
-                {!d.allow_write && !d.allow_approvals && <span className="ml-1.5 text-[10px] font-normal text-[var(--ink-muted)]">{ko ? '보기 전용' : 'View only'}</span>}</span>
+              <div className="min-w-0 flex-1">
+                <p className="flex items-center gap-1.5 font-medium">
+                  <span aria-hidden="true" className="relative flex size-2 shrink-0">
+                    {seen.online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}
+                    <span className={'relative inline-flex size-2 rounded-full ' + (seen.online ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]')}/>
+                  </span>
+                  <span className="truncate">{d.name}</span>
+                </p>
+                <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-[var(--ink-muted)]">
+                  <span className={seen.online ? 'font-medium text-[var(--ok-ink)]' : ''}>{seen.label}</span>
+                  {!d.allow_write && !d.allow_approvals && <span>· {ko ? '보기 전용' : 'View only'}</span>}
+                  {!d.allow_approvals && <span className={tag.base + ' ' + tag.warn}>{ko ? '승인은 Mac에서만' : 'Approvals on Mac only'}</span>}
+                </p>
+              </div>
               {/* Edited in place, so changing a permission never needs a re-pair. */}
               {toggles.map(([field, label, on]) => <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking}
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] py-1 pl-1.5 pr-2.5 text-[11px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-ink)]/40 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
@@ -280,10 +420,10 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           })}</ul>}
       </section>
     </fieldset> : <p hidden={!!loadError}>{ko ? '게이트웨이 상태 확인 중…' : 'Checking gateway status…'}</p>}
-    {loadError && visible && <div role="alert" className="mt-2 flex items-center justify-between gap-2 text-[var(--danger-ink)]">
-      <span>{loadError}</span><button className={button} type="button" onClick={load}>{ko ? '다시 시도' : 'Retry'}</button>
-    </div>}
-    {error && visible && <p role="alert" className="mt-2 text-[var(--danger-ink)]">{error}</p>}
+    {loadError && visible && <Problem raw={loadError} ko={ko}>
+      <button className={button + ' shrink-0'} type="button" onClick={load}>{ko ? '다시 시도' : 'Retry'}</button>
+    </Problem>}
+    {error && visible && <Problem raw={error} ko={ko}/>}
     {feedback && <p role="status">{feedback}</p>}
   </dialog>;
 }
