@@ -12,66 +12,58 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.core.Provider
 
-// Tailwind zinc, the same ramp the Mac app uses.
-private val Zinc50 = Color(0xFFFAFAFA)
-private val Zinc100 = Color(0xFFF4F4F5)
-private val Zinc200 = Color(0xFFE4E4E7)
-private val Zinc300 = Color(0xFFD4D4D8)
-private val Zinc400 = Color(0xFFA1A1AA)
-private val Zinc500 = Color(0xFF71717A)
-private val Zinc600 = Color(0xFF52525B)
-private val Zinc700 = Color(0xFF3F3F46)
-private val Zinc800 = Color(0xFF27272A)
-private val Zinc900 = Color(0xFF18181B)
-private val Zinc925 = Color(0xFF111113)
-private val Zinc950 = Color(0xFF09090B)
+// The unified workspace palette, shared with the Mac app and with every chat skin.
+private val Ink = Color(0xFF111318)
+private val Paper = Color(0xFFF4F5F7)
 
 // Every role is set explicitly. Any role left to the Material baseline shows
 // up as lavender in drawers, sheets, dialogs and selected rows.
+// OLED Pro.
 private val Night = darkColorScheme(
-    primary = Zinc100, onPrimary = Zinc900,
-    primaryContainer = Zinc700, onPrimaryContainer = Zinc50,
-    inversePrimary = Zinc900,
-    secondary = Zinc400, onSecondary = Zinc900,
-    secondaryContainer = Zinc800, onSecondaryContainer = Zinc100,
-    tertiary = Zinc300, onTertiary = Zinc900,
-    tertiaryContainer = Zinc800, onTertiaryContainer = Zinc100,
-    background = Zinc950, onBackground = Zinc100,
-    surface = Zinc900, onSurface = Zinc100,
-    surfaceVariant = Zinc800, onSurfaceVariant = Zinc400,
-    surfaceTint = Zinc100,
-    inverseSurface = Zinc100, inverseOnSurface = Zinc900,
+    primary = Paper, onPrimary = Ink,
+    primaryContainer = Color(0xFF2A2F3D), onPrimaryContainer = Color(0xFFF2F4F8),
+    inversePrimary = Ink,
+    secondary = Color(0xFF939AA8), onSecondary = Ink,
+    secondaryContainer = Color(0xFF1C202B), onSecondaryContainer = Color(0xFFF2F4F8),
+    tertiary = Color(0xFFC5CAD3), onTertiary = Ink,
+    tertiaryContainer = Color(0xFF1C202B), onTertiaryContainer = Color(0xFFF2F4F8),
+    background = Color(0xFF0C0D10), onBackground = Color(0xFFF2F4F8),
+    surface = Color(0xFF14171F), onSurface = Color(0xFFF2F4F8),
+    surfaceVariant = Color(0xFF1C202B), onSurfaceVariant = Color(0xFF939AA8),
+    surfaceTint = Paper,
+    inverseSurface = Paper, inverseOnSurface = Ink,
     error = Color(0xFFFDA4AF), onError = Color(0xFF4C0519),
     errorContainer = Color(0xFF4C0519), onErrorContainer = Color(0xFFFECDD3),
-    outline = Zinc500, outlineVariant = Zinc700,
+    outline = Color(0xFF646B7A), outlineVariant = Color(0xFF232734),
     scrim = Color.Black,
-    surfaceBright = Zinc800, surfaceDim = Zinc950,
-    surfaceContainerLowest = Zinc950, surfaceContainerLow = Zinc925,
-    surfaceContainer = Zinc900, surfaceContainerHigh = Zinc800,
-    surfaceContainerHighest = Zinc700,
+    surfaceBright = Color(0xFF1C202B), surfaceDim = Color(0xFF0C0D10),
+    surfaceContainerLowest = Color(0xFF0C0D10), surfaceContainerLow = Color(0xFF111318),
+    surfaceContainer = Color(0xFF14171F), surfaceContainerHigh = Color(0xFF1C202B),
+    surfaceContainerHighest = Color(0xFF232734),
 )
 
+// Clean Pro.
 private val Day = lightColorScheme(
-    primary = Zinc900, onPrimary = Color.White,
-    primaryContainer = Zinc200, onPrimaryContainer = Zinc900,
-    inversePrimary = Zinc100,
-    secondary = Zinc600, onSecondary = Color.White,
-    secondaryContainer = Zinc200, onSecondaryContainer = Zinc900,
-    tertiary = Zinc700, onTertiary = Color.White,
-    tertiaryContainer = Zinc100, onTertiaryContainer = Zinc800,
-    background = Zinc50, onBackground = Zinc900,
-    surface = Color.White, onSurface = Zinc900,
-    surfaceVariant = Zinc200, onSurfaceVariant = Zinc600,
-    surfaceTint = Zinc900,
-    inverseSurface = Zinc900, inverseOnSurface = Zinc100,
+    primary = Ink, onPrimary = Color.White,
+    primaryContainer = Color(0xFFE5E7EB), onPrimaryContainer = Ink,
+    inversePrimary = Paper,
+    secondary = Color(0xFF646B7A), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFF1F3F7), onSecondaryContainer = Ink,
+    tertiary = Color(0xFF3A4052), onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFF1F3F7), onTertiaryContainer = Ink,
+    background = Color.White, onBackground = Ink,
+    surface = Color.White, onSurface = Ink,
+    surfaceVariant = Color(0xFFF1F3F7), onSurfaceVariant = Color(0xFF646B7A),
+    surfaceTint = Ink,
+    inverseSurface = Ink, inverseOnSurface = Paper,
     error = Color(0xFFB42340), onError = Color.White,
     errorContainer = Color(0xFFFFE4E6), onErrorContainer = Color(0xFF881337),
-    outline = Zinc500, outlineVariant = Zinc300,
+    outline = Color(0xFF8A919E), outlineVariant = Color(0xFFE5E7EB),
     scrim = Color.Black,
-    surfaceBright = Color.White, surfaceDim = Zinc200,
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Zinc100,
-    surfaceContainer = Zinc100, surfaceContainerHigh = Zinc200,
-    surfaceContainerHighest = Zinc300,
+    surfaceBright = Color.White, surfaceDim = Color(0xFFE5E7EB),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFF7F8FA),
+    surfaceContainer = Color(0xFFF7F8FA), surfaceContainerHigh = Color(0xFFF1F3F7),
+    surfaceContainerHighest = Color(0xFFE5E7EB),
 )
 
 @Composable
@@ -79,24 +71,20 @@ fun NocapTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) Night else Day, content = content)
 }
 
-/** The brand colour shared with the Mac app. Use for fills, dots and borders, not for small text. */
+/**
+ * The provider's micro-accent, shared with the Mac app: monochrome for Codex,
+ * terracotta for Claude, Gemini blue for Antigravity. Use for fills, dots and
+ * borders, not for small text.
+ */
 internal val Provider.brand: Color
-    get() = when (this) {
-        Provider.Codex -> Color(0xFF10B981)
-        Provider.Claude -> Color(0xFFC77750)
-        Provider.Antigravity -> Color(0xFF6366F1)
-    }
+    @Composable get() = providerChatSkin(this, isSystemInDarkTheme()).accent
 
-/** The brand colour adjusted to stay readable as text on the current theme. */
+/** The micro-accent adjusted to stay readable as text on the current theme. */
 @Composable
-internal fun Provider.accent(): Color = when (this) {
-    Provider.Codex -> if (isSystemInDarkTheme()) Color(0xFF34D399) else Color(0xFF047857)
-    Provider.Claude -> if (isSystemInDarkTheme()) Color(0xFFEBB899) else Color(0xFF915030)
-    Provider.Antigravity -> if (isSystemInDarkTheme()) Color(0xFFA5B4FC) else Color(0xFF4338CA)
-}
+internal fun Provider.accent(): Color = providerChatSkin(this, isSystemInDarkTheme()).accentInk
 
 @Composable
-internal fun amber() = if (isSystemInDarkTheme()) Color(0xFFFBBF24) else Color(0xFF92400E)
+internal fun amber() = StatusColors.ink(AgentInboxStatus.NeedsYou, isSystemInDarkTheme())
 
 @Composable
 internal fun Pill(text: String, color: Color, dot: Boolean = false, modifier: Modifier = Modifier) {

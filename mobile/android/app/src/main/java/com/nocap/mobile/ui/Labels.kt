@@ -77,6 +77,18 @@ internal fun threadStatusLabel(status: String): String? = when (status) {
     else -> null
 }
 
+@StringRes
+internal fun statusBadgeRes(status: AgentInboxStatus): Int = when (status) {
+    AgentInboxStatus.NeedsYou -> R.string.status_needs_you
+    AgentInboxStatus.Working -> R.string.status_working
+    AgentInboxStatus.DoneUnread -> R.string.status_done_unread
+    AgentInboxStatus.Idle -> R.string.status_idle
+}
+
+/** The word on a thread's or a project's status badge. */
+@Composable
+internal fun statusBadgeLabel(status: AgentInboxStatus): String = stringResource(statusBadgeRes(status))
+
 @Composable
 internal fun connectionLabel(connection: ConnectionStatus): String = when (connection.status) {
     "connected" -> stringResource(R.string.connection_connected)
