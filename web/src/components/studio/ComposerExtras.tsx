@@ -1,34 +1,111 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AtSign, File, Folder, Image as ImageIcon, Paperclip, Slash, X } from 'lucide-react';
+import { AtSign, DollarSign, File, Folder, Image as ImageIcon, Paperclip, Slash, X } from 'lucide-react';
 import { api } from '../../api';
-import type { ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
+import type { AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
 
-const help: Record<string, [string, string]> = {
-  btw: ['Ask a side question', '사이드 챗에서 질문'],
-  fork: ['Branch from this conversation', '현재 대화에서 분기'],
-  new: ['Start a new conversation here', '이 폴더에서 새 대화 시작'],
-  clear: ['Start over with an empty context', '컨텍스트를 비우고 새로 시작'],
-  diff: ['Inspect changes from this turn', '이번 턴의 변경 사항 보기'],
-  plan: ['Plan a task before editing', '수정 전에 작업 계획 세우기'],
+/** Each app's own word for a side conversation: Codex forks with `/side`, Claude and Antigravity ask with `/btw`. */
+export const sideCommandFor = (provider: ProviderKind): 'side' | 'btw' => provider === 'codex' ? 'side' : 'btw';
+
+type Text = [en: string, ko: string];
+/** A built-in the composer knows without asking the daemon. */
+interface Builtin { text: Text; hint?: string; aliases?: string[] }
+
+// Wording the apps share. Which app offers which command is decided per provider below.
+const shared = {
   compact: ['Summarize the conversation to free up context', '대화를 요약해 컨텍스트 확보'],
-  init: ['Write project instructions for this repo', '이 저장소의 프로젝트 지침 작성'],
-  review: ['Review the current changes', '현재 변경 사항 리뷰'],
-  'security-review': ['Check pending changes for security issues', '변경 사항 보안 점검'],
-  context: ['Inspect context usage', '컨텍스트 사용량 보기'],
-  cost: ['Show session token use and cost', '세션 토큰 사용량과 비용 보기'],
-  usage: ['Show plan usage and limits', '요금제 사용량과 한도 보기'],
-  status: ['Show version, model and account', '버전·모델·계정 상태 보기'],
+  plan: ['Plan a task before editing', '수정 전에 작업 계획 세우기'],
+  diff: ['Inspect changes from this turn', '이번 턴의 변경 사항 보기'],
+  fork: ['Branch from this conversation', '현재 대화에서 분기'],
+  clear: ['Start over with an empty context', '컨텍스트를 비우고 새로 시작'],
+  copy: ['Copy the latest reply', '마지막 답변 복사'],
+  export: ['Save this conversation as Markdown', '대화를 Markdown으로 저장'],
   model: ['Switch the model', '모델 변경'],
-  memory: ['Edit memory files', '메모리 파일 편집'],
+  effort: ['Set the reasoning effort', '추론 강도 설정'],
   mcp: ['List connected MCP servers', '연결된 MCP 서버 보기'],
-  agents: ['Manage subagents', '하위 에이전트 관리'],
+  skills: ['List available skills', '사용 가능한 스킬 보기'],
   help: ['List available commands', '사용 가능한 명령 보기'],
+} satisfies Record<string, Text>;
+
+// One table per app, in menu order. Nothing is shared between them, so a command
+// can only appear in the app that really has it: `/side` is Codex's, `/btw` is not.
+const builtins: Record<ProviderKind, Record<string, Builtin>> = {
+  codex: {
+    side: { text: ['Start a side conversation', '사이드 대화 시작 (임시 분기)'], hint: '[question]' },
+    review: { text: ['Review the current changes', '현재 변경 사항 리뷰'], hint: '[instructions]' },
+    compact: { text: shared.compact },
+    fork: { text: ['Fork this conversation into a new thread', '현재 대화를 새 스레드로 분기'] },
+    plan: { text: shared.plan, hint: '[prompt]' },
+    diff: { text: shared.diff },
+    new: { text: ['Start a new conversation here', '이 폴더에서 새 대화 시작'] },
+    clear: { text: shared.clear },
+    copy: { text: shared.copy },
+    export: { text: shared.export },
+    model: { text: ['Choose the model and reasoning effort', '모델과 추론 강도 선택'] },
+    permissions: { text: ['Choose what Codex may do without asking', 'Codex가 묻지 않고 할 수 있는 작업 설정'] },
+    status: { text: ['Show model, effort, speed tier and token usage', '모델·추론 강도·속도 등급·토큰 사용량 보기'] },
+    mcp: { text: ['List configured MCP tools', '설정된 MCP 도구 보기'] },
+    skills: { text: shared.skills },
+    init: { text: ['Write an AGENTS.md for this repo', '이 저장소의 AGENTS.md 작성'] },
+    worktree: { text: ['Start a new chat in an isolated Git worktree', '격리된 Git Worktree에서 새 대화 시작'] },
+  },
+  claude: {
+    btw: { text: ['Ask a side question without interrupting Claude', '작업 중단 없이 사이드 질문'], hint: '[question]' },
+    compact: { text: shared.compact, hint: '[instructions]' },
+    clear: { text: shared.clear, aliases: ['reset', 'new'] },
+    plan: { text: shared.plan, hint: '[prompt]' },
+    'security-review': { text: ['Check pending changes for security issues', '변경 사항 보안 점검'] },
+    'code-review': { text: ['Review the current changes for bugs', '현재 변경 사항의 버그 리뷰'] },
+    ultrareview: { text: ['Run a deep multi-agent review in the cloud', '클라우드에서 심층 멀티 에이전트 리뷰 실행'] },
+    context: { text: ['Inspect context usage', '컨텍스트 사용량 보기'] },
+    usage: { text: ['Show plan usage, session cost and stats', '요금제 사용량·세션 비용·통계 보기'], aliases: ['cost', 'stats'] },
+    effort: { text: shared.effort, hint: '[level]' },
+    fast: { text: ['Toggle fast mode', '빠른 모드 전환'] },
+    diff: { text: shared.diff },
+    fork: { text: shared.fork },
+    branch: { text: ['Branch this conversation into a new one', '현재 대화를 새 대화로 분기'] },
+    rewind: { text: ['Go back to an earlier point in the conversation', '대화의 이전 시점으로 되돌리기'], aliases: ['undo', 'checkpoint'] },
+    export: { text: shared.export },
+    mcp: { text: shared.mcp },
+    init: { text: ['Write a CLAUDE.md for this repo', '이 저장소의 CLAUDE.md 작성'] },
+    help: { text: shared.help },
+  },
+  antigravity: {
+    btw: { text: ['Ask a side question without interrupting the current task', '현재 작업 중단 없이 사이드 질문'], hint: '[question]' },
+    goal: { text: ['Set a goal to work toward', '달성할 목표 설정'], hint: '[goal]' },
+    compact: { text: shared.compact },
+    plan: { text: shared.plan, hint: '[prompt]' },
+    browser: { text: ['Use the browser for this task', '이 작업에 브라우저 사용'] },
+    computer: { text: ['Use the computer for this task', '이 작업에 컴퓨터 제어 사용'] },
+    'grill-me': { text: ['Get questioned on the plan before work starts', '작업 전에 계획을 질문으로 검증'] },
+    teamwork: { text: ['Work on the task as a team of agents', '에이전트 팀으로 작업'] },
+    learn: { text: ['Keep what was learned for next time', '배운 내용을 다음 작업을 위해 기록'] },
+    boost: { text: ['Put more effort into this task', '이 작업에 더 많은 노력 투입'] },
+    schedule: { text: ['Run a task on a schedule', '작업 예약 실행'] },
+    diff: { text: shared.diff },
+    fork: { text: shared.fork },
+    clear: { text: shared.clear },
+    copy: { text: shared.copy },
+    model: { text: shared.model },
+    effort: { text: shared.effort, hint: '[level]' },
+    usage: { text: ['Show usage and limits', '사용량과 한도 보기'] },
+    mcp: { text: shared.mcp },
+    plugin: { text: ['Manage plugins', '플러그인 관리'] },
+    skills: { text: shared.skills },
+    codesearch: { text: ['Search the codebase', '코드베이스 검색'] },
+    swarm: { text: ['Run a swarm of parallel agents', '병렬 에이전트 스웜 실행'] },
+    automation: { text: ['Manage automations', '자동화 관리'] },
+    help: { text: shared.help },
+  },
+};
+// Another app's built-ins. A daemon that still lists one is not echoed here;
+// a project command or skill of the same name is the user's own and stays.
+const foreign: Record<ProviderKind, string[]> = {
+  codex: ['btw'], claude: ['side', 'review'], antigravity: ['side', 'status'],
 };
 const sourceLabel = {
   builtin: ['Built-in', '기본'], project: ['Project', '프로젝트'], skill: ['Skill', '스킬'],
 };
 const groupOrder = ['builtin', 'project', 'skill'] as const;
-const localCommands = ['btw', 'diff', 'fork', 'new', 'clear'];
 const cache = new Map<string, { expires: number; commands: SlashCommandInfo[] }>();
 const requests = new Map<string, Promise<SlashCommandInfo[]>>();
 
@@ -54,29 +131,46 @@ interface Suggestion {
   description: string;
   group: keyof typeof sourceLabel | 'file';
   directory?: boolean;
+  /** Shown beside the name, e.g. `[question]`. */
+  hint?: string;
+  aliases?: string[];
+  /** The alias that was typed, when that is how this command matched. */
+  alias?: string;
 }
 
 function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | undefined,
   commands: SlashCommandInfo[] | undefined, ko: boolean, privacy: boolean) {
-  const names = [...localCommands, ...(provider === 'codex' ? [] : ['plan'])];
-  if (!commands) {
-    const fallback = provider === 'claude' ? ['compact', 'init', 'context', 'review', 'help'] :
-      provider === 'codex' ? ['compact', 'review', 'status'] : ['help'];
-    names.push(...fallback, ...(cap?.slash_commands ?? []));
-  }
+  const known = builtins[provider];
   const options = new Map<string, Suggestion>();
-  const add = (name: string, trigger: string, group: keyof typeof sourceLabel, description: string) => {
+  const add = (name: string, trigger: string, group: keyof typeof sourceLabel, info?: SlashCommandInfo) => {
     const bare = name.replace(/^[/$]/, '');
     const text = trigger + bare;
     if (!bare || (trigger === '$' && provider !== 'codex') || (privacy && group !== 'builtin')) return;
-    options.set(text, { text, group, description: group === 'builtin' ? help[bare]?.[ko ? 1 : 0] || description : description });
+    if (group === 'builtin' && foreign[provider].includes(bare)) return;
+    const local = group === 'builtin' && trigger === '/' ? known[bare] : undefined;
+    // The daemon's wording wins. Korean comes from the table, the only translation there is.
+    const description = (ko && local?.text[1]) || info?.description || local?.text[0] || '';
+    options.set(text, { text, group, description, hint: info?.argument_hint || local?.hint,
+      aliases: info?.aliases?.length ? info.aliases : local?.aliases });
   };
-  for (const name of names) {
-    const skill = name.startsWith('$');
-    add(name, skill ? '$' : '/', skill ? 'skill' : 'builtin', '');
+  for (const name of Object.keys(known)) add(name, '/', 'builtin');
+  const entries = commands?.length ? commands : cap?.slash_command_entries;
+  if (entries?.length) {
+    for (const c of entries) add(c.name, c.trigger === '$' ? '$' : '/', c.source === 'builtin' || c.source === 'project' ? c.source : 'skill', c);
+  } else {
+    // An older daemon names its commands and says nothing more about them.
+    for (const name of cap?.slash_commands ?? []) add(name, name.startsWith('$') ? '$' : '/', name.startsWith('$') ? 'skill' : 'builtin');
   }
-  for (const c of commands ?? []) add(c.name, c.trigger, c.source === 'builtin' || c.source === 'project' ? c.source : 'skill', c.description);
   return groupOrder.flatMap(group => [...options.values()].filter(o => o.group === group));
+}
+
+/** A command the typed token reaches: by its name, or by an alias (`/cost` finds `/usage`). */
+function matchCommand(option: Suggestion, token: string, names: Set<string>): Suggestion | undefined {
+  const typed = token.toLowerCase();
+  if (option.text.toLowerCase().startsWith(typed)) return option;
+  // An alias the catalog also lists as a command of its own is already in the menu under that name.
+  const alias = option.aliases?.map(a => option.text[0] + a).find(a => a.toLowerCase().startsWith(typed) && !names.has(a));
+  return alias ? { ...option, alias } : undefined;
 }
 
 function tokenAt(draft: string, caret: number, provider: ProviderKind, filesAllowed: boolean) {
@@ -89,6 +183,11 @@ function tokenAt(draft: string, caret: number, provider: ProviderKind, filesAllo
 }
 
 const toolClass = 'inline-flex size-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] focus-visible:outline-current disabled:opacity-35';
+const toolLabels = (ko: boolean) => ({
+  slash: ko ? '슬래시 명령' : 'Slash commands',
+  skill: ko ? '스킬 ($)' : 'Skills ($)',
+  file: ko ? '파일 언급' : 'Mention file',
+});
 
 export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | null>, draft: string,
   setDraft: (value: string) => void, provider: ProviderKind, cwd: string | null | undefined,
@@ -136,10 +235,11 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
 
   const commands = useMemo(() => commandOptions(provider, cap, remote?.key === key ? remote.commands : undefined, ko, privacy),
     [provider, cap, remote, key, ko, privacy]);
+  const commandNames = useMemo(() => new Set(commands.map(c => c.text)), [commands]);
   const fileResult = files?.cwd === cwd && files?.token === fileToken ? files : undefined;
   const options: Suggestion[] = fileToken
     ? (fileResult?.entries ?? []).map(entry => ({ text: '@' + entry.path, group: 'file', directory: entry.is_dir, description: '' }))
-    : commandOpen ? commands.filter(c => c.text.toLowerCase().startsWith(token.toLowerCase())) : [];
+    : commandOpen ? commands.flatMap(c => matchCommand(c, token, commandNames) ?? []) : [];
   const selected = Math.min(highlight, options.length - 1);
 
   function insert(start: number, end: number, text: string, cursor: number, dismiss: boolean) {
@@ -154,7 +254,7 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
     const end = match.end + (draft[match.end] === ' ' ? 1 : 0);
     insert(match.start, end, option.text + ' ', match.start + option.text.length + 1, true);
   }
-  function trigger(symbol: '/' | '@') {
+  function trigger(symbol: '/' | '$' | '@') {
     if (symbol === '/') {
       const prefix = draft.startsWith('/') ? '' : /^\S/.test(draft) ? '/ ' : '/';
       insert(0, 0, prefix, 1, false);
@@ -162,7 +262,7 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
     }
     const start = field.current?.selectionStart ?? draft.length;
     const end = field.current?.selectionEnd ?? start;
-    const prefix = start && !/\s/.test(draft[start - 1]) ? ' @' : '@';
+    const prefix = start && !/\s/.test(draft[start - 1]) ? ' ' + symbol : symbol;
     const gap = end < draft.length && !/\s/.test(draft[end]) ? ' ' : '';
     insert(start, end, prefix + gap, start + prefix.length, false);
   }
@@ -178,15 +278,15 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
       setHighlight(next);
       document.getElementById(id + '-' + next)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Tab' || e.key === 'Enter') {
-      // A fully typed CLI command can be submitted directly with Return.
-      if (e.key === 'Enter' && highlight < 0 && !fileToken && options.some(o => o.text === draft.trim())) return false;
+      // A fully typed CLI command, or one of its aliases, can be submitted directly with Return.
+      const typed = draft.trim();
+      if (e.key === 'Enter' && highlight < 0 && !fileToken && options.some(o => o.text === typed || o.alias === typed)) return false;
       complete(options[Math.max(0, selected)]);
     } else return false;
     e.preventDefault();
     return true;
   }
-  const fileLabel = ko ? '파일 언급' : 'Mention file';
-  const slashLabel = ko ? '슬래시 명령' : 'Slash commands';
+  const labels = toolLabels(ko);
   const open = options.length > 0 || !!fileToken;
   return {
     onKeyDown,
@@ -199,11 +299,8 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
       'aria-autocomplete': 'list' as const, 'aria-controls': open ? id : undefined,
       'aria-activedescendant': selected >= 0 ? id + '-' + selected : undefined,
     },
-    buttons: <>
-      <button type="button" disabled={locked} title={slashLabel} aria-label={slashLabel} className={toolClass} onClick={() => trigger('/')}><Slash size={14}/></button>
-      <button type="button" disabled={locked || !filesAllowed} title={fileLabel} aria-label={fileLabel} className={toolClass} onClick={() => trigger('@')}><AtSign size={14}/></button>
-    </>,
-    popup: open && <div role="listbox" id={id} aria-label={fileToken ? fileLabel : slashLabel}
+    tools: { provider, locked, privacy, filesAllowed, ko, trigger },
+    popup: open && <div role="listbox" id={id} aria-label={fileToken ? labels.file : token.startsWith('$') ? labels.skill : labels.slash}
       className="absolute bottom-full left-2 z-20 mb-2 max-h-64 w-96 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-lg">
       {options.map((o, i) => <div key={o.text}>
         {o.group !== 'file' && options[i - 1]?.group !== o.group &&
@@ -212,7 +309,9 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
           onMouseDown={e => e.preventDefault()} onClick={() => complete(o)} title={o.description || o.text}
           className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]">
           {o.group === 'file' && (o.directory ? <Folder size={13} className="shrink-0"/> : <File size={13} className="shrink-0"/>)}
-          <span className="break-all font-mono">{fileToken ? o.text.slice(1) : o.text}</span>
+          <span className="break-all font-mono">{fileToken ? o.text.slice(1) : o.alias ?? o.text}</span>
+          {o.alias && <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">→ {o.text}</span>}
+          {o.hint && <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">{o.hint}</span>}
           {o.description && <span className="min-w-0 truncate text-[11px] text-[var(--ink-muted)]">{o.description}</span>}
         </button>
       </div>)}
@@ -222,7 +321,43 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
   };
 }
 
-interface ImageChip { id: number; name: string; preview: string; path?: string }
+/**
+ * The composer's tool row: `/` in every app, `$` skills in Codex alone, `@`
+ * wherever a workspace file can be named, then the image attach button.
+ */
+export function ComposerToolbar({ tools, attach }: {
+  tools: ReturnType<typeof useComposerPicker>['tools']; attach: React.ReactNode;
+}) {
+  const { provider, locked, privacy, filesAllowed, trigger } = tools;
+  const labels = toolLabels(tools.ko);
+  return <>
+    <button type="button" disabled={locked} title={labels.slash} aria-label={labels.slash} className={toolClass} onClick={() => trigger('/')}><Slash size={14}/></button>
+    {/* Skills are the user's own, so their list is withheld in privacy mode. */}
+    {provider === 'codex' && <button type="button" disabled={locked || privacy} title={labels.skill} aria-label={labels.skill} className={toolClass} onClick={() => trigger('$')}><DollarSign size={14}/></button>}
+    {filesAllowed && <button type="button" disabled={locked} title={labels.file} aria-label={labels.file} className={toolClass} onClick={() => trigger('@')}><AtSign size={14}/></button>}
+    {attach}
+  </>;
+}
+
+/** A turn as it is sent: its text, and the images that travel beside it. */
+export interface ComposedTurn { prompt: string; attachments?: AttachmentRef[] }
+
+/**
+ * Pairs a prompt with its images the way the provider takes them. Codex and
+ * Claude receive structured attachments; agy's stream-json input is text
+ * blocks only, so there each image stays a path note in the prompt.
+ */
+export function composeTurn(provider: ProviderKind, prompt: string, images: AttachmentRef[]): ComposedTurn {
+  if (!images.length) return { prompt };
+  return provider === 'antigravity' ? { prompt: flattenTurn({ prompt, attachments: images }) } : { prompt, attachments: images };
+}
+
+/** The turn for a route that carries text alone (a steer, a thread's first prompt, the native app): images become path notes. */
+export function flattenTurn({ prompt, attachments = [] }: ComposedTurn) {
+  return [...attachments.map(image => '[Attached image: ' + image.path + ']'), prompt].filter(Boolean).join('\n');
+}
+
+interface ImageChip { id: number; name: string; mime: string; preview: string; path?: string }
 
 function readBase64(file: File) {
   return new Promise<string>((resolve, reject) => {
@@ -257,7 +392,7 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     const id = ++nextId.current;
     const preview = URL.createObjectURL(file);
     urls.current.set(id, preview);
-    setChips(prev => [...prev, { id, preview, name: file.name }]);
+    setChips(prev => [...prev, { id, preview, name: file.name, mime: file.type }]);
     try {
       const data_base64 = await readBase64(file);
       if (!urls.current.has(id)) return;
@@ -272,7 +407,8 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
   const label = ko ? '이미지 첨부' : 'Attach image';
   return {
     pending: chips.some(chip => !chip.path), hasImages: chips.length > 0,
-    withContext: (prompt: string) => [...chips.map(chip => '[Attached image: ' + chip.path + ']'), prompt].filter(Boolean).join('\n'),
+    /** The uploaded images, ready for `composeTurn` or `flattenTurn`. */
+    attachments: chips.flatMap((chip): AttachmentRef[] => chip.path ? [{ path: chip.path, mime: chip.mime }] : []),
     clearSent: () => chips.forEach(chip => remove(chip.id)),
     events: {
       onPaste: (e: React.ClipboardEvent) => {
