@@ -50,6 +50,13 @@ const labels: Record<string, [string, string]> = {
   default: ['Ask', '확인 후 실행'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동'],
   dontAsk: ["Don't Ask", '묻지 않기'], bypassPermissions: ['Bypass', '권한 검사 생략'],
 };
+// agy names its modes its own way, and its `default` is what an unset mode resolves to.
+const agyLabels: Record<string, [string, string]> = {
+  default: ['Default', '확인 후 실행 (기본)'], plan: ['Plan', '계획 모드'],
+  'accept-edits': ['Accept Edits', '자동 편집'], auto: ['Auto', '자동 실행'],
+};
+const agyModes = ['default', 'plan', 'accept-edits', 'auto'];
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const claudeModels: Record<string, string> = {
   'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-5': 'Opus 5.5', fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet',
 };
@@ -69,17 +76,34 @@ export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, 
 
 // Modes that let the agent act without a sandbox or without asking first.
 const dangerous = new Set(['danger-full-access', 'never', 'bypassPermissions', 'dontAsk']);
+// agy's `auto` runs every tool unasked. Claude's mode of the same name still classifies each action.
+const agyDangerous = new Set(['auto']);
+// A new chat starts with none of these, whichever provider's field holds one.
+const inherited = new Set([...dangerous, ...agyDangerous]);
+
+/** `settings` without any mode that skips the sandbox or the approval prompt. */
+export function withoutDangerousModes(settings: ProviderSettings): ProviderSettings {
+  const next = { ...settings };
+  const risky = (value?: string) => !!value && inherited.has(value);
+  if (next.provider === 'codex') {
+    if (risky(next.sandbox_mode)) delete next.sandbox_mode;
+    if (risky(next.approval_policy)) delete next.approval_policy;
+  } else if (next.provider === 'claude') {
+    if (risky(next.permission_mode)) delete next.permission_mode;
+  } else if (risky(next.mode)) delete next.mode;
+  return next;
+}
 
 type Choice = { id: string; label: string };
-function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable }: {
+function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable, risky = dangerous }: {
   icon: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; hint?: string;
-  advertisedOnly?: boolean; unavailable?: string; onChange: (value?: string) => void;
+  advertisedOnly?: boolean; unavailable?: string; risky?: Set<string>; onChange: (value?: string) => void;
 }) {
   const option = choices.find(c => c.id === value);
   const custom = value && !option && !advertisedOnly;
   const stale = !!value && !option && advertisedOnly;
   const current = option?.label ?? (custom ? value : stale ? unavailable : fallback);
-  const danger = !!value && dangerous.has(value);
+  const danger = !!value && risky.has(value);
   const Glyph = danger ? TriangleAlert : Icon;
   return <label title={name + ' · ' + current + (!value && hint ? ' — ' + hint : '')}
     className={'relative inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium focus-within:ring-2 focus-within:ring-current ' +
@@ -91,7 +115,7 @@ function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, ad
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
       <option value="">{fallback}</option>
       {custom && <option value={value}>{value}</option>}
-      {choices.map(c => <option key={c.id} value={c.id}>{dangerous.has(c.id) ? '⚠ ' : ''}{c.label}</option>)}
+      {choices.map(c => <option key={c.id} value={c.id}>{risky.has(c.id) ? '⚠ ' : ''}{c.label}</option>)}
     </select>
   </label>;
 }
@@ -112,7 +136,9 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   const models = cap?.models ?? [];
   const defaultModel = models.find(m => m.is_default);
   const selected = settings.model ? models.find(m => m.id === settings.model) : defaultModel;
-  const label = (id: string, fallback = id) => labels[id]?.[ko ? 1 : 0] ?? fallback;
+  const agy = settings.provider === 'antigravity';
+  const risky = agy ? agyDangerous : dangerous;
+  const label = (id: string, fallback = id) => ((agy && agyLabels[id]) || labels[id])?.[ko ? 1 : 0] ?? fallback;
   const choices = (ids: string[]) => ids.map(id => ({ id, label: label(id) }));
   const modelsById = new Map(models.map(m => [m.id, m.display_name]));
   if (settings.provider === 'claude') {
@@ -123,8 +149,12 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   if (settings.provider === 'antigravity' && !models.length) {
     for (const id of observedModels) modelsById.set(id, id);
   }
-  const effortsFor = (model?: ModelOption) => model?.supported_efforts
-    ?? (settings.provider === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : []);
+  const effortsFor = (model?: ModelOption) => {
+    const advertised = model?.supported_efforts;
+    // agy advertises no efforts of its own, so an empty list means the ones `agy --effort` accepts.
+    if (advertised && (advertised.length || !agy)) return advertised;
+    return settings.provider === 'codex' ? [] : efforts;
+  };
   function changeModel(model?: string) {
     const next = { ...settings, model };
     const option = model ? models.find(m => m.id === model) : defaultModel;
@@ -134,7 +164,7 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   }
   // Entering a dangerous mode takes one explicit confirmation; leaving one does not.
   function guarded(value: string | undefined, current: string | undefined, apply: (current: ProviderSettings) => ProviderSettings) {
-    if (value && value !== current && dangerous.has(value)) {
+    if (value && value !== current && risky.has(value)) {
       setConfirm({ provider: settings.provider, label: label(value), apply });
     } else {
       setConfirm(null);
@@ -156,10 +186,9 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
       </label>
       : <Select icon={Cpu} name={ko ? '모델' : 'Model'} value={settings.model} fallback={defaultModel?.display_name ?? (ko ? '기본 모델' : 'Default model')}
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
-    {(settings.provider !== 'antigravity' || effortsFor(selected).length > 0) &&
-      <Select icon={Brain} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
-        fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
-        value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
+    <Select icon={Brain} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
+      fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
+      value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>
     {settings.provider === 'codex' && <>
       {!!selected?.service_tiers.length && <Select icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
         fallback={resolved(ko ? '표준' : 'Standard')} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}
@@ -175,8 +204,10 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
     {settings.provider === 'claude' && <Select icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={resolved(label('default'))}
       choices={choices(claudeModes)} value={settings.permission_mode === 'default' ? undefined : settings.permission_mode}
       onChange={permission_mode => guarded(permission_mode, settings.permission_mode, s => s.provider === 'claude' ? { ...s, permission_mode } : s)}/>}
-    {settings.provider === 'antigravity' && <Select icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={ko ? '기본 모드' : 'Default mode'}
-      choices={choices(cap?.permission_modes ?? [])} value={settings.mode} advertisedOnly unavailable={unavailable}
+    {/* As with Claude, an unset mode and `default` share one entry. */}
+    {settings.provider === 'antigravity' && <Select icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={label('default')} risky={risky}
+      choices={choices((cap?.permission_modes.length ? cap.permission_modes : agyModes).filter(id => id !== 'default'))}
+      value={settings.mode === 'default' ? undefined : settings.mode} advertisedOnly unavailable={unavailable}
       onChange={mode => guarded(mode, settings.mode, s => s.provider === 'antigravity' ? { ...s, mode } : s)}/>}
     {pending && <span role="alert" className="inline-flex items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-bg)] py-0.5 pl-2 pr-0.5 text-[11px] font-medium text-[var(--danger-ink)]">
       <TriangleAlert size={12} aria-hidden="true" className="shrink-0"/>

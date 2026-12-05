@@ -257,10 +257,11 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
               {toggles.map(([field, label, on]) => <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking}
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] py-1 pl-1.5 pr-2.5 text-[11px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-ink)]/40 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
                 onClick={() => act(async () => {
-                  const body = { allow_write: d.allow_write, allow_approvals: d.allow_approvals, [field]: !on };
-                  const saved = await api.updateRemoteDevicePermissions(d.device_id, body);
-                  setStatus(current => current && { ...current, devices: current.devices.map(device => device.device_id === d.device_id
-                    ? { ...device, ...body, ...(saved?.device_id === d.device_id ? saved : null) } : device) });
+                  // Only the toggled scope is sent, so a stale row cannot rewrite the other one.
+                  const saved = await api.updateRemoteDevicePermissions(d.device_id,
+                    field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on });
+                  setStatus(current => current && { ...current,
+                    devices: current.devices.map(device => device.device_id === saved.device_id ? saved : device) });
                 })}>
                 <span aria-hidden="true" className={'size-2 rounded-full ' + (on ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]')}/>{label}
               </button>)}

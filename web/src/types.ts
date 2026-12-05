@@ -566,6 +566,8 @@ export type ThreadRunStatus = 'idle' | 'running' | 'stopping' | 'needs_approval'
 
 export interface HarnessThreadSummary {
   thread_id: string;
+  /** The provider's own conversation ID, where it differs from the daemon's `thread_id`. */
+  native_resume_id?: string;
   provider: ProviderKind;
   title: string;
   cwd?: string;
@@ -786,4 +788,4 @@ export type WsServerMsg =
   | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string; }
   | { op: 'cook_order_updated'; cook_order: CookOrderProjection[]; }
   | { op: 'pong'; ts: number; }
-  | { op: 'error'; code: string; message: string; };
+  | { op: 'error'; code: string; message: string; thread_id?: string; };

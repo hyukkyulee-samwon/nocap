@@ -85,7 +85,7 @@ export const api = {
     request<RemotePairingInvite>('/api/remote/pairings', post(body)),
   revokeRemoteDevice: (id: string) =>
     request<{ ok: boolean; status: RemoteStatus }>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  updateRemoteDevicePermissions: (deviceId: string, body: { allow_write: boolean; allow_approvals: boolean }) =>
+  updateRemoteDevicePermissions: (deviceId: string, body: { allow_write?: boolean; allow_approvals?: boolean }) =>
     request<RemoteDeviceInfo>(`/api/remote/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getDashboard: (lang: 'en' | 'ko' = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
   refreshAll: (lang: 'en' | 'ko' = 'en') =>

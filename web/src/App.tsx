@@ -175,8 +175,14 @@ export default function App() {
   const t = TEXT[lang];
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark);
+    const root = document.documentElement;
+    root.classList.add('no-theme-transition');
+    root.classList.toggle('dark', dark);
+    // Reading layout applies the new colours while transitions are still off.
+    void root.offsetHeight;
+    const frame = requestAnimationFrame(() => root.classList.remove('no-theme-transition'));
     localStorage.setItem('nocap-theme', dark ? 'dark' : 'light');
+    return () => cancelAnimationFrame(frame);
   }, [dark]);
 
   useEffect(() => {
@@ -1021,10 +1027,10 @@ export default function App() {
         </div>
       </header>
 
-      {/* Toast */}
+      {/* Toast: below the top bar, clear of the composer's Send button. */}
       {toast && (
         <div
-          className="fixed bottom-5 right-5 z-50 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg"
+          className="fixed top-14 right-5 z-50 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg"
           style={{
             backgroundColor: 'var(--btn-primary-bg)',
             color: 'var(--btn-primary-ink)',

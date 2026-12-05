@@ -30,7 +30,7 @@ import {
   quotaFillColor,
 } from '../utils';
 import { useCommandId, useHarnessStream } from './studio/useHarnessStream';
-import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle } from './studio/ProviderControlsBar';
+import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle, withoutDangerousModes } from './studio/ProviderControlsBar';
 import ChatItemRenderer, { ChatMessage, itemDiff, reconcileHistory, PlanCard, PriorConversation, type HistoryBoundary } from './studio/ChatItemRenderer';
 import ApprovalCard from './studio/ApprovalCard';
 import DiffDrawer, { DiffStat } from './studio/DiffDrawer';
@@ -279,9 +279,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   const selectedCap = stream.capabilities.find(c => c.provider === selectedSummary?.provider);
   const linkedId = selectedKey ? archiveLinks[selectedKey]?.threadId : undefined;
-  const findLinked = (threads: HarnessThreadSummary[]) => selectedSummary && threads.find(t =>
-    t.provider === selectedSummary.provider && (t.thread_id === linkedId ||
-      t.thread_id === selectedSummary.resume_id || t.thread_id === selectedSummary.id));
+  const findLinked = (threads: HarnessThreadSummary[]) => selectedSummary &&
+    threads.find(t => isThreadOf(t, selectedSummary, linkedId));
   const linkedThread = findLinked(stream.threads);
   // Every archived session that already has a live thread, so the sidebar can
   // show one row for the pair instead of two.
@@ -290,8 +289,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     for (const s of sessions) {
       const key = `${s.provider}:${s.id}`;
       const linked = archiveLinks[key]?.threadId;
-      const thread = stream.threads.find(t => t.provider === s.provider &&
-        (t.thread_id === linked || t.thread_id === s.resume_id || t.thread_id === s.id));
+      const thread = stream.threads.find(t => isThreadOf(t, s, linked));
       if (thread) map.set(key, thread);
     }
     return map;
@@ -572,7 +570,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   function openNewChat() {
     if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
-    if (!providerPicked.current && cookProvider && cookProvider !== newSettings.provider) setNewSettings({ provider: cookProvider });
+    // The last chat's model and effort carry over; a mode that skips the sandbox or approvals does not.
+    setNewSettings(!providerPicked.current && cookProvider && cookProvider !== newSettings.provider
+      ? { provider: cookProvider } : withoutDangerousModes(newSettings));
     setNewChatOpen(true);
   }
 
@@ -624,7 +624,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 기존 세션에 보관했습니다.' : 'A turn is running. Your draft is saved in the archived session.');
           return;
         }
-        const firstNewTurn = await sendToThread(command, thread, trimmedPrompt, settings, ko);
+        const firstNewTurn = await sendToThread(command, thread, trimmedPrompt, ko);
         enterLive(thread, messages, { firstNewTurn });
         setDraftPrompt(prev => prev === prompt ? '' : prev);
         return;
@@ -1592,11 +1592,14 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         </button>}
         </div>
         {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
-          settings={archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
+          settings={linkedThread?.settings ?? archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
           cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt}
           rate={archiveRate} safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
           settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
-          onSettingsChange={settings => setArchivedSettingsByKey(prev => ({ ...prev, [selectedKey]: settings }))}
+          // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
+          onSettingsChange={settings => linkedThread
+            ? void api.updateHarnessSettings(linkedThread.thread_id, settings).then(stream.remember, e => onToast(e instanceof Error ? e.message : String(e)))
+            : setArchivedSettingsByKey(prev => ({ ...prev, [selectedKey]: settings }))}
           canSend={!launching && !!draftPrompt.trim() && (!!selectedCap?.available || safeCopy) && (!linkedActive || archiveCanSteer)}
           onSend={() => handleOpenApp(selectedSummary.provider, draftPrompt)}
           onStop={detail?.active_run || (linkedActive && linkedThread.active_turn_id && selectedCap?.supports_interrupt) ? handleStopRun : undefined}
@@ -1766,12 +1769,17 @@ function statusLabel(status: ThreadRunStatus, ko: boolean) {
   return labels[status][ko ? 1 : 0];
 }
 
+// Claude and agy threads carry a daemon ID, with the conversation's own ID beside it.
+function isThreadOf(thread: HarnessThreadSummary, session: SessionSummary, linkedId?: string) {
+  return thread.provider === session.provider && (thread.thread_id === linkedId ||
+    [session.resume_id, session.id].some(id => !!id && (thread.thread_id === id || thread.native_resume_id === id)));
+}
+
 function isActiveThread(thread: HarnessThreadSummary) {
   return !!thread.active_turn_id || thread.status === 'running' || thread.status === 'needs_approval' || thread.status === 'stopping';
 }
 
-async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary,
-  prompt: string, settings: ProviderSettings, ko: boolean) {
+async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, prompt: string, ko: boolean) {
   const id = thread.thread_id;
   const turn = thread.active_turn_id;
   if (turn) {
@@ -1780,8 +1788,9 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, thread: Ha
     if (!result.ok) throw Error(ko ? '방향 조정 실패' : 'Steer failed');
     return;
   }
-  const result = await command(['send', id, prompt, settings], command_id =>
-    api.sendHarnessTurn(id, { prompt, settings, command_id }));
+  // No settings: a tab holding a stale copy must not undo a safety downgrade made elsewhere.
+  const result = await command(['send', id, prompt], command_id =>
+    api.sendHarnessTurn(id, { prompt, command_id }));
   if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
   return result.turn_id ?? undefined;
 }
@@ -1868,7 +1877,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
   function sendDraft() {
     if (!thread || !canSend) return;
     void perform(async () => {
-      await sendToThread(command, thread, draft.trim(), thread.settings, ko);
+      await sendToThread(command, thread, draft.trim(), ko);
       setDraft(previous => previous === draft ? '' : previous);
     });
   }
