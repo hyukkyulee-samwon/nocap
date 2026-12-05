@@ -108,6 +108,7 @@
     <string name="pairing_error_malformed">That is not a valid pairing link.</string>
     <string name="pairing_error_not_link">That is not a nocap pairing code.</string>
     <string name="pairing_error_scheme">The address must start with https:// or http://.</string>
+    <string name="pairing_error_unreachable">Could not reach your Mac. Wait a few seconds and try again, or create a new QR code.</string>
     <string name="pairing_error_version">This pairing link needs a newer version of the app.</string>
     <string name="pairing_help">On your Mac, click the 📱 button at the top of nocap, then create a Cloudflare QR code.</string>
     <string name="pairing_link">Pairing link</string>

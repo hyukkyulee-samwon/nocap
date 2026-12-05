@@ -109,6 +109,7 @@ internal fun errorText(raw: String): String {
         "rpc_timeout" -> R.string.error_timeout
         "transport_closed", "shutdown", "restart_required" -> R.string.error_mac_restarting
         "command_id_conflict", "invalid_command", "invalid_approval_decision" -> R.string.error_invalid_command
+        "Could not reach pairing endpoint" -> R.string.pairing_error_unreachable
         else -> null
     }
     return if (id != null) stringResource(id) else raw

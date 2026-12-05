@@ -107,6 +107,7 @@
     <string name="pairing_error_malformed">올바른 페어링 링크가 아닙니다.</string>
     <string name="pairing_error_not_link">nocap 페어링 코드가 아닙니다.</string>
     <string name="pairing_error_scheme">주소는 https:// 또는 http://로 시작해야 합니다.</string>
+    <string name="pairing_error_unreachable">Mac 페어링 주소에 연결할 수 없습니다. 몇 초 뒤 다시 시도하거나 QR 코드를 새로 만들어 주세요.</string>
     <string name="pairing_error_version">이 페어링 링크를 쓰려면 앱을 최신 버전으로 업데이트해야 합니다.</string>
     <string name="pairing_help">Mac nocap 상단의 📱 버튼 → Cloudflare QR 생성</string>
     <string name="pairing_link">페어링 링크</string>
