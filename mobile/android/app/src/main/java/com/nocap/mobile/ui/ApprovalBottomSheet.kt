@@ -105,7 +105,8 @@ internal fun DiffBottomSheet(diff: String?, onDismiss: () -> Unit) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Thread diff", style = MaterialTheme.typography.headlineSmall)
-            if (diff.isNullOrBlank()) Text("No diff in this thread yet.") else DiffText(diff)
+            if (diff.isNullOrBlank()) Text("No diff in this thread yet.")
+            else Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) { DiffText(diff) }
         }
     }
 }
