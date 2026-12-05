@@ -1,6 +1,10 @@
 import type {
+  AttachmentRef,
   AttachmentUploadResponse,
+  SideExchange,
+  SideQuestionResponse,
   SlashCommandInfo,
+  ThreadCommandResponse,
   WorkspaceFileEntry,
   ApprovalResolution,
   CreateHarnessThreadRequest,
@@ -114,8 +118,15 @@ export const api = {
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) =>
     request<HarnessThreadSummary>('/api/harness/threads', post(body)),
   getHarnessThread: (id: string) => request<ThreadSnapshot>(threadPath(id)),
-  sendHarnessTurn: (id: string, body: CommandBody<'send_turn'>) =>
+  // `attachments` reach Codex as `localImage` items and Claude as base64 `image` blocks.
+  sendHarnessTurn: (id: string, body: CommandBody<'send_turn'> & { attachments?: AttachmentRef[] }) =>
     request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${threadPath(id)}/turns`, post(body)),
+  /** Claude's `/btw`: answered beside the main turn, which keeps running. `history` is the earlier side exchanges. */
+  askSideQuestion: (threadId: string, question: string, history: SideExchange[] = []) =>
+    request<SideQuestionResponse>(`${threadPath(threadId)}/side-question`, post({ question, history }), slow),
+  /** A provider's own thread command, e.g. Codex `compact`, `review`, `fork`, `side`, `mcp`, `skills`. */
+  runThreadCommand: (threadId: string, command: string, argument?: string) =>
+    request<ThreadCommandResponse>(`${threadPath(threadId)}/command`, post({ command, argument }), slow),
   steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'>) =>
     request<{ ok: boolean }>(`${threadPath(id)}/steer`, post(body)),
   interruptHarnessTurn: (id: string, body: CommandBody<'interrupt_turn'>) =>

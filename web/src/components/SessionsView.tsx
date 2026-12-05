@@ -25,15 +25,15 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, HttpError } from '../api';
 import type { Lang } from '../i18n';
 import type { BurnRecommendation, CreateHarnessThreadRequest, GitStatusInfo, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage } from '../types';
 import { maskIdentity } from '../utils';
 import { useCommandId, useHarnessStream, type StudioSnapshot } from './studio/useHarnessStream';
 import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle, withoutDangerousModes } from './studio/ProviderControlsBar';
 import ChatItemRenderer, { itemDiff, reconcileHistory, PlanCard, PriorConversation, Transcript, type HistoryBoundary } from './studio/ChatItemRenderer';
-import { useComposerImages, useComposerPicker } from './studio/ComposerExtras';
-import SideChatPanel, { type SideChatSession } from './studio/SideChatPanel';
+import { ComposerToolbar, composeTurn, flattenTurn, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
+import SideChatPanel, { emptySideChat, sideChatTitle, type SideChatSession } from './studio/SideChatPanel';
 import ApprovalCard from './studio/ApprovalCard';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
 import {
@@ -179,10 +179,57 @@ function harnessErrorText(raw: string, ko: boolean) {
 
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-/** What to show for a failure. A known code carries nothing private; free-form text is withheld in privacy mode. */
+/** A refusal the app words itself, e.g. "use /side here". It is shown as written, and the draft it answers is kept. */
+class Notice extends Error {}
+
+/** What to show for a failure. A known code or the app's own notice carries nothing private; other free-form text is withheld in privacy mode. */
 function failureText(e: unknown, ko: boolean, hidden: boolean) {
   const raw = errorMessage(e);
-  return knownHarnessError(raw, ko) ?? (hidden ? (ko ? '요청 실패' : 'Request failed') : raw);
+  return knownHarnessError(raw, ko) ?? (hidden && !(e instanceof Notice) ? (ko ? '요청 실패' : 'Request failed') : raw);
+}
+
+/** The daemon has no such route: it predates the command. A missing thread answers 404 too, but names its code. */
+const unsupported = (e: unknown) => e instanceof HttpError &&
+  (e.status === 405 || e.status === 501 || (e.status === 404 && e.message === 'HTTP 404'));
+
+/** A command's reply as one toast line. */
+function toastLine(text: string) {
+  const line = text.split('\n').map(part => part.trim()).filter(Boolean).join(' · ');
+  return line.length > 320 ? line.slice(0, 319) + '…' : line;
+}
+
+function downloadMarkdown(name: string, markdown: string) {
+  const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name + '.md';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+const fileNameFor = (title: string) => title.replace(/[^\p{L}\p{N}\-_ ]/gu, '').trim().slice(0, 48).replace(/\s+/g, '-') || 'session';
+
+/** An Antigravity side question runs on its parent's model and effort. The other apps choose their own. */
+const sideSettings = (parent: ProviderSettings): ProviderSettings | undefined =>
+  parent.provider === 'antigravity' ? { provider: 'antigravity', model: parent.model, effort: parent.effort } : undefined;
+
+/** Codex's `/status` as one line: model, reasoning effort, speed tier and the tokens used so far. */
+function statusLine(settings: ProviderSettings, model: string | undefined, usage: TurnTokenUsage | undefined, ko: boolean) {
+  const unset = ko ? '기본값' : 'default';
+  const window = usage?.model_context_window;
+  const tokens = usage && usage.total_tokens > 0
+    ? new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(usage.total_tokens) + ' tok' +
+      (window && window > 0 ? ` (${Math.round(100 * usage.total_tokens / window)}%)` : '')
+    : (ko ? '토큰 사용량 없음' : 'no token usage yet');
+  return [
+    providerStyle[settings.provider].short,
+    (ko ? '모델 ' : 'model ') + (model || unset),
+    (ko ? '추론 강도 ' : 'effort ') + (settings.effort || unset),
+    ...(settings.provider === 'codex' ? [(ko ? '속도 등급 ' : 'speed tier ') + (settings.service_tier || unset)] : []),
+    tokens,
+  ].join(' · ');
 }
 
 /** One ranked account, from either the live socket or the dashboard. */
@@ -310,9 +357,15 @@ async function openNativeWithToast({ provider, prompt, appOverride, session, ko,
 
 // ── Pane chrome ────────────────────────────────────────────────────────────
 
-/** What a pane needs to know about the workspace around it. */
-type LocalCommand = 'btw' | 'diff' | 'fork' | 'clear' | 'new';
+/**
+ * A command the app carries out itself: `side` is the pane's side chat (`/side`
+ * in Codex, `/btw` elsewhere), `compact`, `review`, `mcp` and `skills` are
+ * Codex's own thread commands, the rest act on the pane.
+ */
+type LocalCommand = 'side' | 'diff' | 'fork' | 'clear' | 'new' | 'copy' | 'export' | 'worktree' | 'status'
+  | 'compact' | 'review' | 'mcp' | 'skills';
 
+/** What a pane needs to know about the workspace around it. */
 interface PaneChrome {
   pane: PaneId;
   split: boolean;
@@ -351,6 +404,7 @@ function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey
   diff?: string; children?: React.ReactNode; onError?: (error: unknown) => void;
 }) {
   const folder = project?.trim() || baseName(cwd);
+  const sideLabel = provider ? sideChatTitle(provider, ko) : '';
   const splitLabel = chrome.split ? (ko ? '2분할 닫기' : 'Close split view') : (ko ? '2분할로 보기' : 'Split into two panes');
   const diffLabel = ko ? '턴 변경 사항 (Diff)' : 'Turn diff';
   const closeLabel = chrome.split ? (ko ? '이 창 닫기' : 'Close this pane') : (ko ? '대화 닫기' : 'Close chat');
@@ -370,8 +424,8 @@ function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey
       {children}
       {provider && <>
         <button type="button" className={paneTool} onClick={chrome.toggleSide} aria-pressed={chrome.sideOpen}
-          title={ko ? '사이드 챗 (⌘⇧B)' : 'Side Chat (⌘⇧B)'} aria-label={ko ? '사이드 챗' : 'Side Chat'}>
-          <MessageSquareDashed size={14}/><span className="hidden @[680px]:inline">{ko ? '사이드 챗' : 'Side Chat'}</span>
+          title={sideLabel + ' · ⌘⇧B'} aria-label={sideLabel}>
+          <MessageSquareDashed size={14}/><span className="hidden @[680px]:inline">{sideLabel}</span>
         </button>
         <button type="button" className={paneTool} onClick={() => void chrome.runCommand('fork').catch(onError)}
           title={ko ? '분기' : 'Fork'} aria-label={ko ? '분기' : 'Fork'}>
@@ -474,7 +528,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   const pendingBranches = useRef(new Set<string>());
   const sideVisible = !!sideKey && sideKey === focusKey;
   const sideSession = sideVisible ? sideSessions[sideKey] : undefined;
-  const sideChatThreadId = sideSession?.threads[sideSession.provider];
+  const sideChatThreadId = sideSession?.threadId;
   const extraThreads = useMemo(() => [...new Set([liveB, sideChatThreadId].filter((id): id is string => !!id && id !== liveA))],
     [liveA, liveB, sideChatThreadId]);
   // The default selection is made once. After that the selection is the user's,
@@ -484,15 +538,11 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   // A thread the daemon no longer has (it restarted) gives way to the archive it continued.
   const clearMissingThread = useCallback((id: string) => {
     setSideSessions(prev => {
+      const stale = Object.keys(prev).filter(key => prev[key].threadId === id);
+      if (!stale.length) return prev;
       const next = { ...prev };
-      let changed = false;
-      for (const [key, session] of Object.entries(prev)) {
-        const entries = Object.entries(session.threads);
-        if (!entries.some(([, threadId]) => threadId === id)) continue;
-        next[key] = { ...session, threads: Object.fromEntries(entries.filter(([, threadId]) => threadId !== id)) };
-        changed = true;
-      }
-      return changed ? next : prev;
+      for (const key of stale) next[key] = { ...prev[key], threadId: undefined };
+      return next;
     });
     const archive = readThreadArchives()[id];
     const fallbackKey = archive && (!didInitialSelectRef.current || sessionByKey.has(archive)) ? archive : null;
@@ -923,71 +973,218 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     setDraftFor(focusKey, previous => previous.trim() ? previous.replace(/\s+$/, '') + '\n' + note : note);
   }, [focusKey, ko, setDraftFor]);
 
+  /** The conversation a pane holds: its provider, its live thread where it has one, and the settings it runs with. */
   function sourceFor(key: string) {
     const liveId = liveIdOf(key);
     const thread = liveId ? stream.snapshotsById[liveId]?.thread ?? stream.threads.find(t => t.thread_id === liveId) : linkedThreads.get(key);
-    if (thread) return { provider: thread.provider, id: thread.thread_id, cwd: thread.cwd, title: thread.title };
+    if (thread) {
+      return { provider: thread.provider, id: thread.thread_id, liveId: thread.thread_id as string | undefined, cwd: thread.cwd,
+        title: thread.title, settings: thread.settings, model: thread.model ?? thread.settings.model };
+    }
     const archive = sessionByKey.get(key);
-    if (archive) return { provider: archive.provider, id: archive.id, cwd: archive.cwd ?? undefined, title: archive.title };
+    if (archive) {
+      const settings = archivedSettingsByKey[key] ??
+        defaultSettingsFor(archive.provider, archive.model, stream.capabilities.find(c => c.provider === archive.provider));
+      return { provider: archive.provider, id: archive.id, liveId: undefined, cwd: archive.cwd ?? undefined,
+        title: archive.title, settings, model: settings.model ?? archive.model ?? undefined };
+    }
   }
+  type PaneSource = NonNullable<ReturnType<typeof sourceFor>>;
+  const retryLater = () => new Notice(ko ? '잠시 후 다시 시도하세요.' : 'Please try again in a moment.');
+  // Codex opens `/side` only on a conversation that has begun. Where that cannot be told here, the daemon decides.
+  function sideUnavailable(key: string, source: PaneSource) {
+    const liveId = source.liveId;
+    if (source.provider !== 'codex' || !liveId || sideSessions[key]?.threadId) return false;
+    const snapshot = stream.snapshotsById[liveId];
+    if (!snapshot || !stream.synchronizedById[liveId]) return false;
+    return !snapshot.items.length && !isActiveThread(snapshot.thread) && !priorMessagesByThreadId[liveId]?.length &&
+      !Object.values(archiveLinks).some(link => link.threadId === liveId);
+  }
+  const sideNotStarted = () => new Notice(ko ? '먼저 메시지를 보낸 뒤 /side를 사용해 주세요'
+    : "'/side' is unavailable until the current conversation has started.");
   function toggleSide(key: string) {
     setSideKey(current => current === key ? null : key);
     setDiffOpen(false);
   }
-  function selectSideProvider(key: string, provider: ProviderKind) {
-    if (pendingSide.current.has(key)) return;
-    setSideSessions(prev => ({ ...prev, [key]: { threads: prev[key]?.threads ?? {}, provider } }));
-  }
+  const patchSide = (key: string, patch: (held: SideChatSession) => Partial<SideChatSession>) =>
+    setSideSessions(prev => {
+      const held = prev[key] ?? emptySideChat;
+      return { ...prev, [key]: { ...held, ...patch(held) } };
+    });
+  // A side chat is the pane's own app throughout: Claude answers a live thread
+  // beside its turn, Codex forks an ephemeral thread, agy seeds one with the
+  // conversation. A pane with no live thread falls back to a context-seeded thread.
   async function sendSide(key: string, prompt: string) {
     const source = sourceFor(key);
-    if (!source || pendingSide.current.has(key)) throw Error(ko ? '잠시 후 다시 보내세요.' : 'Please send again in a moment.');
-    const session = sideSessions[key];
-    const provider = session?.provider ?? source.provider;
-    const id = session?.threads[provider];
+    if (!source || pendingSide.current.has(key)) throw retryLater();
+    if (sideUnavailable(key, source)) throw sideNotStarted();
+    const session = sideSessions[key] ?? emptySideChat;
+    const { provider, liveId } = source;
+    const sendInto = async (id: string) => {
+      const result = await command(['side', id, prompt], command_id => api.sendHarnessTurn(id, { prompt, command_id }));
+      if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
+    };
     pendingSide.current.add(key);
     setSideBusy(new Set(pendingSide.current));
     try {
+      const id = session.threadId;
       if (id) {
         const snapshot = stream.snapshotsById[id];
-        // A hidden drawer has no subscription. Recheck its thread before a /btw follow-up.
+        // A hidden drawer has no subscription. Recheck its thread before a follow-up.
         const thread = snapshot && stream.synchronizedById[id] ? snapshot.thread : (await api.getHarnessThread(id)).thread;
-        if (isActiveThread(thread)) throw Error(ko ? '사이드 챗 응답을 기다려 주세요.' : 'Wait for the side chat reply.');
-        const result = await command(['side', id, prompt], command_id => api.sendHarnessTurn(id, { prompt, command_id }));
-        if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
-      } else {
-        const body: CreateHarnessThreadRequest = { provider, cwd: source.cwd, initial_prompt: prompt,
-          continue_from: { provider: source.provider, session_id: source.id } };
-        const thread = await command(['side', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
-        stream.remember(thread);
-        setSideSessions(prev => ({ ...prev, [key]: { provider, threads: { ...prev[key]?.threads, [provider]: thread.thread_id } } }));
+        if (isActiveThread(thread)) throw new Notice(ko ? '사이드 답변을 기다려 주세요.' : 'Wait for the side reply.');
+        await sendInto(id);
+        return;
       }
+      if (provider === 'claude' && liveId) {
+        patchSide(key, () => ({ asking: prompt }));
+        try {
+          const reply = await api.askSideQuestion(liveId, prompt, session.exchanges);
+          patchSide(key, held => ({ notice: reply.fallback_notice,
+            exchanges: [...held.exchanges, { question: prompt, response: reply.response }] }));
+          return;
+        } catch (e) {
+          if (!unsupported(e)) throw e;
+        } finally {
+          patchSide(key, () => ({ asking: undefined }));
+        }
+      }
+      if (provider === 'codex' && liveId) {
+        const fork = await api.runThreadCommand(liveId, 'side').catch(e => { if (!unsupported(e)) throw e; });
+        const thread = fork?.thread;
+        if (thread) {
+          // Kept before the question goes out, so a failed send retries in this fork.
+          stream.remember(thread);
+          patchSide(key, () => ({ threadId: thread.thread_id }));
+          await sendInto(thread.thread_id);
+          return;
+        }
+      }
+      const body: CreateHarnessThreadRequest = { provider, cwd: source.cwd, initial_prompt: prompt,
+        continue_from: { provider, session_id: source.id }, settings: sideSettings(source.settings) };
+      const thread = await command(['side', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+      stream.remember(thread);
+      patchSide(key, () => ({ threadId: thread.thread_id }));
     } finally {
       pendingSide.current.delete(key);
       setSideBusy(new Set(pendingSide.current));
     }
   }
-  async function runLocal(pane: PaneId, key: string, name: LocalCommand, argument?: string) {
-    if (name === 'btw') {
-      setFocusedPane(pane);
-      setDiffOpen(false);
-      setSideKey(key);
-      if (argument) await sendSide(key, argument);
-      return;
+  /** Gives a side chat a pane of its own. Claude's `/btw` has no thread, so its last question starts one, context included. */
+  async function promoteSide(key: string) {
+    const session = sideSessions[key];
+    let threadId = session?.threadId;
+    if (!threadId) {
+      const source = sourceFor(key);
+      const last = session?.exchanges[session.exchanges.length - 1];
+      if (!source || !last) return;
+      if (pendingSide.current.has(key)) throw retryLater();
+      pendingSide.current.add(key);
+      setSideBusy(new Set(pendingSide.current));
+      try {
+        const body: CreateHarnessThreadRequest = { provider: source.provider, cwd: source.cwd, initial_prompt: last.question,
+          continue_from: { provider: source.provider, session_id: source.id } };
+        const thread = await command(['side-fork', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+        stream.remember(thread);
+        threadId = thread.thread_id;
+      } finally {
+        pendingSide.current.delete(key);
+        setSideBusy(new Set(pendingSide.current));
+      }
     }
+    if (panes.current.focus === 'b') setPrimaryKey(key);
+    place('b', 'live:' + threadId);
+    setSideKey(null);
+  }
+  /** The pane's conversation, oldest first: an archive as stored, a live thread after whatever its archive held. */
+  async function transcriptOf(key: string): Promise<SessionMessage[]> {
+    const archive = sessionByKey.get(key);
+    if (archive) return (await api.getSessionDetail(archive.provider, archive.id)).messages;
+    const liveId = liveIdOf(key);
+    if (!liveId) return [];
+    const snapshot = stream.snapshotsById[liveId] ?? await api.getHarnessThread(liveId);
+    const timeline = snapshot.items.some(item => item.id.startsWith('hist:')) ? { prior: [], items: snapshot.items }
+      : reconcileHistory(priorMessagesByThreadId[liveId] ?? [], snapshot.items, Object.values(archiveLinks).find(link => link.threadId === liveId));
+    return [...timeline.prior, ...timeline.items.flatMap((item): SessionMessage[] =>
+      item.kind === 'message' && (item.role === 'user' || item.role === 'assistant') && item.text
+        ? [{ role: item.role, text: item.text, timestamp: item.timestamp, model: null }] : [])];
+  }
+  async function runLocal(pane: PaneId, key: string, name: LocalCommand, argument = '') {
     if (name === 'diff') {
-      if (privacyRef.current) throw Error(ko ? 'Diff를 보려면 프라이버시 모드를 꺼 주세요.' : 'Turn off privacy mode to view the diff.');
+      if (privacyRef.current) throw new Notice(ko ? 'Diff를 보려면 프라이버시 모드를 꺼 주세요.' : 'Turn off privacy mode to view the diff.');
       setFocusedPane(pane);
       setSideKey(null);
       setDiffOpen(!(diffOpen && focus === pane));
       return;
     }
     const source = sourceFor(key);
-    if (!source || pendingBranches.current.has(key)) throw Error(ko ? '잠시 후 다시 시도하세요.' : 'Please try again in a moment.');
+    if (!source) throw retryLater();
+    if (name === 'side') {
+      if (sideUnavailable(key, source)) throw sideNotStarted();
+      const held = sideSessions[key];
+      // Claude's bare `/btw` reopens what was last asked; with nothing asked yet, it says how to ask.
+      if (!argument && source.provider === 'claude' && !held?.threadId && !held?.exchanges.length) {
+        throw new Notice(ko ? '사용법: /btw <질문>' : 'Usage: /btw <question>');
+      }
+      setFocusedPane(pane);
+      setDiffOpen(false);
+      setSideKey(key);
+      if (argument) await sendSide(key, argument);
+      return;
+    }
+    if (name === 'status') {
+      onToast(statusLine(source.settings, source.model, source.liveId ? stream.snapshotsById[source.liveId]?.token_usage : undefined, ko));
+      return;
+    }
+    if (name === 'copy' || name === 'export') {
+      if (privacyRef.current) throw new Notice(ko ? '프라이버시 모드를 끈 뒤 다시 시도해 주세요.' : 'Turn off privacy mode and try again.');
+      const messages = await transcriptOf(key);
+      if (name === 'copy') {
+        const reply = messages.filter(m => m.role === 'assistant' && m.text.trim()).pop();
+        if (!reply) throw new Notice(ko ? '복사할 답변이 아직 없습니다.' : 'There is no reply to copy yet.');
+        await navigator.clipboard.writeText(reply.text).catch(() => { throw new Notice(ko ? '복사 실패' : 'Copy failed'); });
+        onToast(ko ? '마지막 답변을 복사했습니다.' : 'Copied the latest reply.');
+        return;
+      }
+      if (!messages.length) throw new Notice(ko ? '내보낼 대화가 아직 없습니다.' : 'There is nothing to export yet.');
+      const speaker = providerStyle[source.provider].name;
+      const file = fileNameFor(source.title);
+      downloadMarkdown(file, [`# ${source.title || speaker}`, '',
+        ...messages.flatMap(m => [m.role === 'user' ? '## User' : `## ${speaker}`, '', m.text, ''])].join('\n'));
+      onToast(ko ? `${file}.md 파일로 저장했습니다.` : `Saved ${file}.md`);
+      return;
+    }
+    if (name === 'compact' || name === 'review' || name === 'mcp' || name === 'skills') {
+      // Codex's own thread commands: the app-server runs them, on a thread it holds.
+      if (!source.liveId) throw new Notice(ko ? `/${name} 명령은 라이브 대화에서 쓸 수 있습니다. 먼저 메시지를 보내 주세요.` : `/${name} needs a live chat. Send a message first.`);
+      const result = await api.runThreadCommand(source.liveId, name, argument || undefined);
+      if (!result.ok) throw Error(result.text?.trim() || (ko ? `/${name} 실행 실패` : `/${name} failed`));
+      if (result.thread) stream.remember(result.thread);
+      void stream.refresh();
+      const reply = result.text?.trim();
+      onToast(name === 'compact' ? (ko ? '대화를 요약해 컨텍스트를 확보하는 중입니다.' : 'Compacting the conversation to free up context.')
+        : name === 'review' ? (ko ? '리뷰를 시작했습니다.' : 'Review started.')
+        : !reply ? (ko ? `/${name}: 표시할 항목이 없습니다.` : `/${name}: nothing to show.`)
+        : privacyRef.current ? (ko ? '프라이버시 모드에서는 결과를 숨깁니다.' : 'The result is hidden in privacy mode.')
+        : toastLine(reply));
+      return;
+    }
+    // What is left puts a new thread in this pane: a fork carries the conversation, the others start clean.
+    if (pendingBranches.current.has(key)) throw retryLater();
+    if (name === 'worktree' && !source.cwd) throw new Notice(ko ? 'Worktree를 만들 작업 폴더가 없습니다.' : 'This chat has no folder to cut a worktree from.');
     pendingBranches.current.add(key);
     try {
-      const body: CreateHarnessThreadRequest = { provider: source.provider, cwd: source.cwd,
-        continue_from: name === 'fork' ? { provider: source.provider, session_id: source.id } : undefined };
-      const thread = await command(['branch', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+      let thread: HarnessThreadSummary | undefined;
+      if (name === 'fork' && source.provider === 'codex' && source.liveId) {
+        // A live Codex thread forks natively. An older daemon falls through to a context-seeded one.
+        thread = (await api.runThreadCommand(source.liveId, 'fork').catch(e => { if (!unsupported(e)) throw e; }))?.thread;
+      }
+      if (!thread) {
+        const body: CreateHarnessThreadRequest = { provider: source.provider, cwd: source.cwd,
+          create_worktree: name === 'worktree' || undefined,
+          continue_from: name === 'fork' ? { provider: source.provider, session_id: source.id } : undefined };
+        thread = await command(['branch', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+      }
       stream.remember(thread);
       const now = panes.current;
       if ((pane === 'a' ? now.primaryKey : now.secondaryKey) === key && (pane === 'a' || now.splitOpen)) {
@@ -996,6 +1193,8 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     } finally { pendingBranches.current.delete(key); }
   }
   const sideSource = sideVisible ? sourceFor(sideKey) : undefined;
+  const sideThread = sideChatThreadId ? stream.snapshotsById[sideChatThreadId]?.thread : undefined;
+  const sideCanStop = !!sideSource && !!stream.capabilities.find(c => c.provider === sideSource.provider)?.supports_interrupt;
   function insertSideAnswer(key: string, answer: string) {
     if (privacyRef.current) return;
     setDraftFor(key, previous => previous.trim() ? previous.trimEnd() + '\n\n' + answer : answer);
@@ -1199,20 +1398,18 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       </div>
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
-      {sideVisible && sideSource && <SideChatPanel key={sideKey + ':' + (sideSession?.provider ?? sideSource.provider)}
-        ko={ko} privacy={privacy} mainTitle={sideSource.title} provider={sideSession?.provider ?? sideSource.provider}
-        threadId={sideChatThreadId} snapshot={sideChatThreadId ? stream.snapshotsById[sideChatThreadId] : undefined}
+      {/* The side chat is the focused pane's own app: `/side` in Codex, `/btw` in Claude and Antigravity. */}
+      {sideVisible && sideSource && <SideChatPanel key={sideKey}
+        ko={ko} privacy={privacy} mainTitle={sideSource.title} provider={sideSource.provider} session={sideSession ?? emptySideChat}
+        snapshot={sideChatThreadId ? stream.snapshotsById[sideChatThreadId] : undefined}
         error={(sideChatThreadId && stream.errorsById[sideChatThreadId]) || stream.connectionError || undefined}
         busy={sideBusy.has(sideKey)} ready={stream.connected && (!sideChatThreadId || !!stream.synchronizedById[sideChatThreadId])}
-        onProvider={provider => selectSideProvider(sideKey, provider)} onSend={prompt => sendSide(sideKey, prompt)}
+        onSend={prompt => sendSide(sideKey, prompt)}
+        onStop={sideThread && sideCanStop ? () => void interruptThread(command, sideThread, ko).catch(e => onToast(failureText(e, ko, privacyRef.current))) : undefined}
         onInsert={answer => insertSideAnswer(sideKey, answer)} onError={e => onToast(failureText(e, ko, privacyRef.current))}
-        onClear={() => setSideSessions(prev => ({ ...prev, [sideKey]: { provider: sideSession?.provider ?? sideSource.provider, threads: {} } }))}
-        onClose={() => setSideKey(null)} onPromote={() => {
-          if (!sideChatThreadId) return;
-          if (focus === 'b') setPrimaryKey(sideKey);
-          place('b', 'live:' + sideChatThreadId);
-          setSideKey(null);
-        }}/>}
+        onClear={() => setSideSessions(prev => ({ ...prev, [sideKey]: emptySideChat }))}
+        onClose={() => setSideKey(null)}
+        onPromote={() => void promoteSide(sideKey).catch(e => onToast(failureText(e, ko, privacyRef.current)))}/>}
       {diffOpen && !sideVisible && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
         <DiffPanel key={focusKey ?? "none"} threadKey={focusKey ?? undefined} diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
       </div>}
@@ -1569,7 +1766,9 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   };
 
   /** Sends `prompt` into this conversation, or with no prompt just opens it in the provider's app. */
-  const handleOpenApp = async (prompt?: string, settings = archivedSettings): Promise<boolean> => {
+  const handleOpenApp = async (turn?: ComposedTurn, settings = archivedSettings): Promise<boolean> => {
+    // Only a turn sent into a live thread carries images as attachments; every other route here takes them as path notes.
+    const prompt = turn && flattenTurn(turn);
     const trimmedPrompt = prompt?.trim() || '';
     const direct = provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
     if (launching) return false;
@@ -1605,7 +1804,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
           onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 라이브 대화에 그대로 있습니다.' : 'A turn is running. Your draft is waiting in the live chat.');
           return false;
         }
-        const firstNewTurn = await sendToThread(command, thread, trimmedPrompt, ko);
+        const firstNewTurn = await sendToThread(command, thread, turn ?? { prompt: trimmedPrompt }, ko);
         setDraft(prev => prev === draft ? '' : prev);
         enterLive(thread, messages, { firstNewTurn });
         return true;
@@ -1668,19 +1867,8 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   const handleDownloadSessionMarkdown = () => {
     const md = buildSessionMarkdown();
     if (!detail || !md) return;
-    const safeName = (privacy ? detail.summary.provider : detail.summary.title)
-      .replace(/[^\p{L}\p{N}\-_ ]/gu, '')
-      .trim()
-      .slice(0, 48)
-      .replace(/\s+/g, '-') || 'session';
-    const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeName}.md`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const safeName = fileNameFor(privacy ? detail.summary.provider : detail.summary.title);
+    downloadMarkdown(safeName, md);
     onToast(ko ? `${safeName}.md 파일로 저장했습니다.` : `Saved ${safeName}.md`);
   };
 
@@ -1940,10 +2128,10 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
     } catch (e) { onToast(failureText(e, ko, privacyRef.current)); return false; }
     finally { pending.current = false; setBusy(false); }
   }
-  async function sendDraft(prompt: string) {
+  async function sendDraft(turn: ComposedTurn) {
     if (!thread || !canSend) return false;
     return perform(async () => {
-      await sendToThread(command, thread, prompt, ko);
+      await sendToThread(command, thread, turn, ko);
       setDraft(previous => previous === draft ? '' : previous);
     });
   }
@@ -2134,18 +2322,21 @@ function isActiveThread(thread: HarnessThreadSummary) {
   return !!thread.active_turn_id || thread.status === 'running' || thread.status === 'needs_approval' || thread.status === 'stopping';
 }
 
-async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, prompt: string, ko: boolean) {
+async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, turn: ComposedTurn, ko: boolean) {
   const id = thread.thread_id;
-  const turn = thread.active_turn_id;
-  if (turn) {
-    const result = await command(['steer', id, turn, prompt], command_id =>
-      api.steerHarnessTurn(id, { expected_turn_id: turn, prompt, command_id }));
+  const running = thread.active_turn_id;
+  if (running) {
+    // A steer is text alone, so its images go along as path notes.
+    const prompt = flattenTurn(turn);
+    const result = await command(['steer', id, running, prompt], command_id =>
+      api.steerHarnessTurn(id, { expected_turn_id: running, prompt, command_id }));
     if (!result.ok) throw Error(ko ? '방향 조정 실패' : 'Steer failed');
     return;
   }
   // No settings: a tab holding a stale copy must not undo a safety downgrade made elsewhere.
-  const result = await command(['send', id, prompt], command_id =>
-    api.sendHarnessTurn(id, { prompt, command_id }));
+  const { prompt, attachments } = turn;
+  const result = await command(['send', id, prompt, attachments], command_id =>
+    api.sendHarnessTurn(id, { prompt, attachments, command_id }));
   if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
   return result.turn_id ?? undefined;
 }
@@ -2157,16 +2348,47 @@ async function interruptThread(command: ReturnType<typeof useCommandId>, thread:
   if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
 }
 
-function composerCommand(text: string, provider: ProviderKind): { name: LocalCommand | 'plan'; argument: string } | undefined {
+// What each app's composer carries out itself, by the name typed. A command
+// missing from an app's table is that app's CLI's to answer, and is sent as typed:
+// Claude renders its own `/compact`, `/usage`, `/context`, `/effort`, `/mcp` and
+// reviews, agy its `/goal`, `/browser`, `/grill-me`, `/swarm` and the rest.
+const composerCommands: Record<ProviderKind, Record<string, LocalCommand | 'plan'>> = {
+  codex: {
+    compact: 'compact', review: 'review', fork: 'fork', mcp: 'mcp', skills: 'skills', status: 'status',
+    diff: 'diff', new: 'new', clear: 'clear', copy: 'copy', export: 'export', worktree: 'worktree',
+  },
+  claude: {
+    diff: 'diff', clear: 'clear', reset: 'clear', new: 'clear', fork: 'fork', branch: 'fork', plan: 'plan', export: 'export',
+  },
+  antigravity: {
+    diff: 'diff', fork: 'fork', clear: 'clear', new: 'clear', copy: 'copy', plan: 'plan',
+  },
+};
+
+type ComposerCommand =
+  | { kind: 'local'; name: LocalCommand; argument: string }
+  | { kind: 'plan'; argument: string }
+  /** Another app's side command: answered with this app's own, never run as if it were. */
+  | { kind: 'hint'; text: string };
+
+function composerCommand(text: string, provider: ProviderKind, ko: boolean): ComposerCommand | undefined {
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
   if (!match) return;
-  const [, name, argument = ''] = match;
-  switch (name) {
-    case 'btw': return { name, argument };
-    case 'plan': return provider !== 'codex' ? { name, argument } : undefined;
-    case 'diff': case 'fork': case 'clear': case 'new':
-      return argument ? undefined : { name, argument };
+  const [, typed, argument = ''] = match;
+  const side = sideCommandFor(provider);
+  if (typed === side) return { kind: 'local', name: 'side', argument };
+  if (typed === 'side' || typed === 'btw') {
+    const app = providerStyle[provider].short;
+    return { kind: 'hint', text: ko ? `${app}에서는 /${side} 명령을 사용하세요`
+      : `In ${app}, use /${side} for a side ${side === 'side' ? 'conversation' : 'question'}.` };
   }
+  // An own-property test: `/toString` is not a command.
+  const name = Object.prototype.hasOwnProperty.call(composerCommands[provider], typed) ? composerCommands[provider][typed] : undefined;
+  if (!name) return;
+  // agy stacks its own prefixes (`/plan /grill-me …`), and those are for its CLI to unpack.
+  if (name === 'plan') return provider === 'antigravity' && argument.startsWith('/') ? undefined : { kind: 'plan', argument };
+  // Only a review takes instructions. Anything after another of these was meant for the CLI.
+  return argument && name !== 'review' ? undefined : { kind: 'local', name, argument };
 }
 
 function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onContinueInCli, continueDisabled, wide,
@@ -2181,7 +2403,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => Promise<void>;
   onCommand: PaneChrome['runCommand']; privateDraft: boolean; onNotice: (message: string) => void;
   tokenUsage?: TurnTokenUsage;
-  canSend: boolean; steering: boolean; onSend: (prompt: string, settings?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
+  canSend: boolean; steering: boolean; onSend: (turn: ComposedTurn, settings?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
 }) {
   const provider = settings.provider;
@@ -2195,10 +2417,11 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft);
   const images = useComposerImages(ko, privacy, onError);
   const text = draft.trim();
-  const command = composerCommand(text, provider);
-  const plan = command?.name === 'plan';
-  const local = command && command.name !== 'plan' ? command.name : undefined;
-  const needsTurn = !local && (!plan || !!command?.argument || images.hasImages);
+  const command = composerCommand(text, provider, ko);
+  const plan = command?.kind === 'plan' ? command : undefined;
+  const local = command?.kind === 'local' ? command : undefined;
+  const hint = command?.kind === 'hint' ? command.text : undefined;
+  const needsTurn = !local && !hint && (!plan || !!plan.argument || images.hasImages);
   const disabled = hiddenDraft || images.pending || submitting || (!text && !images.hasImages) ||
     (plan && settingsDisabled) || (needsTurn && !canSend);
   const steer = steering && needsTurn;
@@ -2224,13 +2447,17 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   }, [visibleDraft]);
   async function submit() {
     if (disabled || sendingRef.current) return;
+    picker.dismiss();
+    // The draft stays: one word of it is wrong, and the rest is still the question.
+    if (hint) { onNotice(hint); return; }
     sendingRef.current = true;
     setSubmitting(true);
-    picker.dismiss();
     try {
       if (local) {
-        await onCommand(local, local === 'btw' ? images.withContext(command?.argument ?? '') : undefined);
-        if (local === 'btw') images.clearSent();
+        const side = local.name === 'side';
+        // A side question is asked as text, so its images go along as path notes.
+        await onCommand(local.name, side ? flattenTurn({ prompt: local.argument, attachments: images.attachments }) : local.argument);
+        if (side) images.clearSent();
       } else {
         let nextSettings: ProviderSettings | undefined;
         if (plan && settings.provider !== 'codex') {
@@ -2239,12 +2466,15 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
           await onSettingsChange(nextSettings);
           onNotice(ko ? '계획 모드로 전환했습니다.' : 'Switched to plan mode.');
         }
-        const prompt = images.withContext(plan ? command.argument : text);
-        if (prompt && !await onSend(prompt, nextSettings)) return;
+        const turn = composeTurn(provider, plan ? plan.argument : text, images.attachments);
+        if ((turn.prompt || turn.attachments) && !await onSend(turn, nextSettings)) return;
         images.clearSent();
       }
       setDraft(previous => previous === draft ? '' : previous);
-    } catch (e) { onError(errorMessage(e)); }
+    } catch (e) {
+      if (e instanceof Notice) onNotice(e.message);
+      else onError(errorMessage(e));
+    }
     finally { sendingRef.current = false; setSubmitting(false); }
   }
   async function changeSettings(next: ProviderSettings) {
@@ -2281,7 +2511,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
       {picker.popup}
       <div className="mt-1.5 flex items-end gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
-          {picker.buttons}{images.button}
+          <ComposerToolbar tools={picker.tools} attach={images.button}/>
           <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
           {cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill +
             (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}>
