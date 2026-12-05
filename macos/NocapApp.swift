@@ -364,6 +364,36 @@ enum NocapEndpoint {
     }
 }
 
+private struct NocapHealth: Decodable {
+    let app: String
+    let ok: Bool
+    let pid: Int32
+    let version: String?
+    let ui_ok: Bool?
+
+    static func verified(_ data: Data) -> Self? {
+        guard let status = try? JSONDecoder().decode(Self.self, from: data),
+              status.app == "nocap", status.ok, status.pid > 0 else { return nil }
+        return status
+    }
+}
+
+private func nativeDisplayText(_ text: String, maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> String {
+    guard maskEmails else { return text }
+    return text.replacingOccurrences(
+        of: #"([\w.!#$%&'*+/=?^_`{|}~-])[\w.!#$%&'*+/=?^_`{|}~-]*@([\w-]+(?:\.[\w-]+)*)"#,
+        with: "$1***@$2", options: .regularExpression
+    )
+}
+
+private struct PollSequence {
+    private(set) var current: UInt64 = 0
+    mutating func next() -> UInt64 {
+        current += 1
+        return current
+    }
+}
+
 struct TRRemoteDevice: Decodable {
     let device_id: String
     let last_seen_at: String?
@@ -459,6 +489,8 @@ final class RadarStore: ObservableObject {
     private var inFlightForceRefresh = false
     private var pendingRegularRefresh = false
     private var hasActiveTurn = false
+    private var remotePollSeq = PollSequence()
+    private var activityPollSeq = PollSequence()
     private var remoteStatusFailures = 0
     private var activityFailures = 0
     /// A poll that fails this many times in a row stops counting as "still enabled / still running".
@@ -492,6 +524,7 @@ final class RadarStore: ObservableObject {
     }
 
     func fetchRemoteStatus() {
+        let requestID = remotePollSeq.next()
         var req = URLRequest(url: NocapEndpoint.api("remote/status"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         req.timeoutInterval = 8
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
@@ -500,7 +533,7 @@ final class RadarStore: ObservableObject {
                 return try? JSONDecoder().decode(TRRemoteStatus.self, from: data)
             }()
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, requestID == self.remotePollSeq.current else { return }
                 if let decoded = decoded {
                     self.remoteStatusFailures = 0
                     self.remote = decoded
@@ -520,6 +553,7 @@ final class RadarStore: ObservableObject {
     }
 
     func fetchThreadActivity() {
+        let requestID = activityPollSeq.next()
         var req = URLRequest(url: NocapEndpoint.api("harness/threads"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         req.timeoutInterval = 8
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
@@ -528,7 +562,7 @@ final class RadarStore: ObservableObject {
                 return try? JSONDecoder().decode([TRThreadActivity].self, from: data)
             }()
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, requestID == self.activityPollSeq.current else { return }
                 if let threads = decoded {
                     self.activityFailures = 0
                     self.hasActiveTurn = threads.contains { $0.isActive }
@@ -1003,7 +1037,7 @@ struct MenuBarPopoverView: View {
                             Circle()
                                 .fill(providerColor(top.provider))
                                 .frame(width: 6, height: 6)
-                            Text(top.label)
+                            Text(nativeDisplayText(top.label))
                                 .font(.system(size: 12, weight: .semibold))
                                 .lineLimit(1)
                             Spacer()
@@ -1037,7 +1071,7 @@ struct MenuBarPopoverView: View {
                                         .frame(width: 6, height: 6)
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 5) {
-                                            Text(acc.label)
+                                            Text(nativeDisplayText(acc.label))
                                                 .font(.system(size: 12, weight: .medium))
                                                 .lineLimit(1)
                                             if acc.provider == "codex" && acc.is_active_local == true {
@@ -1553,6 +1587,34 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
     }
 }
 
+private struct ExportDestination {
+    let finalURL: URL
+    let tempURL: URL
+    private let replacingExisting: Bool
+
+    init(_ url: URL) {
+        finalURL = url
+        tempURL = url.deletingLastPathComponent().appendingPathComponent(".nocap-tmp-" + UUID().uuidString)
+        replacingExisting = FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func publish() throws {
+        if replacingExisting {
+            _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: tempURL)
+        } else {
+            try FileManager.default.moveItem(at: tempURL, to: finalURL)
+        }
+    }
+
+    func discard() {
+        try? FileManager.default.removeItem(at: tempURL)
+    }
+}
+
+enum BackendHealth {
+    case ready, stale, down, portConflict
+}
+
 final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     private var retryCount = 0
     private var retryPending = false
@@ -1562,7 +1624,11 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     private var retryGeneration = 0
     private var healAttempts = 0
     private var activeDownloads: [WKDownload] = []
+    private var exportDestinations: [ObjectIdentifier: ExportDestination] = [:]
     private var cancelledDownloads = Set<ObjectIdentifier>()
+    var checkBackend: ((@escaping (BackendHealth) -> Void) -> Void)?
+    private var backendProblem: String?
+    var onDashboardFinished: (() -> Void)?
     var onSyncRequested: (() -> Void)?
     var onGoogleBillingRequested: ((String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
@@ -1716,7 +1782,49 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         }
         let scheme = url.scheme?.lowercased() ?? ""
         if Self.isLocalNocapURL(url) {
-            decisionHandler(.allow)
+            guard navigationAction.targetFrame?.isMainFrame == true else {
+                decisionHandler(.allow)
+                return
+            }
+            // localhost can resolve to a different IPv6 listener. Use the probed address.
+            if url.host != NocapEndpoint.base.host {
+                decisionHandler(.cancel)
+                var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                components?.host = NocapEndpoint.base.host
+                if let canonicalURL = components?.url {
+                    var request = navigationAction.request
+                    request.url = canonicalURL
+                    webView.load(request)
+                }
+                return
+            }
+            guard let checkBackend = checkBackend else {
+                decisionHandler(.cancel)
+                return
+            }
+            checkBackend { health in
+                if health == .ready {
+                    self.backendProblem = nil
+                    decisionHandler(.allow)
+                    return
+                }
+                decisionHandler(.cancel)
+                let message: String
+                switch health {
+                case .portConflict:
+                    message = "Another service is using port 4747. Free the port to open nocap."
+                case .stale:
+                    message = "Could not verify a healthy nocap backend on port 4747."
+                default:
+                    message = "Waiting for nocap to start on port 4747."
+                }
+                if self.backendProblem != message {
+                    self.backendProblem = message
+                    webView.loadHTMLString("<h2>nocap</h2><p>\(message)</p>", baseURL: nil)
+                } else {
+                    self.scheduleRetry(webView)
+                }
+            }
             return
         }
         if scheme == "https" || scheme == "http" {
@@ -1730,6 +1838,12 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
+        if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
+            guard let url = http.url, Self.isLocalNocapURL(url), url.host == NocapEndpoint.base.host else {
+                decisionHandler(.cancel)
+                return
+            }
+        }
         if navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse,
            let host = http.url?.host,
@@ -1765,9 +1879,16 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if backendProblem != nil {
+            scheduleRetry(webView)
+            return
+        }
         retryCount = 0
         healAttempts = 0
         loadGeneration &+= 1
+        if let url = webView.url, Self.isLocalNocapURL(url) {
+            onDashboardFinished?()
+        }
     }
 
     /// The WebContent process was killed (memory pressure, long sleep): the window is blank until reloaded.
@@ -1811,16 +1932,14 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         panel.isExtensionHidden = false
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard response == .OK, let destination = panel.url else {
+            guard let self = self, response == .OK, let destination = panel.url else {
                 self?.cancelledDownloads.insert(ObjectIdentifier(download))
                 completionHandler(nil)
                 return
             }
-            // WKDownload refuses to write over an existing file; the save panel already asked to replace it.
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try? FileManager.default.removeItem(at: destination)
-            }
-            completionHandler(destination)
+            let export = ExportDestination(destination)
+            self.exportDestinations[ObjectIdentifier(download)] = export
+            completionHandler(export.tempURL)
         }
         if let win = download.webView?.window, win.isVisible {
             panel.beginSheetModal(for: win, completionHandler: finish)
@@ -1830,15 +1949,26 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        forget(download)
+        defer { forget(download) }
+        guard let export = exportDestinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        do {
+            try export.publish()
+        } catch {
+            export.discard()
+            showExportError(error, window: download.webView?.window)
+        }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         let cancelledByUser = cancelledDownloads.contains(ObjectIdentifier(download))
             || (error as NSError).code == NSURLErrorCancelled
-        let window = download.webView?.window
+        exportDestinations.removeValue(forKey: ObjectIdentifier(download))?.discard()
         forget(download)
         guard !cancelledByUser else { return }
+        showExportError(error, window: download.webView?.window)
+    }
+
+    private func showExportError(_ error: Error, window: NSWindow?) {
         let alert = NSAlert()
         alert.messageText = "Couldn't save the file"
         alert.informativeText = error.localizedDescription
@@ -1892,6 +2022,57 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 
 // MARK: - AppDelegate
 
+private enum PendingWebAction {
+    case openThread(String)
+    case newChat
+    case pairing
+    case sessions
+    case settings(String, checkUpdate: Bool)
+
+    private func literal(_ value: String) -> String {
+        // Encoding a Swift string always produces a valid UTF-8 JSON literal.
+        String(decoding: try! JSONEncoder().encode(value), as: UTF8.self)
+    }
+
+    var script: String {
+        let hook: String
+        let arguments: String
+        switch self {
+        case .openThread(let id):
+            (hook, arguments) = ("__nocapOpenThread", literal(id))
+        case .newChat:
+            (hook, arguments) = ("__nocapNewChat", "")
+        case .pairing:
+            (hook, arguments) = ("__nocapOpenPairing", "")
+        case .sessions:
+            (hook, arguments) = ("__nocapOpenView", "'sessions'")
+        case .settings(let tab, let checkUpdate):
+            (hook, arguments) = ("__nocapOpenSettings", "\(literal(tab)), \(checkUpdate)")
+        }
+        return "typeof window.\(hook) === 'function' ? (window.\(hook)(\(arguments)), true) : false"
+    }
+}
+
+private struct WebActionQueue {
+    private var actions: [PendingWebAction] = []
+    private var inFlight = false
+
+    mutating func append(_ action: PendingWebAction) {
+        actions.append(action)
+    }
+
+    mutating func beginDelivery() -> PendingWebAction? {
+        guard !inFlight, let action = actions.first else { return nil }
+        inFlight = true
+        return action
+    }
+
+    mutating func finishDelivery(handled: Bool) {
+        if handled { actions.removeFirst() }
+        inFlight = false
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -1906,6 +2087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var activeGoogleBillingSyncs: [String: GoogleBillingSyncController] = [:]
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
     private var suppressReopenUntil = Date.distantPast
+    private var pendingActions = WebActionQueue()
     private var pendingReopenWorkItem: DispatchWorkItem?
     private var pendingFocusWorkItems: [DispatchWorkItem] = []
     private var isDrainingNotifications = false
@@ -1933,7 +2115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self.backendQueue.async {
                 if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 {
                     self.lastBackendRestart = Date()
-                    self.ensureBackendRunningLocked(forceRestart: false)
+                    self.ensureBackendRunningLocked()
                 }
             }
         }
@@ -1950,20 +2132,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
-        if !launchInBackground {
-            openDashboardWindow()
-        }
         backendQueue.async { [weak self] in
             guard let self = self else { return }
-            self.ensureBackendRunningLocked(forceRestart: false)
+            self.ensureBackendRunningLocked()
             DispatchQueue.main.async {
                 self.syncAccessibilityStatus()
                 self.store.startPolling()
                 self.drainPendingNotifications()
-                if let wv = self.webView {
-                    self.webDelegate.loadDashboard(in: wv)
-                }
             }
+        }
+        if !launchInBackground {
+            openDashboardWindow()
         }
         notificationTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.drainPendingNotifications()
@@ -1998,7 +2177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self.reconnectWebView()
             self.backendQueue.async {
                 self.lastBackendRestart = Date()
-                self.ensureBackendRunningLocked(forceRestart: false)
+                self.ensureBackendRunningLocked()
                 self.postRemoteEnsure()
                 DispatchQueue.main.async {
                     self.store.refresh(forceBackend: false)
@@ -2142,8 +2321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             for item in items where item.action != "open_sessions" || item.id == latestOpenSessionsID {
                 let content = UNMutableNotificationContent()
                 let effectiveAction = item.action
-                content.title = item.title
-                content.body = item.body
+                content.title = nativeDisplayText(item.title)
+                content.body = nativeDisplayText(item.body)
                 content.sound = .default
                 var userInfo: [AnyHashable: Any] = ["action": effectiveAction]
                 if effectiveAction == "open_session_chat", let target = item.session_target {
@@ -2223,8 +2402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 self.openThreadInWindow(threadID)
                 completionHandler()
             } else if action == "open_sessions" || actionId == "OPEN_IN_NOCAP" {
-                self.openDashboardWindow()
-                self.openSessionsWithRetry(attempt: 0)
+                self.enqueueWebAction(.sessions)
                 completionHandler()
             } else {
                 self.openDashboardWindow()
@@ -2245,37 +2423,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         return raw
     }
 
-    /// A JavaScript string literal for `value`, produced by JSON serialization (never raw interpolation).
-    private static func jsStringLiteral(_ value: String) -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
-              let array = String(data: data, encoding: .utf8) else { return nil }
-        return "(\(array))[0]"
+    private func enqueueWebAction(_ action: PendingWebAction) {
+        pendingActions.append(action)
+        openDashboardWindow()
+        runWebHook()
     }
 
-    /// Runs a `window.__nocap…` hook, retrying while the page is still loading. `js` must evaluate to
-    /// `true` once the hook exists and has been called.
-    private func runWebHook(_ js: String, attempt: Int = 0, maxAttempts: Int = 24) {
-        guard attempt < maxAttempts else { return }
-        let delay = attempt == 0 ? 0.0 : 0.35
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, let wv = self.webView else { return }
-            wv.evaluateJavaScript(js) { [weak self] result, _ in
-                if (result as? Bool) != true {
-                    self?.runWebHook(js, attempt: attempt + 1, maxAttempts: maxAttempts)
+    private func runWebHook() {
+        guard let wv = webView, !wv.isLoading, let url = wv.url,
+              WebNavigationDelegate.isLocalNocapURL(url), let action = pendingActions.beginDelivery() else { return }
+        wv.evaluateJavaScript(action.script) { [weak self] result, _ in
+            guard let self = self else { return }
+            if (result as? Bool) == true {
+                self.pendingActions.finishDelivery(handled: true)
+                self.runWebHook()
+            } else {
+                // The document may have finished before the frontend installs its hooks.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self.pendingActions.finishDelivery(handled: false)
+                    self.runWebHook()
                 }
             }
         }
     }
 
     private func openThreadInWindow(_ threadID: String) {
-        openDashboardWindow()
-        guard let literal = Self.jsStringLiteral(threadID) else { return }
-        runWebHook("typeof window.__nocapOpenThread === 'function' ? (window.__nocapOpenThread(\(literal)), true) : false")
+        enqueueWebAction(.openThread(threadID))
     }
 
     private func openPairingInWindow() {
-        openDashboardWindow()
-        runWebHook("typeof window.__nocapOpenPairing === 'function' ? (window.__nocapOpenPairing(), true) : false")
+        enqueueWebAction(.pairing)
     }
 
     private static func extractCodexUUID(_ raw: String) -> String? {
@@ -2512,19 +2689,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }.resume()
     }
 
-    private func openSessionsWithRetry(attempt: Int) {
-        guard attempt < 12 else { return }
-        let delay = attempt == 0 ? 0.25 : 0.35
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, let wv = self.webView else { return }
-            wv.evaluateJavaScript("typeof window.__nocapOpenView === 'function' ? (window.__nocapOpenView('sessions'), true) : false") { result, _ in
-                if (result as? Bool) != true {
-                    self.openSessionsWithRetry(attempt: attempt + 1)
-                }
-            }
-        }
-    }
-
     func applicationDidBecomeActive(_ notification: Notification) {
         syncAccessibilityStatus()
         if Date() < suppressReopenUntil {
@@ -2658,7 +2822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             return
         }
         // `reload()` is a no-op when nothing was ever committed (cold boot, dead content process).
-        if wv.url == nil {
+        if wv.url.map(WebNavigationDelegate.isLocalNocapURL) != true {
             webDelegate.loadDashboard(in: wv)
         } else {
             wv.reload()
@@ -2666,8 +2830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     @objc private func newChatFromMenu() {
-        openDashboardWindow()
-        runWebHook("typeof window.__nocapNewChat === 'function' ? (window.__nocapNewChat(), true) : false")
+        enqueueWebAction(.newChat)
     }
 
     private func setPageZoom(_ zoom: CGFloat) {
@@ -2697,18 +2860,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         openSettingsInWindow(tab: "general", checkUpdate: true)
     }
 
-    private func openSettingsInWindow(tab: String, checkUpdate: Bool, attempt: Int = 0) {
-        openDashboardWindow()
-        let flag = checkUpdate ? "true" : "false"
-        let js = "typeof window.__nocapOpenSettings === 'function' ? (window.__nocapOpenSettings('\(tab)', \(flag)), true) : false"
-        webView?.evaluateJavaScript(js) { [weak self] result, _ in
-            let handled = (result as? Bool) ?? false
-            if !handled && attempt < 10 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    self?.openSettingsInWindow(tab: tab, checkUpdate: checkUpdate, attempt: attempt + 1)
-                }
-            }
-        }
+    private func openSettingsInWindow(tab: String, checkUpdate: Bool) {
+        enqueueWebAction(.settings(tab, checkUpdate: checkUpdate))
     }
 
     private func setupStatusBar() {
@@ -2776,7 +2929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if let win = mainWindow {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            if let wv = webView, wv.url == nil, !wv.isLoading {
+            if let wv = webView, wv.url.map(WebNavigationDelegate.isLocalNocapURL) != true, !wv.isLoading {
                 webDelegate.loadDashboard(in: wv)
             }
             return
@@ -2791,6 +2944,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         config.userContentController.addUserScript(bridgeScript)
         config.userContentController.add(webDelegate, name: "nocapSync")
         config.userContentController.add(webDelegate, name: "nocapGoogleBilling")
+        webDelegate.checkBackend = { [weak self] completion in
+            guard let self = self else { completion(.down); return }
+            self.backendQueue.async {
+                let health = self.probeBackendHealth()
+                DispatchQueue.main.async { completion(health) }
+            }
+        }
+        webDelegate.onDashboardFinished = { [weak self] in self?.runWebHook() }
         webDelegate.onSyncRequested = { [weak self] in
             self?.store.refresh(forceBackend: false)
             self?.store.refreshKeepAwakeSignals()
@@ -2804,7 +2965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self.backendQueue.async {
                 // One 4xx page is not proof the server is broken: go through the hardened probe, which
                 // only restarts a server that keeps failing, instead of killing it (and its turns) outright.
-                self.ensureBackendRunningLocked(forceRestart: false)
+                self.ensureBackendRunningLocked()
                 done()
             }
         }
@@ -2812,7 +2973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             guard let self = self, Date().timeIntervalSince(self.lastUnreachableRecovery) > 10 else { return }
             self.lastUnreachableRecovery = Date()
             self.backendQueue.async {
-                self.ensureBackendRunningLocked(forceRestart: false)
+                self.ensureBackendRunningLocked()
             }
         }
         let wv = WKWebView(frame: .zero, configuration: config)
@@ -2870,16 +3031,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
     }
 
-    private enum BackendHealth {
-        /// Health and the UI both answered correctly.
-        case ready
-        /// Something owns the port but this single probe failed (wrong status, wrong version, slow or no
-        /// answer). One such result is never enough to kill a server: see `confirmBackendStaleLocked`.
-        case stale
-        /// Nothing is listening on the port (connection refused).
-        case down
-    }
-
     private func probeBackendHealth(timeout: TimeInterval = 0.6) -> BackendHealth {
         guard let healthURL = URL(string: "http://127.0.0.1:4747/api/health"),
               let rootURL = URL(string: "http://127.0.0.1:4747/") else {
@@ -2896,7 +3047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let healthTask = URLSession.shared.dataTask(with: req) { data, resp, err in
             lock.lock()
             if let http = resp as? HTTPURLResponse {
-                healthStatus = http.statusCode
+                healthStatus = http.url == healthURL ? http.statusCode : -1
             }
             healthData = data
             if let nsErr = err as NSError?, nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCannotConnectToHost {
@@ -2919,20 +3070,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         guard statusSnapshot == 200 else {
             // Only a refused connection proves nothing is listening. A timeout means a server may be alive
             // but busy; calling that "down" would spawn a second server that cannot bind the port.
+            if statusSnapshot != 0 { return .portConflict }
             return refusedSnapshot ? .down : .stale
         }
 
-        if let data = dataSnapshot,
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let uiOk = obj["ui_ok"] as? Bool, !uiOk {
-                return .stale
-            }
-            if let expected = bundleVersion,
-               let running = obj["version"] as? String,
-               !expected.isEmpty,
-               running != expected {
-                return .stale
-            }
+        guard let data = dataSnapshot, let status = NocapHealth.verified(data) else {
+            return .portConflict
+        }
+        if status.ui_ok == false { return .stale }
+        if let expected = bundleVersion, !expected.isEmpty, status.version != expected {
+            return .stale
         }
 
         // Also verify GET / actually serves the UI HTML (not a 404 from an orphaned .app.bak cwd)
@@ -2943,7 +3090,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let rootTask = URLSession.shared.dataTask(with: rootReq) { data, resp, _ in
             lock.lock()
             if let http = resp as? HTTPURLResponse,
-               http.statusCode == 200,
+               http.url == rootURL, http.statusCode == 200,
                let bytes = data,
                bytes.count > 50 {
                 rootOk = true
@@ -2963,30 +3110,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func stopStaleBackendsLocked() {
-        if let proc = backendProcess, proc.isRunning {
-            proc.terminate()
-        }
-        backendProcess = nil
-
-        let killer = Process()
-        killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killer.arguments = ["-x", "nocap-server"]
-        try? killer.run()
-        killer.waitUntilExit()
-
+        guard let proc = backendProcess, proc.isRunning else { return }
+        proc.terminate()
         for _ in 0..<15 {
-            if probeBackendHealth(timeout: 0.15) == .down {
-                return
-            }
+            if !proc.isRunning { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
-
-        let forceKiller = Process()
-        forceKiller.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        forceKiller.arguments = ["-9", "-x", "nocap-server"]
-        try? forceKiller.run()
-        forceKiller.waitUntilExit()
-        Thread.sleep(forTimeInterval: 0.2)
+        if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            proc.waitUntilExit()
+        }
     }
 
     /// A first probe already failed. Keep probing, with a patient timeout, and report `.stale` only after
@@ -3000,6 +3133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             switch probeBackendHealth(timeout: 2.0) {
             case .ready:
                 return .ready
+            case .portConflict:
+                return .portConflict
             case .down:
                 return .down
             case .stale:
@@ -3012,22 +3147,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     /// Must ONLY be called on `backendQueue` (serializes process spawn/stop cleanly).
-    private func ensureBackendRunningLocked(forceRestart: Bool = false) {
-        if !forceRestart {
-            var health = probeBackendHealth(timeout: 0.5)
-            if health == .stale {
-                health = confirmBackendStaleLocked()
-            }
-            switch health {
-            case .ready:
-                return
-            case .stale:
-                stopStaleBackendsLocked()
-            case .down:
-                break
-            }
-        } else {
+    private func ensureBackendRunningLocked() {
+        var health = probeBackendHealth(timeout: 0.5)
+        if health == .stale {
+            health = confirmBackendStaleLocked()
+        }
+        switch health {
+        case .ready, .portConflict:
+            return
+        case .stale:
+            guard backendProcess?.isRunning == true else { return }
             stopStaleBackendsLocked()
+            guard probeBackendHealth() == .down else { return }
+        case .down:
+            break
         }
 
         guard let resDir = Bundle.main.resourceURL else { return }
@@ -3076,8 +3209,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 }
 
+#if NOCAP_SHELL_TESTS
+// Standalone synthetic fixtures. The regression build never starts NSApplication.
+private func testNativeShell() throws {
+    let valid = #"{"app":"nocap","ok":true,"pid":42}"#
+    precondition(NocapHealth.verified(Data(valid.utf8))?.pid == 42)
+    for invalid in ["<html></html>", "[]", #"{"ok":true}"#,
+                    valid.replacingOccurrences(of: "nocap", with: "other"),
+                    valid.replacingOccurrences(of: "true", with: "1"),
+                    valid.replacingOccurrences(of: "true", with: "false"),
+                    valid.replacingOccurrences(of: "42", with: "true"),
+                    valid.replacingOccurrences(of: "42", with: #""42""#),
+                    valid.replacingOccurrences(of: "42", with: "0")] {
+        precondition(NocapHealth.verified(Data(invalid.utf8)) == nil)
+    }
+
+    let label = "Account alice+test@example.org"
+    precondition(nativeDisplayText(label, maskEmails: true) == "Account a***@example.org")
+    precondition(nativeDisplayText(label, maskEmails: false) == label)
+
+    var activity = PollSequence()
+    var remote = PollSequence()
+    let idle = activity.next()
+    let remoteID = remote.next()
+    let active = activity.next()
+    precondition(idle != activity.current && active == activity.current && remoteID == remote.current)
+
+    var actions = WebActionQueue()
+    actions.append(.openThread("fixture"))
+    actions.append(.newChat)
+    for _ in 0..<30 {
+        guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }
+        precondition(actions.beginDelivery() == nil)
+        actions.finishDelivery(handled: false)
+    }
+    guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }
+    actions.finishDelivery(handled: true)
+    guard case .newChat? = actions.beginDelivery() else { preconditionFailure() }
+    actions.finishDelivery(handled: true)
+    precondition(actions.beginDelivery() == nil)
+
+    let files = FileManager.default
+    let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("export.md")
+    let original = Data("original".utf8)
+    let updated = Data("updated".utf8)
+    let first = ExportDestination(url)
+    try original.write(to: first.tempURL)
+    try first.publish()
+    let cancelled = ExportDestination(url)
+    try updated.write(to: cancelled.tempURL)
+    cancelled.discard()
+    let preserved = try Data(contentsOf: url)
+    precondition(preserved == original && !files.fileExists(atPath: cancelled.tempURL.path))
+    let completed = ExportDestination(url)
+    try updated.write(to: completed.tempURL)
+    try completed.publish()
+    let replaced = try Data(contentsOf: url)
+    precondition(replaced == updated && !files.fileExists(atPath: completed.tempURL.path))
+}
+try testNativeShell()
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
+#endif
