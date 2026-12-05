@@ -367,6 +367,10 @@ fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
             command_id,
             thread_id,
             ..
+        }
+        | WsClientMsg::CloseThread {
+            command_id,
+            thread_id,
         } => Some((command_id.clone(), Some(thread_id.clone()))),
         _ => None,
     }
@@ -381,14 +385,16 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             provider,
             cwd,
             resume_id,
+            continue_from,
             settings,
             initial_prompt,
             ..
         } => m
-            .create_thread(
+            .create_thread_ext(
                 provider,
                 cwd,
                 resume_id,
+                continue_from,
                 settings,
                 initial_prompt,
                 &command_id,
@@ -435,6 +441,10 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             .approval_command(&approval_id, resolution, &command_id)
             .await
             .map(|()| (None, None)),
+        WsClientMsg::CloseThread { thread_id, .. } => m
+            .close_thread(&thread_id)
+            .await
+            .map(|()| (tid.clone(), None)),
         _ => Err("invalid_command".into()),
     };
     match result {
