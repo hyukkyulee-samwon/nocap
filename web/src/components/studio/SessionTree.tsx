@@ -113,6 +113,19 @@ export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessTh
   return rows.sort((a, b) => b.time - a.time);
 }
 
+/**
+ * Conversations per provider for the filter pills: every archived session,
+ * plus each live thread that no session row already stands for.
+ */
+export function countChats(sessions: SessionSummary[], linked: Map<string, HarnessThreadSummary>, threads: HarnessThreadSummary[]) {
+  const counts: Record<'all' | ProviderKind, number> = { all: 0, antigravity: 0, claude: 0, codex: 0 };
+  const paired = new Set(Array.from(linked.values(), thread => thread.thread_id));
+  for (const session of sessions) counts[session.provider]++;
+  for (const thread of threads) if (!paired.has(thread.thread_id)) counts[thread.provider]++;
+  counts.all = counts.antigravity + counts.claude + counts.codex;
+  return counts;
+}
+
 /** How many of a provider's most recent projects start out open. */
 const OPEN_BY_DEFAULT = 3;
 
@@ -195,8 +208,12 @@ function readProjects(raw: string | null): Record<string, boolean> {
 export function useTreeCollapse() {
   const [providers, setProviders] = useStoredState('nocap-sessions-collapsed-providers', readProviders, JSON.stringify);
   const [projects, setProjects] = useStoredState('nocap-sessions-collapsed-projects', readProjects, JSON.stringify);
+  // Projects whose "show more" was used. Held here, above the tree, so the
+  // list stays unfolded while the Recent view takes the tree's place.
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
   return {
-    providers, projects,
+    providers, projects, unfolded,
+    showAll: (id: string) => setUnfolded(prev => prev.has(id) ? prev : new Set(prev).add(id)),
     toggleProvider: (provider: ProviderKind) =>
       setProviders(prev => prev.includes(provider) ? prev.filter(p => p !== provider) : [...prev, provider]),
     setProject: (id: string, collapsed: boolean) => setProjects(prev => ({ ...prev, [id]: collapsed })),
@@ -285,7 +302,6 @@ export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: Ro
   onNewChat: (provider: ProviderKind, cwd?: string | null) => void;
 }) {
   const { ko, privacy, isSelected } = row;
-  const [unfolded, setUnfolded] = useState<Set<string>>(() => new Set());
   return <div className="space-y-1.5">
     {tree.map(node => {
       if (searching && !node.count) return null;
@@ -317,7 +333,7 @@ export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: Ro
             const shown = isProjectOpen(project, collapse, searching);
             const general = !project.name;
             const label = general ? (ko ? '일반' : 'General') : privacy ? 'workspace' : project.name;
-            const all = searching || unfolded.has(project.id) || project.rows.length <= ROWS_SHOWN + 1;
+            const all = searching || collapse.unfolded.has(project.id) || project.rows.length <= ROWS_SHOWN + 1;
             // The open chat stays in view even when it sits below the fold.
             const rows = all ? project.rows : project.rows.filter((r, i) => i < ROWS_SHOWN || isSelected(r));
             const add = ko ? `${label}에서 ${name} 새 대화` : `New ${name} chat in ${label}`;
@@ -339,7 +355,7 @@ export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: Ro
               {shown && <ul className="mb-1 ml-[28px] border-l border-[var(--border)] pl-1">
                 {rows.map(r => <ConversationRow key={r.key} row={r} {...row}/>)}
                 {!all && <li>
-                  <button type="button" onClick={() => setUnfolded(prev => new Set(prev).add(project.id))}
+                  <button type="button" onClick={() => collapse.showAll(project.id)}
                     className="w-full cursor-pointer rounded-lg py-1 pl-[18px] pr-1.5 text-left text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
                     {ko ? `${project.rows.length - rows.length}개 더 보기` : `Show ${project.rows.length - rows.length} more`}
                   </button>
