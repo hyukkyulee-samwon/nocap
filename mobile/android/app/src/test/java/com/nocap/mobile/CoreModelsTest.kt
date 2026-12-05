@@ -10,16 +10,20 @@ import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.DeviceNames
 import com.nocap.mobile.ui.DiffLine
 import com.nocap.mobile.ui.DiffRules
+import com.nocap.mobile.ui.ErrorRules
 import com.nocap.mobile.ui.IdentityMask
 import com.nocap.mobile.ui.Markdown
 import com.nocap.mobile.ui.MdAlign
 import com.nocap.mobile.ui.MdBlock
 import com.nocap.mobile.ui.MdInline
 import com.nocap.mobile.ui.ProseRuns
+import com.nocap.mobile.ui.RateLimitRules
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
 import com.nocap.mobile.ui.StepStyle
 import com.nocap.mobile.ui.ToolCallRules
+import com.nocap.mobile.ui.ToolView
+import com.nocap.mobile.ui.TranscriptRules
 import com.nocap.mobile.ui.contrastRatio
 import com.nocap.mobile.ui.plainText
 import com.nocap.mobile.ui.providerChatSkin
@@ -582,5 +586,197 @@ class CoreModelsTest {
         assertEquals("ui/Theme.kt", ToolCallRules.shortPath("/a/b/ui/Theme.kt"))
         assertEquals("first" to 2, ToolCallRules.firstLine("\n  first  \n\nsecond\nthird\n"))
         assertNull(ToolCallRules.firstLine(" \n "))
+        // Claude nests a finished call under `block`.
+        assertEquals("ui/Theme.kt", ToolCallRules.argument(null,
+            json("""{"type":"assistant","block":{"type":"tool_use","name":"Edit","input":{"file_path":"/a/b/ui/Theme.kt"}}}""")))
+    }
+
+    // ---- Wave 2: transcript, errors, approvals, model names ------------------
+
+    private fun element(text: String) = kotlinx.serialization.json.Json.parseToJsonElement(text)
+
+    private fun chatItem(
+        id: String, role: String, kind: String, text: String = "", title: String? = null, status: String? = null,
+        toolName: String? = null, diff: String? = null, metadata: String? = null,
+    ) = ChatItem(id, role = role, kind = kind, text = text, title = title, status = status, toolName = toolName, diff = diff,
+        metadata = metadata?.let(::element), timestamp = "2026-12-05T00:00:00Z")
+
+    @Test fun bookkeepingItemsNeverReachTheTranscript() {
+        // What the Mac publishes for Claude's init, a Claude turn result and Antigravity's init.
+        assertFalse(TranscriptRules.visible(chatItem("session:x", "system", "artifact", metadata = """{"type":"system","subtype":"init"}""")))
+        assertFalse(TranscriptRules.visible(chatItem("result:t1", "system", "artifact", metadata = """{"type":"result"}""")))
+        assertFalse(TranscriptRules.visible(chatItem("init", "system", "artifact")))
+        // A system item is bookkeeping whatever it carries, and an artifact with nothing to read is an empty card.
+        assertFalse(TranscriptRules.visible(chatItem("s1", "system", "message", text = "internal note")))
+        assertFalse(TranscriptRules.visible(chatItem("a0", "assistant", "artifact", text = "  \n", title = " ", metadata = """{"type":"new_block"}""")))
+
+        assertTrue(TranscriptRules.visible(chatItem("a1", "assistant", "artifact", text = "report.pdf")))
+        assertTrue(TranscriptRules.visible(chatItem("a2", "assistant", "artifact", title = "Screenshot")))
+        assertTrue(TranscriptRules.visible(chatItem("u1", "user", "message", text = "안녕")))
+        assertTrue(TranscriptRules.visible(chatItem("m1", "assistant", "message", text = "hi")))
+        // Only artifacts are judged by their content: a tool call with no output yet is still a step.
+        assertTrue(TranscriptRules.visible(chatItem("t1", "assistant", "tool_call", toolName = "Read")))
+        assertTrue(TranscriptRules.visible(chatItem("e1", "assistant", "error")))
+        assertTrue(TranscriptRules.visible(chatItem("r1", "assistant", "reasoning")))
+    }
+
+    @Test fun everyWireErrorCodeHasASentence() {
+        val expected = mapOf(
+            "antigravity_desktop_only" to R.string.error_antigravity_desktop_only,
+            "approval_scope_required" to R.string.error_approval_scope_required,
+            "remote_cwd_not_allowed" to R.string.error_remote_cwd_not_allowed,
+            "cwd_not_found" to R.string.error_cwd_not_found,
+            "cwd_required" to R.string.error_cwd_required,
+            "invalid_resume_id" to R.string.error_invalid_resume_id,
+            "invalid_settings" to R.string.error_invalid_settings,
+            "command_queue_full" to R.string.error_command_queue_full,
+            "no_active_turn" to R.string.error_no_active_turn,
+            "invalid_message" to R.string.error_invalid_message,
+            "dispatch_cancelled" to R.string.error_dispatch_cancelled,
+            "approval_not_pending" to R.string.error_approval_expired,
+            "cli_missing" to R.string.error_cli_missing,
+            "agy_login_required" to R.string.error_agy_login_required,
+            "repair_required" to R.string.connection_repair_required,
+            "Could not reach pairing endpoint" to R.string.pairing_error_unreachable,
+            "agy exited during startup" to R.string.error_agy_login_required,
+            "transport_closed" to R.string.error_mac_restarting,
+        )
+        for ((code, id) in expected) {
+            assertEquals(code, id, ErrorRules.resId(code))
+            // The Mac appends detail after ": ", and stray whitespace must not unmap a code.
+            assertEquals(code, id, ErrorRules.resId("$code: detail from stderr"))
+            assertEquals(code, id, ErrorRules.resId("  $code\n"))
+            assertNull(code, ErrorRules.unknownCode(code))
+        }
+        // Codes the app already had sentences for keep them.
+        for (code in listOf("thread_not_found", "turn_active", "turn_mismatch", "thread_initializing", "thread_already_open",
+            "session_unavailable", "resume_id_mismatch", "unsupported_provider", "settings_provider_mismatch", "steer_unsupported",
+            "interrupt_unsupported", "approval_expired", "invalid_answers", "missing_answers", "permission_denied", "forbidden",
+            "unrequested_permissions", "rpc_timeout", "shutdown", "restart_required", "command_id_conflict", "invalid_command",
+            "invalid_approval_decision", "control_error")) assertNotNull(code, ErrorRules.resId(code))
+        assertEquals(R.string.error_mac_restarting, ErrorRules.resId("transport_closed: Broken pipe (os error 32)"))
+    }
+
+    @Test fun unknownWireCodesAreNamedInAGenericSentenceAndProsePassesThrough() {
+        assertNull(ErrorRules.resId("brand_new_code"))
+        assertEquals("brand_new_code", ErrorRules.unknownCode("brand_new_code"))
+        assertEquals("e42", ErrorRules.unknownCode(" e42 "))
+        assertEquals("brand_new_code", ErrorRules.unknownCode("brand_new_code: something broke"))
+        // Sentences, in either language, are shown as they are.
+        for (prose in listOf("Mac에서 요청을 처리하지 못했습니다.", "The Mac did not answer.", "error: disk full", "Not_A_Code", "")) {
+            assertNull(prose, ErrorRules.resId(prose))
+            assertNull(prose, ErrorRules.unknownCode(prose))
+        }
+    }
+
+    @Test fun approvalInputBecomesACommandOrADiff() {
+        assertEquals(ToolView(command = "cargo test --release", note = "Run the tests"),
+            ToolCallRules.approvalView("Bash", element("""{"command":"cargo test --release","description":"Run the tests","timeout":60000}""")))
+        assertEquals(ToolView(command = "bash -lc ls"), ToolCallRules.approvalView("shell", element("""{"command":["bash","-lc","ls"]}""")))
+
+        val edit = ToolCallRules.approvalView("Edit",
+            element("""{"file_path":"/repo/src/Main.kt","old_string":"val a = 1\nval b = 2\n","new_string":"val a = 10\nval b = 2\nval c = 3\n"}"""))!!
+        assertNull(edit.command)
+        assertEquals(listOf("--- /repo/src/Main.kt", "+++ /repo/src/Main.kt", "@@ -1,2 +1,3 @@", "-val a = 1", "-val b = 2",
+            "+val a = 10", "+val b = 2", "+val c = 3"), edit.diff!!.split('\n'))
+        val summary = DiffRules.summarize(edit.diff!!)
+        assertEquals(listOf("/repo/src/Main.kt"), summary.files)
+        assertEquals(3 to 2, summary.added to summary.removed)
+
+        val write = ToolCallRules.approvalView("Write", element("""{"file_path":"/repo/NOTES.md","content":"# 메모\n\n첫 줄\n"}"""))!!
+        assertEquals(listOf("--- /repo/NOTES.md", "+++ /repo/NOTES.md", "@@ -0,0 +1,3 @@", "+# 메모", "+", "+첫 줄"), write.diff!!.split('\n'))
+        assertEquals(3 to 0, DiffRules.summarize(write.diff!!).let { it.added to it.removed })
+
+        val multi = ToolCallRules.approvalView("MultiEdit",
+            element("""{"file_path":"a.sql","edits":[{"old_string":"-- old note","new_string":"++ new note"},{"old_string":"x","new_string":""}]}"""))!!
+        assertEquals(listOf("--- a.sql", "+++ a.sql", "@@ -1,1 +1,1 @@", "--- old note", "+++ new note", "@@ -1,1 +1,0 @@", "-x"), multi.diff!!.split('\n'))
+        // Changed lines that look like file headers are still counted as changes of the one file.
+        val multiSummary = DiffRules.summarize(multi.diff!!)
+        assertEquals(listOf("a.sql"), multiSummary.files)
+        assertEquals(1 to 2, multiSummary.added to multiSummary.removed)
+
+        // Anything else keeps its raw input: another tool, an edit with no path, an edit that changes nothing.
+        assertNull(ToolCallRules.approvalView("Read", element("""{"file_path":"/repo/a.kt"}""")))
+        assertNull(ToolCallRules.approvalView("WebFetch", element("""{"command":"not a shell"}""")))
+        assertNull(ToolCallRules.approvalView("Edit", element("""{"old_string":"a","new_string":"b"}""")))
+        assertNull(ToolCallRules.approvalView("Edit", element("""{"file_path":"a.kt"}""")))
+        assertNull(ToolCallRules.approvalView("Bash", element("""{"command":"  "}""")))
+        assertNull(ToolCallRules.approvalView("Bash", element("null")))
+        assertNull(ToolCallRules.approvalView(null, null))
+    }
+
+    @Test fun claudeEditResultsBecomeUnifiedDiffs() {
+        val result = """{"tool_use_result":{"filePath":"/repo/src/Main.kt","structuredPatch":[
+            {"oldStart":3,"oldLines":2,"newStart":3,"newLines":3,"lines":[" fun main() {","-  old()","+  new()","+  more()"]},
+            {"oldStart":20,"oldLines":1,"newStart":21,"newLines":0,"lines":["-gone"]}]}}"""
+        val patch = ToolCallRules.claudePatch(element(result))!!
+        assertEquals(listOf("--- /repo/src/Main.kt", "+++ /repo/src/Main.kt", "@@ -3,2 +3,3 @@", " fun main() {", "-  old()", "+  new()",
+            "+  more()", "@@ -20,1 +21,0 @@", "-gone"), patch.split('\n'))
+        assertEquals(2 to 2, DiffRules.summarize(patch).let { it.added to it.removed })
+
+        assertNull(ToolCallRules.claudePatch(null))
+        assertNull(ToolCallRules.claudePatch(element("""{"tool_use_result":null}""")))
+        assertNull(ToolCallRules.claudePatch(element("""{"tool_use_result":{"filePath":"a.kt"}}""")))
+        assertNull(ToolCallRules.claudePatch(element("""{"tool_use_result":{"filePath":"a.kt","structuredPatch":[]}}""")))
+        assertNull(ToolCallRules.claudePatch(element("""{"tool_use_result":{"structuredPatch":[{"lines":["+x"]}]}}""")))
+
+        // A finished edit shows what it changed; one with no hunks yet, or a new file, shows what it was asked to write.
+        assertEquals(patch, ToolCallRules.itemDiff(chatItem("t1", "assistant", "tool_call", toolName = "Edit", status = "completed", metadata = result)))
+        val asked = """{"block":{"type":"tool_use","name":"Write","input":{"file_path":"new.txt","content":"hello"}}}"""
+        assertEquals("--- new.txt\n+++ new.txt\n@@ -0,0 +1,1 @@\n+hello",
+            ToolCallRules.itemDiff(chatItem("t2", "assistant", "tool_call", toolName = "Write", status = "completed", metadata = asked)))
+        // A refused or failed edit changed nothing, and other tools are not changes.
+        assertNull(ToolCallRules.itemDiff(chatItem("t3", "assistant", "tool_call", toolName = "Write", status = "failed", metadata = asked)))
+        assertNull(ToolCallRules.itemDiff(chatItem("t4", "assistant", "tool_call", toolName = "Read", metadata = """{"input":{"file_path":"a.kt"}}""")))
+        assertEquals("+a", ToolCallRules.itemDiff(chatItem("d1", "assistant", "file_change", text = "ignored", diff = "+a")))
+        assertNull(ToolCallRules.itemDiff(chatItem("d2", "assistant", "diff", text = " ")))
+        assertNull(ToolCallRules.itemDiff(chatItem("m1", "assistant", "message", text = "+a")))
+    }
+
+    @Test fun claudeModelNamesArePrettifiedAndListedOnce() {
+        // The Mac advertises Claude models with the id as the display name.
+        assertEquals("Opus", SettingsRules.modelName("opus", mapOf("opus" to "opus")))
+        assertEquals("Fable", SettingsRules.modelName("fable", mapOf("fable" to "fable")))
+        assertEquals("Fable 5.2", SettingsRules.modelName("claude-fable-5-2", mapOf("claude-fable-5-2" to "claude-fable-5-2")))
+        assertEquals("Opus 5.5", SettingsRules.modelName("claude-opus-5-5", emptyMap()))
+        // A real display name still wins, and a running model the table has not met is still readable.
+        assertEquals("Opus (latest)", SettingsRules.modelName("opus", mapOf("opus" to "Opus (latest)")))
+        assertEquals("Sonnet 6.0", SettingsRules.modelName("claude-sonnet-6-0", emptyMap()))
+        assertEquals("Opus 5.5 (1M)", SettingsRules.modelName("claude-opus-5-5[1m]", emptyMap()))
+        assertEquals("Haiku 5.5", SettingsRules.modelName("claude-haiku-5-5-20261001", emptyMap()))
+        assertEquals("gpt-5.2-codex", SettingsRules.modelName("gpt-5.2-codex", emptyMap()))
+
+        // What the Mac sends plus the app's own aliases: one row per model.
+        val advertised = listOf("fable", "opus", "sonnet", "claude-fable-5-2", "claude-opus-5-5", "fable", "opus", "sonnet")
+        assertEquals(listOf("fable", "opus", "sonnet"), SettingsRules.dedupeModels(advertised))
+        // The selected value always keeps its row, so the sheet can check it.
+        assertEquals(listOf("opus", "sonnet", "claude-fable-5-2"), SettingsRules.dedupeModels(advertised, "claude-fable-5-2"))
+        assertEquals(listOf("fable", "opus", "sonnet"), SettingsRules.dedupeModels(advertised, "opus"))
+        // No alias to fold into, several versions of one family, and other providers' ids are left alone.
+        assertEquals(listOf("claude-opus-5-5", "sonnet"), SettingsRules.dedupeModels(listOf("claude-opus-5-5", "sonnet")))
+        assertEquals(listOf("opus", "claude-opus-5-5", "claude-opus-4-8"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5", "claude-opus-4-8")))
+        assertEquals(listOf("gpt-5", "gpt-5-codex"), SettingsRules.dedupeModels(listOf("gpt-5", "gpt-5-codex", "gpt-5")))
+    }
+
+    @Test fun rateLimitAndUnavailableReasonsResolveToStrings() {
+        assertEquals(R.string.rate_limit_allowed, RateLimitRules.statusResId("allowed"))
+        assertEquals(R.string.rate_limit_warning, RateLimitRules.statusResId("allowed_warning"))
+        assertEquals(R.string.rate_limit_rejected, RateLimitRules.statusResId("rejected"))
+        assertNull(RateLimitRules.statusResId("some_new_state"))
+        assertEquals("5h", RateLimitRules.windowLabel("five_hour"))
+        assertEquals("7d", RateLimitRules.windowLabel("seven_day"))
+        assertEquals("7d Opus", RateLimitRules.windowLabel("seven_day_opus"))
+        assertEquals("Overage", RateLimitRules.windowLabel("overage"))
+        assertEquals(R.string.unavailable_hint_cli_missing, SettingsRules.unavailableHintResId("cli_missing"))
+        for (reason in listOf(null, "", "version_probe_failed", "anything else"))
+            assertEquals(reason.toString(), R.string.unavailable_hint_default, SettingsRules.unavailableHintResId(reason))
+    }
+
+    @Test fun longDiffsFoldPastFortyLines() {
+        assertEquals(40, DiffRules.FOLD_LINES)
+        assertEquals(0, DiffRules.hidden(0))
+        assertEquals(0, DiffRules.hidden(40))
+        assertEquals(1, DiffRules.hidden(41))
+        assertEquals(460, DiffRules.hidden(500))
     }
 }

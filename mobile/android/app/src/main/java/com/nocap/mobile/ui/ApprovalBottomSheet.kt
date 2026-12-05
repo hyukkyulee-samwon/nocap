@@ -25,6 +25,7 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 
 private val standardDecisions = listOf("accept", "accept_session", "decline", "cancel")
 private val PrettyInput = Json { prettyPrint = true }
@@ -76,22 +77,25 @@ internal fun ApprovalBottomSheet(
                     }
                 }
             }
+            // Claude sends only a tool name and its JSON input. The command or edit inside is what is being approved.
+            val derived = remember(request.toolName, request.toolInput) { ToolCallRules.approvalView(request.toolName, request.toolInput) }
             Text(request.title, style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
-            request.description?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            (request.description ?: derived?.note)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             request.cwd?.let {
                 Text(stringResource(R.string.workspace), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 CodeBlock(it)
             }
-            request.command?.let { Terminal(it, null, "", skin) }
-            request.diff?.let { diff ->
+            (request.command ?: derived?.command)?.let { Terminal(it, null, "", skin) }
+            (request.diff ?: derived?.diff)?.let { diff ->
                 Surface(shape = skin?.cardShape ?: MaterialTheme.shapes.medium, color = skin?.card ?: MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, skin?.cardBorder ?: MaterialTheme.colorScheme.outlineVariant)) {
                     Box(Modifier.padding(12.dp)) { DiffView(diff) }
                 }
             }
-            request.toolName?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
-            request.toolInput?.let { input ->
+            request.toolName?.takeIf { it != request.title }?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+            // Raw input is the fallback: questions are asked below, and a derived view already says what the input does.
+            request.toolInput?.takeIf { request.questions.isEmpty() && derived == null && it !is JsonNull }?.let { input ->
                 FencedCode("json", remember(input) { PrettyInput.encodeToString(JsonElement.serializer(), input) }, skin)
             }
 

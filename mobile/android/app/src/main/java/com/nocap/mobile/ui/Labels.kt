@@ -85,34 +85,21 @@ internal fun connectionLabel(connection: ConnectionStatus): String = when (conne
         (connection.attempt ?: 1u).toInt(), ceil((connection.retryInMs ?: 0uL).toDouble() / 1000).toInt())
     "auth_revoked" -> stringResource(R.string.connection_revoked)
     "update_required" -> stringResource(R.string.connection_update_required)
+    "repair_required" -> stringResource(R.string.connection_repair_required)
     "error" -> stringResource(R.string.connection_error)
     "disconnected" -> stringResource(R.string.connection_disconnected)
     else -> SettingsRules.prettify(connection.status)
 }
 
-/** Turns a wire error code from the Mac into a sentence. Text that is already a sentence passes through. */
+/**
+ * Turns a wire error code from the Mac into a sentence. A code this build has
+ * no sentence for is named in a generic one, never shown as a bare slug. Text
+ * that is already a sentence passes through.
+ */
 @Composable
 internal fun errorText(raw: String): String {
-    val id = when (raw.trim()) {
-        "thread_not_found" -> R.string.error_thread_not_found
-        "turn_active" -> R.string.error_turn_active
-        "turn_mismatch" -> R.string.error_turn_mismatch
-        "thread_initializing" -> R.string.error_thread_initializing
-        "thread_already_open" -> R.string.error_thread_already_open
-        "session_unavailable", "resume_id_mismatch" -> R.string.error_session_unavailable
-        "unsupported_provider", "settings_provider_mismatch" -> R.string.error_unsupported_provider
-        "steer_unsupported" -> R.string.error_steer_unsupported
-        "interrupt_unsupported" -> R.string.error_interrupt_unsupported
-        "approval_expired" -> R.string.error_approval_expired
-        "invalid_answers", "missing_answers" -> R.string.error_invalid_answers
-        "permission_denied", "forbidden", "unrequested_permissions" -> R.string.error_forbidden
-        "rpc_timeout" -> R.string.error_timeout
-        "transport_closed", "shutdown", "restart_required" -> R.string.error_mac_restarting
-        "command_id_conflict", "invalid_command", "invalid_approval_decision" -> R.string.error_invalid_command
-        "Could not reach pairing endpoint" -> R.string.pairing_error_unreachable
-        else -> null
-    }
-    return if (id != null) stringResource(id) else raw
+    ErrorRules.resId(raw)?.let { return stringResource(it) }
+    return ErrorRules.unknownCode(raw)?.let { stringResource(R.string.error_generic_code, it) } ?: raw
 }
 
 @StringRes

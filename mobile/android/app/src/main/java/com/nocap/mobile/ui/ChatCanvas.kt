@@ -47,46 +47,16 @@ import com.nocap.mobile.core.*
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 
 private val PrettyJson = Json { prettyPrint = true }
 
 // Titles every harness gives a reasoning item. Only a real summary is worth showing beside the label.
 private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
 
-/** Pure rules for the one-line form of a tool call, kept apart so they can be unit tested. */
-internal object ToolCallRules {
-    // In the order a reader wants them: what was run, then which file, then what was searched for.
-    private val argumentKeys = listOf("command", "file_path", "notebook_path", "pattern", "query", "url", "description", "path", "prompt", "skill")
-    private val inputKeys = listOf("input", "arguments", "args")
-
-    /** The one argument worth showing inline, such as the path in `Read(src/main.rs)`. */
-    fun argument(command: String?, metadata: JsonElement?): String? {
-        command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { return it.trim() }
-        val root = metadata as? JsonObject ?: return null
-        val input = inputKeys.firstNotNullOfOrNull { root[it] as? JsonObject } ?: return null
-        for (key in argumentKeys) {
-            val value = (input[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
-            val line = value.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: continue
-            return if (key.endsWith("path")) shortPath(line) else line
-        }
-        return null
-    }
-
-    /** The file name and its folder: enough to recognise a path without filling the row. */
-    fun shortPath(path: String): String = path.trimEnd('/').split('/').takeLast(2).joinToString("/").ifEmpty { path }
-
-    /** The first non-blank line of [output] and how many non-blank lines follow it, or null when there is nothing to show. */
-    fun firstLine(output: String): Pair<String, Int>? {
-        val lines = output.lineSequence().filter { it.isNotBlank() }.toList()
-        return lines.firstOrNull()?.let { it.trim() to lines.size - 1 }
-    }
-}
-
 @Composable
 internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier) {
-    val rows = snapshot?.items.orEmpty()
+    // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
+    val rows = snapshot?.items.orEmpty().filter(TranscriptRules::visible)
     if (rows.isEmpty()) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
@@ -113,7 +83,18 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
             if (scrolling) following = nearEnd
         }
     }
-    LaunchedEffect(rows.size, rows.last(), following) {
+    // What the reader just sent belongs on screen, wherever they had scrolled to.
+    val lastSent = rows.lastOrNull { it.isFromUser }?.id
+    var seenSent by rememberSaveable { mutableStateOf(lastSent) }
+    LaunchedEffect(lastSent) {
+        if (lastSent != seenSent) {
+            seenSent = lastSent
+            if (lastSent != null) following = true
+        }
+    }
+    // A key of the follow below, so a viewport shrunk by the keyboard scrolls back to the newest lines.
+    val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
+    LaunchedEffect(rows.size, rows.last(), following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
@@ -371,8 +352,14 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
 
 @Composable
 private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
-    var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val name = item.title ?: item.toolName ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
+    // Claude reports an edit as a tool call. It reads as the change it made, like any other provider's diff.
+    val patch = remember(item.kind, item.toolName, item.status, item.metadata) { ToolCallRules.itemDiff(item) }
+    if (patch != null) {
+        ChangeBlock(patch, name, item.status, skin, treeVerb = if (item.toolName == "Write") "Write" else "Update")
+        return
+    }
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val argument = remember(item.command, item.metadata) { ToolCallRules.argument(item.command, item.metadata) }
     val expanded = open.takeIf { item.hasStepBody }
     val body: @Composable ColumnScope.() -> Unit = { StepBody(item, name) }
@@ -414,8 +401,13 @@ private fun CommandStep(item: ChatItem, skin: ProviderChatSkin) {
 
 @Composable
 private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
-    val diff = item.diff ?: item.text
-    val title = item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff)
+    ChangeBlock(item.diff ?: item.text, item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff),
+        item.status, skin)
+}
+
+/** A change in the active skin's form. [treeVerb] is Claude Code's word for it: "Update" for an edit, "Write" for a new file. */
+@Composable
+private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, treeVerb: String = "Update") {
     when (skin.stepStyle) {
         StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = "Edited") }
         StepStyle.Tree -> {
@@ -426,7 +418,7 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
                 else -> stringResource(R.string.diff_files, summary.files.size)
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TreeStep(skin, "Update", file, item.status ?: "completed", "+${summary.added} −${summary.removed}", null, {}) {}
+                TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}) {}
                 Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffText(diff, summary) } }
             }
         }
@@ -488,10 +480,13 @@ internal fun Terminal(command: String, cwd: String?, output: String, skin: Provi
         contentColor = skin?.codeInk ?: Color(0xFFF4F4F5), border = BorderStroke(1.dp, skin?.codeBorder ?: Color(0xFF3F3F46))) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             cwd?.let { Text(it, color = muted, style = MaterialTheme.typography.labelSmall) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // A one-line command centres on the copy button; a longer one keeps the button at its first line.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = if ('\n' in command.trim()) Alignment.Top else Alignment.CenterVertically) {
                 if (skin?.stepStyle == StepStyle.Inline) Text("Ran", color = muted, fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 CodeBlock(command, Modifier.weight(1f))
+                CopyButton(command, color = muted, compact = true)
             }
             if (output.isNotEmpty()) {
                 HorizontalDivider(color = rule)
@@ -524,6 +519,7 @@ internal fun DiffView(diff: String, title: String? = null, verb: String? = null)
             Text(name, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             DiffCount(summary)
+            CopyButton(diff, compact = true)
         }
         DiffText(diff, summary)
     }
@@ -546,9 +542,15 @@ internal fun DiffText(diff: String, summary: DiffSummary = remember(diff) { Diff
     val meta = MaterialTheme.colorScheme.secondary
     val plusWash = Provider.Codex.brand.copy(alpha = .12f)
     val minusWash = minus.copy(alpha = .12f)
-    val rendered = remember(diff, plus, minus, meta) {
+    val lines = remember(diff) { diff.split('\n') }
+    // A trailing newline is not a line to fold away.
+    val hidden = remember(diff) { DiffRules.hidden(diff.trimEnd('\n').count { it == '\n' } + 1) }
+    var all by rememberSaveable { mutableStateOf(false) }
+    val shown = if (all || hidden == 0) lines.size else DiffRules.FOLD_LINES
+    val rendered = remember(diff, shown, plus, minus, meta) {
         buildAnnotatedString {
-            diff.split('\n').forEachIndexed { index, line ->
+            for (index in 0 until shown) {
+                val line = lines[index]
                 if (index > 0) append('\n')
                 when (summary.kinds.getOrNull(index)) {
                     // File headers and hunk markers are structure, not changes.
@@ -561,21 +563,30 @@ internal fun DiffText(diff: String, summary: DiffSummary = remember(diff) { Diff
         }
     }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    SelectionContainer {
-        // fillMaxWidth before the scroll gives the text a minimum width, so the
-        // line tints reach the edge even when every line is short.
-        Text(rendered, Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).drawBehind {
-            val result = layout ?: return@drawBehind
-            for (line in 0 until minOf(result.lineCount, summary.kinds.size)) {
-                val wash = when (summary.kinds[line]) {
-                    DiffLine.Added -> plusWash
-                    DiffLine.Removed -> minusWash
-                    else -> continue
+    Column {
+        SelectionContainer {
+            // fillMaxWidth before the scroll gives the text a minimum width, so the
+            // line tints reach the edge even when every line is short.
+            Text(rendered, Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).drawBehind {
+                val result = layout ?: return@drawBehind
+                for (line in 0 until minOf(result.lineCount, summary.kinds.size)) {
+                    val wash = when (summary.kinds[line]) {
+                        DiffLine.Added -> plusWash
+                        DiffLine.Removed -> minusWash
+                        else -> continue
+                    }
+                    val top = result.getLineTop(line)
+                    drawRect(wash, Offset(0f, top), Size(size.width, result.getLineBottom(line) - top))
                 }
-                val top = result.getLineTop(line)
-                drawRect(wash, Offset(0f, top), Size(size.width, result.getLineBottom(line) - top))
-            }
-        }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = false,
-            onTextLayout = { layout = it })
+            }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = false,
+                onTextLayout = { layout = it })
+        }
+        if (hidden > 0) TextButton(onClick = { all = !all }, modifier = Modifier.heightIn(min = 32.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+            Text(if (all) stringResource(R.string.diff_fold_less) else stringResource(R.string.diff_fold_more, hidden),
+                style = MaterialTheme.typography.labelMedium)
+            Icon(if (all) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp))
+        }
     }
 }
