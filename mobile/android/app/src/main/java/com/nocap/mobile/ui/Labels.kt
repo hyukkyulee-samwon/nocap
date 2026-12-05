@@ -53,13 +53,14 @@ internal fun dangerNote(value: String): String = stringResource(
     }
 )
 
-internal fun isRunningStatus(status: String?) = status in setOf("in_progress", "inProgress", "running")
+private val runningStatuses = setOf("in_progress", "inprogress", "running", "active")
+internal fun isRunningStatus(status: String?) = status?.lowercase() in runningStatuses
 
 /** A word for an item status, or null when there is nothing worth showing. */
 @Composable
-internal fun statusLabel(status: String?): String? = when (status) {
+internal fun statusLabel(status: String?): String? = when (status?.lowercase()) {
     null, "" -> null
-    "in_progress", "inProgress", "running" -> stringResource(R.string.status_running)
+    in runningStatuses -> stringResource(R.string.status_running)
     "completed", "done", "success" -> stringResource(R.string.status_done)
     "failed", "error" -> stringResource(R.string.status_failed)
     "declined", "denied", "rejected" -> stringResource(R.string.status_declined)
@@ -69,8 +70,8 @@ internal fun statusLabel(status: String?): String? = when (status) {
 }
 
 @Composable
-internal fun threadStatusLabel(status: String): String? = when (status) {
-    "running" -> stringResource(R.string.thread_running)
+internal fun threadStatusLabel(status: String): String? = when (status.lowercase()) {
+    in runningStatuses -> stringResource(R.string.thread_running)
     "needs_approval" -> stringResource(R.string.needs_approval)
     "stopping" -> stringResource(R.string.thread_stopping)
     "error" -> stringResource(R.string.thread_error)

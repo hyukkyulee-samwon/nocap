@@ -60,7 +60,9 @@ private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
 internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
-    if (rows.isEmpty()) {
+    val activeTurnId = snapshot?.thread?.activeTurnId
+    val focus = remember(snapshot?.items, activeTurnId) { TranscriptRules.activeFocus(snapshot?.items.orEmpty(), activeTurnId) }
+    if (rows.isEmpty() && focus == null) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -99,7 +101,7 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
     }
     // A key of the follow below, so a viewport shrunk by the keyboard scrolls back to the newest lines.
     val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
-    LaunchedEffect(rows.size, rows.last(), following, viewport) {
+    LaunchedEffect(rows.size, rows.lastOrNull(), focus, following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
@@ -124,7 +126,14 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
                         Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin) }
                     }
                 }
-                item(key = 0) { Spacer(Modifier.height(1.dp)) }
+                item(key = 0) {
+                    if (focus == null) Spacer(Modifier.height(1.dp))
+                    else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PulseDot(skin.pulse, active = true)
+                        Text(focus, color = skin.inkMuted, style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
         // Floats over the transcript so it never shifts the composer.
@@ -166,7 +175,7 @@ private fun ChatRow(steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: B
 private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, onToggle: () -> Unit) {
     val counts = remember(steps) { ToolCallRules.countSteps(steps) }
     val active = steps.lastOrNull { isRunningStatus(it.status) }
-    val finished = steps.all { it.status in completedStatuses }
+    val finished = steps.all { it.status?.lowercase() in completedStatuses }
     val parts = listOfNotNull(
         pluralStringResource(if (finished) R.plurals.chat_steps_done else R.plurals.chat_steps, steps.size, steps.size),
         // Antigravity sums a finished run up by its tool calls.
@@ -180,7 +189,7 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
         shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PulseDot(if (steps.any { it.status in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse, active != null)
+            PulseDot(if (steps.any { it.status?.lowercase() in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse, active != null)
             Column(Modifier.weight(1f)) {
                 Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelLarge)
                 if (active != null) Text(active.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(active)
@@ -281,7 +290,7 @@ private fun StepStatus(status: String?, skin: ProviderChatSkin, spinner: Boolean
         if (spinner) CircularProgressIndicator(Modifier.padding(horizontal = 2.dp).size(12.dp), strokeWidth = 1.5.dp, color = skin.inkMuted)
     } else statusLabel(status)?.let {
         Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 1,
-            color = if (status in failedStatuses) MaterialTheme.colorScheme.error else skin.inkMuted)
+            color = if (status?.lowercase() in failedStatuses) MaterialTheme.colorScheme.error else skin.inkMuted)
     }
 }
 
@@ -309,7 +318,7 @@ private fun StepCard(
         Column {
             Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PulseDot(when (status) {
+                PulseDot(when (status?.lowercase()) {
                     in failedStatuses -> MaterialTheme.colorScheme.error
                     else -> skin.pulse
                 }, active = isRunningStatus(status))
@@ -337,10 +346,10 @@ private fun TreeStep(
     skin: ProviderChatSkin, tool: String, argument: String?, status: String?, result: String?, expanded: Boolean?,
     onToggle: () -> Unit, body: @Composable ColumnScope.() -> Unit,
 ) {
-    val failed = status in failedStatuses
+    val failed = status?.lowercase() in failedStatuses
     val dot = when {
         failed -> MaterialTheme.colorScheme.error
-        status in setOf("completed", "done", "success") -> skin.success
+        status?.lowercase() in completedStatuses -> skin.success
         else -> skin.accent
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -522,7 +531,7 @@ private fun RawDetails(metadata: JsonElement) {
 
 @Composable
 private fun PlanRow(number: Int, step: PlanStep, skin: ProviderChatSkin) {
-    val done = step.status == "completed"
+    val done = step.status.lowercase() in completedStatuses
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         // Marker and number sit in fixed-width slots so every step text starts on the same column.
         Box(Modifier.padding(top = 2.dp).size(18.dp), contentAlignment = Alignment.Center) {

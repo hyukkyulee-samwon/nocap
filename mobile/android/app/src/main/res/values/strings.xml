@@ -223,6 +223,7 @@
     <string name="continue_in_cli">Continue in CLI (with context)</string>
     <string name="opening_chat">Opening…</string>
     <string name="read_only_hint">Read-only — turn on chat permission on your Mac</string>
+    <string name="plan_feedback_hint">What should Claude change in the plan? (optional)</string>
     <string name="plan_only_badge">Plan only</string>
     <string name="error_antigravity_desktop_only">This chat belongs to the Antigravity desktop app. Start a CLI continuation to keep going from your phone.</string>
     <string name="error_approval_scope_required">Turn on approval permission for this phone on your Mac to use that mode.</string>

@@ -49,6 +49,16 @@ internal class ApprovalChoices(
 internal fun UserInputQuestion.wireAnswers(chosen: List<String>): List<String> =
     if (options.isEmpty()) chosen.map { it.trim() }.filter(String::isNotEmpty) else chosen
 
+private val ApprovalRequest.isExitPlan get() = provider == Provider.Claude && toolName == "ExitPlanMode"
+
+internal fun ApprovalRequest.wireAnswers(
+    decision: String, answers: Map<String, List<String>>, feedback: String,
+): Map<String, List<String>>? = when {
+    isExitPlan && decision == "decline" && feedback.isNotBlank() -> mapOf("feedback" to listOf(feedback.trim()))
+    decision in setOf("cancel", "decline") || questions.isEmpty() -> null
+    else -> questions.associate { it.id to it.wireAnswers(answers[it.id].orEmpty()) }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ApprovalBottomSheet(
@@ -86,14 +96,13 @@ internal fun ApprovalBottomSheet(
             if (submitted != null && ack == null) Text(stringResource(R.string.waiting_for_mac), color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (request == null) return@Column
             val answers = remember(request.approvalId, request.revision) { mutableStateMapOf<String, List<String>>() }
+            var feedback by key(request.approvalId, request.revision) { rememberSaveable { mutableStateOf("") } }
             val offered = request.options.map { it.id }.ifEmpty { standardDecisions }
             val editable = enabled && allowApprovals
             val answered = request.questions.all { it.wireAnswers(answers[it.id].orEmpty()).isNotEmpty() }
             fun resolve(decision: String) {
-                val values = if (decision in setOf("cancel", "decline") || request.questions.isEmpty()) null
-                    else request.questions.associate { it.id to it.wireAnswers(answers[it.id].orEmpty()) }
                 selected = request.approvalId
-                onResolve(request, decision, values)
+                onResolve(request, decision, request.wireAnswers(decision, answers, feedback))
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // The asking provider's mark, so a request is never answered for the wrong agent.
@@ -171,6 +180,10 @@ internal fun ApprovalBottomSheet(
                     }
                 }
             } else {
+                if (request.isExitPlan && "decline" in offered) {
+                    OutlinedTextField(feedback, { feedback = it }, Modifier.fillMaxWidth(), enabled = editable, maxLines = 4,
+                        placeholder = { Text(stringResource(R.string.plan_feedback_hint)) })
+                }
                 // Emphasis and colour come from the decision id alone. The Mac's style hint is
                 // ignored so a mislabelled option can never make the risky choice look safe.
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
