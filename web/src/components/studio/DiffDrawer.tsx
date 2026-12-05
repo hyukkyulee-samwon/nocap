@@ -1,79 +1,149 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, MessageSquarePlus, Plus, X } from 'lucide-react';
 
-const header = /^(diff |index |@@|\+\+\+ |--- )/;
-
-export function diffStat(diff: string) {
-  let added = 0;
-  let removed = 0;
-  let lines = 0;
-  if (diff.trim()) {
-    for (const line of diff.trimEnd().split('\n')) {
-      lines++;
-      if (header.test(line)) continue;
-      if (line.startsWith('+')) added++;
-      else if (line.startsWith('-')) removed++;
-    }
-  }
-  return { added, removed, lines };
-}
-
-export type DiffLineComment = { file: string; line: string; comment: string };
+export type DiffLineComment = {
+  file: string; line: string; comment: string; lineNumber: number;
+  oldLineNumber?: number; newLineNumber?: number;
+};
 
 export interface DiffFile {
   /** Path after the change, or before it for a deletion. Empty when the diff names no file. */
   file: string;
   added: number;
   removed: number;
-  /** This file's slice of the diff, headers included. */
   diff: string;
 }
 
-const stripPrefix = (path: string) => path.replace(/^[ab]\//, '').replace(/\t.*$/, '').trim();
+type DiffRow = {
+  line: string; kind: 'header' | 'meta' | 'add' | 'remove' | 'context';
+  oldLineNumber?: number; newLineNumber?: number;
+};
+type ParsedFile = Omit<DiffFile, 'diff'> & { rows: DiffRow[] };
 
-// The path a header line names, if it names one.
-function headerPath(line: string) {
-  if (line.startsWith('+++ ') || line.startsWith('--- ')) {
-    const path = line.slice(4).trim();
-    return path === '/dev/null' ? undefined : stripPrefix(path);
-  }
-  const git = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-  return git ? git[2] : undefined;
+const gitEscapes: Record<string, string> = {
+  a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+};
+const utf8 = new TextDecoder();
+
+function decodePath(raw: string) {
+  const path = raw.split('\t', 1)[0];
+  if (!path.startsWith('"') || !path.endsWith('"')) return path;
+  return path.slice(1, -1).replace(/(?:\\[0-3][0-7]{2})+|\\(["\\abtnvfr])/g, (escaped, char?: string) =>
+    char ? gitEscapes[char] : utf8.decode(Uint8Array.from(escaped.split('\\').slice(1), octal => parseInt(octal, 8))));
 }
 
-// Splits a unified diff into one section per file. A section opens at
-// `diff --git`, or at a `---`/`+++` pair when the diff carries no git headers.
-export function parseDiffFiles(diff: string): DiffFile[] {
+function filePath(oldPath: string, newPath: string, gitPrefixes: boolean) {
+  const prefixed = gitPrefixes || (oldPath.startsWith('a/') && newPath.startsWith('b/'));
+  if (newPath === '/dev/null') return prefixed ? oldPath.replace(/^a\//, '') : oldPath;
+  return prefixed ? newPath.replace(/^b\//, '') : newPath;
+}
+
+// Git quotes each operand independently and can leave spaces in an unquoted path.
+const gitHeader = /^diff --git ("(?:\\.|[^"\\])*"|.+?) ("(?:\\.|[^"\\])*"|b\/.*|\S+)$/;
+const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+function parseDiff(diff: string): ParsedFile[] {
   if (!diff.trim()) return [];
-  const lines = diff.trimEnd().split('\n');
-  const sections: { file: string; lines: string[]; hunks: boolean }[] = [];
-  let current: (typeof sections)[number] | undefined;
+  const lines = diff.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  const sections: ParsedFile[] = [];
+  let section: ParsedFile | undefined;
+  let awaitingPaths = false;
+  let gitPrefixes = false;
+  let oldRemaining = 0, newRemaining = 0;
+  let oldLine = 1, newLine = 1;
+
+  function start(file: string) {
+    const part: ParsedFile = { file, rows: [], added: 0, removed: 0 };
+    sections.push(part);
+    oldRemaining = newRemaining = 0;
+    oldLine = newLine = 1;
+    awaitingPaths = gitPrefixes = false;
+    return part;
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const pair = line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ');
-    // A `---` pair right after `diff --git` belongs to that header, not to a new file.
-    if (line.startsWith('diff ') || (pair && (!current || current.hunks)) || !current) {
-      current = { file: '', lines: [], hunks: false };
-      sections.push(current);
+    if (line.startsWith('diff ')) {
+      const git = gitHeader.exec(line);
+      const before = git ? decodePath(git[1]) : '';
+      const after = git ? decodePath(git[2]) : '';
+      section = start(filePath(before, after, false));
+      gitPrefixes = before.startsWith('a/') && after.startsWith('b/');
+      awaitingPaths = true;
+      section.rows.push({ line, kind: 'header' });
+      continue;
     }
-    if (line.startsWith('@@')) current.hunks = true;
-    else if (!current.hunks) {
-      const path = headerPath(line);
-      // `+++` is the new path and wins; anything earlier is a fallback.
-      if (path && (line.startsWith('+++ ') || !current.file)) current.file = path;
+    if (!oldRemaining && !newRemaining && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+      const next = lines[++i];
+      const file = filePath(decodePath(line.slice(4)), decodePath(next.slice(4)), gitPrefixes && awaitingPaths);
+      if (!section || !awaitingPaths) section = start(file);
+      section.file = file;
+      section.rows.push({ line, kind: 'header' }, { line: next, kind: 'header' });
+      awaitingPaths = false;
+      continue;
     }
-    current.lines.push(line);
+    section ??= start('');
+    const hunk = line.startsWith('@@') && hunkHeader.exec(line);
+    const row: DiffRow = { line, kind: 'meta' };
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      oldRemaining = Number(hunk[2] ?? 1);
+      newLine = Number(hunk[3]);
+      newRemaining = Number(hunk[4] ?? 1);
+      awaitingPaths = false;
+    } else if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
+      awaitingPaths = false;
+      row.kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'remove' : 'context';
+      if (row.kind !== 'add') {
+        row.oldLineNumber = oldLine++;
+        if (oldRemaining) oldRemaining--;
+      }
+      if (row.kind !== 'remove') {
+        row.newLineNumber = newLine++;
+        if (newRemaining) newRemaining--;
+      }
+      if (row.kind === 'add') section.added++;
+      if (row.kind === 'remove') section.removed++;
+    }
+    section.rows.push(row);
   }
-  return sections.map(section => {
-    const text = section.lines.join('\n');
-    const { added, removed } = diffStat(text);
-    return { file: section.file, added, removed, diff: text };
-  });
+  const files = new Map<string, ParsedFile>();
+  for (const part of sections) {
+    const file = files.get(part.file);
+    if (!file) files.set(part.file, part);
+    else {
+      file.added += part.added;
+      file.removed += part.removed;
+      for (const row of part.rows) file.rows.push(row);
+    }
+  }
+  return Array.from(files.values());
+}
+
+export function parseDiffFiles(diff: string): DiffFile[] {
+  return parseDiff(diff).map(({ file, added, removed, rows }) => ({
+    file, added, removed, diff: rows.map(row => row.line).join('\n'),
+  }));
+}
+
+function totalStat(files: ParsedFile[]) {
+  return files.reduce((sum, file) => ({
+    added: sum.added + file.added, removed: sum.removed + file.removed, lines: sum.lines + file.rows.length,
+  }), { added: 0, removed: 0, lines: 0 });
+}
+
+export function diffStat(diff: string) {
+  return totalStat(parseDiff(diff));
 }
 
 // `+N −M` when the text is a unified diff, otherwise its line count.
 export function DiffStat({ diff, className = '' }: { diff: string; className?: string }) {
-  const { added, removed, lines } = useMemo(() => diffStat(diff), [diff]);
+  const stat = useMemo(() => diffStat(diff), [diff]);
+  return <Stat {...stat} className={className}/>;
+}
+
+function Stat({ added, removed, lines, className = '' }: ReturnType<typeof diffStat> & { className?: string }) {
   if (!lines) return null;
   return <span className={'inline-flex items-center gap-1 font-mono text-[10px] tabular ' + className}>
     {added || removed ? <>
@@ -108,77 +178,79 @@ function CommentInput({ ko, onSubmit, onCancel }: { ko: boolean; onSubmit: (comm
   </span>;
 }
 
-/**
- * A unified diff, one tinted row per line. With `onCommentLine`, hovering a
- * changed or context line reveals a `+` that opens an inline comment input.
- * With `file`, the diff is one file's section: its header lines are dropped,
- * since whoever passes `file` already shows the path.
- */
-export function UnifiedDiff({ diff, file, ko = false, onCommentLine }: {
-  diff: string; file?: string; ko?: boolean; onCommentLine?: (payload: DiffLineComment) => void;
+type CommentHandler = (payload: DiffLineComment) => void;
+const PREVIEW_LINES = 400;
+
+function FileRows({ section, file = section.file, hideHeaders, ko, onCommentLine }: {
+  section: ParsedFile; file?: string; hideHeaders?: boolean; ko: boolean; onCommentLine?: CommentHandler;
 }) {
-  const [commenting, setCommenting] = useState<number | null>(null);
-  const rows = useMemo(() => {
-    const lines = diff.split('\n');
-    const firstHunk = file === undefined ? -1 : lines.findIndex(line => line.startsWith('@@'));
-    let current = file ?? '';
-    let inHunk = false;
-    return lines.flatMap((line, index) => {
-      // Inside a hunk a `--- ` or `+++ ` line is content unless the pair opens the next file.
-      const boundary = line.startsWith('diff ') || line.startsWith('@@')
-        || (line.startsWith('--- ') && !!lines[index + 1]?.startsWith('+++ '))
-        || (line.startsWith('+++ ') && !!lines[index - 1]?.startsWith('--- '));
-      const head = inHunk ? boundary : header.test(line);
-      if (line.startsWith('@@')) inHunk = true;
-      else if (head) {
-        inHunk = false;
-        if (file === undefined) current = headerPath(line) ?? current;
-      }
-      return index < firstHunk ? [] : [{ line, index, head, file: current }];
-    });
-  }, [diff, file]);
-  return <pre className="overflow-x-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] py-1.5 font-mono text-[11px] leading-relaxed text-[var(--ink)]">
-    {rows.map(row => {
-      const { line, index, head } = row;
-      const color = head ? 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]'
-        : line.startsWith('+') ? 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'
-        : line.startsWith('-') ? 'bg-[var(--danger-bg)] text-[var(--danger-ink)]' : '';
-      if (!onCommentLine) return <span key={index} className={'block min-h-[1lh] w-max min-w-full px-3 ' + color}>{line}</span>;
-      const open = commenting === index;
-      return <span key={index} className="block">
-        <span className={'group/line flex min-h-[1lh] w-max min-w-full pr-3 ' + color}>
-          <span className="sticky left-0 flex w-6 shrink-0 items-center justify-center">
-            {!head && <button type="button" aria-label={ko ? '이 줄에 코멘트' : 'Comment on this line'} aria-expanded={open}
-              onClick={() => setCommenting(open ? null : index)}
-              className={'grid size-4 place-items-center rounded bg-[var(--chat-accent)] text-[var(--chat-send-ink)] shadow-sm transition-opacity focus-visible:opacity-100 group-hover/line:opacity-100 '
-                + (open ? 'opacity-100' : 'opacity-0')}>
-              <Plus size={11} strokeWidth={2.5} aria-hidden="true"/>
-            </button>}
+  const [expanded, setExpanded] = useState(false);
+  const [commenting, setCommenting] = useState<string | null>(null);
+  const [previous, setPrevious] = useState(section);
+  // Reset before a replacement diff can render or submit the previous draft.
+  if (previous !== section) {
+    setPrevious(section);
+    setCommenting(null);
+    setExpanded(false);
+  }
+  const rows = useMemo(() => hideHeaders ? section.rows.filter(row => row.kind !== 'header') : section.rows, [section, hideHeaders]);
+  const visible = expanded ? rows : rows.slice(0, PREVIEW_LINES);
+  return <>
+    <pre className="overflow-x-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] py-1.5 font-mono text-[11px] leading-relaxed text-[var(--ink)]">
+      {visible.map(({ kind, line, newLineNumber, oldLineNumber }, index) => {
+        const lineNumber = newLineNumber ?? oldLineNumber;
+        const target = `${file}:${lineNumber ?? ''}:${index}`;
+        const color = kind === 'add' ? 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'
+          : kind === 'remove' ? 'bg-[var(--danger-bg)] text-[var(--danger-ink)]'
+          : kind === 'context' ? '' : 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]';
+        if (!onCommentLine || lineNumber === undefined) {
+          return <span key={target} className={'block min-h-[1lh] w-max min-w-full px-3 ' + color}>{line}</span>;
+        }
+        const open = commenting === target;
+        return <span key={target} className="block">
+          <span className={'group/line flex min-h-[1lh] w-max min-w-full pr-3 ' + color}>
+            <span className="sticky left-0 flex w-6 shrink-0 items-center justify-center">
+              <button type="button" aria-label={ko ? '이 줄에 코멘트' : 'Comment on this line'} aria-expanded={open}
+                onClick={() => setCommenting(open ? null : target)}
+                className={'grid size-4 place-items-center rounded bg-[var(--chat-accent)] text-[var(--chat-send-ink)] shadow-sm transition-opacity focus-visible:opacity-100 group-hover/line:opacity-100 '
+                  + (open ? 'opacity-100' : 'opacity-0')}>
+                <Plus size={11} strokeWidth={2.5} aria-hidden="true"/>
+              </button>
+            </span>
+            <span>{line}</span>
           </span>
-          <span>{line}</span>
-        </span>
-        {open && <CommentInput ko={ko} onCancel={() => setCommenting(null)}
-          onSubmit={comment => { onCommentLine({ file: row.file, line, comment }); setCommenting(null); }}/>}
-      </span>;
-    })}
-  </pre>;
+          {open && <CommentInput ko={ko} onCancel={() => setCommenting(null)}
+            onSubmit={comment => { onCommentLine({ file, line, lineNumber, oldLineNumber, newLineNumber, comment }); setCommenting(null); }}/>}
+        </span>;
+      })}
+    </pre>
+    {!expanded && rows.length > PREVIEW_LINES && <button type="button" className={iconButton} onClick={() => setExpanded(true)}>
+      {ko ? `더 보기 · 전체 ${rows.length}줄` : `Show all ${rows.length} lines`}
+    </button>}
+  </>;
+}
+
+export function UnifiedDiff({ diff, file, ko = false, onCommentLine }: {
+  diff: string; file?: string; ko?: boolean; onCommentLine?: CommentHandler;
+}) {
+  const files = useMemo(() => parseDiff(diff), [diff]);
+  return <>{files.map(section => <FileRows key={section.file || file || ''} section={section} file={section.file || file}
+    hideHeaders={file !== undefined} ko={ko} onCommentLine={onCommentLine}/>)}</>;
 }
 
 const iconButton = 'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40 disabled:hover:bg-transparent';
 
 // Header, file chips and per-file sections, shared by the panel and the drawer.
-function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: {
-  diff: string; ko: boolean; onClose: () => void; onCommentLine?: (payload: DiffLineComment) => void; titleId?: string;
-}) {
+function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
   const [feedback, setFeedback] = useState('');
-  const files = useMemo(() => parseDiffFiles(diff), [diff]);
-  const sections = useRef<(HTMLElement | null)[]>([]);
+  const files = useMemo(() => parseDiff(diff), [diff]);
+  const sections = useRef(new Map<string, HTMLElement>());
   const named = files.some(f => f.file);
   return <>
     <header className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] pl-4 pr-2">
       <h2 id={titleId} className="text-[13px] font-semibold tracking-[-0.01em]">{ko ? '턴 변경 사항' : 'Turn diff'}</h2>
       {files.length > 1 && <span className="text-[11px] text-[var(--ink-muted)] tabular">{ko ? `파일 ${files.length}개` : `${files.length} files`}</span>}
-      <DiffStat diff={diff} className="text-[11px]"/>
+      <Stat {...totalStat(files)} className="text-[11px]"/>
       <button type="button" className={iconButton + ' ml-auto'} disabled={!diff} onClick={async () => {
         try { await navigator.clipboard.writeText(diff); setFeedback(ko ? '복사됨' : 'Copied'); }
         catch { setFeedback(ko ? '복사 실패' : 'Copy failed'); }
@@ -187,8 +259,10 @@ function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: {
     </header>
     {named && <nav aria-label={ko ? '변경된 파일' : 'Changed files'}
       className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] px-3 py-2">
-      {files.map((f, i) => <button key={i} type="button" title={f.file}
-        onClick={() => sections.current[i]?.scrollIntoView({ block: 'start', behavior: 'smooth' })}
+      {files.map(f => <button key={f.file} type="button" title={f.file}
+        onClick={() => sections.current.get(f.file)?.scrollIntoView({
+          block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        })}
         className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 font-mono text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink)]">
         <span className="max-w-[14rem] truncate">{f.file.split('/').pop() || (ko ? '변경' : 'changes')}</span>
         <span className="tabular text-[10px]"><span className="text-[var(--ok-ink)]">+{f.added}</span> <span className="text-[var(--danger-ink)]">−{f.removed}</span></span>
@@ -196,14 +270,17 @@ function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: {
     </nav>}
     <div className="min-h-0 flex-1 overflow-y-auto">
       {!files.length && <p className="px-4 py-10 text-center text-[13px] text-[var(--ink-muted)]">{ko ? '변경 사항이 없습니다.' : 'No changes yet.'}</p>}
-      {files.map((f, i) => <section key={i} ref={el => { sections.current[i] = el; }} className="scroll-mt-0 px-3 pb-3">
+      {files.map(f => <section key={f.file} ref={el => {
+        if (el) sections.current.set(f.file, el);
+        else sections.current.delete(f.file);
+      }} className="scroll-mt-0 px-3 pb-3">
         {f.file && <h3 title={f.file} className="sticky top-0 z-10 -mx-3 flex items-center gap-2 bg-[var(--chat-canvas)] px-4 py-2 font-mono text-[11.5px] font-medium text-[var(--ink)]">
           {/* Truncate from the left so the filename stays visible. */}
           <span dir="rtl" className="min-w-0 truncate text-left"><bdi>{f.file}</bdi></span>
-          <DiffStat diff={f.diff} className="shrink-0"/>
+          <Stat added={f.added} removed={f.removed} lines={f.rows.length} className="shrink-0"/>
         </h3>}
         <div className={f.file ? '' : 'pt-3'}>
-          <UnifiedDiff diff={f.diff} file={f.file || undefined} ko={ko} onCommentLine={onCommentLine}/>
+          <FileRows section={f} hideHeaders={!!f.file} ko={ko} onCommentLine={onCommentLine}/>
         </div>
       </section>)}
     </div>
@@ -213,27 +290,27 @@ function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: {
   </>;
 }
 
+interface DiffInspectorProps {
+  diff: string; threadKey?: string; ko: boolean; onClose: () => void; onCommentLine?: CommentHandler;
+}
+
 /** The diff as an inline right-hand split panel: it sits beside the chat and never covers it. */
-export function DiffPanel({ diff, ko, onClose, onCommentLine }: {
-  diff: string; ko: boolean; onClose: () => void; onCommentLine?: (p: { file: string; line: string; comment: string }) => void;
-}) {
+export function DiffPanel({ diff, threadKey, ko, onClose, onCommentLine }: DiffInspectorProps) {
   return <aside aria-labelledby="turn-diff-panel-title"
-    className="flex h-full min-h-0 w-[min(36rem,46%)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
-    <DiffInspector diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
+    className="flex h-full min-h-0 w-[clamp(280px,23.5vw,440px)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
+    <DiffInspector key={threadKey} diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
   </aside>;
 }
 
 /** The same inspector as a modal side drawer. */
-export default function DiffDrawer({ diff, ko, onClose, onCommentLine }: {
-  diff: string; ko: boolean; onClose: () => void; onCommentLine?: (p: { file: string; line: string; comment: string }) => void;
-}) {
+export default function DiffDrawer({ diff, threadKey, ko, onClose, onCommentLine }: DiffInspectorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} onClose={onClose} aria-labelledby="turn-diff-title"
     onClick={e => { if (e.target === dialog.current && e.clientX < dialog.current.getBoundingClientRect().left) onClose(); }}
     className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-[min(44rem,96vw)] max-w-full border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] p-0 text-[var(--ink)] shadow-xl backdrop:bg-black/35">
     <div className="flex h-full min-h-0 flex-col">
-      <DiffInspector diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-title"/>
+      <DiffInspector key={threadKey} diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-title"/>
     </div>
   </dialog>;
 }
