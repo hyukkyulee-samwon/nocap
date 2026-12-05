@@ -85,6 +85,17 @@ pub trait RemoteBridge: Send + Sync + 'static {
         initial_prompt: Option<String>,
         command_id: String,
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>>;
+    fn create_thread_from_request(
+        &self,
+        device: AuthenticatedDevice,
+        request: router::Create,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+        if request.create_worktree || request.continue_from.is_some() {
+            return Box::pin(async { Err("unsupported_thread_options".into()) });
+        }
+        self.create_thread(device, request.provider, request.cwd, request.resume_id,
+            request.settings, request.initial_prompt, request.command_id)
+    }
     fn send_turn(
         &self,
         device: AuthenticatedDevice,
@@ -452,6 +463,7 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
     }
 }
 
+const TUNNEL_NOT_READY: &str = "Cloudflare tunnel has not reached the remote listener";
 const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(15);
 const CLOUDFLARE_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CLOUDFLARE_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -460,7 +472,7 @@ const CLOUDFLARE_PROPAGATION_CUSHION: Duration = Duration::from_secs(2);
 /// Returns true once the local origin behind a quick tunnel answers (e.g. `401` on
 /// `/api/remote/bootstrap`), confirming both DNS propagation and Cloudflare edge routing.
 fn is_tunnel_origin_ready(status: reqwest::StatusCode) -> bool {
-    status.as_u16() < 500
+    status == reqwest::StatusCode::UNAUTHORIZED
 }
 
 fn parse_doh_ipv4(body: &serde_json::Value) -> Option<Ipv4Addr> {
@@ -955,6 +967,7 @@ struct Signals {
 }
 
 struct Running {
+    cloudflare_url: Option<String>,
     shutdown: watch::Sender<bool>,
     server: JoinHandle<()>,
 }
@@ -1001,7 +1014,7 @@ impl Running {
             // Lets the supervisor restart a gateway that went down by itself right away.
             signals.stopped.notify_one();
         });
-        Self { shutdown, server }
+        Self { shutdown, server, cloudflare_url: None }
     }
 }
 
@@ -1062,8 +1075,8 @@ impl RemoteGateway {
             return Ok(self.status());
         }
         self.signals.check_tunnel.notify_one();
-        if self.is_enabled() {
-            return Ok(self.status());
+        if let Some(status) = self.check_running_tunnel().await? {
+            return Ok(status);
         }
         let mode = config.tunnel_mode()?;
         match self
@@ -1071,9 +1084,25 @@ impl RemoteGateway {
             .await
         {
             // Another caller (the supervisor, the pairing window) started it first.
-            Err(_) if self.is_enabled() => Ok(self.status()),
+            Err(e) if e == "remote listener already running" => {
+                self.check_running_tunnel().await?.ok_or(e)
+            }
+            Ok(status) if mode == TunnelMode::Cloudflare && status.tunnel_url.is_none() => {
+                Err(status.last_error.unwrap_or_else(|| TUNNEL_NOT_READY.into()))
+            }
             result => result,
         }
+    }
+
+    async fn check_running_tunnel(&self) -> Result<Option<RemoteStatus>, String> {
+        let running = self.running.lock().await;
+        let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
+            return Ok(None);
+        };
+        if let Some(url) = &active.cloudflare_url {
+            self.probe_cloudflare(url).await?;
+        }
+        Ok(Some(self.status()))
     }
 
     /// Report that the grants file could not be loaded, so `auth` is an empty store
@@ -1170,9 +1199,10 @@ impl RemoteGateway {
             status.bind_address = ip.to_string();
             status.tailscale_ip = tailscale.as_ref().map(|t| t.ipv4.to_string());
             status.tailscale_dns = tailscale.and_then(|t| t.dns_name);
-            status.tunnel_url = tunnel_url.clone();
+            status.tunnel_url = tunnel_url.clone().filter(|_| mode != TunnelMode::Cloudflare);
             status.tunnel_mode = Some(mode.name().into());
-            status.suggested_endpoint = tunnel_url.or_else(|| {
+            status.suggested_endpoint = status.tunnel_url.clone().or_else(|| {
+                if mode == TunnelMode::Cloudflare { return None; }
                 if ip.is_loopback() {
                     status
                         .tailscale_dns
@@ -1182,7 +1212,7 @@ impl RemoteGateway {
                     Some(format!("http://{addr}"))
                 }
             });
-            status.last_error = None;
+            status.last_error = cloudflare_probe_url.as_ref().map(|_| TUNNEL_NOT_READY.to_owned());
         }
         let server = std::future::IntoFuture::into_future(
             axum::serve(
@@ -1193,21 +1223,36 @@ impl RemoteGateway {
                 let _ = stopped.wait_for(|v| *v).await;
             }),
         );
-        *running = Some(Running::spawn(
+        let mut active = Running::spawn(
             server,
             shutdown,
             tunnel,
             self.status.clone(),
             self.auth.clone(),
             self.signals.clone(),
-        ));
+        );
+        active.cloudflare_url = cloudflare_probe_url.clone();
+        *running = Some(active);
         if let Some(url) = cloudflare_probe_url {
-            // Best-effort wait until DNS and Cloudflare edge routing reach our live listener,
-            // so scanning the QR immediately does not hit an unpropagated subdomain.
-            wait_for_tunnel_ready(&url, CLOUDFLARE_READY_MAX_WAIT, CLOUDFLARE_READY_POLL_INTERVAL)
-                .await;
+            let _ = self.probe_cloudflare(&url).await;
         }
         Ok(self.status())
+    }
+
+    async fn probe_cloudflare(&self, url: &str) -> Result<(), String> {
+        let ready = wait_for_tunnel_ready(url, CLOUDFLARE_READY_MAX_WAIT, CLOUDFLARE_READY_POLL_INTERVAL).await;
+        self.record_cloudflare_readiness(url, ready)
+    }
+
+    fn record_cloudflare_readiness(&self, url: &str, ready: bool) -> Result<(), String> {
+        let mut status = self.status.lock().unwrap();
+        if !status.enabled {
+            return Err("remote listener is disabled".into());
+        }
+        status.tunnel_url = ready.then(|| url.to_owned());
+        status.suggested_endpoint = status.tunnel_url.clone();
+        status.last_error = (!ready).then(|| TUNNEL_NOT_READY.to_owned());
+        if ready { Ok(()) } else { Err(TUNNEL_NOT_READY.into()) }
     }
 
     pub async fn create_pairing(
@@ -1295,6 +1340,22 @@ mod tunnel_tests {
         ] {
             assert!(quick_tunnel_url(word).is_none());
         }
+    }
+
+    #[test]
+    fn cloudflare_readiness_tracks_origin_recovery_and_loss() {
+        let gateway = RemoteGateway::default();
+        let url = "https://fixture.invalid";
+        gateway.status.lock().unwrap().enabled = true;
+        for ready in [false, true, false] {
+            assert_eq!(gateway.record_cloudflare_readiness(url, ready).is_ok(), ready);
+            let status = gateway.status();
+            assert_eq!(status.tunnel_url.as_deref(), ready.then_some(url));
+            assert_eq!(status.suggested_endpoint, status.tunnel_url);
+            assert_eq!(status.last_error.as_deref(), (!ready).then_some(TUNNEL_NOT_READY));
+        }
+        assert!(!is_tunnel_origin_ready(reqwest::StatusCode::NOT_FOUND));
+        assert!(is_tunnel_origin_ready(reqwest::StatusCode::UNAUTHORIZED));
     }
 
     #[cfg(unix)]

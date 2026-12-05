@@ -94,7 +94,7 @@ impl Fixture {
             self.0.join("codex"),
             self.0.join("claude"),
             self.0.join("agy"),
-        )
+        ).with_workspace_home(self.0.parent().unwrap().to_owned())
     }
     fn cwd(&self) -> Option<String> {
         Some(self.0.display().to_string())
@@ -390,6 +390,10 @@ async fn finder_path_and_home_workspace() {
     assert_ne!(implicit, std::env::current_dir().unwrap().canonicalize().unwrap());
     assert_eq!(implicit, home.canonicalize().unwrap().join("nocap-workspace"));
     assert_eq!(harness::resolve_cwd(None, false).unwrap(), None);
+    for name in [".ssh", ".gnupg", ".aws", ".config", ".codex", ".claude", ".cloudflared", "Library", "Projects"] {
+        fs::create_dir_all(home.join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join(".ssh"), home.join("Projects/alias")).unwrap();
     for approvals in [false, true] {
         let device = m.with_remote_scope(true, approvals);
         for cwd in [
@@ -399,6 +403,8 @@ async fn finder_path_and_home_workspace() {
             home.parent().unwrap().to_str().unwrap(),
             "~/.bun/..",
             "~/home-link",
+            "~/.ssh", "~/.gnupg", "~/.aws", "~/.config", "~/.codex", "~/.claude",
+            "~/.cloudflared", "~/Library", "~/Projects/alias", "/usr/bin",
         ] {
             let err = device
                 .create_thread(
@@ -430,7 +436,7 @@ async fn finder_path_and_home_workspace() {
     let t = remote
         .create_thread(
             Provider::Codex,
-            Some("~/.bun".into()),
+            Some("~/Projects".into()),
             None,
             None,
             None,
@@ -441,7 +447,7 @@ async fn finder_path_and_home_workspace() {
     assert!(t.remote_shared);
     assert_eq!(
         PathBuf::from(t.cwd.unwrap()),
-        home.join(".bun").canonicalize().unwrap()
+        home.join("Projects").canonicalize().unwrap()
     );
     m.shutdown().await;
 }
@@ -1118,7 +1124,7 @@ async fn websocket_cursor_permissions_and_revocation() {
     write.store(false, Ordering::SeqCst);
     send(&mut ws, steer("withdrawn")).await;
     assert_eq!(recv(&mut ws).await["error"], "permission_denied");
-    send(&mut ws,json!({"op":"subscribe","targets":[{"thread_id":id,"epoch":hello["epoch"],"after_seq":snap["snapshot"]["seq"]}]})).await;
+    send(&mut ws,json!({"op":"subscribe","targets":[{"thread_id":id,"epoch":snap["snapshot"]["epoch"],"after_seq":snap["snapshot"]["seq"]}]})).await;
     assert_eq!(recv(&mut ws).await["event"]["payload"]["diff"], "live");
     m.set_remote_shared(&id, false).unwrap();
     m.publish_event(
@@ -1233,7 +1239,7 @@ for r in frames():
     text = r['message']['content']
     if text == 'hold': continue
     if text == 'crash':
-        sys.stderr.write('fatal: quota exhausted\n')
+        sys.stderr.write('fatal: synthetic-cookie=private-fixture\n')
         sys.stderr.flush()
         os._exit(2)
     emit(dict(event='result',result=dict(status='canceled' if text == 'cancel' else 'success',response='ok')))
@@ -2060,14 +2066,11 @@ async fn agy_startup_failure_fresh_relaunch_interrupt_and_crash_reason() {
     let resumed = launches().pop().unwrap();
     assert!(resumed.contains(&"--conversation=agy-authoritative".to_string()));
 
-    // A crash mid-turn reports what the CLI wrote to stderr.
-    m.send_turn(&id, "crash", None, "crash").await.unwrap();
+    // Only the fixed transport code reaches the snapshot and replay stream.
+    let crash = m.send_turn(&id, "crash", None, "crash").await.unwrap();
     let snap = until(&m, &id, |s| s.thread.status == ThreadRunStatus::Error).await;
-    let error = snap.thread.last_error.unwrap();
-    assert!(
-        error.starts_with("transport_closed") && error.contains("quota exhausted"),
-        "{error}"
-    );
+    assert_eq!(snap.thread.last_error.as_deref(), Some("transport_closed"));
+    assert_eq!(completion(&m, &id, &crash.turn_id), ("failed".into(), Some("transport_closed".into())));
     m.shutdown().await;
 }
 
@@ -2175,7 +2178,8 @@ if sys.argv[1:]==['--version']:
     print('fixture 1.0')
     sys.exit(0)
 def ask(n, command):
-    emit(dict(type='control_request',request_id=n,request=dict(subtype='can_use_tool',tool_name='Bash',tool_use_id=n,input=dict(command=command))))
+    rules = [dict(type='addRules',rules=[dict(toolName='Bash',ruleContent='git status')],behavior='allow',destination='session')] if n=='a1' else []
+    emit(dict(type='control_request',request_id=n,request=dict(subtype='can_use_tool',tool_name='Bash',tool_use_id=n,input=dict(command=command),permission_suggestions=rules)))
 def allowed(resp, command):
     assert resp['response']==dict(behavior='allow',updatedInput=dict(command=command)), resp
 for r in frames():
@@ -2188,10 +2192,11 @@ for r in frames():
     elif r['type']=='control_response':
         resp=r['response']
         if resp['request_id']=='a1':
+            assert resp['response'].pop('updatedPermissions')[0]['rules']==[dict(toolName='Bash',ruleContent='git status')]
             allowed(resp,'git status')
-            ask('a2','git diff --stat')
+            ask('a2','git private-fixture')
         elif resp['request_id']=='a2':
-            allowed(resp,'git diff --stat')
+            allowed(resp,'git private-fixture')
             ask('a3','git log | head')
         else:
             assert resp['response']==dict(behavior='deny',message='User declined',interrupt=False), resp
@@ -2218,10 +2223,14 @@ async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
     let notice = ("🔐 Claude Code 승인 필요".to_string(), "git status".to_string());
     assert_eq!(notifier::sent(&id), [notice.clone()]);
 
-    // Accepting for the session answers the next `git` call without asking. A pipeline
-    // is never covered, and cannot be accepted for the session either.
+    // Claude asks again when the next git command falls outside its suggested rule.
     m.resolve_approval(&first.approval_id, decision(&first, "accept_session"))
         .unwrap();
+    let second = next_approval(&m, &id).await;
+    assert_eq!(command(&second), "git private-fixture");
+    assert_eq!(options(&second), ["accept", "decline", "cancel"]);
+    assert_eq!(notifier::sent(&id).last().unwrap().1, "git");
+    m.resolve_approval(&second.approval_id, decision(&second, "accept")).unwrap();
     let piped = until(&m, &id, |s| {
         s.pending_approvals.first().is_some_and(|a| a.approval_id != first.approval_id)
     })
@@ -2230,7 +2239,7 @@ async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
     .remove(0);
     assert_eq!(command(&piped), "git log | head");
     assert_eq!(options(&piped), ["accept", "decline", "cancel"]);
-    assert_eq!(notifier::sent(&id), [notice, ("🔐 Claude Code 승인 필요".into(), "git log".into())]);
+    assert_eq!(notifier::sent(&id), [notice, ("🔐 Claude Code 승인 필요".into(), "git".into()), ("🔐 Claude Code 승인 필요".into(), "git log".into())]);
 
     // A message sent while the turn runs reaches the CLI and joins that turn.
     assert_eq!(
@@ -2265,6 +2274,34 @@ async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
 }
 
 #[tokio::test]
+async fn claude_prompts_for_each_file_edit_after_a_session_grant() {
+    let f = Fixture::new();
+    let script = r#"
+def edit(path):
+    rules = [dict(type='addRules', rules=[dict(toolName='Edit',ruleContent=path)], destination='session')]
+    emit(dict(type='control_request', request_id=path, request=dict(subtype='can_use_tool',
+        tool_name='Edit', input=dict(file_path=path), permission_suggestions=rules)))
+for r in frames():
+    if r['type']=='control_request':
+        emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
+    elif r['type']=='user': edit('first.txt')
+    elif r['response']['request_id']=='first.txt':
+        assert r['response']['response']['updatedPermissions'][0]['rules'][0]['ruleContent']=='first.txt'
+        edit('second.txt')
+"#;
+    f.install("claude", script);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Claude).await;
+    m.send_turn(&id, "edit", None, "edit").await.unwrap();
+    let first = next_approval(&m, &id).await;
+    m.resolve_approval(&first.approval_id, decision(&first, "accept_session")).unwrap();
+    let second = next_approval(&m, &id).await;
+    assert_eq!(second.tool_input.as_ref().unwrap()["file_path"], "second.txt");
+    m.resolve_approval(&second.approval_id, decision(&second, "decline")).unwrap();
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn codex_recovers_from_a_refused_turn_and_a_hung_interrupt() {
     let f = Fixture::new();
     f.install(
@@ -2274,6 +2311,8 @@ async fn codex_recovers_from_a_refused_turn_and_a_hung_interrupt() {
                 "        prompt=params['input'][0]['text']\n",
                 "        prompt=params['input'][0]['text']\n        if params.get('model')=='refused':\n            emit(dict(id=r['id'],error=dict(code=-32000,message='model refused')))\n            continue\n",
             )
+            .replace("            assert params['threadId']==t", "            t=params['threadId']")
+            .replace("        prompt=params['input'][0]['text']", "        t=params['threadId']\n        prompt=params['input'][0]['text']")
             .replace(
                 "        assert params==dict(threadId=t,turnId=turn)\n",
                 "        assert params==dict(threadId=t,turnId=turn)\n        if (root/'hang').exists(): continue\n",
@@ -2293,22 +2332,25 @@ async fn codex_recovers_from_a_refused_turn_and_a_hung_interrupt() {
     assert_eq!((after.settings, after.model), (before.settings, before.model));
     assert_eq!(after.active_turn_id, None);
 
-    // An app-server that never answers the interrupt cannot keep the turn open.
+    let other = m.create_thread(Provider::Codex, f.cwd(), Some("second".into()), None, None, "other").await.unwrap();
+    let other_turn = m.send_turn(&other.thread_id, "hold", None, "other-turn").await.unwrap();
+    // An unanswered interrupt keeps the active turn reachable on the same pipe.
     let turn = m.send_turn(&id, "hold", None, "hold").await.unwrap().turn_id;
     let pid = fs::read_to_string(f.0.join("owned.pid")).unwrap();
     fs::write(f.0.join("hang"), []).unwrap();
     m.set_rpc_timeout(Duration::from_millis(300));
-    m.interrupt_turn(&id, None, "stop").await.unwrap();
-    until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
-    assert_eq!(completion(&m, &id, &turn), ("interrupted".into(), None));
-    exited(&pid).await;
+    assert_eq!(m.interrupt_turn(&id, None, "stop").await.unwrap_err(), "rpc_timeout");
+    assert_eq!(m.close_thread(&id).await.unwrap_err(), "rpc_timeout");
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.active_turn_id.as_ref(), Some(&turn));
 
-    // The next turn starts a new app-server and resumes the thread on it.
+    assert_eq!(m.get_snapshot(&other.thread_id).unwrap().thread.active_turn_id, Some(other_turn.turn_id));
     fs::remove_file(f.0.join("hang")).unwrap();
     m.set_rpc_timeout(Duration::from_secs(20));
-    let next = m.send_turn(&id, "hold", None, "again").await.unwrap().turn_id;
-    assert_ne!(fs::read_to_string(f.0.join("owned.pid")).unwrap(), pid);
-    assert_eq!(m.get_snapshot(&id).unwrap().thread.active_turn_id, Some(next));
+    m.interrupt_turn(&id, Some(&turn), "retry").await.unwrap();
+    until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(completion(&m, &id, &turn), ("interrupted".into(), None));
+    m.send_turn(&id, "hold", None, "again").await.unwrap();
+    assert_eq!(fs::read_to_string(f.0.join("owned.pid")).unwrap(), pid);
     m.shutdown().await;
 }
 
@@ -2495,7 +2537,57 @@ async fn a_device_closes_a_shared_thread_over_the_socket_only_with_write() {
     write.store(true, Ordering::SeqCst);
     assert_eq!(close("write").await, (json!(true), Value::Null));
     assert!(m.get_snapshot(&id).is_none() && m.list_threads().is_empty());
+    assert_eq!(close("write").await, (json!(true), Value::Null));
     server.abort();
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_waits_for_turn_start_and_a_reopened_native_id_has_a_fresh_epoch() {
+    let f = Fixture::new();
+    f.install("codex", &CODEX.replace("        count += 1", r#"
+        if prompt == 'hold':
+            import time
+            (root/'starting').touch()
+            while not (root/'release').exists(): time.sleep(.005)
+        count += 1"#));
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let first = m.get_snapshot(&id).unwrap();
+    let device = m.with_remote_scope(true, true);
+    let start = m.send_turn(&id, "hold", None, "start");
+    let close = async {
+        timeout(Duration::from_secs(3), async {
+            while !f.0.join("starting").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let close = device.close_thread(&id);
+        tokio::pin!(close);
+        assert!(timeout(Duration::from_millis(30), &mut close).await.is_err());
+        m.set_remote_shared(&id, false).unwrap();
+        fs::write(f.0.join("release"), []).unwrap();
+        assert_eq!(close.await.unwrap_err(), "thread_not_found");
+    };
+    let (started, ()) = tokio::join!(start, close);
+    let turn = started.unwrap().turn_id;
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.active_turn_id, Some(turn.clone()));
+    m.set_remote_shared(&id, true).unwrap();
+    device.close_thread(&id).await.unwrap();
+    let interrupts: Vec<_> = log(&f, "codex").into_iter()
+        .filter(|v| v["method"] == "turn/interrupt").collect();
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(interrupts[0]["params"]["turnId"], turn);
+
+    let gone = f.0.join(".nocap-worktrees/merged/subdir").display().to_string();
+    let reopened = m.create_thread(Provider::Codex, Some(gone), Some(id.clone()), None, None, "reopen").await.unwrap();
+    assert_eq!(reopened.thread_id, id);
+    assert_eq!(reopened.cwd, f.cwd());
+    assert_ne!(reopened.epoch, first.epoch);
+    assert!(matches!(m.replay_since(&id, Some(&first.epoch), first.seq),
+        ReplayResult::HistoryExpired { epoch, .. } if epoch == reopened.epoch));
+    assert_eq!(m.create_thread(Provider::Codex, f.cwd(), None, None, None, "create")
+        .await.unwrap_err(), "thread_not_found");
     m.shutdown().await;
 }
 
@@ -2516,6 +2608,8 @@ fn git_repo(f: &Fixture) -> PathBuf {
     };
     git(&["init", "--quiet"]);
     fs::write(repo.join("README.md"), "hello\n").unwrap();
+    fs::create_dir(repo.join("tracked")).unwrap();
+    fs::write(repo.join("tracked/file"), "fixture").unwrap();
     git(&["add", "."]);
     git(&["commit", "--quiet", "--no-verify", "-m", "init"]);
     repo.canonicalize().unwrap()
@@ -2597,10 +2691,32 @@ async fn a_thread_can_start_in_a_worktree_of_its_own() {
         f.0.join("missing"),
     );
     broken
-        .create_thread_with_worktree(Provider::Codex, cwd(), None, None, None, None, true, "broken")
+        .create_thread_with_worktree(Provider::Codex, Some(repo.join("tracked").display().to_string()), None, None, None, None, true, "broken")
         .await
         .unwrap_err();
     assert_eq!(harness::worktree::git_status(repo.to_str().unwrap()).worktrees.len(), 2);
     broken.shutdown().await;
     m.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_worktree_rechecks_checkout_symlinks_and_rolls_back_the_root() {
+    let fixture = Fixture::new();
+    let repo = git_repo(&fixture);
+    let sensitive = fixture.0.join(".config");
+    fs::create_dir(&sensitive).unwrap();
+    let link = repo.join("component");
+    std::os::unix::fs::symlink(&sensitive, &link).unwrap();
+    for args in [vec!["add", "component"], vec!["-c", "user.name=Fixture", "-c",
+        "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "link"]] {
+        assert!(std::process::Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    let manager = HarnessManager::with_binaries("missing", "missing", "missing")
+        .with_workspace_home(fixture.0.clone()).with_remote_scope(true, true);
+    let result = manager.create_thread_with_worktree(Provider::Codex, Some(link.display().to_string()),
+        None, None, None, None, true, "checkout").await;
+    assert_eq!(result.unwrap_err(), "remote_cwd_not_allowed");
+    assert_eq!(harness::worktree::git_status(repo.to_str().unwrap()).worktrees.len(), 1);
 }
