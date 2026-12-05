@@ -40,6 +40,10 @@ data class SessionUi(
     /** Its transcript once loaded. Null with no [previewError] means it is still loading. */
     val previewTranscript: RemoteSessionTranscript? = null,
     val previewError: String? = null,
+    /** Live threads that finished a turn while the user was elsewhere. Opening one clears it. */
+    val unreadDoneIds: Set<String> = emptySet(),
+    /** The inbox is on screen. True at launch; opening a chat or a transcript clears it, Back restores it. */
+    val homeVisible: Boolean = true,
 ) {
     // Older snapshots omit live grants; an explicit false still revokes the pairing grant.
     internal fun effectiveAllowWrite(uiState: MobileUiState) = uiState.allowWrite ?: allowWrite
@@ -72,13 +76,34 @@ internal fun List<HarnessThreadSummary>.liveThreadFor(provider: Provider, sessio
 
 internal val RemoteRecentSession.rowKey get() = "$provider:$id"
 
+/** Pure bookkeeping of the inbox's "just finished" marks. */
+internal object UnreadRules {
+    /**
+     * [current] after the Mac's thread list went from [previous] to [next]: a thread
+     * that was running and is now idle is marked, unless it is the chat on screen
+     * ([openThreadId]). Marks of threads that no longer exist are dropped.
+     */
+    fun advance(
+        current: Set<String>, previous: List<HarnessThreadSummary>, next: List<HarnessThreadSummary>, openThreadId: String?,
+    ): Set<String> {
+        val before = previous.associateBy { it.threadId }
+        val finished = next.filter { it.status == "idle" && it.threadId != openThreadId && before[it.threadId]?.status == "running" }
+            .map { it.threadId }
+        val alive = next.mapTo(HashSet()) { it.threadId }
+        val kept = current.filterTo(LinkedHashSet()) { it in alive && it != openThreadId }
+        kept += finished
+        return if (kept == current) current else kept
+    }
+}
+
 class NocapViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
     private val vault = KeystoreVault(application)
     // The pairing in use, kept so a reconnect or a transcript fetch does not depend on the Keystore answering again.
     private var device: PairingRecord? = null
     private val mutableState = MutableStateFlow(MobileUiState())
     val state = mutableState.asStateFlow()
-    private val sessionState = MutableStateFlow(SessionUi())
+    // The inbox comes first. Only a chat left open before process death is reopened in its place.
+    private val sessionState = MutableStateFlow(SessionUi(homeVisible = saved.get<Boolean>(KEY_HOME) != false))
     val session = sessionState.asStateFlow()
 
     // JNI dispatch only signals. A single collector drains the latest full
@@ -101,9 +126,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private var nativeSignals = true
     private var networkSignal: Job? = null
     private var previewJob: Job? = null
-    /** The user asked for the start screen, so a reconnect must not pull them back into a chat. */
-    internal var home by mutableStateOf(saved.get<Boolean>(KEY_HOME) == true)
-        private set
+    /** The inbox is on screen, so a reconnect must not pull the user into a chat. */
+    private val home get() = sessionState.value.homeVisible
     /** Row key of the Mac session the last resume was sent for; its row shows the progress or the refusal. */
     internal var resumeTarget by mutableStateOf<String?>(null)
         private set
@@ -140,6 +164,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
                 if (next.lastError != previous.lastError || ack != previous.lastCommandAck) dismissedProblem = null
+                if (connected && previous.epoch == next.epoch) trackUnread(previous, next)
                 if (ack != null && ack != previous.lastCommandAck) {
                     val message = acknowledge(ack)
                     if (message is WsClientMsg.CreateThread && connected && previous.epoch == next.epoch) {
@@ -162,10 +187,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (previous.connection.status != "connected" || previous.epoch != next.epoch)
-                if (hello && !home && next.threads.none { it.threadId == next.selectedThreadId }) {
+                if (hello && !home && session.value.previewSource == null &&
+                    next.threads.none { it.threadId == next.selectedThreadId }) {
                     val wanted = saved.get<String>(KEY_SELECTED)
-                    (next.threads.find { it.threadId == wanted } ?: next.threads.firstOrNull())
-                        ?.let { NativeCore.nativeSelectThread(id, it.threadId) }
+                    val left = next.threads.find { it.threadId == wanted }
+                    // The chat the user left is gone: the inbox is where they choose the next one.
+                    if (left != null) NativeCore.nativeSelectThread(id, left.threadId) else markHome(true)
                 }
             }
         }
@@ -275,6 +302,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         device = null
         resumeTarget = null
         closeSessionPreview()
+        sessionState.update { if (it.unreadDoneIds.isEmpty()) it else it.copy(unreadDoneIds = emptySet()) }
         mutableState.value = MobileUiState()
     }
 
@@ -365,29 +393,40 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    /** Opens a live chat. This is the user's (or a new chat's) choice, so it also leaves the start screen and any preview. */
+    /** Opens a live chat. This is the user's (or a new chat's) choice, so it also leaves the inbox and any preview, and reads the chat. */
     fun selectThread(threadId: String) {
-        if (threadId.isNotEmpty()) markHome(false)
+        if (threadId.isNotEmpty()) {
+            markHome(false)
+            sessionState.update { if (threadId in it.unreadDoneIds) it.copy(unreadDoneIds = it.unreadDoneIds - threadId) else it }
+        }
         closeSessionPreview()
         NativeCore.nativeSelectThread(handle, threadId)
     }
 
-    /** Shows the start screen with the quick-start cards, and keeps it across reconnects until a chat is opened. */
+    /** Returns to the inbox, and keeps it across reconnects until a chat is opened. */
     fun showHome() {
         markHome(true)
         closeSessionPreview()
         NativeCore.nativeSelectThread(handle, "")
     }
 
-    private fun markHome(value: Boolean) {
-        if (home == value) return
-        home = value
-        saved[KEY_HOME] = value
+    /** [persist] is off for a transcript preview, which cannot be reopened after process death. */
+    private fun markHome(value: Boolean, persist: Boolean = true) {
+        sessionState.update { if (it.homeVisible == value) it else it.copy(homeVisible = value) }
+        if (persist && saved.get<Boolean>(KEY_HOME) != value) saved[KEY_HOME] = value
     }
 
     private fun forgetNavigation() {
-        markHome(false)
+        markHome(true)
         saved.remove<String>(KEY_SELECTED)
+    }
+
+    private fun trackUnread(previous: MobileUiState, next: MobileUiState) {
+        val open = next.selectedThreadId?.takeIf { !home && session.value.previewSource == null }
+        sessionState.update {
+            val marks = UnreadRules.advance(it.unreadDoneIds, previous.threads, next.threads, open)
+            if (marks === it.unreadDoneIds) it else it.copy(unreadDoneIds = marks)
+        }
     }
 
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
@@ -446,8 +485,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         return true
     }
 
-    fun createThread(provider: Provider, cwd: String?, settings: ProviderSettings, initialPrompt: String?): Boolean {
-        val sent = submit(CREATE) { WsClientMsg.CreateThread(it, provider, cwd, settings = settings, initialPrompt = initialPrompt) }
+    /** [createWorktree] asks the Mac to cut a Git worktree of [cwd] and run the chat there; it needs a folder. */
+    fun createThread(
+        provider: Provider, cwd: String?, settings: ProviderSettings, initialPrompt: String?, createWorktree: Boolean = false,
+    ): Boolean {
+        val sent = submit(CREATE) {
+            WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree && !cwd.isNullOrBlank(),
+                settings = settings, initialPrompt = initialPrompt)
+        }
         if (sent) resumeTarget = null
         return sent
     }
@@ -484,7 +529,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val provider = recent.providerKind ?: return
         val paired = device
         previewJob?.cancel()
-        sessionState.update { it.copy(previewSource = recent, previewTranscript = null, previewError = null) }
+        sessionState.update { it.copy(previewSource = recent, previewTranscript = null, previewError = null, homeVisible = false) }
         previewJob = viewModelScope.launch {
             val reply = if (paired == null) null else try {
                 withContext(Dispatchers.IO) {

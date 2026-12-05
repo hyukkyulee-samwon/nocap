@@ -6,16 +6,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.AgentInboxStatus
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.DeviceNames
 import com.nocap.mobile.ui.DiffLine
 import com.nocap.mobile.ui.DiffRules
 import com.nocap.mobile.ui.ErrorRules
 import com.nocap.mobile.ui.IdentityMask
+import com.nocap.mobile.ui.InboxRules
 import com.nocap.mobile.ui.Markdown
 import com.nocap.mobile.ui.MdAlign
 import com.nocap.mobile.ui.MdBlock
 import com.nocap.mobile.ui.MdInline
+import com.nocap.mobile.ui.ProjectGroupRules
 import com.nocap.mobile.ui.ProseRuns
 import com.nocap.mobile.ui.RateLimitRules
 import com.nocap.mobile.ui.SessionUi
@@ -24,6 +27,7 @@ import com.nocap.mobile.ui.StepStyle
 import com.nocap.mobile.ui.ToolCallRules
 import com.nocap.mobile.ui.ToolView
 import com.nocap.mobile.ui.TranscriptRules
+import com.nocap.mobile.ui.UnreadRules
 import com.nocap.mobile.ui.contrastRatio
 import com.nocap.mobile.ui.plainText
 import com.nocap.mobile.ui.providerChatSkin
@@ -476,18 +480,26 @@ class CoreModelsTest {
         assertEquals(40, DeviceNames.friendly("x".repeat(90), null, null).length)
     }
 
-    @Test fun providerChatSkinsAreDistinctAndHighContrastInLightAndDark() {
+    @Test fun providerChatSkinsShareOneWorkspaceAndStayHighContrastInLightAndDark() {
         val skins = Provider.entries.flatMap { provider -> listOf(false, true).map { providerChatSkin(provider, it) } }
-        // Six palettes, six canvases: no two chats can be mistaken for each other on either theme.
-        assertEquals(6, skins.map { it.canvas }.distinct().size)
-        assertEquals(6, skins.map { it.userBubble }.distinct().size)
-        assertEquals(6, skins.map { it.composerBorder }.distinct().size)
+        // One workspace per theme: canvas, bubble, composer, shapes and type are the same whichever provider is open.
+        for (dark in listOf(false, true)) {
+            val themed = skins.filter { it.dark == dark }
+            assertEquals(3, themed.size)
+            for (shared in listOf<(com.nocap.mobile.ui.ProviderChatSkin) -> Any?>({ it.canvas }, { it.topBar }, { it.card }, { it.userBubble },
+                { it.composer }, { it.composerBorder }, { it.divider }, { it.ink }, { it.userShape }, { it.composerShape }, { it.sendShape },
+                { it.titleFont }, { it.latinFont }, { it.userAlignEnd }, { it.userPrompt })) {
+                assertEquals(1, themed.map(shared).distinct().size)
+            }
+            // The provider shows only in its micro-accent and its step rows.
+            assertEquals(3, themed.map { it.accent }.distinct().size)
+            assertEquals(3, themed.map { it.stepStyle }.distinct().size)
+        }
         for (skin in skins) {
             val name = "${skin.provider} dark=${skin.dark}"
             assertEquals(name, skin.dark, relativeLuminance(skin.canvas) < .18)
-            assertEquals(name, skin.canvas, skin.topBar)
             // Body text clears WCAG AAA on every surface it sits on.
-            for (surface in listOf(skin.canvas, skin.card, skin.composer, skin.sheet)) {
+            for (surface in listOf(skin.canvas, skin.topBar, skin.card, skin.composer, skin.sheet)) {
                 assertTrue(name, contrastRatio(skin.ink, surface) >= 7.0)
             }
             assertTrue(name, contrastRatio(skin.userInk, skin.userBubble) >= 7.0)
@@ -502,56 +514,38 @@ class CoreModelsTest {
             assertTrue(name, contrastRatio(skin.onAction, skin.action) >= 4.5)
         }
 
-        // The signature colours and shapes of each app.
         val codex = providerChatSkin(Provider.Codex, false)
         val codexDark = providerChatSkin(Provider.Codex, true)
         assertEquals(Color.White, codex.canvas)
-        assertEquals(Color(0xFF212121), codexDark.canvas)
-        assertEquals(Color(0xFFF4F4F4), codex.userBubble)
-        assertEquals(Color(0xFF2F2F2F), codexDark.userBubble)
+        assertEquals(Color(0xFF0C0D10), codexDark.canvas)
         assertNull(codex.userBubbleBorder)
         assertTrue(codex.userAlignEnd)
-        assertEquals(300.dp, codex.userMaxWidth)
-        assertEquals(RoundedCornerShape(22.dp), codex.userShape)
-        assertEquals(RoundedCornerShape(26.dp), codex.composerShape)
-        assertEquals(Color(0xFF0D0D0D) to Color.White, codex.send to codex.onSend)
-        assertEquals(Color.White to Color(0xFF0D0D0D), codexDark.send to codexDark.onSend)
+        assertFalse(codex.userPrompt)
+        assertEquals(RoundedCornerShape(18.dp), codex.userShape)
+        assertEquals(RoundedCornerShape(20.dp), codex.composerShape)
         assertEquals(CircleShape, codex.sendShape)
-        assertEquals(Color(0xFF171717), codex.code)
+        assertEquals(FontFamily.SansSerif, codex.titleFont)
+        assertNull(codex.latinFont)
+        // Codex is monochrome: ink on paper, and the reverse in the dark.
+        assertEquals(Color(0xFF111318) to Color.White, codex.send to codex.onSend)
+        assertEquals(Color(0xFFF4F5F7) to Color(0xFF111318), codexDark.send to codexDark.onSend)
+        assertEquals(codex.ink, codex.accentInk)
         assertEquals(StepStyle.Inline, codex.stepStyle)
 
+        // Claude is terracotta, deepened where it has to be read as text on white.
         val claude = providerChatSkin(Provider.Claude, false)
-        val claudeDark = providerChatSkin(Provider.Claude, true)
-        assertEquals(Color(0xFFFAF9F5), claude.canvas)
-        assertEquals(Color(0xFF262624), claudeDark.canvas)
-        assertEquals(Color(0xFFE8E4D9), claude.divider)
-        assertEquals(Color(0xFFF0EEE6), claude.userBubble)
-        assertEquals(Color(0xFF1E1E1C), claudeDark.userBubble)
-        assertFalse(claude.userAlignEnd)
-        assertTrue(claude.userPrompt)
+        assertEquals(Color(0xFFD97757), claude.accent)
         assertEquals(Color(0xFFD97757), claude.send)
-        assertEquals(Color(0xFFD97757), claudeDark.accent)
-        assertEquals(RoundedCornerShape(12.dp), claude.sendShape)
-        assertEquals(RoundedCornerShape(20.dp), claude.composerShape)
-        assertEquals(FontFamily.Serif, claude.titleFont)
-        assertEquals(FontFamily.Serif, claude.latinFont)
+        assertEquals(Color(0xFFA8502F), claude.accentInk)
         assertEquals(StepStyle.Tree, claude.stepStyle)
 
+        // Antigravity is Gemini blue.
         val antigravity = providerChatSkin(Provider.Antigravity, false)
         val antigravityDark = providerChatSkin(Provider.Antigravity, true)
-        assertEquals(Color(0xFFF8FAFD), antigravity.canvas)
-        assertEquals(Color(0xFF13161C), antigravityDark.canvas)
-        assertEquals(Color(0xFFE8F0FE), antigravity.userBubble)
-        assertEquals(Color(0xFF17305A), antigravity.userInk)
-        assertEquals(Color(0xFF1E2B45), antigravityDark.userBubble)
-        assertTrue(antigravity.userAlignEnd)
-        assertEquals(RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomEnd = 20.dp, bottomStart = 20.dp), antigravity.userShape)
-        assertEquals(Color(0xFF1A73E8), antigravity.send)
-        assertEquals(Color(0xFF4C8DF6), antigravityDark.send)
-        assertEquals(CircleShape, antigravity.sendShape)
-        assertEquals(RoundedCornerShape(22.dp), antigravity.composerShape)
+        assertEquals(Color(0xFF2563EB), antigravity.accent)
+        assertEquals(Color(0xFF60A5FA), antigravityDark.accent)
+        assertEquals(antigravity.accent, antigravity.send)
         assertEquals(StepStyle.Card, antigravity.stepStyle)
-        assertNull(antigravity.latinFont)
     }
 
     @Test fun contrastRatioMatchesWcagReferenceValues() {
@@ -778,5 +772,157 @@ class CoreModelsTest {
         assertEquals(0, DiffRules.hidden(40))
         assertEquals(1, DiffRules.hidden(41))
         assertEquals(460, DiffRules.hidden(500))
+    }
+
+    // ---- Inbox and projects ------------------------------------------------
+
+    private fun live(
+        id: String, provider: Provider, status: String = "idle", cwd: String? = null, approvals: ULong = 0uL,
+        updatedAt: String = time, turn: String? = null, resume: String? = null,
+    ) = HarnessThreadSummary(threadId = id, nativeResumeId = resume, provider = provider, title = "작업 $id", cwd = cwd, status = status,
+        activeTurnId = turn, settings = provider.defaultSettings(), pendingApprovalCount = approvals, epoch = "a", lastSeq = 1uL,
+        updatedAt = updatedAt)
+
+    private fun ids(rows: List<HarnessThreadSummary>) = rows.map { it.threadId }
+
+    @Test fun inboxPartitionsLiveThreadsByUrgency() {
+        val threads = listOf(
+            live("idle", Provider.Codex),
+            live("done", Provider.Claude),
+            live("run", Provider.Antigravity, status = "running", turn = "t1"),
+            // An approval outranks the running turn that is waiting on it, and an unread mark.
+            live("ask", Provider.Claude, status = "running", approvals = 2uL, turn = "t2"),
+            live("ask-status", Provider.Codex, status = "needs_approval"),
+            // An active turn counts as working even before the status catches up.
+            live("turn", Provider.Codex, turn = "t3"),
+        )
+        val unread = setOf("done", "ask", "run")
+        assertEquals(AgentInboxStatus.NeedsYou, InboxRules.statusOf(threads[3], unread))
+        assertEquals(AgentInboxStatus.Working, InboxRules.statusOf(threads[2], unread))
+        assertEquals(AgentInboxStatus.DoneUnread, InboxRules.statusOf(threads[1], unread))
+        assertEquals(AgentInboxStatus.Idle, InboxRules.statusOf(threads[1], emptySet()))
+        assertEquals(listOf(AgentInboxStatus.NeedsYou, AgentInboxStatus.Working, AgentInboxStatus.DoneUnread, AgentInboxStatus.Idle),
+            AgentInboxStatus.entries.sorted())
+
+        val sections = InboxRules.partition(threads, unread)
+        assertEquals(setOf("ask", "ask-status"), ids(sections.needsYou).toSet())
+        assertEquals(setOf("run", "turn"), ids(sections.working).toSet())
+        assertEquals(listOf("done"), ids(sections.doneUnread))
+        assertEquals(listOf("idle"), ids(sections.idleLive))
+        assertFalse(sections.isEmpty)
+        assertTrue(InboxRules.partition(emptyList(), unread).isEmpty)
+    }
+
+    @Test fun inboxSectionsAreNewestFirstAndNarrowByProviderAndSearch() {
+        val threads = listOf(
+            live("old", Provider.Codex, status = "running", updatedAt = "2026-12-01T00:00:00Z"),
+            live("new", Provider.Claude, status = "running", cwd = "/Users/me/dev/app/.nocap-worktrees/fix-login",
+                updatedAt = "2026-12-05T09:00:00+09:00"),
+            live("mid", Provider.Codex, status = "running", cwd = "/Users/me/dev/site", updatedAt = "2026-12-03T00:00:00Z"),
+        )
+        assertEquals(listOf("new", "mid", "old"), ids(InboxRules.partition(threads, emptySet()).working))
+        assertEquals(listOf("mid", "old"), ids(InboxRules.partition(threads, emptySet(), providerFilter = Provider.Codex).working))
+        // The search reads the title, the folder, the worktree and the provider.
+        assertEquals(listOf("new"), ids(InboxRules.partition(threads, emptySet(), query = " Fix-Login ").working))
+        assertEquals(listOf("mid"), ids(InboxRules.partition(threads, emptySet(), query = "site").working))
+        assertEquals(listOf("new"), ids(InboxRules.partition(threads, emptySet(), query = "claude").working))
+        assertTrue(InboxRules.partition(threads, emptySet(), query = "site", providerFilter = Provider.Claude).isEmpty)
+    }
+
+    @Test fun worktreeBadgeNamesTheSlugAndProjectRootIsTheRepository() {
+        assertEquals("fix-login", InboxRules.worktreeBadge("/Users/me/dev/app/.nocap-worktrees/fix-login"))
+        assertEquals("fix-login", InboxRules.worktreeBadge("/Users/me/dev/app/.nocap-worktrees/fix-login/src/ui"))
+        assertEquals("feat-x", InboxRules.worktreeBadge("/Users/me/dev/app/.claude/worktrees/feat-x"))
+        assertNull(InboxRules.worktreeBadge("/Users/me/dev/app"))
+        assertNull(InboxRules.worktreeBadge("/Users/me/dev/app/.nocap-worktrees/"))
+        assertNull(InboxRules.worktreeBadge(null))
+        assertEquals("/Users/me/dev/app", InboxRules.projectRoot("/Users/me/dev/app/.nocap-worktrees/fix-login/src"))
+        assertEquals("/Users/me/dev/app", InboxRules.projectRoot("/Users/me/dev/app/"))
+        assertEquals("app", InboxRules.folderName(InboxRules.projectRoot("/Users/me/dev/app/.claude/worktrees/feat-x")))
+    }
+
+    private fun recent(id: String, provider: String, cwd: String?, project: String? = null, resumable: Boolean = true) =
+        RemoteRecentSession(id = id, provider = provider, title = "기록 $id", cwd = cwd, project = project,
+            updatedAt = "2026-12-02T00:00:00Z", resumeId = "r-$id", cliResumable = resumable)
+
+    @Test fun projectsMergeEveryProviderUnderOneNameAndRollUpTheMostUrgentStatus() {
+        val app = "/Users/me/dev/app"
+        val threads = listOf(
+            live("codex", Provider.Codex, cwd = app),
+            // A worktree belongs to the repository it was cut from.
+            live("claude", Provider.Claude, status = "running", cwd = "$app/.nocap-worktrees/fix-login", turn = "t"),
+            live("site", Provider.Claude, cwd = "/Users/me/dev/site", approvals = 1uL),
+            live("docs", Provider.Codex, cwd = "/Users/me/dev/docs", resume = "r-twin"),
+        )
+        val recents = listOf(
+            recent("agy", "antigravity", app, project = "nocap", resumable = false),
+            // Already open as the live "docs" thread: listed once, live.
+            recent("twin", "codex", "/Users/me/dev/docs"),
+            recent("loose", "claude", null),
+        )
+        val workspaces = listOf(RecentWorkspace("/Users/me/dev/empty", "empty", "codex"))
+        val groups = ProjectGroupRules.build(threads, recents, workspaces, unreadDoneIds = setOf("codex", "docs"))
+        assertEquals(listOf("site", "nocap", "docs", "", "empty"), groups.map { it.name })
+        assertEquals(listOf(AgentInboxStatus.NeedsYou, AgentInboxStatus.Working, AgentInboxStatus.DoneUnread, AgentInboxStatus.Idle,
+            AgentInboxStatus.Idle), groups.map { it.status })
+
+        val merged = groups[1]
+        assertEquals(app, merged.cwd)
+        assertEquals(setOf(Provider.Codex, Provider.Claude, Provider.Antigravity), merged.providers)
+        assertEquals(setOf("codex", "claude"), ids(merged.liveThreads).toSet())
+        assertEquals(listOf("agy"), merged.recentSessions.map { it.id })
+
+        val docs = groups[2]
+        assertEquals(listOf("docs"), ids(docs.liveThreads))
+        assertTrue(docs.recentSessions.isEmpty())
+        // Chats with no folder share one unnamed group, and a workspace with no chats is still a project.
+        assertNull(groups[3].cwd)
+        assertEquals(listOf("loose"), groups[3].recentSessions.map { it.id })
+        assertEquals("/Users/me/dev/empty", groups[4].cwd)
+        assertTrue(groups[4].liveThreads.isEmpty() && groups[4].recentSessions.isEmpty())
+
+        // Without the unread mark the docs project is idle; a provider filter keeps only that provider's chats.
+        assertEquals(AgentInboxStatus.Idle, ProjectGroupRules.build(threads, recents, workspaces, emptySet()).first { it.name == "docs" }.status)
+        val claudeOnly = ProjectGroupRules.build(threads, recents, workspaces, emptySet(), providerFilter = Provider.Claude)
+        assertEquals(listOf("site", "nocap", ""), claudeOnly.map { it.name })
+        assertEquals(setOf(Provider.Claude), claudeOnly[1].providers)
+        assertEquals(listOf("nocap"), ProjectGroupRules.build(threads, recents, workspaces, emptySet(), query = "fix-login").map { it.name })
+    }
+
+    @Test fun createThreadCarriesTheWorktreeRequestOnlyWhenAsked() {
+        assertWire("""{"op":"create_thread","command_id":"w","provider":"codex","cwd":"/work/app","create_worktree":true}""",
+            WsClientMsg.CreateThread("w", Provider.Codex, "/work/app", createWorktree = true))
+        assertWire("""{"op":"create_thread","command_id":"w2","provider":"claude","cwd":"/work/app","create_worktree":true,
+            "initial_prompt":"시작","settings":{"provider":"claude","permission_mode":"plan"}}""",
+            WsClientMsg.CreateThread("w2", Provider.Claude, "/work/app", createWorktree = true,
+                settings = ProviderSettings.Claude(permissionMode = "plan"), initialPrompt = "시작"))
+        assertFalse(WsClientMsg.CreateThread("w3", Provider.Codex, "/work/app").toWireJson().contains("create_worktree"))
+        assertFalse(WireJson.decodeFromString<WsClientMsg>("""{"op":"create_thread","command_id":"w4","provider":"codex"}""")
+            .let { it as WsClientMsg.CreateThread }.createWorktree)
+    }
+
+    @Test fun finishedTurnsAreUnreadUntilTheirChatIsOpened() {
+        val running = listOf(live("a", Provider.Codex, status = "running"), live("b", Provider.Claude, status = "running"),
+            live("c", Provider.Antigravity))
+        val finished = listOf(live("a", Provider.Codex), live("b", Provider.Claude), live("c", Provider.Antigravity))
+        // The chat on screen is read as it finishes; an idle thread that stays idle is not news.
+        assertEquals(setOf("a"), UnreadRules.advance(emptySet(), running, finished, openThreadId = "b"))
+        assertEquals(setOf("a", "b"), UnreadRules.advance(emptySet(), running, finished, openThreadId = null))
+        // Still running, waiting on an approval, or new to the list: nothing finished.
+        assertTrue(UnreadRules.advance(emptySet(), running, running, null).isEmpty())
+        assertTrue(UnreadRules.advance(emptySet(), running, listOf(live("a", Provider.Codex, status = "needs_approval")), null).isEmpty())
+        assertTrue(UnreadRules.advance(emptySet(), emptyList(), finished, null).isEmpty())
+        // Marks last until the chat is opened or closed on the Mac.
+        val marks = setOf("a", "b")
+        assertSame(marks, UnreadRules.advance(marks, finished, finished, null))
+        assertEquals(setOf("b"), UnreadRules.advance(marks, finished, finished, openThreadId = "a"))
+        assertEquals(setOf("a"), UnreadRules.advance(marks, finished, finished.take(1), null))
+    }
+
+    @Test fun theInboxIsTheFirstScreen() {
+        val launch = SessionUi()
+        assertTrue(launch.homeVisible)
+        assertTrue(launch.unreadDoneIds.isEmpty())
+        assertNull(launch.previewSource)
     }
 }
