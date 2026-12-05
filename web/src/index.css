@@ -71,12 +71,14 @@
   --ok-ink: #4ade80;
 }
 
-/* ── Provider skins ───────────────────────────────────────────────────────
-   The chat pane wears the look of the app its provider ships: Codex/ChatGPT,
-   Claude Desktop, or Antigravity. A skin sets the `--chat-*` palette and remaps
-   the app tokens, so every descendant (Markdown, diffs, the docked approval
-   card, the Turn Diff drawer) follows without knowing which skin it is in.
-   Outside a skin the `--chat-*` names fall back to the neutral nocap tokens. */
+/* ── Unified workspace chrome ─────────────────────────────────────────────
+   Every chat pane wears one calm palette, whichever provider is behind it:
+   switching provider never flips the canvas or the typeface. A provider is
+   told apart only by its micro-accent (`--chat-accent*`, send and primary
+   buttons, composer focus). The scope sets the `--chat-*` palette and remaps
+   the app tokens, so every descendant (Markdown, diffs, the approval card,
+   the diff inspector) follows. Outside a scope the `--chat-*` names fall back
+   to the neutral nocap tokens. */
 :root {
   --chat-canvas: var(--surface);
   --chat-header-bg: var(--surface);
@@ -108,309 +110,262 @@
   --chat-pill-border: var(--border);
   --chat-font: inherit;
   --chat-prose-font: inherit;
+  --status-needs-you: #f59e0b;
+  --status-working: #3b82f6;
+  --status-done: #10b981;
+  --status-idle: var(--ink-muted);
 }
 
-[data-provider-skin] {
+/* Shared chrome · light */
+:is([data-provider-skin], [data-chat-provider]) {
+  --chat-canvas: #ffffff;
+  --chat-header-bg: #ffffff;
+  --chat-header-border: #e6e8ec;
+  --chat-raised: #ffffff;
+  --chat-user-bg: #f7f8fa;
+  --chat-user-border: #e6e8ec;
+  --chat-user-ink: #111318;
+  --chat-composer-bg: #ffffff;
+  --chat-composer-border: #d9dce3;
+  --chat-composer-focus: #6b7280;
+  --chat-composer-shadow: 0 1px 2px rgba(17, 19, 24, 0.04), 0 4px 16px rgba(17, 19, 24, 0.04);
+  --chat-card-bg: #f7f8fa;
+  --chat-card-border: #e6e8ec;
+  --chat-code-bg: #f7f8fa;
+  --chat-code-head: #eff1f4;
+  --chat-term-bg: #0d0f14;
+  --chat-term-ink: #edeff5;
+  --chat-term-muted: #9097a6;
+  --chat-term-border: rgba(255, 255, 255, 0.08);
+  --chat-pill-bg: #f7f8fa;
+  --chat-pill-border: #e6e8ec;
+  --chat-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  --chat-prose-font: inherit;
+  --surface-subtle: #f7f8fa;
+  --surface-hover: #eef0f3;
+  --border: #e6e8ec;
+  --border-strong: #d9dce3;
+  --ink: #111318;
+  --ink-secondary: #4b5160;
+  --ink-muted: #656c7a;
+  --danger-ink: #b42318;
+  --warn-ink: #92400e;
+  --ok-ink: #166534;
   background-color: var(--chat-canvas);
   color: var(--ink);
   font-family: var(--chat-font);
   --bg: var(--chat-canvas);
   --surface: var(--chat-raised);
 }
-
-/* 1 · OpenAI Codex Desktop / ChatGPT */
-[data-provider-skin="codex"] {
-  --chat-canvas: #ffffff;
-  --chat-header-bg: #ffffff;
-  --chat-header-border: #ebebeb;
-  --chat-raised: #ffffff;
-  --chat-user-bg: #f4f4f4;
-  --chat-user-border: transparent;
-  --chat-user-ink: #0d0d0d;
-  --chat-composer-bg: #ffffff;
-  --chat-composer-border: #dfdfdf;
-  --chat-composer-focus: #767676;
-  --chat-composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-  --chat-card-bg: #f9f9f9;
-  --chat-card-border: #ebebeb;
-  --chat-code-bg: #f9f9f9;
-  --chat-code-head: #f1f1f1;
-  --chat-term-bg: #171717;
-  --chat-term-ink: #ececec;
-  --chat-term-muted: #a3a3a3;
-  --chat-term-border: rgba(255, 255, 255, 0.1);
-  --chat-accent: #0d0d0d;
-  --chat-accent-2: #0d0d0d;
-  --chat-accent-ink: #0d0d0d;
-  --chat-accent-soft: #f4f4f4;
-  --chat-send-bg: #0d0d0d;
-  --chat-send-ink: #ffffff;
-  --chat-send-hover: #2f2f2f;
-  --chat-pill-bg: #f4f4f4;
-  --chat-pill-border: #ebebeb;
-  --chat-font: "Söhne", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
-  --chat-prose-font: inherit;
-  --surface-subtle: #f4f4f4;
-  --surface-hover: #ececec;
-  --border: #ebebeb;
-  --border-strong: #dfdfdf;
-  --ink: #0d0d0d;
-  --ink-secondary: #5d5d5d;
-  --ink-muted: #636363;
-  --danger-ink: #b42318;
-  --warn-ink: #92400e;
-  --ok-ink: #166534;
-  --btn-primary-bg: #0d0d0d;
-  --btn-primary-ink: #ffffff;
-  --btn-primary-hover: #2f2f2f;
-}
-.dark [data-provider-skin="codex"] {
-  --chat-canvas: #212121;
-  --chat-header-bg: #212121;
-  --chat-header-border: #303030;
-  --chat-raised: #2f2f2f;
-  --chat-user-bg: #2f2f2f;
-  --chat-user-ink: #ececec;
-  --chat-composer-bg: #303030;
-  --chat-composer-border: #424242;
-  --chat-composer-focus: #989898;
-  --chat-composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
-  --chat-card-bg: #2a2a2a;
-  --chat-card-border: #383838;
-  --chat-code-bg: #171717;
-  --chat-code-head: #2a2a2a;
-  --chat-term-bg: #171717;
-  --chat-term-border: #303030;
-  --chat-accent: #ececec;
-  --chat-accent-2: #ececec;
-  --chat-accent-ink: #ececec;
-  --chat-accent-soft: #2f2f2f;
-  --chat-send-bg: #ffffff;
-  --chat-send-ink: #0d0d0d;
-  --chat-send-hover: #d9d9d9;
-  --chat-pill-bg: #2a2a2a;
-  --chat-pill-border: #383838;
-  --surface-subtle: #2a2a2a;
-  --surface-hover: #3a3a3a;
-  --border: #303030;
-  --border-strong: #424242;
-  --ink: #ececec;
-  --ink-secondary: #b4b4b4;
-  --ink-muted: #ababab;
-  --danger-ink: #ff9696;
-  --warn-ink: #fbbf24;
-  --ok-ink: #4ade80;
-  --btn-primary-bg: #ffffff;
-  --btn-primary-ink: #0d0d0d;
-  --btn-primary-hover: #d9d9d9;
-}
-
-/* 2 · Anthropic Claude Desktop / Claude Code */
-[data-provider-skin="claude"] {
-  --chat-canvas: #faf9f5;
-  --chat-header-bg: #faf9f5;
-  --chat-header-border: #e8e4d9;
-  --chat-raised: #ffffff;
-  --chat-user-bg: #f0eee6;
-  --chat-user-border: #e4e0d4;
-  --chat-user-ink: #1f1e1d;
-  --chat-composer-bg: #fffefa;
-  --chat-composer-border: #ddd8ca;
-  --chat-composer-focus: #98644f;
-  --chat-composer-shadow: 0 2px 14px rgba(105, 82, 58, 0.07);
-  --chat-card-bg: #f5f3ec;
-  --chat-card-border: #e8e4d9;
-  --chat-code-bg: #f5f3ec;
-  --chat-code-head: #eeebe1;
-  --chat-term-bg: #1f1e1d;
-  --chat-term-ink: #f0eee6;
-  --chat-term-muted: #a6a49b;
-  --chat-term-border: rgba(255, 255, 255, 0.1);
-  --chat-accent: #d97757;
-  --chat-accent-2: #d97757;
-  --chat-accent-ink: #984425;
-  --chat-accent-soft: rgba(217, 119, 87, 0.12);
-  --chat-send-bg: #d97757;
-  --chat-send-ink: #221610;
-  --chat-send-hover: #e3896b;
-  --chat-pill-bg: #f0eee6;
-  --chat-pill-border: #e4e0d4;
-  --chat-font: "Styrene B", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
-  --chat-prose-font: "Nocap Hangul", "Anthropic Serif", "Tiempos Text", ui-serif, Georgia, Cambria, "Times New Roman", Times, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", serif;
-  --surface-subtle: #f0eee6;
-  --surface-hover: #e8e5da;
-  --border: #e8e4d9;
-  --border-strong: #ddd8ca;
-  --ink: #1f1e1d;
-  --ink-secondary: #5e5d59;
-  --ink-muted: #6b6a64;
-  /* Text-bearing buttons take the deeper terracotta, which carries white at AA. */
-  --btn-primary-bg: #b0502f;
-  --btn-primary-ink: #ffffff;
-  --btn-primary-hover: #9a4426;
-  --danger-ink: #b42318;
-  --warn-ink: #92400e;
-  --ok-ink: #166534;
-}
-.dark [data-provider-skin="claude"] {
-  --chat-canvas: #262624;
-  --chat-header-bg: #262624;
-  --chat-header-border: #393834;
-  --chat-raised: #30302e;
-  --chat-user-bg: #1e1e1c;
-  --chat-user-border: #383733;
-  --chat-user-ink: #f0eee6;
-  --chat-composer-bg: #30302e;
-  --chat-composer-border: #45443e;
-  --chat-composer-focus: #cd967e;
-  --chat-composer-shadow: 0 2px 14px rgba(0, 0, 0, 0.3);
-  --chat-card-bg: #2d2d2a;
-  --chat-card-border: #3d3c37;
-  --chat-code-bg: #1e1e1c;
-  --chat-code-head: #2a2a27;
-  --chat-term-bg: #1a1a18;
-  --chat-term-border: #383733;
-  --chat-accent-ink: #e38b6c;
-  --chat-accent-soft: rgba(217, 119, 87, 0.16);
-  --chat-pill-bg: #1e1e1c;
-  --chat-pill-border: #383733;
-  --surface-subtle: #1e1e1c;
-  --surface-hover: #3a3936;
-  --border: #393834;
-  --border-strong: #45443e;
-  --ink: #f0eee6;
-  --ink-secondary: #c2c0b6;
-  --ink-muted: #aba99f;
-  --danger-ink: #ff9696;
-  --warn-ink: #fbbf24;
-  --ok-ink: #4ade80;
-}
-
-/* 3 · Google Antigravity 2.0 */
-[data-provider-skin="antigravity"] {
-  --chat-canvas: #f8fafd;
-  --chat-header-bg: #f8fafd;
-  --chat-header-border: #e1e8f4;
-  --chat-raised: #ffffff;
-  --chat-user-bg: #e8f0fe;
-  --chat-user-border: #d2e3fc;
-  --chat-user-ink: #17305a;
-  --chat-composer-bg: #ffffff;
-  --chat-composer-border: #cfddf2;
-  --chat-composer-focus: #1a73e8;
-  --chat-composer-shadow: 0 4px 18px rgba(26, 115, 232, 0.08);
-  --chat-card-bg: #ffffff;
-  --chat-card-border: #dce6f5;
-  --chat-code-bg: #f1f5fb;
-  --chat-code-head: #e7eef9;
-  --chat-term-bg: #131722;
-  --chat-term-ink: #e3e8f0;
-  --chat-term-muted: #9aa6b8;
-  --chat-term-border: rgba(255, 255, 255, 0.1);
-  --chat-accent: #1a73e8;
-  --chat-accent-2: #7b61ff;
-  --chat-accent-ink: #0b57d0;
-  --chat-accent-soft: #e8f0fe;
-  --chat-send-bg: #1a73e8;
-  --chat-send-ink: #ffffff;
-  --chat-send-hover: #1765cc;
-  --chat-pill-bg: #eef3fb;
-  --chat-pill-border: #d7e2f3;
-  --chat-font: "Google Sans Text", "Google Sans", "Product Sans", Roboto, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
-  --chat-prose-font: inherit;
-  --surface-subtle: #eef3fb;
-  --surface-hover: #e3ebf8;
-  --border: #e1e8f4;
-  --border-strong: #cfddf2;
-  --ink: #1b1c1f;
-  --ink-secondary: #444a54;
-  --ink-muted: #5f6368;
-  --btn-primary-bg: #0b57d0;
-  --btn-primary-ink: #ffffff;
-  --btn-primary-hover: #0842a0;
-  --danger-ink: #b42318;
-  --warn-ink: #92400e;
-  --ok-ink: #166534;
-}
-.dark [data-provider-skin="antigravity"] {
-  --chat-canvas: #13161c;
-  --chat-header-bg: #13161c;
-  --chat-header-border: #252d3d;
-  --chat-raised: #1c222e;
-  --chat-user-bg: #1e2b45;
-  --chat-user-border: #2d4066;
-  --chat-user-ink: #e2ecff;
-  --chat-composer-bg: #1c222e;
-  --chat-composer-border: #2e3a50;
-  --chat-composer-focus: #669df6;
-  --chat-composer-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
-  --chat-card-bg: #181c25;
-  --chat-card-border: #283143;
-  --chat-code-bg: #0e1116;
-  --chat-code-head: #1a1f29;
-  --chat-term-bg: #0e1116;
-  --chat-term-muted: #8e98a8;
-  --chat-term-border: #252d3d;
-  --chat-accent: #669df6;
-  --chat-accent-2: #9d8bff;
-  --chat-accent-ink: #8ab4f8;
-  --chat-accent-soft: rgba(102, 157, 246, 0.14);
-  --chat-send-bg: #1a73e8;
-  --chat-send-hover: #1765cc;
-  --chat-pill-bg: #1a1f29;
-  --chat-pill-border: #2a3447;
-  --surface-subtle: #1a1f29;
-  --surface-hover: #252d3d;
-  --border: #252d3d;
-  --border-strong: #2e3a50;
-  --ink: #e3e8f0;
-  --ink-secondary: #b4bdcc;
-  --ink-muted: #8e98a8;
-  --btn-primary-bg: #a8c7fa;
-  --btn-primary-ink: #062e6f;
-  --btn-primary-hover: #c2d8fc;
+/* Shared chrome · dark */
+.dark :is([data-provider-skin], [data-chat-provider]) {
+  --chat-canvas: #0d0f14;
+  --chat-header-bg: #0d0f14;
+  --chat-header-border: #232734;
+  --chat-raised: #14171f;
+  --chat-user-bg: #14171f;
+  --chat-user-border: #232734;
+  --chat-user-ink: #edeff5;
+  --chat-composer-bg: #14171f;
+  --chat-composer-border: #2e3342;
+  --chat-composer-focus: #8b91a1;
+  --chat-composer-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 20px rgba(0, 0, 0, 0.28);
+  --chat-card-bg: #14171f;
+  --chat-card-border: #232734;
+  --chat-code-bg: #0a0c10;
+  --chat-code-head: #191d27;
+  --chat-term-bg: #0a0c10;
+  --chat-term-border: #232734;
+  --chat-pill-bg: #14171f;
+  --chat-pill-border: #232734;
+  --surface-subtle: #14171f;
+  --surface-hover: #1c202b;
+  --border: #232734;
+  --border-strong: #2e3342;
+  --ink: #edeff5;
+  --ink-secondary: #b3b8c5;
+  --ink-muted: #8b91a1;
   --danger-ink: #f87171;
   --warn-ink: #fbbf24;
   --ok-ink: #4ade80;
 }
 
+/* Micro-accent 1 · Codex — monochrome */
+:is([data-provider-skin="codex"], [data-chat-provider="codex"]) {
+  --chat-accent: #111318;
+  --chat-accent-2: #111318;
+  --chat-accent-ink: #111318;
+  --chat-accent-soft: #f0f1f4;
+  --chat-send-bg: #111318;
+  --chat-send-ink: #ffffff;
+  --chat-send-hover: #2a2e38;
+  --btn-primary-bg: #111318;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #2a2e38;
+}
+.dark :is([data-provider-skin="codex"], [data-chat-provider="codex"]) {
+  --chat-accent: #f4f5f7;
+  --chat-accent-2: #f4f5f7;
+  --chat-accent-ink: #f4f5f7;
+  --chat-accent-soft: #1c202b;
+  --chat-send-bg: #f4f5f7;
+  --chat-send-ink: #0d0f14;
+  --chat-send-hover: #d9dce3;
+  --btn-primary-bg: #f4f5f7;
+  --btn-primary-ink: #0d0f14;
+  --btn-primary-hover: #d9dce3;
+}
+
+/* Micro-accent 2 · Claude — terracotta */
+:is([data-provider-skin="claude"], [data-chat-provider="claude"]) {
+  --chat-accent: #d97757;
+  --chat-accent-2: #c45d3e;
+  /* Small accent text takes a deeper terracotta, which holds AA on white. */
+  --chat-accent-ink: #b4512f;
+  --chat-accent-soft: rgba(217, 119, 87, 0.1);
+  --chat-composer-focus: #c45d3e;
+  --chat-send-bg: #d97757;
+  --chat-send-ink: #221610;
+  --chat-send-hover: #c45d3e;
+  --btn-primary-bg: #b4512f;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #9a4426;
+}
+.dark :is([data-provider-skin="claude"], [data-chat-provider="claude"]) {
+  --chat-accent: #e5896b;
+  --chat-accent-2: #d97757;
+  --chat-accent-ink: #e5896b;
+  --chat-accent-soft: rgba(229, 137, 107, 0.14);
+  --chat-composer-focus: #e5896b;
+  --chat-send-bg: #e5896b;
+  --chat-send-ink: #1a0f0a;
+  --chat-send-hover: #efa088;
+  --btn-primary-bg: #e5896b;
+  --btn-primary-ink: #1a0f0a;
+  --btn-primary-hover: #efa088;
+}
+
+/* Micro-accent 3 · Antigravity — Gemini blue */
+:is([data-provider-skin="antigravity"], [data-chat-provider="antigravity"]) {
+  --chat-accent: #2563eb;
+  --chat-accent-2: #4285f4;
+  --chat-accent-ink: #1d4ed8;
+  --chat-accent-soft: rgba(37, 99, 235, 0.08);
+  --chat-composer-focus: #2563eb;
+  --chat-send-bg: #2563eb;
+  --chat-send-ink: #ffffff;
+  --chat-send-hover: #1d4ed8;
+  --btn-primary-bg: #2563eb;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #1d4ed8;
+}
+.dark :is([data-provider-skin="antigravity"], [data-chat-provider="antigravity"]) {
+  --chat-accent: #60a5fa;
+  --chat-accent-2: #8ab4f8;
+  --chat-accent-ink: #60a5fa;
+  --chat-accent-soft: rgba(96, 165, 250, 0.14);
+  --chat-composer-focus: #60a5fa;
+  --chat-send-bg: #60a5fa;
+  --chat-send-ink: #0a1220;
+  --chat-send-hover: #93c5fd;
+  --btn-primary-bg: #60a5fa;
+  --btn-primary-ink: #0a1220;
+  --btn-primary-hover: #93c5fd;
+}
+
 /* Fenced code, inline code and table heads read these two tokens. */
-[data-provider-skin] .md-prose {
+:is([data-provider-skin], [data-chat-provider]) .md-prose {
   --surface: var(--chat-code-bg);
   --surface-subtle: var(--chat-code-head);
 }
 /* The drawer is a top-layer dialog: it inherits the palette, not the canvas. */
-[data-provider-skin] dialog {
+:is([data-provider-skin], [data-chat-provider]) dialog {
   font-family: var(--chat-font);
 }
 
-/* Assistant prose, at the measure each app sets its replies in. */
+/* Assistant prose: one measure and one sans face for every provider. */
 .chat-prose .md-prose {
+  font-family: var(--chat-prose-font);
   font-size: 15px;
   line-height: 1.72;
 }
-[data-provider-skin="antigravity"] .chat-prose .md-prose {
-  line-height: 1.7;
-}
-.claude-prose .md-prose {
-  font-family: var(--chat-prose-font);
-  font-size: 15.5px;
-  line-height: 1.75;
-}
-.claude-prose .md-prose h1,
-.claude-prose .md-prose h2,
-.claude-prose .md-prose h3,
-.claude-prose .md-prose h4 {
+.chat-prose .md-prose h1,
+.chat-prose .md-prose h2,
+.chat-prose .md-prose h3,
+.chat-prose .md-prose h4 {
   font-weight: 600;
   letter-spacing: -0.01em;
-}
-/* Tables use the interface face. Code keeps its monospace face. */
-.claude-prose .md-prose table {
-  font-family: var(--chat-font);
 }
 .chat-prose .md-prose.md-prose-compact {
   font-size: 12.5px;
   line-height: 1.6;
+}
+
+/* ── Status dots ──────────────────────────────────────────────────────────
+   The four inbox states. Use `.status-dot` with `data-status="needs-you |
+   working | done | idle"` (or the matching `.status-dot-*` class). */
+.status-dot {
+  --status-color: var(--status-idle);
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background-color: var(--status-color);
+}
+.status-dot[data-size="sm"] { width: 0.375rem; height: 0.375rem; }
+.status-dot[data-status="needs-you"], .status-dot-needs-you { --status-color: var(--status-needs-you); }
+.status-dot[data-status="working"], .status-dot-working { --status-color: var(--status-working); }
+.status-dot[data-status="done"], .status-dot-done { --status-color: var(--status-done); }
+.status-dot[data-status="idle"], .status-dot-idle {
+  --status-color: var(--status-idle);
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--status-color) 70%, transparent);
+}
+/* Needs-you holds a steady halo so it outranks everything else in a list. */
+.status-dot[data-status="needs-you"], .status-dot-needs-you {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-color) 22%, transparent);
+  animation: status-dot-attention 2.4s ease-in-out infinite;
+}
+/* Working sends out a slow ring. */
+.status-dot[data-status="working"]::after, .status-dot-working::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: var(--status-color);
+  animation: status-dot-ring 1.8s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+}
+@keyframes status-dot-ring {
+  0% { opacity: 0.55; transform: scale(1); }
+  80%, 100% { opacity: 0; transform: scale(2.6); }
+}
+@keyframes status-dot-attention {
+  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-color) 22%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--status-color) 8%, transparent); }
+}
+/* A labelled badge around a dot: `<span class="status-badge" data-status="working">`. */
+.status-badge {
+  --status-color: var(--status-idle);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border-radius: 9999px;
+  padding: 0.125rem 0.5rem;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--status-color) 72%, var(--ink));
+  background-color: color-mix(in srgb, var(--status-color) 11%, transparent);
+}
+.status-badge[data-status="needs-you"] { --status-color: var(--status-needs-you); }
+.status-badge[data-status="working"] { --status-color: var(--status-working); }
+.status-badge[data-status="done"] { --status-color: var(--status-done); }
+.status-badge[data-status="idle"] { color: var(--ink-muted); background-color: var(--surface-subtle); }
+@media (prefers-reduced-motion: reduce) {
+  .status-dot, .status-dot::after { animation: none !important; }
+  .status-dot[data-status="working"]::after, .status-dot-working::after { display: none; }
 }
 
 /* The mark breathes while its reply is still streaming. */
