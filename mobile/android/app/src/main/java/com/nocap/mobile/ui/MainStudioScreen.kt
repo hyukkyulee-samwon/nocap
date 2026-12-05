@@ -281,7 +281,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 actions = {
                                     if (thread != null && effectiveAllowWrite) IconButton(
                                         onClick = { studio.openSideChat(thread) }, enabled = canWrite && capability?.available == true) {
-                                        Icon(Icons.Outlined.Forum, stringResource(R.string.side_chat))
+                                        Icon(Icons.Outlined.Forum, sideChatTitle(thread.provider))
                                     }
                                     // Read-only pairings are explained where the composer would be; this one still needs saying.
                                     if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
@@ -312,7 +312,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     titleContentColor = MaterialTheme.colorScheme.onBackground,
                                     actionIconContentColor = MaterialTheme.colorScheme.onBackground),
                             )
-                            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage?.totalTokens)
+                            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage)
                             HorizontalDivider()
                         }
                     }) { bars ->
@@ -379,7 +379,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                                 newChat = true
                                                 true
                                             }
-                                            ChatCommand.Send -> false
+                                            ChatCommand.Send, is ChatCommand.Hint -> false
                                         }
                                     })
                                 if (side != null && !side.returning) {
@@ -1009,7 +1009,7 @@ private fun Notice(text: String, color: Color) {
  * is set in the skin's readable accent (plain grey for monochrome Codex).
  */
 @Composable
-internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin, totalTokens: ULong?) {
+internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin, usage: TurnTokenUsage?) {
     val tone = if (skin.accentInk == skin.ink) skin.inkMuted else skin.accentInk
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 12.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1024,15 +1024,20 @@ internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSk
                 else -> skin.inkMuted
             })
         }
-        if (totalTokens != null && totalTokens > 0uL) {
-            val label = when {
+        val totalTokens = usage?.totalTokens ?: 0uL
+        if (totalTokens > 0uL) {
+            val tokens = when {
                 totalTokens >= 1_000_000_000uL -> stringResource(R.string.tokens_billions, totalTokens.toDouble() / 1e9)
                 totalTokens >= 1_000_000uL -> stringResource(R.string.tokens_millions, totalTokens.toDouble() / 1e6)
                 totalTokens >= 1_000uL -> stringResource(R.string.tokens_thousands, totalTokens.toDouble() / 1e3)
                 else -> stringResource(R.string.tokens_units, totalTokens.toInt())
             }
-            Pill(label, tone)
+            // Codex reports its model's context window, so its count also reads as a share of it.
+            val percent = TokenRules.contextPercent(totalTokens, usage?.modelContextWindow)
+            Pill(if (percent != null) stringResource(R.string.tokens_context, tokens, percent) else tokens, tone)
         }
+        // Claude prices each turn; the others report no cost.
+        usage?.totalCostUsd?.takeIf { it.isFinite() && it >= 0.0 }?.let { Pill(stringResource(R.string.tokens_cost, it), tone) }
         InboxRules.worktreeBadge(thread.cwd)?.let { WorktreeBadge(it) }
     }
 }
