@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   ArrowUpRight,
   ChevronDown,
@@ -30,8 +31,8 @@ import {
   quotaFillColor,
 } from '../utils';
 import { useCommandId, useHarnessStream } from './studio/useHarnessStream';
-import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle, withoutDangerousModes } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { ChatMessage, itemDiff, reconcileHistory, PlanCard, PriorConversation, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle, withoutDangerousModes } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { itemDiff, reconcileHistory, PlanCard, PriorConversation, Transcript, type HistoryBoundary } from './studio/ChatItemRenderer';
 import ApprovalCard from './studio/ApprovalCard';
 import DiffDrawer, { DiffStat } from './studio/DiffDrawer';
 
@@ -39,7 +40,20 @@ const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
 // How far from the end a transcript may sit before "jump to latest" is offered.
 const LATEST_THRESHOLD = 80;
 const fieldClass = 'w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none transition-shadow focus:border-[var(--ink-muted)] focus:ring-2 focus:ring-[var(--ink)]/10';
-const latestButton = 'absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium shadow-md hover:bg-[var(--surface-hover)]';
+const latestButton = 'absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-md hover:bg-[var(--surface-hover)]';
+
+// The chat pane's chrome. Colours resolve inside the pane's `data-provider-skin`
+// scope; the title face and pill shape are each provider's own.
+const headerBar = 'flex min-h-[52px] shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] px-4 py-1.5';
+const titleFace: Record<ProviderKind, string> = {
+  codex: 'text-[14.5px] font-semibold tracking-[-0.01em]',
+  claude: 'font-serif text-[16px] font-medium',
+  antigravity: 'text-[14.5px] font-medium tracking-[-0.005em]',
+};
+const headerPill = 'inline-flex shrink-0 items-center gap-1.5 border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)]';
+const headerAction = ' transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
+const iconButton = 'rounded-lg p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
+const tintedPill = 'inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--chat-accent-ink)]';
 
 interface Props {
   lang: Lang;
@@ -1230,19 +1244,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
         draft={draftPrompt} setDraft={setDraftPrompt} observedModels={observedModels}
         priorMessages={priorMessagesByThreadId[liveId]} boundary={continuation}
-        sidebarOpen={sidebarOpen} toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
-        {/* Minimal Airy Header */}
-        <div
-          className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-1"
-          style={{ borderBottom: '1px solid var(--border)' }}
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
+        accounts={accounts} onActivateCodex={onActivateCodex}
+        sidebarOpen={sidebarOpen} toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section data-provider-skin={selectedSummary?.provider} className="relative flex min-w-0 flex-1 flex-col">
+        {/* The provider's own top bar */}
+        <header className={headerBar}>
+          <div className="flex min-w-0 flex-auto items-center gap-2.5">
             <button
               type="button"
               onClick={() => setSidebarOpen((v) => !v)}
               title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}
-              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
-              style={{ color: 'var(--ink-secondary)' }}
+              className={iconButton + ' cursor-pointer'}
             >
               {sidebarOpen ? (
                 <PanelLeftClose className="h-4 w-4" />
@@ -1252,38 +1263,25 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             </button>
 
             {selectedSummary && (
-              <div className="flex min-w-0 items-center gap-2">
-                <ProviderBadge provider={selectedSummary.provider}/>
-                {!privacy && <h2 className={'min-w-0 max-w-48 truncate text-sm font-semibold ' + (selectedSummary.provider === 'claude' ? 'font-serif' : '')}>
-                  {stripMarkdownPreview(selectedSummary.title)}
-                </h2>}
+              <div className="contents">
+                <ThreadTitle provider={selectedSummary.provider} className="max-w-64"
+                  title={privacy ? providerStyle[selectedSummary.provider].name : stripMarkdownPreview(selectedSummary.title)}/>
                 {linkedThread && <button type="button" disabled={!detail || launching}
                   onClick={() => detail && enterLive(linkedThread, detail.messages)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--surface-hover)] disabled:opacity-50">
+                  className={headerPill + headerAction + ' ' + providerStyle[selectedSummary.provider].pill}>
                   {ko ? '라이브 대화 보기' : 'View live chat'} <ArrowUpRight size={12}/>
                 </button>}
-                {selectedSummary.project && (
-                  <span
-                    className="hidden truncate rounded-md px-1.5 py-0.5 font-mono-num text-[11px] sm:inline"
-                    style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
-                  >
-                    {maskText(selectedSummary.project, 'workspace')}
-                  </span>
-                )}
-                {selectedSummary.model && (
-                  <span
-                    className="hidden font-mono-num text-[11px] md:inline"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    {selectedSummary.model}
-                  </span>
-                )}
+                {selectedSummary.project && <WorkspacePill provider={selectedSummary.provider}
+                  label={maskText(selectedSummary.project, 'workspace')} title={privacy ? undefined : selectedSummary.cwd ?? undefined}/>}
+                {selectedSummary.model && <ModelPill provider={selectedSummary.provider} model={selectedSummary.model} cap={selectedCap}/>}
+                {selectedSummary.provider === 'codex' && <CodexAccountPill accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivateCodex}/>}
+                {selectedSummary.provider === 'claude' && archiveRate && <RatePill provider="claude" rate={archiveRate} ko={ko}/>}
               </div>
             )}
           </div>
 
           {selectedSummary && (
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               {/* Live Token / Quota Pills for this provider right in the spacious header */}
               {selectedProviderAccounts.length > 0 && (
                 <div className="hidden items-center gap-1.5 lg:flex">
@@ -1312,9 +1310,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                         key={acc.id}
                         className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px]"
                         style={{
-                          backgroundColor: 'var(--surface-subtle)',
+                          backgroundColor: 'var(--chat-pill-bg)',
                           borderColor:
-                            s5Pct !== null && s5Pct <= 15 ? 'var(--danger-border)' : 'var(--border)',
+                            s5Pct !== null && s5Pct <= 15 ? 'var(--danger-border)' : 'var(--chat-pill-border)',
                           color: 'var(--ink)',
                         }}
                         title={`${acc.token_estimate.tier_label}${s5 ? ` · 5h ${s5Pct ?? '—'}% (${formatCountdown(s5.resets_at, lang)})` : ''}${wk ? ` · Wk ${wkPct ?? '—'}%` : ''}`}
@@ -1340,7 +1338,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                           >
                             5h {s5Pct}%
                             {s5?.resets_at && (
-                              <span className="ml-0.5 font-normal opacity-70">
+                              <span className="ml-0.5 font-normal">
                                 ({formatCountdown(s5.resets_at, lang)})
                               </span>
                             )}
@@ -1379,13 +1377,13 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               {detail && detail.messages.length > 0 && (
                 <div
                   className="hidden items-center rounded-lg border p-0.5 sm:flex"
-                  style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                  style={{ backgroundColor: 'var(--chat-pill-bg)', borderColor: 'var(--chat-pill-border)' }}
                 >
                   <button
                     type="button"
                     onClick={handleCopySessionMarkdown}
                     title={ko ? '대화 전체 Markdown 복사' : 'Copy full thread as Markdown'}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition hover:opacity-75 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-[var(--surface-hover)] cursor-pointer"
                     style={{ color: 'var(--ink-secondary)' }}
                   >
                     <FileText className="h-3 w-3" />
@@ -1395,7 +1393,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                     type="button"
                     onClick={handleDownloadSessionMarkdown}
                     title={ko ? '.md 파일로 내보내기' : 'Download .md file'}
-                    className="rounded-md p-1 transition hover:opacity-75 cursor-pointer"
+                    className="rounded-md p-1 transition hover:bg-[var(--surface-hover)] cursor-pointer"
                     style={{ color: 'var(--ink-secondary)' }}
                   >
                     <Download className="h-3 w-3" />
@@ -1410,8 +1408,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   loadDetail(selectedSummary.provider, selectedSummary.id, false);
                 }}
                 title={ko ? '이 대화 새로고침' : 'Sync this conversation'}
-                className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
-                style={{ color: 'var(--ink-secondary)' }}
+                className={iconButton + ' cursor-pointer'}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
@@ -1428,12 +1425,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       ? 'Antigravity 앱으로 이동 (앱에서 대화 선택)'
                       : 'Focus Antigravity app'
                 }
-                className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-80 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--surface-subtle)',
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--ink)',
-                }}
+                className={headerPill + headerAction + ' cursor-pointer ' + providerStyle[selectedSummary.provider].pill}
               >
                 <span>
                   {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
@@ -1448,16 +1440,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               </button>}
             </div>
           )}
-        </div>
+        </header>
 
-        {/* Centered Editorial Chat Thread */}
+        {/* The transcript, on the provider's own canvas */}
         <div className="relative min-h-0 flex-1">
         <div
           ref={scrollContainerRef}
           onScroll={handleThreadScroll}
-          className="h-full overflow-y-auto px-4 sm:px-6"
+          className="h-full overflow-y-auto px-4"
         >
-          <div className="mx-auto max-w-[740px] py-6 pb-10">
+          <div className="mx-auto max-w-3xl py-6 pb-10">
             {!selectedSummary ? (
               <div
                 className="py-24 text-center text-sm"
@@ -1481,24 +1473,22 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               </div>
             ) : (
               <div className="space-y-5">
-                {detail.messages.map((msg, i) => (
-                  <ChatMessage key={i} role={msg.role} text={msg.text} timestamp={msg.timestamp}
-                    provider={selectedSummary.provider} ko={ko} redacted={privacy} />
-                ))}
+                <Transcript messages={detail.messages} provider={selectedSummary.provider} ko={ko}
+                  redacted={privacy} streaming={detail.active_run}/>
 
                 {detail.active_run && (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 pl-10">
                     <div
                       className="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium"
                       style={{
-                        backgroundColor: 'var(--surface-subtle)',
-                        borderColor: 'var(--border)',
+                        backgroundColor: 'var(--chat-pill-bg)',
+                        borderColor: 'var(--chat-pill-border)',
                         color: 'var(--ink-secondary)',
                       }}
                     >
                       <span
                         className="h-2 w-2 animate-pulse rounded-full"
-                        style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
+                        style={{ backgroundColor: 'var(--chat-accent)' }}
                       />
                       <span>
                         {ko
@@ -1510,7 +1500,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       type="button"
                       disabled={stopping}
                       onClick={handleStopRun}
-                      className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold transition hover:underline cursor-pointer disabled:opacity-50"
                       style={{
                         backgroundColor: 'var(--danger-bg)',
                         borderColor: 'var(--danger-border)',
@@ -1568,7 +1558,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                               onToast(ko ? 'Codex 열기 실패' : 'Failed to open Codex');
                             }
                           }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:underline cursor-pointer"
                           style={{
                             backgroundColor: 'var(--surface)',
                             borderColor: 'var(--danger-border)',
@@ -1594,7 +1584,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
           settings={linkedThread?.settings ?? archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
           cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt}
-          rate={archiveRate} safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
+          safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
           settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
           // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
           onSettingsChange={settings => linkedThread
@@ -1761,6 +1751,58 @@ function ModalDialog({ labelledBy, locked, onClose, children }: {
   </dialog>;
 }
 
+// The provider's mark beside the conversation title, in that app's title face.
+function ThreadTitle({ provider, title, className = '' }: { provider: ProviderKind; title: string; className?: string }) {
+  return <>
+    <ProviderMark provider={provider} size={provider === 'codex' ? 19 : 21} className="text-[var(--ink)]"/>
+    <h2 title={title} className={'min-w-0 truncate text-[var(--ink)] ' + titleFace[provider] + ' ' + className}>{title}</h2>
+  </>;
+}
+
+function WorkspacePill({ provider, label, title }: { provider: ProviderKind; label: string; title?: string }) {
+  return <span title={title} className={headerPill + ' hidden min-w-0 max-w-48 sm:inline-flex ' + providerStyle[provider].pill}>
+    <FolderOpen size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="truncate font-mono-num">{label}</span>
+  </span>;
+}
+
+// Antigravity names its active model in a blue chip; the other two set it as quiet type.
+function ModelPill({ provider, model, cap }: { provider: ProviderKind; model: string; cap?: ProviderCapabilities }) {
+  const name = cap?.models.find(m => m.id === model)?.display_name ?? model;
+  if (provider === 'antigravity') return <span title={model} className={tintedPill + ' hidden max-w-52 md:inline-flex'}><span className="truncate">{name}</span></span>;
+  return <span title={model} className="hidden max-w-44 shrink-0 truncate font-mono-num text-[11.5px] text-[var(--ink-muted)] md:inline">{name}</span>;
+}
+
+function RatePill({ provider, rate, ko }: { provider: ProviderKind; rate: LiveRateLimit; ko: boolean }) {
+  return <span title={rate.resets_at} className={headerPill + ' max-w-full ' + providerStyle[provider].pill}>
+    {ko ? '사용 제한' : 'Rate limit'} · {[rate.status, rate.window_label, rate.utilization].filter(v => v != null && v !== '').join(' · ')}
+  </span>;
+}
+
+// Which account the Codex CLI is signed in as, and a way to move it to another.
+function CodexAccountPill({ accounts, privacy, ko, onActivate }: {
+  accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (account: PublicAccount) => void;
+}) {
+  const codex = accounts.filter(a => a.provider === 'codex' && a.enabled);
+  const current = codex.find(a => a.is_active_local);
+  const others = codex.filter(a => a !== current && a.has_credentials);
+  if (!current && !others.length) return null;
+  const name = ko ? 'Codex 계정 전환' : 'Switch Codex account';
+  return <label title={name} className={headerPill + ' relative hidden rounded-full focus-within:ring-2 focus-within:ring-current xl:inline-flex ' +
+    (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
+    <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/>
+    <span className="max-w-32 truncate">{current ? maskIdentity(current.label, privacy) : (ko ? '계정 선택' : 'Choose account')}</span>
+    {others.length > 0 && <>
+      <ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-60"/>
+      {/* Choosing an account opens the app's confirmation; the pill follows once it has switched. */}
+      <select aria-label={name} value={current?.id ?? ''} className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+        onChange={e => { const next = others.find(a => a.id === e.target.value); if (next) onActivate(next); }}>
+        {current ? <option value={current.id}>{maskIdentity(current.label, privacy)} ✓</option> : <option value="" disabled hidden>{name}</option>}
+        {others.map(a => <option key={a.id} value={a.id}>{maskIdentity(a.label, privacy)}</option>)}
+      </select>
+    </>}
+  </label>;
+}
+
 function statusLabel(status: ThreadRunStatus, ko: boolean) {
   const labels = {
     idle: ['Ready', '준비됨'], running: ['Streaming', '스트리밍 중'], stopping: ['Stopping', '중단 중'],
@@ -1802,8 +1844,9 @@ async function interruptThread(command: ReturnType<typeof useCommandId>, thread:
   if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
 }
 
-function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen, toggleSidebar, onToast, priorMessages, boundary, observedModels }: {
+function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen, toggleSidebar, onToast, priorMessages, boundary, observedModels, accounts, onActivateCodex }: {
   priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; observedModels: string[];
+  accounts: PublicAccount[]; onActivateCodex: (account: PublicAccount) => void;
   draft: string; setDraft: React.Dispatch<React.SetStateAction<string>>;
   threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
   sidebarOpen: boolean; toggleSidebar: () => void; onToast: (message: string) => void;
@@ -1813,7 +1856,6 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
   const thread = listed && (!snapshot || (listed.epoch === snapshot.epoch && listed.last_seq >= snapshot.seq))
     ? listed : snapshot?.thread;
   const cap = capabilities.find(c => c.provider === thread?.provider);
-  const brand = thread && providerStyle[thread.provider];
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [behind, setBehind] = useState(false);
@@ -1881,42 +1923,52 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
       setDraft(previous => previous === draft ? '' : previous);
     });
   }
-  const actionClass = 'inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 hover:bg-[var(--surface-hover)]';
-  return <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--surface)]">
-    <header className="flex min-h-12 flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-2">
-      <button type="button" onClick={toggleSidebar} className="rounded-lg p-1.5 text-[var(--ink-secondary)] transition hover:opacity-75"
-        title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}>
-        {sidebarOpen ? <PanelLeftClose size={16}/> : <PanelLeftOpen size={16}/>}
-      </button>
-      {thread && brand && <>
-        <ProviderBadge provider={thread.provider}/>
-        <h2 className={'min-w-0 flex-1 truncate text-sm font-semibold ' + (thread.provider === 'claude' ? 'font-serif' : '')}>{privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title}</h2>
-        <span className={'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]'
+  const pill = thread ? providerStyle[thread.provider].pill : '';
+  const model = thread?.model ?? thread?.settings.model;
+  const folder = thread?.cwd?.split('/').filter(Boolean).pop();
+  // The whole pane wears its provider's skin, so a thread reads as that company's app at a glance.
+  return <section data-provider-skin={thread?.provider} className="relative flex min-w-0 flex-1 flex-col">
+    <header className={headerBar}>
+      <div className="flex min-w-0 flex-auto items-center gap-2.5">
+        <button type="button" onClick={toggleSidebar} className={iconButton}
+          title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}>
+          {sidebarOpen ? <PanelLeftClose size={16}/> : <PanelLeftOpen size={16}/>}
+        </button>
+        {thread && <>
+          <ThreadTitle provider={thread.provider} title={privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title}/>
+          {folder && <WorkspacePill provider={thread.provider} label={privacy ? 'workspace' : folder} title={privacy ? undefined : thread.cwd}/>}
+          {model && <ModelPill provider={thread.provider} model={model} cap={cap}/>}
+        </>}
+      </div>
+      {thread && <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+        <span className={'shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]'
           : pendingApprovals.length || thread.status === 'needs_approval' ? 'bg-[var(--warn-bg)] text-[var(--warn-ink)]'
           : thread.status === 'error' ? 'bg-[var(--danger-bg)] text-[var(--danger-ink)]'
           : thread.status === 'running' ? 'bg-[var(--ok-bg)] text-[var(--ok-ink)]' : 'text-[var(--ink-muted)]')}>
           {connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
+        {thread.provider === 'codex' && <CodexAccountPill accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivateCodex}/>}
+        {rate && <RatePill provider={thread.provider} rate={rate} ko={ko}/>}
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected}
           title={thread.remote_shared ? (ko ? '페어링된 휴대전화에 이 대화가 보입니다. 눌러서 숨기기' : 'Paired phones can see this chat. Click to hide it')
             : (ko ? '페어링된 휴대전화에서 이 대화가 숨겨져 있습니다. 눌러서 공유' : 'Hidden from paired phones. Click to share it')}
           onClick={() => void perform(async () => {
             stream.remember(await api.setThreadRemoteShared(threadId, !thread.remote_shared));
           })}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)] transition hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-ink)]/35 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]">
+          className={headerPill + headerAction + ' aria-checked:border-[var(--ok-ink)]/35 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)] ' + pill}>
           <Smartphone size={12} aria-hidden="true"/>{ko ? '모바일 공유' : 'Mobile'} {thread.remote_shared ? 'ON' : 'OFF'}
         </button>
-        {!!diff && !privacy && <button type="button" className={actionClass} onClick={() => setShowDiff(true)}>
-          {ko ? '턴 변경 사항' : 'Turn Diff'}<DiffStat diff={diff} className="rounded bg-[var(--surface-subtle)] px-1"/>
+        {!!diff && !privacy && <button type="button" className={headerPill + headerAction + ' ' + pill} onClick={() => setShowDiff(true)}>
+          {ko ? '턴 변경 사항' : 'Turn Diff'}<DiffStat diff={diff}/>
         </button>}
-        <button type="button" className={actionClass} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
+        <button type="button" className={iconButton} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
           onClick={() => api.openNativeApp({ provider: thread.provider, cwd: thread.cwd, auto_paste: false, auto_send: false })
-            .catch(e => onToast(String(e)))}><ArrowUpRight size={14}/></button>
-      </>}
+            .catch(e => onToast(String(e)))}><ArrowUpRight size={15}/></button>
+      </div>}
     </header>
 
     <div className="relative min-h-0 flex-1">
-      <div ref={viewport} onScroll={measure} className="h-full overflow-y-auto px-4 sm:px-6">
-        <div ref={content} className="mx-auto max-w-[740px] space-y-5 py-6">
+      <div ref={viewport} onScroll={measure} className="h-full overflow-y-auto px-4">
+        <div ref={content} className="mx-auto max-w-3xl space-y-5 py-6">
           {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
           {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
           {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
@@ -1924,14 +1976,17 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
           </p> : privacy ? <p className="text-center text-sm text-[var(--ink-muted)]">
             {ko ? '프라이버시 모드에서 대화와 승인 세부 정보를 숨깁니다.' : 'Conversation and approval details are hidden in privacy mode.'}
           </p> : <>
-            {!history.length && !snapshot.items.length && !pendingApprovals.length &&
-              <div className="py-14 text-center"><h3 className={'text-xl ' + (thread?.provider === 'claude' ? 'font-serif' : 'font-semibold')}>
-                {brand?.name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread?.cwd || (ko ? '새 대화' : 'New conversation')}</p></div>}
-            <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko}/>
+            {!history.length && !snapshot.items.length && !pendingApprovals.length && thread &&
+              <div className="py-16 text-center">
+                <ProviderMark provider={thread.provider} size={40} className="mx-auto mb-4 text-[var(--ink)]"/>
+                <h3 className={'text-2xl ' + (thread.provider === 'claude' ? 'font-serif' : 'font-semibold tracking-tight')}>{providerStyle[thread.provider].name}</h3>
+                <p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || (ko ? '새 대화' : 'New conversation')}</p>
+              </div>}
+            <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active}/>
             {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
-              <PlanCard steps={snapshot.latest_plan} ko={ko}/>}
+              <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko}/></div>}
             {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
-              <p role="alert" className="text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
+              <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
           </>}
         </div>
       </div>
@@ -1944,20 +1999,22 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
     </div>
 
     {/* Pending approvals dock on the composer, so they never scroll out of view. */}
-    {pendingApprovals.length > 0 && <div className="mx-auto max-h-[62vh] w-full max-w-[790px] shrink-0 space-y-2 overflow-y-auto px-4 pt-2">
-      {privacy ? <p role="status" className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
-        {ko ? `승인 대기 ${pendingApprovals.length}건 — 세부 정보를 보려면 프라이버시 모드를 끄세요.`
-          : `${pendingApprovals.length} approval${pendingApprovals.length > 1 ? 's' : ''} waiting — turn off privacy mode to review.`}
-      </p> : pendingApprovals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
-        approval={a} ko={ko} disabled={!ready} hotkeys={pendingApprovals.length === 1} resolve={async resolution => {
-          const result = await api.resolveHarnessApproval(a.approval_id, resolution);
-          if (!result.ok) throw Error(ko ? '승인 처리 실패' : 'Approval request failed');
-          stream.refresh();
-        }}/>)}
+    {pendingApprovals.length > 0 && <div className="shrink-0 px-4 pt-2">
+      <div className="mx-auto max-h-[62vh] max-w-3xl space-y-2 overflow-y-auto">
+        {privacy ? <p role="status" className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
+          {ko ? `승인 대기 ${pendingApprovals.length}건 — 세부 정보를 보려면 프라이버시 모드를 끄세요.`
+            : `${pendingApprovals.length} approval${pendingApprovals.length > 1 ? 's' : ''} waiting — turn off privacy mode to review.`}
+        </p> : pendingApprovals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
+          approval={a} ko={ko} disabled={!ready} hotkeys={pendingApprovals.length === 1} resolve={async resolution => {
+            const result = await api.resolveHarnessApproval(a.approval_id, resolution);
+            if (!result.ok) throw Error(ko ? '승인 처리 실패' : 'Approval request failed');
+            stream.refresh();
+          }}/>)}
+      </div>
     </div>}
 
     {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={observedModels}
-      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast} rate={rate}
+      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast}
       settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)}
       onSettingsChange={settings => void perform(async () => {
         stream.remember(await api.updateHarnessSettings(threadId, settings));
@@ -1990,11 +2047,11 @@ const slashHelp: Record<string, [string, string]> = {
   help: ['List the available commands', '사용 가능한 명령 보기'],
 };
 
-function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, rate, safeCopy,
+function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, safeCopy,
   settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
   draft: string; setDraft: (value: string) => void; cwd?: string | null; ko: boolean; privacy: boolean;
-  rate?: LiveRateLimit; safeCopy?: boolean; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
+  safeCopy?: boolean; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
   canSend: boolean; steering: boolean; onSend: () => void; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
 }) {
@@ -2014,8 +2071,18 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     ? commands.filter(c => c.toLowerCase().startsWith(typed)).slice(0, 8) : [];
   const action = safeCopy ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steering
     ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send');
-  const workspace = privacy ? (ko ? '작업공간' : 'Workspace') : cwd;
-  const roundButton = 'inline-flex size-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-80 disabled:opacity-40';
+  // Each app greets its composer in its own words.
+  const placeholder = safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
+    : provider === 'claude' ? (ko ? 'Claude에게 답장하기...' : 'Reply to Claude...')
+    : provider === 'antigravity' ? (ko ? 'Antigravity에게 물어보기...' : 'Ask Antigravity...')
+    : (ko ? 'Codex에게 무엇이든 물어보세요' : 'Ask Codex anything');
+  const folder = privacy ? (ko ? '작업공간' : 'Workspace') : cwd?.split('/').filter(Boolean).pop() || cwd;
+  // The send button is each app's signature: a solid circle for Codex and
+  // Antigravity, a terracotta rounded square for Claude.
+  const button = 'inline-flex size-9 shrink-0 items-center justify-center transition-colors disabled:opacity-35 ' + brand.send;
+  const solid = button + ' bg-[var(--chat-send-bg)] text-[var(--chat-send-ink)] enabled:hover:bg-[var(--chat-send-hover)]';
+  const outlined = button + ' border border-[var(--border-strong)] text-[var(--ink)] enabled:hover:bg-[var(--surface-hover)]';
+  const sending = !onStop || steering || canSend;
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
@@ -2027,69 +2094,65 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     setHighlight(-1);
     field.current?.focus();
   }
-  return <div className="mx-auto w-full max-w-[790px] shrink-0 px-4 pb-3 pt-2">
+  return <div className="shrink-0 px-4 pb-3 pt-2">
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
-      style={accentStyle(provider)}
-      className={'relative space-y-2 border border-[var(--border-strong)] px-3.5 py-2.5 shadow-sm transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10 ' + brand.composer}>
-      <AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <ProviderBadge provider={provider}/>
-        {cwd && <span title={workspace ?? undefined} className="inline-flex min-w-0 max-w-[50%] items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2 py-1 text-[10px] text-[var(--ink-secondary)]">
-          <FolderOpen size={11} className="shrink-0"/><span className="truncate">{workspace}</span>
-        </span>}
-        {cap?.cli_version && <span className="truncate font-mono text-[10px] text-[var(--ink-muted)]">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
-        {rate && <span title={rate.resets_at} className="ml-auto rounded-full bg-[var(--surface-subtle)] px-2 py-1 text-[10px] text-[var(--ink-secondary)]">
-          {ko ? '사용 제한' : 'Rate limit'} · {[rate.status, rate.window_label, rate.utilization].filter(v => v != null && v !== '').join(' · ')}
-        </span>}
-      </div>
-      <div className="flex items-baseline gap-2">
-        {provider === 'claude' && <span aria-hidden="true" style={{ color: brand.color }} className="font-mono">❯</span>}
-        <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
-          aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
-          aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}
-          placeholder={safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
-            : commands.length ? (ko ? brand.name + '에 요청하거나 / 로 명령 입력' : 'Message ' + brand.name + ', or type / for commands')
-            : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
-          className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--ink)] outline-none"
-          onChange={e => { setDraft(e.target.value); setHighlight(-1); setDismissed(false); }}
-          onKeyDown={e => {
-            if (guard.blocked()) return;
-            if (slash.length && !e.shiftKey) {
-              if (e.key === 'Escape') { e.preventDefault(); setDismissed(true); return; }
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                e.preventDefault();
-                setHighlight(i => e.key === 'ArrowDown' ? (i + 1) % slash.length : (i <= 0 ? slash.length - 1 : i - 1));
-                return;
-              }
-              if (e.key === 'Tab' || (e.key === 'Enter' && slash[highlight])) {
-                e.preventDefault(); complete(slash[highlight] ?? slash[0]); return;
-              }
+      style={{ boxShadow: 'var(--chat-composer-shadow)' }}
+      className={'relative mx-auto max-w-3xl border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
+      <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/></div>
+      <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
+        aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
+        aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}
+        placeholder={placeholder}
+        className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
+        onChange={e => { setDraft(e.target.value); setHighlight(-1); setDismissed(false); }}
+        onKeyDown={e => {
+          if (guard.blocked()) return;
+          if (slash.length && !e.shiftKey) {
+            if (e.key === 'Escape') { e.preventDefault(); setDismissed(true); return; }
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              setHighlight(i => e.key === 'ArrowDown' ? (i + 1) % slash.length : (i <= 0 ? slash.length - 1 : i - 1));
+              return;
             }
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
-          }}/>
-      </div>
+            if (e.key === 'Tab' || (e.key === 'Enter' && slash[highlight])) {
+              e.preventDefault(); complete(slash[highlight] ?? slash[0]); return;
+            }
+          }
+          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+        }}/>
       {!!slash.length && <div id="studio-slash-commands" role="listbox" aria-label={ko ? '명령어' : 'Slash commands'}
-        className="absolute bottom-full left-2 z-20 mb-1 max-h-56 w-80 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-md">
+        className="absolute bottom-full left-2 z-20 mb-1.5 max-h-56 w-80 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-lg">
         {slash.map((c, i) => {
           const help = slashHelp[c.slice(1).toLowerCase()]?.[ko ? 1 : 0];
           return <button key={c} id={'studio-command-' + i} type="button" role="option" aria-selected={i === highlight}
-            className="flex w-full items-baseline gap-2 rounded-lg px-2 py-1 text-left text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]"
+            className="flex w-full items-baseline gap-2 rounded-lg px-2 py-1 text-left text-xs text-[var(--ink)] hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]"
             onClick={() => complete(c)}>
             <span className="shrink-0 font-mono">{c}</span>
             {help && <span className="min-w-0 truncate text-[11px] text-[var(--ink-muted)]">{help}</span>}
           </button>;
         })}
       </div>}
-      <div className="flex items-end gap-2">
-        <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} disabled={settingsDisabled} onChange={onSettingsChange}/>
-        <div className="ml-auto flex shrink-0 gap-1">
+      <div className="mt-1.5 flex items-end gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
+          <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} disabled={settingsDisabled} onChange={onSettingsChange}/>
+          {cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill +
+            (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}>
+            <FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span>
+          </span>}
+        </div>
+        <div className="flex shrink-0 gap-1.5">
+          {/* While a turn runs the send button gives way to Stop; a steerable turn keeps both. */}
           {onStop && <button type="button" title={ko ? '중단' : 'Stop'} aria-label={ko ? '중단' : 'Stop'} disabled={stopDisabled}
-            onClick={onStop} className={roundButton + ' bg-[var(--danger-bg)] text-[var(--danger-ink)]'}><Square size={12} fill="currentColor"/></button>}
-          {(!onStop || steering || canSend) && <button type="submit" title={action} aria-label={action} disabled={!canSend}
-            style={{ backgroundColor: provider === 'codex' ? 'var(--btn-primary-bg)' : brand.color, color: provider === 'codex' ? 'var(--btn-primary-ink)' : 'white' }}
-            className={roundButton}>{safeCopy ? <Copy size={14}/> : steering ? <ArrowUpRight size={16}/> : <ArrowUp size={16}/>}</button>}
+            onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></button>}
+          {sending && <button type="submit" title={action} aria-label={action} disabled={!canSend} className={solid}>
+            {safeCopy ? <Copy size={15}/> : steering ? <ArrowUpRight size={18}/> : <ArrowUp size={18} strokeWidth={2.25}/>}
+          </button>}
         </div>
       </div>
     </form>
+    {(cap?.cli_version || commands.length > 0) && <p className="mx-auto mt-1.5 flex max-w-3xl flex-wrap justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)]">
+      {cap?.cli_version && <span className="font-mono-num">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
+      {commands.length > 0 && <span>{ko ? '/ 로 명령 입력' : 'Type / for commands'}</span>}
+    </p>}
   </div>;
 }
