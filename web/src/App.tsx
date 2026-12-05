@@ -484,8 +484,8 @@ export default function App() {
     setConfirmDialog({
       title: ko ? 'Claude Code CLI 계정 전환' : 'Switch Claude Code CLI Account',
       body: ko
-        ? `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code 세션에 즉시 적용되며, 이미 실행 중인 세션은 재시작 시 반영됩니다.`
-        : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${acc.label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code sessions use this account immediately. Restart open sessions to apply the switch.`,
+        ? `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code CLI 세션에 즉시 적용됩니다.\n• Claude 데스크톱 앱(Claude.app)은 별도 웹 쿠키 세션이라 CLI에만 적용됩니다. 앱은 카드의 "앱 열기" 버튼으로 계정별 독립 창을 열 수 있습니다.`
+        : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${acc.label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code CLI sessions use this account immediately.\n• This switch applies only to the CLI. Claude Desktop (Claude.app) uses separate web cookies. Use "Open App" on the account card to open its dedicated window.`,
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
@@ -537,6 +537,31 @@ export default function App() {
         }
       },
     });
+  };
+
+  const handleOpenClaudeApp = async (acc: PublicAccount) => {
+    const ko = lang === 'ko';
+    const failure = ko ? 'Claude 앱을 열지 못했습니다.' : 'Could not open Claude.app.';
+    try {
+      const res = await api.openClaudeApp(acc.id);
+      if (!res.ok) {
+        showToast(failure);
+      } else if (res.already_running) {
+        showToast(ko
+          ? `"${res.label}" 전용 Claude 앱 창을 앞으로 가져왔습니다.`
+          : `Focused dedicated Claude.app window for "${res.label}".`);
+      } else if (res.first_launch) {
+        showToast(ko
+          ? `"${res.label}" 전용 Claude 앱을 새로 열었습니다. 최초 1회만 이 계정으로 로그인하면 다음부터 자동 유지됩니다.`
+          : `Opened dedicated Claude.app profile for "${res.label}". Sign in once and it stays logged in separately.`);
+      } else {
+        showToast(ko
+          ? `"${res.label}" 전용 Claude 앱을 열었습니다.`
+          : `Opened dedicated Claude.app for "${res.label}".`);
+      }
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : failure);
+    }
   };
 
   const handleOpenUsage = async (acc: PublicAccount) => {
@@ -1170,6 +1195,7 @@ export default function App() {
                   onSelectAccount={selectAccount}
                   onActivateCodex={handleActivateCodex}
                   onActivateClaude={handleActivateClaude}
+                  onOpenClaudeApp={handleOpenClaudeApp}
                   onActivateAntigravity={handleActivateAntigravity}
                   onOpenUsage={handleOpenUsage}
                   onJumpToValue={analytics ? jumpToAnalytics : undefined}
@@ -1401,6 +1427,7 @@ export default function App() {
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
                               onActivateClaude={() => handleActivateClaude(acc)}
+                              onOpenClaudeApp={() => handleOpenClaudeApp(acc)}
                               onActivateAntigravity={() => handleActivateAntigravity(acc)}
                               onProbeReset={() => handleProbeReset(acc)}
                               onOpenUsage={() => handleOpenUsage(acc)}
@@ -1434,6 +1461,7 @@ export default function App() {
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
                         onActivateClaude={() => handleActivateClaude(acc)}
+                        onOpenClaudeApp={() => handleOpenClaudeApp(acc)}
                         onActivateAntigravity={() => handleActivateAntigravity(acc)}
                         onProbeReset={() => handleProbeReset(acc)}
                         onOpenUsage={() => handleOpenUsage(acc)}
