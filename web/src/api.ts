@@ -3,6 +3,7 @@ import type {
   HarnessThreadSummary,
   ProviderCapabilities,
   ProviderSettings,
+  RemoteDeviceInfo,
   RemotePairingInvite,
   RemoteStatus,
   ThreadSnapshot,
@@ -73,6 +74,8 @@ export const api = {
     request<{ ok: boolean }>(`${threadPath(id)}/interrupt`, post(body)),
   updateHarnessSettings: (id: string, settings: ProviderSettings) =>
     request<HarnessThreadSummary>(`${threadPath(id)}/settings`, { method: 'PATCH', body: JSON.stringify({ settings }) }),
+  setThreadRemoteShared: (threadId: string, shared: boolean) =>
+    request<HarnessThreadSummary>(`${threadPath(threadId)}/share`, { method: 'PATCH', body: JSON.stringify({ remote_shared: shared }) }),
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) =>
     request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
@@ -82,6 +85,8 @@ export const api = {
     request<RemotePairingInvite>('/api/remote/pairings', post(body)),
   revokeRemoteDevice: (id: string) =>
     request<{ ok: boolean; status: RemoteStatus }>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  updateRemoteDevicePermissions: (deviceId: string, body: { allow_write: boolean; allow_approvals: boolean }) =>
+    request<RemoteDeviceInfo>(`/api/remote/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getDashboard: (lang: 'en' | 'ko' = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
   refreshAll: (lang: 'en' | 'ko' = 'en') =>
     request<DashboardResponse>(`/api/refresh?lang=${lang}`, { method: 'POST' }),

@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
-  Check,
   ChevronDown,
   Copy,
   Download,
@@ -30,13 +29,17 @@ import {
   providerMeta,
   quotaFillColor,
 } from '../utils';
-import { LazyMarkdownContent } from './LazyMarkdownContent';
-
 import { useCommandId, useHarnessStream } from './studio/useHarnessStream';
-import ProviderControlsBar, { AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { reconcileHistory, PlanCard, PriorConversation, userMessageStyle, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { ChatMessage, itemDiff, reconcileHistory, PlanCard, PriorConversation, type HistoryBoundary } from './studio/ChatItemRenderer';
 import ApprovalCard from './studio/ApprovalCard';
-import DiffDrawer from './studio/DiffDrawer';
+import DiffDrawer, { DiffStat } from './studio/DiffDrawer';
+
+const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
+// How far from the end a transcript may sit before "jump to latest" is offered.
+const LATEST_THRESHOLD = 80;
+const fieldClass = 'w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none transition-shadow focus:border-[var(--ink-muted)] focus:ring-2 focus:ring-[var(--ink)]/10';
+const latestButton = 'absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium shadow-md hover:bg-[var(--surface-hover)]';
 
 interface Props {
   lang: Lang;
@@ -160,7 +163,11 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const [newChatCwd, setNewChatCwd] = useState('');
   const [newChatPrompt, setNewChatPrompt] = useState('');
   const [startingNewChat, setStartingNewChat] = useState(false);
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  // Until a provider is picked by hand, a new chat starts on the #1 cook-order one.
+  const providerPicked = useRef(false);
+  const cookProvider = useMemo(() => [...recommendations].sort((a, b) => a.rank - b.rank)
+    .find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider,
+  [recommendations, stream.capabilities]);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [expandedQuotaProv, setExpandedQuotaProv] = useState<ProviderKind | null>(null);
 
@@ -184,7 +191,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distanceFromBottom <= 3;
+    const near = distanceFromBottom <= LATEST_THRESHOLD;
     isNearBottomRef.current = near;
     setShowScrollBottom(!near);
   }, []);
@@ -276,6 +283,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     t.provider === selectedSummary.provider && (t.thread_id === linkedId ||
       t.thread_id === selectedSummary.resume_id || t.thread_id === selectedSummary.id));
   const linkedThread = findLinked(stream.threads);
+  // Every archived session that already has a live thread, so the sidebar can
+  // show one row for the pair instead of two.
+  const linkedThreads = useMemo(() => {
+    const map = new Map<string, HarnessThreadSummary>();
+    for (const s of sessions) {
+      const key = `${s.provider}:${s.id}`;
+      const linked = archiveLinks[key]?.threadId;
+      const thread = stream.threads.find(t => t.provider === s.provider &&
+        (t.thread_id === linked || t.thread_id === s.resume_id || t.thread_id === s.id));
+      if (thread) map.set(key, thread);
+    }
+    return map;
+  }, [sessions, archiveLinks, stream.threads]);
   const archivedSettings = selectedSummary && selectedKey
     ? archivedSettingsByKey[selectedKey] ?? defaultSettingsFor(selectedSummary.provider, selectedSummary.model, selectedCap)
     : null;
@@ -405,21 +425,26 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   const groupedSessions = useMemo(() => {
     if (sortMode === 'priority') {
+      // A session whose live thread is mid-turn counts as running.
+      const state = (s: SessionSummary) => {
+        const thread = linkedThreads.get(`${s.provider}:${s.id}`);
+        return thread && isActiveThread(thread) ? 'active' : s.status;
+      };
       const rankWeight = (s: SessionSummary) =>
-        s.status === 'active' ? 2 : s.status === 'recent' ? 1 : 0;
+        state(s) === 'active' ? 2 : state(s) === 'recent' ? 1 : 0;
       const sorted = [...filtered].sort((a, b) => {
         const rw = rankWeight(b) - rankWeight(a);
         if (rw !== 0) return rw;
-        if (a.status === 'idle' && b.status === 'idle') {
+        if (state(a) === 'idle' && state(b) === 'idle') {
           const ps = providerPriorityScore[b.provider] - providerPriorityScore[a.provider];
           if (Math.abs(ps) >= 5) return ps;
         }
         return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
       });
 
-      const running = sorted.filter((s) => s.status === 'active');
-      const recent = sorted.filter((s) => s.status === 'recent');
-      const rest = sorted.filter((s) => s.status === 'idle');
+      const running = sorted.filter((s) => state(s) === 'active');
+      const recent = sorted.filter((s) => state(s) === 'recent');
+      const rest = sorted.filter((s) => state(s) === 'idle');
       const groups: [string, SessionSummary[]][] = [];
       if (running.length > 0) {
         groups.push([ko ? `실행 중 (${running.length})` : `Running Now (${running.length})`, running]);
@@ -441,7 +466,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       map.set(bucket, arr);
     }
     return Array.from(map.entries());
-  }, [filtered, ko, sortMode, providerPriorityScore]);
+  }, [filtered, ko, sortMode, providerPriorityScore, linkedThreads]);
+
+  const mergedThreadIds = new Set(filtered.flatMap(s => linkedThreads.get(`${s.provider}:${s.id}`)?.thread_id ?? []));
+  const sidebarThreads = visibleThreads.filter(t => !mergedThreadIds.has(t.thread_id));
 
   const counts = useMemo(
     () => ({
@@ -470,7 +498,6 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   } : undefined;
 
   const providerQuotaSummary = useMemo(() => {
-    const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
     return providers
       .map((prov) => {
         const list = accounts
@@ -528,6 +555,25 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     });
     stream.remember(thread);
     setSelectedKey(prev => prev === selectedKey ? 'live:' + threadId : prev);
+  }
+
+  // A linked session opens straight into its live thread; its earlier history
+  // is fetched once so the transcript reads as one conversation.
+  function openLinked(session: SessionSummary, thread: HarnessThreadSummary) {
+    const key = `${session.provider}:${session.id}`;
+    const threadId = thread.thread_id;
+    setArchiveLinks(prev => prev[key]?.threadId === threadId ? prev : { ...prev, [key]: { threadId } });
+    setSelectedKey('live:' + threadId);
+    if (priorMessagesByThreadId[threadId]) return;
+    api.getSessionDetail(session.provider, session.id).then(loaded =>
+      setPriorMessagesByThreadId(prev => prev[threadId]?.length ? prev : { ...prev, [threadId]: loaded.messages }),
+    ).catch(() => { /* The live thread still renders without its archive. */ });
+  }
+
+  function openNewChat() {
+    if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
+    if (!providerPicked.current && cookProvider && cookProvider !== newSettings.provider) setNewSettings({ provider: cookProvider });
+    setNewChatOpen(true);
   }
 
   const handleOpenApp = async (
@@ -623,12 +669,6 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     } finally {
       setLaunching(false);
     }
-  };
-
-  const handleCopyMessage = (idx: number, text: string) => {
-    navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedIdx(idx);
-    setTimeout(() => setCopiedIdx((prev) => (prev === idx ? null : prev)), 1500);
   };
 
   const buildSessionMarkdown = () => {
@@ -768,13 +808,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           {/* Search + Refresh */}
           <div className="space-y-2.5 p-3">
             <div className="flex items-center gap-1.5">
-              <div
-                className="flex flex-1 items-center gap-2 rounded-xl border px-2.5 py-1.5"
-                style={{
-                  backgroundColor: 'var(--surface)',
-                  borderColor: 'var(--border)',
-                }}
-              >
+              <div className="flex flex-1 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
                 <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
                 <input
                   ref={searchInputRef}
@@ -788,10 +822,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
-                  setNewChatOpen(true);
-                }}
+                onClick={openNewChat}
                 title={ko ? '새 대화' : 'New Chat'}
                 className="rounded-xl border p-2 transition hover:opacity-80 cursor-pointer"
                 style={{
@@ -819,40 +850,23 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             </div>
 
             {/* Compact Provider Filter Pills */}
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'all', label: ko ? '전체' : 'All', count: counts.all },
-                  { id: 'codex', label: 'Codex', count: counts.codex, dot: '#10b981' },
-                  { id: 'claude', label: 'Claude', count: counts.claude, dot: '#d97706' },
-                  { id: 'antigravity', label: 'AGY', count: counts.antigravity, dot: '#2563eb' },
-                ] as const
-              ).map((tab) => {
-                const active = providerFilter === tab.id;
+            <div className="flex items-center gap-0.5">
+              {(['all', ...providers] as const).map((id) => {
+                const active = providerFilter === id;
+                const label = id === 'all' ? (ko ? '전체' : 'All') : id === 'antigravity' ? 'AGY' : providerMeta(id).name;
                 return (
                   <button
-                    key={tab.id}
+                    key={id}
                     type="button"
-                    onClick={() => setProviderFilter(tab.id)}
-                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition cursor-pointer"
-                    style={
-                      active
-                        ? {
-                            backgroundColor: 'var(--surface)',
-                            color: 'var(--ink)',
-                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                            border: '1px solid var(--border)',
-                          }
-                        : { color: 'var(--ink-muted)' }
-                    }
+                    aria-pressed={active}
+                    onClick={() => setProviderFilter(id)}
+                    className="inline-flex flex-auto items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-[11px] font-medium text-[var(--ink-muted)] transition cursor-pointer aria-pressed:border-[var(--border)] aria-pressed:bg-[var(--surface)] aria-pressed:text-[var(--ink)] aria-pressed:shadow-xs"
                   >
-                    {'dot' in tab && (
-                      <span
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ backgroundColor: tab.dot }}
-                      />
+                    {id !== 'all' && (
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: providerMeta(id).dotColor }} />
                     )}
-                    <span>{tab.label}</span>
+                    <span>{label}</span>
+                    <span className="font-mono-num text-[9.5px] opacity-70">{counts[id]}</span>
                   </button>
                 );
               })}
@@ -895,7 +909,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           {/* Grouped Chat List */}
           <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
             {(['needs_approval', 'running', 'other'] as const).map(group => {
-              const bucket = visibleThreads.filter(t => (t.pending_approval_count || t.status === 'needs_approval'
+              const bucket = sidebarThreads.filter(t => (t.pending_approval_count || t.status === 'needs_approval'
                 ? 'needs_approval' : ['running', 'stopping'].includes(t.status) ? 'running' : 'other') === group)
                 .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
               if (!bucket.length) return null;
@@ -904,7 +918,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   {group !== 'other' && <span className={'h-2 w-2 animate-pulse rounded-full ' +
                     (group === 'needs_approval' ? 'bg-amber-500' : 'bg-emerald-500')}/>}
                   {group === 'needs_approval' ? (ko ? '승인 필요' : 'Needs Approval') : group === 'running'
-                    ? (ko ? '스트리밍 중' : 'Live Streaming') : (ko ? '라이브 대화' : 'Harness threads')}
+                    ? (ko ? '스트리밍 중' : 'Streaming') : (ko ? '라이브 대화' : 'Live chats')}
                 </h3>
                 {bucket.map(t => <button type="button" key={t.thread_id} onClick={() => setSelectedKey('live:' + t.thread_id)}
                   aria-pressed={liveId === t.thread_id}
@@ -920,7 +934,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 {ko ? '세션 불러오는 중...' : 'Loading sessions...'}
               </div>
             ) : groupedSessions.length === 0 ? (
-              <div hidden={visibleThreads.length > 0} className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+              <div hidden={sidebarThreads.length > 0} className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
                 {ko ? '표시할 대화가 없습니다.' : 'No sessions found.'}
               </div>
             ) : (
@@ -943,12 +957,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                     <div className="space-y-0.5">
                       {items.map((s) => {
                         const key = `${s.provider}:${s.id}`;
-                        const isSelected = key === selectedKey;
+                        const linked = linkedThreads.get(key);
+                        const isSelected = key === selectedKey || (!!linked && linked.thread_id === liveId);
                         const meta = providerMeta(s.provider);
+                        const approvals = linked ? linked.pending_approval_count || (linked.status === 'needs_approval' ? 1 : 0) : 0;
+                        const streaming = !!linked && (linked.status === 'running' || linked.status === 'stopping');
+                        const badge = 'shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ';
                         return (
                           <div
                             key={key}
-                            onClick={() => setSelectedKey(key)}
+                            onClick={() => linked ? openLinked(s, linked) : setSelectedKey(key)}
                             className="group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition"
                             style={{
                               backgroundColor: isSelected ? 'var(--surface-hover)' : 'transparent',
@@ -956,22 +974,26 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                             }}
                           >
                             <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' ? 'animate-pulse' : ''}`}
+                              className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' || streaming ? 'animate-pulse' : ''}`}
                               style={{ backgroundColor: meta.dotColor }}
                               title={meta.name}
                             />
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-[13px] leading-snug">
-                                {maskText(stripMarkdownPreview(s.title), `${meta.name} Session`)}
+                                {maskText(stripMarkdownPreview(s.title), ko ? `${meta.name} 대화` : `${meta.name} chat`)}
                               </div>
                             </div>
-                            {s.status === 'active' && (
-                              <span
-                                className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                                style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
-                              >
-                                Live
+                            {/* The live thread's state lives on this row; it has no row of its own. */}
+                            {approvals > 0 ? (
+                              <span className={badge + 'bg-[var(--warn-bg)] text-[var(--warn-ink)]'}>
+                                {ko ? '승인 필요' : 'Approve'}{approvals > 1 ? ` ${approvals}` : ''}
                               </span>
+                            ) : streaming ? (
+                              <span className={badge + 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'}>{ko ? '스트리밍' : 'Streaming'}</span>
+                            ) : linked ? (
+                              <span className={badge + 'border border-[var(--border)] text-[var(--ink-secondary)]'}>{ko ? '라이브' : 'Live'}</span>
+                            ) : s.status === 'active' && (
+                              <span className={badge + 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'}>{ko ? '실행 중' : 'Running'}</span>
                             )}
                             <button
                               type="button"
@@ -979,7 +1001,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                                 e.stopPropagation();
                                 handleOpenApp(s.provider, undefined, undefined, s);
                               }}
-                              title={`Open ${meta.name}`}
+                              title={ko ? `${meta.name} 앱에서 열기` : `Open in ${meta.name}`}
                               className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
                               style={{ color: 'var(--ink-muted)' }}
                             >
@@ -1208,7 +1230,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
         draft={draftPrompt} setDraft={setDraftPrompt} observedModels={observedModels}
         priorMessages={priorMessagesByThreadId[liveId]} boundary={continuation}
-        toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
+        sidebarOpen={sidebarOpen} toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
         {/* Minimal Airy Header */}
         <div
           className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-1"
@@ -1218,7 +1240,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             <button
               type="button"
               onClick={() => setSidebarOpen((v) => !v)}
-              title={sidebarOpen ? 'Hide sidebar (⌘\\)' : 'Show sidebar (⌘\\)'}
+              title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}
               className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
               style={{ color: 'var(--ink-secondary)' }}
             >
@@ -1238,7 +1260,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 {linkedThread && <button type="button" disabled={!detail || launching}
                   onClick={() => detail && enterLive(linkedThread, detail.messages)}
                   className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--surface-hover)] disabled:opacity-50">
-                  {ko ? 'Live 스트리밍 보기' : 'View live stream'} <ArrowUpRight size={12}/>
+                  {ko ? '라이브 대화 보기' : 'View live chat'} <ArrowUpRight size={12}/>
                 </button>}
                 {selectedSummary.project && (
                   <span
@@ -1429,10 +1451,11 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         </div>
 
         {/* Centered Editorial Chat Thread */}
+        <div className="relative min-h-0 flex-1">
         <div
           ref={scrollContainerRef}
           onScroll={handleThreadScroll}
-          className="flex-1 overflow-y-auto px-4 sm:px-6"
+          className="h-full overflow-y-auto px-4 sm:px-6"
         >
           <div className="mx-auto max-w-[740px] py-6 pb-10">
             {!selectedSummary ? (
@@ -1457,100 +1480,11 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 {ko ? '표시할 메시지가 없습니다.' : 'No messages found in this session.'}
               </div>
             ) : (
-              <div className="space-y-7">
-                {detail.messages.map((msg, i) => {
-                  const isUser = msg.role === 'user';
-                  if (isUser) {
-                    return (
-                      <div key={i} className={'group flex flex-col gap-1 ' + (selectedSummary.provider === 'claude' ? 'items-start' : 'items-end')}>
-                        <div
-                          className={'whitespace-pre-wrap break-words text-sm leading-relaxed ' + userMessageStyle(selectedSummary.provider)}
-                        >
-                          {privacy
-                            ? '[Prompt hidden in privacy mode]'
-                            : msg.text.length > 4000
-                              ? `${msg.text.slice(0, 4000)}\n…`
-                              : msg.text}
-                        </div>
-                        {!privacy && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyMessage(i, msg.text)}
-                            className="mr-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] opacity-0 transition group-hover:opacity-100 cursor-pointer"
-                            style={{ color: 'var(--ink-muted)' }}
-                          >
-                            {copiedIdx === i ? (
-                              <>
-                                <Check className="h-3 w-3" /> {ko ? '복사됨' : 'Copied'}
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" /> {ko ? '복사' : 'Copy'}
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div key={i} className="group space-y-1.5">
-                      <div
-                        className="flex items-center gap-2 text-[11px] font-medium"
-                        style={{ color: 'var(--ink-muted)' }}
-                      >
-                        <span
-                          className="h-2 w-2 rounded-full"
-                          style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
-                        />
-                        <span>{selectedSummary.provider_name}</span>
-                        {msg.timestamp && (
-                          <span className="font-mono-num">
-                            · {formatShortDate(msg.timestamp, lang)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="pl-0.5">
-                        {privacy ? (
-                          <p className="text-sm" style={{ color: 'var(--ink-secondary)' }}>
-                            [Assistant response hidden in privacy mode]
-                          </p>
-                        ) : (
-                          <LazyMarkdownContent
-                            text={
-                              msg.text.length > 16000
-                                ? `${msg.text.slice(0, 16000)}\n\n…`
-                                : msg.text
-                            }
-                          />
-                        )}
-                      </div>
-                      {!privacy && (
-                        <div className="flex items-center gap-1 pt-0.5 opacity-0 transition group-hover:opacity-100">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyMessage(i, msg.text)}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition hover:opacity-80 cursor-pointer"
-                            style={{ color: 'var(--ink-muted)' }}
-                          >
-                            {copiedIdx === i ? (
-                              <>
-                                <Check className="h-3.5 w-3.5" />
-                                <span>{ko ? '복사됨' : 'Copied'}</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3.5 w-3.5" />
-                                <span>{ko ? '복사' : 'Copy'}</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+              <div className="space-y-5">
+                {detail.messages.map((msg, i) => (
+                  <ChatMessage key={i} role={msg.role} text={msg.text} timestamp={msg.timestamp}
+                    provider={selectedSummary.provider} ko={ko} redacted={privacy} />
+                ))}
 
                 {detail.active_run && (
                   <div className="flex items-center gap-2">
@@ -1652,11 +1586,11 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           </div>
         </div>
 
-        {showScrollBottom && <button type="button" onClick={() => scrollToBottom(true)}
-          title={ko ? '맨 아래로 스크롤' : 'Scroll to bottom'}
-          className="mx-auto flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--border)] shadow-sm">
-          <ArrowDown size={14}/>
+        {/* Floats over the transcript, so showing it never moves the layout. */}
+        {showScrollBottom && <button type="button" onClick={() => scrollToBottom(true)} className={latestButton}>
+          <ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}
         </button>}
+        </div>
         {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
           settings={archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
           cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt}
@@ -1670,195 +1604,158 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         />}
       </section>}
 
-      {/* New Chat Modal (Codex / Claude via Native CLI) */}
       {newChatOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-          onClick={() => !startingNewChat && setNewChatOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border shadow-2xl"
-            style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className="flex items-center justify-between px-5 py-4"
-              style={{ borderBottom: '1px solid var(--border)' }}
+        <ModalDialog labelledBy="new-chat-title" locked={startingNewChat} onClose={() => setNewChatOpen(false)}>
+          <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
+            <div>
+              <h3 id="new-chat-title" className="text-sm font-bold">{ko ? '새 대화' : 'New chat'}</h3>
+              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                {ko ? '프로젝트와 모델 설정을 선택하세요.' : 'Choose a workspace and model settings.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={ko ? '닫기 (Esc)' : 'Close (Esc)'}
+              title={ko ? '닫기 (Esc)' : 'Close (Esc)'}
+              disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
+              className="rounded-lg p-1.5 text-[var(--ink-muted)] transition hover:opacity-70 cursor-pointer"
             >
-              <div>
-                <h3 className="text-sm font-bold">
-                  {ko ? '새 대화 시작 (네이티브 CLI)' : 'New Chat (Native CLI)'}
-                </h3>
-                <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
-                  {ko
-                    ? '프로젝트와 모델 설정을 선택하세요.'
-                    : 'Choose a workspace and model settings.'}
-                </p>
-              </div>
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form
+            {...newComposer.formEvents}
+            onSubmit={e => newComposer.submit(e, handleStartNewChat)}
+            className="space-y-4 p-5"
+          >
+            <div className="grid grid-cols-3 gap-2">
+              {providers.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={newChatProvider === id}
+                  style={accentStyle(id)}
+                  disabled={startingNewChat}
+                  onClick={() => { providerPicked.current = true; setNewSettings({ provider: id }); }}
+                  className="relative flex items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] py-2.5 text-xs font-semibold text-[var(--ink-secondary)] transition cursor-pointer aria-pressed:border-[var(--accent)] aria-pressed:bg-[color-mix(in_srgb,var(--accent)_9%,transparent)] aria-pressed:text-[var(--ink)]"
+                >
+                  <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
+                  <span>{providerStyle[id].name}</span>
+                  {cookProvider === id && (
+                    <span title={ko ? '소진 순서 1순위' : 'First in cook order'}
+                      className="absolute -top-1.5 right-1.5 rounded-full bg-[var(--btn-primary-bg)] px-1.5 text-[9px] font-bold leading-4 text-[var(--btn-primary-ink)]">#1</span>
+                  )}
+                </button>
+              ))}
+            </div>
+
+            <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
+            <AvailabilityBanner cap={newCap} ko={ko} onError={onToast}/>
+            {!newCap && <p role="status" className="text-xs">{stream.error
+              ? (ko ? '라이브 연결을 사용할 수 없습니다. nocap이 실행 중인지 확인하세요.' : 'Live connection unavailable. Check that nocap is running.')
+              : (ko ? '연결 중…' : 'Connecting…')}</p>}
+            <div className="space-y-1.5">
+              <label htmlFor="new-chat-cwd" className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-secondary)]">
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>{ko ? '프로젝트 경로 (선택)' : 'Workspace directory (optional)'}</span>
+              </label>
+              <input
+                id="new-chat-cwd"
+                type={privacy ? 'password' : 'text'}
+                autoComplete="off" disabled={startingNewChat}
+                value={newChatCwd}
+                onChange={(e) => setNewChatCwd(e.target.value)}
+                placeholder="~/Documents/my-project"
+                className={fieldClass + ' font-mono-num'}
+              />
+              {recentCwds.length > 0 && !privacy && (
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {recentCwds.slice(0, 5).map((dir) => {
+                    const base = dir.split('/').filter(Boolean).pop() || dir;
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        aria-pressed={newChatCwd === dir}
+                        onClick={() => setNewChatCwd(dir)}
+                        title={dir}
+                        className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] transition hover:opacity-80 cursor-pointer aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]"
+                      >
+                        {base}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="new-chat-prompt" className="block text-[11px] font-semibold text-[var(--ink-secondary)]">
+                {ko ? '첫 프롬프트 (선택)' : 'First prompt (optional)'}
+              </label>
+              <textarea
+                id="new-chat-prompt"
+                rows={3}
+                data-autofocus
+                disabled={startingNewChat}
+                value={newChatPrompt}
+                onChange={(e) => setNewChatPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (newComposer.blocked()) return;
+                  // Same as the main composer: ↵ sends, ⇧↵ breaks the line.
+                  if (e.key === 'Enter' && !e.shiftKey && (newChatPrompt.trim() || e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                placeholder={ko ? '어떤 작업을 시작할까요?' : 'What would you like to cook?'}
+                className={fieldClass + ' resize-none leading-relaxed'}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <span className="mr-auto text-[10.5px] text-[var(--ink-muted)]">{ko ? '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기' : '↵ start · ⇧↵ new line · Esc close'}</span>
               <button
                 type="button"
                 disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
-                className="rounded-lg p-1.5 transition hover:opacity-70 cursor-pointer"
-                style={{ color: 'var(--ink-muted)' }}
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:opacity-80 cursor-pointer"
               >
-                <X className="h-4 w-4" />
+                {ko ? '취소' : 'Cancel'}
+              </button>
+              <button
+                type="submit"
+                disabled={startingNewChat || !newCap?.available}
+                className="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] transition hover:opacity-90 cursor-pointer disabled:opacity-40"
+              >
+                {startingNewChat ? (ko ? '시작 중...' : 'Starting...') : (ko ? '대화 시작' : 'Start Chat')}
               </button>
             </div>
-
-            <form
-              {...newComposer.formEvents}
-              onSubmit={e => newComposer.submit(e, handleStartNewChat)}
-              className="space-y-4 p-5"
-            >
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { id: 'codex', label: 'OpenAI Codex', dot: '#10b981' },
-                    { id: 'claude', label: 'Claude Code', dot: '#c77750' },
-                    { id: 'antigravity', label: 'Antigravity', dot: '#6366f1' },
-                  ] as const
-                ).map((p) => {
-                  const active = newChatProvider === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      disabled={startingNewChat} onClick={() => setNewSettings({ provider: p.id })}
-                      className="flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-semibold transition cursor-pointer"
-                      style={
-                        active
-                          ? {
-                              backgroundColor: `${p.dot}16`,
-                              borderColor: p.dot,
-                              color: 'var(--ink)',
-                            }
-                          : {
-                              backgroundColor: 'var(--surface-subtle)',
-                              borderColor: 'var(--border)',
-                              color: 'var(--ink-secondary)',
-                            }
-                      }
-                    >
-                      <span className="h-2 w-2 rounded-full" style={{ backgroundColor: p.dot }} />
-                      <span>{p.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
-              <AvailabilityBanner cap={newCap} ko={ko} onError={onToast}/>
-              {!newCap && <p role="status" className="text-xs">{stream.error
-                ? (ko ? '하네스에 연결할 수 없습니다. 데몬 상태를 확인하세요.' : 'Harness unavailable. Check the daemon connection.')
-                : (ko ? '하네스 연결 대기 중…' : 'Waiting for harness capabilities…')}</p>}
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>{ko ? '프로젝트 경로 (선택)' : 'Workspace directory (optional)'}</span>
-                </label>
-                <input
-                  type={privacy ? 'password' : 'text'}
-                  autoComplete="off" disabled={startingNewChat}
-                  value={newChatCwd}
-                  onChange={(e) => setNewChatCwd(e.target.value)}
-                  placeholder="~/Documents/my-project"
-                  className="w-full rounded-xl border px-3 py-2 font-mono-num text-xs outline-none"
-                  style={{
-                    backgroundColor: 'var(--surface-subtle)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--ink)',
-                  }}
-                />
-                {recentCwds.length > 0 && !privacy && (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {recentCwds.slice(0, 5).map((dir) => {
-                      const base = dir.split('/').filter(Boolean).pop() || dir;
-                      return (
-                        <button
-                          key={dir}
-                          type="button"
-                          onClick={() => setNewChatCwd(dir)}
-                          title={dir}
-                          className="rounded-full border px-2 py-0.5 text-[10.5px] transition hover:opacity-80 cursor-pointer"
-                          style={{
-                            backgroundColor: newChatCwd === dir ? 'var(--btn-primary-bg)' : 'var(--surface)',
-                            color: newChatCwd === dir ? 'var(--btn-primary-ink)' : 'var(--ink-secondary)',
-                            borderColor: newChatCwd === dir ? 'transparent' : 'var(--border)',
-                          }}
-                        >
-                          {base}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-[11px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-                  {ko ? '첫 프롬프트 (선택)' : 'First prompt (optional)'}
-                </label>
-                <textarea
-                  rows={3}
-                  disabled={startingNewChat}
-                  value={newChatPrompt}
-                  onChange={(e) => setNewChatPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (newComposer.blocked()) return;
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                      e.preventDefault();
-                      e.currentTarget.form?.requestSubmit();
-                    }
-                  }}
-                  placeholder={ko ? '어떤 작업을 시작할까요?' : 'What would you like to cook?'}
-                  className="w-full resize-none rounded-xl border px-3 py-2 text-xs leading-relaxed outline-none"
-                  style={{
-                    backgroundColor: 'var(--surface-subtle)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--ink)',
-                  }}
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
-                  className="rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--surface)',
-                    borderColor: 'var(--border)',
-                    color: 'var(--ink-secondary)',
-                  }}
-                >
-                  {ko ? '취소' : 'Cancel'}
-                </button>
-                <button
-                  type="submit"
-                  disabled={startingNewChat || !newCap?.available}
-                  className="rounded-lg px-4 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-40"
-                  style={{
-                    backgroundColor: 'var(--btn-primary-bg)',
-                    color: 'var(--btn-primary-ink)',
-                  }}
-                >
-                  {startingNewChat
-                    ? ko
-                      ? '시작 중...'
-                      : 'Starting...'
-                    : ko
-                      ? '대화 시작'
-                      : 'Start Chat'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </ModalDialog>
       )}
     </div>
   );
+}
+
+// A native modal: Esc and the backdrop close it, and focus stays inside.
+function ModalDialog({ labelledBy, locked, onClose, children }: {
+  labelledBy: string; locked?: boolean; onClose: () => void; children: React.ReactNode;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pressedBackdrop = useRef(false);
+  useEffect(() => {
+    dialog.current?.showModal();
+    // showModal focuses the first control (Close); start in the marked field instead.
+    dialog.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+  }, []);
+  return <dialog ref={dialog} aria-labelledby={labelledBy} onClose={onClose}
+    onCancel={e => { if (locked) e.preventDefault(); }}
+    onPointerDown={e => { pressedBackdrop.current = e.target === dialog.current; }}
+    onClick={e => { if (pressedBackdrop.current && e.target === dialog.current && !locked) onClose(); }}
+    className="fixed inset-0 m-auto max-h-[90dvh] w-[min(32rem,94vw)] overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-2xl backdrop:bg-black/45">
+    {children}
+  </dialog>;
 }
 
 function statusLabel(status: ThreadRunStatus, ko: boolean) {
@@ -1896,11 +1793,11 @@ async function interruptThread(command: ReturnType<typeof useCommandId>, thread:
   if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
 }
 
-function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSidebar, onToast, priorMessages, boundary, observedModels }: {
+function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen, toggleSidebar, onToast, priorMessages, boundary, observedModels }: {
   priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; observedModels: string[];
   draft: string; setDraft: React.Dispatch<React.SetStateAction<string>>;
   threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
-  toggleSidebar: () => void; onToast: (message: string) => void;
+  sidebarOpen: boolean; toggleSidebar: () => void; onToast: (message: string) => void;
 }) {
   const { snapshot, connected, capabilities } = stream;
   const listed = stream.threads.find(t => t.thread_id === threadId);
@@ -1910,15 +1807,26 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   const brand = thread && providerStyle[thread.provider];
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
-  const [following, setFollowing] = useState(true);
+  const [behind, setBehind] = useState(false);
   const follow = useRef(true);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const pending = useRef(false);
   const command = useCommandId();
-  const diff = snapshot?.latest_diff ?? '';
-  const lines = useMemo(() => diff ? diff.trimEnd().split('\n').length : 0, [diff]);
+  const latestDiff = snapshot?.latest_diff;
+  const items = snapshot?.items;
+  // Codex keeps a running turn diff. The other providers report each edit as
+  // an item, so their turn diff is the edits of the latest turn that made any.
+  const diff = useMemo(() => {
+    if (latestDiff) return latestDiff;
+    if (!items) return '';
+    let last;
+    for (let i = items.length - 1; i >= 0 && !last; i--) if (itemDiff(items[i])) last = items[i];
+    if (!last) return '';
+    return items.filter(item => item.turn_id === last.turn_id).map(itemDiff).filter(Boolean).join('\n');
+  }, [latestDiff, items]);
   const rate = snapshot?.rate_limit;
+  const pendingApprovals = snapshot?.pending_approvals ?? [];
   const ready = !!(connected && stream.synchronized && cap?.available && snapshot);
   const active = !!thread && isActiveThread(thread);
   const timeline = useMemo(() => reconcileHistory(priorMessages ?? [], snapshot?.items ?? [], boundary),
@@ -1926,18 +1834,26 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   const history = timeline.prior;
   const canSteer = thread?.status === 'running' && !!thread.active_turn_id && cap?.supports_steer;
   const canSend = ready && !busy && draft.trim().length > 0 && (!active || canSteer);
+  const measure = useCallback(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
+    follow.current = distance <= 3;
+    setBehind(distance > LATEST_THRESHOLD);
+  }, []);
   useLayoutEffect(() => {
     const el = viewport.current;
     const body = content.current;
     if (!el || !body) return;
-    // Includes delayed Markdown layout, expanding approvals, and composer resize.
+    // Includes delayed Markdown layout and the composer or approval dock resizing.
     const observer = new ResizeObserver(() => {
       if (follow.current) el.scrollTop = el.scrollHeight;
+      else measure();
     });
     observer.observe(body);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [measure]);
   useLayoutEffect(() => {
     if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [snapshot]);
@@ -1959,55 +1875,77 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   const actionClass = 'inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 hover:bg-[var(--surface-hover)]';
   return <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--surface)]">
     <header className="flex min-h-12 flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-2">
-      <button type="button" onClick={toggleSidebar} title={ko ? '사이드바 전환 (⌘\\)' : 'Toggle sidebar (⌘\\)'} className="p-1"><PanelLeftOpen size={16}/></button>
+      <button type="button" onClick={toggleSidebar} className="rounded-lg p-1.5 text-[var(--ink-secondary)] transition hover:opacity-75"
+        title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}>
+        {sidebarOpen ? <PanelLeftClose size={16}/> : <PanelLeftOpen size={16}/>}
+      </button>
       {thread && brand && <>
         <ProviderBadge provider={thread.provider}/>
-        <h2 className={'min-w-0 flex-1 truncate text-sm font-semibold ' + (thread.provider === 'claude' ? 'font-serif' : '')}>{privacy ? (ko ? '라이브 대화' : 'Live thread') : thread.title}</h2>
-        <span className="text-[11px] text-[var(--ink-muted)]">{connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
-        {thread.provider === 'codex' && !privacy && <button type="button" className={actionClass} onClick={() => setShowDiff(true)}>
-          {ko ? '턴 변경 사항' : 'Turn Diff'}{lines > 0 && <span className="rounded bg-[var(--surface-subtle)] px-1 font-mono">{lines}</span>}
+        <h2 className={'min-w-0 flex-1 truncate text-sm font-semibold ' + (thread.provider === 'claude' ? 'font-serif' : '')}>{privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title}</h2>
+        <span className={'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]'
+          : pendingApprovals.length || thread.status === 'needs_approval' ? 'bg-[var(--warn-bg)] text-[var(--warn-ink)]'
+          : thread.status === 'error' ? 'bg-[var(--danger-bg)] text-[var(--danger-ink)]'
+          : thread.status === 'running' ? 'bg-[var(--ok-bg)] text-[var(--ok-ink)]' : 'text-[var(--ink-muted)]')}>
+          {connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
+        <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected}
+          title={thread.remote_shared ? (ko ? '페어링된 휴대전화에 이 대화가 보입니다. 눌러서 숨기기' : 'Paired phones can see this chat. Click to hide it')
+            : (ko ? '페어링된 휴대전화에서 이 대화가 숨겨져 있습니다. 눌러서 공유' : 'Hidden from paired phones. Click to share it')}
+          onClick={() => void perform(async () => {
+            stream.remember(await api.setThreadRemoteShared(threadId, !thread.remote_shared));
+          })}
+          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)] transition hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-ink)]/35 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]">
+          <Smartphone size={12} aria-hidden="true"/>{ko ? '모바일 공유' : 'Mobile'} {thread.remote_shared ? 'ON' : 'OFF'}
+        </button>
+        {!!diff && !privacy && <button type="button" className={actionClass} onClick={() => setShowDiff(true)}>
+          {ko ? '턴 변경 사항' : 'Turn Diff'}<DiffStat diff={diff} className="rounded bg-[var(--surface-subtle)] px-1"/>
         </button>}
-        <button type="button" className={actionClass} title={ko ? '앱 열기' : 'Open native app'}
+        <button type="button" className={actionClass} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
           onClick={() => api.openNativeApp({ provider: thread.provider, cwd: thread.cwd, auto_paste: false, auto_send: false })
             .catch(e => onToast(String(e)))}><ArrowUpRight size={14}/></button>
       </>}
     </header>
 
-    <div ref={viewport} onScroll={e => {
-      const el = e.currentTarget;
-      follow.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 3;
-      setFollowing(follow.current);
-    }} className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-6">
-      <div ref={content} className="mx-auto max-w-[740px] space-y-4 py-6">
-        {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
-        {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
-        {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
-          {connected ? (ko ? '대화 불러오는 중…' : 'Loading conversation…') : (ko ? '하네스 연결 대기 중…' : 'Waiting for harness connection…')}
-        </p> : privacy ? <p className="text-center text-sm text-[var(--ink-muted)]">
-          {ko ? '프라이버시 모드에서 대화와 승인 세부 정보를 숨깁니다.' : 'Conversation and approval details are hidden in privacy mode.'}
-        </p> : <>
-          {!history.length && !snapshot.items.length && !snapshot.pending_approvals.length &&
-            <div className="py-14 text-center"><h3 className={'text-xl ' + (thread?.provider === 'claude' ? 'font-serif' : 'font-semibold')}>
-              {brand?.name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread?.cwd || (ko ? '새 대화' : 'New conversation')}</p></div>}
-          <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko}/>
-          {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
-            <PlanCard steps={snapshot.latest_plan} ko={ko}/>}
-          {snapshot.pending_approvals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
-            approval={a} ko={ko} disabled={!ready} resolve={async resolution => {
-              const result = await api.resolveHarnessApproval(a.approval_id, resolution);
-              if (!result.ok) throw Error(ko ? '승인 처리 실패' : 'Approval request failed');
-              stream.refresh();
-            }}/>)}
-          {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
-            <p role="alert" className="text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
-        </>}
+    <div className="relative min-h-0 flex-1">
+      <div ref={viewport} onScroll={measure} className="h-full overflow-y-auto px-4 sm:px-6">
+        <div ref={content} className="mx-auto max-w-[740px] space-y-5 py-6">
+          {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
+          {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
+          {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
+            {connected ? (ko ? '대화 불러오는 중…' : 'Loading conversation…') : (ko ? '연결 중…' : 'Connecting…')}
+          </p> : privacy ? <p className="text-center text-sm text-[var(--ink-muted)]">
+            {ko ? '프라이버시 모드에서 대화와 승인 세부 정보를 숨깁니다.' : 'Conversation and approval details are hidden in privacy mode.'}
+          </p> : <>
+            {!history.length && !snapshot.items.length && !pendingApprovals.length &&
+              <div className="py-14 text-center"><h3 className={'text-xl ' + (thread?.provider === 'claude' ? 'font-serif' : 'font-semibold')}>
+                {brand?.name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread?.cwd || (ko ? '새 대화' : 'New conversation')}</p></div>}
+            <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko}/>
+            {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
+              <PlanCard steps={snapshot.latest_plan} ko={ko}/>}
+            {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
+              <p role="alert" className="text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
+          </>}
+        </div>
       </div>
+      {/* Floats over the transcript, so showing it never moves the layout. */}
+      {behind && <button type="button" className={latestButton} onClick={() => {
+        follow.current = true;
+        if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+        setBehind(false);
+      }}><ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}</button>}
     </div>
-    {!following && <button type="button" className={actionClass + ' mx-auto'} onClick={() => {
-      follow.current = true;
-      if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-      setFollowing(true);
-    }}><ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}</button>}
+
+    {/* Pending approvals dock on the composer, so they never scroll out of view. */}
+    {pendingApprovals.length > 0 && <div className="mx-auto max-h-[62vh] w-full max-w-[790px] shrink-0 space-y-2 overflow-y-auto px-4 pt-2">
+      {privacy ? <p role="status" className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
+        {ko ? `승인 대기 ${pendingApprovals.length}건 — 세부 정보를 보려면 프라이버시 모드를 끄세요.`
+          : `${pendingApprovals.length} approval${pendingApprovals.length > 1 ? 's' : ''} waiting — turn off privacy mode to review.`}
+      </p> : pendingApprovals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
+        approval={a} ko={ko} disabled={!ready} hotkeys={pendingApprovals.length === 1} resolve={async resolution => {
+          const result = await api.resolveHarnessApproval(a.approval_id, resolution);
+          if (!result.ok) throw Error(ko ? '승인 처리 실패' : 'Approval request failed');
+          stream.refresh();
+        }}/>)}
+    </div>}
 
     {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={observedModels}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast} rate={rate}
@@ -2023,6 +1961,26 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   </section>;
 }
 
+// One line per well-known command; anything else a CLI advertises is listed bare.
+const slashHelp: Record<string, [string, string]> = {
+  compact: ['Summarize the conversation to free up context', '대화를 요약해 컨텍스트 확보'],
+  init: ['Write project instructions for this repo', '이 저장소의 프로젝트 지침 작성'],
+  review: ['Review the current changes', '현재 변경 사항 리뷰'],
+  'security-review': ['Check pending changes for security issues', '변경 사항 보안 점검'],
+  clear: ['Start over with an empty context', '컨텍스트를 비우고 새로 시작'],
+  context: ['Show what is using the context window', '컨텍스트 사용량 보기'],
+  cost: ['Show token use and cost for this session', '이 세션의 토큰 사용량과 비용'],
+  usage: ['Show plan usage and limits', '요금제 사용량과 한도 보기'],
+  status: ['Show version, model and account', '버전·모델·계정 상태 보기'],
+  model: ['Switch the model', '모델 변경'],
+  plan: ['Plan first, without editing files', '파일 수정 없이 계획부터'],
+  diff: ['Show the working tree diff', '작업 트리 변경 사항 보기'],
+  memory: ['Edit the memory files', '메모리 파일 편집'],
+  mcp: ['List connected MCP servers', '연결된 MCP 서버 보기'],
+  agents: ['Manage subagents', '하위 에이전트 관리'],
+  help: ['List the available commands', '사용 가능한 명령 보기'],
+};
+
 function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, rate, safeCopy,
   settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
@@ -2037,9 +1995,14 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const field = useRef<HTMLTextAreaElement>(null);
   const [highlight, setHighlight] = useState(-1);
   const [dismissed, setDismissed] = useState(false);
-  const commands = cap?.slash_commands.length ? cap.slash_commands : ['/compact', '/init'];
-  const slash = provider === 'claude' && cap?.available && !dismissed && /^\/[^\s]*$/.test(draft)
-    ? commands.map(c => c.startsWith('/') ? c : '/' + c).filter(c => c.startsWith(draft)).slice(0, 8) : [];
+  // Every provider gets its advertised commands. Only Claude has a built-in
+  // fallback, because only its CLI runs slash commands sent as a message.
+  const advertised = cap?.slash_commands ?? [];
+  const commands = (advertised.length ? advertised : provider === 'claude' ? ['compact', 'init'] : [])
+    .map(c => c.startsWith('/') ? c : '/' + c);
+  const typed = draft.toLowerCase();
+  const slash = cap?.available && !dismissed && /^\/[^\s]*$/.test(draft)
+    ? commands.filter(c => c.toLowerCase().startsWith(typed)).slice(0, 8) : [];
   const action = safeCopy ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steering
     ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send');
   const workspace = privacy ? (ko ? '작업공간' : 'Workspace') : cwd;
@@ -2057,7 +2020,8 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   }
   return <div className="mx-auto w-full max-w-[790px] shrink-0 px-4 pb-3 pt-2">
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
-      className={'relative space-y-2 border border-[var(--border-strong)] px-3.5 py-2.5 shadow-sm ' + brand.composer}>
+      style={accentStyle(provider)}
+      className={'relative space-y-2 border border-[var(--border-strong)] px-3.5 py-2.5 shadow-sm transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10 ' + brand.composer}>
       <AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <ProviderBadge provider={provider}/>
@@ -2072,10 +2036,10 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
       <div className="flex items-baseline gap-2">
         {provider === 'claude' && <span aria-hidden="true" style={{ color: brand.color }} className="font-mono">❯</span>}
         <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
-          aria-autocomplete={provider === 'claude' ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
+          aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
           aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}
           placeholder={safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
-            : provider === 'claude' ? (ko ? 'Claude에 요청하거나 / 명령을 입력하세요' : 'Ask Claude, or type / for commands')
+            : commands.length ? (ko ? brand.name + '에 요청하거나 / 로 명령 입력' : 'Message ' + brand.name + ', or type / for commands')
             : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
           className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--ink)] outline-none"
           onChange={e => { setDraft(e.target.value); setHighlight(-1); setDismissed(false); }}
@@ -2096,10 +2060,16 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
           }}/>
       </div>
       {!!slash.length && <div id="studio-slash-commands" role="listbox" aria-label={ko ? '명령어' : 'Slash commands'}
-        className="absolute bottom-full left-2 z-20 mb-1 max-h-48 min-w-40 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-md">
-        {slash.map((c, i) => <button key={c} id={'studio-command-' + i} type="button" role="option" aria-selected={i === highlight}
-          className="block w-full rounded-lg px-2 py-1 text-left font-mono text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]"
-          onClick={() => complete(c)}>{c}</button>)}
+        className="absolute bottom-full left-2 z-20 mb-1 max-h-56 w-80 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-md">
+        {slash.map((c, i) => {
+          const help = slashHelp[c.slice(1).toLowerCase()]?.[ko ? 1 : 0];
+          return <button key={c} id={'studio-command-' + i} type="button" role="option" aria-selected={i === highlight}
+            className="flex w-full items-baseline gap-2 rounded-lg px-2 py-1 text-left text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]"
+            onClick={() => complete(c)}>
+            <span className="shrink-0 font-mono">{c}</span>
+            {help && <span className="min-w-0 truncate text-[11px] text-[var(--ink-muted)]">{help}</span>}
+          </button>;
+        })}
       </div>}
       <div className="flex items-end gap-2">
         <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} disabled={settingsDisabled} onChange={onSettingsChange}/>

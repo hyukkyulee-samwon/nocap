@@ -147,26 +147,23 @@ export function formatMoney(amount: number, currency: string | null | undefined)
   return `$${amount.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
 
+// The one place provider accent colours are defined. Component styles derive
+// their tints from these through the `--accent` custom property.
+export const providerAccent: Record<ProviderKind, string> = {
+  codex: '#10b981',
+  claude: '#c77750',
+  antigravity: '#6366f1',
+};
+
 export function providerMeta(provider: ProviderKind) {
+  const dotColor = providerAccent[provider];
   switch (provider) {
     case 'antigravity':
-      return {
-        dotColor: '#2563eb',
-        name: 'Antigravity',
-        short: 'AGY',
-      };
+      return { dotColor, name: 'Antigravity', short: 'AGY' };
     case 'codex':
-      return {
-        dotColor: '#10b981',
-        name: 'Codex',
-        short: 'CDX',
-      };
+      return { dotColor, name: 'Codex', short: 'CDX' };
     case 'claude':
-      return {
-        dotColor: '#d97706',
-        name: 'Claude',
-        short: 'CLD',
-      };
+      return { dotColor, name: 'Claude', short: 'CLD' };
   }
 }
 
