@@ -570,6 +570,24 @@ export interface ProviderCapabilities {
 
 export type ThreadRunStatus = 'idle' | 'running' | 'stopping' | 'needs_approval' | 'error';
 
+export interface SlashCommandInfo {
+  name: string;
+  description: string;
+  source: 'builtin' | 'skill' | 'project';
+  trigger: '/' | '$';
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  is_dir: boolean;
+}
+
+export interface AttachmentUploadResponse {
+  path: string;
+  name: string;
+  size: number;
+}
+
 export interface HarnessThreadSummary {
   thread_id: string;
   /** The provider's own conversation ID, where it differs from the daemon's `thread_id`. */
