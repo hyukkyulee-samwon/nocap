@@ -134,7 +134,18 @@ fn validate_settings(settings: &ProviderSettings) -> Result<()> {
             vec![&s.model, &s.effort, &s.permission_mode],
             &s.allowed_tools,
         ),
-        ProviderSettings::Antigravity(s) => (vec![&s.model], &[]),
+        ProviderSettings::Antigravity(s) => {
+            if s.effort
+                .as_deref()
+                .is_some_and(|e| !antigravity::EFFORTS.contains(&e))
+                || s.mode
+                    .as_deref()
+                    .is_some_and(|m| !m.is_empty() && !antigravity::MODES.contains(&m))
+            {
+                return Err("invalid_settings".into());
+            }
+            (vec![&s.model], &[])
+        }
         ProviderSettings::Codex(_) => return Ok(()),
     };
     let tool = |t: &String| {
@@ -167,7 +178,9 @@ fn unattended(settings: &ProviderSettings) -> bool {
                 None | Some("read-only" | "workspace-write")
             )
         }
-        ProviderSettings::Antigravity(_) => false,
+        ProviderSettings::Antigravity(s) => {
+            matches!(s.mode.as_deref(), Some("auto" | "accept-edits"))
+        }
     }
 }
 
@@ -206,6 +219,19 @@ fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
                 &["read-only", "workspace-write", "danger-full-access"],
                 old.sandbox_mode.as_deref(),
                 new.sandbox_mode.as_deref(),
+            )
+        }
+        (ProviderSettings::Antigravity(old), ProviderSettings::Antigravity(new)) => {
+            fn mode(s: &AntigravitySettings) -> &str {
+                s.mode
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+            }
+            looser(
+                &["plan", "default", "accept-edits", "auto"],
+                Some(mode(old)),
+                Some(mode(new)),
             )
         }
         _ => false,
@@ -342,6 +368,7 @@ impl Pipe {
         if owner.inner.closed.load(Ordering::Acquire) {
             return Err("shutdown".into());
         }
+        let previous = thread.map(|id| owner.generation(id)).transpose()?;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -374,9 +401,9 @@ impl Pipe {
             }
             children.insert(pipe.generation.clone(), pipe.clone());
         }
-        if let Some(thread) = thread {
-            owner.bind(thread, &pipe, None);
-        }
+        let bound = thread
+            .zip(previous)
+            .is_none_or(|(id, previous)| owner.replace_generation(id, &previous, &pipe));
         let p = pipe.clone();
         let write_task = tokio::spawn(async move {
             while let Some((msg, ack)) = writes.recv().await {
@@ -454,6 +481,10 @@ impl Pipe {
                 lock(&owner.children).remove(&p.generation);
             }
         });
+        if !bound {
+            pipe.stop.send_replace(true);
+            return Err("thread_not_found".into());
+        }
         Ok(pipe)
     }
     async fn send(&self, msg: Value) -> Result<()> {
@@ -594,13 +625,13 @@ async fn receipt(mut rx: ReceiptRx) -> Result<Receipt> {
 
 struct ThreadRuntime {
     ready: bool,
+    closing: bool,
     state: OrderedThreadState,
     history: VecDeque<HarnessEvent>,
     events: broadcast::Sender<HarnessEvent>,
     commands: Commands,
     jobs: mpsc::Sender<Job>,
     generation: String,
-    native_id: Option<String>,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
     last_activity: Instant,
@@ -625,6 +656,7 @@ struct ApprovalRegistry {
 struct Inner {
     epoch: String,
     codex: CodexSupervisor,
+    codex_create: tokio::sync::Mutex<()>,
     claude: ClaudeManager,
     antigravity: AntigravityManager,
     threads: RwLock<HashMap<String, ThreadRuntime>>,
@@ -676,6 +708,7 @@ impl HarnessManager {
     ) -> Self {
         Self::local(Arc::new(Inner {
             epoch: uid(),
+            codex_create: Default::default(),
             codex: CodexSupervisor::new(codex_bin.into()),
             claude: ClaudeManager::new(claude_bin.into()),
             antigravity: AntigravityManager::new(agy_bin.into()),
@@ -745,6 +778,9 @@ impl HarnessManager {
         else {
             return Ok(());
         };
+        if matches!(requested, ProviderSettings::Antigravity(_)) && unattended(requested) {
+            return Err("approval_scope_required".into());
+        }
         let allowed = match current {
             // Keeping or tightening what the thread already has is not an escalation.
             Some(current) => !loosens(current, requested),
@@ -758,7 +794,7 @@ impl HarnessManager {
     }
 
     fn visible(&self, thread: &ThreadRuntime) -> bool {
-        !self.is_remote() || (thread.ready && thread.state.snapshot.thread.remote_shared)
+        !thread.closing && (!self.is_remote() || (thread.ready && thread.state.snapshot.thread.remote_shared))
     }
 
     /// Whether this handle may resume a native session. One that is open here as a
@@ -766,7 +802,7 @@ impl HarnessManager {
     pub fn may_resume(&self, provider: Provider, native: &str) -> bool {
         !self.threads().values().any(|t| {
             t.state.snapshot.thread.provider == provider
-                && t.native_id.as_deref() == Some(native)
+                && t.state.snapshot.thread.native_resume_id.as_deref() == Some(native)
                 && !self.visible(t)
         })
     }
@@ -804,8 +840,12 @@ impl HarnessManager {
 
     async fn refresh_capabilities(&self) -> Vec<ProviderCapabilities> {
         let _guard = self.inner.codex.lifecycle.read().await;
-        let (cx, cl) = tokio::join!(self.inner.codex.probe(self), self.inner.claude.probe());
-        let caps = vec![cx, cl, self.inner.antigravity.probe()];
+        let (cx, cl, agy) = tokio::join!(
+            self.inner.codex.probe(self),
+            self.inner.claude.probe(),
+            self.inner.antigravity.probe()
+        );
+        let caps = vec![cx, cl, agy];
         *lock(&self.inner.capability_cache) = Some((Instant::now(), caps.clone()));
         caps
     }
@@ -855,15 +895,52 @@ impl HarnessManager {
             .ok_or_else(|| "transport_closed".into())
     }
     fn native_id(&self, id: &str) -> Option<String> {
-        self.threads().get(id).and_then(|r| r.native_id.clone())
+        self.threads()
+            .get(id)
+            .and_then(|r| r.state.snapshot.thread.native_resume_id.clone())
     }
-    fn bind(&self, id: &str, p: &Pipe, native: Option<String>) {
-        if let Some(r) = self.threads_mut().get_mut(id) {
-            r.generation = p.generation.clone();
-            if native.is_some() {
-                r.native_id = native;
-            }
+    fn generation(&self, id: &str) -> Result<String> {
+        self.threads()
+            .get(id)
+            .filter(|r| !r.closing)
+            .map(|r| r.generation.clone())
+            .ok_or_else(|| "thread_not_found".into())
+    }
+    fn replace_generation(&self, id: &str, previous: &str, p: &Pipe) -> bool {
+        let mut threads = self.threads_mut();
+        let Some(r) = threads.get_mut(id).filter(|r| !r.closing && r.generation == previous) else {
+            return false;
+        };
+        r.generation = p.generation.clone();
+        true
+    }
+    // A dedicated CLI may announce its native session after a close or replacement.
+    fn bind(&self, id: &str, p: &Pipe, native: Option<String>) -> bool {
+        let mut threads = self.threads_mut();
+        let accepted = threads.get(id).is_some_and(|r| {
+            !r.closing && r.generation == p.generation
+                && !threads.iter().any(|(other_id, other)| {
+                    let other = &other.state.snapshot.thread;
+                    other_id != id
+                        && other.provider == r.state.snapshot.thread.provider
+                        && native.is_some()
+                        && other.native_resume_id == native
+                })
+        });
+        if !accepted {
+            p.stop.send_replace(true);
+            return false;
         }
+        if native.is_some() {
+            threads
+                .get_mut(id)
+                .unwrap()
+                .state
+                .snapshot
+                .thread
+                .native_resume_id = native;
+        }
+        true
     }
     fn belongs(&self, id: &str, p: &Pipe) -> bool {
         self.threads()
@@ -978,14 +1055,16 @@ impl HarnessManager {
             Some(Payload::ThreadUpdated { thread })
         })
     }
-    fn insert(
-        &self,
-        thread: HarnessThreadSummary,
-        native: Option<String>,
-        generation: String,
-    ) -> Result<()> {
+    fn insert(&self, thread: HarnessThreadSummary, generation: String) -> Result<()> {
         let mut threads = self.threads_mut();
-        if threads.contains_key(&thread.thread_id) {
+        if threads.contains_key(&thread.thread_id)
+            || threads.values().any(|r| {
+                let open = &r.state.snapshot.thread;
+                thread.native_resume_id.is_some()
+                    && thread.provider == open.provider
+                    && thread.native_resume_id == open.native_resume_id
+            })
+        {
             return Err("thread_already_open".into());
         }
         let (jobs, mut rx) = mpsc::channel::<Job>(RECEIPTS);
@@ -1002,6 +1081,7 @@ impl HarnessManager {
             thread.thread_id.clone(),
             ThreadRuntime {
                 ready: false,
+                closing: false,
                 state: OrderedThreadState::from_snapshot(ThreadSnapshot {
                     thread,
                     epoch: self.inner.epoch.clone(),
@@ -1018,7 +1098,6 @@ impl HarnessManager {
                 commands: Commands::default(),
                 jobs,
                 generation,
-                native_id: native,
                 last_started: None,
                 codex_applied,
                 last_activity: Instant::now(),
@@ -1138,7 +1217,18 @@ impl HarnessManager {
         } else {
             None
         };
+        let create_guard = if provider == Provider::Codex {
+            Some(self.inner.codex_create.lock().await)
+        } else {
+            None
+        };
         if let ProviderSettings::Codex(s) = &settings {
+            if resume
+                .as_ref()
+                .is_some_and(|id| self.threads().contains_key(id))
+            {
+                return Err("thread_already_open".into());
+            }
             let p = self.inner.codex.connection(self).await?;
             let result = codex::open(&p, cwd.as_deref(), resume.as_deref(), s).await?;
             id = string(&result["thread"], "id").ok_or("missing thread.id")?;
@@ -1149,6 +1239,7 @@ impl HarnessManager {
         }
         let thread = HarnessThreadSummary {
             thread_id: id.clone(),
+            native_resume_id: native,
             provider,
             title: prompt
                 .as_deref()
@@ -1166,7 +1257,8 @@ impl HarnessManager {
             last_error: None,
             remote_shared: true,
         };
-        self.insert(thread.clone(), native, generation)?;
+        self.insert(thread.clone(), generation)?;
+        drop(create_guard);
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
         let launched = match &settings {
             ProviderSettings::Claude(s) => {
@@ -1187,11 +1279,12 @@ impl HarnessManager {
             }
         };
         if let Err(e) = launched {
-            self.threads_mut().remove(&id);
+            self.discard(&id).await;
             return Err(e);
         }
         self.threads_mut()
             .get_mut(&id)
+            .filter(|r| !r.closing)
             .ok_or("thread_not_found")?
             .ready = true;
         drop(codex_guard);
@@ -1207,8 +1300,18 @@ impl HarnessManager {
 
     /// Remove a thread, withdraw its approvals and stop the process only it uses.
     async fn discard(&self, id: &str) {
-        let Some(thread) = self.threads_mut().remove(id) else {
-            return;
+        // Keep the native conversation reserved until its dedicated child has exited.
+        let pipe = {
+            let mut threads = self.threads_mut();
+            let Some(thread) = threads.get_mut(id).filter(|r| !r.closing) else {
+                return;
+            };
+            thread.closing = true;
+            if thread.state.snapshot.thread.provider == Provider::Codex {
+                None // The app-server is shared.
+            } else {
+                lock(&self.inner.children).get(&thread.generation).cloned()
+            }
         };
         lock(&self.inner.approvals.pending).retain(|_, a| {
             if a.thread == id {
@@ -1216,12 +1319,16 @@ impl HarnessManager {
             }
             a.thread != id
         });
-        // Codex threads share one app-server.
-        if thread.state.snapshot.thread.provider != Provider::Codex {
-            let pipe = lock(&self.inner.children).get(&thread.generation).cloned();
-            if let Some(pipe) = pipe {
+        if let Some(pipe) = pipe {
+            // A disconnected HTTP caller must not leave the conversation reserved.
+            let m = self.clone();
+            let id = id.to_owned();
+            let _ = tokio::spawn(async move {
                 pipe.close().await;
-            }
+                m.threads_mut().remove(&id);
+            }).await;
+        } else {
+            self.threads_mut().remove(id);
         }
     }
 
@@ -1341,16 +1448,22 @@ impl HarnessManager {
             self.apply_settings(id, settings).await?;
         }
         let thread = self.summary(id)?;
+        if matches!(thread.settings, ProviderSettings::Antigravity(_)) {
+            self.authorize_settings(Some(&thread.settings), &thread.settings)?;
+        }
         let cwd = thread.cwd.as_deref();
         if let ProviderSettings::Codex(settings) = &thread.settings {
             let _guard = self.inner.codex.lifecycle.read().await;
             let pipe = self.inner.codex.connection(self).await?;
             if !self.belongs(id, &pipe) {
+                let previous = self.generation(id)?;
                 let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
                 if restored["thread"]["id"] != id {
                     return Err("resume_id_mismatch".into());
                 }
-                self.bind(id, &pipe, Some(id.into()));
+                if !self.replace_generation(id, &previous, &pipe) {
+                    return Err("thread_not_found".into());
+                }
             }
             let previous = self
                 .threads()
@@ -1538,7 +1651,12 @@ impl HarnessManager {
             (ProviderSettings::Antigravity(old), ProviderSettings::Antigravity(new))
                 if old == new => {}
             (ProviderSettings::Antigravity(_), ProviderSettings::Antigravity(_)) => {
-                return Err("restart_required".into());
+                if t.active_turn_id.is_some() {
+                    return Err("turn_active".into());
+                }
+                if let Ok(pipe) = self.pipe(id) {
+                    pipe.close().await;
+                }
             }
             _ => return Err("settings_provider_mismatch".into()),
         }

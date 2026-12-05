@@ -219,9 +219,7 @@ impl RemoteAuthStore {
             .and_then(|delta| Utc::now().checked_add_signed(delta))
             .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC);
         let mut records = self.0.records.lock().unwrap();
-        records
-            .invites
-            .retain(|_, i| now.saturating_duration_since(i.created) < i.ttl);
+        records.invites.clear();
         records.invites.insert(
             digest(&code),
             Invite {

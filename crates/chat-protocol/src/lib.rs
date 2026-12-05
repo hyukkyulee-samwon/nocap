@@ -180,6 +180,8 @@ pub enum ThreadRunStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessThreadSummary {
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_resume_id: Option<String>,
     pub provider: Provider,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -638,6 +640,8 @@ pub enum WsServerMsg {
         ts: u64,
     },
     Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
         code: String,
         message: String,
     },
@@ -1051,6 +1055,22 @@ mod tests {
     }
 
     #[test]
+    fn ws_error_round_trips_with_or_without_a_thread() {
+        let mut error =
+            serde_json::json!({"op":"error","code":"thread_not_found","message":"gone"});
+        for thread_id in [None, Some("closed-thread")] {
+            if let Some(id) = thread_id {
+                error["thread_id"] = id.into();
+            }
+            let msg: WsServerMsg = serde_json::from_value(error.clone()).unwrap();
+            assert!(
+                matches!(&msg, WsServerMsg::Error { thread_id: found, .. } if found.as_deref() == thread_id)
+            );
+            assert_eq!(serde_json::to_value(msg).unwrap(), error);
+        }
+    }
+
+    #[test]
     fn recent_session_wire_shape_tolerates_missing_optionals() {
         let session: RemoteRecentSession = serde_json::from_value(serde_json::json!({
             "id": "s", "provider": "claude", "title": "Fix", "resume_id": "abc-1"
@@ -1087,6 +1107,7 @@ mod tests {
         ThreadSnapshot {
             thread: HarnessThreadSummary {
                 thread_id: thread_id.into(),
+                native_resume_id: None,
                 provider: Provider::Codex,
                 title: "Test".into(),
                 cwd: Some("/tmp".into()),
