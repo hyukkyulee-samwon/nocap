@@ -1,11 +1,14 @@
 package com.nocap.mobile.ui
 
+import com.nocap.mobile.core.Provider
+
 /** Presentation rules with no Android dependencies, kept apart so they can be unit tested. */
 internal object SettingsRules {
     // Values that remove a safety check. They are tinted as dangerous and need a confirmation to enter.
     private val dangerous = setOf("danger-full-access", "never", "bypassPermissions", "dontAsk")
 
-    fun isDangerous(value: String?): Boolean = value in dangerous
+    fun isDangerous(value: String?, provider: Provider? = null): Boolean =
+        value in dangerous || (provider == Provider.Antigravity && value == "auto")
 
     /** Last-resort label for a value the app has no name for: "some-new_mode" becomes "Some new mode". */
     fun prettify(slug: String): String {

@@ -31,9 +31,10 @@ import com.nocap.mobile.core.*
 import kotlin.math.roundToInt
 
 /** One selectable value. A null [id] is the "use the default" row. */
-private class Choice(val id: String?, val label: String, val note: String? = null) {
-    val dangerous get() = SettingsRules.isDangerous(id)
-}
+private class Choice(
+    val id: String?, val label: String, val note: String? = null,
+    val dangerous: Boolean = SettingsRules.isDangerous(id),
+)
 
 /** [matches] lets one row stand for several stored values, e.g. unset and "default". */
 private class Section(
@@ -82,21 +83,22 @@ private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 for (choice in section.choices) {
                     val selected = section.matches(choice, section.selected)
+                    val dangerous = choice.dangerous
                     Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
                         .selectable(selected, enabled = enabled, role = Role.RadioButton) {
-                            if (choice.dangerous && !selected) confirming = section to choice else choose(section, choice)
+                            if (dangerous && !selected) confirming = section to choice else choose(section, choice)
                         }.padding(horizontal = 12.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(choice.label, style = MaterialTheme.typography.bodyLarge,
-                                color = (if (choice.dangerous) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                                color = (if (dangerous) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
                                     .copy(alpha = if (enabled) 1f else .5f))
-                            (if (choice.dangerous) dangerNote(choice.id.orEmpty()) else choice.note)?.let {
+                            (if (dangerous) dangerNote(choice.id.orEmpty()) else choice.note)?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        if (choice.dangerous) Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                        if (dangerous) Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                         if (selected) Icon(Icons.Default.Check, stringResource(R.string.selected), Modifier.size(22.dp))
                         else Spacer(Modifier.size(22.dp))
                     }
@@ -118,7 +120,7 @@ private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean
                 TextButton(onClick = {
                     confirming = null
                     choose(section, choice)
-                }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                }, enabled = enabled, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                     Text(stringResource(R.string.danger_confirm_action))
                 }
             },
@@ -153,7 +155,7 @@ internal fun SettingsRibbon(
     val efforts = when (settings) {
         is ProviderSettings.Codex -> model?.supportedEfforts.orEmpty()
         is ProviderSettings.Claude -> claudeEfforts(model)
-        is ProviderSettings.Antigravity -> emptyList()
+        is ProviderSettings.Antigravity -> listOf("low", "medium", "high", "xhigh", "max")
     }
     val effortChoices = listOf(Choice(null, defaultLabel, model?.defaultEffort?.let { valueLabel(it) })) +
         efforts.distinct().map { Choice(it, valueLabel(it)) }
@@ -176,7 +178,7 @@ internal fun SettingsRibbon(
         onChange(when (settings) {
             is ProviderSettings.Codex -> settings.copy(effort = effort)
             is ProviderSettings.Claude -> settings.copy(effort = effort)
-            is ProviderSettings.Antigravity -> settings
+            is ProviderSettings.Antigravity -> settings.copy(effort = effort)
         })
     }
 
@@ -224,16 +226,15 @@ internal fun SettingsRibbon(
             accessDanger = SettingsRules.isDangerous(settings.permissionMode)
         }
         is ProviderSettings.Antigravity -> {
-            val modes = capability?.permissionModes.orEmpty()
-            val current = settings.mode?.takeIf { it in modes }
-            accessSections = if (modes.isEmpty()) emptyList() else listOf(
-                Section(stringResource(R.string.setting_mode), current,
-                    listOf(Choice(null, defaultLabel)) + modes.distinct().map { Choice(it, valueLabel(it)) }) {
+            val modes = listOf("default", "plan", "accept-edits", "auto")
+            accessSections = listOf(
+                Section(stringResource(R.string.setting_mode), settings.mode ?: "default",
+                    modes.map { Choice(it, valueLabel(it), dangerous = SettingsRules.isDangerous(it, Provider.Antigravity)) }) {
                     onChange(settings.copy(mode = it))
                 },
             )
-            accessLabel = current?.let { valueLabel(it) } ?: stringResource(R.string.mode_default)
-            accessDanger = SettingsRules.isDangerous(current)
+            accessLabel = valueLabel(settings.mode ?: "default")
+            accessDanger = SettingsRules.isDangerous(settings.mode, Provider.Antigravity)
         }
     }
 
