@@ -212,7 +212,8 @@ export const api = {
       body: JSON.stringify({ window_id: windowId ?? null }),
     }),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', { method: 'POST' }),
-  getSessions: (limit = 40) => request<SessionSummary[]>(`/api/sessions?limit=${limit}`),
+  getSessions: (limit = 120, includeAgents = false) =>
+    request<SessionSummary[]>(`/api/sessions?limit=${limit}&include_agents=${includeAgents ? 'true' : 'false'}`),
   getSessionDetail: (provider: ProviderKind, id: string) =>
     request<SessionDetail>(`/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`),
   openNativeApp: (payload: {

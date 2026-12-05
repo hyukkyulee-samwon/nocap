@@ -426,6 +426,28 @@
   .chat-mark-streaming { animation: none; }
 }
 
+/* Find in conversation: every match is painted in place, and the message that
+   holds one is tinted so it reads at a glance while scrolling. */
+::highlight(nocap-find) {
+  background-color: rgba(250, 204, 21, 0.45);
+  color: inherit;
+}
+::highlight(nocap-find-active) {
+  background-color: #f59e0b;
+  color: #1c1917;
+}
+[data-find-hit] {
+  --find-tint: color-mix(in srgb, #f59e0b 9%, transparent);
+  border-radius: 6px;
+  background-color: var(--find-tint);
+  box-shadow: 0 0 0 6px var(--find-tint);
+}
+[data-find-hit][data-find-active] {
+  --find-tint: color-mix(in srgb, #f59e0b 14%, transparent);
+  outline: 1.5px solid color-mix(in srgb, #f59e0b 55%, transparent);
+  outline-offset: 6px;
+}
+
 @layer base {
   html,
   body {
