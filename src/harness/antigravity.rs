@@ -135,6 +135,11 @@ impl AntigravityManager {
     }
     pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
         let names = commands::command_names(Provider::Antigravity, home, Vec::new()).await;
+        let entries = tokio::task::spawn_blocking(|| {
+            commands::discover_commands(Provider::Antigravity, None, &[])
+        })
+        .await
+        .unwrap_or_default();
         if let Some(bin) = cli_binary(&self.bin) {
             let mut cmd = cli_command(&bin);
             cmd.arg("models")
@@ -150,6 +155,7 @@ impl AntigravityManager {
                 }
             }
             let mut cap = capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
+            cap.slash_command_entries = entries;
             cap.slash_commands = names;
             cap.models = self.models.read().unwrap().clone();
             cap.permission_modes = MODES.map(String::from).into();
@@ -160,6 +166,7 @@ impl AntigravityManager {
             capability(Provider::Antigravity, HarnessSurface::NativeFocusOnly),
             "cli_missing".into(),
         );
+        c.slash_command_entries = entries;
         c.slash_commands = names;
         c.install_hint =
             Some("Install Antigravity CLI (`agy`) or use Focus Antigravity App.".into());
@@ -372,56 +379,205 @@ fn tool_details(i: &mut ChatItem, info: &Value) {
     }
 }
 
+fn upsert(out: &mut Vec<Payload>, item: ChatItem) {
+    out.push(Payload::ItemUpserted { item });
+}
+
+/// A `tool` step. The plan and the focus are each one card per turn that later calls
+/// rewrite; every other call is a card of its own.
+fn tool_step(turn: &str, step: &Value, out: &mut Vec<Payload>) {
+    let info = &step["tool_info"];
+    let params = &info["parameters"];
+    let name = string(info, "name").or_else(|| string(step, "tool_name"));
+    let state = string(step, "state");
+    match name.as_deref() {
+        Some("update_steps") => {
+            // A frame that precedes its parameters must not blank the plan.
+            if !params["steps"].is_array() {
+                return;
+            }
+            let steps: Vec<_> = array(&params["steps"])
+                .filter_map(|s| {
+                    Some(PlanStep {
+                        step: string(s, "title")?,
+                        status: string(s, "status").unwrap_or_default(),
+                    })
+                })
+                .collect();
+            out.push(Payload::PlanUpdated {
+                explanation: None,
+                steps: steps.clone(),
+            });
+            // `PlanUpdated` already materializes `plan:{turn}` in every reducer, so the
+            // native step lands on that same card instead of opening a second one.
+            let mut i = item(
+                format!("plan:{turn}"),
+                Some(turn),
+                ChatItemKind::Plan,
+                step.clone(),
+            );
+            i.title = Some("Plan".into());
+            i.status = Some("in_progress".into());
+            i.plan_steps = steps;
+            upsert(out, i);
+        }
+        Some("update_focus") => {
+            let Some(focus) = string(params, "focus").filter(|f| !f.trim().is_empty()) else {
+                return;
+            };
+            let mut i = item(
+                format!("{turn}:focus"),
+                Some(turn),
+                ChatItemKind::Artifact,
+                json!({"focus": true, "step_update": step}),
+            );
+            i.title = Some("focus".into());
+            i.text = focus;
+            i.status = state;
+            upsert(out, i);
+        }
+        _ if name.is_some() || info.is_object() => {
+            let mut i = item(
+                format!("{turn}:{}:tool_info", step["step_index"]),
+                Some(turn),
+                ChatItemKind::ToolCall,
+                step.clone(),
+            );
+            i.tool_name = name;
+            i.status = state;
+            tool_details(&mut i, info);
+            let failed = i
+                .status
+                .as_deref()
+                .is_some_and(|state| state.eq_ignore_ascii_case("error"));
+            if failed || info["error"].is_object() {
+                i.status = Some("failed".into());
+                if let Some(message) = info["error"]["message"].as_str().filter(|m| !m.is_empty())
+                {
+                    if !i.text.is_empty() && !i.text.ends_with('\n') {
+                        i.text.push('\n');
+                    }
+                    i.text.push_str(message);
+                }
+            }
+            upsert(out, i);
+        }
+        _ => {}
+    }
+}
+
+/// A `subagent` step is one card per spawned subagent.
+fn subagent_step(turn: &str, step: &Value, out: &mut Vec<Payload>) {
+    let info = &step["subagent_info"];
+    let state = string(step, "state");
+    let text = |v: &Value, key| string(v, key).filter(|s| !s.is_empty());
+    let subagents = info["subagents"].as_array().filter(|s| !s.is_empty());
+    if let Some(subagents) = subagents {
+        for (idx, subagent) in subagents.iter().enumerate() {
+            let mut i = item(
+                format!("{turn}:{}:subagent:{idx}", step["step_index"]),
+                Some(turn),
+                ChatItemKind::Subagent,
+                subagent.clone(),
+            );
+            i.tool_name = text(subagent, "type_name");
+            i.title = text(subagent, "role").or_else(|| i.tool_name.clone());
+            i.text = string(subagent, "initial_prompt").unwrap_or_default();
+            i.status = state.clone();
+            upsert(out, i);
+        }
+        return;
+    }
+    // Older builds describe a single subagent flat on `subagent_info`.
+    let name = text(info, "name").or_else(|| text(step, "tool_name"));
+    let role = text(info, "role");
+    if name.is_some() || role.is_some() {
+        let mut i = item(
+            format!("{turn}:{}:subagent_info", step["step_index"]),
+            Some(turn),
+            ChatItemKind::Subagent,
+            step.clone(),
+        );
+        i.tool_name = name;
+        i.title = role;
+        i.status = state;
+        upsert(out, i);
+    }
+}
+
+/// An `error_message` or `system_message` step: a card beside the answer, never part of
+/// it. Deltas of one step extend one card, which `items` still holds from the last frame.
+fn aside(
+    turn: &str,
+    step: &Value,
+    items: &[ChatItem],
+    error: bool,
+    delta: Option<String>,
+) -> Option<Payload> {
+    let suffix = if error { "error" } else { "system" };
+    let id = format!("{turn}:{}:{suffix}", step["step_index"]);
+    let text = match delta {
+        Some(delta) => {
+            let streamed = items.iter().find(|i| i.id == id);
+            streamed.map_or_else(String::new, |i| i.text.clone()) + &delta
+        }
+        None if error => string(&step["error"], "message").or_else(|| string(step, "error"))?,
+        None => return None,
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let kind = if error {
+        ChatItemKind::Error
+    } else {
+        ChatItemKind::Artifact
+    };
+    let mut i = item(id, Some(turn), kind, step.clone());
+    i.text = text;
+    if error {
+        i.status = Some("failed".into());
+    } else {
+        i.role = ChatRole::System;
+        i.status = string(step, "state");
+    }
+    Some(Payload::ItemUpserted { item: i })
+}
+
 /// What one stream-json frame adds to the turn it arrived in, in publication order.
 fn payloads(turn: &str, v: &Value, items: &[ChatItem]) -> Vec<Payload> {
     let mut out = vec![];
     match v["event"].as_str() {
         Some("step_update") => {
             let step = &v["step_update"];
-            let thinking = format!("{turn}:{}:thinking", step["step_index"]);
-            let delta = |key| string(step, key).filter(|delta| !delta.is_empty());
-            if let Some(delta) = delta("thinking_delta") {
-                out.push(Payload::ReasoningDelta {
-                    item_id: thinking.clone(),
-                    delta,
-                });
-            }
-            if let Some(delta) = delta("text_delta") {
-                // Text of a thinking step is reasoning too, not part of the answer.
-                let reasoning = step["step_type"].as_str().is_some_and(|kind| {
-                    let kind = kind.to_ascii_lowercase();
-                    kind.contains("thinking") || kind.contains("reasoning")
-                });
-                out.push(if reasoning {
-                    Payload::ReasoningDelta {
-                        item_id: thinking,
-                        delta,
+            let delta = string(step, "text_delta").filter(|delta| !delta.is_empty());
+            // A step type agy 1.5.25 names decides the route. The payload shape only
+            // speaks for a frame without one, and text of an unnamed type is not an answer.
+            let kind = match step["step_type"].as_str() {
+                Some(
+                    kind @ ("agent_response" | "tool" | "subagent" | "error_message"
+                    | "system_message" | "user_input" | "checkpoint" | "finish"),
+                ) => kind,
+                _ if step["tool_info"].is_object() => "tool",
+                _ if step["subagent_info"].is_object() => "subagent",
+                None => "agent_response",
+                Some(_) => "unknown",
+            };
+            match kind {
+                "agent_response" => {
+                    if let Some(delta) = delta {
+                        out.push(Payload::TextDelta {
+                            item_id: format!("{turn}:{}:message", step["step_index"]),
+                            delta,
+                        });
                     }
-                } else {
-                    Payload::TextDelta {
-                        item_id: format!("{turn}:{}:message", step["step_index"]),
-                        delta,
-                    }
-                });
-            }
-            for (key, kind) in [
-                ("tool_info", ChatItemKind::ToolCall),
-                ("subagent_info", ChatItemKind::Subagent),
-            ] {
-                if step[key].is_object() {
-                    let mut i = item(
-                        format!("{turn}:{}:{key}", step["step_index"]),
-                        Some(turn),
-                        kind,
-                        step.clone(),
-                    );
-                    i.tool_name = string(&step[key], "name").or_else(|| string(step, "tool_name"));
-                    i.status = string(step, "state");
-                    if key == "tool_info" {
-                        tool_details(&mut i, &step[key]);
-                    }
-                    out.push(Payload::ItemUpserted { item: i });
                 }
+                "tool" => tool_step(turn, step, &mut out),
+                "subagent" => subagent_step(turn, step, &mut out),
+                "error_message" | "system_message" => {
+                    out.extend(aside(turn, step, items, kind == "error_message", delta));
+                }
+                // `user_input`, `checkpoint`, `finish` and `unknown` are bookkeeping.
+                _ => {}
             }
             if step["usage"].is_object() {
                 out.push(Payload::TokenUsageUpdated {
@@ -431,6 +587,25 @@ fn payloads(turn: &str, v: &Value, items: &[ChatItem]) -> Vec<Payload> {
         }
         Some("result") => {
             let result = &v["result"];
+            // Print mode cannot prompt, so agy denies these on its own and only says so here.
+            for (idx, denied) in array(&result["denied_actions"]).enumerate() {
+                let action = string(denied, "action");
+                let mut i = item(
+                    format!("{turn}:denied:{idx}"),
+                    Some(turn),
+                    ChatItemKind::ToolCall,
+                    denied.clone(),
+                );
+                i.title = string(denied, "display_name")
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| action.clone());
+                i.tool_name = action;
+                i.status = Some("denied".into());
+                i.text =
+                    "Required approval that headless print mode cannot prompt for (auto-denied)."
+                        .into();
+                upsert(&mut out, i);
+            }
             if let Some(text) = result["response"].as_str().filter(|s| !s.trim().is_empty()) {
                 let streamed = items.iter().rev().find(|i| {
                     i.turn_id.as_deref() == Some(turn)
@@ -456,24 +631,33 @@ fn payloads(turn: &str, v: &Value, items: &[ChatItem]) -> Vec<Payload> {
                     usage: usage(&result["usage"]),
                 });
             }
-            let status = match result["status"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "success" | "ok" | "completed" => "completed",
-                "canceled" | "cancelled" | "interrupted" => "interrupted",
-                _ => "failed",
+            let lower = |key: &str| {
+                result[key]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            };
+            let error = result.get("error").filter(|e| !e.is_null()).map(|e| {
+                e.as_str()
+                    .or(e["message"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| e.to_string())
+            });
+            // Why the turn stopped outranks the coarser `status`.
+            let (status, error) = match lower("finished_reason").as_str() {
+                "interrupted" => ("interrupted", error),
+                "print_timeout" => ("failed", Some("request_timeout".into())),
+                "error" => ("failed", error),
+                _ => match lower("status").as_str() {
+                    "success" | "ok" | "completed" => ("completed", error),
+                    "canceled" | "cancelled" | "interrupted" => ("interrupted", error),
+                    _ => ("failed", error),
+                },
             };
             out.push(Payload::TurnCompleted {
                 turn_id: turn.into(),
                 status: status.into(),
-                error: result.get("error").filter(|e| !e.is_null()).map(|e| {
-                    e.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| e.to_string())
-                }),
+                error,
             });
         }
         _ => {}
@@ -508,21 +692,35 @@ mod tests {
     }
 
     fn turn_frames() -> Vec<Value> {
-        let step = |fields: Value| json!({"event": "step_update", "step_update": fields});
         vec![
             json!({"event": "init", "conversation_id": "agy-native", "init": {"model": "gemini-4-neon-high"}}),
-            step(json!({"state": "ACTIVE", "step_index": 1, "thinking_delta": "Weighing "})),
-            step(json!({"state": "ACTIVE", "step_index": 1, "thinking_delta": "options"})),
-            step(json!({"state": "ACTIVE", "step_index": 1, "thinking_delta": ""})),
+            step(json!({"state": "DONE", "step_index": 0, "step_type": "user_input"})),
             step(
-                json!({"state": "ACTIVE", "step_index": 2, "step_type": "THINKING", "text_delta": "Plan first"}),
+                json!({"state": "ACTIVE", "step_index": 1, "step_type": "agent_response", "text_delta": "Looking "}),
             ),
             step(
-                json!({"state": "ACTIVE", "step_index": 3, "step_type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "text_delta": "Done"}),
+                json!({"state": "ACTIVE", "step_index": 1, "step_type": "agent_response", "text_delta": "now"}),
             ),
-            step(json!({"state": "DONE", "step_index": 4, "tool_info": {"name": "Read"}})),
+            step(
+                json!({"state": "DONE", "step_index": 1, "step_type": "agent_response", "text_delta": ""}),
+            ),
+            step(
+                json!({"state": "DONE", "step_index": 2, "step_type": "tool", "tool_info": {"name": "read_file"}}),
+            ),
+            step(
+                json!({"state": "DONE", "step_index": 3, "step_type": "agent_response", "text_delta": "Done"}),
+            ),
+            step(json!({"state": "DONE", "step_index": 4, "step_type": "finish"})),
             json!({"event": "result", "result": {"status": "success", "response": "Done"}}),
         ]
+    }
+
+    fn step(fields: Value) -> Value {
+        json!({"event": "step_update", "step_update": fields})
+    }
+
+    fn result(fields: Value) -> Value {
+        json!({"event": "result", "result": fields})
     }
 
     /// Reduces a turn's payloads the way the daemon and both clients do.
@@ -580,29 +778,333 @@ mod tests {
         );
     }
 
-    #[test]
-    fn thinking_frames_stream_as_reasoning_and_stay_out_of_the_answer() {
-        let items = replay(&turn_frames()).items;
-        let rows: Vec<_> = items
+    fn rows(items: &[ChatItem]) -> Vec<(&str, ChatItemKind, &str)> {
+        items
             .iter()
             .map(|i| (i.id.as_str(), i.kind, i.text.as_str()))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn steps_route_by_step_type_and_only_agent_responses_reach_the_answer() {
+        let snapshot = replay(&turn_frames());
         assert_eq!(
-            rows,
+            rows(&snapshot.items),
             [
-                (
-                    "turn:1:thinking",
-                    ChatItemKind::Reasoning,
-                    "Weighing options"
-                ),
-                ("turn:2:thinking", ChatItemKind::Reasoning, "Plan first"),
+                ("turn:1:message", ChatItemKind::Message, "Looking now"),
+                ("turn:2:tool_info", ChatItemKind::ToolCall, ""),
                 ("turn:3:message", ChatItemKind::Message, "Done"),
-                ("turn:4:tool_info", ChatItemKind::ToolCall, ""),
             ]
         );
-        // An empty delta opens no card of its own.
-        let empty = json!({"event": "step_update", "step_update": {"step_index": 9, "thinking_delta": "", "text_delta": ""}});
-        assert!(payloads("turn", &empty, &[]).is_empty());
+        assert_eq!(snapshot.thread.status, ThreadRunStatus::Idle);
+
+        // A frame without a step type is an answer; one with only a payload is that payload.
+        let items = replay(&[
+            step(json!({"step_index": 1, "text_delta": "bare"})),
+            step(json!({"step_index": 2, "tool_info": {"name": "list_dir"}})),
+        ])
+        .items;
+        assert_eq!(
+            rows(&items),
+            [
+                ("turn:1:message", ChatItemKind::Message, "bare"),
+                ("turn:2:tool_info", ChatItemKind::ToolCall, ""),
+            ]
+        );
+
+        // Bookkeeping steps, an empty delta, and vocabulary agy 1.5.25 never sends
+        // publish nothing, whatever text they carry.
+        for fields in [
+            json!({"step_type": "user_input", "text_delta": "the prompt"}),
+            json!({"step_type": "checkpoint", "text_delta": "saved"}),
+            json!({"step_type": "finish", "text_delta": "bye"}),
+            json!({"step_type": "unknown", "text_delta": "?"}),
+            json!({"step_type": "THINKING", "text_delta": "Plan first"}),
+            json!({"thinking_delta": "Weighing options"}),
+            json!({"step_type": "agent_response", "text_delta": ""}),
+            json!({"step_type": "tool"}),
+            json!({"step_type": "subagent", "subagent_info": {}}),
+            json!({"step_type": "system_message", "text_delta": " \n"}),
+            json!({"step_type": "error_message"}),
+        ] {
+            assert!(payloads("turn", &step(fields.clone()), &[]).is_empty(), "{fields}");
+        }
+        // Usage is forwarded even from a step that shows nothing.
+        let usage = step(json!({"step_type": "checkpoint", "usage": {"input_tokens": 7}}));
+        assert_eq!(replay(&[usage]).token_usage.unwrap().input_tokens, 7);
+    }
+
+    #[test]
+    fn error_and_system_messages_are_cards_beside_the_answer() {
+        let snapshot = replay(&[
+            step(json!({"step_index": 1, "step_type": "agent_response", "text_delta": "Trying"})),
+            step(
+                json!({"step_index": 2, "state": "ACTIVE", "step_type": "error_message", "text_delta": "quota "}),
+            ),
+            step(
+                json!({"step_index": 2, "state": "DONE", "step_type": "error_message", "text_delta": "exceeded"}),
+            ),
+            step(
+                json!({"step_index": 3, "state": "DONE", "step_type": "system_message", "text_delta": "Context compacted"}),
+            ),
+            step(
+                json!({"step_index": 4, "step_type": "error_message", "error": {"message": "model overloaded"}}),
+            ),
+            result(json!({"status": "error", "finished_reason": "error", "error": {"message": "quota exceeded"}})),
+        ]);
+        let items = &snapshot.items;
+        assert_eq!(
+            rows(items),
+            [
+                ("turn:1:message", ChatItemKind::Message, "Trying"),
+                ("turn:2:error", ChatItemKind::Error, "quota exceeded"),
+                ("turn:3:system", ChatItemKind::Artifact, "Context compacted"),
+                ("turn:4:error", ChatItemKind::Error, "model overloaded"),
+            ]
+        );
+        assert_eq!(items[1].status.as_deref(), Some("failed"));
+        assert_eq!(items[2].role, ChatRole::System);
+        assert_eq!(items[3].status.as_deref(), Some("failed"));
+        assert_eq!(snapshot.thread.status, ThreadRunStatus::Error);
+        assert_eq!(snapshot.thread.last_error.as_deref(), Some("quota exceeded"));
+    }
+
+    #[test]
+    fn a_failed_tool_says_why() {
+        let tool = |index: u8, state: &str, info: Value| {
+            step(json!({"step_index": index, "state": state, "step_type": "tool", "tool_info": info}))
+        };
+        let run = json!({"CommandLine": "make"});
+        let items = replay(&[
+            tool(
+                1,
+                "DONE",
+                json!({"name": "run_command", "parameters": run, "output": "cc main.c",
+                    "error": {"message": "exit status 2"}}),
+            ),
+            tool(
+                2,
+                "DONE",
+                json!({"name": "read_file", "parameters": {"Path": "gone.rs"},
+                    "error": {"message": "no such file"}}),
+            ),
+            tool(3, "ERROR", json!({"name": "list_dir", "output": "partial\n"})),
+            tool(4, "DONE", json!({"name": "list_dir", "output": "fine\n"})),
+        ])
+        .items;
+        let seen: Vec<_> = items
+            .iter()
+            .map(|i| (i.kind, i.status.as_deref(), i.text.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (ChatItemKind::Command, Some("failed"), "cc main.c\nexit status 2"),
+                (ChatItemKind::ToolCall, Some("failed"), "no such file"),
+                (ChatItemKind::ToolCall, Some("failed"), "partial\n"),
+                (ChatItemKind::ToolCall, Some("DONE"), "fine\n"),
+            ]
+        );
+        assert_eq!(items[0].command.as_deref(), Some("make"));
+        assert_eq!(items[1].title.as_deref(), Some("gone.rs"));
+    }
+
+    #[test]
+    fn update_steps_and_update_focus_are_one_live_card_each() {
+        let call = |index: u8, state: &str, name: &str, params: Value| {
+            step(json!({"step_index": index, "state": state, "step_type": "tool",
+                "tool_info": {"name": name, "parameters": params}}))
+        };
+        let steps = |first: &str, second: &str| {
+            json!({"steps": [
+                {"title": "Read the code", "status": first},
+                {"title": "Write the fix", "status": second},
+                {"status": "pending"},
+            ]})
+        };
+        let frames = [
+            // The call is announced before its parameters arrive.
+            step(json!({"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_info": {"name": "update_steps"}})),
+            call(1, "DONE", "update_steps", steps("in_progress", "pending")),
+            step(json!({"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_info": {"name": "update_focus"}})),
+            call(2, "DONE", "update_focus", json!({"focus": "Reading the code"})),
+            call(3, "DONE", "read_file", json!({"Path": "foo.rs"})),
+            call(4, "DONE", "update_steps", steps("completed", "in_progress")),
+            call(5, "ACTIVE", "update_focus", json!({"focus": "Writing the fix"})),
+        ];
+        assert!(payloads("turn", &frames[0], &[]).is_empty());
+        assert!(payloads("turn", &frames[2], &[]).is_empty());
+        let update = payloads("turn", &frames[1], &[]);
+        assert!(matches!(
+            &update[..],
+            [Payload::PlanUpdated { explanation: None, steps }, Payload::ItemUpserted { item }]
+                if steps.len() == 2 && item.kind == ChatItemKind::Plan && item.plan_steps == *steps
+        ));
+
+        let snapshot = replay(&frames);
+        let plan = [
+            PlanStep {
+                step: "Read the code".into(),
+                status: "completed".into(),
+            },
+            PlanStep {
+                step: "Write the fix".into(),
+                status: "in_progress".into(),
+            },
+        ];
+        assert_eq!(snapshot.latest_plan, plan);
+        let items = &snapshot.items;
+        assert_eq!(
+            rows(items),
+            [
+                ("plan:turn", ChatItemKind::Plan, ""),
+                ("turn:focus", ChatItemKind::Artifact, "Writing the fix"),
+                ("turn:3:tool_info", ChatItemKind::ToolCall, ""),
+            ]
+        );
+        assert_eq!(items[0].plan_steps, plan);
+        assert_eq!(items[0].metadata, frames[5]["step_update"]);
+        let focus = &items[1];
+        assert_eq!(focus.title.as_deref(), Some("focus"));
+        assert_eq!(focus.status.as_deref(), Some("ACTIVE"));
+        assert_eq!(focus.metadata["focus"], true);
+        assert_eq!(focus.metadata["step_update"], frames[6]["step_update"]);
+    }
+
+    #[test]
+    fn a_subagent_step_is_one_card_per_subagent() {
+        let subagents = json!([
+            {"type_name": "browser_subagent", "role": "Researcher", "initial_prompt": "Find the docs",
+                "conversation_id": "c-1", "log_uri": "file:///logs/1", "workspace_uris": ["file:///work"]},
+            {"type_name": "code_subagent", "role": "", "initial_prompt": "Patch it", "conversation_id": "c-2"},
+        ]);
+        let spawn = |state: &str| {
+            step(json!({"step_index": 6, "state": state, "step_type": "subagent",
+                "subagent_info": {"subagents": subagents}}))
+        };
+        let items = replay(&[
+            spawn("ACTIVE"),
+            spawn("DONE"),
+            step(json!({"step_index": 7, "state": "DONE", "subagent_info": {"name": "legacy", "role": "Helper"}})),
+        ])
+        .items;
+        assert!(items.iter().all(|i| i.kind == ChatItemKind::Subagent));
+        let seen: Vec<_> = items
+            .iter()
+            .map(|i| {
+                (
+                    i.id.as_str(),
+                    i.title.as_deref(),
+                    i.tool_name.as_deref(),
+                    i.text.as_str(),
+                    i.status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "turn:6:subagent:0",
+                    Some("Researcher"),
+                    Some("browser_subagent"),
+                    "Find the docs",
+                    Some("DONE")
+                ),
+                (
+                    "turn:6:subagent:1",
+                    Some("code_subagent"),
+                    Some("code_subagent"),
+                    "Patch it",
+                    Some("DONE")
+                ),
+                (
+                    "turn:7:subagent_info",
+                    Some("Helper"),
+                    Some("legacy"),
+                    "",
+                    Some("DONE")
+                ),
+            ]
+        );
+        assert_eq!(items[0].metadata, subagents[0]);
+    }
+
+    #[test]
+    fn auto_denied_actions_are_visible_and_the_final_answer_is_kept() {
+        let denied = json!([
+            {"action": "run_command", "display_name": "Run `rm -rf build`"},
+            {"action": "write_to_file"},
+        ]);
+        let snapshot = replay(&[
+            step(json!({"step_index": 1, "step_type": "agent_response", "text_delta": "I could not run it."})),
+            result(json!({"status": "success", "response": "I could not run it.", "denied_actions": denied})),
+        ]);
+        let items = &snapshot.items;
+        let why = "Required approval that headless print mode cannot prompt for (auto-denied).";
+        assert_eq!(
+            rows(items),
+            [
+                ("turn:1:message", ChatItemKind::Message, "I could not run it."),
+                ("turn:denied:0", ChatItemKind::ToolCall, why),
+                ("turn:denied:1", ChatItemKind::ToolCall, why),
+            ]
+        );
+        assert_eq!(items[1].title.as_deref(), Some("Run `rm -rf build`"));
+        assert_eq!(items[1].tool_name.as_deref(), Some("run_command"));
+        assert_eq!(items[2].title.as_deref(), Some("write_to_file"));
+        // Completing the turn leaves the denial standing.
+        assert!(items[1..].iter().all(|i| i.status.as_deref() == Some("denied")));
+        assert_eq!(snapshot.thread.status, ThreadRunStatus::Idle);
+    }
+
+    #[test]
+    fn finished_reason_outranks_status() {
+        for (fields, status, error) in [
+            (json!({"status": "success"}), "completed", None),
+            (json!({"status": "SUCCESS", "finished_reason": "interrupted"}), "interrupted", None),
+            (
+                json!({"status": "success", "finished_reason": "print_timeout"}),
+                "failed",
+                Some("request_timeout"),
+            ),
+            (
+                json!({"status": "error", "finished_reason": "PRINT_TIMEOUT", "error": "deadline"}),
+                "failed",
+                Some("request_timeout"),
+            ),
+            (
+                json!({"status": "success", "finished_reason": "error", "error": {"message": "boom"}}),
+                "failed",
+                Some("boom"),
+            ),
+            (json!({"status": "Cancelled"}), "interrupted", None),
+            (json!({"status": "error", "error": "bad flag"}), "failed", Some("bad flag")),
+            (json!({}), "failed", None),
+        ] {
+            let done = payloads("turn", &result(fields.clone()), &[]);
+            assert!(
+                matches!(
+                    &done[..],
+                    [Payload::TurnCompleted { turn_id, status: s, error: e }]
+                        if turn_id == "turn" && s == status && e.as_deref() == error
+                ),
+                "{fields}: {done:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_lists_slash_commands_with_their_entries() {
+        let cap = AntigravityManager::new("/nonexistent/agy".into())
+            .probe(None)
+            .await;
+        assert!(!cap.available);
+        assert!(!cap.slash_commands.is_empty());
+        for name in &cap.slash_commands {
+            let entry = cap.slash_command_entries.iter().find(|e| &e.name == name);
+            assert!(entry.is_some_and(|e| e.source == "builtin" && e.trigger == "/"), "{name}");
+        }
     }
 
     #[test]
