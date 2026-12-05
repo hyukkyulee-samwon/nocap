@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { ArrowUp, ChevronDown, ChevronUp, Maximize2, Minimize2, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
 import type { ProviderKind } from '../../types';
+import type { AgentStatus } from './SessionTree';
 import { accentStyle, ProviderMark, providerStyle } from './ProviderControlsBar';
 
 // The chrome every AI app has around its conversations: a sidebar that
@@ -404,6 +405,34 @@ export function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }:
       </span>)}
     </p>
   </div>;
+}
+
+// ── Status ─────────────────────────────────────────────────────────────────
+
+const statusTone: Record<AgentStatus, { dot: string; pulse: boolean; label: [string, string] }> = {
+  needs_you: { dot: 'bg-amber-500', pulse: true, label: ['Needs you', '확인 필요'] },
+  working: { dot: 'bg-blue-500', pulse: true, label: ['Working', '작업 중'] },
+  done: { dot: 'bg-emerald-500', pulse: false, label: ['Done', '완료'] },
+  idle: { dot: 'bg-[var(--ink-muted)] opacity-35', pulse: false, label: ['Idle', '대기'] },
+};
+
+export const statusLabel = (status: AgentStatus, ko: boolean) => statusTone[status].label[ko ? 1 : 0];
+
+/**
+ * A chat's status as one dot: amber and pulsing when it needs the reader, blue
+ * and pulsing while it works, emerald once done, muted when idle. `still`
+ * holds the pulse, for a legend; `decorative` hides it from assistive tech
+ * where the status is already spelled out beside it.
+ */
+export function StatusDot({ status, ko = false, size = 6, still, decorative, className = '' }: {
+  status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string;
+}) {
+  const tone = statusTone[status];
+  const label = statusLabel(status, ko);
+  const named = !decorative && status !== 'idle';
+  return <span role={named ? 'img' : undefined} aria-label={named ? label : undefined} aria-hidden={named ? undefined : true}
+    title={named ? label : undefined} data-status={status} style={{ width: size, height: size }}
+    className={'inline-block shrink-0 rounded-full ' + tone.dot + (tone.pulse && !still ? ' animate-pulse motion-reduce:animate-none ' : ' ') + className}/>;
 }
 
 // ── Time ───────────────────────────────────────────────────────────────────
