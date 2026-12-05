@@ -125,6 +125,8 @@ export default function App() {
     () => localStorage.getItem('nocap-quotas-group') === '1',
   );
   const [pairingOpen, setPairingOpen] = useState(false);
+  // Drives the dot on the mobile button; null until the gateway has answered.
+  const [remoteBadge, setRemoteBadge] = useState<'online' | 'waiting' | 'off' | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   // Keep Settings mounted after its first open so pending operations survive dismissal.
   const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
@@ -173,6 +175,13 @@ export default function App() {
   );
 
   const t = TEXT[lang];
+  const mobileState = remoteBadge && {
+    online: ['bg-emerald-500', '휴대전화 연결됨', 'phone connected'],
+    waiting: ['bg-amber-500', '원격 접속 켜짐 · 최근 접속한 휴대전화 없음', 'remote access on · no phone active recently'],
+    off: ['bg-[var(--border-strong)]', '원격 접속 꺼짐', 'remote access off'],
+  }[remoteBadge];
+  const mobileLabel = (lang === 'ko' ? '모바일 페어링' : 'Mobile pairing')
+    + (mobileState ? ' · ' + mobileState[lang === 'ko' ? 1 : 2] : '');
 
   useEffect(() => {
     const root = document.documentElement;
@@ -189,6 +198,31 @@ export default function App() {
     document.documentElement.lang = lang;
     localStorage.setItem('nocap-lang', lang);
   }, [lang]);
+
+  useEffect(() => {
+    // The pairing modal polls for itself while open; closing it re-runs this at once.
+    if (pairingOpen) return;
+    let cancelled = false;
+    const check = async () => {
+      if (document.hidden) return;
+      try {
+        const remote = await api.getRemoteStatus();
+        // Two poll intervals, so a phone that is merely between requests stays green.
+        const recent = remote.devices.some(d => !!d.last_seen_at && Date.now() - Date.parse(d.last_seen_at) < 60_000);
+        if (!cancelled) setRemoteBadge(!remote.listening ? 'off' : recent ? 'online' : 'waiting');
+      } catch {
+        if (!cancelled) setRemoteBadge(null);
+      }
+    };
+    void check();
+    const timer = window.setInterval(check, 30_000);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [pairingOpen]);
 
   useEffect(() => {
     return () => {
@@ -985,10 +1019,11 @@ export default function App() {
               </button>
             )}
 
-            <button type="button" onClick={() => setPairingOpen(true)}
-              title={lang === 'ko' ? '모바일 페어링' : 'Mobile pairing'}
-              className="rounded-lg border border-[var(--border)] p-2 text-[var(--ink-secondary)]">
+            <button type="button" onClick={() => setPairingOpen(true)} title={mobileLabel} aria-label={mobileLabel}
+              className="relative cursor-pointer rounded-lg border border-[var(--border)] p-2 text-[var(--ink-secondary)] transition hover:opacity-80">
               <Smartphone size={14}/>
+              {mobileState && <span aria-hidden="true"
+                className={'absolute -right-1 -top-1 size-2.5 rounded-full border-2 border-[var(--bg)] ' + mobileState[0]}/>}
             </button>
             <button
               onClick={() => openSettings()}

@@ -488,6 +488,9 @@ const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, c
 });
 
 const isPrompt = (item: ChatItem) => item.kind === 'message' && item.role === 'user';
+// Harnesses publish bookkeeping (session init, per-turn result, unknown item types) as
+// artifacts with no body. They stay in the snapshot for their metadata but are never drawn.
+const isHiddenArtifact = (item: ChatItem) => item.kind === 'artifact' && (item.role === 'system' || !item.text?.trim());
 const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_change', 'diff', 'tool_call', 'subagent']);
 
 export default function ChatItemRenderer({ items, provider, ko, streaming }: {
@@ -509,6 +512,7 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
     const roots: ChatItem[] = [];
     const children = new Map<string, ChatItem[]>();
     for (const item of items) {
+      if (isHiddenArtifact(item)) continue;
       const parent = item.parent_tool_use_id && parents.get(item.parent_tool_use_id);
       if (!parent || parent === item) roots.push(item);
       else {
