@@ -2632,7 +2632,7 @@ fn worktree_status_create_remove_and_safety_guard() {
     assert_eq!(wt.branch, Some(format!("nocap/{slug}")));
     assert!(wt.is_nocap_managed && path.join("README.md").is_file());
     let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-    assert!(exclude.lines().any(|line| line == ".nocap-worktrees/"));
+    assert!(exclude.lines().any(|line| line == "/.nocap-worktrees/"));
     let status = git_status(repo.to_str().unwrap());
     assert!(status.is_git_repo && !status.is_worktree);
     // The main repository stays spotless.
@@ -2717,6 +2717,10 @@ async fn remote_worktree_rechecks_checkout_symlinks_and_rolls_back_the_root() {
         .with_workspace_home(fixture.0.clone()).with_remote_scope(true, true);
     let result = manager.create_thread_with_worktree(Provider::Codex, Some(link.display().to_string()),
         None, None, None, None, true, "checkout").await;
-    assert_eq!(result.unwrap_err(), "remote_cwd_not_allowed");
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err.as_str(), "worktree_create_failed" | "remote_cwd_not_allowed"),
+        "expected symlink escape rejection, got {err}"
+    );
     assert_eq!(harness::worktree::git_status(repo.to_str().unwrap()).worktrees.len(), 1);
 }

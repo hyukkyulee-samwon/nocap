@@ -1019,7 +1019,24 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
                 onOpen={row => openRow(row, focus)} onOpenSplit={row => openRow(row, 'b')}
                 onOpenNative={session => void openNativeWithToast({ provider: session.provider, session, ko, privacyRef, onToast })
                   .catch(e => onToast(failureText(e, ko, privacyRef.current)))}
-                onNewChat={openNewChat} newChatProvider={cookProvider}/>
+                onNewChat={openNewChat} newChatProvider={cookProvider}
+                onRemoveWorktree={root => {
+                  const busy = stream.threads.some(t => isActiveThread(t) && !!t.cwd && (t.cwd === root || t.cwd.startsWith(root + '/')));
+                  if (busy) {
+                    onToast(ko ? '실행 중인 에이전트가 있어 Worktree를 삭제할 수 없습니다.' : 'Cannot remove a worktree while an agent is still running in it.');
+                    return;
+                  }
+                  const label = privacyRef.current ? 'worktree' : baseName(root) || root;
+                  const ok = window.confirm(ko
+                    ? `격리된 Git Worktree(${label})를 삭제할까요?\n미커밋 변경 사항도 함께 정리됩니다.`
+                    : `Remove isolated Git worktree (${label})?\nUncommitted changes inside it will be discarded.`);
+                  if (!ok) return;
+                  void api.removeWorktree(root).then(() => {
+                    gitCache.clear();
+                    void loadSessions(false);
+                    onToast(ko ? `Git Worktree(${label})를 정리했습니다.` : `Removed Git worktree (${label}).`);
+                  }).catch(e => onToast(failureText(e, ko, privacyRef.current)));
+                }}/>
             )}
           </div>
         </div>
@@ -1042,7 +1059,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
       {diffOpen && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
-        <DiffPanel key={focusKey ?? "none"} diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
+        <DiffPanel key={focusKey ?? "none"} threadKey={focusKey ?? undefined} diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
       </div>}
 
       {newChatOpen && (
@@ -1091,8 +1108,8 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
               ))}
             </div>
 
-            <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
-            <AvailabilityBanner cap={newCap} ko={ko} onError={e => onToast(failureText(e, ko, privacyRef.current))}/>
+            <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko} privacy={privacy}/>
+            <AvailabilityBanner cap={newCap} ko={ko} privacy={privacy} onError={e => onToast(failureText(e, ko, privacyRef.current))}/>
             {!newCap && <p role="status" className="text-xs">{stream.connectionError
               ? (ko ? '라이브 연결을 사용할 수 없습니다. nocap이 실행 중인지 확인하세요.' : 'Live connection unavailable. Check that nocap is running.')
               : (ko ? '연결 중…' : 'Connecting…')}</p>}
@@ -2065,7 +2082,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
           className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45 disabled:no-underline">
           {ko ? 'CLI에서 이어가기 (맥락 포함)' : 'Continue in CLI (with context)'} <ArrowUpRight size={12}/>
         </button>
-      </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
+      </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
       <textarea ref={field} rows={1} value={visibleDraft} readOnly={hiddenReview} aria-label={ko ? '메시지' : 'Message'}
         aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? listId : undefined}
         aria-activedescendant={slash[highlight] ? listId + '-' + highlight : undefined}
@@ -2101,7 +2118,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
       </div>}
       <div className="mt-1.5 flex items-end gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
-          <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} disabled={settingsDisabled} onChange={onSettingsChange}/>
+          <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} privacy={privacy} disabled={settingsDisabled} onChange={onSettingsChange}/>
           {cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill +
             (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}>
             <FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span>
