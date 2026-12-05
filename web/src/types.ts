@@ -424,6 +424,8 @@ export interface SessionSummary {
   message_count: number;
   model: string | null;
   native_app: string;
+  /** A background agent run rather than a conversation the user held. */
+  is_background_worker?: boolean;
 }
 
 export interface SessionMessage {
