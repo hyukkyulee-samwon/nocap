@@ -11,7 +11,7 @@ use claude::ClaudeManager;
 use codex::CodexSupervisor;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -43,6 +43,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// The decision given to a provider reply when nobody answered in time.
 const TIMEOUT_DECISION: &str = "timeout";
+const REMOTE_WORKSPACE: &str = "nocap-workspace";
+/// Reading a native session back from disk may never hold up opening its thread.
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of an earlier conversation a continued chat is told about.
+const PREAMBLE_BYTES: usize = 6 * 1024;
+const PREAMBLE_TURNS: usize = 12;
+const PREAMBLE_TURN_CHARS: usize = 1200;
+/// What a continued chat is asked when the user has not typed anything yet.
+const CONTINUE_PROMPT: &str = "이전 대화에 이어서 계속 진행해 주세요.";
+/// A turn this long is worth telling someone who has looked away that it finished.
+const LONG_TURN: Duration = Duration::from_secs(20);
+/// An approval open for less than this resolves itself before anyone could answer.
+const NOTIFY_APPROVAL_MIN: Duration = Duration::from_secs(10);
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
 
@@ -83,41 +96,129 @@ fn cli_command(bin: &Path) -> Command {
     cmd
 }
 
-fn resolve_cwd(cwd: Option<String>, remote: bool) -> Result<Option<String>> {
-    let cwd = match cwd.filter(|s| !s.trim().is_empty()) {
-        Some(cwd) => cwd,
-        None if remote => ".".into(),
-        None => return Ok(None),
-    };
-    let path = if let Ok(rest) = Path::new(&cwd).strip_prefix("~") {
-        dirs::home_dir()
-            .ok_or("cannot resolve home directory")?
-            .join(rest)
-    } else {
-        PathBuf::from(&cwd)
-    };
-    if !path.is_dir() {
-        return Err(format!(
-            "cwd is not an existing directory: {}",
-            path.display()
-        ));
+/// What the harness needs from the app around it: the native session archive and the
+/// notification queue. `main.rs` has both at its root. The integration tests include this
+/// module by path, so their crate root may provide its own or have neither.
+mod host {
+    use chat_protocol::Provider;
+
+    /// A native session as its own app recorded it.
+    pub(super) struct PriorSession {
+        pub title: String,
+        pub cwd: Option<String>,
+        /// Oldest first. `true` marks what the user wrote.
+        pub messages: Vec<(bool, String)>,
     }
+
+    // Stand-ins for a crate root that has no `sessions` or `notifier` module.
+    #[allow(dead_code)]
+    mod sessions {
+        pub struct Summary {
+            pub title: String,
+            pub cwd: Option<String>,
+        }
+        pub struct Message {
+            pub role: String,
+            pub text: String,
+        }
+        pub struct Detail {
+            pub summary: Summary,
+            pub messages: Vec<Message>,
+        }
+        pub fn get_session_detail(_: chat_protocol::Provider, _: &str) -> Option<Detail> {
+            None
+        }
+    }
+    #[allow(dead_code)]
+    mod notifier {
+        pub fn enqueue_notification(_: &str, _: &str, _: &str) {}
+    }
+
+    /// Reads the archive from disk. Call it from a blocking task.
+    pub(super) fn session(provider: Provider, id: &str) -> Option<PriorSession> {
+        // A glob import in a block shadows the stand-ins when the root has the real module.
+        #[allow(unused_imports)]
+        use crate::*;
+        let kind = serde_json::from_value(serde_json::Value::from(provider.as_str())).ok()?;
+        let detail = sessions::get_session_detail(kind, id)?;
+        Some(PriorSession {
+            title: detail.summary.title,
+            cwd: detail.summary.cwd,
+            messages: detail
+                .messages
+                .into_iter()
+                .map(|m| (m.role == "user", m.text))
+                .collect(),
+        })
+    }
+
+    pub(super) fn notify(title: &str, body: &str, action: &str) {
+        #[allow(unused_imports)]
+        use crate::*;
+        notifier::enqueue_notification(title, body, action);
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| "cwd_not_found".into())
+}
+
+/// `<repo>` for a path inside `<repo>/.claude/worktrees/<name>`. Those folders are
+/// removed once their branch is merged, long before anyone stops resuming the chat.
+fn worktree_repo(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let repo = &text[..text.find("/.claude/worktrees/")?];
+    (!repo.is_empty()).then(|| PathBuf::from(repo))
+}
+
+/// The folder a paired device's chat runs in when it names none. Never the daemon's
+/// own working directory: the app launcher sets that to `nocap.app/Contents/Resources`.
+fn remote_workspace() -> Result<PathBuf> {
+    let dir = home()?.join(REMOTE_WORKSPACE);
+    std::fs::create_dir_all(&dir).map_err(|_| "cwd_not_found")?;
+    Ok(dir)
+}
+
+/// The directory a new thread runs in. Every failure is a wire code, never a Mac path.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn resolve_cwd(cwd: Option<String>, remote: bool) -> Result<Option<String>> {
+    locate_cwd(cwd, remote, false).map(|(cwd, _)| cwd)
+}
+
+/// `resuming` lets a past chat outlive its folder. The flag in the result says the
+/// chat was moved to another one.
+fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Option<String>, bool)> {
+    let mut moved = false;
+    let path = match cwd.filter(|s| !s.trim().is_empty()) {
+        None if remote => remote_workspace()?,
+        None => return Ok((None, false)),
+        Some(cwd) => {
+            let path = match Path::new(&cwd).strip_prefix("~") {
+                Ok(rest) => home()?.join(rest),
+                Err(_) => PathBuf::from(&cwd),
+            };
+            if path.is_dir() {
+                path
+            } else if !resuming {
+                return Err("cwd_not_found".into());
+            } else {
+                moved = true;
+                match worktree_repo(&path).filter(|repo| repo.is_dir()) {
+                    Some(repo) => repo,
+                    None if remote => remote_workspace()?,
+                    None => home()?,
+                }
+            }
+        }
+    };
     if remote {
-        let path = path
-            .canonicalize()
-            .map_err(|e| format!("could not resolve cwd: {e}"))?;
-        let home = dirs::home_dir()
-            .ok_or("cannot resolve home directory")?
-            .canonicalize()
-            .map_err(|e| format!("could not resolve home directory: {e}"))?;
+        let path = path.canonicalize().map_err(|_| "cwd_not_found")?;
+        let home = home()?.canonicalize().map_err(|_| "cwd_not_found")?;
         // Directory identity also covers case-insensitive names and macOS volume aliases.
-        let directory = path
-            .metadata()
-            .map_err(|e| format!("could not inspect cwd: {e}"))?;
+        let directory = path.metadata().map_err(|_| "cwd_not_found")?;
         for ancestor in home.ancestors() {
-            let parent = ancestor
-                .metadata()
-                .map_err(|e| format!("could not inspect home ancestor: {e}"))?;
+            let parent = ancestor.metadata().map_err(|_| "remote_cwd_not_allowed")?;
             if (directory.dev(), directory.ino()) == (parent.dev(), parent.ino()) {
                 return Err("remote_cwd_not_allowed".into());
             }
@@ -125,11 +226,120 @@ fn resolve_cwd(cwd: Option<String>, remote: bool) -> Result<Option<String>> {
         return path
             .into_os_string()
             .into_string()
-            .map(Some)
+            .map(|path| (Some(path), moved))
             .map_err(|_| "remote_cwd_not_allowed".into());
     }
-    let path = std::path::absolute(path).map_err(|e| format!("could not resolve cwd: {e}"))?;
-    Ok(Some(path.to_string_lossy().into_owned()))
+    let path = std::path::absolute(path).map_err(|_| "cwd_not_found")?;
+    Ok((Some(path.to_string_lossy().into_owned()), moved))
+}
+
+/// The thread ID inside a `rollout-<timestamp>-<uuid>` file stem, which is how the
+/// session archive names a Codex chat. `thread/resume` takes the UUID alone.
+fn codex_thread_id(id: &str) -> &str {
+    id.len()
+        .checked_sub(36)
+        .filter(|_| id.starts_with("rollout-"))
+        .and_then(|at| id.get(at..))
+        .filter(|tail| Uuid::parse_str(tail).is_ok())
+        .unwrap_or(id)
+}
+
+/// Whether Antigravity keeps this conversation only in its desktop app. `agy` cannot
+/// open one of those.
+fn antigravity_desktop_only(id: &str) -> bool {
+    let Some(root) = dirs::home_dir().map(|home| home.join(".gemini")) else {
+        return false;
+    };
+    let db = |app: &str| root.join(app).join("conversations").join(format!("{id}.db"));
+    !db("antigravity-cli").is_file() && db("antigravity").is_file()
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", text[..at].trim_end()),
+        None => text.into(),
+    }
+}
+
+/// What a fresh CLI chat is told about the native session it carries on from: its
+/// title, folder and last turns, newest kept first when the budget runs out.
+fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> String {
+    let mut turns = Vec::new();
+    let mut budget = PREAMBLE_BYTES;
+    for (user, text) in prior.messages.iter().rev().take(PREAMBLE_TURNS) {
+        let text = clip(text, PREAMBLE_TURN_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        let turn = format!("[{}]\n{text}", if *user { "User" } else { "Assistant" });
+        if turn.len() > budget {
+            break;
+        }
+        budget -= turn.len();
+        turns.push(turn);
+    }
+    turns.reverse();
+    let mut out = format!(
+        "This chat continues an earlier {} conversation. Its recent turns follow as context. \
+         Do not answer them again.\nTitle: {}\n",
+        provider.display_name(),
+        clip(&prior.title, 120)
+    );
+    if let Some(cwd) = prior.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) {
+        out.push_str(&format!("Folder: {}\n", clip(cwd, 240)));
+    }
+    out.push_str("\n--- earlier conversation ---\n");
+    out.push_str(&turns.join("\n\n"));
+    out.push_str("\n--- end of earlier conversation ---\n\n");
+    out
+}
+
+/// What accepting a Claude tool call for the session covers: the tool, and for a shell
+/// command its program. A command line that chains, substitutes or redirects is never
+/// covered, so it has no such option.
+fn session_grant(a: &ApprovalRequest) -> Option<String> {
+    let tool = a.tool_name.as_deref()?;
+    let command = a.tool_input.as_ref().and_then(|input| input["command"].as_str());
+    let Some(command) = command else {
+        return Some(tool.into());
+    };
+    if command.contains(|c: char| ";&|`$<>(){}\\\n\r".contains(c)) {
+        return None;
+    }
+    Some(format!("{tool}:{}", command.split_whitespace().next()?))
+}
+
+/// A short line for a notification. Notifications are mirrored off this Mac, so a
+/// command is reduced to its program and subcommand: arguments can carry secrets.
+fn approval_summary(a: &ApprovalRequest) -> String {
+    let command = a.command.as_deref().or_else(|| {
+        a.tool_input
+            .as_ref()
+            .and_then(|input| input["command"].as_str())
+    });
+    if let Some(command) = command {
+        let mut words = command.split_whitespace();
+        let program = words.next().unwrap_or_default();
+        let program = program.rsplit('/').next().unwrap_or(program);
+        let plain = |w: &&str| {
+            w.len() <= 24 && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        if plain(&program) && !program.is_empty() {
+            return match words.next().filter(plain) {
+                Some(sub) => format!("{program} {sub}"),
+                None => program.into(),
+            };
+        }
+    }
+    match a.kind {
+        ApprovalKind::CommandExecution => "명령 실행".into(),
+        ApprovalKind::FileChange => "파일 변경".into(),
+        ApprovalKind::Permissions => "권한 요청".into(),
+        ApprovalKind::UserInput => "질문에 답변 필요".into(),
+        ApprovalKind::McpElicitation => "MCP 입력 요청".into(),
+        ApprovalKind::ToolUse => clip(a.tool_name.as_deref().unwrap_or(&a.title), 40),
+    }
 }
 
 /// The scopes of the paired device a manager handle acts for.
@@ -308,7 +518,7 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         unavailable_reason: None,
         install_hint: None,
         supports_streaming: true,
-        supports_steer: provider == Provider::Codex,
+        supports_steer: provider != Provider::Antigravity,
         supports_approvals: provider != Provider::Antigravity,
         supports_interrupt: true,
         supports_live_settings: provider == Provider::Claude,
@@ -369,8 +579,13 @@ struct Pipe {
     stop: watch::Sender<bool>,
     reaped: watch::Receiver<bool>,
     stderr: Mutex<VecDeque<u8>>,
+    /// How long a write or a reply may take, in milliseconds. Shared with the manager.
+    patience: Arc<AtomicU64>,
 }
 impl Pipe {
+    fn patience(&self) -> Duration {
+        Duration::from_millis(self.patience.load(Ordering::Relaxed))
+    }
     fn alive(&self) -> bool {
         !*self.stop.borrow()
     }
@@ -419,6 +634,7 @@ impl Pipe {
             stop,
             reaped,
             stderr: Mutex::new(VecDeque::with_capacity(STDERR_CAP)),
+            patience: owner.inner.patience.clone(),
         });
         let weak = Arc::downgrade(&owner.inner);
         {
@@ -519,7 +735,7 @@ impl Pipe {
             return Err("transport_closed".into());
         }
         let (tx, rx) = oneshot::channel();
-        timeout(RPC_TIMEOUT, async {
+        timeout(self.patience(), async {
             self.writer
                 .send((msg, tx))
                 .await
@@ -544,7 +760,7 @@ impl Pipe {
                 starting_thread,
             },
         );
-        let result = timeout(RPC_TIMEOUT, async {
+        let result = timeout(self.patience(), async {
             self.send(msg).await?;
             rx.await.map_err(|_| "transport_closed")?
         })
@@ -662,6 +878,24 @@ struct ThreadRuntime {
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
     last_activity: Instant,
+    /// Context from an earlier conversation that the first turn carries to the CLI.
+    preamble: Option<String>,
+    /// A preamble that went out. The CLI echoes it inside the user's message.
+    sent_preamble: Option<String>,
+    /// The running turn and when it started.
+    turn_clock: Option<(String, Instant)>,
+    /// Claude tool calls the user accepted for the rest of this thread.
+    session_grants: HashSet<String>,
+}
+/// What `create` needs to open a thread.
+struct NewThread {
+    cwd: Option<String>,
+    resume: Option<String>,
+    /// The folder the resumed chat ran in is gone, and `cwd` stands in for it.
+    moved: bool,
+    continue_from: Option<ContinueFrom>,
+    settings: ProviderSettings,
+    prompt: Option<String>,
 }
 struct PendingApproval {
     generation: String,
@@ -696,6 +930,7 @@ struct Inner {
     probing: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     reaping: AtomicBool,
+    patience: Arc<AtomicU64>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -748,6 +983,7 @@ impl HarnessManager {
             probing: tokio::sync::Mutex::default(),
             closed: AtomicBool::new(false),
             reaping: AtomicBool::new(false),
+            patience: Arc::new(AtomicU64::new(RPC_TIMEOUT.as_millis() as u64)),
         }))
     }
     fn threads(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, ThreadRuntime>> {
@@ -988,14 +1224,16 @@ impl HarnessManager {
             p.stop.send_replace(true);
             return false;
         }
-        if native.is_some() {
-            threads
-                .get_mut(id)
-                .unwrap()
-                .state
-                .snapshot
-                .thread
-                .native_resume_id = native;
+        let Some(r) = threads.get_mut(id).filter(|_| native.is_some()) else {
+            return true;
+        };
+        let known = &mut r.state.snapshot.thread.native_resume_id;
+        let changed = *known != native;
+        *known = native;
+        drop(threads);
+        if changed {
+            // Clients read the native ID from the thread itself, so tell them it is known.
+            self.modify_summary(id, |_| {});
         }
         true
     }
@@ -1043,10 +1281,11 @@ impl HarnessManager {
         make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>,
     ) {
         let _order = lock(&self.inner.publication);
+        let mut finished = None;
         let (tx, event) = {
             let mut threads = self.threads_mut();
             let Some(r) = threads.get_mut(id) else { return };
-            let Some(payload) = make(r) else { return };
+            let Some(mut payload) = make(r) else { return };
             let item_id = match &payload {
                 Payload::ItemUpserted { item } => Some(&item.id),
                 Payload::TextDelta { item_id, .. }
@@ -1055,14 +1294,34 @@ impl HarnessManager {
                 _ => None,
             }
             .cloned();
+            if let Payload::ItemUpserted { item } = &mut payload
+                && item.role == ChatRole::User
+                && let Some(rest) = r
+                    .sent_preamble
+                    .as_deref()
+                    .and_then(|sent| item.text.strip_prefix(sent))
+            {
+                item.text = rest.to_owned();
+            }
             match &payload {
                 Payload::TurnStarted { turn_id, .. } => {
                     if r.last_started.as_ref() == Some(turn_id) {
                         return;
                     }
                     r.last_started = Some(turn_id.clone());
+                    r.turn_clock = Some((turn_id.clone(), Instant::now()));
                 }
-                Payload::TurnCompleted { turn_id, .. } => {
+                Payload::TurnCompleted {
+                    turn_id, status, ..
+                } => {
+                    let thread = &r.state.snapshot.thread;
+                    if let Some((_, started)) =
+                        r.turn_clock.take_if(|(running, _)| running == turn_id)
+                        && status == "completed"
+                        && started.elapsed() >= LONG_TURN
+                    {
+                        finished = Some((thread.provider, thread.title.clone()));
+                    }
                     if r.state
                         .snapshot
                         .thread
@@ -1103,6 +1362,14 @@ impl HarnessManager {
             (r.events.clone(), event)
         };
         let _ = tx.send(event);
+        drop(_order);
+        if let Some((provider, title)) = finished {
+            host::notify(
+                &format!("✅ {} 응답 완료", provider.display_name()),
+                &clip(&title, 120),
+                &format!("open_thread:{id}"),
+            );
+        }
     }
     fn modify_summary(&self, id: &str, f: impl FnOnce(&mut HarnessThreadSummary)) {
         self.publish(id, None, |r| {
@@ -1158,6 +1425,10 @@ impl HarnessManager {
                 last_started: None,
                 codex_applied,
                 last_activity: Instant::now(),
+                preamble: None,
+                sent_preamble: None,
+                turn_clock: None,
+                session_grants: HashSet::new(),
             },
         );
         drop(threads);
@@ -1210,21 +1481,63 @@ impl HarnessManager {
         initial_prompt: Option<String>,
         command_id: &str,
     ) -> Result<HarnessThreadSummary> {
+        self.create_thread_ext(
+            provider,
+            cwd,
+            resume_id,
+            None,
+            settings,
+            initial_prompt,
+            command_id,
+        )
+        .await
+    }
+    /// `continue_from` starts a new native conversation that is told about an earlier
+    /// one. It replaces `resume_id`: a chat is either reopened or carried on elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_thread_ext(
+        &self,
+        provider: Provider,
+        cwd: Option<String>,
+        resume_id: Option<String>,
+        continue_from: Option<ContinueFrom>,
+        settings: Option<ProviderSettings>,
+        initial_prompt: Option<String>,
+        command_id: &str,
+    ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
         let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         self.pin_remote_defaults(&mut settings);
         if settings.provider() != provider {
             return Err("settings_provider_mismatch".into());
         }
+        let mut resume_id = resume_id.filter(|_| continue_from.is_none());
         // The ID becomes a CLI argument. It must never parse as a flag.
-        if resume_id.as_deref().is_some_and(|id| !valid_resume_id(id)) {
+        let ids = [
+            resume_id.as_deref(),
+            continue_from.as_ref().map(|from| from.session_id.as_str()),
+        ];
+        if ids.into_iter().flatten().any(|id| !valid_resume_id(id)) {
             return Err("invalid_resume_id".into());
+        }
+        if provider == Provider::Codex {
+            resume_id = resume_id.map(|id| codex_thread_id(&id).to_owned());
         }
         validate_settings(&settings)?;
         self.authorize_settings(None, &settings)?;
-        let cwd = resolve_cwd(cwd, self.is_remote())?;
-        if let Some(native) = &resume_id
-            && !self.may_resume(provider, native)
+        let past = resume_id.is_some() || continue_from.is_some();
+        let (cwd, moved) = locate_cwd(cwd, self.is_remote(), past)?;
+        if let Some(native) = &resume_id {
+            if !self.may_resume(provider, native) {
+                return Err("thread_not_found".into());
+            }
+            // Refused before the thread exists, so no client sees one appear and vanish.
+            if provider == Provider::Antigravity && antigravity_desktop_only(native) {
+                return Err("antigravity_desktop_only".into());
+            }
+        }
+        if let Some(from) = &continue_from
+            && !self.may_resume(from.provider, codex_thread_id(&from.session_id))
         {
             return Err("thread_not_found".into());
         }
@@ -1234,6 +1547,7 @@ impl HarnessManager {
             provider,
             cwd,
             resume_id,
+            continue_from,
             settings,
             initial_prompt
         ])
@@ -1241,8 +1555,16 @@ impl HarnessManager {
         let (rx, tx) = lock(&self.inner.global_commands).reserve(command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
+            let new = NewThread {
+                cwd,
+                resume: resume_id,
+                moved,
+                continue_from,
+                settings,
+                prompt: initial_prompt,
+            };
             tokio::spawn(async move {
-                let res = m.create(cwd, resume_id, settings, initial_prompt).await;
+                let res = m.create(new).await;
                 tx.send_replace(Some(res.map(Box::new).map(Receipt::Created)));
             });
         }
@@ -1254,17 +1576,49 @@ impl HarnessManager {
             _ => Err("command_id_conflict".into()),
         }
     }
-    async fn create(
-        &self,
-        cwd: Option<String>,
-        resume: Option<String>,
-        settings: ProviderSettings,
-        prompt: Option<String>,
-    ) -> Result<HarnessThreadSummary> {
+    /// A native session read back from the app's archive. A slow disk is not an error.
+    async fn archived(provider: Provider, id: &str) -> Option<host::PriorSession> {
+        let id = id.to_owned();
+        let read = tokio::task::spawn_blocking(move || host::session(provider, &id));
+        timeout(ARCHIVE_TIMEOUT, read).await.ok()?.ok()?
+    }
+    /// Show what was said before this thread existed. `--resume` replays nothing.
+    fn seed_history(&self, id: &str, prior: &host::PriorSession) {
+        let said = prior.messages.iter().filter(|(_, text)| !text.trim().is_empty());
+        for (n, (user, text)) in said.enumerate() {
+            let mut i = item(format!("hist:{n}"), None, ChatItemKind::Message, Value::Null);
+            if *user {
+                i.role = ChatRole::User;
+            }
+            i.text = text.clone();
+            i.status = Some("completed".into());
+            self.publish_event(id, None, Payload::ItemUpserted { item: i });
+        }
+    }
+    async fn create(&self, new: NewThread) -> Result<HarnessThreadSummary> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err("shutdown".into());
         }
+        let NewThread {
+            cwd,
+            resume,
+            moved,
+            continue_from,
+            settings,
+            prompt,
+        } = new;
+        let mut prompt = prompt.filter(|p| !p.trim().is_empty());
         let provider = settings.provider();
+        let mut prior = None;
+        let mut preamble = None;
+        if let Some(from) = &continue_from {
+            let earlier = Self::archived(from.provider, &from.session_id)
+                .await
+                .ok_or("session_unavailable")?;
+            preamble = Some(continuation_preamble(from.provider, &earlier));
+            prompt.get_or_insert_with(|| CONTINUE_PROMPT.into());
+            prior = Some(earlier);
+        }
         let mut id = uid();
         let mut generation = String::new();
         let mut native = resume.clone();
@@ -1295,13 +1649,18 @@ impl HarnessManager {
             native = Some(id.clone());
             generation = p.generation.clone();
         }
+        // The title of the conversation, never the context that is sent along with it.
+        let titled = |prior: Option<&host::PriorSession>| {
+            prior
+                .map(|p| clip(&p.title, 80))
+                .filter(|title| !title.is_empty())
+        };
         let thread = HarnessThreadSummary {
             thread_id: id.clone(),
             native_resume_id: native,
             provider,
-            title: prompt
-                .as_deref()
-                .map(|s| s.chars().take(80).collect())
+            title: titled(prior.as_ref())
+                .or_else(|| prompt.as_deref().map(|s| s.chars().take(80).collect()))
                 .unwrap_or_else(|| provider.display_name().into()),
             cwd: cwd.clone(),
             status: ThreadRunStatus::Idle,
@@ -1318,33 +1677,64 @@ impl HarnessManager {
         self.insert(thread.clone(), generation)?;
         drop(create_guard);
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
+        let cwd = cwd.as_deref();
         let launched = match &settings {
-            ProviderSettings::Claude(s) => {
-                self.inner
-                    .claude
-                    .launch(self, &id, cwd.as_deref(), resume.as_deref(), s)
-                    .await
-            }
-            ProviderSettings::Antigravity(s) => {
-                self.inner
-                    .antigravity
-                    .launch(self, &id, cwd.as_deref(), resume.as_deref(), s)
-                    .await
-            }
-            _ => {
+            ProviderSettings::Codex(_) => {
                 codex::restore(self, &id, &history);
                 Ok(())
+            }
+            _ => {
+                let launch = async |resume: Option<&str>| match &settings {
+                    ProviderSettings::Claude(s) => {
+                        self.inner.claude.launch(self, &id, cwd, resume, s).await
+                    }
+                    ProviderSettings::Antigravity(s) => {
+                        self.inner.antigravity.launch(self, &id, cwd, resume, s).await
+                    }
+                    ProviderSettings::Codex(_) => Err("unsupported_provider".into()),
+                };
+                let reopened = async {
+                    match &resume {
+                        Some(native) => Self::archived(provider, native).await,
+                        None => None,
+                    }
+                };
+                let (mut launched, reopened) = tokio::join!(launch(resume.as_deref()), reopened);
+                if launched.is_err() && moved && provider == Provider::Claude && reopened.is_some()
+                {
+                    // Claude keeps a session with the folder it ran in, so it cannot be
+                    // reopened from another one. Carry it on in a new session instead.
+                    self.modify_summary(&id, |t| t.native_resume_id = None);
+                    launched = launch(None).await;
+                    preamble = reopened
+                        .as_ref()
+                        .map(|earlier| continuation_preamble(provider, earlier));
+                }
+                if prompt.is_none()
+                    && let Some(title) = titled(reopened.as_ref())
+                {
+                    self.modify_summary(&id, |t| t.title = title);
+                }
+                prior = reopened.or(prior);
+                launched
             }
         };
         if let Err(e) = launched {
             self.discard(&id).await;
             return Err(e);
         }
-        self.threads_mut()
-            .get_mut(&id)
-            .filter(|r| !r.closing)
-            .ok_or("thread_not_found")?
-            .ready = true;
+        if let Some(prior) = &prior {
+            self.seed_history(&id, prior);
+        }
+        {
+            let mut threads = self.threads_mut();
+            let r = threads
+                .get_mut(&id)
+                .filter(|r| !r.closing)
+                .ok_or("thread_not_found")?;
+            r.preamble = preamble;
+            r.ready = true;
+        }
         drop(codex_guard);
         if let Some(prompt) = prompt
             && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await
@@ -1391,11 +1781,10 @@ impl HarnessManager {
     }
 
     /// Close a thread for good and release its CLI process, history and snapshot.
-    /// A running turn is stopped first. Only the desktop owner may do this.
+    /// A running turn is stopped first. A paired device needs the write scope and
+    /// reaches only the threads shared with it.
     pub async fn close_thread(&self, id: &str) -> Result<()> {
-        if self.is_remote() {
-            return Err("forbidden".into());
-        }
+        self.require_write()?;
         let thread = self.summary(id)?;
         if thread.provider == Provider::Codex
             && let Some(turn) = &thread.active_turn_id
@@ -1507,34 +1896,55 @@ impl HarnessManager {
         let requested = settings.is_some();
         let mut next = settings.unwrap_or_else(|| thread.settings.clone());
         self.pin_remote_defaults(&mut next);
-        if requested || next != thread.settings {
+        let before = (requested || next != thread.settings)
+            .then(|| (thread.settings.clone(), thread.model.clone()));
+        if before.is_some() {
             self.apply_settings(id, next).await?;
             thread = self.summary(id)?;
         }
         let cwd = thread.cwd.as_deref();
+        // The CLI is told about the earlier conversation. The transcript shows the prompt.
+        let said = self.outgoing(id, prompt);
         if let ProviderSettings::Codex(settings) = &thread.settings {
-            let _guard = self.inner.codex.lifecycle.read().await;
-            let pipe = self.inner.codex.connection(self).await?;
-            if !self.belongs(id, &pipe) {
-                let previous = self.generation(id)?;
-                let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
-                if restored["thread"]["id"] != id {
-                    return Err("resume_id_mismatch".into());
+            let started = async {
+                let _guard = self.inner.codex.lifecycle.read().await;
+                let pipe = self.inner.codex.connection(self).await?;
+                if !self.belongs(id, &pipe) {
+                    let previous = self.generation(id)?;
+                    let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
+                    if restored["thread"]["id"] != id {
+                        return Err("resume_id_mismatch".into());
+                    }
+                    if !self.replace_generation(id, &previous, &pipe) {
+                        return Err("thread_not_found".into());
+                    }
                 }
-                if !self.replace_generation(id, &previous, &pipe) {
-                    return Err("thread_not_found".into());
+                let previous = self
+                    .threads()
+                    .get(id)
+                    .and_then(|t| t.codex_applied.clone())
+                    .unwrap_or_default();
+                codex::start(self, &pipe, id, &said, cwd, settings, &previous).await
+            };
+            return match started.await {
+                Ok(turn) => {
+                    if let Some(t) = self.threads_mut().get_mut(id) {
+                        t.codex_applied = Some(settings.clone());
+                        t.preamble = None;
+                    }
+                    Ok(turn)
                 }
-            }
-            let previous = self
-                .threads()
-                .get(id)
-                .and_then(|t| t.codex_applied.clone())
-                .unwrap_or_default();
-            let turn = codex::start(self, &pipe, id, prompt, cwd, settings, &previous).await?;
-            if let Some(t) = self.threads_mut().get_mut(id) {
-                t.codex_applied = Some(settings.clone());
-            }
-            return Ok(turn);
+                Err(e) => {
+                    // Codex refused the turn, so the thread still runs with what it had.
+                    if let Some((settings, model)) = before {
+                        self.modify_summary(id, |t| {
+                            t.settings = settings;
+                            t.model = model;
+                        });
+                    }
+                    Err(e)
+                }
+            };
         }
         let pipe = match self.pipe(id) {
             Ok(pipe) => pipe,
@@ -1582,16 +1992,34 @@ impl HarnessManager {
         user.text = prompt.into();
         self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: user });
         let msg = match thread.provider {
-            Provider::Claude => {
-                json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":prompt}]},"parent_tool_use_id":null})
-            }
-            _ => json!({"event":"user","message":{"content":prompt}}),
+            Provider::Claude => claude_user(&said),
+            _ => json!({"event":"user","message":{"content":said}}),
         };
         if let Err(e) = pipe.send(msg).await {
             self.finish(id, &turn, "failed", Some(e.clone()));
             return Err(e);
         }
+        if let Some(t) = self.threads_mut().get_mut(id) {
+            t.preamble = None;
+        }
         Ok(turn)
+    }
+
+    /// The prompt as the CLI gets it: behind the context of the conversation this
+    /// thread continues, until one turn has delivered that.
+    fn outgoing(&self, id: &str, prompt: &str) -> String {
+        let mut threads = self.threads_mut();
+        let Some(r) = threads.get_mut(id) else {
+            return prompt.into();
+        };
+        match r.preamble.clone() {
+            Some(preamble) => {
+                let said = format!("{preamble}{prompt}");
+                r.sent_preamble = Some(preamble);
+                said
+            }
+            None => prompt.into(),
+        }
     }
 
     fn finish(&self, id: &str, turn: &str, status: &str, error: Option<String>) {
@@ -1621,11 +2049,23 @@ impl HarnessManager {
         self.dispatch(id, cmd, args, async move {
             let thread = m.summary(&tid)?;
             m.authorize_turn(&thread.settings)?;
-            if thread.provider != Provider::Codex {
+            if thread.provider == Provider::Antigravity {
                 return Err("steer_unsupported".into());
             }
             if thread.active_turn_id.as_ref() != Some(&turn) {
                 return Err("turn_mismatch".into());
+            }
+            if thread.provider == Provider::Claude {
+                // Claude reads a message that arrives mid-turn at its next step.
+                m.pipe(&tid)?.send(claude_user(&input)).await?;
+                let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
+                user.role = ChatRole::User;
+                user.text = input;
+                m.publish(&tid, Some(&turn), |r| {
+                    (r.state.snapshot.thread.active_turn_id.as_ref() == Some(&turn))
+                        .then_some(Payload::ItemUpserted { item: user })
+                });
+                return Ok(Receipt::Done);
             }
             if m.lacks_approvals() {
                 // Settings edits during a turn only affect the next Codex turn.
@@ -1670,13 +2110,18 @@ impl HarnessManager {
                 Some(Payload::ThreadUpdated { thread })
             });
             let stopped = match t.provider {
-                Provider::Codex => codex::call(
-                    &p,
-                    "turn/interrupt",
-                    json!({"threadId":tid,"turnId":active}),
-                )
-                .await
-                .map(|_| ()),
+                Provider::Codex => {
+                    let params = json!({"threadId":tid,"turnId":active});
+                    match codex::call(&p, "turn/interrupt", params).await {
+                        // An app-server that no longer answers would hold the turn open
+                        // for good. Ending it ends the turn, and the next one reconnects.
+                        Err(e) if e == "rpc_timeout" || e == "transport_closed" => {
+                            p.stop.send_replace(true);
+                            Ok(())
+                        }
+                        other => other.map(|_| ()),
+                    }
+                }
                 Provider::Claude => {
                     match claude::control(&p, json!({"subtype":"interrupt"})).await {
                         // A CLI that no longer answers is stopped the hard way.
@@ -1928,9 +2373,41 @@ impl HarnessManager {
         reply: impl FnOnce(Option<ApprovalResolution>) -> Value + Send + 'static,
     ) {
         self.cancel_native(p, &native, Some(&a.thread_id));
+        let grant = if a.provider == Provider::Claude && a.kind == ApprovalKind::ToolUse {
+            let grant = session_grant(&a);
+            if grant.is_none() {
+                a.options.retain(|o| o.id != "accept_session");
+            }
+            grant
+        } else {
+            None
+        };
+        if let Some(grant) = &grant
+            && self.threads().get(&a.thread_id).is_some_and(|r| {
+                r.generation == p.generation && r.session_grants.contains(grant)
+            })
+        {
+            // The user already accepted this for the rest of the thread.
+            let accepted = ApprovalResolution {
+                decision: "accept".into(),
+                answers: None,
+                updated_input: None,
+                revision: None,
+            };
+            let p = p.clone();
+            tokio::spawn(async move {
+                let _ = p.send(reply(Some(accepted))).await;
+            });
+            return;
+        }
         a.revision = p.revision.fetch_add(1, Ordering::Relaxed);
         let id = a.approval_id.clone();
         let thread = a.thread_id.clone();
+        let granted = thread.clone();
+        let notice = (lifetime >= NOTIFY_APPROVAL_MIN).then(|| {
+            let title = format!("🔐 {} 승인 필요", a.provider.display_name());
+            (title, approval_summary(&a), format!("open_thread:{thread}"))
+        });
         let (tx, mut rx) = oneshot::channel();
         let deadline = Instant::now() + lifetime.min(APPROVAL_TIMEOUT);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1963,6 +2440,9 @@ impl HarnessManager {
             opened = true;
             Some(Payload::ApprovalOpened { approval: a })
         });
+        if opened && let Some((title, body, action)) = notice {
+            host::notify(&title, &body, &action);
+        }
         let owner = Arc::downgrade(&self.inner);
         let p = p.clone();
         tokio::spawn(async move {
@@ -1984,7 +2464,21 @@ impl HarnessManager {
                     }
                 };
                 match received {
-                    Some(Ok(d)) => Some(d),
+                    Some(Ok(mut d)) => {
+                        if d.decision == "accept_session"
+                            && let Some(grant) = grant
+                        {
+                            // Claude has no such answer. The harness remembers it instead.
+                            if let Some(inner) = owner.upgrade()
+                                && let Some(r) =
+                                    HarnessManager::local(inner).threads_mut().get_mut(&granted)
+                            {
+                                r.session_grants.insert(grant);
+                            }
+                            d.decision = "accept".into();
+                        }
+                        Some(d)
+                    }
                     Some(Err(_)) if cancelled.load(Ordering::Acquire) => return,
                     _ => None,
                 }
@@ -2010,11 +2504,21 @@ impl HarnessManager {
             p.close().await;
         }
     }
+    /// How long a provider may take to answer a request before it counts as hung.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_rpc_timeout(&self, patience: Duration) {
+        let millis = patience.as_millis() as u64;
+        self.inner.patience.store(millis, Ordering::Relaxed);
+    }
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn stderr_bytes(&self, id: &str) -> Result<usize> {
         Ok(lock(&self.pipe(id)?.stderr).len())
     }
+}
+fn claude_user(text: &str) -> Value {
+    json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]},"parent_tool_use_id":null})
 }
 fn request(
     thread: &str,
@@ -2024,12 +2528,15 @@ fn request(
     title: &str,
 ) -> ApprovalRequest {
     let mut decisions = vec!["accept", "decline", "cancel"];
-    if provider == Provider::Codex
-        && matches!(
+    let for_session = match provider {
+        Provider::Codex => matches!(
             kind,
             ApprovalKind::CommandExecution | ApprovalKind::FileChange | ApprovalKind::Permissions
-        )
-    {
+        ),
+        Provider::Claude => kind == ApprovalKind::ToolUse,
+        Provider::Antigravity => false,
+    };
+    if for_session {
         decisions.insert(1, "accept_session");
     }
     ApprovalRequest {
