@@ -211,27 +211,40 @@ fn quick_tunnel_url(line: &str) -> Option<String> {
     })
 }
 
-async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), String> {
-    let mut child = Command::new(binary)
-        .args(["tunnel", "--url", origin, "--no-autoupdate"])
+async fn cloudflare_once(binary: &Path, origin: &str) -> Result<(Child, String), (String, bool)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("tunnel");
+    #[cfg(unix)]
+    cmd.args(["--config", "/dev/null"]);
+    cmd.args(["--url", origin, "--no-autoupdate"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    let mut child = cmd
         .spawn()
-        .map_err(|_| "could not start cloudflared")?;
+        .map_err(|_| ("could not start cloudflared".to_owned(), false))?;
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let url = timeout(Duration::from_secs(15), async {
         let mut line = String::new();
+        let mut transient_quick_id = false;
         loop {
             line.clear();
             if stderr
                 .read_line(&mut line)
                 .await
-                .map_err(|_| "could not read cloudflared output")?
+                .map_err(|_| ("could not read cloudflared output".to_owned(), false))?
                 == 0
             {
-                return Err("cloudflared exited before publishing a URL");
+                let msg = if transient_quick_id {
+                    "Cloudflare quick tunnel rate-limited (try again in a few seconds or use Tailscale HTTPS)"
+                } else {
+                    "cloudflared exited before publishing a URL"
+                };
+                return Err((msg.to_owned(), transient_quick_id));
+            }
+            if line.contains("failed to parse quick Tunnel ID") {
+                transient_quick_id = true;
             }
             if let Some(url) = quick_tunnel_url(&line) {
                 return Ok(url);
@@ -239,12 +252,28 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
         }
     })
     .await
-    .map_err(|_| "cloudflared did not publish a URL within 15 seconds")??;
+    .map_err(|_| {
+        (
+            "cloudflared did not publish a URL within 15 seconds".to_owned(),
+            false,
+        )
+    })??;
     // Continue draining the pipe so later logging cannot stall the tunnel.
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
     Ok((child, url))
+}
+
+async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), String> {
+    match cloudflare_once(binary, origin).await {
+        Ok(ok) => Ok(ok),
+        Err((_, true)) => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            cloudflare_once(binary, origin).await.map_err(|(e, _)| e)
+        }
+        Err((e, false)) => Err(e),
+    }
 }
 
 struct ServeRoute {
@@ -712,7 +741,7 @@ mod tunnel_tests {
         async fn cloudflared_is_reaped_on_stop_and_drop() {
             let cli = FakeCli::new(
                 r#"
-                test "$*" = 'tunnel --url http://127.0.0.1:54321 --no-autoupdate'
+                test "$*" = 'tunnel --config /dev/null --url http://127.0.0.1:54321 --no-autoupdate'
                 echo 'INF | https://unit-test.trycloudflare.com |' >&2
                 exec sleep 60
             "#,
