@@ -19,7 +19,6 @@ const shared = {
   clear: ['Start over with an empty context', '컨텍스트를 비우고 새로 시작'],
   copy: ['Copy the latest reply', '마지막 답변 복사'],
   export: ['Save this conversation as Markdown', '대화를 Markdown으로 저장'],
-  model: ['Switch the model', '모델 변경'],
   effort: ['Set the reasoning effort', '추론 강도 설정'],
   mcp: ['List connected MCP servers', '연결된 MCP 서버 보기'],
   skills: ['List available skills', '사용 가능한 스킬 보기'],
@@ -40,9 +39,11 @@ const builtins: Record<ProviderKind, Record<string, Builtin>> = {
     copy: { text: shared.copy },
     export: { text: shared.export },
     status: { text: ['Show model, effort, speed tier and token usage', '모델·추론 강도·속도 등급·토큰 사용량 보기'] },
+    usage: { text: ['Show session token usage and limits', '세션 토큰 사용량과 한도 보기'] },
     mcp: { text: ['List configured MCP tools', '설정된 MCP 도구 보기'] },
     skills: { text: shared.skills },
     worktree: { text: ['Start a new chat in an isolated Git worktree', '격리된 Git Worktree에서 새 대화 시작'] },
+    help: { text: shared.help },
   },
   claude: {
     btw: { text: ['Ask a side question without interrupting Claude', '작업 중단 없이 사이드 질문'], hint: '[question]' },
@@ -82,13 +83,8 @@ const builtins: Record<ProviderKind, Record<string, Builtin>> = {
     fork: { text: shared.fork },
     clear: { text: shared.clear },
     copy: { text: shared.copy },
-    model: { text: shared.model },
-    effort: { text: shared.effort, hint: '[level]' },
-    usage: { text: ['Show usage and limits', '사용량과 한도 보기'] },
-    mcp: { text: shared.mcp },
-    plugin: { text: ['Manage plugins', '플러그인 관리'] },
+    usage: { text: ['Show usage and limits', '사용량과 한도 보기'], aliases: ['quota'] },
     skills: { text: shared.skills },
-    codesearch: { text: ['Search the codebase', '코드베이스 검색'] },
     swarm: { text: ['Run a swarm of parallel agents', '병렬 에이전트 스웜 실행'] },
     automation: { text: ['Manage automations', '자동화 관리'] },
     help: { text: shared.help },
@@ -144,6 +140,8 @@ function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | unde
     const text = trigger + bare;
     if (!bare || (trigger === '$' && provider !== 'codex') || (privacy && group !== 'builtin')) return;
     if (group === 'builtin' && foreign[provider].includes(bare)) return;
+    // Older agy catalogs also advertise interactive commands as passthrough.
+    if (provider === 'antigravity' && group === 'builtin' && !Object.hasOwn(known, bare)) return;
     // Hide TUI-only local built-ins that this GUI does not implement, so selecting one
     // never sends literal `/stop` or `/ps` text as a billed prompt turn.
     if (group === 'builtin' && trigger === '/' && info?.execution === 'local' && !known[bare]) return;
@@ -280,7 +278,8 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
     } else if (e.key === 'Tab' || e.key === 'Enter') {
       // A fully typed CLI command, or one of its aliases, can be submitted directly with Return.
       const typed = draft.trim();
-      if (e.key === 'Enter' && highlight < 0 && !fileToken && options.some(o => o.text === typed || o.alias === typed)) return false;
+      const exact = (name?: string) => name === typed || (typed.startsWith('/') && name?.toLowerCase() === typed.toLowerCase());
+      if (e.key === 'Enter' && highlight < 0 && !fileToken && options.some(o => exact(o.text) || exact(o.alias))) return false;
       complete(options[Math.max(0, selected)]);
     } else return false;
     e.preventDefault();
