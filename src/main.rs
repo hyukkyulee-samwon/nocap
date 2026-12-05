@@ -610,6 +610,14 @@ async fn main() {
             get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread),
         )
         .route(
+            "/harness/git-status",
+            get(chat_api::get_harness_git_status),
+        )
+        .route(
+            "/harness/worktrees",
+            post(chat_api::post_harness_worktree).delete(chat_api::delete_harness_worktree),
+        )
+        .route(
             "/harness/threads/{id}/share",
             patch(chat_api::patch_harness_share),
         )
