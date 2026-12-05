@@ -33,7 +33,7 @@ private val PrettyInput = Json { prettyPrint = true }
 @Composable
 internal fun ApprovalBottomSheet(
     approvals: List<ApprovalRequest>, allowApprovals: Boolean, enabled: Boolean, onDismiss: () -> Unit,
-    submitted: ApprovalRequest?, ack: CommandAckState?,
+    submitted: ApprovalRequest?, ack: CommandAckState?, skin: ProviderChatSkin? = null,
     onResolve: (ApprovalRequest, String, Map<String, List<String>>?) -> Unit,
 ) {
     val remaining = if (submitted != null && ack?.ok == true) approvals.filterNot { it.approvalId == submitted.approvalId } else approvals
@@ -57,10 +57,16 @@ internal fun ApprovalBottomSheet(
         onResolve(request, decision, values)
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val buttonShape = skin?.buttonShape ?: ButtonDefaults.shape
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Pill(stringResource(R.string.approval_needed_for, request.provider.label), amber())
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // The asking provider's mark, so a request is never answered for the wrong agent.
+                if (skin != null) ProviderEmblem(request.provider, size = 22.dp, dark = skin.dark)
+                Pill(stringResource(R.string.approval_needed_for, request.provider.label), amber())
+            }
             if (remaining.size > 1) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     remaining.forEachIndexed { index, approval ->
@@ -70,23 +76,23 @@ internal fun ApprovalBottomSheet(
                     }
                 }
             }
-            Text(request.title, style = MaterialTheme.typography.headlineSmall)
+            Text(request.title, style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
             request.description?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             request.cwd?.let {
                 Text(stringResource(R.string.workspace), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 CodeBlock(it)
             }
-            request.command?.let { Terminal(it, null, "") }
+            request.command?.let { Terminal(it, null, "", skin) }
             request.diff?.let { diff ->
-                Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                Surface(shape = skin?.cardShape ?: MaterialTheme.shapes.medium, color = skin?.card ?: MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, skin?.cardBorder ?: MaterialTheme.colorScheme.outlineVariant)) {
                     Box(Modifier.padding(12.dp)) { DiffView(diff) }
                 }
             }
             request.toolName?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
             request.toolInput?.let { input ->
-                FencedCode("json", remember(input) { PrettyInput.encodeToString(JsonElement.serializer(), input) })
+                FencedCode("json", remember(input) { PrettyInput.encodeToString(JsonElement.serializer(), input) }, skin)
             }
 
             for (question in request.questions) {
@@ -118,6 +124,8 @@ internal fun ApprovalBottomSheet(
                 } else {
                     OutlinedTextField(chosen.firstOrNull().orEmpty(), { answers[question.id] = listOf(it) }, Modifier.fillMaxWidth(),
                         readOnly = !editable, label = { Text(stringResource(R.string.approval_answer)) },
+                        colors = if (skin == null) OutlinedTextFieldDefaults.colors() else OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = skin.accent, focusedLabelColor = skin.accentInk, cursorColor = skin.accent),
                         visualTransformation = if (question.isSecret) PasswordVisualTransformation() else VisualTransformation.None,
                         keyboardOptions = KeyboardOptions(keyboardType = if (question.isSecret) KeyboardType.Password else KeyboardType.Text))
                 }
@@ -145,21 +153,22 @@ internal fun ApprovalBottomSheet(
                 // ignored so a mislabelled option can never make the risky choice look safe.
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if ("decline" in offered) OutlinedButton(onClick = { resolve("decline") }, enabled = enabled,
-                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp), shape = buttonShape,
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = if (enabled) .7f else .25f))) {
                         Text(stringResource(R.string.decline))
                     }
                     if ("accept" in offered) Button(onClick = { resolve("accept") }, enabled = enabled && answered,
-                        modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp), shape = buttonShape) {
                         Text(stringResource(if (request.questions.isEmpty()) R.string.allow else R.string.submit_answer))
                     }
                 }
                 if ("accept_session" in offered) FilledTonalButton(onClick = { resolve("accept_session") }, enabled = enabled && answered,
-                    modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.allow_session)) }
+                    modifier = Modifier.fillMaxWidth(), shape = buttonShape) { Text(stringResource(R.string.allow_session)) }
                 // Decisions this build has no layout for still need a way to be chosen.
                 for (option in request.options.filter { it.id !in standardDecisions }) {
-                    OutlinedButton(onClick = { resolve(option.id) }, enabled = enabled && answered, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = { resolve(option.id) }, enabled = enabled && answered, modifier = Modifier.fillMaxWidth(),
+                        shape = buttonShape, colors = ButtonDefaults.outlinedButtonColors(contentColor = skin?.ink ?: MaterialTheme.colorScheme.primary)) {
                         Text(option.label)
                     }
                 }
@@ -177,11 +186,12 @@ internal fun ApprovalBottomSheet(
 /** Every change in the thread's latest turn, or the turn diff when the harness provides one. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DiffBottomSheet(diffs: List<Pair<String?, String>>, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+internal fun DiffBottomSheet(diffs: List<Pair<String?, String>>, skin: ProviderChatSkin? = null, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(stringResource(R.string.diff_sheet_title), style = MaterialTheme.typography.titleLarge)
+            Text(stringResource(R.string.diff_sheet_title), style = MaterialTheme.typography.titleLarge, fontFamily = skin?.titleFont)
             if (diffs.isEmpty()) Text(stringResource(R.string.diff_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
             for ((title, diff) in diffs) DiffView(diff, title)
         }
