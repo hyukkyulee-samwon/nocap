@@ -8,7 +8,7 @@ pub use router::build_remote_router;
 use axum::{Extension, extract::ws::WebSocket};
 use chat_protocol::{
     ApprovalResolution, CookOrderProjection, HarnessThreadSummary, Provider, ProviderCapabilities,
-    ProviderSettings, RemoteStatus, ThreadSnapshot,
+    ProviderSettings, RemoteRecentSession, RemoteStatus, ThreadSnapshot,
 };
 use serde::Deserialize;
 use std::{
@@ -34,13 +34,25 @@ pub type BridgeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The adapter supplies public projections and opaque account handles. It must
 /// enforce remote sharing and workspace policy at dispatch (including approval
 /// lookup), and apply the device scopes to every inbound WebSocket command.
+///
+/// Every mutation names the device it acts for. The router has already checked the
+/// scope each route needs. The adapter still has to hold the device to its scopes
+/// for what a request carries, such as settings that would let an agent run with
+/// nobody approving.
 pub trait RemoteBridge: Send + Sync + 'static {
     fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>>;
     fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>>;
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
+    /// Native desktop sessions a device may resume, newest first. Never includes a
+    /// session whose thread the desktop chose not to share.
+    fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> {
+        Box::pin(async { Vec::new() })
+    }
+    #[allow(clippy::too_many_arguments)]
     fn create_thread(
         &self,
+        device: AuthenticatedDevice,
         provider: Provider,
         cwd: Option<String>,
         resume_id: Option<String>,
@@ -50,6 +62,7 @@ pub trait RemoteBridge: Send + Sync + 'static {
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>>;
     fn send_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         prompt: String,
         settings: Option<ProviderSettings>,
@@ -57,6 +70,7 @@ pub trait RemoteBridge: Send + Sync + 'static {
     ) -> BridgeFuture<'_, Result<Option<String>, String>>;
     fn steer_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         expected_turn_id: String,
         prompt: String,
@@ -64,12 +78,14 @@ pub trait RemoteBridge: Send + Sync + 'static {
     ) -> BridgeFuture<'_, Result<(), String>>;
     fn interrupt_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         turn_id: Option<String>,
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>>;
     fn resolve_approval(
         &self,
+        device: AuthenticatedDevice,
         approval_id: String,
         resolution: ApprovalResolution,
     ) -> BridgeFuture<'_, Result<(), String>>;
@@ -276,6 +292,44 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
     }
 }
 
+/// The local `tailscaled` answers these in milliseconds. A hung CLI must not hold the
+/// gateway lock or process shutdown for longer than this.
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a CLI to completion on the calling (blocking) thread and return its stdout.
+/// `None` covers a failed start, a non-zero exit and a kill at the deadline alike.
+fn run_bounded(binary: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain on the side so a full pipe cannot stall the child until the deadline.
+    let output = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return output.join().ok()?.ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(Some(_)) => return None,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 struct ServeRoute {
     binary: PathBuf,
     host: String,
@@ -291,18 +345,31 @@ impl ServeRoute {
             origin,
             armed: false,
         };
-        let mut route = tokio::task::spawn_blocking(move || {
+        let (mut route, adopted) = tokio::task::spawn_blocking(move || {
+            let mut route = route;
             let config = route.config()?;
+            // `serve --bg` lives in tailscaled and outlives a crash, a SIGKILL or a power
+            // loss. The caller has just bound this origin's port, so a tailnet-only
+            // route to it is our own leftover: take it back instead of refusing to start.
+            if route.owns_proxy(&config)
+                && config["AllowFunnel"][&route.host].as_bool() != Some(true)
+            {
+                route.armed = true;
+                return Ok((route, true));
+            }
             if !config["TCP"]["443"].is_null()
                 || !config["Web"][&route.host].is_null()
                 || config["AllowFunnel"][&route.host].as_bool() == Some(true)
             {
                 return Err("Tailscale Serve port 443 is already in use".to_owned());
             }
-            Ok(route)
+            Ok((route, false))
         })
         .await
         .map_err(|_| "Tailscale Serve status check failed")??;
+        if adopted {
+            return Ok(route);
+        }
         let mut cmd = Command::new(&route.binary);
         cmd.args(["serve", "--bg", &route.origin])
             .stdin(Stdio::null())
@@ -338,17 +405,13 @@ impl ServeRoute {
     }
 
     fn config(&self) -> Result<serde_json::Value, String> {
-        let output = std::process::Command::new(&self.binary)
-            .args(["serve", "status", "--json"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| "could not inspect Tailscale Serve configuration")?;
-        if !output.status.success() {
-            return Err("could not inspect Tailscale Serve configuration".into());
-        }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|_| "invalid Tailscale Serve configuration".into())
+        let output = run_bounded(
+            &self.binary,
+            &["serve", "status", "--json"],
+            TAILSCALE_TIMEOUT,
+        )
+        .ok_or("could not inspect Tailscale Serve configuration")?;
+        serde_json::from_slice(&output).map_err(|_| "invalid Tailscale Serve configuration".into())
     }
 
     fn owns_proxy(&self, config: &serde_json::Value) -> bool {
@@ -360,17 +423,13 @@ impl ServeRoute {
         if !self.owns_proxy(&self.config()?) {
             return Ok(());
         }
-        let result = std::process::Command::new(&self.binary)
-            .args(["serve", "--https=443", "--set-path=/", "off"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if result.is_ok_and(|s| s.success()) {
-            Ok(())
-        } else {
-            Err("could not stop Tailscale Serve".into())
-        }
+        run_bounded(
+            &self.binary,
+            &["serve", "--https=443", "--set-path=/", "off"],
+            TAILSCALE_TIMEOUT,
+        )
+        .map(|_| ())
+        .ok_or_else(|| "could not stop Tailscale Serve".into())
     }
 }
 
@@ -384,8 +443,20 @@ enum ManagedTunnel {
 
 impl Drop for ServeRoute {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.remove();
+        if !self.armed {
+            return;
+        }
+        let route = ServeRoute {
+            binary: std::mem::take(&mut self.binary),
+            host: std::mem::take(&mut self.host),
+            origin: std::mem::take(&mut self.origin),
+            armed: false,
+        };
+        // This runs wherever the owner is dropped, including on a runtime worker when a
+        // start is cancelled. The CLI calls block, so they go to the blocking pool.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || route.remove())),
+            Err(_) => drop(route.remove()),
         }
     }
 }
@@ -490,6 +561,8 @@ impl Running {
 pub struct RemoteGateway {
     pub auth: RemoteAuthStore,
     status: Arc<Mutex<RemoteStatus>>,
+    /// Why paired devices are not being saved. It outlives listener restarts.
+    storage_error: Mutex<Option<String>>,
     running: AsyncMutex<Option<Running>>,
 }
 
@@ -517,14 +590,24 @@ impl RemoteGateway {
                 devices: Vec::new(),
                 last_error: None,
             })),
+            storage_error: Mutex::new(None),
             running: AsyncMutex::new(None),
         }
+    }
+
+    /// Report that the grants file could not be loaded, so `auth` is an empty store
+    /// that forgets new pairings on restart. `status()` shows it until it is fixed.
+    pub fn set_storage_error(&self, message: String) {
+        *self.storage_error.lock().unwrap() = Some(message);
     }
 
     pub fn status(&self) -> RemoteStatus {
         let mut status = self.status.lock().unwrap().clone();
         status.cloudflared_installed = find_binary("cloudflared").is_some();
         status.devices = self.auth.devices();
+        if status.last_error.is_none() {
+            status.last_error = self.storage_error.lock().unwrap().clone();
+        }
         status
     }
 
@@ -582,8 +665,14 @@ impl RemoteGateway {
             .await
             .map_err(|err| fail(&err))?;
         let (shutdown, mut stopped) = watch::channel(false);
-        let router =
-            build_remote_router(self.auth.clone(), bridge).layer(Extension(stopped.clone()));
+        let proxied = match mode {
+            TunnelMode::None => router::ProxiedBy::Direct,
+            TunnelMode::Cloudflare => router::ProxiedBy::Cloudflare,
+            TunnelMode::TailscaleServe => router::ProxiedBy::TailscaleServe,
+        };
+        let router = build_remote_router(self.auth.clone(), bridge)
+            .layer(Extension(stopped.clone()))
+            .layer(Extension(proxied));
         {
             let mut status = self.status.lock().unwrap();
             status.enabled = true;
@@ -791,6 +880,7 @@ mod tunnel_tests {
             let cli = FakeCli::new(
                 r#"
                 cd "${0%/*}"
+                echo "$*" >> calls
                 case "$*" in
                   'serve status --json') if test -f config; then cat config; else echo '{}'; fi ;;
                   'serve --bg http://127.0.0.1:54321')
@@ -801,25 +891,86 @@ mod tunnel_tests {
             "#,
             );
             let config = cli.0.with_file_name("config");
-            let start =
-                || ServeRoute::start(cli.0.clone(), "host.test", "http://127.0.0.1:54321".into());
+            let calls = cli.0.with_file_name("calls");
+            let serve = |origin: &str| ServeRoute::start(cli.0.clone(), "host.test", origin.into());
+            let start = || serve("http://127.0.0.1:54321");
+            // A dropped route cleans up on the blocking pool.
+            let removed = || async {
+                timeout(Duration::from_secs(3), async {
+                    while config.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the route survived its owner");
+            };
             for explicit_stop in [true, false] {
                 let mut tunnel = ManagedTunnel::Serve(start().await.unwrap());
                 let saved = fs::read(&config).unwrap();
-                assert!(start().await.is_err());
+                // Somebody else's use of port 443 is never taken over.
+                assert!(serve("http://127.0.0.1:6000").await.is_err());
                 assert_eq!(fs::read(&config).unwrap(), saved);
                 if explicit_stop {
                     tunnel.stop().await.unwrap();
+                    assert!(!config.exists());
                 }
                 drop(tunnel);
-                assert!(!config.exists());
+                removed().await;
             }
+
+            // A crash left our own route behind: adopt it without publishing again.
+            let orphan = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:54321"}}}}}"#;
+            fs::write(&config, orphan).unwrap();
+            fs::remove_file(&calls).unwrap();
+            let adopted = start().await.unwrap();
+            assert!(!fs::read_to_string(&calls).unwrap().contains("--bg"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), orphan);
+            drop(adopted);
+            removed().await;
+
+            // The same route opened to the internet is not ours to adopt.
+            let funnel = orphan.replacen('{', r#"{"AllowFunnel":{"host.test:443":true},"#, 1);
+            fs::write(&config, &funnel).unwrap();
+            assert!(start().await.is_err());
+            assert_eq!(fs::read_to_string(&config).unwrap(), funnel);
+            fs::remove_file(&config).unwrap();
+
             let route = start().await.unwrap();
             let replacement =
                 r#"{"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:6000"}}}}}"#;
             fs::write(&config, replacement).unwrap();
+            fs::remove_file(&calls).unwrap();
             drop(route);
+            // The dropped route inspects the configuration, sees another owner and leaves it.
+            timeout(Duration::from_secs(3), async {
+                while !calls.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the dropped route never inspected the configuration");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "serve status --json\n");
             assert_eq!(fs::read_to_string(config).unwrap(), replacement);
+        }
+
+        #[tokio::test]
+        async fn a_hung_tailscale_cli_is_killed_at_the_deadline() {
+            let cli = FakeCli::new("exec sleep 60");
+            let started = std::time::Instant::now();
+            let binary = cli.0.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                run_bounded(&binary, &["serve", "status", "--json"], Duration::from_millis(200))
+            })
+            .await
+            .unwrap();
+            assert!(output.is_none());
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let cli = FakeCli::new("echo '{}'");
+            assert_eq!(
+                run_bounded(&cli.0, &[], TAILSCALE_TIMEOUT).as_deref(),
+                Some(b"{}\n".as_slice())
+            );
         }
     }
 }

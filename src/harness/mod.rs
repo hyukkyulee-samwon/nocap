@@ -36,6 +36,13 @@ const RECEIPTS: usize = 512;
 const STDERR_CAP: usize = 64 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// One thread/resume reply carries a whole transcript on a single line.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+const STDERR_TAIL: usize = 2048;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// The decision given to a provider reply when nobody answered in time.
+const TIMEOUT_DECISION: &str = "timeout";
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
 
@@ -97,6 +104,114 @@ fn resolve_cwd(cwd: Option<String>) -> Result<Option<String>> {
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// The scopes of the paired device a manager handle acts for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteScope {
+    pub write: bool,
+    pub approvals: bool,
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`. A session ID can never be read as a CLI flag.
+pub fn valid_resume_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+}
+
+fn valid_cli_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Values that become CLI arguments. Codex settings travel as JSON-RPC parameters.
+fn validate_settings(settings: &ProviderSettings) -> Result<()> {
+    let (values, tools): (Vec<&Option<String>>, &[String]) = match settings {
+        ProviderSettings::Claude(s) => (
+            vec![&s.model, &s.effort, &s.permission_mode],
+            &s.allowed_tools,
+        ),
+        ProviderSettings::Antigravity(s) => (vec![&s.model], &[]),
+        ProviderSettings::Codex(_) => return Ok(()),
+    };
+    let tool = |t: &String| {
+        !t.trim().is_empty()
+            && t.len() <= 256
+            && !t.starts_with('-')
+            && !t.chars().any(char::is_control)
+    };
+    if values.into_iter().flatten().all(|v| valid_cli_value(v)) && tools.iter().all(tool) {
+        Ok(())
+    } else {
+        Err("invalid_settings".into())
+    }
+}
+
+/// Settings that let an agent act with nobody approving. A device needs the approvals scope
+/// to request them. Anything outside the listed attended values counts as unattended.
+fn unattended(settings: &ProviderSettings) -> bool {
+    match settings {
+        ProviderSettings::Claude(s) => {
+            !matches!(s.permission_mode.as_deref(), None | Some("default" | "plan"))
+                || !s.allowed_tools.is_empty()
+        }
+        ProviderSettings::Codex(s) => {
+            !matches!(
+                s.approval_policy.as_deref(),
+                None | Some("untrusted" | "on-request" | "on-failure")
+            ) || !matches!(
+                s.sandbox_mode.as_deref(),
+                None | Some("read-only" | "workspace-write")
+            )
+        }
+        ProviderSettings::Antigravity(_) => false,
+    }
+}
+
+/// Whether `new` could grant more than `old`. Each order runs from strictest to loosest
+/// and an unlisted value ranks loosest. `None` is a default this code cannot see, so
+/// only the strictest value is known to be no looser than it.
+fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
+    fn looser(order: &[&str], old: Option<&str>, new: Option<&str>) -> bool {
+        let rank = |value: &str| order.iter().position(|known| *known == value);
+        match (old, new) {
+            _ if old == new => false,
+            (_, None) => true,
+            (None, Some(new)) => rank(new) != Some(0),
+            (Some(old), Some(new)) => match (rank(old), rank(new)) {
+                (Some(old), Some(new)) => new > old,
+                (_, new) => new.is_none(),
+            },
+        }
+    }
+    match (old, new) {
+        (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
+            // Live changes and relaunches both treat an unset mode as `default`.
+            let mode = |s: &ClaudeSettings| s.permission_mode.clone().unwrap_or("default".into());
+            looser(&["plan", "default"], Some(&mode(old)), Some(&mode(new)))
+                || new
+                    .allowed_tools
+                    .iter()
+                    .any(|tool| !old.allowed_tools.contains(tool))
+        }
+        (ProviderSettings::Codex(old), ProviderSettings::Codex(new)) => {
+            looser(
+                &["untrusted", "on-request", "on-failure", "never"],
+                old.approval_policy.as_deref(),
+                new.approval_policy.as_deref(),
+            ) || looser(
+                &["read-only", "workspace-write", "danger-full-access"],
+                old.sandbox_mode.as_deref(),
+                new.sandbox_mode.as_deref(),
+            )
+        }
+        _ => false,
+    }
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -142,7 +257,7 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         supports_streaming: true,
         supports_steer: provider == Provider::Codex,
         supports_approvals: provider != Provider::Antigravity,
-        supports_interrupt: provider != Provider::Antigravity,
+        supports_interrupt: true,
         supports_live_settings: provider == Provider::Claude,
         models: vec![],
         permission_modes: vec![],
@@ -206,6 +321,18 @@ impl Pipe {
     fn alive(&self) -> bool {
         !*self.stop.borrow()
     }
+    /// The end of what the CLI wrote to stderr, such as a login or flag error.
+    fn stderr_tail(&self) -> Option<String> {
+        let tail = lock(&self.stderr);
+        let bytes: Vec<u8> = tail
+            .iter()
+            .skip(tail.len().saturating_sub(STDERR_TAIL))
+            .copied()
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_matches(|c: char| c.is_whitespace() || c == char::REPLACEMENT_CHARACTER);
+        (!text.is_empty()).then(|| text.to_owned())
+    }
     fn spawn(
         mut cmd: Command,
         owner: &HarnessManager,
@@ -265,7 +392,7 @@ impl Pipe {
             }
         });
         let p = pipe.clone();
-        let drain = tokio::spawn(async move {
+        let mut drain = tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while let Ok(n) = stderr.read(&mut buf).await {
                 if n == 0 {
@@ -279,22 +406,42 @@ impl Pipe {
         });
         let p = pipe.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            loop {
-                tokio::select! { biased;
-                    _ = stopping.changed() => break,
-                    line = lines.next_line() => match line {
-                        Ok(Some(s)) => {
-                            let Some(owner)=weak.upgrade() else {break};
-                            if let Ok(msg)=serde_json::from_str(&s) { frame(&HarnessManager::local(owner), &p,msg); }
-                            else { break; }
-                        },
-                        _ => break,
-                    }
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            // The rest of an oversized line is dropped up to its newline.
+            let mut skipping = false;
+            let exited = loop {
+                if line.capacity() > 1024 * 1024 {
+                    line = Vec::new();
                 }
-            }
+                line.clear();
+                let mut limited = (&mut stdout).take(MAX_LINE as u64);
+                let read = tokio::select! { biased;
+                    _ = stopping.changed() => break false,
+                    read = limited.read_until(b'\n', &mut line) => read,
+                };
+                if !matches!(read, Ok(n) if n > 0) {
+                    break true;
+                }
+                let truncated = !line.ends_with(b"\n") && line.len() >= MAX_LINE;
+                if std::mem::replace(&mut skipping, truncated) || truncated {
+                    continue;
+                }
+                // A stray log line or blank line on stdout must not take down the transport.
+                let Ok(msg) = serde_json::from_slice(&line) else {
+                    continue;
+                };
+                let Some(owner) = weak.upgrade() else {
+                    break false;
+                };
+                frame(&HarnessManager::local(owner), &p, msg);
+            };
             p.stop.send_replace(true);
             lock(&p.pending).clear();
+            if exited {
+                // Let the last stderr bytes arrive so the failure can say why.
+                let _ = timeout(Duration::from_millis(250), &mut drain).await;
+            }
             if let Some(owner) = weak.upgrade() {
                 HarnessManager::local(owner).disconnected(&p);
             }
@@ -345,13 +492,9 @@ impl Pipe {
         })
         .await
         .unwrap_or_else(|_| Err("rpc_timeout".into()));
+        // A slow reply fails this call only. Other threads may share the pipe, and a
+        // handshake caller closes the pipe itself. A stalled write already stopped it.
         lock(&self.pending).remove(&key);
-        if result
-            .as_ref()
-            .is_err_and(|e| e == "rpc_timeout" || e == "write_timeout")
-        {
-            self.stop.send_replace(true);
-        }
         result
     }
     fn reply(&self, key: &str, result: Result<Value>, m: &HarnessManager) {
@@ -435,6 +578,11 @@ impl Commands {
         self.order.push_back(id.into());
         Ok((rx, Some(tx)))
     }
+    /// Forget a reservation whose job never started, so the same ID can be retried.
+    fn release(&mut self, id: &str) {
+        self.entries.remove(id);
+        self.order.retain(|known| known != id);
+    }
 }
 async fn receipt(mut rx: ReceiptRx) -> Result<Receipt> {
     rx.wait_for(Option::is_some)
@@ -455,6 +603,7 @@ struct ThreadRuntime {
     native_id: Option<String>,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
+    last_activity: Instant,
 }
 struct PendingApproval {
     generation: String,
@@ -487,6 +636,7 @@ struct Inner {
     capability_cache: Mutex<Option<(Instant, Vec<ProviderCapabilities>)>>,
     probing: tokio::sync::Mutex<()>,
     closed: AtomicBool,
+    reaping: AtomicBool,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -498,7 +648,8 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct HarnessManager {
     inner: Arc<Inner>,
-    remote_only: bool,
+    /// `None` is the desktop owner. A remote handle sees shared threads only.
+    remote_scope: Option<RemoteScope>,
 }
 impl Default for HarnessManager {
     fn default() -> Self {
@@ -509,7 +660,7 @@ impl HarnessManager {
     fn local(inner: Arc<Inner>) -> Self {
         Self {
             inner,
-            remote_only: false,
+            remote_scope: None,
         }
     }
 
@@ -536,6 +687,7 @@ impl HarnessManager {
             capability_cache: Mutex::default(),
             probing: tokio::sync::Mutex::default(),
             closed: AtomicBool::new(false),
+            reaping: AtomicBool::new(false),
         }))
     }
     fn threads(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, ThreadRuntime>> {
@@ -547,15 +699,76 @@ impl HarnessManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
     }
+    /// A read-only remote view: shared threads only, and no mutations.
     pub fn remote_only(&self) -> Self {
+        self.with_remote_scope(false, false)
+    }
+
+    /// A handle that acts for a paired device holding exactly these scopes.
+    pub fn with_remote_scope(&self, write: bool, approvals: bool) -> Self {
         Self {
             inner: self.inner.clone(),
-            remote_only: true,
+            remote_scope: Some(RemoteScope { write, approvals }),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_scope.is_some()
+    }
+
+    fn require_write(&self) -> Result<()> {
+        match self.remote_scope {
+            Some(RemoteScope { write: false, .. }) => Err("permission_denied".into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn require_approvals(&self) -> Result<()> {
+        match self.remote_scope {
+            Some(RemoteScope {
+                approvals: false, ..
+            }) => Err("permission_denied".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// A device without the approvals scope must not arrange for nobody to be asked:
+    /// neither by requesting unattended settings, nor by loosening a thread's own.
+    fn authorize_settings(
+        &self,
+        current: Option<&ProviderSettings>,
+        requested: &ProviderSettings,
+    ) -> Result<()> {
+        let Some(RemoteScope {
+            approvals: false, ..
+        }) = self.remote_scope
+        else {
+            return Ok(());
+        };
+        let allowed = match current {
+            // Keeping or tightening what the thread already has is not an escalation.
+            Some(current) => !loosens(current, requested),
+            None => !unattended(requested),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err("approval_scope_required".into())
         }
     }
 
     fn visible(&self, thread: &ThreadRuntime) -> bool {
-        !self.remote_only || (thread.ready && thread.state.snapshot.thread.remote_shared)
+        !self.is_remote() || (thread.ready && thread.state.snapshot.thread.remote_shared)
+    }
+
+    /// Whether this handle may resume a native session. One that is open here as a
+    /// thread the desktop did not share stays out of reach.
+    pub fn may_resume(&self, provider: Provider, native: &str) -> bool {
+        !self.threads().values().any(|t| {
+            t.state.snapshot.thread.provider == provider
+                && t.native_id.as_deref() == Some(native)
+                && !self.visible(t)
+        })
     }
 
     fn ensure_visible(&self, id: &str) -> Result<()> {
@@ -621,7 +834,7 @@ impl HarnessManager {
             .ok_or_else(|| "thread_not_found".into())
     }
     pub fn set_remote_shared(&self, id: &str, shared: bool) -> Result<HarnessThreadSummary> {
-        if self.remote_only {
+        if self.is_remote() {
             return Err("forbidden".into());
         }
         self.modify_summary(id, |t| t.remote_shared = shared);
@@ -748,6 +961,7 @@ impl HarnessManager {
                 payload,
             };
             r.state.apply_event(event.clone());
+            r.last_activity = Instant::now();
             if r.history.len() == HISTORY {
                 r.history.pop_front();
             }
@@ -807,8 +1021,11 @@ impl HarnessManager {
                 native_id: native,
                 last_started: None,
                 codex_applied,
+                last_activity: Instant::now(),
             },
         );
+        drop(threads);
+        self.start_reaper();
         Ok(())
     }
     async fn dispatch<F>(&self, id: &str, cmd: &str, args: Value, job: F) -> Result<Receipt>
@@ -828,15 +1045,19 @@ impl HarnessManager {
             if let Some(tx) = tx {
                 let manager = self.clone();
                 let id = id.to_owned();
-                r.jobs
-                    .try_send(Box::pin(async move {
-                        let result = match manager.ensure_visible(&id) {
-                            Ok(()) => job.await,
-                            Err(e) => Err(e),
-                        };
-                        tx.send_replace(Some(result));
-                    }))
-                    .map_err(|_| "command_queue_full")?;
+                let queued = r.jobs.try_send(Box::pin(async move {
+                    let result = match manager.ensure_visible(&id) {
+                        Ok(()) => job.await,
+                        Err(e) => Err(e),
+                    };
+                    tx.send_replace(Some(result));
+                }));
+                if queued.is_err() {
+                    // The job and its sender are gone. Keeping the ID would answer every
+                    // retry with `dispatch_cancelled` and could never be evicted.
+                    r.commands.release(cmd);
+                    return Err("command_queue_full".into());
+                }
             }
             rx
         };
@@ -853,23 +1074,26 @@ impl HarnessManager {
         initial_prompt: Option<String>,
         command_id: &str,
     ) -> Result<HarnessThreadSummary> {
+        self.require_write()?;
         let settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         if settings.provider() != provider {
             return Err("settings_provider_mismatch".into());
         }
+        // The ID becomes a CLI argument. It must never parse as a flag.
+        if resume_id.as_deref().is_some_and(|id| !valid_resume_id(id)) {
+            return Err("invalid_resume_id".into());
+        }
+        validate_settings(&settings)?;
+        self.authorize_settings(None, &settings)?;
         let cwd = resolve_cwd(cwd)?;
-        if self.remote_only
-            && let Some(native) = &resume_id
-            && self.threads().values().any(|t| {
-                t.state.snapshot.thread.provider == provider
-                    && t.native_id.as_ref() == Some(native)
-                    && !self.visible(t)
-            })
+        if let Some(native) = &resume_id
+            && !self.may_resume(provider, native)
         {
             return Err("thread_not_found".into());
         }
+        let scope = self.remote_scope.map(|s| (s.write, s.approvals));
         let args = json!([
-            self.remote_only,
+            scope,
             provider,
             cwd,
             resume_id,
@@ -955,6 +1179,7 @@ impl HarnessManager {
                 self.inner
                     .antigravity
                     .launch(self, &id, cwd.as_deref(), resume.as_deref(), s)
+                    .await
             }
             _ => {
                 codex::restore(self, &id, &history);
@@ -970,10 +1195,111 @@ impl HarnessManager {
             .ok_or("thread_not_found")?
             .ready = true;
         drop(codex_guard);
-        if let Some(prompt) = prompt {
-            self.send_turn(&id, &prompt, None, &uid()).await?;
+        if let Some(prompt) = prompt
+            && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await
+        {
+            // The caller gets no thread ID with this error and could never reach the thread.
+            self.discard(&id).await;
+            return Err(e);
         }
         self.summary(&id)
+    }
+
+    /// Remove a thread, withdraw its approvals and stop the process only it uses.
+    async fn discard(&self, id: &str) {
+        let Some(thread) = self.threads_mut().remove(id) else {
+            return;
+        };
+        lock(&self.inner.approvals.pending).retain(|_, a| {
+            if a.thread == id {
+                a.cancelled.store(true, Ordering::Release);
+            }
+            a.thread != id
+        });
+        // Codex threads share one app-server.
+        if thread.state.snapshot.thread.provider != Provider::Codex {
+            let pipe = lock(&self.inner.children).get(&thread.generation).cloned();
+            if let Some(pipe) = pipe {
+                pipe.close().await;
+            }
+        }
+    }
+
+    /// Close a thread for good and release its CLI process, history and snapshot.
+    /// A running turn is stopped first. Only the desktop owner may do this.
+    pub async fn close_thread(&self, id: &str) -> Result<()> {
+        if self.is_remote() {
+            return Err("forbidden".into());
+        }
+        let thread = self.summary(id)?;
+        if thread.provider == Provider::Codex
+            && let Some(turn) = &thread.active_turn_id
+            && let Ok(pipe) = self.pipe(id)
+        {
+            // Unanswered approvals would otherwise hold the turn open inside the app-server.
+            let _ = codex::call(
+                &pipe,
+                "turn/interrupt",
+                json!({"threadId":id,"turnId":turn}),
+            )
+            .await;
+        }
+        self.discard(id).await;
+        Ok(())
+    }
+
+    fn start_reaper(&self) {
+        if self.inner.reaping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let owner = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REAP_INTERVAL).await;
+                let Some(inner) = owner.upgrade() else { return };
+                if inner.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                HarnessManager::local(inner).reap_idle(IDLE_TIMEOUT);
+            }
+        });
+    }
+
+    /// Stop the dedicated CLI process of every thread that has been quiet for `idle`.
+    /// The thread, its transcript and its native session ID stay, so the next turn
+    /// relaunches the CLI with `--resume`. Returns how many threads were queued.
+    pub fn reap_idle(&self, idle: Duration) -> usize {
+        let quiet = move |t: &ThreadRuntime| {
+            let s = &t.state.snapshot;
+            t.ready
+                && s.thread.provider != Provider::Codex
+                && s.thread.active_turn_id.is_none()
+                && s.pending_approvals.is_empty()
+                && t.last_activity.elapsed() >= idle
+        };
+        let children = lock(&self.inner.children).clone();
+        let mut queued = 0;
+        for (id, t) in self.threads().iter() {
+            if !quiet(t) || !children.get(&t.generation).is_some_and(|p| p.alive()) {
+                continue;
+            }
+            let (m, id) = (self.clone(), id.clone());
+            // The thread's own queue orders this against a turn that is about to start.
+            let job: Job = Box::pin(async move {
+                let pipe = {
+                    let threads = m.threads();
+                    let Some(t) = threads.get(&id).filter(|t| quiet(t)) else {
+                        return;
+                    };
+                    lock(&m.inner.children).get(&t.generation).cloned()
+                };
+                if let Some(pipe) = pipe {
+                    pipe.close().await;
+                }
+            });
+            queued += usize::from(t.jobs.try_send(job).is_ok());
+        }
+        queued
     }
     pub async fn send_turn(
         &self,
@@ -982,6 +1308,7 @@ impl HarnessManager {
         settings: Option<ProviderSettings>,
         cmd: &str,
     ) -> Result<TurnDispatchReceipt> {
+        self.require_write()?;
         let args = json!(["send", prompt, settings]);
         let m = self.clone();
         let tid = id.to_owned();
@@ -1055,13 +1382,13 @@ impl HarnessManager {
                             .launch(self, id, cwd, resume.as_deref(), s)
                             .await?
                     }
-                    ProviderSettings::Antigravity(s) => self.inner.antigravity.launch(
-                        self,
-                        id,
-                        cwd,
-                        Some(resume.as_deref().ok_or("session_unavailable")?),
-                        s,
-                    )?,
+                    ProviderSettings::Antigravity(s) => {
+                        // A process that died before `init` left no conversation to resume.
+                        self.inner
+                            .antigravity
+                            .launch(self, id, cwd, resume.as_deref(), s)
+                            .await?
+                    }
                     _ => return Err("unsupported_provider".into()),
                 }
                 self.pipe(id)?
@@ -1112,6 +1439,7 @@ impl HarnessManager {
         prompt: &str,
         cmd: &str,
     ) -> Result<()> {
+        self.require_write()?;
         let m = self.clone();
         let tid = id.to_owned();
         let turn = expected.to_owned();
@@ -1128,6 +1456,7 @@ impl HarnessManager {
         }).await.map(|_|())
     }
     pub async fn interrupt_turn(&self, id: &str, turn: Option<&str>, cmd: &str) -> Result<()> {
+        self.require_write()?;
         let m = self.clone();
         let tid = id.to_owned();
         let expected = turn.map(str::to_owned);
@@ -1138,28 +1467,58 @@ impl HarnessManager {
                 return Err("turn_mismatch".into());
             }
             let p = m.pipe(&tid)?;
-            match t.provider {
-                Provider::Codex => {
-                    codex::call(
-                        &p,
-                        "turn/interrupt",
-                        json!({"threadId":tid,"turnId":active}),
-                    )
-                    .await?;
-                }
-                Provider::Claude => {
-                    claude::control(&p, json!({"subtype":"interrupt"})).await?;
-                }
-                _ => return Err("interrupt_unsupported".into()),
-            }
+            // Publish first: the reader may see the turn end before the request returns,
+            // and it reports the turn as interrupted only while the thread is stopping.
+            let mut previous = None;
             m.publish(&tid, Some(&active), |r| {
                 let mut thread = r.state.snapshot.thread.clone();
                 if thread.active_turn_id.as_ref() != Some(&active) {
                     return None;
                 }
-                thread.status = ThreadRunStatus::Stopping;
+                previous = Some(std::mem::replace(
+                    &mut thread.status,
+                    ThreadRunStatus::Stopping,
+                ));
                 Some(Payload::ThreadUpdated { thread })
             });
+            let stopped = match t.provider {
+                Provider::Codex => codex::call(
+                    &p,
+                    "turn/interrupt",
+                    json!({"threadId":tid,"turnId":active}),
+                )
+                .await
+                .map(|_| ()),
+                Provider::Claude => {
+                    match claude::control(&p, json!({"subtype":"interrupt"})).await {
+                        // A CLI that no longer answers is stopped the hard way.
+                        Err(e) if e == "rpc_timeout" => {
+                            p.close().await;
+                            Ok(())
+                        }
+                        other => other.map(|_| ()),
+                    }
+                }
+                // agy has no interrupt request. Ending the process ends the turn, and
+                // the next turn resumes the conversation in a new one.
+                Provider::Antigravity => {
+                    p.close().await;
+                    Ok(())
+                }
+            };
+            if let Err(e) = stopped {
+                m.publish(&tid, Some(&active), |r| {
+                    let mut thread = r.state.snapshot.thread.clone();
+                    if thread.active_turn_id.as_ref() != Some(&active)
+                        || thread.status != ThreadRunStatus::Stopping
+                    {
+                        return None;
+                    }
+                    thread.status = previous?;
+                    Some(Payload::ThreadUpdated { thread })
+                });
+                return Err(e);
+            }
             Ok(Receipt::Done)
         })
         .await
@@ -1167,6 +1526,8 @@ impl HarnessManager {
     }
     async fn apply_settings(&self, id: &str, settings: ProviderSettings) -> Result<()> {
         let t = self.summary(id)?;
+        validate_settings(&settings)?;
+        self.authorize_settings(Some(&t.settings), &settings)?;
         match (&t.settings, &settings) {
             (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
                 claude::live_settings(self, id, old, new).await?;
@@ -1182,7 +1543,10 @@ impl HarnessManager {
             _ => return Err("settings_provider_mismatch".into()),
         }
         self.modify_summary(id, |t| {
-            t.model = settings.model().map(str::to_owned);
+            // An unset model keeps running on the one the CLI reported.
+            if let Some(model) = settings.model() {
+                t.model = Some(model.into());
+            }
             t.settings = settings;
         });
         Ok(())
@@ -1200,6 +1564,7 @@ impl HarnessManager {
         settings: ProviderSettings,
         cmd: &str,
     ) -> Result<HarnessThreadSummary> {
+        self.require_write()?;
         let m = self.clone();
         let tid = id.to_owned();
         match self
@@ -1219,7 +1584,8 @@ impl HarnessManager {
         resolution: ApprovalResolution,
         cmd: &str,
     ) -> Result<()> {
-        let args = json!(["resolve", self.remote_only, id, resolution]).to_string();
+        self.require_approvals()?;
+        let args = json!(["resolve", self.is_remote(), id, resolution]).to_string();
         let (rx, tx) = lock(&self.inner.global_commands).reserve(cmd, args)?;
         if let Some(tx) = tx {
             tx.send_replace(Some(
@@ -1236,10 +1602,11 @@ impl HarnessManager {
         self.resolve_owned_approval(id, resolution).map(|_| ())
     }
     fn resolve_owned_approval(&self, id: &str, resolution: ApprovalResolution) -> Result<String> {
+        self.require_approvals()?;
         let (thread, decision) = {
             let threads = self.threads();
             let mut pending = lock(&self.inner.approvals.pending);
-            let a = pending.get(id).ok_or(if self.remote_only {
+            let a = pending.get(id).ok_or(if self.is_remote() {
                 "thread_not_found"
             } else {
                 "approval_not_pending"
@@ -1335,10 +1702,22 @@ impl HarnessManager {
                     {
                         return None;
                     }
+                    // A requested stop ends the process for agy and for a CLI that hung.
+                    if r.state.snapshot.thread.status == ThreadRunStatus::Stopping {
+                        return Some(Payload::TurnCompleted {
+                            turn_id: turn.clone(),
+                            status: "interrupted".into(),
+                            error: None,
+                        });
+                    }
+                    let error = match p.stderr_tail() {
+                        Some(tail) => format!("transport_closed: {tail}"),
+                        None => "transport_closed".into(),
+                    };
                     Some(Payload::TurnCompleted {
                         turn_id: turn.clone(),
                         status: "failed".into(),
-                        error: Some("transport_closed".into()),
+                        error: Some(error),
                     })
                 });
             }
@@ -1399,8 +1778,9 @@ impl HarnessManager {
                         let inner=owner.upgrade();
                         let expired=inner.as_ref().is_some_and(|i|lock(&i.approvals.pending).remove(&id).is_some());
                         if expired && let Some(inner)=inner {
-                            HarnessManager::local(inner).publish_event(&thread,None,Payload::ApprovalResolved{approval_id:id,decision:"decline".into()});
-                            None
+                            HarnessManager::local(inner).publish_event(&thread,None,Payload::ApprovalResolved{approval_id:id,decision:TIMEOUT_DECISION.into()});
+                            // Nobody declined. The provider reply says so and ends the turn.
+                            Some(Ok(ApprovalResolution{decision:TIMEOUT_DECISION.into(),answers:None,updated_input:None,revision:None}))
                         } else {
                             // Another task claimed the entry first. Honor its terminal decision.
                             Some(rx.await)

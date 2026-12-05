@@ -1,5 +1,9 @@
 use super::*;
 
+/// How long a launch waits to learn whether the CLI came up. A healthy start ends
+/// the wait with its `init` frame, a failed one by exiting.
+const STARTUP_GRACE: Duration = Duration::from_secs(2);
+
 pub(super) struct AntigravityManager {
     bin: PathBuf,
 }
@@ -19,7 +23,7 @@ impl AntigravityManager {
             Some("Install Antigravity CLI (`agy`) or use Focus Antigravity App.".into());
         c
     }
-    pub(super) fn launch(
+    pub(super) async fn launch(
         &self,
         m: &HarnessManager,
         id: &str,
@@ -37,17 +41,49 @@ impl AntigravityManager {
             "--output-format",
             "stream-json",
         ]);
+        if resume.is_some_and(|id| !valid_resume_id(id)) {
+            return Err("invalid_resume_id".into());
+        }
+        validate_settings(&ProviderSettings::Antigravity(s.clone()))?;
+        // One `--flag=value` token each: a value can never be parsed as a flag of its own.
         if let Some(model) = &s.model {
-            cmd.arg("--model").arg(model);
+            cmd.arg(format!("--model={model}"));
         }
         if let Some(resume) = resume {
-            cmd.arg("--conversation").arg(resume);
+            cmd.arg(format!("--conversation={resume}"));
         }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
         let tid = id.to_owned();
-        Pipe::spawn(cmd, m, Some(id), move |m, p, v| frame(m, p, &tid, &v))?;
+        let (ready, started) = oneshot::channel();
+        let mut ready = Some(ready);
+        let pipe = Pipe::spawn(cmd, m, Some(id), move |m, p, v| {
+            if v["event"] == "init"
+                && let Some(ready) = ready.take()
+            {
+                let _ = ready.send(());
+            }
+            frame(m, p, &tid, &v)
+        })?;
+        // agy has no handshake. A process that exits at once (not logged in, unknown
+        // flag) would otherwise look like a healthy thread until its first turn.
+        let mut stopped = pipe.stop.subscribe();
+        let came_up = timeout(STARTUP_GRACE, async {
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stop| *stop) => false,
+                init = started => init.is_ok(),
+            }
+        })
+        .await;
+        if came_up == Ok(false) {
+            pipe.close().await;
+            return Err(match pipe.stderr_tail() {
+                Some(tail) => format!("agy exited during startup: {tail}"),
+                None => "agy exited during startup".into(),
+            });
+        }
         Ok(())
     }
 }
