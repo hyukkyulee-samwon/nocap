@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
 import type {
   ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary,
-  ProviderCapabilities, ThreadSnapshot, WsClientMsg, WsServerMsg,
+  ProviderCapabilities, ThreadRunStatus, ThreadSnapshot, WsClientMsg, WsServerMsg,
 } from '../../types';
 
 function upsert(items: ChatItem[], item: ChatItem) {
@@ -13,7 +13,7 @@ function upsert(items: ChatItem[], item: ChatItem) {
   return next;
 }
 
-type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
+export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
 
 // Called only for the next contiguous event, following OrderedThreadState in Rust.
 export function applyHarnessEvent(previous: StudioSnapshot, event: HarnessEvent): StudioSnapshot {
@@ -307,20 +307,50 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   };
 }
 
-export function useHarnessStream(threadId: string | null, onMissing: (id: string) => void) {
+type ThreadSession = ReturnType<typeof openThread>;
+
+const noIds: string[] = [];
+const without = <T,>(record: Record<string, T>, ids: string[]) => {
+  if (!ids.some(id => id in record)) return record;
+  const next = { ...record };
+  for (const id of ids) delete next[id];
+  return next;
+};
+/** The key a live thread goes by in the sidebar and in `unreadDoneIds`. */
+const liveKey = (threadId: string) => 'live:' + threadId;
+const isTurning = (status: ThreadRunStatus | undefined) =>
+  status === 'running' || status === 'stopping' || status === 'needs_approval';
+
+/**
+ * One socket, any number of open threads. `threadId` is the primary pane's
+ * thread; `extraThreadIds` are the other panes'. Each streams live at once,
+ * and moving a thread between the two never drops its subscription.
+ *
+ * The second argument may also be the `onMissing` callback, as it was before
+ * split panes existed.
+ */
+export function useHarnessStream(
+  threadId: string | null,
+  extraThreadIds?: string[] | ((id: string) => void),
+  onMissing?: (id: string) => void,
+) {
+  const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds;
+  const missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]);
   const [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]);
   const [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
-  const [snapshot, setSnapshot] = useState<StudioSnapshot | null>(null);
-  const [synchronized, setSynchronized] = useState(false);
+  const [snapshotsById, setSnapshots] = useState<Record<string, StudioSnapshot>>({});
+  const [syncedById, setSynced] = useState<Record<string, boolean>>({});
+  const [errorsById, setErrors] = useState<Record<string, string>>({});
   const [connected, setConnected] = useState(false);
-  const [error, setError] = useState('');
+  const [connectionError, setConnectionError] = useState('');
+  const [unreadDoneIds, setUnreadDone] = useState<Set<string>>(() => new Set());
   const refreshRef = useRef<() => Promise<void>>(async () => {});
   const refresh = useCallback(() => refreshRef.current(), []);
   const linkRef = useRef<Link>(offline);
-  const sessionRef = useRef<ReturnType<typeof openThread> | null>(null);
-  const missingRef = useRef(onMissing);
-  useLayoutEffect(() => { missingRef.current = onMissing; }, [onMissing]);
+  const sessionsRef = useRef(new Map<string, ThreadSession>());
+  const missingRef = useRef(missingHandler);
+  useLayoutEffect(() => { missingRef.current = missingHandler; }, [missingHandler]);
   // Bumped whenever something newer than an in-flight index request is learned.
   const listVersion = useRef(0);
   const noteThread = useCallback((thread: HarnessThreadSummary) => {
@@ -337,6 +367,12 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
     noteThread(thread);
   }, [noteThread]);
 
+  // Every thread on screen, the primary first. The joined key changes only
+  // when the set does, so a re-render with a fresh array is not a resubscribe.
+  const openKey = Array.from(new Set(threadId ? [threadId, ...extras] : extras)).join('\n');
+  const openIds = useMemo(() => openKey ? openKey.split('\n') : noIds, [openKey]);
+  const openRef = useRef<ReadonlySet<string>>(new Set());
+
   // The connection: one socket for as long as the view is mounted. It keeps
   // `connected`, capabilities, the cook order and the thread index current.
   useEffect(() => {
@@ -349,19 +385,20 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
     let lastReceived = Date.now();
     let reconnectTimer: number | undefined;
     let probeTimer: number | undefined;
+    const sessions = sessionsRef.current;
 
     function send(message: WsClientMsg) {
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
     }
     async function loadIndex() {
       const version = ++listVersion.current;
-      const session = sessionRef.current;
+      const asked = Array.from(sessions.values());
       try {
         const list = await api.getHarnessThreads();
         if (disposed || version !== listVersion.current) return;
         setThreads(list);
         // An answer that predates a chat switch says nothing about the new thread.
-        if (session && session === sessionRef.current) session.index(list);
+        for (const session of asked) if (sessions.get(session.threadId) === session) session.index(list);
       } catch { /* The next poll or hello supplies the index. */ }
     }
     async function loadCapabilities() {
@@ -370,13 +407,13 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
         const caps = await api.getHarnessCapabilities();
         if (!disposed && version === capsVersion) setCapabilities(caps);
       } catch (e) {
-        if (!disposed && version === capsVersion) setError(String(e));
+        if (!disposed && version === capsVersion) setConnectionError(String(e));
       }
     }
     function down() {
       greeted = false;
-      sessionRef.current?.disconnected();
-      setSynchronized(false);
+      for (const session of sessions.values()) session.disconnected();
+      setSynced({});
       setConnected(false);
     }
     function connect() {
@@ -391,7 +428,7 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
         try { msg = JSON.parse(data); } catch { ws.close(); return; }
         switch (msg.op) {
           case 'hello': {
-            if (msg.v !== 1) { setError('Unsupported chat protocol v' + msg.v); ws.close(); return; }
+            if (msg.v !== 1) { setConnectionError('Unsupported chat protocol v' + msg.v); ws.close(); return; }
             const serverChanged = serverEpoch !== undefined && serverEpoch !== msg.epoch;
             serverEpoch = msg.epoch;
             retry = 0;
@@ -402,23 +439,21 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
             setCookOrder(msg.cook_order);
             setThreads(msg.threads);
             setConnected(true);
-            setError('');
-            sessionRef.current?.hello(msg.threads, serverChanged);
+            setConnectionError('');
+            for (const session of Array.from(sessions.values())) session.hello(msg.threads, serverChanged);
             break;
           }
-          case 'snapshot': sessionRef.current?.install(msg.snapshot); break;
+          case 'snapshot': sessions.get(msg.snapshot.thread.thread_id)?.install(msg.snapshot); break;
           case 'event': {
-            const session = sessionRef.current;
-            if (session?.threadId === msg.event.thread_id) session.receive(msg.event);
+            const session = sessions.get(msg.event.thread_id);
+            if (session) session.receive(msg.event);
             else if (msg.event.payload.kind === 'thread_updated') noteThread({ ...msg.event.payload.thread, last_seq: msg.event.seq });
             break;
           }
-          case 'history_expired':
-            if (sessionRef.current?.threadId === msg.thread_id) sessionRef.current.expired(msg.epoch);
-            break;
+          case 'history_expired': sessions.get(msg.thread_id)?.expired(msg.epoch); break;
           case 'cook_order_updated': setCookOrder(msg.cook_order); break;
-          case 'command_ack': if (!msg.ok) setError(msg.error ?? msg.command_id); break;
-          case 'error': setError(msg.message); break;
+          case 'command_ack': if (!msg.ok) setConnectionError(msg.error ?? msg.command_id); break;
+          case 'error': setConnectionError(msg.message); break;
           case 'pong': break;
         }
       };
@@ -458,7 +493,9 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
     }
 
     linkRef.current = { send, ready: () => greeted && socket?.readyState === WebSocket.OPEN, close: () => socket?.close() };
-    refreshRef.current = async () => { await Promise.all([loadIndex(), sessionRef.current?.sync(), loadCapabilities()]); };
+    refreshRef.current = async () => {
+      await Promise.all([loadIndex(), loadCapabilities(), ...Array.from(sessions.values(), session => session.sync())]);
+    };
     const reconnectHook = () => reconnectNow();
     window.__nocapReconnect = reconnectHook;
     void loadIndex();
@@ -482,33 +519,111 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
     };
   }, [noteThread]);
 
-  // The open thread: a subscription on the socket that is already there.
+  // The open threads: subscriptions on the socket that is already there. Only
+  // the difference is applied, so a thread that stays on screen (or moves from
+  // one pane to the other) keeps streaming while its neighbour is swapped out.
   useEffect(() => {
-    setSnapshot(null);
-    setSynchronized(false);
-    setError('');
-    if (!threadId) return;
-    const session = openThread(threadId, linkRef, {
-      snapshot: setSnapshot,
-      synchronized: setSynchronized,
-      error: setError,
-      remember: noteThread,
-      missing: id => missingRef.current(id),
-    });
-    sessionRef.current = session;
-    // Before the first hello there is nothing to ask yet; the hello starts the sync.
-    if (linkRef.current.ready()) void session.sync();
-    return () => {
+    const sessions = sessionsRef.current;
+    const wanted = new Set(openIds);
+    openRef.current = wanted;
+    const closed: string[] = [];
+    for (const [id, session] of sessions) {
+      if (wanted.has(id)) continue;
       session.dispose();
-      if (sessionRef.current === session) sessionRef.current = null;
-      linkRef.current.send({ op: 'unsubscribe', thread_ids: [threadId] });
-    };
-  }, [threadId, noteThread]);
+      sessions.delete(id);
+      closed.push(id);
+    }
+    if (closed.length) {
+      linkRef.current.send({ op: 'unsubscribe', thread_ids: closed });
+      setSnapshots(prev => without(prev, closed));
+      setSynced(prev => without(prev, closed));
+      setErrors(prev => without(prev, closed));
+    }
+    const opened: string[] = [];
+    for (const id of openIds) {
+      if (sessions.has(id)) continue;
+      opened.push(id);
+      const session = openThread(id, linkRef, {
+        snapshot: value => setSnapshots(prev => value ? { ...prev, [id]: value } : without(prev, [id])),
+        synchronized: value => setSynced(prev => !!prev[id] === value ? prev : { ...prev, [id]: value }),
+        error: value => {
+          setErrors(prev => (prev[id] ?? '') === value ? prev : { ...prev, [id]: value });
+          if (!value) setConnectionError('');
+        },
+        remember: noteThread,
+        missing: missing => missingRef.current?.(missing),
+      });
+      sessions.set(id, session);
+      // Before the first hello there is nothing to ask yet; the hello starts the sync.
+      if (linkRef.current.ready()) void session.sync();
+    }
+    // A chat on screen has been read.
+    if (opened.length) setUnreadDone(prev => {
+      const keys = opened.map(liveKey).filter(key => prev.has(key));
+      if (!keys.length) return prev;
+      const next = new Set(prev);
+      for (const key of keys) next.delete(key);
+      return next;
+    });
+  }, [openIds, noteThread]);
 
-  const own = snapshot?.thread.thread_id === threadId ? snapshot : null;
+  // Leaving the view closes every thread. Runs before a remount reopens them.
+  useEffect(() => {
+    const sessions = sessionsRef.current;
+    return () => {
+      const ids = Array.from(sessions.keys());
+      for (const session of sessions.values()) session.dispose();
+      sessions.clear();
+      if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids });
+    };
+  }, []);
+
+  // A stale error belongs to the conversation it was raised in.
+  useEffect(() => { setConnectionError(''); }, [threadId]);
+
+  // A turn that ends while its chat is in neither pane leaves the chat unread.
+  const lastStatus = useRef(new Map<string, ThreadRunStatus>());
+  useEffect(() => {
+    const before = lastStatus.current;
+    const now = new Map<string, ThreadRunStatus>();
+    const finished: string[] = [];
+    for (const thread of threads) {
+      now.set(thread.thread_id, thread.status);
+      if (thread.status === 'idle' && isTurning(before.get(thread.thread_id)) && !openRef.current.has(thread.thread_id))
+        finished.push(liveKey(thread.thread_id));
+    }
+    lastStatus.current = now;
+    setUnreadDone(prev => {
+      // A thread that is gone, or working again, is no longer "just done".
+      const stale = Array.from(prev).filter(key => now.get(key.slice(5)) !== 'idle');
+      if (!finished.length && !stale.length) return prev;
+      const next = new Set(prev);
+      for (const key of stale) next.delete(key);
+      for (const key of finished) next.add(key);
+      return next;
+    });
+  }, [threads]);
+
+  /** Clears a chat's unread mark. Takes its `live:` key; a bare thread id works too. */
+  const markRead = useCallback((key: string) => {
+    const wanted = key.startsWith('live:') ? key : liveKey(key);
+    setUnreadDone(prev => {
+      if (!prev.has(wanted)) return prev;
+      const next = new Set(prev);
+      next.delete(wanted);
+      return next;
+    });
+  }, []);
+
+  const own = threadId ? snapshotsById[threadId] ?? null : null;
   return {
-    capabilities, threads, cookOrder, connected, error, refresh, remember,
-    synchronized: synchronized && !!own,
+    capabilities, threads, cookOrder, connected, refresh, remember,
+    /** The primary thread's view, as before split panes. */
+    error: connectionError || (threadId ? errorsById[threadId] ?? '' : ''),
+    synchronized: !!own && !!threadId && !!syncedById[threadId],
     snapshot: own,
+    /** Every open thread's view, by thread id. */
+    snapshotsById, synchronizedById: syncedById, errorsById, connectionError,
+    unreadDoneIds, markRead,
   };
 }
