@@ -15,8 +15,15 @@ sealed interface WsClientMsg {
         val provider: Provider,
         val cwd: String? = null,
         @SerialName("resume_id") val resumeId: String? = null,
+        @SerialName("continue_from") val continueFrom: ContinueFrom? = null,
         val settings: ProviderSettings? = null,
         @SerialName("initial_prompt") val initialPrompt: String? = null,
+    ) : WsClientMsg
+
+    @Serializable @SerialName("close_thread")
+    data class CloseThread(
+        @SerialName("command_id") val commandId: String,
+        @SerialName("thread_id") val threadId: String,
     ) : WsClientMsg
 
     @Serializable @SerialName("send_turn")

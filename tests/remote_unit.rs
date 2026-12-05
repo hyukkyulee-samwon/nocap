@@ -130,9 +130,13 @@ impl RemoteBridge for Spy {
                 provider: Provider::Claude,
                 title: "Fix the flaky test".into(),
                 cwd: Some("/work/app".into()),
+                project: Some("app".into()),
                 model: Some("opus".into()),
                 updated_at: Some("2026-12-05T00:00:00+00:00".into()),
                 resume_id: "session-1".into(),
+                cli_resumable: true,
+                message_count: 4,
+                preview: None,
             }]
         })
     }
@@ -954,8 +958,9 @@ async fn bootstrap_and_sessions_list_recent_desktop_sessions_for_any_paired_devi
     let headers = [("Authorization", bearer.as_str())];
     let expected = json!([{
         "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
-        "cwd": "/work/app", "model": "opus",
-        "updated_at": "2026-12-05T00:00:00+00:00", "resume_id": "session-1"
+        "cwd": "/work/app", "project": "app", "model": "opus",
+        "updated_at": "2026-12-05T00:00:00+00:00", "resume_id": "session-1",
+        "cli_resumable": true, "message_count": 4
     }]);
     let bootstrap = app
         .request("GET", "/api/remote/bootstrap", &headers, "")

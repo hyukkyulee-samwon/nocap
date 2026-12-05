@@ -514,7 +514,12 @@ pub struct RemoteStatus {
     pub last_error: Option<String>,
 }
 
-/// A native desktop session a paired device may resume with `CreateThread.resume_id`.
+fn default_true() -> bool {
+    true
+}
+
+/// A native desktop session a paired device may resume with `CreateThread.resume_id`
+/// or continue in a fresh CLI chat via `CreateThread.continue_from`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteRecentSession {
     pub id: String,
@@ -523,10 +528,50 @@ pub struct RemoteRecentSession {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
     pub resume_id: String,
+    #[serde(default = "default_true")]
+    pub cli_resumable: bool,
+    #[serde(default)]
+    pub message_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// A Mac workspace folder offered in the mobile new-chat picker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentWorkspace {
+    pub path: String,
+    #[serde(default)]
+    pub project: String,
+    pub provider: HarnessProvider,
+}
+
+/// Reference to a desktop session whose recent turns should seed a fresh CLI thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinueFrom {
+    pub provider: HarnessProvider,
+    pub session_id: String,
+}
+
+/// Read-only transcript preview returned by `GET /api/remote/sessions/{provider}/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteSessionTranscript {
+    pub id: String,
+    pub provider: HarnessProvider,
+    pub title: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default = "default_true")]
+    pub cli_resumable: bool,
+    #[serde(default)]
+    pub items: Vec<ChatItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -564,9 +609,15 @@ pub enum WsClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        continue_from: Option<ContinueFrom>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         settings: Option<ProviderSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_prompt: Option<String>,
+    },
+    CloseThread {
+        command_id: String,
+        thread_id: String,
     },
     SendTurn {
         command_id: String,
@@ -1083,9 +1134,13 @@ mod tests {
             provider: Provider::Codex,
             title: "Fix".into(),
             cwd: Some("/work".into()),
+            project: Some("work".into()),
             model: Some("m".into()),
             updated_at: Some("2026-12-05T00:00:00Z".into()),
             resume_id: "abc-1".into(),
+            cli_resumable: true,
+            message_count: 12,
+            preview: Some("Last reply".into()),
         };
         let wire = serde_json::to_value(&full).unwrap();
         assert_eq!(wire["provider"], "codex");
