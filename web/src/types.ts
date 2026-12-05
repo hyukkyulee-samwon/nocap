@@ -743,6 +743,9 @@ export interface RemoteStatus {
   tailscale_ip?: string;
   tailscale_dns?: string;
   suggested_endpoint?: string;
+  tunnel_mode?: 'none' | 'cloudflare' | 'tailscale_serve';
+  tunnel_url?: string;
+  cloudflared_installed?: boolean;
   devices: RemoteDeviceInfo[];
   last_error?: string;
 }

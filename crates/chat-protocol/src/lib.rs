@@ -497,6 +497,12 @@ pub struct RemoteStatus {
     pub tailscale_dns: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_url: Option<String>,
+    #[serde(default)]
+    pub cloudflared_installed: bool,
     #[serde(default)]
     pub devices: Vec<RemoteDeviceInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -917,6 +923,17 @@ impl OrderedThreadState {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn legacy_remote_status_has_no_managed_tunnel() {
+        let status: RemoteStatus = serde_json::from_value(serde_json::json!({
+            "enabled": true, "listening": true, "port": 4748, "bind_address": "127.0.0.1"
+        }))
+        .unwrap();
+        assert_eq!(status.tunnel_mode, None);
+        assert_eq!(status.tunnel_url, None);
+        assert!(!status.cloudflared_installed);
+    }
 
     fn empty_snapshot(thread_id: &str, epoch: &str) -> ThreadSnapshot {
         ThreadSnapshot {
