@@ -902,6 +902,7 @@ mod tests {
             pending_approval_count: 0,
             epoch: m.inner.epoch.clone(),
             last_seq: 0,
+            last_completed_seq: None,
             updated_at: now(),
             model: None,
             last_error: None,

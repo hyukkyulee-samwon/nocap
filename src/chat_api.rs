@@ -621,6 +621,8 @@ pub async fn get_harness_git_status(Query(q): Query<GitStatusQuery>) -> Json<Git
         branch: None,
         is_worktree: false,
         dirty_files: 0,
+        dirty_files_known: None,
+        has_commits: None,
         worktrees: Vec::new(),
     };
     if q.cwd.trim().is_empty() {

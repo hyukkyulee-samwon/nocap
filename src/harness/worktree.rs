@@ -128,6 +128,7 @@ fn list(root: &Path) -> Vec<GitWorktreeInfo> {
             let path = canonical(Path::new(path));
             worktrees.push(GitWorktreeInfo {
                 is_nocap_managed: path.parent() == Some(managed.as_path()),
+                worktree_root: Some(text(&path)),
                 path: text(&path),
                 branch: None,
             });
@@ -145,6 +146,8 @@ fn not_a_repo() -> GitStatusInfo {
         branch: None,
         is_worktree: false,
         dirty_files: 0,
+        dirty_files_known: None,
+        has_commits: None,
         worktrees: Vec::new(),
     }
 }
@@ -169,6 +172,8 @@ pub fn git_status(cwd: &str) -> GitStatusInfo {
         branch,
         is_worktree: repo.is_worktree,
         dirty_files: u32::try_from(dirty_files).unwrap_or(u32::MAX),
+        dirty_files_known: Some(true),
+        has_commits: Some(true),
     }
 }
 
@@ -256,6 +261,7 @@ pub fn create_worktree(cwd: &str, hint: Option<&str>) -> Result<GitWorktreeInfo>
                 .unwrap_or_else(|| path.clone());
             return Ok(GitWorktreeInfo {
                 path: text(&canonical(&final_path)),
+                worktree_root: Some(text(&canonical(&path))),
                 branch: Some(branch),
                 is_nocap_managed: true,
             });
