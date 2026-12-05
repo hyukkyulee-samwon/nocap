@@ -2498,3 +2498,109 @@ async fn a_device_closes_a_shared_thread_over_the_socket_only_with_write() {
     server.abort();
     m.shutdown().await;
 }
+
+/// A repository with one commit, in a folder of the fixture's own.
+fn git_repo(f: &Fixture) -> PathBuf {
+    let repo = f.0.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let run = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "--no-verify", "-m", "init"]);
+    repo.canonicalize().unwrap()
+}
+
+#[test]
+fn worktree_status_create_remove_and_safety_guard() {
+    use harness::worktree::{create_worktree, git_status, remove_worktree};
+    let f = Fixture::new();
+    let plain = git_status(f.0.to_str().unwrap());
+    assert!(!plain.is_git_repo && plain.repo_root.is_none() && plain.worktrees.is_empty());
+    assert_eq!(create_worktree(f.0.to_str().unwrap(), None).unwrap_err(), "not_a_git_repo");
+
+    let repo = git_repo(&f);
+    let wt = create_worktree(repo.to_str().unwrap(), Some("Refactor: the Inbox!")).unwrap();
+    let path = PathBuf::from(&wt.path);
+    assert_eq!(path.parent().unwrap(), repo.join(".nocap-worktrees"));
+    let slug = path.file_name().unwrap().to_str().unwrap();
+    assert!(slug.starts_with("refactor-the-inbox-") && slug.len() <= 32, "{slug}");
+    assert_eq!(wt.branch, Some(format!("nocap/{slug}")));
+    assert!(wt.is_nocap_managed && path.join("README.md").is_file());
+    let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|line| line == ".nocap-worktrees/"));
+    let status = git_status(repo.to_str().unwrap());
+    assert!(status.is_git_repo && !status.is_worktree);
+    // The main repository stays spotless.
+    assert_eq!(status.dirty_files, 0);
+    assert_eq!(status.repo_root.as_deref(), repo.to_str());
+    assert_eq!(status.worktrees.len(), 2);
+    assert_eq!(status.worktrees[1], wt);
+    assert!(git_status(&wt.path).is_worktree);
+
+    // Neither the repository, nor its parent, nor a path that climbs out is ever removed.
+    let climb = format!("{}/..", wt.path);
+    for refused in [repo.to_str().unwrap(), f.0.to_str().unwrap(), "/", "~", climb.as_str()] {
+        assert_eq!(remove_worktree(refused).unwrap_err(), "not_a_nocap_worktree", "{refused}");
+    }
+    assert!(repo.join("README.md").is_file() && path.is_dir());
+    remove_worktree(&wt.path).unwrap();
+    assert!(!path.exists());
+    let status = git_status(repo.to_str().unwrap());
+    assert_eq!((status.worktrees.len(), status.dirty_files), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_can_start_in_a_worktree_of_its_own() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let repo = git_repo(&f);
+    let cwd = || Some(repo.display().to_string());
+    let isolated = |cwd: Option<String>, command: &'static str| {
+        m.create_thread_with_worktree(Provider::Codex, cwd, None, None, None, None, true, command)
+    };
+    // Outside a repository there is nothing to branch from, and no thread appears.
+    assert_eq!(isolated(f.cwd(), "plain").await.unwrap_err(), "not_a_git_repo");
+    assert_eq!(isolated(None, "nowhere").await.unwrap_err(), "not_a_git_repo");
+    assert!(m.list_threads().is_empty());
+
+    // A retried command gets the same thread, not a second worktree.
+    let (a, b) = tokio::join!(isolated(cwd(), "isolated"), isolated(cwd(), "isolated"));
+    let t = a.unwrap();
+    assert_eq!(b.unwrap(), t);
+    let ran_in = PathBuf::from(t.cwd.clone().unwrap());
+    assert_eq!(ran_in.parent().unwrap(), repo.join(".nocap-worktrees"));
+    assert!(ran_in.join("README.md").is_file());
+    let status = harness::worktree::git_status(repo.to_str().unwrap());
+    assert_eq!((status.worktrees.len(), status.dirty_files), (2, 0));
+    assert!(status.worktrees[1].is_nocap_managed);
+    assert!(status.worktrees[1].branch.as_deref().unwrap().starts_with("nocap/"));
+    let started = log(&f, "codex");
+    let start = started.iter().find(|r| r["method"] == "thread/start").unwrap();
+    assert_eq!(start["params"]["cwd"], json!(t.cwd));
+
+    // A chat that fails to start leaves no worktree behind.
+    let broken = HarnessManager::with_binaries(
+        f.0.join("missing"),
+        f.0.join("missing"),
+        f.0.join("missing"),
+    );
+    broken
+        .create_thread_with_worktree(Provider::Codex, cwd(), None, None, None, None, true, "broken")
+        .await
+        .unwrap_err();
+    assert_eq!(harness::worktree::git_status(repo.to_str().unwrap()).worktrees.len(), 2);
+    broken.shutdown().await;
+    m.shutdown().await;
+}

@@ -5,7 +5,7 @@ use crate::{
 use axum::{
     Json,
     extract::{
-        Path, State,
+        Path, Query, State,
         ws::{WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -13,7 +13,7 @@ use axum::{
 };
 use chat_protocol::{
     ApprovalResolution, ChatItem, ChatItemKind, ChatRole, ContinueFrom, CookOrderProjection,
-    HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, RecentWorkspace,
+    GitStatusInfo, GitWorktreeInfo, HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, RecentWorkspace,
     RemoteRecentSession, RemoteSessionTranscript, RemoteStatus, ThreadSnapshot,
 };
 use serde::Deserialize;
@@ -553,6 +553,9 @@ pub struct CreateThreadReq {
     pub initial_prompt: Option<String>,
     #[serde(default)]
     pub command_id: Option<String>,
+    /// Run the chat in a fresh Git worktree of the repository `cwd` is in.
+    #[serde(default)]
+    pub create_worktree: bool,
 }
 
 pub async fn post_harness_thread(
@@ -565,13 +568,14 @@ pub async fn post_harness_thread(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     match state
         .harness
-        .create_thread_ext(
+        .create_thread_with_worktree(
             req.provider,
             req.cwd,
             req.resume_id,
             req.continue_from,
             req.settings,
             req.initial_prompt,
+            req.create_worktree,
             &cmd_id,
         )
         .await
@@ -582,6 +586,76 @@ pub async fn post_harness_thread(
             Json(serde_json::json!({ "error": err })),
         )
             .into_response(),
+    }
+}
+
+fn git_error(err: String) -> axum::response::Response {
+    let status = match err.as_str() {
+        "worktree_not_found" => StatusCode::NOT_FOUND,
+        "worktree_create_failed" | "worktree_remove_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(serde_json::json!({ "error": err }))).into_response()
+}
+
+/// `git` blocks, so it runs off the async workers.
+async fn git_task<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .unwrap_or_else(|_| Err("git_unavailable".into()))
+}
+
+#[derive(Deserialize)]
+pub struct GitStatusQuery {
+    #[serde(default)]
+    pub cwd: String,
+}
+
+/// What Git knows about a folder. One outside any repository is an answer, not an error.
+pub async fn get_harness_git_status(Query(q): Query<GitStatusQuery>) -> Json<GitStatusInfo> {
+    let fallback = GitStatusInfo {
+        is_git_repo: false,
+        repo_root: None,
+        branch: None,
+        is_worktree: false,
+        dirty_files: 0,
+        worktrees: Vec::new(),
+    };
+    if q.cwd.trim().is_empty() {
+        return Json(fallback);
+    }
+    let status = git_task(move || Ok(harness::worktree::git_status(&q.cwd))).await;
+    Json(status.unwrap_or(fallback))
+}
+
+#[derive(Deserialize)]
+pub struct CreateWorktreeReq {
+    pub cwd: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn post_harness_worktree(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
+    let made =
+        git_task(move || harness::worktree::create_worktree(&req.cwd, req.name.as_deref())).await;
+    match made {
+        Ok(worktree) => Json::<GitWorktreeInfo>(worktree).into_response(),
+        Err(err) => git_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RemoveWorktreeReq {
+    pub path: String,
+}
+
+/// Only a worktree inside a repository's `.nocap-worktrees/` is ever removed.
+pub async fn delete_harness_worktree(Json(req): Json<RemoveWorktreeReq>) -> impl IntoResponse {
+    match git_task(move || harness::worktree::remove_worktree(&req.path)).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => git_error(err),
     }
 }
 
