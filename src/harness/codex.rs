@@ -116,7 +116,10 @@ impl CodexSupervisor {
     }
     pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities {
         let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
-        cap.slash_commands = commands::command_names(Provider::Codex, m.inner.workspace_home.clone(), Vec::new()).await;
+        let home = m.inner.workspace_home.clone();
+        cap.slash_commands = commands::command_names(Provider::Codex, home, Vec::new()).await;
+        cap.slash_command_entries = command_entries(Provider::Codex, Vec::new()).await;
+        offer_side(&mut cap);
         match self.models(m).await {
             Err(e) => unavailable(cap, e),
             Ok(models) => {
@@ -130,6 +133,37 @@ impl CodexSupervisor {
                 cap
             }
         }
+    }
+}
+/// The commands `HarnessManager::run_thread_command` runs as app-server requests.
+pub(super) const THREAD_COMMANDS: [&str; 6] = ["compact", "review", "fork", "side", "mcp", "skills"];
+const SIDE: &str = "side";
+
+/// Codex has no `/btw`. It answers beside a conversation in an ephemeral fork of it,
+/// so it offers `/side` where the other CLIs offer `/btw`.
+fn offer_side(cap: &mut ProviderCapabilities) {
+    cap.slash_commands.retain(|name| name != "btw");
+    if !cap.slash_commands.iter().any(|name| name == SIDE) {
+        cap.slash_commands.insert(0, SIDE.into());
+    }
+    let entries = &mut cap.slash_command_entries;
+    entries.retain(|entry| entry.name != "btw");
+    if !entries.iter().any(|entry| entry.name == SIDE) {
+        // Built-ins come first and in name order.
+        let at = entries
+            .iter()
+            .position(|entry| entry.source != "builtin" || entry.name.as_str() > SIDE)
+            .unwrap_or(entries.len());
+        let side = SlashCommandInfo {
+            name: SIDE.into(),
+            description: "Ask a side question in a temporary copy of this thread".into(),
+            source: "builtin".into(),
+            trigger: "/".into(),
+            argument_hint: None,
+            aliases: Vec::new(),
+            execution: None,
+        };
+        entries.insert(at, side);
     }
 }
 pub(super) async fn call(p: &Pipe, method: &str, params: Value) -> Result<Value> {
@@ -310,18 +344,198 @@ fn hydrate(m: &HarnessManager, id: &str, meta: &Value) {
         Some(Payload::ThreadUpdated { thread })
     });
 }
+/// `skills/list` takes the folders to look in. Without one it lists the user's own.
+pub(super) fn skills_params(cwd: Option<&str>) -> Value {
+    match cwd {
+        Some(cwd) => json!({"cwds":[cwd]}),
+        None => json!({}),
+    }
+}
+/// Every skill of a `skills/list` reply, which groups them by folder.
+fn listed_skills(reply: &Value) -> impl Iterator<Item = &Value> {
+    array(&reply["data"])
+        .flat_map(|folder| array(&folder["skills"]))
+        .chain(array(&reply["skills"]))
+}
+/// Whether `text` names `$name` as a word of its own: not `$name-other`, not `a$name`.
+/// A name ends where its ASCII letters do, so a Korean particle may follow it directly.
+fn names_skill(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mention = format!("${name}");
+    text.match_indices(&mention).any(|(at, _)| {
+        let mut after = text[at + mention.len()..].chars();
+        let continues = match after.next() {
+            Some(':') => after.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+            Some(c) => word(c),
+            None => false,
+        };
+        !continues && !text[..at].ends_with(word)
+    })
+}
+/// The enabled skills of a `skills/list` reply that `prompt` names, as name and path.
+fn named_skills(prompt: &str, reply: &Value) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    for skill in listed_skills(reply) {
+        let (Some(name), Some(path)) = (string(skill, "name"), string(skill, "path")) else {
+            continue;
+        };
+        if skill["enabled"] != false
+            && !name.is_empty()
+            && !named.iter().any(|(known, _)| *known == name)
+            && names_skill(prompt, &name)
+        {
+            named.push((name, path));
+        }
+    }
+    named
+}
+/// The installed skills a prompt names as `$skill`, each with its `SKILL.md`.
+pub(super) async fn mentioned_skills(
+    p: &Pipe,
+    cwd: Option<&str>,
+    prompt: &str,
+) -> Vec<(String, String)> {
+    let asks = prompt
+        .split('$')
+        .skip(1)
+        .any(|rest| rest.starts_with(char::is_alphanumeric));
+    if !asks {
+        return Vec::new();
+    }
+    // Without the list the prompt still goes out exactly as the user wrote it.
+    match call(p, "skills/list", skills_params(cwd)).await {
+        Ok(reply) => named_skills(prompt, &reply),
+        Err(_) => Vec::new(),
+    }
+}
+/// What a turn sends: the attached images, the prompt, then the skills it names.
+pub(super) fn input(prompt: &str, images: &[Image], skills: &[(String, String)]) -> Value {
+    let mut input: Vec<Value> = images
+        .iter()
+        .map(|image| json!({"type":"localImage","path":image.path}))
+        .collect();
+    input.push(json!({"type":"text","text":prompt}));
+    for (name, path) in skills {
+        input.push(json!({"type":"skill","name":name,"path":path}));
+    }
+    Value::Array(input)
+}
+/// What `/review` looks at, and how to say so: nothing means the uncommitted changes,
+/// `base:<branch>` a branch, `commit:<sha>` a commit, anything else is instructions.
+pub(super) fn review_target(argument: Option<&str>) -> (Value, String) {
+    let argument = argument.map(str::trim).filter(|a| !a.is_empty());
+    let named = |prefix: &str| {
+        argument
+            .and_then(|a| a.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty())
+    };
+    if let Some(branch) = named("base:") {
+        let about = format!("changes against {branch}");
+        (json!({"type":"baseBranch","branch":branch}), about)
+    } else if let Some(sha) = named("commit:") {
+        (json!({"type":"commit","sha":sha}), format!("commit {sha}"))
+    } else if let Some(instructions) = argument {
+        let about = "the given instructions".into();
+        (json!({"type":"custom","instructions":instructions}), about)
+    } else {
+        (json!({"type":"uncommittedChanges"}), "uncommitted changes".into())
+    }
+}
+/// A fork runs where and how its parent does.
+pub(super) fn fork_params(
+    id: &str,
+    ephemeral: bool,
+    cwd: Option<&str>,
+    s: &CodexSettings,
+) -> Result<Value> {
+    sandbox(s)?;
+    let mut v = json!({"threadId":id,"ephemeral":ephemeral});
+    for (key, value) in [
+        ("cwd", cwd),
+        ("model", s.model.as_deref()),
+        ("approvalPolicy", s.approval_policy.as_deref()),
+        ("sandbox", s.sandbox_mode.as_deref()),
+        ("serviceTier", s.service_tier.as_deref()),
+    ] {
+        if let Some(value) = value {
+            v[key] = json!(value);
+        }
+    }
+    Ok(v)
+}
+/// How many entries a list or a map holds, when it is either.
+fn count(v: &Value) -> Option<usize> {
+    v.as_array()
+        .map(Vec::len)
+        .or_else(|| v.as_object().map(serde_json::Map::len))
+}
+/// A `mcpServerStatus/list` reply as lines a person reads.
+pub(super) fn mcp_summary(reply: &Value) -> String {
+    let servers = field(reply, &["data", "servers"]).unwrap_or(reply);
+    let lines: Vec<String> = array(servers)
+        .filter_map(|server| {
+            let mut line = format!("• {}", string(server, "name")?);
+            let mut details = Vec::new();
+            if let Some(tools) = count(&server["tools"]) {
+                details.push(format!("{tools} tool{}", if tools == 1 { "" } else { "s" }));
+            }
+            let auth = field(server, &["authStatus", "auth_status"]);
+            if let Some(auth) = auth.and_then(|a| a.as_str().or_else(|| a["status"].as_str())) {
+                details.push(format!("auth: {auth}"));
+            }
+            if !details.is_empty() {
+                line.push_str(&format!(" — {}", details.join(" · ")));
+            }
+            Some(line)
+        })
+        .collect();
+    if lines.is_empty() {
+        return "No MCP servers are configured.".into();
+    }
+    format!("MCP servers ({})\n{}", lines.len(), lines.join("\n"))
+}
+/// A `skills/list` reply as lines a person reads.
+pub(super) fn skills_summary(reply: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for skill in listed_skills(reply) {
+        // One skill can be listed for more than one folder.
+        let Some(name) = string(skill, "name").filter(|name| seen.insert(name.clone())) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let mut line = format!("• ${name}");
+        let about = field(skill, &["shortDescription", "short_description", "description"])
+            .and_then(Value::as_str)
+            .and_then(|about| about.lines().map(str::trim).find(|l| !l.is_empty()));
+        if let Some(about) = about {
+            line.push_str(&format!(" — {}", about.chars().take(140).collect::<String>()));
+        }
+        if skill["enabled"] == false {
+            line.push_str(" (disabled)");
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return "No skills are installed.".into();
+    }
+    format!("Skills ({})\n{}", lines.len(), lines.join("\n"))
+}
 pub(super) async fn start(
     manager: &HarnessManager,
     p: &Pipe,
     id: &str,
-    prompt: &str,
+    input: Value,
     cwd: Option<&str>,
     s: &CodexSettings,
     previous: &CodexSettings,
 ) -> Result<String> {
     let mut v = params(cwd, s);
     v["threadId"] = json!(id);
-    v["input"] = json!([{"type":"text","text":prompt}]);
+    v["input"] = input;
     // A bare policy replaces the writable roots and network access the user configured,
     // so send one only when the mode differs from what the thread already runs with.
     if let Some(mode) = sandbox(s)?
@@ -543,6 +757,23 @@ pub(super) fn restore(m: &HarnessManager, id: &str, turns: &Value) {
         }
     }
 }
+/// The history a fork starts with. A turn still running in the parent is not running
+/// in the copy, and nothing in it will ever finish there.
+pub(super) fn restore_forked(m: &HarnessManager, id: &str, turns: &Value) {
+    let mut turns = turns.clone();
+    let running = |v: &Value| v["status"] == "inProgress";
+    for turn in turns.as_array_mut().into_iter().flatten() {
+        if running(turn) {
+            turn["status"] = json!("interrupted");
+        }
+        for item in turn["items"].as_array_mut().into_iter().flatten() {
+            if running(item) {
+                item["status"] = json!("interrupted");
+            }
+        }
+    }
+    restore(m, id, &turns);
+}
 fn idle(m: &HarnessManager, p: &Pipe) -> bool {
     !m.threads()
         .values()
@@ -576,6 +807,18 @@ enum Update {
     Title(String),
     /// An error Codex is retrying by itself. It is a notice, not a failed turn.
     Retrying(String),
+    /// Codex moved the turn to another model, and says so in the card.
+    Rerouted(String, ChatItem),
+    /// The thread's runtime failed outside of any turn.
+    SystemError,
+}
+/// Something Codex says about a thread that is not the model's own output.
+fn notice(turn: Option<&str>, title: &str, text: String, native: &Value) -> ChatItem {
+    let mut i = item(uid(), turn, ChatItemKind::Artifact, native.clone());
+    i.title = Some(title.into());
+    i.text = text;
+    i.status = Some("completed".into());
+    i
 }
 /// `existing` is the item as the thread snapshot holds it. An upsert replaces the
 /// whole item, so a partial update starts from that copy.
@@ -686,6 +929,47 @@ fn update(
             let name = field(v, &["threadName", "thread_name", "name"]);
             return title(name).map(Update::Title);
         }
+        "thread/compacted" => Payload::ItemUpserted {
+            item: notice(turn, "compact_boundary", "Conversation compacted".into(), v),
+        },
+        "thread/status/changed" => {
+            let status = &v["status"];
+            let kind = status["type"].as_str().or_else(|| status.as_str());
+            // Turns and approvals already say when a thread is active or idle.
+            return (kind == Some("systemError")).then_some(Update::SystemError);
+        }
+        "model/rerouted" => {
+            let model = |keys: &[&str]| {
+                field(v, keys)
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+            };
+            let to = model(&["toModel", "to_model"])?;
+            let mut text = match model(&["fromModel", "from_model"]) {
+                Some(from) => format!("Model rerouted from {from} to {to}"),
+                None => format!("Model rerouted to {to}"),
+            };
+            if let Some(reason) = plain(&v["reason"]) {
+                text.push_str(&format!(" ({reason})"));
+            }
+            return Some(Update::Rerouted(
+                to.into(),
+                notice(turn, "model_rerouted", text, v),
+            ));
+        }
+        "warning" | "configWarning" => {
+            let text: Vec<String> = ["message", "summary", "details"]
+                .into_iter()
+                .filter_map(|key| string(v, key))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if text.is_empty() {
+                return None;
+            }
+            Payload::ItemUpserted {
+                item: notice(turn, "warning", text.join("\n"), v),
+            }
+        }
         "error" => {
             let message = string(&v["error"], "message")
                 .or_else(|| string(v, "error"))
@@ -717,6 +1001,20 @@ fn apply(m: &HarnessManager, id: &str, turn: Option<&str>, update: Update) {
         Update::Retrying(message) => {
             m.modify_summary(id, |t| t.last_error = Some(format!("{RETRYING}{message}")))
         }
+        Update::Rerouted(model, item) => {
+            m.modify_summary(id, |t| t.model = Some(model));
+            m.publish_event(id, turn, Payload::ItemUpserted { item });
+        }
+        // An error a turn reported says more than this does, so it stays.
+        Update::SystemError => m.publish(id, None, |r| {
+            let mut thread = r.state.snapshot.thread.clone();
+            if thread.last_error.is_some() {
+                return None;
+            }
+            thread.last_error = Some("codex_system_error".into());
+            thread.updated_at = now();
+            Some(Payload::ThreadUpdated { thread })
+        }),
         Update::Event(payload) => {
             // A turn boundary and an error set `last_error` themselves. Anything else
             // arriving after a retry notice means the retry worked.
@@ -743,6 +1041,20 @@ fn apply(m: &HarnessManager, id: &str, turn: Option<&str>, update: Update) {
 }
 fn notify(m: &HarnessManager, p: &Pipe, method: &str, v: &Value) {
     let Some(id) = v["threadId"].as_str() else {
+        // A warning about the app-server itself concerns every thread it serves.
+        if matches!(method, "warning" | "configWarning") {
+            let served: Vec<String> = m
+                .threads()
+                .iter()
+                .filter(|(_, r)| r.generation == p.generation)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in served {
+                if let Some(update) = update(method, v, None, |_| None) {
+                    apply(m, &id, None, update);
+                }
+            }
+        }
         return;
     };
     if !m.belongs(id, p) {
@@ -1218,7 +1530,7 @@ mod tests {
 
         // Unknown and incomplete notifications still produce nothing.
         assert_eq!(
-            update("thread/compacted", &json!({"threadId":"t"}), None, none),
+            update("thread/addedLater", &json!({"threadId":"t"}), None, none),
             None
         );
         assert_eq!(
@@ -1240,6 +1552,240 @@ mod tests {
                 item_id: "m".into(),
                 delta: "hi".into()
             }
+        );
+    }
+
+    #[test]
+    fn compaction_reroutes_and_warnings_become_notices() {
+        let compacted = upserted("thread/compacted", json!({"threadId":"t","turnId":"turn"}), none);
+        assert_eq!(compacted.kind, ChatItemKind::Artifact);
+        assert_eq!(compacted.title.as_deref(), Some("compact_boundary"));
+        assert_eq!(compacted.text, "Conversation compacted");
+        assert_eq!(compacted.status.as_deref(), Some("completed"));
+        assert_eq!(compacted.turn_id.as_deref(), Some("turn"));
+        assert_eq!(compacted.metadata["turnId"], "turn");
+
+        let rerouted = json!({"threadId":"t","turnId":"turn","fromModel":"m","toModel":"m-safe",
+            "reason":"highRiskCyberActivity"});
+        let Some(Update::Rerouted(model, card)) = update("model/rerouted", &rerouted, None, none)
+        else {
+            panic!("a reroute names the model the turn now runs on");
+        };
+        assert_eq!(model, "m-safe");
+        assert_eq!(card.title.as_deref(), Some("model_rerouted"));
+        assert_eq!(card.text, "Model rerouted from m to m-safe (highRiskCyberActivity)");
+        let bare = update("model/rerouted", &json!({"to_model":"m2"}), None, none);
+        assert!(matches!(bare, Some(Update::Rerouted(_, card)) if card.text == "Model rerouted to m2"));
+        assert_eq!(update("model/rerouted", &json!({"fromModel":"m"}), None, none), None);
+
+        let warned = upserted("warning", json!({"threadId":"t","message":"Heads up"}), none);
+        assert_eq!((warned.title.as_deref(), warned.text.as_str()), (Some("warning"), "Heads up"));
+        let config = json!({"summary":"Bad config","details":"unknown key","path":"/c.toml"});
+        assert_eq!(upserted("configWarning", config, none).text, "Bad config\nunknown key");
+        assert_eq!(update("warning", &json!({"message":"  "}), None, none), None);
+        assert_eq!(update("configWarning", &json!({"details":null}), None, none), None);
+
+        // Turns already say when a thread is busy. Only a failed runtime is news.
+        for status in [json!({"type":"systemError"}), json!("systemError")] {
+            let changed = json!({"threadId":"t","status":status});
+            assert_eq!(
+                update("thread/status/changed", &changed, None, none),
+                Some(Update::SystemError)
+            );
+        }
+        for status in [json!({"type":"idle"}), json!({"type":"active","activeFlags":[]}), json!(null)] {
+            let changed = json!({"threadId":"t","status":status});
+            assert_eq!(update("thread/status/changed", &changed, None, none), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn system_errors_and_reroutes_reach_the_summary() {
+        let m = manager();
+        let id = open_thread(&m, CodexSettings::default());
+        let card = notice(Some("turn"), "model_rerouted", "Model rerouted to m2".into(), &Value::Null);
+        apply(&m, &id, Some("turn"), Update::Rerouted("m2".into(), card));
+        let snap = m.get_snapshot(&id).unwrap();
+        assert_eq!(snap.thread.model.as_deref(), Some("m2"));
+        assert_eq!(snap.items[0].text, "Model rerouted to m2");
+
+        apply(&m, &id, None, Update::SystemError);
+        let last_error = || m.get_snapshot(&id).unwrap().thread.last_error;
+        assert_eq!(last_error().as_deref(), Some("codex_system_error"));
+        // An error a turn reported says more, so it is kept.
+        m.modify_summary(&id, |t| t.last_error = Some("codex_error: usage limit".into()));
+        let seq = m.get_snapshot(&id).unwrap().seq;
+        apply(&m, &id, None, Update::SystemError);
+        assert_eq!(last_error().as_deref(), Some("codex_error: usage limit"));
+        assert_eq!(m.get_snapshot(&id).unwrap().seq, seq);
+    }
+
+    #[test]
+    fn side_replaces_btw_in_what_codex_offers() {
+        let entry = |name: &str, source: &str| SlashCommandInfo {
+            name: name.into(),
+            description: String::new(),
+            source: source.into(),
+            trigger: "/".into(),
+            argument_hint: None,
+            aliases: Vec::new(),
+            execution: None,
+        };
+        let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
+        cap.slash_commands = ["btw", "compact", "status", "deploy"].map(String::from).to_vec();
+        cap.slash_command_entries = vec![
+            entry("btw", "builtin"),
+            entry("compact", "builtin"),
+            entry("status", "builtin"),
+            entry("deploy", "skill"),
+        ];
+        offer_side(&mut cap);
+        assert_eq!(cap.slash_commands, ["side", "compact", "status", "deploy"]);
+        let names = |cap: &ProviderCapabilities| -> Vec<String> {
+            cap.slash_command_entries.iter().map(|e| e.name.clone()).collect()
+        };
+        assert_eq!(names(&cap), ["compact", "side", "status", "deploy"]);
+        assert_eq!(cap.slash_command_entries[1].source, "builtin");
+        // A catalog that already says `side` is left exactly as it is.
+        let before = cap.clone();
+        offer_side(&mut cap);
+        assert_eq!(cap, before);
+    }
+
+    #[test]
+    fn turn_input_carries_images_text_and_named_skills() {
+        assert_eq!(input("hi", &[], &[]), json!([{"type":"text","text":"hi"}]));
+        let images = [Image {
+            path: "/tmp/nocap-attachments/a.png".into(),
+            mime: "image/png",
+        }];
+        let skills = [("deploy".to_string(), "/s/deploy/SKILL.md".to_string())];
+        assert_eq!(
+            input("ship $deploy", &images, &skills),
+            json!([
+                {"type":"localImage","path":"/tmp/nocap-attachments/a.png"},
+                {"type":"text","text":"ship $deploy"},
+                {"type":"skill","name":"deploy","path":"/s/deploy/SKILL.md"},
+            ])
+        );
+
+        let listed = json!({"data":[
+            {"cwd":"/w","skills":[
+                {"name":"deploy","path":"/s/deploy/SKILL.md","enabled":true},
+                {"name":"deploy-prod","path":"/s/deploy-prod/SKILL.md"},
+                {"name":"plugin:lint","path":"/p/lint/SKILL.md"},
+                {"name":"off","path":"/s/off/SKILL.md","enabled":false},
+                {"name":"no-path"}]},
+            {"cwd":"/other","skills":[{"name":"deploy","path":"/other/deploy/SKILL.md"}]}]});
+        let named = |prompt: &str| -> Vec<String> {
+            let found = named_skills(prompt, &listed);
+            found.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(
+            named_skills("ship with $deploy.", &listed),
+            [("deploy".to_string(), "/s/deploy/SKILL.md".to_string())]
+        );
+        assert_eq!(named("$deploy-prod then ($plugin:lint)"), ["deploy-prod", "plugin:lint"]);
+        assert_eq!(named("$deploy: now, 그리고 $deploy-prod도"), ["deploy", "deploy-prod"]);
+        for prose in ["costs $5", "a$deploy", "$deployment", "$off", "$no-path", "deploy", "$plugin"] {
+            assert!(named(prose).is_empty(), "{prose}");
+        }
+        assert!(named_skills("$deploy", &json!({"data":null})).is_empty());
+        assert_eq!(skills_params(Some("/w")), json!({"cwds":["/w"]}));
+        assert_eq!(skills_params(None), json!({}));
+    }
+
+    #[test]
+    fn review_targets_and_fork_parameters_match_the_app_server_schema() {
+        let target = |argument| review_target(argument).0;
+        assert_eq!(target(None), json!({"type":"uncommittedChanges"}));
+        assert_eq!(target(Some("  ")), json!({"type":"uncommittedChanges"}));
+        assert_eq!(target(Some("base: main")), json!({"type":"baseBranch","branch":"main"}));
+        assert_eq!(target(Some("commit:abc123")), json!({"type":"commit","sha":"abc123"}));
+        assert_eq!(
+            target(Some("check the error paths")),
+            json!({"type":"custom","instructions":"check the error paths"})
+        );
+        // A prefix with nothing behind it is not a branch or a commit.
+        assert_eq!(target(Some("base:")), json!({"type":"custom","instructions":"base:"}));
+        assert_eq!(review_target(Some("commit:abc123")).1, "commit abc123");
+
+        let settings = CodexSettings {
+            model: Some("m".into()),
+            effort: Some("high".into()),
+            service_tier: Some("fast".into()),
+            approval_policy: Some("on-request".into()),
+            sandbox_mode: Some("workspace-write".into()),
+        };
+        assert_eq!(
+            fork_params("t", true, Some("/w"), &settings).unwrap(),
+            json!({"threadId":"t","ephemeral":true,"cwd":"/w","model":"m",
+                "approvalPolicy":"on-request","sandbox":"workspace-write","serviceTier":"fast"})
+        );
+        assert_eq!(
+            fork_params("t", false, None, &CodexSettings::default()).unwrap(),
+            json!({"threadId":"t","ephemeral":false})
+        );
+        let invalid = CodexSettings {
+            sandbox_mode: Some("--anything".into()),
+            ..Default::default()
+        };
+        assert!(fork_params("t", false, None, &invalid).is_err());
+    }
+
+    #[test]
+    fn server_and_skill_lists_read_as_text() {
+        assert_eq!(mcp_summary(&json!({"data":[]})), "No MCP servers are configured.");
+        assert_eq!(mcp_summary(&Value::Null), "No MCP servers are configured.");
+        let servers = json!({"data":[
+            {"name":"github","tools":{"a":{},"b":{}},"authStatus":"oAuth"},
+            {"name":"files","tools":[{"name":"read"}],"auth_status":{"status":"notLoggedIn"}},
+            {"name":"bare"},
+            {"tools":{}}]});
+        assert_eq!(
+            mcp_summary(&servers),
+            "MCP servers (3)\n• github — 2 tools · auth: oAuth\n\
+             • files — 1 tool · auth: notLoggedIn\n• bare"
+        );
+        assert_eq!(skills_summary(&json!({"data":[{"skills":[]}]})), "No skills are installed.");
+        let skills = json!({"data":[
+            {"cwd":"/w","skills":[
+                {"name":"deploy","description":"long form","shortDescription":"\n Ship it \nmore"},
+                {"name":"off","description":"가".repeat(200),"enabled":false},
+                {"name":"plain"}]},
+            {"cwd":"/other","skills":[{"name":"deploy","description":"listed twice"}]}]});
+        assert_eq!(
+            skills_summary(&skills),
+            format!("Skills (3)\n• $deploy — Ship it\n• $off — {} (disabled)\n• $plain", "가".repeat(140))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_never_inherits_a_running_turn() {
+        let m = manager();
+        let id = open_thread(&m, CodexSettings::default());
+        let turns = json!([
+            {"id":"done","status":"completed","items":[
+                {"type":"userMessage","id":"u","content":[{"type":"text","text":"earlier"}]}]},
+            {"id":"live","status":"inProgress","items":[
+                {"type":"commandExecution","id":"cmd","command":"sleep 60","status":"inProgress"},
+                {"type":"agentMessage","id":"a","text":"so far","status":"completed"}]}
+        ]);
+        restore_forked(&m, &id, &turns);
+        let snap = m.get_snapshot(&id).unwrap();
+        assert_eq!(snap.thread.active_turn_id, None);
+        assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+        let status: Vec<_> = snap.items.iter().map(|i| (i.id.as_str(), i.status.as_deref())).collect();
+        assert_eq!(
+            status,
+            [("u", None), ("cmd", Some("interrupted")), ("a", Some("completed"))]
+        );
+        // Reopening the same turns as a resume does keep the turn running.
+        let resumed = open_thread(&m, CodexSettings::default());
+        restore(&m, &resumed, &turns);
+        assert_eq!(
+            m.get_snapshot(&resumed).unwrap().thread.active_turn_id.as_deref(),
+            Some("live")
         );
     }
 

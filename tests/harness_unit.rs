@@ -196,6 +196,43 @@ for r in frames():
         assert params==dict(threadId=t,turnId=turn)
         emit(dict(id=r['id'],result={}))
         note('turn/completed',turn=dict(id=turn,status='interrupted'))
+    elif method == 'thread/compact/start':
+        assert params==dict(threadId=t)
+        emit(dict(id=r['id'],result={}))
+        count += 1
+        turn=f'{os.getpid()}-{count}'
+        note('turn/started',turn=dict(id=turn))
+        note('item/completed',turnId=turn,item=dict(id='compaction',type='contextCompaction'))
+        note('thread/compacted',turnId=turn)
+        note('model/rerouted',turnId=turn,fromModel='m',toModel='m-safe',reason='highRiskCyberActivity')
+        note('thread/status/changed',status=dict(type='active',activeFlags=[]))
+        note('warning',message='Heads up')
+        emit(dict(method='configWarning',params=dict(summary='Bad config',details='unknown key')))
+        note('turn/completed',turn=dict(id=turn,status='completed'))
+    elif method == 'review/start':
+        assert params['threadId']==t
+        count += 1
+        turn=f'{os.getpid()}-{count}'
+        emit(dict(id=r['id'],result=dict(reviewThreadId=t,turn=dict(id=turn,status='inProgress'))))
+    elif method == 'thread/fork':
+        if (root/'nofork').exists():
+            emit(dict(id=r['id'],error=dict(code=-32600,message='no rollout found for thread')))
+            continue
+        fork = 'fork-%d' % (len(list(root.glob('fork-*')))+1)
+        (root/fork).write_text('')
+        history=[dict(id='old',status='inProgress',items=[
+            dict(type='userMessage',id='u1',content=[dict(type='text',text='earlier')]),
+            dict(type='agentMessage',id='a1',text='partial',status='inProgress')])]
+        emit(dict(id=r['id'],result=dict(thread=dict(id=fork,turns=history),model='m-fork')))
+    elif method == 'mcpServerStatus/list':
+        emit(dict(id=r['id'],result=dict(nextCursor=None,data=[
+            dict(name='github',tools=dict(search={},open={}),authStatus='oAuth'),
+            dict(name='files',tools=dict(read={}),authStatus='unsupported')])))
+    elif method == 'skills/list':
+        emit(dict(id=r['id'],result=dict(data=[dict(cwd=params.get('cwds',[None])[0],errors=[],skills=[
+            dict(name='deploy',description='Ship it\nwith care',path='/skills/deploy/SKILL.md',enabled=True),
+            dict(name='deploy-prod',description='Ship to prod',path='/skills/deploy-prod/SKILL.md',enabled=True),
+            dict(name='retired',description='Old',path='/skills/retired/SKILL.md',enabled=False)])])))
     elif method is None:
         result=r['result']
         if r['id']=='opaque-77':
@@ -237,6 +274,8 @@ assert str(Path.home()/'.npm-global/bin') in os.environ['PATH'].split(':')
 assert not {'--model','--effort','--permission-mode','--allowedTools','--resume'} & set(args)
 if '--effort=high' in args:
     assert '--resume=session-authoritative' in args and '--model=fable' in args
+    # `default` is set over the control channel once the CLI is up, never as a flag.
+    assert '--permission-mode=default' not in args
 elif STRICT:
     for token in ['--model=opus','--effort=low','--permission-mode=plan','--allowedTools=Read','--resume=resume']:
         assert token in args
@@ -251,6 +290,10 @@ for r in frames():
         if req['subtype']=='initialize':
             assert r==dict(type='control_request',request_id='c1',request=dict(subtype='initialize',hooks=None))
             emit(dict(type='system',subtype='init',session_id='session-authoritative',model='sonnet',slash_commands=['help']))
+        if req['subtype']=='apply_flag_settings':
+            # A CLI that cannot change effort in place. The harness relaunches it instead.
+            emit(dict(type='control_response',response=dict(subtype='error',request_id=r['request_id'],error='Unsupported control request subtype: apply_flag_settings')))
+            continue
         emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
         if req['subtype']=='interrupt': result()
     elif r['type']=='user':
@@ -760,7 +803,20 @@ async fn claude_native_blocks_and_permissions() {
     let a = next_approval(&m, id).await;
     let caps = m.probe_capabilities().await;
     assert!(caps[1].slash_commands.iter().any(|cmd| cmd == "help"));
-    assert!(caps.iter().all(|cap| cap.slash_commands.iter().any(|cmd| cmd == "btw")));
+    // Codex answers beside a thread in an ephemeral fork. The other two have `/btw`.
+    let offers = |cap: &ProviderCapabilities, name: &str| {
+        cap.slash_commands.iter().any(|cmd| cmd == name)
+    };
+    let listed = |cap: &ProviderCapabilities, name: &str| {
+        cap.slash_command_entries.iter().any(|cmd| cmd.name == name)
+    };
+    assert!(offers(&caps[0], "side") && !offers(&caps[0], "btw"));
+    assert!(listed(&caps[0], "side") && !listed(&caps[0], "btw"));
+    for cap in &caps[1..] {
+        assert!(offers(cap, "btw") && !offers(cap, "side"), "{:?}", cap.provider);
+    }
+    assert!(listed(&caps[1], "btw") && listed(&caps[1], "help"));
+    assert!(caps[0].slash_command_entries.iter().all(|cmd| !cmd.source.is_empty()));
     assert_eq!(m.live_commands(Provider::Claude), ["help"]);
     assert_eq!(caps[1].models.len(), 4);
     let snap = m.get_snapshot(id).unwrap();
@@ -836,6 +892,17 @@ async fn claude_native_blocks_and_permissions() {
     for name in ["set_model", "set_permission_mode", "interrupt"] {
         assert!(frames.iter().any(|r| r["request"]["subtype"] == name));
     }
+    // Effort is tried in place first. This CLI refused, so it was relaunched with the flag.
+    let live_effort = frames
+        .iter()
+        .find(|r| r["request"]["subtype"] == "apply_flag_settings")
+        .unwrap();
+    assert_eq!(live_effort["request"]["settings"], json!({"effortLevel":"high"}));
+    let launches = |frames: &[Value]| {
+        let asked = frames.iter().filter(|r| r["request"]["subtype"] == "initialize");
+        asked.count()
+    };
+    assert_eq!(launches(&frames), 2);
     assert!(frames.iter().all(|r| r["response"]["request_id"] != "s3"));
     m.shutdown().await;
 }
@@ -1585,16 +1652,26 @@ async fn write_only_device_pins_settings_before_provider_execution() {
             .await
             .unwrap();
         assert_eq!(t.settings, expected);
+        let pinned_live = || {
+            let frames = log(&f, "claude");
+            let pins = frames.iter().filter(|r| {
+                r["request"]["subtype"] == "set_permission_mode" && r["request"]["mode"] == "default"
+            });
+            pins.count()
+        };
         match provider {
-            Provider::Claude | Provider::Antigravity => {
-                let (file, flag) = if provider == Provider::Claude {
-                    ("claude.argv", "--permission-mode=default")
-                } else {
-                    ("agy.argv", "--mode=plan")
-                };
+            Provider::Claude => {
+                // `default` is never a launch flag. The CLI is put in it before the
+                // thread is handed out, so no turn runs in whatever it is configured for.
+                let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
+                assert!(!argv.contains("--permission-mode"), "{argv}");
+                assert_eq!(pinned_live(), 1);
+            }
+            Provider::Antigravity => {
                 let argv: Vec<String> =
-                    serde_json::from_str(&fs::read_to_string(f.0.join(file)).unwrap()).unwrap();
-                assert!(argv.iter().any(|arg| arg == flag));
+                    serde_json::from_str(&fs::read_to_string(f.0.join("agy.argv")).unwrap())
+                        .unwrap();
+                assert!(argv.iter().any(|arg| arg == "--mode=plan"));
             }
             Provider::Codex => {
                 let frames = log(&f, "codex");
@@ -1621,14 +1698,8 @@ async fn write_only_device_pins_settings_before_provider_execution() {
         writer.send_turn(id, "hold", None, "send").await.unwrap();
         assert_eq!(m.get_snapshot(id).unwrap().thread.settings, expected);
         match provider {
-            Provider::Claude => {
-                assert!(
-                    log(&f, "claude")
-                        .iter()
-                        .any(|r| r["request"]["subtype"] == "set_permission_mode"
-                            && r["request"]["mode"] == "default")
-                );
-            }
+            // The desktop's thread launched unpinned, so this pin is the turn's own.
+            Provider::Claude => assert_eq!(pinned_live(), 2),
             Provider::Codex => {
                 let frames = log(&f, "codex");
                 let params =
@@ -2835,4 +2906,510 @@ async fn remote_worktree_rechecks_checkout_symlinks_and_rolls_back_the_root() {
         "expected symlink escape rejection, got {err}"
     );
     assert_eq!(harness::worktree::git_status(repo.to_str().unwrap()).worktrees.len(), 1);
+}
+
+/// The folder the desktop uploads images to. The harness attaches from nowhere else.
+fn upload_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("nocap-attachments");
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
+        _ => dir,
+    }
+}
+/// A synthetic upload, removed again when the test is done with it.
+struct Upload(PathBuf);
+impl Upload {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let path = upload_dir().join(format!("{}-{name}", Uuid::new_v4()));
+        fs::write(&path, bytes).unwrap();
+        Self(path)
+    }
+    fn attachment(&self) -> AttachmentRef {
+        attachment(self.0.to_str().unwrap())
+    }
+    fn canonical(&self) -> String {
+        self.0.canonicalize().unwrap().display().to_string()
+    }
+}
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn attachment(path: &str) -> AttachmentRef {
+    AttachmentRef {
+        path: path.into(),
+        mime: None,
+    }
+}
+/// The fixture logs a frame once it has read it, which is after the write returned.
+async fn logged(f: &Fixture, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..300 {
+        let found = fs::read_to_string(f.0.join(format!("{name}.log")))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .rfind(|frame| wanted(frame));
+        if let Some(frame) = found {
+            return frame;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the {name} fixture never read the expected frame");
+}
+
+#[tokio::test]
+async fn codex_runs_compact_review_fork_and_info_commands_natively() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    f.install("claude", &claude_fixture());
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let run = async |command: &str, argument: Option<&str>| {
+        m.run_thread_command(&id, command, argument).await
+    };
+    let sent = |method: &str| -> Vec<Value> {
+        let frames = log(&f, "codex");
+        let calls = frames.iter().filter(|r| r["method"] == method);
+        calls.map(|r| r["params"].clone()).collect()
+    };
+    let stop = async |command: &str| {
+        m.interrupt_turn(&id, None, command).await.unwrap();
+        until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await
+    };
+
+    assert_eq!(run("teleport", None).await.unwrap_err(), "unknown_thread_command");
+    let other = m
+        .create_thread(Provider::Claude, f.cwd(), None, None, None, "claude")
+        .await
+        .unwrap();
+    let elsewhere = m.run_thread_command(&other.thread_id, "compact", None).await;
+    assert_eq!(elsewhere.unwrap_err(), "thread_command_unsupported");
+    let reader = m.remote_only().run_thread_command(&id, "mcp", None).await;
+    assert_eq!(reader.unwrap_err(), "permission_denied");
+    // Codex has nothing to copy until a thread has run a turn.
+    fs::write(f.0.join("nofork"), []).unwrap();
+    assert_eq!(run("side", None).await.unwrap_err(), "side_requires_turn");
+    fs::remove_file(f.0.join("nofork")).unwrap();
+
+    let turn = m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    for command in ["compact", "/Review"] {
+        assert_eq!(run(command, None).await.unwrap_err(), "turn_in_progress");
+    }
+    assert!(sent("thread/compact/start").is_empty() && sent("review/start").is_empty());
+
+    // A side conversation opens beside a turn that is still running.
+    let side = run("side", None).await.unwrap();
+    assert_eq!((side.ok, side.kind.as_str(), &side.text), (true, "side_forked", &None));
+    let child = side.thread.unwrap();
+    let parent = m.get_snapshot(&id).unwrap().thread;
+    assert_eq!(parent.active_turn_id.as_ref(), Some(&turn.turn_id));
+    assert_eq!(child.thread_id, "fork-1");
+    assert_eq!(child.native_resume_id.as_deref(), Some("fork-1"));
+    assert_eq!(
+        (child.provider, &child.cwd, &child.settings, child.remote_shared),
+        (Provider::Codex, &parent.cwd, &parent.settings, true)
+    );
+    assert_eq!(child.model.as_deref(), Some("m-fork"));
+    assert_ne!(child.epoch, parent.epoch);
+    assert_eq!((child.status, &child.active_turn_id), (ThreadRunStatus::Idle, &None));
+    // The copy shows the history it starts from. What was running there is not running here.
+    let copy = m.get_snapshot("fork-1").unwrap();
+    let shown: Vec<_> = copy
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.text.as_str(), i.status.as_deref()))
+        .collect();
+    assert_eq!(shown, [("u1", "earlier", None), ("a1", "partial", Some("interrupted"))]);
+    assert!(copy.thread.active_turn_id.is_none());
+    let ReplayResult::Events(events) = m.replay_since("fork-1", None, 0) else {
+        panic!()
+    };
+    assert!(matches!(&events[0].payload, HarnessEventPayload::ThreadUpdated { thread }
+        if thread.thread_id == "fork-1"));
+    assert!(m.list_threads().iter().any(|t| t.thread_id == "fork-1"));
+
+    // A lasting fork of a thread kept off paired devices stays off them too.
+    m.set_remote_shared(&id, false).unwrap();
+    let fork = run("fork", None).await.unwrap();
+    assert_eq!(fork.kind, "forked");
+    let forked = fork.thread.unwrap();
+    assert!(!forked.remote_shared);
+    assert!(m.with_remote_scope(true, true).get_snapshot(&forked.thread_id).is_none());
+    m.set_remote_shared(&id, true).unwrap();
+    assert_eq!(
+        sent("thread/fork")[1..],
+        [
+            json!({"threadId":id,"ephemeral":true,"cwd":f.cwd()}),
+            json!({"threadId":id,"ephemeral":false,"cwd":f.cwd()}),
+        ]
+    );
+    // On a thread that has run, Codex's own refusal is what the caller reads.
+    fs::write(f.0.join("nofork"), []).unwrap();
+    assert_eq!(run("fork", None).await.unwrap_err(), "no rollout found for thread");
+    stop("stop").await;
+
+    let compact = run("compact", None).await.unwrap();
+    let started = ThreadCommandResponse {
+        ok: true,
+        kind: "compacted".into(),
+        thread: None,
+        text: Some("Context compaction started.".into()),
+    };
+    assert_eq!(compact, started);
+    assert_eq!(sent("thread/compact/start"), [json!({"threadId":id})]);
+    let notices = |s: &ThreadSnapshot| -> Vec<(String, String)> {
+        let cards = s.items.iter().filter(|i| i.kind == ChatItemKind::Artifact);
+        cards.map(|i| (i.title.clone().unwrap_or_default(), i.text.clone())).collect()
+    };
+    let compacted = until(&m, &id, |s| {
+        s.thread.active_turn_id.is_none() && notices(s).len() == 4
+    })
+    .await;
+    let reroute = "Model rerouted from m to m-safe (highRiskCyberActivity)";
+    let expected = [
+        ("compact_boundary", "Conversation compacted"),
+        ("model_rerouted", reroute),
+        ("warning", "Heads up"),
+        ("warning", "Bad config\nunknown key"),
+    ];
+    assert_eq!(notices(&compacted), expected.map(|(t, x)| (t.to_string(), x.to_string())));
+    assert_eq!(compacted.thread.model.as_deref(), Some("m-safe"));
+    assert_eq!(compacted.thread.status, ThreadRunStatus::Idle);
+    // The compaction item itself is bookkeeping and stays out of the transcript.
+    assert!(compacted.items.iter().all(|i| i.id != "compaction"));
+    // A warning about the app-server itself reaches every thread it serves.
+    let beside = until(&m, "fork-1", |s| !notices(s).is_empty()).await;
+    let config = ("warning".to_string(), "Bad config\nunknown key".to_string());
+    assert_eq!(notices(&beside), [config]);
+
+    // A review runs as a turn of the thread, known from the reply alone.
+    let review = run("review", None).await.unwrap();
+    assert_eq!(review.kind, "review_started");
+    assert_eq!(review.text.as_deref(), Some("Review started for uncommitted changes."));
+    let reviewing = m.get_snapshot(&id).unwrap().thread;
+    assert!(reviewing.active_turn_id.is_some());
+    assert_eq!(reviewing.status, ThreadRunStatus::Running);
+    stop("stop-review").await;
+    let based = run("review", Some("  base:main ")).await.unwrap();
+    assert_eq!(based.text.as_deref(), Some("Review started for changes against main."));
+    stop("stop-based").await;
+    assert_eq!(
+        sent("review/start"),
+        [
+            json!({"threadId":id,"target":{"type":"uncommittedChanges"}}),
+            json!({"threadId":id,"target":{"type":"baseBranch","branch":"main"}}),
+        ]
+    );
+
+    let mcp = run("mcp", None).await.unwrap();
+    assert_eq!((mcp.ok, mcp.kind.as_str()), (true, "info"));
+    assert_eq!(
+        mcp.text.as_deref(),
+        Some("MCP servers (2)\n• github — 2 tools · auth: oAuth\n• files — 1 tool · auth: unsupported")
+    );
+    assert_eq!(sent("mcpServerStatus/list"), [json!({"threadId":id})]);
+    let skills = run("skills", None).await.unwrap();
+    assert_eq!(skills.kind, "info");
+    assert_eq!(
+        skills.text.as_deref(),
+        Some("Skills (3)\n• $deploy — Ship it\n• $deploy-prod — Ship to prod\n• $retired — Old (disabled)")
+    );
+    assert_eq!(sent("skills/list"), [json!({"cwds":[f.cwd()]})]);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn attachments_are_validated_and_reach_each_provider_natively() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::new();
+    // These fixtures read the prompt wherever it stands among the input items.
+    let any_prompt = CODEX
+        .replace(
+            "prompt=params['input'][0]['text']",
+            "prompt=[i for i in params['input'] if i['type']=='text'][0]['text']",
+        )
+        .replace("if prompt=='hold': continue", "if prompt.startswith('hold'): continue");
+    f.install("codex", &any_prompt);
+    f.install("claude", &claude_fixture().replace("['content'][0]['text']", "['content'][-1]['text']"));
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    let open = async |provider: Provider| {
+        let command = format!("{provider:?}");
+        let made = m.create_thread(provider, f.cwd(), None, None, None, &command).await;
+        made.unwrap().thread_id
+    };
+    let (codex_id, claude_id) = (open(Provider::Codex).await, open(Provider::Claude).await);
+    let agy_id = open(Provider::Antigravity).await;
+    let png = Upload::new("shot.png", b"\x89PNG synthetic fixture");
+    let jpeg = Upload::new("photo.JPEG", b"synthetic jpeg fixture");
+
+    // A client names a path on this Mac. Only an image in the upload folder is read.
+    let outside = f.0.join("outside.png");
+    fs::write(&outside, b"synthetic").unwrap();
+    let link = upload_dir().join(format!("{}-link.png", Uuid::new_v4()));
+    std::os::unix::fs::symlink(&png.0, &link).unwrap();
+    let escape = upload_dir().join("..").join(f.0.file_name().unwrap()).join("outside.png");
+    let notes = Upload::new("notes.txt", b"not an image");
+    let huge = Upload::new("huge.png", b"");
+    fs::File::options().write(true).open(&huge.0).unwrap().set_len(10 * 1024 * 1024 + 1).unwrap();
+    let missing = upload_dir().join(format!("{}-missing.png", Uuid::new_v4()));
+    let folder = upload_dir();
+    let refused = [
+        (outside.to_str().unwrap(), "attachment_not_allowed"),
+        (link.to_str().unwrap(), "attachment_not_allowed"),
+        (escape.to_str().unwrap(), "attachment_not_allowed"),
+        (folder.to_str().unwrap(), "attachment_not_allowed"),
+        ("shot.png", "attachment_not_allowed"),
+        ("/etc/hosts", "attachment_not_allowed"),
+        (notes.0.to_str().unwrap(), "unsupported_image_type"),
+        (huge.0.to_str().unwrap(), "attachment_too_large"),
+        (missing.to_str().unwrap(), "attachment_not_found"),
+    ];
+    for (i, (path, error)) in refused.iter().enumerate() {
+        for id in [&codex_id, &claude_id] {
+            let command = format!("refused-{i}-{id}");
+            let sent = m
+                .send_turn_with_attachments(id, "look", None, &[attachment(path)], &command)
+                .await;
+            assert_eq!(sent.unwrap_err(), *error, "{path}");
+        }
+    }
+    fs::remove_file(&link).unwrap();
+    let many = vec![png.attachment(); 9];
+    let crowd = m.send_turn_with_attachments(&claude_id, "look", None, &many, "many").await;
+    assert_eq!(crowd.unwrap_err(), "too_many_attachments");
+    let agy = m
+        .send_turn_with_attachments(&agy_id, "look", None, &[png.attachment()], "agy")
+        .await;
+    assert_eq!(agy.unwrap_err(), "attachments_unsupported");
+    // The socket carries attachments to the same check.
+    m.probe_capabilities().await;
+    let (mut ws, server) = ws_connect(&m, || None).await;
+    assert_eq!(ws_recv(&mut ws).await["op"], "hello");
+    let frame = json!({"op":"send_turn","command_id":"ws-image","thread_id":claude_id,
+        "prompt":"look","attachments":[{"path":outside}]});
+    ws_send(&mut ws, frame).await;
+    let ack = ws_recv(&mut ws).await;
+    assert_eq!((&ack["ok"], &ack["error"]), (&json!(false), &json!("attachment_not_allowed")));
+    server.abort();
+    // Nothing above started a turn or reached a CLI.
+    for id in [&codex_id, &claude_id, &agy_id] {
+        let snapshot = m.get_snapshot(id).unwrap();
+        assert!(snapshot.thread.active_turn_id.is_none() && snapshot.items.is_empty());
+    }
+    assert!(log(&f, "codex").iter().all(|r| r["method"] != "turn/start"));
+    assert!(log(&f, "claude").iter().all(|r| r["type"] != "user"));
+
+    // Codex reads the image from disk itself, and is told which skill `$deploy` names.
+    m.send_turn_with_attachments(&codex_id, "hold $deploy, not $retired", None, &[png.attachment()], "codex-image")
+        .await
+        .unwrap();
+    let frames = log(&f, "codex");
+    let start = frames.iter().rfind(|r| r["method"] == "turn/start").unwrap();
+    assert_eq!(
+        start["params"]["input"],
+        json!([
+            {"type":"localImage","path":png.canonical()},
+            {"type":"text","text":"hold $deploy, not $retired"},
+            {"type":"skill","name":"deploy","path":"/skills/deploy/SKILL.md"},
+        ])
+    );
+    let listed = frames.iter().find(|r| r["method"] == "skills/list").unwrap();
+    assert_eq!(listed["params"], json!({"cwds":[f.cwd()]}));
+
+    // Claude gets each image as a base64 block in front of the text.
+    let turn = m
+        .send_turn_with_attachments(&claude_id, "hold", None, &[png.attachment(), jpeg.attachment()], "claude-image")
+        .await
+        .unwrap();
+    let said = logged(&f, "claude", |frame| frame["type"] == "user").await;
+    let block = |mime: &str, bytes: &[u8]| {
+        json!({"type":"image","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)}})
+    };
+    assert_eq!(
+        said["message"]["content"],
+        json!([
+            block("image/png", b"\x89PNG synthetic fixture"),
+            block("image/jpeg", b"synthetic jpeg fixture"),
+            {"type":"text","text":"hold"},
+        ])
+    );
+    // The transcript keeps the prompt as text and says what went with it.
+    let snapshot = m.get_snapshot(&claude_id).unwrap();
+    let user = snapshot.items.iter().find(|i| i.role == ChatRole::User).unwrap();
+    assert_eq!((user.text.as_str(), user.turn_id.as_ref()), ("hold", Some(&turn.turn_id)));
+    assert_eq!(
+        user.metadata["attachments"],
+        json!([
+            {"path":png.canonical(),"mime":"image/png"},
+            {"path":jpeg.canonical(),"mime":"image/jpeg"},
+        ])
+    );
+    m.shutdown().await;
+}
+
+const CLAUDE_NATIVE: &str = r#"
+if sys.argv[1:]==['--version']:
+    print('fixture 1.0')
+    sys.exit(0)
+def reply(r, **response):
+    emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response=response)))
+def refuse(r, error):
+    emit(dict(type='control_response',response=dict(subtype='error',request_id=r['request_id'],error=error)))
+def result():
+    emit(dict(type='result',subtype='success',is_error=False,result='done',usage=dict(input_tokens=1,output_tokens=1)))
+for r in frames():
+    if r['type']=='control_request':
+        req=r['request']
+        kind=req['subtype']
+        if kind=='initialize':
+            emit(dict(type='system',subtype='init',session_id='session-native',model='sonnet',
+                slash_commands=['help','usage','/vim','terminal-setup'],terminal_slash_commands=['vim','/terminal-setup']))
+            reply(r)
+        elif kind=='side_question':
+            asked=req['question']
+            if asked=='old cli?': refuse(r,'Unsupported control request subtype: side_question')
+            elif asked=='broken?': refuse(r,'model overloaded')
+            else: reply(r,response='beside: '+asked,synthetic=asked=='made up?',refusal_fallback=asked=='refused?')
+        elif kind=='set_model': reply(r,model='claude-fable-5-2')
+        else:
+            reply(r)
+            if kind=='interrupt': result()
+    elif r['type']=='user':
+        text=r['message']['content'][0]['text']
+        if text=='/usage':
+            emit(dict(type='system',subtype='local_command_output',uuid='out-1',content='Usage: 42% of the week'))
+            emit(dict(type='system',subtype='local_command_output',content=[dict(type='text',text='second block')]))
+            emit(dict(type='system',subtype='local_command_output',uuid='blank',content='  '))
+            emit(dict(type='system',subtype='compact_boundary',uuid='boundary-1',compact_metadata=dict(trigger='manual',pre_tokens=1234)))
+            result()
+        elif text=='ask':
+            rules=[dict(type='addRules',rules=[dict(toolName='Bash',ruleContent='git push')],behavior='allow',destination='session')]
+            emit(dict(type='control_request',request_id='p1',request=dict(subtype='can_use_tool',tool_name='Bash',tool_use_id='p1',
+                input=dict(command='git push'),permission_suggestions=rules,suppress_always_allow_rule=True)))
+    elif r['type']=='control_response':
+        assert r['response']['response']==dict(behavior='deny',message='User declined',interrupt=False), r
+        result()
+"#;
+
+#[tokio::test]
+async fn claude_shows_local_output_answers_beside_a_turn_and_changes_effort_live() {
+    let f = Fixture::new();
+    f.install("claude", CLAUDE_NATIVE);
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Claude).await;
+    let requests = |subtype: &str| -> Vec<Value> {
+        let frames = log(&f, "claude");
+        let asked = frames.iter().filter(|r| r["request"]["subtype"] == subtype);
+        asked.map(|r| r["request"].clone()).collect()
+    };
+
+    // Commands that need the interactive terminal are not offered in a chat.
+    assert_eq!(m.live_commands(Provider::Claude), ["help", "usage"]);
+    let caps = m.probe_capabilities().await;
+    for name in ["usage", "btw"] {
+        assert!(caps[1].slash_commands.iter().any(|cmd| cmd == name), "{name}");
+        assert!(caps[1].slash_command_entries.iter().any(|cmd| cmd.name == name), "{name}");
+    }
+    for name in ["vim", "terminal-setup", "side"] {
+        assert!(caps[1].slash_commands.iter().all(|cmd| cmd != name), "{name}");
+    }
+
+    // What a local command prints is shown, and a compaction leaves a mark.
+    let usage = m.send_turn(&id, "/usage", None, "usage").await.unwrap();
+    let done = until(&m, &id, |s| s.thread.last_completed_seq.is_some()).await;
+    let shown: Vec<_> = done
+        .items
+        .iter()
+        .filter(|i| i.role == ChatRole::Assistant)
+        .map(|i| (i.kind, i.text.as_str(), i.status.as_deref(), i.turn_id.as_ref()))
+        .collect();
+    let finished = (Some("completed"), Some(&usage.turn_id));
+    assert_eq!(
+        shown,
+        [
+            (ChatItemKind::Message, "Usage: 42% of the week", finished.0, finished.1),
+            (ChatItemKind::Message, "second block", finished.0, finished.1),
+            (ChatItemKind::Artifact, "Conversation compacted", finished.0, finished.1),
+        ]
+    );
+    assert!(done.items.iter().any(|i| i.id == "out-1"));
+    let boundary = done.items.iter().find(|i| i.id == "boundary-1").unwrap();
+    assert_eq!(boundary.title.as_deref(), Some("compact_boundary"));
+    assert_eq!(boundary.metadata["compact_metadata"]["pre_tokens"], 1234);
+
+    // A side question is answered while the turn runs, and leaves the thread alone.
+    let held = m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    let before = m.get_snapshot(&id).unwrap();
+    let history = [SideExchange {
+        question: "earlier?".into(),
+        response: "yes".into(),
+    }];
+    let answer = m.ask_side_question(&id, "why?", &history).await.unwrap();
+    let plain = SideQuestionResponse {
+        response: "beside: why?".into(),
+        synthetic: false,
+        fallback_notice: None,
+    };
+    assert_eq!(answer, plain);
+    assert_eq!(
+        requests("side_question"),
+        [json!({"subtype":"side_question","question":"why?",
+            "history":[{"question":"earlier?","response":"yes"}]})]
+    );
+    assert!(m.ask_side_question(&id, "made up?", &[]).await.unwrap().synthetic);
+    let fallback = m.ask_side_question(&id, "refused?", &[]).await.unwrap();
+    assert!(fallback.fallback_notice.is_some());
+    // An older CLI does not know the request. The caller is told to fall back.
+    let old = m.ask_side_question(&id, "old cli?", &[]).await;
+    assert_eq!(old.unwrap_err(), "side_question_unsupported");
+    let broken = m.ask_side_question(&id, "broken?", &[]).await;
+    assert_eq!(broken.unwrap_err(), "model overloaded");
+    assert_eq!(m.ask_side_question(&id, "  ", &[]).await.unwrap_err(), "empty_question");
+    let reader = m.remote_only().ask_side_question(&id, "why?", &[]).await;
+    assert_eq!(reader.unwrap_err(), "permission_denied");
+    let codex = m
+        .create_thread(Provider::Codex, f.cwd(), None, None, None, "codex")
+        .await
+        .unwrap();
+    let elsewhere = m.ask_side_question(&codex.thread_id, "why?", &[]).await;
+    assert_eq!(elsewhere.unwrap_err(), "side_question_unsupported");
+    let after = m.get_snapshot(&id).unwrap();
+    assert_eq!((after.seq, after.items.len()), (before.seq, before.items.len()));
+    assert_eq!(after.thread.active_turn_id.as_ref(), Some(&held.turn_id));
+
+    // Effort changes on the running CLI, even mid-turn, and the model it names is kept.
+    let effort = ClaudeSettings {
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    m.update_settings(&id, ProviderSettings::Claude(effort.clone())).await.unwrap();
+    assert_eq!(
+        requests("apply_flag_settings"),
+        [json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}})]
+    );
+    let model = ProviderSettings::Claude(ClaudeSettings {
+        model: Some("fable".into()),
+        ..effort
+    });
+    let updated = m.update_settings(&id, model.clone()).await.unwrap();
+    assert_eq!(updated.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(updated.settings, model);
+    assert_eq!(updated.active_turn_id.as_ref(), Some(&held.turn_id));
+    assert_eq!(requests("initialize").len(), 1);
+    m.interrupt_turn(&id, None, "stop").await.unwrap();
+    until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
+
+    // The CLI rules out a standing grant, so the card offers none.
+    m.send_turn(&id, "ask", None, "ask").await.unwrap();
+    let approval = next_approval(&m, &id).await;
+    assert!(approval.suppress_always_allow_rule);
+    let options: Vec<_> = approval.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(options, ["accept", "decline", "cancel"]);
+    assert_eq!(serde_json::to_value(&approval).unwrap()["suppress_always_allow_rule"], true);
+    m.resolve_approval(&approval.approval_id, decision(&approval, "decline")).unwrap();
+    until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
+    m.shutdown().await;
 }
