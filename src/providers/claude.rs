@@ -116,14 +116,11 @@ fn credentials_from_oauth(
 ) -> Option<AccountCredentials> {
     let token = string_at(Some(oauth), "/accessToken")?;
     let org = string_at(Some(oauth), "/organizationUuid");
-    let uuid = string_at(Some(oauth), "/accountUuid");
-    if org
-        .zip(identity.org_uuid.as_deref())
-        .is_some_and(|(a, b)| a != b)
-        || uuid
-            .zip(identity.account_uuid.as_deref())
-            .is_some_and(|(a, b)| a != b)
-    {
+    if oauth_identity_conflicts(
+        oauth,
+        identity.org_uuid.as_deref(),
+        identity.account_uuid.as_deref(),
+    ) {
         return None;
     }
     Some(AccountCredentials {
@@ -142,6 +139,43 @@ fn credentials_from_oauth(
     })
 }
 
+fn oauth_identity_conflicts(oauth: &Value, org: Option<&str>, uuid: Option<&str>) -> bool {
+    string_at(Some(oauth), "/organizationUuid")
+        .zip(org)
+        .is_some_and(|(a, b)| a != b)
+        || string_at(Some(oauth), "/accountUuid")
+            .zip(uuid)
+            .is_some_and(|(a, b)| a != b)
+}
+
+fn oauth_conflicts_with_account(oauth: &Value, account: &AccountRecord) -> bool {
+    let uuid = account_uuid(account, None).filter(|id| uuid::Uuid::try_parse(id).is_ok());
+    oauth_identity_conflicts(oauth, organization_uuid(account, None), uuid)
+}
+
+async fn local_keychain_credentials(include_keychain: bool) -> Option<Vec<u8>> {
+    if include_keychain && cfg!(target_os = "macos") {
+        read_macos_keychain(KEYCHAIN_SERVICE).await
+    } else {
+        None
+    }
+}
+
+async fn read_file_or_keychain<T>(
+    home: &Path,
+    keychain: impl Future<Output = Option<Vec<u8>>>,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    match fs::read(home.join(".claude/.credentials.json"))
+        .ok()
+        .as_deref()
+        .and_then(&decode)
+    {
+        Some(value) => Some(value),
+        None => decode(&keychain.await?),
+    }
+}
+
 async fn local_login(
     include_keychain: bool,
 ) -> Option<(AccountCredentials, Option<String>, Option<String>)> {
@@ -149,14 +183,7 @@ async fn local_login(
     let home = dirs::home_dir()?;
     #[cfg(unix)]
     let _lock = shared_home_lock(&home)?;
-    local_login_in(&home, async {
-        if include_keychain && cfg!(target_os = "macos") {
-            read_macos_keychain(KEYCHAIN_SERVICE).await
-        } else {
-            None
-        }
-    })
-    .await
+    local_login_in(&home, local_keychain_credentials(include_keychain)).await
 }
 
 async fn local_login_in(
@@ -174,11 +201,7 @@ async fn local_login_in(
         );
         Some((creds, plan))
     };
-    let file = fs::read(home.join(".claude/.credentials.json")).ok();
-    let (credentials, plan) = match file.as_deref().and_then(decode) {
-        Some(login) => login,
-        None => decode(&keychain.await?)?,
-    };
+    let (credentials, plan) = read_file_or_keychain(home, keychain, decode).await?;
     if identity != local_identity_at(&local_config_path(home)) {
         return None;
     }
@@ -551,21 +574,30 @@ impl KeychainUndo {
 }
 
 #[cfg(target_os = "macos")]
-async fn prepare_keychain_write(
-    home: &Path,
-    oauth: &Value,
-) -> Result<(String, KeychainUndo), String> {
+async fn existing_keychain_item() -> Result<(String, Option<Value>), String> {
     let metadata = find_keychain_item(&["-s", KEYCHAIN_SERVICE]).await?;
-    let account = metadata
-        .as_deref()
-        .and_then(keychain_account)
-        .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "claude".into());
+    let account = match &metadata {
+        Some(bytes) => {
+            keychain_account(bytes).ok_or("기존 Claude Keychain 계정을 확인할 수 없습니다")?
+        }
+        None => std::env::var("USER")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "claude".into()),
+    };
     let current = find_keychain_item(&["-s", KEYCHAIN_SERVICE, "-a", &account, "-w"]).await?;
     if metadata.is_some() && current.is_none() {
         return Err("기존 Claude Keychain 계정을 확인할 수 없습니다".into());
     }
-    let previous = existing_credentials(current.as_deref())?;
+    Ok((account, existing_credentials(current.as_deref())?))
+}
+
+#[cfg(target_os = "macos")]
+async fn prepare_keychain_write(
+    home: &Path,
+    oauth: &Value,
+) -> Result<(String, KeychainUndo), String> {
+    let (account, previous) = existing_keychain_item().await?;
     let seed = if previous.is_none() {
         existing_credentials(
             read_optional_file(&home.join(".claude/.credentials.json"))?.as_deref(),
@@ -679,6 +711,14 @@ fn shared_home_lock(home: &Path) -> Option<fs::File> {
     Some(lock)
 }
 
+#[cfg(unix)]
+fn exclusive_home_lock(home: &Path) -> Result<fs::File, String> {
+    let lock = fs::File::open(home).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("Claude 로컬 계정 잠금 실패: {e}"))?;
+    Ok(lock)
+}
+
 /// Switch the CLI login, backing up each existing file and publishing its identity last.
 pub async fn activate_local_account(
     account: &AccountRecord,
@@ -692,12 +732,7 @@ pub async fn activate_local_account(
     tokio::spawn(async move {
         let _guard = LOCAL_AUTH.lock().await;
         #[cfg(unix)]
-        let _lock = {
-            let lock = fs::File::open(&home).map_err(|e| e.to_string())?;
-            lock.try_lock()
-                .map_err(|e| format!("Claude 로컬 계정 잠금 실패: {e}"))?;
-            lock
-        };
+        let _lock = exclusive_home_lock(&home)?;
         #[cfg(target_os = "macos")]
         let (write, undo) = {
             let (line, undo) = prepare_keychain_write(&home, &oauth).await?;
@@ -784,69 +819,207 @@ pub fn matches_active_local_identity(
     }
 }
 
-fn pull_matching_file_credentials(home: &Path, account: &mut AccountRecord) -> Option<String> {
-    let identity = local_identity_at(&local_config_path(home));
-    if !matches_active_local_identity(account, &identity) {
+fn adopt_live_local_credentials(
+    account: &mut AccountRecord,
+    identity: &ActiveLocalIdentity,
+    mut live: AccountCredentials,
+    force_adopt_different_refresh: bool,
+) -> Option<String> {
+    if !matches_active_local_identity(account, identity) {
         return None;
     }
-    let bytes = fs::read(home.join(".claude/.credentials.json")).ok()?;
-    let mut value = decode_credential_json(&bytes)?;
-    // Older file-only installations used a flat accessToken / access_token.
-    if value.get("claudeAiOauth").is_none() && value.get("accessToken").is_none() {
-        let token = string_at(Some(&value), "/access_token")?.to_owned();
-        value["accessToken"] = json!(token);
-    }
-    let oauth = value.get("claudeAiOauth").unwrap_or(&value);
-    let mut live = credentials_from_oauth(oauth, &identity)?;
-    if local_identity_at(&local_config_path(home)) != identity {
+    let token = nonempty(live.access_token.as_deref())?.to_owned();
+    let live_org = nonempty(live.external_account_id.as_deref());
+    if live_org
+        .zip(nonempty(identity.org_uuid.as_deref()))
+        .is_some_and(|(a, b)| a != b)
+    {
         return None;
     }
-    let token = live.access_token.clone()?;
     if let Some(saved) = &account.credentials {
-        if live
-            .external_account_id
-            .as_ref()
-            .zip(saved.external_account_id.as_ref())
-            .is_some_and(|(a, b)| a != b)
-        {
+        let saved_org = nonempty(saved.external_account_id.as_deref());
+        if live_org.zip(saved_org).is_some_and(|(a, b)| a != b) {
             return None;
         }
-        // nocap may already have refreshed this login while the CLI file still contains
-        // the expired token pair. Retain the newer rotation across subsequent syncs.
-        if live
+        let live_refresh = nonempty(live.refresh_token.as_deref());
+        let saved_refresh = nonempty(saved.refresh_token.as_deref());
+        let different_rotation = (live_refresh.is_some() && live_refresh != saved_refresh)
+            || Some(token.as_str()) != nonempty(saved.access_token.as_deref());
+        let older_and_expired = live
             .expires_at
             .zip(saved.expires_at)
-            .is_some_and(|(disk, vault)| disk < vault && disk <= Utc::now().timestamp() + 120)
-        {
+            .is_some_and(|(local, vault)| local < vault && local <= Utc::now().timestamp() + 120);
+        if older_and_expired && !(force_adopt_different_refresh && different_rotation) {
             return None;
         }
-        // An organization alone doesn't identify a person. With no saved email, require
-        // continuity of at least one token before adopting newly rotated credentials.
-        if nonempty(account.email.as_deref()).is_none()
-            && saved.access_token != live.access_token
-            && !saved
-                .refresh_token
-                .as_ref()
-                .zip(live.refresh_token.as_ref())
-                .is_some_and(|(a, b)| a == b)
-        {
-            return None;
-        }
-        live.refresh_token = live.refresh_token.or_else(|| saved.refresh_token.clone());
-        live.external_account_id = live
-            .external_account_id
-            .or_else(|| saved.external_account_id.clone());
+        live.refresh_token = live_refresh.or(saved_refresh).map(str::to_owned);
+        live.external_account_id = live_org.or(saved_org).map(str::to_owned);
     }
     account.credentials = Some(live);
     Some(token)
 }
 
-async fn pull_active_local_credentials(account: &mut AccountRecord) -> Option<String> {
+async fn pull_matching_local_credentials(
+    home: &Path,
+    account: &mut AccountRecord,
+    force_adopt_different_refresh: bool,
+    keychain: impl Future<Output = Option<Vec<u8>>>,
+) -> Option<String> {
+    let identity = local_identity_at(&local_config_path(home));
+    if !matches!(
+        account.source,
+        AccountSource::LocalAuto | AccountSource::OAuth
+    ) || !matches_active_local_identity(account, &identity)
+    {
+        return None;
+    }
+    let live = read_file_or_keychain(home, keychain, |bytes| {
+        let mut value = decode_credential_json(bytes)?;
+        // Older file-only installations used a flat accessToken / access_token.
+        if value.get("claudeAiOauth").is_none() && value.get("accessToken").is_none() {
+            let token = string_at(Some(&value), "/access_token")?.to_owned();
+            value["accessToken"] = json!(token);
+        }
+        let oauth = value.get("claudeAiOauth").unwrap_or(&value);
+        if oauth_conflicts_with_account(oauth, account) {
+            return None;
+        }
+        credentials_from_oauth(oauth, &identity)
+    })
+    .await?;
+    if identity != local_identity_at(&local_config_path(home)) {
+        return None;
+    }
+    adopt_live_local_credentials(account, &identity, live, force_adopt_different_refresh)
+}
+
+async fn pull_active_local_credentials(
+    account: &mut AccountRecord,
+    include_keychain: bool,
+    adopt_on_refresh_failure: bool,
+) -> Option<String> {
     let _guard = LOCAL_AUTH.lock().await;
     let home = dirs::home_dir()?;
     #[cfg(unix)]
     let _lock = shared_home_lock(&home)?;
-    pull_matching_file_credentials(&home, account)
+    pull_matching_local_credentials(
+        &home,
+        account,
+        adopt_on_refresh_failure,
+        local_keychain_credentials(include_keychain),
+    )
+    .await
+}
+
+fn patch_existing_oauth_tokens(
+    existing: Option<Value>,
+    account: &AccountRecord,
+    active: &ActiveLocalIdentity,
+) -> Result<Value, String> {
+    let Some(mut payload) = existing else {
+        return Ok(json!({"claudeAiOauth": build_oauth_credentials(account, None)?}));
+    };
+    let root = payload
+        .as_object_mut()
+        .ok_or("Claude 자격 증명 JSON 형식 오류")?;
+    let oauth = root.entry("claudeAiOauth").or_insert_with(|| json!({}));
+    if !oauth.is_object() {
+        return Err("Claude OAuth 자격 증명 JSON 형식 오류".into());
+    }
+    if oauth_identity_conflicts(
+        oauth,
+        active.org_uuid.as_deref(),
+        active.account_uuid.as_deref(),
+    ) || oauth_conflicts_with_account(oauth, account) {
+        return Err("Claude 로컬 자격 증명의 계정이 일치하지 않습니다".into());
+    }
+    let creds = account
+        .credentials
+        .as_ref()
+        .ok_or("Claude OAuth 자격 증명이 없습니다")?;
+    let expiry_ms = creds
+        .expires_at
+        .and_then(|sec| sec.checked_mul(1000))
+        .ok_or("Claude 토큰 만료 시간 오류")?;
+    oauth["accessToken"] = json!(access_token(account)?);
+    if let Some(refresh) = nonempty(creds.refresh_token.as_deref()) {
+        oauth["refreshToken"] = json!(refresh);
+    }
+    oauth["expiresAt"] = json!(expiry_ms);
+    Ok(payload)
+}
+
+fn mirror_file_tokens(
+    home: &Path,
+    account: &AccountRecord,
+    active: &ActiveLocalIdentity,
+    create_missing: bool,
+) -> Result<(), String> {
+    let dir = home.join(".claude");
+    let path = dir.join(".credentials.json");
+    let previous = read_optional_file(&path)?;
+    if previous.is_none() && !create_missing {
+        return Ok(());
+    }
+    let existing = existing_credentials(previous.as_deref())?;
+    let payload = patch_existing_oauth_tokens(existing, account, active)?;
+    if local_identity_at(&local_config_path(home)) == *active {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        atomic_write_private(
+            &path,
+            &serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn mirror_keychain_tokens(
+    home: &Path,
+    account: &AccountRecord,
+    active: &ActiveLocalIdentity,
+) -> Result<(), String> {
+    let (item, existing) = existing_keychain_item().await?;
+    let seed = match existing {
+        Some(value) => Some(value),
+        None => existing_credentials(
+            read_optional_file(&home.join(".claude/.credentials.json"))?.as_deref(),
+        )?,
+    };
+    let payload = patch_existing_oauth_tokens(seed, account, active)?;
+    // The CLI can switch identities while security is waiting for a Keychain prompt.
+    if local_identity_at(&local_config_path(home)) == *active {
+        write_keychain(keychain_write_line(&item, &payload)?).await?;
+    }
+    Ok(())
+}
+
+async fn mirror_refreshed_tokens_to_local(account: &AccountRecord) {
+    let active = read_active_local_full_identity();
+    if !matches_active_local_identity(account, &active) {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else { return };
+    let _guard = LOCAL_AUTH.lock().await;
+    #[cfg(unix)]
+    let _lock = match exclusive_home_lock(&home) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(%error, "Claude 로컬 토큰 동기화 실패");
+            return;
+        }
+    };
+    if local_identity_at(&local_config_path(&home)) != active {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = mirror_keychain_tokens(&home, account, &active).await {
+        tracing::warn!(%error, "Claude Keychain 토큰 동기화 실패");
+    }
+    if let Err(error) = mirror_file_tokens(&home, account, &active, !cfg!(target_os = "macos")) {
+        tracing::warn!(%error, "Claude 자격 증명 파일 동기화 실패");
+    }
 }
 
 fn can_refresh_account(account: &AccountRecord) -> bool {
@@ -882,17 +1055,17 @@ fn access_token(account: &AccountRecord) -> Result<&str, String> {
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
     if account.source == AccountSource::LocalAuto {
-        pull_active_local_credentials(account).await;
+        pull_active_local_credentials(account, false, false).await;
     }
     if refresh_due(account, Utc::now().timestamp()) {
-        refresh_oauth_token(client, account).await?;
+        refresh_oauth_token_with_local_sync(client, account).await?;
     }
 
     let token = access_token(account)?.to_owned();
     let mut usage = fetch_usage(client, &token).await?;
-    if usage.is_none() && account.source == AccountSource::LocalAuto {
+    if usage.is_none() {
         // The CLI may have rotated the selected account while the usage request was in flight.
-        if let Some(fresh) = pull_active_local_credentials(account)
+        if let Some(fresh) = pull_active_local_credentials(account, true, true)
             .await
             .filter(|t| t != &token)
         {
@@ -900,7 +1073,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         }
     }
     if usage.is_none() && can_refresh_account(account) {
-        refresh_oauth_token(client, account).await?;
+        refresh_oauth_token_with_local_sync(client, account).await?;
         usage = fetch_usage(client, access_token(account)?).await?;
     }
     let usage_val = usage.ok_or_else(|| "Claude API HTTP 401 Unauthorized".to_owned())?;
@@ -1017,15 +1190,8 @@ pub async fn consume_reset_credit(
         .and_then(|b| b.grant_id.clone())
         .ok_or_else(|| "해당 Claude 리셋권(grant_id)을 찾을 수 없습니다".to_owned())?;
 
-    if account.source == AccountSource::OAuth {
-        let needs_refresh = account
-            .credentials
-            .as_ref()
-            .and_then(|c| c.expires_at)
-            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
-        if needs_refresh {
-            refresh_oauth_token(client, account).await?;
-        }
+    if refresh_due(account, Utc::now().timestamp()) {
+        refresh_oauth_token_with_local_sync(client, account).await?;
     }
 
     let token = account
@@ -1146,12 +1312,73 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
 
     if let Some(creds) = account.credentials.as_mut() {
         creds.access_token = Some(body.access_token);
-        if let Some(new_rt) = body.refresh_token {
-            creds.refresh_token = Some(new_rt);
+        if let Some(new_rt) = nonempty(body.refresh_token.as_deref()) {
+            creds.refresh_token = Some(new_rt.to_owned());
         }
         creds.expires_at = Some(Utc::now().timestamp() + body.expires_in);
     }
     Ok(())
+}
+
+async fn refresh_oauth_token_with_local_sync(
+    client: &Client,
+    account: &mut AccountRecord,
+) -> Result<(), String> {
+    let is_active_local =
+        matches_active_local_identity(account, &read_active_local_full_identity());
+    if !is_active_local {
+        return refresh_oauth_token(client, account).await;
+    }
+    refresh_active_oauth_token(
+        account,
+        |a| Box::pin(pull_active_local_credentials(a, true, true)),
+        |a| {
+            let client = client.clone();
+            Box::pin(async move {
+                refresh_oauth_token(&client, a).await?;
+                mirror_refreshed_tokens_to_local(a).await;
+                Ok(())
+            })
+        },
+    )
+    .await
+}
+
+type AuthFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+async fn refresh_active_oauth_token(
+    account: &mut AccountRecord,
+    mut pull: impl FnMut(&mut AccountRecord) -> AuthFuture<'_, Option<String>>,
+    mut refresh: impl FnMut(&mut AccountRecord) -> AuthFuture<'_, Result<(), String>>,
+) -> Result<(), String> {
+    let was_due = refresh_due(account, Utc::now().timestamp());
+    let previous_access = access_token(account).ok().map(str::to_owned);
+    if let Some(local) = pull(account).await
+        && !refresh_due(account, Utc::now().timestamp())
+        // When a usage 401 triggered refresh, the same unexpired token already failed.
+        && (was_due || Some(local.as_str()) != previous_access.as_deref())
+    {
+        return Ok(());
+    }
+    let error = match refresh(account).await {
+        Err(error) if error.contains("400") || error.contains("401") => error,
+        result => return result,
+    };
+    // The CLI may have redeemed the single-use refresh token during our HTTP request.
+    let attempted = account.credentials.clone();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if pull(account).await.is_some()
+        && let Some(live) = &account.credentials
+        && attempted.as_ref().is_none_or(|old| {
+            old.access_token != live.access_token || old.refresh_token != live.refresh_token
+        })
+    {
+        if !refresh_due(account, Utc::now().timestamp()) {
+            return Ok(());
+        }
+        return refresh(account).await.map_err(|_| error);
+    }
+    Err(error)
 }
 
 /// A 401 permits credential recovery. Propagate other errors without retrying.
@@ -1420,7 +1647,7 @@ fn five_hour_command(bin: &Path, enriched_path: &str, token: &str) -> Command {
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
     if refresh_due(account, Utc::now().timestamp()) {
         // A token near expiry can still be used if proactive refresh is unavailable.
-        let _ = refresh_oauth_token(client, account).await;
+        let _ = refresh_oauth_token_with_local_sync(client, account).await;
     }
     let token = access_token(account)?;
 
@@ -1499,6 +1726,15 @@ mod tests {
 
     fn read_json(path: &Path) -> Value {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn active_oauth_home() -> TempHome {
+        let home = TempHome::new();
+        update_claude_json_file(
+            &home.0.join(".claude.json"),
+            json!({"accountUuid":"account-a", "organizationUuid":"org-a", "emailAddress":"a@example.test"}),
+        ).unwrap();
+        home
     }
 
     #[cfg(unix)]
@@ -1846,8 +2082,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn local_sync_rejects_cross_account_tokens_and_preserves_rotation() {
+    #[tokio::test]
+    async fn local_sync_rejects_cross_account_tokens_and_preserves_rotation() {
         let home = TempHome::new();
         let config = home.0.join(".claude.json");
         let disk = home.0.join(".claude/.credentials.json");
@@ -1867,13 +2103,26 @@ mod tests {
             json!({"organizationUuid":"org-a", "emailAddress":"a@example.test", "accountUuid":"account-a"}),
         ] {
             update_claude_json_file(&config, identity).unwrap();
-            assert!(pull_matching_file_credentials(&home.0, &mut account).is_none());
+            assert!(
+                pull_matching_local_credentials(
+                    &home.0,
+                    &mut account,
+                    false,
+                    std::future::ready(None)
+                )
+                .await
+                .is_none()
+            );
             assert_eq!(account.credentials, saved);
         }
         oauth["accountUuid"] = json!("account-a");
         oauth["organizationUuid"] = json!("other-org");
         write_login(&oauth);
-        assert!(pull_matching_file_credentials(&home.0, &mut account).is_none());
+        assert!(
+            pull_matching_local_credentials(&home.0, &mut account, false, std::future::ready(None))
+                .await
+                .is_none()
+        );
         assert_eq!(account.credentials, saved);
         oauth["organizationUuid"] = json!("org-a");
         write_login(&oauth);
@@ -1883,17 +2132,270 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pull_matching_file_credentials(&home.0, &mut account).as_deref(),
+            pull_matching_local_credentials(&home.0, &mut account, false, std::future::ready(None))
+                .await
+                .as_deref(),
             Some("rotated")
         );
         // A refresh performed by nocap must survive the next read of the expired CLI file.
         oauth["expiresAt"] = json!(1);
         oauth["refreshToken"] = json!("expired-refresh");
         write_login(&oauth);
-        assert!(pull_matching_file_credentials(&home.0, &mut account).is_none());
+        assert!(
+            pull_matching_local_credentials(&home.0, &mut account, false, std::future::ready(None))
+                .await
+                .is_none()
+        );
         let creds = account.credentials.unwrap();
         assert_eq!(creds.refresh_token.as_deref(), Some("next"));
         assert_eq!(creds.expires_at, Some(1796412821));
+    }
+
+    #[tokio::test]
+    async fn active_oauth_adopts_expired_keychain_rotation() {
+        let home = active_oauth_home();
+        let path = home.0.join(".claude/.credentials.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"unreadable JSON").unwrap();
+        let now = Utc::now().timestamp();
+        // The CLI has the unconsumed refresh token, even when both access tokens just expired.
+        for (vault_expiry, force, adopt) in [
+            (Some(now - 1), false, false),
+            (Some(now - 1), true, true),
+            (Some(now - 2), false, true),
+            (Some(now - 3), false, true),
+            (None, false, true),
+        ] {
+            let mut account = fixture_account();
+            account.credentials.as_mut().unwrap().expires_at = vault_expiry;
+            let saved = account.credentials.clone();
+            let bytes = json!({"claudeAiOauth": {
+                "accessToken":"cli-access", "refreshToken":"cli-refresh", "expiresAt":(now - 2) * 1000
+            }}).to_string().into_bytes();
+            let token = pull_matching_local_credentials(&home.0, &mut account, force, async {
+                Some(bytes)
+            })
+            .await;
+            if adopt {
+                assert_eq!(token.as_deref(), Some("cli-access"));
+                let creds = account.credentials.unwrap();
+                assert_eq!(creds.refresh_token.as_deref(), Some("cli-refresh"));
+                assert_eq!(creds.expires_at, Some(now - 2));
+            } else {
+                assert!(token.is_none());
+                assert_eq!(account.credentials, saved);
+            }
+        }
+    }
+
+    #[test]
+    fn forced_adoption_checks_org_and_preserves_missing_fields() {
+        let mut account = fixture_account();
+        let identity = ActiveLocalIdentity {
+            email: account.email.clone(),
+            ..Default::default()
+        };
+        let mut live = account.credentials.clone().unwrap();
+        live.expires_at = Some(1);
+        assert!(
+            adopt_live_local_credentials(&mut account, &identity, live.clone(), true).is_none()
+        );
+        live.access_token = Some("rotated-access".into());
+        live.refresh_token = Some(" ".into());
+        live.external_account_id = Some("other-org".into());
+        assert!(
+            adopt_live_local_credentials(&mut account, &identity, live.clone(), true).is_none()
+        );
+        live.external_account_id = None;
+        assert_eq!(
+            adopt_live_local_credentials(&mut account, &identity, live, true).as_deref(),
+            Some("rotated-access")
+        );
+        let creds = account.credentials.unwrap();
+        assert_eq!(creds.refresh_token.as_deref(), Some("fixture-refresh"));
+        assert_eq!(creds.external_account_id.as_deref(), Some("org-a"));
+    }
+
+    #[tokio::test]
+    async fn inactive_or_switched_oauth_never_adopts_keychain_credentials() {
+        let home = active_oauth_home();
+        let mut account = fixture_account();
+        let saved = account.credentials.clone();
+        let token = pull_matching_local_credentials(&home.0, &mut account, true, async {
+            update_claude_json_file(&home.0.join(".claude.json"),
+                json!({"emailAddress":"b@example.test", "organizationUuid":"org-a"})).unwrap();
+            Some(br#"{"claudeAiOauth":{"accessToken":"other-access","refreshToken":"other-refresh"}}"#.to_vec())
+        }).await;
+        assert!(token.is_none());
+        assert_eq!(account.credentials, saved);
+        assert!(
+            pull_matching_local_credentials(&home.0, &mut account, true, async {
+                panic!("inactive account opened the Keychain")
+            })
+            .await
+            .is_none()
+        );
+        assert_eq!(account.credentials, saved);
+    }
+
+    #[test]
+    fn patch_existing_oauth_tokens_preserves_cli_metadata_and_siblings() {
+        let mut account = fixture_account();
+        let active = ActiveLocalIdentity {
+            account_uuid: Some("account-a".into()),
+            org_uuid: Some("org-a".into()),
+            email: account.email.clone(),
+        };
+        let original = json!({"mcpOAuth":{"server":{"accessToken":"mcp-access"}}, "claudeAiOauth":{
+            "accessToken":"old", "refreshToken":"old-refresh", "expiresAt":1,
+            "scopes":["user:plugins", "user:profile"], "accountUuid":"account-a", "organizationUuid":"org-a",
+            "subscriptionType":"max", "rateLimitTier":"custom", "unknown":{"keep":true}
+        }});
+        let mut expected = original.clone();
+        expected["claudeAiOauth"]["accessToken"] = json!("fixture-access");
+        expected["claudeAiOauth"]["refreshToken"] = json!("fixture-refresh");
+        expected["claudeAiOauth"]["expiresAt"] = json!(1796412821000_i64);
+        assert_eq!(
+            patch_existing_oauth_tokens(Some(original.clone()), &account, &active).unwrap(),
+            expected
+        );
+        account.credentials.as_mut().unwrap().refresh_token = None;
+        expected["claudeAiOauth"]["refreshToken"] = json!("old-refresh");
+        assert_eq!(
+            patch_existing_oauth_tokens(Some(original.clone()), &account, &active).unwrap(),
+            expected
+        );
+        let mut other = original;
+        other["claudeAiOauth"]["accountUuid"] = json!("account-b");
+        assert!(patch_existing_oauth_tokens(Some(other), &account, &active).is_err());
+    }
+
+    #[test]
+    fn file_mirror_respects_missing_files_and_account_switches() {
+        let home = active_oauth_home();
+        let config = home.0.join(".claude.json");
+        let active = local_identity_at(&config);
+        let path = home.0.join(".claude/.credentials.json");
+        let mut account = fixture_account();
+        mirror_file_tokens(&home.0, &account, &active, false).unwrap();
+        assert!(!path.exists());
+        mirror_file_tokens(&home.0, &account, &active, true).unwrap();
+        let initial = read_json(&path);
+        account.credentials.as_mut().unwrap().refresh_token = Some("rotated".into());
+        mirror_file_tokens(&home.0, &account, &active, false).unwrap();
+        let mut expected = initial;
+        expected["claudeAiOauth"]["refreshToken"] = json!("rotated");
+        assert_eq!(read_json(&path), expected);
+        #[cfg(unix)]
+        assert_private(&path);
+        update_claude_json_file(&config, json!({"emailAddress":"b@example.test"})).unwrap();
+        mirror_file_tokens(&home.0, &fixture_account(), &active, false).unwrap();
+        assert_eq!(read_json(&path), expected);
+    }
+
+    #[tokio::test]
+    async fn refresh_race_repulls_and_retries_only_a_changed_expired_pair() {
+        let home = active_oauth_home();
+        let now = Utc::now().timestamp();
+        for (status, rotated, cli_expiry, retry_succeeds, expected_attempts, ok) in [
+            ("400", true, now - 1, true, 2, true),
+            ("401", true, now + 3600, false, 1, true),
+            ("400", false, now - 1, false, 1, false),
+            ("400", true, now - 1, false, 2, false),
+            ("503", true, now - 1, false, 1, false),
+        ] {
+            let mut account = fixture_account();
+            account.credentials.as_mut().unwrap().expires_at = Some(now);
+            let mut attempts = vec![];
+            let mut pulls = 0;
+            let result = refresh_active_oauth_token(
+                &mut account,
+                |a| {
+                    pulls += 1;
+                    let mut oauth = build_oauth_credentials(a, None).unwrap();
+                    if pulls == 2 && rotated {
+                        oauth["accessToken"] = json!("cli-access");
+                        oauth["refreshToken"] = json!("cli-refresh");
+                        oauth["expiresAt"] = json!(cli_expiry * 1000);
+                    }
+                    let bytes = json!({"claudeAiOauth":oauth}).to_string().into_bytes();
+                    let path = home.0.clone();
+                    Box::pin(async move {
+                        pull_matching_local_credentials(&path, a, true, async { Some(bytes) }).await
+                    })
+                },
+                |a| {
+                    attempts.push(
+                        a.credentials
+                            .as_ref()
+                            .unwrap()
+                            .refresh_token
+                            .clone()
+                            .unwrap(),
+                    );
+                    let result = match attempts.len() {
+                        1 => Err(format!("HTTP {status}")),
+                        2 if retry_succeeds => {
+                            a.credentials.as_mut().unwrap().access_token = Some("renewed".into());
+                            Ok(())
+                        }
+                        2 => Err("retry failed".into()),
+                        _ => panic!("more than one retry"),
+                    };
+                    Box::pin(std::future::ready(result))
+                },
+            )
+            .await;
+            assert_eq!(
+                result,
+                if ok {
+                    Ok(())
+                } else {
+                    Err(format!("HTTP {status}"))
+                }
+            );
+            assert_eq!(pulls, if status == "503" { 1 } else { 2 });
+            assert_eq!(attempts.len(), expected_attempts);
+            assert_eq!(attempts[0], "fixture-refresh");
+            if expected_attempts == 2 {
+                assert_eq!(attempts[1], "cli-refresh");
+            }
+            if ok {
+                assert_eq!(
+                    access_token(&account).unwrap(),
+                    if retry_succeeds {
+                        "renewed"
+                    } else {
+                        "cli-access"
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_refresh_for_a_fresh_pull_but_refreshes_an_already_rejected_access_token() {
+        let mut account = fixture_account();
+        account.credentials.as_mut().unwrap().expires_at = Some(1);
+        let mut attempts = 0;
+        for expected_attempts in [0, 1] {
+            refresh_active_oauth_token(
+                &mut account,
+                |a| {
+                    let c = a.credentials.as_mut().unwrap();
+                    c.expires_at = Some(Utc::now().timestamp() + 3600);
+                    c.access_token = Some("fresh-cli-access".into());
+                    Box::pin(std::future::ready(c.access_token.clone()))
+                },
+                |_| {
+                    attempts += 1;
+                    Box::pin(std::future::ready(Ok(())))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, expected_attempts);
+        }
     }
 
     #[tokio::test]
