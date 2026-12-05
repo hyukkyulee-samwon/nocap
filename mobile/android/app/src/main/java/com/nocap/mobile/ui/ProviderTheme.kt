@@ -51,9 +51,9 @@ internal enum class StepStyle {
 }
 
 /**
- * Everything that makes a chat look like its provider's own app. One skin is
- * active while a thread is open; the home screen and the drawer stay on the
- * neutral zinc theme.
+ * The look of an open chat. Every provider shares one calm workspace palette,
+ * matching the Mac; a provider shows only in its micro-accents ([accent],
+ * [accentInk], [send], [action], [pulse]), its emblem and its step rows.
  */
 @Immutable
 internal data class ProviderChatSkin(
@@ -78,7 +78,7 @@ internal data class ProviderChatSkin(
     val userShape: Shape,
     val userAlignEnd: Boolean,
     val userMaxWidth: Dp,
-    /** Claude marks the user's turn with a prompt chevron, as Claude Code does. */
+    /** Draws a prompt chevron in front of the user's turn. Off in the unified workspace. */
     val userPrompt: Boolean,
     // Steps and cards
     val stepStyle: StepStyle,
@@ -125,163 +125,113 @@ internal data class ProviderChatSkin(
 internal val LocalChatSkin = staticCompositionLocalOf<ProviderChatSkin?> { null }
 
 private val Terracotta = Color(0xFFD97757)
-private val GoogleBlue = Color(0xFF1A73E8)
+private val TerracottaDark = Color(0xFFE5896B)
+private val GeminiBlue = Color(0xFF2563EB)
+private val GeminiBlueDark = Color(0xFF60A5FA)
+private val MonoInk = Color(0xFF111318)
+private val MonoPaper = Color(0xFFF4F5F7)
 
-internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSkin = when (provider) {
-    Provider.Codex -> codexSkin(dark)
-    Provider.Claude -> claudeSkin(dark)
-    Provider.Antigravity -> antigravitySkin(dark)
+/**
+ * The four Herdr inbox states, the same on both themes and on the Mac. Use for
+ * dots, rails and tinted pills; [ink] gives the tone that stays readable as text.
+ */
+internal object StatusColors {
+    val NeedsYou = Color(0xFFF59E0B)
+    val Working = Color(0xFF3B82F6)
+    val Done = Color(0xFF10B981)
+    val Idle = Color(0xFF71717A)
+
+    fun of(status: AgentInboxStatus): Color = when (status) {
+        AgentInboxStatus.NeedsYou -> NeedsYou
+        AgentInboxStatus.Working -> Working
+        AgentInboxStatus.DoneUnread -> Done
+        AgentInboxStatus.Idle -> Idle
+    }
+
+    /** The state colour deepened or lifted until it clears WCAG AA as small text on the workspace canvas. */
+    fun ink(status: AgentInboxStatus, dark: Boolean): Color = when (status) {
+        AgentInboxStatus.NeedsYou -> if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
+        AgentInboxStatus.Working -> if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+        AgentInboxStatus.DoneUnread -> if (dark) Color(0xFF34D399) else Color(0xFF047857)
+        AgentInboxStatus.Idle -> if (dark) Color(0xFF939AA8) else Color(0xFF646B7A)
+    }
 }
 
-// ChatGPT: white or charcoal, monochrome, pill shapes.
-private fun codexSkin(dark: Boolean): ProviderChatSkin {
-    val ink = if (dark) Color(0xFFECECEC) else Color(0xFF0D0D0D)
-    val canvas = if (dark) Color(0xFF212121) else Color.White
-    return ProviderChatSkin(
-        provider = Provider.Codex, dark = dark,
-        canvas = canvas, topBar = canvas,
-        divider = if (dark) Color(0xFF303030) else Color(0xFFEBEBEB),
-        ink = ink,
-        inkMuted = if (dark) Color(0xFFB4B4B4) else Color(0xFF5D5D5D),
-        accent = ink, accentInk = ink,
-        link = if (dark) Color(0xFF7AB7FF) else Color(0xFF2563EB),
-        userBubble = if (dark) Color(0xFF2F2F2F) else Color(0xFFF4F4F4),
-        userBubbleBorder = null,
-        userInk = ink,
-        userShape = RoundedCornerShape(22.dp),
-        userAlignEnd = true, userMaxWidth = 300.dp, userPrompt = false,
-        stepStyle = StepStyle.Inline,
-        card = if (dark) Color(0xFF2A2A2A) else Color(0xFFF9F9F9),
-        cardBorder = if (dark) Color(0xFF383838) else Color(0xFFEBEBEB),
-        cardShape = RoundedCornerShape(12.dp),
-        pulse = ink,
-        success = if (dark) Color(0xFF34D399) else Color(0xFF047857),
-        // Code and command blocks are near-black on both themes.
-        code = Color(0xFF171717), codeHeader = Color(0xFF262626),
-        codeInk = Color(0xFFECECEC), codeMuted = Color(0xFFA3A3A3),
-        codeBorder = if (dark) Color(0xFF303030) else Color(0xFF171717),
-        inlineCode = if (dark) Color(0xFF3A3A3A) else Color(0xFFECECEC),
-        inlineCodeInk = ink,
-        quoteBar = if (dark) Color(0xFF4A4A4A) else Color(0xFFD9D9D9),
-        composer = if (dark) Color(0xFF303030) else Color.White,
-        composerBorder = if (dark) Color(0xFF424242) else Color(0xFFDFDFDF),
-        composerFocusedBorder = if (dark) Color(0xFF5E5E5E) else Color(0xFFBDBDBD),
-        composerShape = RoundedCornerShape(26.dp),
-        composerElevation = 3.dp,
-        send = if (dark) Color.White else Color(0xFF0D0D0D),
-        onSend = if (dark) Color(0xFF0D0D0D) else Color.White,
-        sendShape = CircleShape,
-        action = if (dark) Color.White else Color(0xFF0D0D0D),
-        onAction = if (dark) Color(0xFF0D0D0D) else Color.White,
-        chip = if (dark) Color(0xFF3A3A3A) else Color(0xFFF4F4F4),
-        chipBorder = if (dark) Color(0xFF4A4A4A) else Color(0xFFE5E5E5),
-        chipShape = CircleShape, buttonShape = CircleShape,
-        sheet = if (dark) Color(0xFF2F2F2F) else Color.White,
-        titleFont = FontFamily.SansSerif, latinFont = null,
-        prose = TextStyle(fontSize = 16.sp, lineHeight = 26.sp),
-    )
+/** The micro-accents that are all a provider changes on the shared workspace. */
+private class ProviderAccent(
+    val accent: Color, val accentInk: Color, val link: Color,
+    val send: Color, val onSend: Color, val action: Color, val onAction: Color,
+    val stepStyle: StepStyle,
+)
+
+private fun providerAccent(provider: Provider, dark: Boolean): ProviderAccent = when (provider) {
+    // Codex: monochrome. Links take a quiet blue, since ink-coloured links read as plain text.
+    Provider.Codex -> {
+        val mono = if (dark) MonoPaper else MonoInk
+        val onMono = if (dark) MonoInk else Color.White
+        ProviderAccent(mono, mono, if (dark) GeminiBlueDark else GeminiBlue, mono, onMono, mono, onMono, StepStyle.Inline)
+    }
+    // Claude: terracotta. White on terracotta is too faint for small text, so light deepens the ink and the labelled fill.
+    Provider.Claude -> {
+        val accent = if (dark) TerracottaDark else Terracotta
+        val ink = if (dark) TerracottaDark else Color(0xFFA8502F)
+        ProviderAccent(accent, ink, ink, accent, if (dark) MonoInk else Color.White,
+            if (dark) TerracottaDark else Color(0xFFB85632), if (dark) MonoInk else Color.White, StepStyle.Tree)
+    }
+    // Antigravity: Gemini blue.
+    Provider.Antigravity -> {
+        val accent = if (dark) GeminiBlueDark else GeminiBlue
+        val on = if (dark) Color(0xFF0C0D10) else Color.White
+        ProviderAccent(accent, accent, accent, accent, on, accent, on, StepStyle.Card)
+    }
 }
 
-// Claude: warm cream or espresso, terracotta, serif.
-private fun claudeSkin(dark: Boolean): ProviderChatSkin {
-    val ink = if (dark) Color(0xFFF3F1EA) else Color(0xFF1F1E1C)
-    val canvas = if (dark) Color(0xFF262624) else Color(0xFFFAF9F5)
-    val accentInk = if (dark) Color(0xFFE8997A) else Color(0xFFA8502F)
+/**
+ * One workspace for every provider: OLED Pro in the dark, Clean Pro in the
+ * light. Canvas, cards, bubble, composer, shapes and type are identical across
+ * providers; only the [ProviderAccent] differs.
+ */
+internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSkin {
+    val tint = providerAccent(provider, dark)
+    val canvas = if (dark) Color(0xFF0C0D10) else Color.White
+    val card = if (dark) Color(0xFF14171F) else Color(0xFFF7F8FA)
+    val bubble = if (dark) Color(0xFF1C202B) else Color(0xFFF1F3F7)
+    val border = if (dark) Color(0xFF232734) else Color(0xFFE5E7EB)
+    val ink = if (dark) Color(0xFFF2F4F8) else Color(0xFF111318)
+    val inkMuted = if (dark) Color(0xFF939AA8) else Color(0xFF646B7A)
     return ProviderChatSkin(
-        provider = Provider.Claude, dark = dark,
-        canvas = canvas, topBar = canvas,
-        divider = if (dark) Color(0xFF393834) else Color(0xFFE8E4D9),
-        ink = ink,
-        inkMuted = if (dark) Color(0xFFA6A39A) else Color(0xFF6B6A63),
-        accent = Terracotta, accentInk = accentInk, link = accentInk,
-        userBubble = if (dark) Color(0xFF1E1E1C) else Color(0xFFF0EEE6),
-        userBubbleBorder = if (dark) Color(0xFF383733) else Color(0xFFE4E0D4),
-        userInk = ink,
-        userShape = RoundedCornerShape(16.dp),
-        userAlignEnd = false, userMaxWidth = 340.dp, userPrompt = true,
-        stepStyle = StepStyle.Tree,
-        card = if (dark) Color(0xFF2E2D2A) else Color(0xFFF4F1E8),
-        cardBorder = if (dark) Color(0xFF3B3A36) else Color(0xFFE8E4D9),
-        cardShape = RoundedCornerShape(10.dp),
-        pulse = Terracotta,
-        success = if (dark) Color(0xFF4EBA65) else Color(0xFF2C7A39),
-        code = if (dark) Color(0xFF1F1E1D) else Color.White,
-        codeHeader = if (dark) Color(0xFF2C2B28) else Color(0xFFF0EEE6),
-        codeInk = ink,
-        codeMuted = if (dark) Color(0xFFA6A39A) else Color(0xFF6B6A63),
-        codeBorder = if (dark) Color(0xFF383733) else Color(0xFFE4E0D4),
-        inlineCode = if (dark) Color(0xFF34332F) else Color(0xFFEFEBE0),
-        // Claude sets inline code in a warm red-brown.
-        inlineCodeInk = accentInk,
-        quoteBar = if (dark) Color(0xFF524F47) else Color(0xFFD1CCBD),
-        composer = if (dark) Color(0xFF30302E) else Color.White,
-        composerBorder = if (dark) Color(0xFF45443E) else Color(0xFFDDD8CA),
-        composerFocusedBorder = if (dark) Color(0xFF605E55) else Color(0xFFC3BCA8),
-        composerShape = RoundedCornerShape(20.dp),
-        composerElevation = 1.dp,
-        send = Terracotta, onSend = Color.White,
-        sendShape = RoundedCornerShape(12.dp),
-        // White on terracotta is too faint for a label, so light deepens the fill and dark darkens the text.
-        action = if (dark) Terracotta else Color(0xFFB85632),
-        onAction = if (dark) Color(0xFF1F1E1C) else Color.White,
-        chip = if (dark) Color(0xFF3A3A37) else Color(0xFFF5F4EE),
-        chipBorder = if (dark) Color(0xFF4A4943) else Color(0xFFE4E0D4),
-        chipShape = RoundedCornerShape(9.dp), buttonShape = RoundedCornerShape(12.dp),
-        sheet = if (dark) Color(0xFF30302E) else Color(0xFFFAF9F5),
-        titleFont = FontFamily.Serif, latinFont = FontFamily.Serif,
-        prose = TextStyle(fontSize = 16.5.sp, lineHeight = 27.sp),
-    )
-}
-
-// Antigravity: cool blue-white or deep navy, Google Blue, outlined cards.
-private fun antigravitySkin(dark: Boolean): ProviderChatSkin {
-    val ink = if (dark) Color(0xFFE3E8F0) else Color(0xFF1B1F26)
-    val canvas = if (dark) Color(0xFF13161C) else Color(0xFFF8FAFD)
-    val accentInk = if (dark) Color(0xFF8AB4F8) else Color(0xFF1967D2)
-    val border = if (dark) Color(0xFF2A3344) else Color(0xFFDFE6F2)
-    return ProviderChatSkin(
-        provider = Provider.Antigravity, dark = dark,
-        canvas = canvas, topBar = canvas,
-        divider = if (dark) Color(0xFF252D3D) else Color(0xFFE1E8F4),
-        ink = ink,
-        inkMuted = if (dark) Color(0xFF9AA6B8) else Color(0xFF5A6474),
-        accent = if (dark) Color(0xFF4C8DF6) else GoogleBlue,
-        accentInk = accentInk, link = accentInk,
-        userBubble = if (dark) Color(0xFF1E2B45) else Color(0xFFE8F0FE),
-        userBubbleBorder = if (dark) Color(0xFF2D4066) else Color(0xFFD2E3FC),
-        userInk = if (dark) Color(0xFFE2ECFF) else Color(0xFF17305A),
-        userShape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomEnd = 20.dp, bottomStart = 20.dp),
+        provider = provider, dark = dark,
+        canvas = canvas,
+        topBar = if (dark) Color(0xFF111318) else Color.White,
+        divider = border,
+        ink = ink, inkMuted = inkMuted,
+        accent = tint.accent, accentInk = tint.accentInk, link = tint.link,
+        userBubble = bubble, userBubbleBorder = null, userInk = ink,
+        userShape = RoundedCornerShape(18.dp),
         userAlignEnd = true, userMaxWidth = 320.dp, userPrompt = false,
-        stepStyle = StepStyle.Card,
-        card = if (dark) Color(0xFF1A202B) else Color.White,
-        cardBorder = border,
+        stepStyle = tint.stepStyle,
+        card = card, cardBorder = border,
         cardShape = RoundedCornerShape(12.dp),
-        pulse = if (dark) Color(0xFF669DF6) else GoogleBlue,
-        success = if (dark) Color(0xFF81C995) else Color(0xFF188038),
-        code = if (dark) Color(0xFF0F1218) else Color(0xFFF0F4FA),
-        codeHeader = if (dark) Color(0xFF1A202B) else Color(0xFFE4EBF6),
-        codeInk = ink,
-        codeMuted = if (dark) Color(0xFF9AA6B8) else Color(0xFF5A6474),
-        codeBorder = border,
-        inlineCode = if (dark) Color(0xFF252D3D) else Color(0xFFE4EBF6),
-        inlineCodeInk = ink,
-        quoteBar = if (dark) Color(0xFF34435E) else Color(0xFFC2D3EE),
-        composer = if (dark) Color(0xFF1C222E) else Color.White,
-        composerBorder = if (dark) Color(0xFF2E3A50) else Color(0xFFCFDDF2),
-        composerFocusedBorder = if (dark) Color(0xFF669DF6) else GoogleBlue,
-        composerShape = RoundedCornerShape(22.dp),
+        pulse = tint.accent,
+        success = if (dark) Color(0xFF34D399) else Color(0xFF047857),
+        code = if (dark) Color(0xFF0F1115) else card,
+        codeHeader = if (dark) Color(0xFF171A22) else bubble,
+        codeInk = ink, codeMuted = inkMuted, codeBorder = border,
+        inlineCode = bubble, inlineCodeInk = ink,
+        quoteBar = if (dark) Color(0xFF2F3545) else Color(0xFFD5D9E0),
+        composer = if (dark) card else Color.White,
+        composerBorder = border,
+        composerFocusedBorder = if (dark) Color(0xFF3A4052) else Color(0xFFC5CAD3),
+        composerShape = RoundedCornerShape(20.dp),
         composerElevation = 0.dp,
-        send = if (dark) Color(0xFF4C8DF6) else GoogleBlue,
-        onSend = Color.White,
+        send = tint.send, onSend = tint.onSend,
         sendShape = CircleShape,
-        action = if (dark) Color(0xFF8AB4F8) else GoogleBlue,
-        onAction = if (dark) Color(0xFF062E6F) else Color.White,
-        chip = if (dark) Color(0xFF252D3D) else Color(0xFFF1F5FB),
-        chipBorder = if (dark) Color(0xFF2E3A50) else border,
-        chipShape = RoundedCornerShape(8.dp), buttonShape = CircleShape,
-        sheet = if (dark) Color(0xFF1C222E) else canvas,
+        action = tint.action, onAction = tint.onAction,
+        chip = bubble, chipBorder = border,
+        chipShape = RoundedCornerShape(8.dp), buttonShape = RoundedCornerShape(10.dp),
+        sheet = if (dark) card else Color.White,
         titleFont = FontFamily.SansSerif, latinFont = null,
-        prose = TextStyle(fontSize = 16.sp, lineHeight = 25.sp, letterSpacing = .1.sp),
+        prose = TextStyle(fontSize = 15.sp, lineHeight = 23.sp),
     )
 }
 
@@ -331,12 +281,12 @@ internal fun contrastRatio(a: Color, b: Color): Double {
  */
 @Composable
 internal fun ProviderEmblem(provider: Provider, modifier: Modifier = Modifier, size: Dp = 20.dp, dark: Boolean = isSystemInDarkTheme()) {
-    val disc = if (dark) Color(0xFFECECEC) else Color(0xFF0D0D0D)
-    val knot = if (dark) Color(0xFF212121) else Color.White
+    val disc = if (dark) MonoPaper else MonoInk
+    val knot = if (dark) MonoInk else Color.White
     Canvas(modifier.size(size)) {
         when (provider) {
             Provider.Codex -> codexKnot(disc, knot)
-            Provider.Claude -> claudeSpark(Terracotta)
+            Provider.Claude -> claudeSpark(if (dark) TerracottaDark else Terracotta)
             Provider.Antigravity -> antigravitySpark()
         }
     }
