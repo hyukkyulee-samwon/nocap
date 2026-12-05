@@ -641,14 +641,23 @@ fn find_switch_account<'a>(
     query: &str,
 ) -> Result<&'a SwitchAccount, &'static str> {
     let query = query.trim();
+    let (provider, query) = match query.split_once(':') {
+        Some((p, q)) if p.eq_ignore_ascii_case("claude") => (Some(ProviderKind::Claude), q.trim()),
+        Some((p, q)) if p.eq_ignore_ascii_case("codex") => (Some(ProviderKind::Codex), q.trim()),
+        Some((p, q)) if p.eq_ignore_ascii_case("antigravity") || p.eq_ignore_ascii_case("agy") => {
+            (Some(ProviderKind::Antigravity), q.trim())
+        }
+        _ => (None, query),
+    };
     if query.is_empty() {
         return Err("계정 이메일, 라벨 또는 ID를 입력하세요");
     }
-    if let Some(exact) = accounts.iter().find(|a| a.id == query) {
+    let accounts = accounts.iter().filter(|a| provider.is_none_or(|p| p == a.provider));
+    if let Some(exact) = accounts.clone().find(|a| a.id == query) {
         return exact.is_switchable().then_some(exact).ok_or("전환할 수 없는 계정입니다");
     }
     let query = query.to_lowercase();
-    let eligible = accounts.iter().filter(|acc| acc.is_switchable());
+    let eligible = accounts.filter(|acc| acc.is_switchable());
     let mut exact = eligible.clone()
         .filter(|a| {
             a.label.to_lowercase() == query || a.email.as_ref().is_some_and(|e| e.to_lowercase() == query)
@@ -673,14 +682,14 @@ struct SwitchResult {
 }
 
 enum SwitchError {
-    Unreachable(reqwest::Error),
+    Unreachable,
     Failed(String),
 }
 
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(err) => write!(formatter, "로컬 데몬에 연결할 수 없습니다 ({err})"),
+            Self::Unreachable => formatter.write_str("로컬 데몬에 연결할 수 없습니다. nocap 앱을 실행한 후 다시 시도하세요."),
             Self::Failed(message) => formatter.write_str(message),
         }
     }
@@ -688,6 +697,16 @@ impl std::fmt::Display for SwitchError {
 
 fn daemon_unreachable(error: &reqwest::Error) -> bool {
     error.is_connect() && !error.is_timeout()
+}
+
+impl From<reqwest::Error> for SwitchError {
+    fn from(error: reqwest::Error) -> Self {
+        if daemon_unreachable(&error) {
+            Self::Unreachable
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
 }
 
 fn switch_url(provider: ProviderKind, id: &str) -> reqwest::Url {
@@ -711,14 +730,7 @@ async fn request_switch(
         .post(switch_url(provider, id))
         .timeout(std::time::Duration::from_secs(30))
         .send()
-        .await
-        .map_err(|e| {
-            if daemon_unreachable(&e) {
-                SwitchError::Unreachable(e)
-            } else {
-                SwitchError::Failed(e.to_string())
-            }
-        })?;
+        .await?;
     decode_switch_response(response).await
 }
 
@@ -763,7 +775,7 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
+        .map_err(|e| SwitchError::from(e).to_string())?
         .json()
         .await
         .map_err(|e| e.to_string())?;
@@ -796,7 +808,7 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
                 acc.id
             );
         }
-        println!("nocap switch <email|label|id>");
+        println!("nocap switch [claude:|codex:|antigravity:|agy:]<email|label|id>");
     }
     Ok(())
 }
@@ -809,7 +821,7 @@ async fn switch_for_run(http: &reqwest::Client, provider: ProviderKind, id: &str
             }
             return Ok(());
         }
-        Err(SwitchError::Unreachable(_)) => {}
+        Err(SwitchError::Unreachable) => {}
         Err(error) => return Err(error.to_string()),
     }
 
@@ -848,6 +860,19 @@ async fn switch_for_run(http: &reqwest::Client, provider: ProviderKind, id: &str
         println!("{note}");
     }
     Ok(())
+}
+
+fn run_needs_switch(accounts: &Value, provider: &str, id: &str) -> bool {
+    let row = accounts.as_array().and_then(|rows| rows.iter().find(|row| {
+        !id.is_empty() && row["id"].as_str() == Some(id) && row["provider"].as_str() == Some(provider)
+    }));
+    match row {
+        Some(a) if a["enabled"] == true && a["has_credentials"] == true => a["is_active_local"] != true,
+        _ => {
+            eprintln!("⚠️ 자동 전환할 수 없어 현재 로그인으로 {provider} 클라이언트를 실행합니다.");
+            false
+        }
+    }
 }
 
 /// Smart Cook-Order router (`nocap run [--task coding|writing|reasoning] [--dry-run] [prompt]`).
@@ -922,14 +947,11 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
         return;
     }
 
-    let is_active = dash_val["accounts"].as_array()
-        .and_then(|accounts| accounts.iter().find(|a| a["id"].as_str() == Some(acc_id)))
-        .and_then(|a| a["is_active_local"].as_bool())
-        .unwrap_or(false);
+    let needs_switch = run_needs_switch(&dash_val["accounts"], provider, acc_id);
     match provider {
         "codex" => {
             // Ensure ~/.codex/auth.json points to this exact #1 Codex account
-            if !is_active && !acc_id.is_empty() {
+            if needs_switch {
                 println!("⚡ Codex CLI 계정 자동 전환 중 → {label} ...");
                 let switched_via_daemon = match http
                     .post(format!("{SERVER_URL}/api/accounts/{acc_id}/activate-codex?lang=ko"))
@@ -972,7 +994,7 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
             }
         }
         "claude" => {
-            if !is_active && !acc_id.is_empty() {
+            if needs_switch {
                 println!("⚡ Claude CLI 계정 자동 전환 중 → {label} ...");
                 if let Err(error) = switch_for_run(&http, ProviderKind::Claude, acc_id).await {
                     eprintln!("❌ Claude 계정 전환 실패: {error}");
@@ -990,7 +1012,7 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
             }
         }
         "antigravity" => {
-            if !is_active {
+            if needs_switch {
                 println!("⚡ Antigravity 계정 자동 전환 중 → {label} ...");
                 if let Err(error) = switch_for_run(&http, ProviderKind::Antigravity, acc_id).await {
                     eprintln!("❌ Antigravity 계정 전환 실패: {error}");
@@ -1189,6 +1211,32 @@ mod switch_tests {
         assert_eq!(find_switch_account(&accounts, "o@Ex").unwrap().id, "a1234");
         for q in ["@example", "123", "missing", " "] {
             assert!(find_switch_account(&accounts, q).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_qualifiers_disambiguate_shared_emails() {
+        let email = "ai@example.com";
+        let mut accounts = [account("a", "A", email), account("b", "B", email), account("c", "C", email)];
+        accounts[1].provider = ProviderKind::Codex;
+        accounts[2].provider = ProviderKind::Antigravity;
+        assert!(find_switch_account(&accounts, email).is_err());
+        for (prefix, id) in [("claude", "a"), ("CODEX", "b"), ("agy", "c"), ("AntiGravity", "c")] {
+            assert_eq!(find_switch_account(&accounts, &format!("{prefix}:{email}")).unwrap().id, id);
+        }
+        assert!(find_switch_account(&accounts, "claude:b").is_err());
+        assert!(find_switch_account(&accounts, "agy: ").is_err());
+    }
+
+    #[test]
+    fn run_switches_only_to_an_enabled_credentialed_inactive_row() {
+        let mut rows = json!([{"id": "a", "provider": "claude", "enabled": true, "has_credentials": true}]);
+        assert!(run_needs_switch(&rows, "claude", "a"));
+        assert!(!run_needs_switch(&rows, "claude", "missing"));
+        for (field, value) in [("enabled", false), ("has_credentials", false), ("is_active_local", true)] {
+            rows[0][field] = json!(value);
+            assert!(!run_needs_switch(&rows, "claude", "a"));
+            rows[0][field] = json!(!value);
         }
     }
 

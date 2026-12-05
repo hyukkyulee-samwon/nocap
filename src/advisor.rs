@@ -243,8 +243,8 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
             }
         }
         ProviderKind::Claude => {
-            if p.contains("20x") || p.contains("200") {
-                ("Max 20x", 200.0, 4_000_000_000)
+            if p.contains("ultra") || p.contains("20x") || p.contains("200") {
+                ("Ultra", 200.0, 4_000_000_000)
             } else if p.contains("5x") || p.contains("100") {
                 ("Max 5x", 100.0, 1_200_000_000)
             } else if p.contains("max") {
@@ -511,7 +511,7 @@ pub(crate) fn resolve_active_claude_account_id(
             .and_then(|c| c.external_account_id.as_deref())
             .zip(active.org_uuid.as_deref())
             .is_some_and(|(id, local)| !id.trim().is_empty() && id.trim() == local.trim());
-        let rank = if uuid_matches || org_matches { 2 } else { 1 };
+        let rank = if uuid_matches { 3 } else if org_matches { 2 } else { 1 };
         if rank > best_rank {
             best = Some(&acc.id);
             best_rank = rank;
@@ -1940,6 +1940,32 @@ mod tests {
                 Some(id)
             );
             accounts.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn claude_uuid_beats_local_default_in_the_same_organization() {
+        let mut active = local_identity();
+        active.org_uuid = Some("org-a".into());
+        let id = format!("claude-oauth-{}", active.account_uuid.as_deref().unwrap());
+        let mut local = claude_login("claude-local-default");
+        local.source = AccountSource::LocalAuto;
+        local.credentials = Some(serde_json::from_value(serde_json::json!({
+            "external_account_id": "org-a"
+        })).unwrap());
+        let mut oauth = claude_login(&id);
+        oauth.credentials = local.credentials.clone();
+        let mut accounts = [local, oauth];
+        for _ in 0..2 {
+            assert_eq!(resolve_active_claude_account_id(&accounts, &active).as_ref(), Some(&id));
+            accounts.reverse();
+        }
+    }
+
+    #[test]
+    fn claude_ultra_and_legacy_plan_names_share_a_baseline() {
+        for plan in ["Ultra", "Max 20x", "$200"] {
+            assert_eq!(infer_tier_baseline(ProviderKind::Claude, Some(plan)), ("Ultra", 200.0, 4_000_000_000));
         }
     }
 
