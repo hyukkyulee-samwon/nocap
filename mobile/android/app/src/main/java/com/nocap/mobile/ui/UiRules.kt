@@ -2,7 +2,13 @@ package com.nocap.mobile.ui
 
 import com.nocap.mobile.R
 import com.nocap.mobile.core.ChatItem
+import com.nocap.mobile.core.HarnessThreadSummary
 import com.nocap.mobile.core.Provider
+import com.nocap.mobile.core.RecentWorkspace
+import com.nocap.mobile.core.RemoteRecentSession
+import java.text.Normalizer
+import java.time.Instant
+import java.time.OffsetDateTime
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -135,6 +141,8 @@ internal object ErrorRules {
         "dispatch_cancelled" to R.string.error_dispatch_cancelled,
         "cli_missing" to R.string.error_cli_missing,
         "agy_login_required" to R.string.error_agy_login_required,
+        // Worktree isolation was asked for in a folder that is not a Git repository: another folder is the way out.
+        "not_a_git_repo" to R.string.error_cwd_required,
         "repair_required" to R.string.connection_repair_required,
         "device_offline" to R.string.connection_disconnected,
         "mac_unreachable" to R.string.pairing_error_unreachable,
@@ -394,4 +402,207 @@ internal object DeviceNames {
     private fun isBuildString(value: String) =
         value.startsWith("sdk_", true) || value.contains("gphone", true) || value.contains("emulator", true) ||
             value.startsWith("Android SDK built for", true)
+}
+
+/** The four Herdr inbox states, most urgent first: the declaration order is the urgency order. */
+internal enum class AgentInboxStatus { NeedsYou, Working, DoneUnread, Idle }
+
+/** Live threads split by state. Each list is newest first. */
+internal data class InboxSections(
+    val needsYou: List<HarnessThreadSummary>,
+    val working: List<HarnessThreadSummary>,
+    val doneUnread: List<HarnessThreadSummary>,
+    val idleLive: List<HarnessThreadSummary>,
+) {
+    val isEmpty get() = needsYou.isEmpty() && working.isEmpty() && doneUnread.isEmpty() && idleLive.isEmpty()
+}
+
+/** Text and time helpers shared by the inbox and the project list. */
+private object GroupingText {
+    /** macOS hands out decomposed Hangul in paths; composed, "프로젝트" equals itself wherever it came from. */
+    fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
+
+    fun fold(text: String): String = nfc(text).trim().lowercase()
+
+    /** Whether any of [fields] contains [needle], which is already folded. An empty needle matches everything. */
+    fun matches(needle: String, vararg fields: String?): Boolean =
+        needle.isEmpty() || fields.any { it != null && needle in fold(it) }
+
+    /** Epoch milliseconds of an RFC 3339 timestamp, or 0 for one that is missing or unreadable. */
+    fun millis(timestamp: String?): Long {
+        val text = timestamp?.trim().orEmpty()
+        if (text.isEmpty()) return 0
+        return runCatching { Instant.parse(text).toEpochMilli() }
+            .recoverCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }
+            .getOrDefault(0)
+    }
+}
+
+internal object InboxRules {
+    private val busy = setOf("running", "in_progress", "inProgress", "stopping", "starting", "initializing")
+    private val worktree = Regex("/(?:\\.nocap-worktrees|\\.claude/worktrees)/([^/]+)")
+
+    /**
+     * Where a thread stands. A pending approval outranks a running turn, since
+     * the turn is waiting on it. [unreadDoneIds] holds the threads that finished
+     * a turn the user has not opened yet.
+     */
+    fun statusOf(thread: HarnessThreadSummary, unreadDoneIds: Set<String>): AgentInboxStatus = when {
+        thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
+        thread.status in busy || thread.activeTurnId != null -> AgentInboxStatus.Working
+        thread.threadId in unreadDoneIds -> AgentInboxStatus.DoneUnread
+        else -> AgentInboxStatus.Idle
+    }
+
+    /** Splits [threads] into the inbox sections, keeping those that match [query] and [providerFilter]. */
+    fun partition(
+        threads: List<HarnessThreadSummary>,
+        unreadDoneIds: Set<String>,
+        query: String = "",
+        providerFilter: Provider? = null,
+    ): InboxSections {
+        val needle = GroupingText.fold(query)
+        val byStatus = threads.asSequence()
+            .filter { providerFilter == null || it.provider == providerFilter }
+            .filter { GroupingText.matches(needle, it.title, it.cwd?.let(::folderName), worktreeBadge(it.cwd), it.provider.label) }
+            .sortedByDescending { GroupingText.millis(it.updatedAt) }
+            .groupBy { statusOf(it, unreadDoneIds) }
+        return InboxSections(
+            needsYou = byStatus[AgentInboxStatus.NeedsYou].orEmpty(),
+            working = byStatus[AgentInboxStatus.Working].orEmpty(),
+            doneUnread = byStatus[AgentInboxStatus.DoneUnread].orEmpty(),
+            idleLive = byStatus[AgentInboxStatus.Idle].orEmpty(),
+        )
+    }
+
+    /** The `<slug>` of a worktree under `/.nocap-worktrees/` or `/.claude/worktrees/`, or null for an ordinary folder. */
+    fun worktreeBadge(cwd: String?): String? =
+        cwd?.let { worktree.find(it) }?.groupValues?.get(1)?.let(GroupingText::nfc)?.takeIf { it.isNotBlank() }
+
+    /** The repository a worktree was cut from; any other folder is its own root. */
+    fun projectRoot(cwd: String): String {
+        val path = cwd.trim()
+        val cut = worktree.find(path)?.range?.first ?: return path.trimEnd('/').ifEmpty { path }
+        return path.substring(0, cut).trimEnd('/').ifEmpty { "/" }
+    }
+
+    /** The last path segment, NFC-normalized. */
+    fun folderName(path: String): String = GroupingText.nfc(path.trim().trimEnd('/').substringAfterLast('/'))
+}
+
+/**
+ * A Mac project and every chat in it, whichever provider ran it. [name] is
+ * empty for chats that belong to no folder; the screen names that group itself.
+ */
+internal data class ProjectGroup(
+    val key: String,
+    val name: String,
+    val cwd: String?,
+    val status: AgentInboxStatus,
+    val liveThreads: List<HarnessThreadSummary>,
+    val recentSessions: List<RemoteRecentSession>,
+    val providers: Set<Provider>,
+)
+
+internal object ProjectGroupRules {
+    private class Bucket(var name: String) {
+        var cwd: String? = null
+        val threads = ArrayList<HarnessThreadSummary>()
+        val recents = ArrayList<RemoteRecentSession>()
+        val providers = LinkedHashSet<Provider>()
+    }
+
+    private fun provider(slug: String): Provider? = when (slug.trim().lowercase()) {
+        "codex" -> Provider.Codex
+        "claude" -> Provider.Claude
+        "antigravity", "agy" -> Provider.Antigravity
+        else -> null
+    }
+
+    /**
+     * Groups live threads, archived sessions and known workspaces by the project
+     * name the Mac shows, so one project lists Codex, Claude and Antigravity
+     * together. The name is the one the Mac reports for the folder, else the
+     * folder's own; a worktree counts as the repository it was cut from. An
+     * archived session already open as a live thread is listed once, live.
+     * Projects come most urgent first, then by newest activity.
+     */
+    fun build(
+        threads: List<HarnessThreadSummary>,
+        recents: List<RemoteRecentSession>,
+        workspaces: List<RecentWorkspace>,
+        unreadDoneIds: Set<String>,
+        query: String = "",
+        providerFilter: Provider? = null,
+    ): List<ProjectGroup> {
+        // The Mac's own name for each folder. A workspace entry wins over a session's.
+        val named = HashMap<String, String>()
+        fun learn(path: String?, project: String?) {
+            val name = GroupingText.nfc(project.orEmpty()).trim()
+            if (!path.isNullOrBlank() && name.isNotEmpty()) named.putIfAbsent(GroupingText.nfc(InboxRules.projectRoot(path)), name)
+        }
+        workspaces.forEach { learn(it.path, it.project) }
+        recents.forEach { learn(it.cwd, it.project) }
+
+        val buckets = LinkedHashMap<String, Bucket>()
+        fun bucket(cwd: String?, project: String?): Bucket {
+            val root = cwd?.takeIf { it.isNotBlank() }?.let(InboxRules::projectRoot)
+            val name = root?.let { named[GroupingText.nfc(it)] }
+                ?: GroupingText.nfc(project.orEmpty()).trim().ifEmpty { root?.let(InboxRules::folderName).orEmpty() }
+            val group = buckets.getOrPut(name.lowercase()) { Bucket(name) }
+            if (group.cwd == null) group.cwd = root
+            return group
+        }
+
+        val shown = threads.filter { providerFilter == null || it.provider == providerFilter }
+        // Every live thread hides its archived twin, whether or not the thread itself passes the filters.
+        val live = threads.flatMap { listOfNotNull(it.nativeResumeId, it.threadId) }.toHashSet()
+        for (thread in shown) bucket(thread.cwd, null).apply {
+            this.threads += thread
+            providers += thread.provider
+        }
+        for (recent in recents) {
+            val kind = recent.providerKind
+            if (recent.resumeId in live || recent.id in live) continue
+            if (providerFilter != null && kind != providerFilter) continue
+            bucket(recent.cwd, recent.project).apply {
+                this.recents += recent
+                kind?.let { providers += it }
+            }
+        }
+        // A workspace with no chats yet is still a project to start one in.
+        for (workspace in workspaces) {
+            if (workspace.path.isBlank()) continue
+            val kind = provider(workspace.provider)
+            if (providerFilter != null && kind != providerFilter) continue
+            bucket(workspace.path, workspace.project)
+        }
+
+        val needle = GroupingText.fold(query)
+        return buckets.entries.mapNotNull { (key, group) ->
+            // A query that names the project keeps all of it; otherwise only the chats that match.
+            val whole = GroupingText.matches(needle, group.name)
+            val liveThreads = group.threads
+                .filter { whole || GroupingText.matches(needle, it.title, InboxRules.worktreeBadge(it.cwd)) }
+                .sortedByDescending { GroupingText.millis(it.updatedAt) }
+            val sessions = group.recents
+                .filter { whole || GroupingText.matches(needle, it.title, it.preview) }
+                .sortedByDescending { GroupingText.millis(it.updatedAt) }
+            if (!whole && liveThreads.isEmpty() && sessions.isEmpty()) return@mapNotNull null
+            ProjectGroup(
+                key = key, name = group.name, cwd = group.cwd,
+                status = liveThreads.minOfOrNull { InboxRules.statusOf(it, unreadDoneIds) } ?: AgentInboxStatus.Idle,
+                liveThreads = liveThreads, recentSessions = sessions,
+                providers = if (whole) group.providers.toSet()
+                else (liveThreads.map { it.provider } + sessions.mapNotNull { it.providerKind }).toSet(),
+            )
+        }.sortedWith(
+            compareBy<ProjectGroup> { it.status }
+                .thenByDescending { group ->
+                    maxOf(group.liveThreads.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0,
+                        group.recentSessions.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0)
+                }
+                .thenBy { it.name.lowercase() }
+        )
+    }
 }
