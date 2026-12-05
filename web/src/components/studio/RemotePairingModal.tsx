@@ -51,6 +51,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const [status, setStatus] = useState<RemoteStatus | null>(null);
   const [invite, setInvite] = useState<RemotePairingInvite | null>(null);
   const [now, setNow] = useState(Date.now);
+  const [choice, setChoice] = useState<RemoteStatus['tunnel_mode']>();
   const [bind, setBind] = useState('');
   const [endpoint, setEndpoint] = useState('');
   const [write, setWrite] = useState(false);
@@ -98,13 +99,14 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   }
   const seconds = invite ? Math.max(0, Math.ceil((Date.parse(invite.expires_at) - now) / 1000)) : 0;
   const bindAddress = bind === '127.0.0.1' ? bind : status?.tailscale_ip || '127.0.0.1';
-  const loopback = status?.listening && status.bind_address === '127.0.0.1';
-  const directEndpoint = status?.tailscale_ip ? `http://${status.tailscale_ip}:${status.port}` : '';
-  const serveEndpoint = status?.suggested_endpoint?.startsWith('https://') ? status.suggested_endpoint
+  const mode = status?.enabled ? status.tunnel_mode || 'none'
+    : choice ?? (status?.cloudflared_installed ? 'cloudflare' : 'none');
+  const direct = mode === 'none';
+  const port = status?.port || 4748;
+  const listenAddress = status?.enabled ? status.bind_address : bindAddress;
+  const suggested = listenAddress === status?.tailscale_ip ? `http://${listenAddress}:${port}`
     : status?.tailscale_dns ? `https://${status.tailscale_dns}` : '';
-  const suggested = loopback ? serveEndpoint : directEndpoint || serveEndpoint;
   const phoneEndpoint = endpoint.trim() || suggested;
-  const usableEndpoint = validEndpoint(phoneEndpoint);
   const devices = new Map(status?.devices.map(d => [d.device_id, d]));
   for (const [id, device] of failedRevocations) devices.set(id, device);
   async function copy(value: string) {
@@ -129,45 +131,54 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         <div><strong>{ko ? '원격 게이트웨이' : 'Remote gateway'}</strong>
           <p className="text-[var(--ink-muted)]">{status.listening ? `${status.bind_address}:${status.port}`
             : status.enabled ? (ko ? '연결 대기 중' : 'Waiting for listener') : (ko ? '꺼짐' : 'Off')}</p></div>
-        <button type="button" role="switch" aria-checked={status.enabled} aria-label={ko ? '원격 게이트웨이' : 'Remote gateway'}
-          className="w-10 rounded-full bg-zinc-400 p-0.5 aria-checked:bg-emerald-600"
-          onClick={() => act(async () => {
-            const remote = status.enabled ? await api.disableRemote() : await api.enableRemote({
-              bind_addr: bindAddress, port: status.port || 4748,
-            });
-            setStatus(remote); setEndpoint(''); setInvite(null);
-          })}><span className={'block h-4 w-4 rounded-full bg-white transition-transform ' + (status.enabled ? 'translate-x-5' : '')}/></button>
+        {status.enabled && <button type="button" className={button} onClick={() => act(async () => {
+          setStatus(await api.disableRemote()); setEndpoint(''); setInvite(null);
+        })}>{ko ? '원격 접속 끄기' : 'Disable remote access'}</button>}
       </div>
-      {!status.enabled && <label className="flex items-center justify-between">{ko ? '수신 주소' : 'Listen address'}
+      <fieldset disabled={status.enabled} className="space-y-2">
+        <legend className="mb-1 font-semibold">{ko ? '접속 방식' : 'Connection mode'}</legend>
+        {([
+          ['cloudflare', ko ? '어디서나 접속' : 'Connect from anywhere',
+            ko ? 'Cloudflare HTTPS 터널 · 폰에 VPN 없이 QR 스캔' : 'Cloudflare HTTPS tunnel · scan the QR without a phone VPN'],
+          ['tailscale_serve', 'Tailscale HTTPS', ko ? 'tailscale serve · 내 테일넷 전용' : 'Tailscale Serve · your tailnet only'],
+          ['none', ko ? '로컬/직접 지정' : 'Local / custom endpoint', ''],
+        ] as const).map(([value, label, description]) => <label key={value} className="flex items-start gap-2">
+          <input type="radio" name="remote-mode" checked={mode === value}
+            disabled={value === 'cloudflare' && !status.cloudflared_installed}
+            onChange={() => { setChoice(value); setInvite(null); }}/>
+          <span>{label}{description && <small className="block text-[var(--ink-muted)]">{description}
+            {value === 'cloudflare' && !status.cloudflared_installed && (ko ? ' · cloudflared 설치 필요' : ' · install cloudflared')}</small>}</span>
+        </label>)}
+      </fieldset>
+      {direct && !status.enabled && <label className="flex items-center justify-between">{ko ? '수신 주소' : 'Listen address'}
         <select value={bindAddress} className={button + ' bg-[var(--surface)]'} onChange={e => setBind(e.target.value)}>
           <option>127.0.0.1</option>{status.tailscale_ip && <option>{status.tailscale_ip}</option>}
         </select></label>}
-      <div className="space-y-1 rounded-lg bg-[var(--surface-subtle)] p-3">
-        <p>Tailscale IPv4 · {status.tailscale_ip || (ko ? '감지되지 않음' : 'Undetected')}</p>
-        <p>MagicDNS · {status.tailscale_dns || '—'}</p>
-        {loopback && <>
-          <p role="status">{ko ? '현재 Mac 내부에서만 수신합니다. 휴대전화에서 연결하려면 Tailscale Serve를 설정하고 HTTPS 주소를 확인하세요.'
-            : 'This gateway listens only on the Mac. Configure Tailscale Serve and verify its HTTPS URL from your phone.'}</p>
-          <code className="block break-all pt-1 text-[11px]">tailscale serve --bg http://127.0.0.1:{status.port || 4748}</code>
-        </>}
-      </div>
       {status.last_error && <p role="alert" className="text-[var(--danger-ink)]">{status.last_error}</p>}
-      {status.enabled && <div className="space-y-2.5">
-        <label className="block">{ko ? '휴대전화에서 접속할 주소' : 'Endpoint reachable from your phone'}
-          <input value={endpoint} onChange={e => setEndpoint(e.target.value)} placeholder={suggested}
-            className="mt-1 block w-full rounded-lg border border-[var(--border)] px-2.5 py-2"/></label>
-        {endpoint.trim() && !usableEndpoint && <p role="status">{ko ? 'HTTPS 주소 또는 Tailscale IPv4의 HTTP 주소를 입력하세요.'
+      <div className="space-y-2.5">
+        {direct && <label className="block">{ko ? '휴대전화에서 접속할 주소' : 'Endpoint reachable from your phone'}
+          <input value={endpoint} onChange={e => setEndpoint(e.target.value)} placeholder={suggested || 'https://…'}
+            className="mt-1 block w-full rounded-lg border border-[var(--border)] px-2.5 py-2"/></label>}
+        {direct && endpoint.trim() && !validEndpoint(phoneEndpoint) && <p role="status">{ko ? 'HTTPS 주소 또는 Tailscale IPv4의 HTTP 주소를 입력하세요.'
           : 'Enter an HTTPS URL or an HTTP URL for your Tailscale IPv4 address.'}</p>}
-        <div className="flex gap-4">
-          <label><input type="checkbox" checked={write} onChange={e => setWrite(e.target.checked)}/> {ko ? '원격 채팅 및 설정 허용' : 'Allow remote chat & settings'}</label>
-          <label><input type="checkbox" checked={approvals} onChange={e => setApprovals(e.target.checked)}/> {ko ? '원격 도구 승인 허용' : 'Allow remote tool approvals'}</label>
-        </div>
-        <button type="button" className={button} disabled={!status.listening || !usableEndpoint} onClick={() => act(async () => {
-          const value = await api.createRemotePairing({ endpoint: phoneEndpoint,
+        <fieldset className="space-y-1">
+          <legend className="font-medium">{ko ? '새 페어링 권한 (기본값은 읽기 전용)' : 'New pairing permissions (read-only by default)'}</legend>
+          <label className="block"><input type="checkbox" checked={write} onChange={e => { setWrite(e.target.checked); setInvite(null); }}/> {ko ? '원격 채팅 및 설정 변경 허용' : 'Allow remote chat and settings changes'}</label>
+          <label className="block"><input type="checkbox" checked={approvals} onChange={e => { setApprovals(e.target.checked); setInvite(null); }}/> {ko ? '원격 도구 승인 허용' : 'Allow remote tool approvals'}</label>
+        </fieldset>
+        <button type="button" className={button} disabled={(direct && !validEndpoint(phoneEndpoint)) || (status.enabled && !status.listening)} onClick={() => act(async () => {
+          setInvite(null);
+          if (!status.enabled) {
+            const remote = await api.enableRemote({ bind_addr: direct ? bindAddress : '127.0.0.1', port, tunnel: mode });
+            setStatus(remote);
+          }
+          const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined,
             allow_write: write, allow_approvals: approvals });
           setNow(Date.now()); setInvite(value);
-        })}><QrCode size={15}/>{ko ? '페어링 QR 생성' : 'Generate pairing QR'}</button>
-      </div>}
+        })}><QrCode size={15}/>{status.enabled ? (ko ? '페어링 QR 생성' : 'Generate pairing QR')
+          : (ko ? '원격 접속 켜기 & QR 생성' : 'Enable remote access & generate QR')}</button>
+        {busy && <p role="status">{ko ? '처리 중…' : 'Working…'}</p>}
+      </div>
       {invite && status.enabled && (seconds > 0 ? <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
         <PairingQR uri={invite.pair_uri} ko={ko}/>
         <p className="text-center text-[var(--ink-muted)]">{ko ? '만료까지' : 'Expires in'} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</p>
