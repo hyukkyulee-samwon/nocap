@@ -2,8 +2,11 @@ package com.nocap.mobile.ui
 
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -43,6 +47,7 @@ private val placeholderTitles = setOf("", "openai codex", "codex", "claude code"
 private fun displayTitle(title: String) =
     if (title.trim().lowercase() in placeholderTitles) stringResource(R.string.new_chat) else title
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapViewModel) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -57,6 +62,13 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val snapshot = state.activeSnapshot?.takeIf { it.thread.threadId == state.selectedThreadId }
     val thread = state.threads.find { it.threadId == state.selectedThreadId } ?: snapshot?.thread
     val capability = state.capabilities.find { it.provider == thread?.provider }
+    // An open chat wears its provider's skin. With no chat open the screen, like the drawer, stays neutral zinc.
+    val dark = isSystemInDarkTheme()
+    val skin = thread?.provider?.let { remember(it, dark) { providerChatSkin(it, dark) } }
+    val neutral = MaterialTheme.colorScheme
+    val chatColors = remember(skin, neutral) { skin?.colorScheme(neutral) ?: neutral }
+    val canvas by animateColorAsState(skin?.canvas ?: neutral.background, tween(240), label = "canvas")
+    val topBar by animateColorAsState(skin?.topBar ?: neutral.background, tween(240), label = "topBar")
     // null is closed, "" lets the dialog pick the provider, otherwise a Provider name from a quick-start card.
     var newChat by rememberSaveable { mutableStateOf<String?>(null) }
     var preferences by rememberSaveable { mutableStateOf(false) }
@@ -164,98 +176,138 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             }
         }
     }) {
-        Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, stringResource(R.string.open_menu)) }
-                Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                    Text(thread?.let { displayTitle(it.title) } ?: "nocap", style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    thread?.let { ThreadStatusLine(it) }
-                }
-                // Read-only pairings are explained where the composer would be; this one still needs saying.
-                if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
-                if (diffs.isNotEmpty()) TextButton(onClick = { showDiff = true }) {
-                    Text(stringResource(R.string.diff))
-                    Spacer(Modifier.width(6.dp))
-                    Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(changedLines.toString()) }
-                }
-            }
-            QuotaStrip(state.cookOrder)
-            HorizontalDivider()
-            if (!online) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                ConnectionPill(state.connection)
-                Spacer(Modifier.weight(1f))
-                when (status) {
-                    "disconnected", "error" -> TextButton(enabled = !session.busy, onClick = studio::reconnect) {
-                        Text(stringResource(R.string.reconnect))
-                    }
-                    "auth_revoked" -> TextButton(onClick = { preferences = true }) { Text(stringResource(R.string.connection)) }
-                    else -> Spacer(Modifier.height(40.dp))
-                }
-            }
-            if (status == "update_required") {
-                Notice(listOfNotNull(stringResource(R.string.update_required_detail), state.connection.message).joinToString("\n"), amber())
-            }
-            val rejected = state.lastCommandAck?.takeUnless { it.ok }
-            val problem = (session.error ?: state.lastError ?: rejected?.let { it.error ?: stringResource(R.string.command_declined) }
-                ?: thread?.lastError)?.takeUnless { it == studio.dismissedProblem }
-            if (problem != null) {
-                Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer) {
-                    Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(errorText(problem), Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
-                        IconButton(onClick = { studio.dismissError(problem) }) {
-                            Icon(Icons.Default.Close, stringResource(R.string.dismiss), Modifier.size(18.dp))
+        MaterialTheme(colorScheme = chatColors) {
+            CompositionLocalProvider(LocalChatSkin provides skin) {
+                // The activity pads this screen inside the system bars. Painting past the bounds
+                // carries the provider's canvas under the status and navigation bars as well.
+                Scaffold(Modifier.fillMaxSize().drawBehind {
+                    drawRect(canvas, Offset(-size.width, -size.height), Size(size.width * 3, size.height * 3))
+                }, containerColor = canvas, contentColor = skin?.ink ?: neutral.onBackground,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    topBar = {
+                        Column {
+                            TopAppBar(
+                                title = {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (thread != null) ProviderEmblem(thread.provider, size = 26.dp, dark = dark)
+                                        Column {
+                                            Text(thread?.let { displayTitle(it.title) } ?: "nocap", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.titleMedium, fontFamily = skin?.titleFont,
+                                                fontWeight = if (skin == null) null else FontWeight.SemiBold)
+                                            if (thread != null && skin != null) ThreadStatusLine(thread, skin)
+                                        }
+                                    }
+                                },
+                                navigationIcon = {
+                                    IconButton(onClick = { scope.launch { drawer.open() } }) {
+                                        Icon(Icons.Default.Menu, stringResource(R.string.open_menu))
+                                    }
+                                },
+                                actions = {
+                                    // Read-only pairings are explained where the composer would be; this one still needs saying.
+                                    if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
+                                    if (diffs.isNotEmpty()) TextButton(onClick = { showDiff = true },
+                                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onBackground)) {
+                                        Text(stringResource(R.string.diff))
+                                        Spacer(Modifier.width(6.dp))
+                                        Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(changedLines.toString()) }
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                },
+                                expandedHeight = 56.dp, windowInsets = WindowInsets(0, 0, 0, 0),
+                                colors = TopAppBarDefaults.topAppBarColors(containerColor = topBar, scrolledContainerColor = topBar,
+                                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                                    actionIconContentColor = MaterialTheme.colorScheme.onBackground),
+                            )
+                            QuotaStrip(state.cookOrder)
+                            HorizontalDivider()
+                        }
+                    }) { bars ->
+                    Column(Modifier.fillMaxSize().padding(bars)) {
+                        if (!online) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ConnectionPill(state.connection)
+                            Spacer(Modifier.weight(1f))
+                            // A button fill is not always readable as bare text, so these take the skin's text accent.
+                            val action = ButtonDefaults.textButtonColors(contentColor = skin?.accentInk ?: MaterialTheme.colorScheme.primary)
+                            when (status) {
+                                "disconnected", "error" -> TextButton(enabled = !session.busy, onClick = studio::reconnect, colors = action) {
+                                    Text(stringResource(R.string.reconnect))
+                                }
+                                "auth_revoked" -> TextButton(onClick = { preferences = true }, colors = action) {
+                                    Text(stringResource(R.string.connection))
+                                }
+                                else -> Spacer(Modifier.height(40.dp))
+                            }
+                        }
+                        if (status == "update_required") {
+                            Notice(listOfNotNull(stringResource(R.string.update_required_detail), state.connection.message).joinToString("\n"), amber())
+                        }
+                        val rejected = state.lastCommandAck?.takeUnless { it.ok }
+                        val problem = (session.error ?: state.lastError ?: rejected?.let { it.error ?: stringResource(R.string.command_declined) }
+                            ?: thread?.lastError)?.takeUnless { it == studio.dismissedProblem }
+                        if (problem != null) {
+                            Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer) {
+                                Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(errorText(problem), Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
+                                    IconButton(onClick = { studio.dismissError(problem) }) {
+                                        Icon(Icons.Default.Close, stringResource(R.string.dismiss), Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                        val waiting = state.threads.firstOrNull { it.pendingApprovalCount > 0uL && it.threadId != thread?.threadId }
+                        if (approvals.isEmpty() && waiting != null) {
+                            Surface(onClick = {
+                                reviewThread = waiting.threadId
+                                studio.selectThread(waiting.threadId)
+                            }, modifier = Modifier.fillMaxWidth(), color = amber().copy(alpha = .16f), contentColor = amber()) {
+                                Text(stringResource(R.string.approval_waiting_elsewhere, displayTitle(waiting.title)), Modifier.padding(12.dp),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        if (thread == null || skin == null) {
+                            EmptyState(online, state.threads.isNotEmpty(), canWrite, effectiveAllowWrite, state.capabilities,
+                                state.cookOrder.minByOrNull { it.rank }?.provider, Modifier.weight(1f),
+                                onOpenMenu = { scope.launch { drawer.open() } }) { newChat = it?.name.orEmpty() }
+                        } else {
+                            key(thread.threadId) { ChatCanvas(snapshot, skin, Modifier.weight(1f)) }
+                            if (approvals.isNotEmpty()) {
+                                Surface(onClick = { reviewThread = thread.threadId }, modifier = Modifier.fillMaxWidth(),
+                                    color = amber().copy(alpha = .16f), contentColor = amber()) {
+                                    Text(stringResource(R.string.approval_review, approvals.size), Modifier.padding(12.dp),
+                                        style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                            UnavailableBanner(capability)
+                            val liveSettings = capability?.supportsLiveSettings == true
+                            drafts.SaveableStateProvider(thread.threadId) {
+                                var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
+                                Composer(thread, capability, effectiveAllowWrite, canWrite,
+                                    settings = if (liveSettings) thread.settings else nextTurnSettings,
+                                    turnSettings = if (liveSettings) null else nextTurnSettings, rateLimit = snapshot?.rateLimit,
+                                    onSettings = { if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it },
+                                    studio = studio, skin = skin)
+                            }
                         }
                     }
                 }
-            }
-            val waiting = state.threads.firstOrNull { it.pendingApprovalCount > 0uL && it.threadId != thread?.threadId }
-            if (approvals.isEmpty() && waiting != null) {
-                Surface(onClick = {
-                    reviewThread = waiting.threadId
-                    studio.selectThread(waiting.threadId)
-                }, modifier = Modifier.fillMaxWidth(), color = amber().copy(alpha = .16f), contentColor = amber()) {
-                    Text(stringResource(R.string.approval_waiting_elsewhere, displayTitle(waiting.title)), Modifier.padding(12.dp),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                }
-            }
-            if (thread == null) {
-                EmptyState(online, state.threads.isNotEmpty(), canWrite, effectiveAllowWrite, state.capabilities,
-                    state.cookOrder.minByOrNull { it.rank }?.provider, Modifier.weight(1f),
-                    onOpenMenu = { scope.launch { drawer.open() } }) { newChat = it?.name.orEmpty() }
-            } else {
-                key(thread.threadId) { ChatCanvas(snapshot, thread.provider, Modifier.weight(1f)) }
-                if (approvals.isNotEmpty()) {
-                    Surface(onClick = { reviewThread = thread.threadId }, modifier = Modifier.fillMaxWidth(),
-                        color = amber().copy(alpha = .16f), contentColor = amber()) {
-                        Text(stringResource(R.string.approval_review, approvals.size), Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                UnavailableBanner(capability)
-                val liveSettings = capability?.supportsLiveSettings == true
-                drafts.SaveableStateProvider(thread.threadId) {
-                    var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
-                    Composer(thread, capability, effectiveAllowWrite, canWrite,
-                        settings = if (liveSettings) thread.settings else nextTurnSettings,
-                        turnSettings = if (liveSettings) null else nextTurnSettings, rateLimit = snapshot?.rateLimit,
-                        onSettings = { if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it },
-                        studio = studio)
+
+                // Sheets opened from a chat belong to it, so they wear its skin too.
+                if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
+                if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null) {
+                    ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
+                        reviewThread = null
+                        studio.closeApproval()
+                    }, submitted = studio.submittedApproval?.takeIf { it.threadId == reviewThread },
+                        ack = studio.commandFor("approval")?.ack, skin = skin, onResolve = studio::resolveApproval)
                 }
             }
         }
     }
 
-    if (showDiff) DiffBottomSheet(diffs) { showDiff = false }
-    if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null) {
-        ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
-            reviewThread = null
-            studio.closeApproval()
-        }, submitted = studio.submittedApproval?.takeIf { it.threadId == reviewThread },
-            ack = studio.commandFor("approval")?.ack, onResolve = studio::resolveApproval)
-    }
     newChat?.let { choice ->
         NewThreadDialog(state.capabilities, state.cookOrder, workspaces, Provider.entries.find { it.name == choice }, canWrite,
             studio.commandFor("create")?.ack, { newChat = null }, studio::createThread)
@@ -295,21 +347,24 @@ private fun Notice(text: String, color: Color) {
     }
 }
 
-/** Provider name with a live status: a spinner while the agent is working, a word otherwise. */
+/**
+ * Provider name with a live status: a spinner while the agent is working, a word
+ * otherwise. The emblem beside the title already carries the brand, so the name
+ * is set in the skin's readable accent (plain grey for monochrome Codex).
+ */
 @Composable
-private fun ThreadStatusLine(thread: HarnessThreadSummary) {
+private fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin) {
+    val tone = if (skin.accentInk == skin.ink) skin.inkMuted else skin.accentInk
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        BrandDot(thread.provider)
-        Text(thread.provider.label, color = thread.provider.accent(), style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold)
+        Text(thread.provider.label, color = tone, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
         if (thread.status == "running") {
-            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = thread.provider.accent())
+            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = tone)
         }
         threadStatusLabel(thread.status)?.let {
             Text(it, style = MaterialTheme.typography.labelSmall, color = when (thread.status) {
                 "needs_approval" -> amber()
                 "error" -> MaterialTheme.colorScheme.error
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> skin.inkMuted
             })
         }
     }

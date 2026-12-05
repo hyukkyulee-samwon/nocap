@@ -46,12 +46,12 @@ private class Section(
 )
 
 @Composable
-private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabled: Boolean, skin: ProviderChatSkin?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(onClick = onClick, enabled = enabled, shape = CircleShape,
-        color = if (danger) colors.errorContainer else colors.surfaceContainerHigh,
-        contentColor = (if (danger) colors.onErrorContainer else colors.onSurface).copy(alpha = if (enabled) 1f else .5f),
-        border = BorderStroke(1.dp, if (danger) colors.error.copy(alpha = .6f) else colors.outlineVariant)) {
+    Surface(onClick = onClick, enabled = enabled, shape = skin?.chipShape ?: CircleShape,
+        color = if (danger) colors.errorContainer else skin?.chip ?: colors.surfaceContainerHigh,
+        contentColor = (if (danger) colors.onErrorContainer else skin?.ink ?: colors.onSurface).copy(alpha = if (enabled) 1f else .5f),
+        border = BorderStroke(1.dp, if (danger) colors.error.copy(alpha = .6f) else skin?.chipBorder ?: colors.outlineVariant)) {
         Row(Modifier.padding(start = 9.dp, end = 6.dp, top = 5.dp, bottom = 5.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(if (danger) Icons.Default.Warning else icon, null, Modifier.size(14.dp))
@@ -64,16 +64,20 @@ private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabl
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean, hint: String?, onDismiss: () -> Unit) {
+private fun OptionSheet(
+    title: String, sections: List<Section>, enabled: Boolean, hint: String?, skin: ProviderChatSkin?, onDismiss: () -> Unit,
+) {
     var confirming by remember { mutableStateOf<Pair<Section, Choice>?>(null) }
     fun choose(section: Section, choice: Choice) {
         section.onChoose(choice.id)
         // A single list is a pick-and-go; grouped lists stay open so several values can be set.
         if (sections.size == 1) onDismiss()
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 20.dp)) {
-            Text(title, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.titleLarge)
+            Text(title, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.titleLarge,
+                fontFamily = skin?.titleFont)
             hint?.let {
                 Text(it, Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -99,13 +103,15 @@ private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean
                             }
                         }
                         if (dangerous) Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
-                        if (selected) Icon(Icons.Default.Check, stringResource(R.string.selected), Modifier.size(22.dp))
+                        if (selected) Icon(Icons.Default.Check, stringResource(R.string.selected), Modifier.size(22.dp),
+                            tint = skin?.accentInk ?: LocalContentColor.current)
                         else Spacer(Modifier.size(22.dp))
                     }
                 }
             }
             if (sections.size > 1) {
-                FilledTonalButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 16.dp)) {
+                FilledTonalButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 16.dp),
+                    shape = skin?.buttonShape ?: ButtonDefaults.filledTonalShape) {
                     Text(stringResource(R.string.done))
                 }
             }
@@ -113,6 +119,7 @@ private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean
     }
     confirming?.let { (section, choice) ->
         AlertDialog(onDismissRequest = { confirming = null },
+            containerColor = skin?.sheet ?: AlertDialogDefaults.containerColor,
             icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.error) },
             title = { Text(stringResource(R.string.danger_confirm_title, choice.label)) },
             text = { Text(dangerNote(choice.id.orEmpty()) + "\n\n" + stringResource(R.string.danger_confirm_body)) },
@@ -124,20 +131,26 @@ private fun OptionSheet(title: String, sections: List<Section>, enabled: Boolean
                     Text(stringResource(R.string.danger_confirm_action))
                 }
             },
-            dismissButton = { TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.cancel)) } })
+            dismissButton = {
+                TextButton(onClick = { confirming = null },
+                    colors = ButtonDefaults.textButtonColors(contentColor = skin?.ink ?: MaterialTheme.colorScheme.primary)) {
+                    Text(stringResource(R.string.cancel))
+                }
+            })
     }
 }
 
 /**
  * The provider controls: a `Model · Effort` chip, a permissions chip, and a Speed
  * chip only when the selected model offers tiers. Each opens a sheet listing
- * every option with the current one checked.
+ * every option with the current one checked. With a [skin] the chips and
+ * sheets take the provider's shapes and colours; without one they are neutral.
  */
 @Composable
 internal fun SettingsRibbon(
     settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean,
     rateLimit: LiveRateLimit? = null, appliesNextTurn: Boolean = false, modifier: Modifier = Modifier,
-    onChange: (ProviderSettings) -> Unit,
+    skin: ProviderChatSkin? = null, onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
     fun modelFor(id: String?) = if (id == null) models.find { it.isDefault } else models.find { it.id == id }
@@ -246,30 +259,30 @@ internal fun SettingsRibbon(
 
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false, enabled) { sheet = "model" }
-        if (accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger, enabled) { sheet = "access" }
+        SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false, enabled, skin) { sheet = "model" }
+        if (accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger, enabled, skin) { sheet = "access" }
         if (tiers.isNotEmpty()) {
             val label = tiers.find { it.id == currentTier }?.let { tierLabel(it) } ?: standard
-            SettingChip(label, Icons.Outlined.Bolt, false, enabled) { sheet = "speed" }
+            SettingChip(label, Icons.Outlined.Bolt, false, enabled, skin) { sheet = "speed" }
         }
         if (settings is ProviderSettings.Claude && rateLimit != null) {
             val used = rateLimit.utilization?.let { if (it <= 1.0) it * 100 else it }?.roundToInt()
             Pill(listOfNotNull(stringResource(R.string.rate_limit), rateLimit.windowLabel, used?.let { "$it%" },
                 rateLimit.status.takeIf { it != "allowed" }?.let { SettingsRules.prettify(it) }).joinToString(" · "),
-                Provider.Claude.accent())
+                skin?.accentInk ?: Provider.Claude.accent())
         }
     }
 
     val hint = if (appliesNextTurn) stringResource(R.string.applies_next_turn) else null
     when (sheet) {
         "model" -> OptionSheet(stringResource(if (efforts.isEmpty()) R.string.setting_model else R.string.sheet_model_effort),
-            if (efforts.isEmpty()) listOf(modelSection) else listOf(modelSection, effortSection), enabled, hint) { sheet = null }
-        "access" -> OptionSheet(stringResource(R.string.sheet_access), accessSections, enabled, hint) { sheet = null }
+            if (efforts.isEmpty()) listOf(modelSection) else listOf(modelSection, effortSection), enabled, hint, skin) { sheet = null }
+        "access" -> OptionSheet(stringResource(R.string.sheet_access), accessSections, enabled, hint, skin) { sheet = null }
         "speed" -> OptionSheet(stringResource(R.string.setting_speed), listOf(
             Section(stringResource(R.string.setting_speed), currentTier,
                 listOf(Choice(null, standard)) + tiers.map { Choice(it.id, tierLabel(it), it.description) }) {
                 (settings as? ProviderSettings.Codex)?.let { codex -> onChange(codex.copy(serviceTier = it)) }
-            }), enabled, hint) { sheet = null }
+            }), enabled, hint, skin) { sheet = null }
     }
 }
 
