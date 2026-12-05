@@ -4,18 +4,21 @@ import {
   ArrowLeftRight,
   ArrowUp,
   ArrowUpRight,
+  Bot,
   ChevronDown,
+  ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Download,
   FileText,
   FolderOpen,
   PanelLeftClose,
-  PanelLeftOpen,
-  Plus,
   RefreshCw,
   Search,
   Smartphone,
   Square,
+  SquarePen,
   Terminal,
   X,
 } from 'lucide-react';
@@ -35,8 +38,15 @@ import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFo
 import ChatItemRenderer, { itemDiff, reconcileHistory, PlanCard, PriorConversation, Transcript, type HistoryBoundary } from './studio/ChatItemRenderer';
 import ApprovalCard from './studio/ApprovalCard';
 import DiffDrawer, { DiffStat } from './studio/DiffDrawer';
+import {
+  buildRecent, buildTree, ClaudeProfilePill, isProjectOpen, providerOrder, RecentList, SessionTree, stripMarkdownPreview,
+  toRows, useTreeCollapse, type ChatRow,
+} from './studio/SessionTree';
+import {
+  ChatPaneTools, ConversationSearch, iconButton, isFarFromTop, readingWidth, ScrollTopButton, SIDEBAR_WIDTH_VAR,
+  SidebarReopen, SidebarResizeHandle, useSidebarResize, useStoredFlag, useStoredState, WorkspaceLanding,
+} from './studio/sessionChrome';
 
-const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
 // How far from the end a transcript may sit before "jump to latest" is offered.
 const LATEST_THRESHOLD = 80;
 const fieldClass = 'w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none transition-shadow focus:border-[var(--ink-muted)] focus:ring-2 focus:ring-[var(--ink)]/10';
@@ -52,7 +62,6 @@ const titleFace: Record<ProviderKind, string> = {
 };
 const headerPill = 'inline-flex shrink-0 items-center gap-1.5 border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)]';
 const headerAction = ' transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
-const iconButton = 'rounded-lg p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
 const tintedPill = 'inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--chat-accent-ink)]';
 
 interface Props {
@@ -101,27 +110,10 @@ function useComposerGuard() {
   } };
 }
 
-function stripMarkdownPreview(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, ' [code] ')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*_`#>~]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// Case- and normalization-insensitive: macOS paths arrive as decomposed Hangul.
+const fold = (text: string) => text.normalize('NFC').toLowerCase();
 
-function groupBucket(iso: string, ko: boolean): string {
-  const d = new Date(iso);
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfYesterday = startOfToday - 86400_000;
-  const startOf7d = startOfToday - 7 * 86400_000;
-  const t = d.getTime();
-  if (t >= startOfToday) return ko ? '오늘' : 'Today';
-  if (t >= startOfYesterday) return ko ? '어제' : 'Yesterday';
-  if (t >= startOf7d) return ko ? '지난 7일' : 'Previous 7 Days';
-  return ko ? '이전' : 'Earlier';
-}
+interface FindState { open: boolean; nonce: number; }
 
 export default function SessionsView({ lang, privacy, accounts, recommendations, onActivateCodex, onOpenPairing, onToast }: Props) {
   const ko = lang === 'ko';
@@ -133,9 +125,18 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(
     () => localStorage.getItem('nocap-sessions-sidebar') !== '0',
   );
-  const [sortMode, setSortMode] = useState<'priority' | 'recent'>(() =>
-    localStorage.getItem('nocap-sessions-sort') === 'recent' ? 'recent' : 'priority',
-  );
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const resize = useSidebarResize(rootRef);
+  const [viewMode, setViewMode] = useStoredState<'projects' | 'recent'>('nocap-sessions-view-mode',
+    raw => raw === 'recent' ? 'recent' : 'projects', String);
+  const [showAgents, setShowAgents] = useStoredFlag('nocap-sessions-show-agents', false);
+  const [dockOpen, setDockOpen] = useStoredFlag('nocap-sessions-dock-open', false);
+  const [wide, setWide] = useStoredFlag('nocap-sessions-wide', false);
+  const toggleWide = useCallback(() => setWide(v => !v), [setWide]);
+  const collapse = useTreeCollapse();
+  const [find, setFind] = useState<FindState>({ open: false, nonce: 0 });
+  const openFind = useCallback(() => setFind(f => ({ open: true, nonce: f.nonce + 1 })), []);
+  const closeFind = useCallback(() => setFind(f => f.open ? { ...f, open: false } : f), []);
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderKind>(() => {
     const saved = localStorage.getItem('nocap-sessions-provider');
     return saved === 'codex' || saved === 'claude' || saved === 'antigravity' ? saved : 'all';
@@ -153,10 +154,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const command = useCommandId();
   const top = recommendations.find(r => r.rank === 1);
   const remaining = top?.session_remaining ?? top?.weekly_remaining;
+  const topRemaining = remaining == null ? '—' : (top?.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%';
   const topAccount = accounts.find(a => a.id === top?.account_id);
-  const visibleThreads = stream.threads.filter(t =>
-    (providerFilter === 'all' || t.provider === providerFilter) &&
-    [t.title, t.cwd, t.provider].some(s => s?.toLowerCase().includes(query.trim().toLowerCase())));
+  const needle = fold(query.trim());
+  const searching = needle.length > 0;
   const [loadedDetail, setDetail] = useState<SessionDetail | null>(null);
   const detail = loadedDetail && selectedKey === `${loadedDetail.summary.provider}:${loadedDetail.summary.id}` ? loadedDetail : null;
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -185,6 +186,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     .find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider,
   [recommendations, stream.capabilities]);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
   const [expandedQuotaProv, setExpandedQuotaProv] = useState<ProviderKind | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -210,31 +212,47 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const near = distanceFromBottom <= LATEST_THRESHOLD;
     isNearBottomRef.current = near;
     setShowScrollBottom(!near);
+    setShowScrollTop(isFarFromTop(el));
   }, []);
 
-  // Global ChatGPT-like keyboard shortcuts (Cmd+K search, Cmd+\ sidebar toggle)
+  // What the global shortcuts act on, kept current without re-binding the listener.
+  const shortcuts = useRef({ newChat: () => {}, canFind: false });
+
+  // The shortcuts every AI app shares: ⌘K search, ⌘\ sidebar, ⌘⇧O new chat, ⌘F find.
+  // Matched by physical key as well: under a Hangul layout the K key can report ㅏ and \ reports ₩.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const modal = () => !!document.querySelector('dialog[open]');
+      if ((key === 'k' || e.code === 'KeyK') && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen(true);
-        setTimeout(() => searchInputRef.current?.focus(), 20);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }, 20);
+      } else if (e.key === '\\' || e.code === 'Backslash') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if ((key === 'o' || e.code === 'KeyO') && e.shiftKey) {
+        e.preventDefault();
+        if (!modal()) shortcuts.current.newChat();
+      } else if ((key === 'f' || e.code === 'KeyF') && !e.shiftKey && shortcuts.current.canFind && !modal()) {
+        e.preventDefault();
+        openFind();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [openFind]);
+
+  // A find belongs to the conversation it was opened in.
+  useEffect(() => closeFind(), [selectedKey, closeFind]);
 
   useEffect(() => {
     localStorage.setItem('nocap-sessions-sidebar', sidebarOpen ? '1' : '0');
   }, [sidebarOpen]);
-
-  useEffect(() => {
-    localStorage.setItem('nocap-sessions-sort', sortMode);
-  }, [sortMode]);
 
   useEffect(() => {
     localStorage.setItem('nocap-sessions-provider', providerFilter);
@@ -246,21 +264,17 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     } else localStorage.removeItem('nocap-sessions-selected');
   }, [selectedKey]);
 
-  // Provider burn-priority score map (highest enabled account score per provider)
-  const providerPriorityScore = useMemo(() => {
-    const map: Record<ProviderKind, number> = { codex: 0, claude: 0, antigravity: 0 };
-    for (const a of accounts) {
-      if (a.enabled && a.burn_score > map[a.provider]) {
-        map[a.provider] = a.burn_score;
-      }
-    }
-    return map;
-  }, [accounts]);
-
+  const sessionsRequest = useRef(0);
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
+    const request = ++sessionsRequest.current;
     try {
-      const list = await api.getSessions(50);
+      // Background agent runs stay out unless asked for; the filter is repeated
+      // here in case an older daemon ignores the query parameter.
+      const all = await api.getSessions(120, showAgents);
+      // A slower, older request must not undo a newer one (the agents toggle changes the query).
+      if (request !== sessionsRequest.current) return;
+      const list = showAgents ? all : all.filter(s => !s.is_background_worker);
       setSessions(list);
       setSelectedKey((prev) => {
         if (prev?.startsWith('live:')) return prev;
@@ -272,10 +286,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     } catch (e) {
       console.error(e);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === sessionsRequest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [showAgents]);
 
   useEffect(() => {
     loadSessions(false);
@@ -423,67 +439,29 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     }
   }, [detail, scrollToBottom, handleThreadScroll]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return sessions.filter((s) => {
-      if (providerFilter !== 'all' && s.provider !== providerFilter) return false;
-      if (!q) return true;
-      return (
-        s.title.toLowerCase().includes(q) ||
-        (s.project && s.project.toLowerCase().includes(q)) ||
-        (s.last_user_message && s.last_user_message.toLowerCase().includes(q)) ||
-        (s.last_assistant_message && s.last_assistant_message.toLowerCase().includes(q))
-      );
-    });
-  }, [sessions, providerFilter, query]);
+  const filtered = useMemo(() => sessions.filter((s) => {
+    if (providerFilter !== 'all' && s.provider !== providerFilter) return false;
+    return !needle || [s.title, s.project, s.last_user_message, s.last_assistant_message].some(text => !!text && fold(text).includes(needle));
+  }), [sessions, providerFilter, needle]);
 
-  const groupedSessions = useMemo(() => {
-    if (sortMode === 'priority') {
-      // A session whose live thread is mid-turn counts as running.
-      const state = (s: SessionSummary) => {
-        const thread = linkedThreads.get(`${s.provider}:${s.id}`);
-        return thread && isActiveThread(thread) ? 'active' : s.status;
-      };
-      const rankWeight = (s: SessionSummary) =>
-        state(s) === 'active' ? 2 : state(s) === 'recent' ? 1 : 0;
-      const sorted = [...filtered].sort((a, b) => {
-        const rw = rankWeight(b) - rankWeight(a);
-        if (rw !== 0) return rw;
-        if (state(a) === 'idle' && state(b) === 'idle') {
-          const ps = providerPriorityScore[b.provider] - providerPriorityScore[a.provider];
-          if (Math.abs(ps) >= 5) return ps;
-        }
-        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
-      });
+  // Live threads that no archived row already stands for.
+  const sidebarThreads = useMemo(() => {
+    const merged = new Set(filtered.flatMap(s => linkedThreads.get(`${s.provider}:${s.id}`)?.thread_id ?? []));
+    return stream.threads.filter(t => !merged.has(t.thread_id) &&
+      (providerFilter === 'all' || t.provider === providerFilter) &&
+      (!needle || [t.title, t.cwd, t.provider].some(text => !!text && fold(text).includes(needle))));
+  }, [filtered, linkedThreads, stream.threads, providerFilter, needle]);
 
-      const running = sorted.filter((s) => state(s) === 'active');
-      const recent = sorted.filter((s) => state(s) === 'recent');
-      const rest = sorted.filter((s) => state(s) === 'idle');
-      const groups: [string, SessionSummary[]][] = [];
-      if (running.length > 0) {
-        groups.push([ko ? `실행 중 (${running.length})` : `Running Now (${running.length})`, running]);
-      }
-      if (recent.length > 0) {
-        groups.push([ko ? '최근 활동 (<30분)' : 'Active Recently', recent]);
-      }
-      if (rest.length > 0) {
-        groups.push([ko ? '소진 우선순위순' : 'By Burn Priority', rest]);
-      }
-      return groups;
-    }
-
-    const map = new Map<string, SessionSummary[]>();
-    for (const s of filtered) {
-      const bucket = groupBucket(s.updated_at, ko);
-      const arr = map.get(bucket) ?? [];
-      arr.push(s);
-      map.set(bucket, arr);
-    }
-    return Array.from(map.entries());
-  }, [filtered, ko, sortMode, providerPriorityScore, linkedThreads]);
-
-  const mergedThreadIds = new Set(filtered.flatMap(s => linkedThreads.get(`${s.provider}:${s.id}`)?.thread_id ?? []));
-  const sidebarThreads = visibleThreads.filter(t => !mergedThreadIds.has(t.thread_id));
+  // Archived sessions and live threads as one list, then as Provider → Project → Conversations.
+  const rows = useMemo(() => toRows(filtered, linkedThreads, sidebarThreads), [filtered, linkedThreads, sidebarThreads]);
+  const isSelectedRow = useCallback((row: ChatRow) =>
+    row.key === selectedKey || (!!liveId && row.thread?.thread_id === liveId), [selectedKey, liveId]);
+  const tree = useMemo(() => buildTree(rows, providerFilter === 'all' ? providerOrder : [providerFilter], isSelectedRow),
+    [rows, providerFilter, isSelectedRow]);
+  const recentGroups = useMemo(() => buildRecent(rows, ko), [rows, ko]);
+  const projectIds = tree.flatMap(node => node.projects.map(project => project.id));
+  const anyProjectOpen = tree.some(node => !collapse.providers.includes(node.provider) &&
+    node.projects.some(project => isProjectOpen(project, collapse, false)));
 
   const counts = useMemo(
     () => ({
@@ -512,7 +490,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   } : undefined;
 
   const providerQuotaSummary = useMemo(() => {
-    return providers
+    return providerOrder
       .map((prov) => {
         const list = accounts
           .filter((a) => a.enabled && a.provider === prov)
@@ -584,13 +562,25 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     ).catch(() => { /* The live thread still renders without its archive. */ });
   }
 
-  function openNewChat() {
-    if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
+  // A `+` on a provider or project opens the dialog already pointed there:
+  // `presetCwd` null means "no workspace", undefined keeps the usual default.
+  function openNewChat(presetProvider?: ProviderKind, presetCwd?: string | null) {
+    if (presetCwd !== undefined) setNewChatCwd(presetCwd ?? '');
+    else if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
     // The last chat's model and effort carry over; a mode that skips the sandbox or approvals does not.
-    setNewSettings(!providerPicked.current && cookProvider && cookProvider !== newSettings.provider
-      ? { provider: cookProvider } : withoutDangerousModes(newSettings));
+    const provider = presetProvider ?? (!providerPicked.current && cookProvider ? cookProvider : newSettings.provider);
+    setNewSettings(provider !== newSettings.provider ? { provider } : withoutDangerousModes(newSettings));
     setNewChatOpen(true);
   }
+  useLayoutEffect(() => {
+    shortcuts.current = { newChat: () => openNewChat(), canFind: !!liveId || !!selectedSummary };
+  });
+
+  const rowActions = {
+    ko, privacy, isSelected: isSelectedRow,
+    onOpen: (row: ChatRow) => row.session && row.thread ? openLinked(row.session, row.thread) : setSelectedKey(row.key),
+    onOpenNative: (session: SessionSummary) => void handleOpenApp(session.provider, undefined, undefined, session),
+  };
 
   const handleOpenApp = async (
     provider: ProviderKind,
@@ -817,65 +807,76 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   return (
     <div
+      ref={rootRef}
       className="flex h-[calc(100vh-53px)] w-full overflow-hidden"
-      style={{ backgroundColor: 'var(--surface)' }}
+      style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}
     >
-      {/* Left ChatGPT-style Sidebar */}
-      {sidebarOpen && (
-        <aside
-          className="flex w-[276px] shrink-0 flex-col border-r"
-          style={{
-            backgroundColor: 'var(--bg)',
-            borderColor: 'var(--border)',
-          }}
-        >
-          {/* Search + Refresh */}
-          <div className="space-y-2.5 p-3">
-            <div className="flex items-center gap-1.5">
-              <div className="flex flex-1 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
-                <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder={ko ? '대화 검색 (⌘K)...' : 'Search chats (⌘K)...'}
-                  className="w-full bg-transparent text-xs outline-none"
-                  style={{ color: 'var(--ink)' }}
-                />
-              </div>
-              <button
-                type="button"
-                onClick={openNewChat}
-                title={ko ? '새 대화' : 'New Chat'}
-                className="rounded-xl border p-2 transition hover:opacity-80 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--btn-primary-bg)',
-                  borderColor: 'transparent',
-                  color: 'var(--btn-primary-ink)',
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
+      {/* Sidebar: folds away to nothing and drags wider from its right edge. */}
+      <aside
+        aria-label={ko ? '통합 세션' : 'Sessions'}
+        aria-hidden={!sidebarOpen}
+        inert={!sidebarOpen}
+        className={'shrink-0 overflow-hidden motion-reduce:transition-none ' + (resize.dragging ? '' : 'transition-[width] duration-150 ease-out')}
+        style={{ width: sidebarOpen ? `var(${SIDEBAR_WIDTH_VAR})` : 0 }}
+      >
+        {/* Holds its own width, so the contents slide out instead of reflowing. */}
+        <div className="flex h-full flex-col border-r border-[var(--border)] bg-[var(--bg)]" style={{ width: `var(${SIDEBAR_WIDTH_VAR})` }}>
+          <div className="flex h-[52px] shrink-0 items-center gap-1 pl-2 pr-2.5">
+            <button type="button" onClick={() => setSidebarOpen(false)} className={iconButton + ' cursor-pointer'}
+              title={ko ? '사이드바 닫기 (⌘\\)' : 'Close sidebar (⌘\\)'} aria-label={ko ? '사이드바 닫기' : 'Close sidebar'}>
+              <PanelLeftClose size={16}/>
+            </button>
+            <h2 className="min-w-0 truncate text-[13px] font-semibold text-[var(--ink)]">{ko ? '통합 세션' : 'Sessions'}</h2>
+            <div className="ml-auto flex shrink-0 items-center gap-0.5">
+              <button type="button" aria-pressed={showAgents} onClick={() => setShowAgents(v => !v)}
+                title={ko ? '에이전트 작업 표시/숨기기' : 'Show/hide background agents'}
+                aria-label={ko ? '에이전트 작업 표시' : 'Show background agents'}
+                className={iconButton + ' cursor-pointer aria-pressed:bg-[var(--surface-hover)] aria-pressed:text-[var(--ink)]'}>
+                <Bot size={15}/>
               </button>
-              <button
-                type="button"
-                onClick={() => { loadSessions(true); stream.refresh(); }}
-                disabled={refreshing}
-                title={ko ? '새로고침' : 'Refresh'}
-                className="rounded-xl border p-2 transition hover:opacity-75 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--surface)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--ink-secondary)',
-                }}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              <button type="button" disabled={refreshing} onClick={() => { loadSessions(true); stream.refresh(); }}
+                title={ko ? '새로고침' : 'Refresh'} aria-label={ko ? '새로고침' : 'Refresh'} className={iconButton + ' cursor-pointer'}>
+                <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''}/>
               </button>
+              <button type="button" onClick={() => openNewChat()}
+                title={ko ? '새 대화 (⌘⇧O)' : 'New chat (⌘⇧O)'} aria-label={ko ? '새 대화' : 'New chat'}
+                className="ml-0.5 cursor-pointer rounded-lg bg-[var(--btn-primary-bg)] p-1.5 text-[var(--btn-primary-ink)] transition-colors hover:bg-[var(--btn-primary-hover)]">
+                <SquarePen size={15}/>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 px-2.5 pb-2">
+            <div className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape') return;
+                  e.preventDefault();
+                  if (query) setQuery('');
+                  else e.currentTarget.blur();
+                }}
+                aria-label={ko ? '대화 검색' : 'Search chats'}
+                placeholder={ko ? '대화 검색 (⌘K)' : 'Search chats (⌘K)'}
+                className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
+              />
+              {searching && <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                {ko ? `${rows.length}건` : `${rows.length} found`}
+              </span>}
+              {query && <button type="button" onClick={() => { setQuery(''); searchInputRef.current?.focus(); }}
+                title={ko ? '검색 지우기 (Esc)' : 'Clear search (Esc)'} aria-label={ko ? '검색 지우기' : 'Clear search'}
+                className="-my-0.5 -mr-1 shrink-0 cursor-pointer rounded-md p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
+                <X size={13}/>
+              </button>}
             </div>
 
             {/* Compact Provider Filter Pills */}
-            <div className="flex items-center gap-0.5">
-              {(['all', ...providers] as const).map((id) => {
+            <div className="@container flex items-center gap-0.5 overflow-hidden">
+              {(['all', ...providerOrder] as const).map((id) => {
                 const active = providerFilter === id;
                 const label = id === 'all' ? (ko ? '전체' : 'All') : id === 'antigravity' ? 'AGY' : providerMeta(id).name;
                 return (
@@ -890,388 +891,296 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: providerMeta(id).dotColor }} />
                     )}
                     <span>{label}</span>
-                    <span className="font-mono-num text-[9.5px] opacity-70">{counts[id]}</span>
+                    {/* A narrow sidebar keeps the names and drops the counts. */}
+                    <span className="hidden font-mono-num text-[9.5px] opacity-70 @[252px]:inline">{counts[id]}</span>
                   </button>
                 );
               })}
             </div>
-            {/* Sort Toggle (Priority default: Running Now first) */}
-            <div
-              className="grid grid-cols-2 gap-0.5 rounded-lg p-0.5 text-[11px]"
-              style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
-            >
-              {(
-                [
-                  { id: 'priority', label: ko ? '실행 중 · 우선순위' : 'Priority' },
+
+            {/* By project (each provider's own layout) or one flat timeline */}
+            <div className="flex items-center gap-1">
+              <div className="grid flex-1 grid-cols-2 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-[11px]">
+                {([
+                  { id: 'projects', label: ko ? '프로젝트별' : 'By Project' },
                   { id: 'recent', label: ko ? '최신순' : 'Recent' },
-                ] as const
-              ).map((m) => {
-                const active = sortMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setSortMode(m.id)}
-                    className="rounded-md py-1 font-semibold transition cursor-pointer"
-                    style={
-                      active
-                        ? {
-                            backgroundColor: 'var(--surface)',
-                            color: 'var(--ink)',
-                            boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-                          }
-                        : { color: 'var(--ink-muted)' }
-                    }
-                  >
+                ] as const).map((m) => (
+                  <button key={m.id} type="button" aria-pressed={viewMode === m.id} onClick={() => setViewMode(m.id)}
+                    className="cursor-pointer rounded-md py-1 font-semibold text-[var(--ink-muted)] transition aria-pressed:bg-[var(--surface)] aria-pressed:text-[var(--ink)] aria-pressed:shadow-xs">
                     {m.label}
                   </button>
-                );
-              })}
+                ))}
+              </div>
+              {viewMode === 'projects' && <button type="button" disabled={searching || !projectIds.length}
+                onClick={() => collapse.setAll(projectIds, anyProjectOpen)}
+                title={anyProjectOpen ? (ko ? '모두 접기' : 'Collapse all') : (ko ? '모두 펼치기' : 'Expand all')}
+                aria-label={anyProjectOpen ? (ko ? '모두 접기' : 'Collapse all') : (ko ? '모두 펼치기' : 'Expand all')}
+                className={iconButton + ' cursor-pointer'}>
+                {anyProjectOpen ? <ChevronsDownUp size={14}/> : <ChevronsUpDown size={14}/>}
+              </button>}
             </div>
           </div>
 
-          {/* Grouped Chat List */}
-          <div className="flex-1 space-y-4 overflow-y-auto px-2 pb-3">
-            {(['needs_approval', 'running', 'other'] as const).map(group => {
-              const bucket = sidebarThreads.filter(t => (t.pending_approval_count || t.status === 'needs_approval'
-                ? 'needs_approval' : ['running', 'stopping'].includes(t.status) ? 'running' : 'other') === group)
-                .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-              if (!bucket.length) return null;
-              return <section key={group}>
-                <h3 className="flex items-center gap-2 px-2.5 pb-1 text-[11px] font-semibold text-[var(--ink-muted)]">
-                  {group !== 'other' && <span className={'h-2 w-2 animate-pulse rounded-full ' +
-                    (group === 'needs_approval' ? 'bg-amber-500' : 'bg-emerald-500')}/>}
-                  {group === 'needs_approval' ? (ko ? '승인 필요' : 'Needs Approval') : group === 'running'
-                    ? (ko ? '스트리밍 중' : 'Streaming') : (ko ? '라이브 대화' : 'Live chats')}
-                </h3>
-                {bucket.map(t => <button type="button" key={t.thread_id} onClick={() => setSelectedKey('live:' + t.thread_id)}
-                  aria-pressed={liveId === t.thread_id}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-[var(--surface-hover)] aria-pressed:bg-[var(--surface-hover)]">
-                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: providerStyle[t.provider].color }}/>
-                  <span className="truncate">{maskText(t.title, providerStyle[t.provider].name)}</span>
-                  {t.pending_approval_count > 0 && <span className="ml-auto rounded-full bg-amber-500/15 px-2">{t.pending_approval_count}</span>}
-                </button>)}
-              </section>;
-            })}
+          {/* Provider → Project → Conversations */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {loading ? (
-              <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                {ko ? '세션 불러오는 중...' : 'Loading sessions...'}
-              </div>
-            ) : groupedSessions.length === 0 ? (
-              <div hidden={sidebarThreads.length > 0} className="py-10 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
-                {ko ? '표시할 대화가 없습니다.' : 'No sessions found.'}
-              </div>
+              <p className="py-10 text-center text-xs text-[var(--ink-muted)]">{ko ? '세션 불러오는 중...' : 'Loading sessions...'}</p>
+            ) : !rows.length && (searching || viewMode === 'recent') ? (
+              <p className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                {searching ? (ko ? '검색 결과가 없습니다.' : 'No chats match your search.') : (ko ? '표시할 대화가 없습니다.' : 'No sessions found.')}
+              </p>
+            ) : viewMode === 'projects' ? (
+              <SessionTree tree={tree} collapse={collapse} searching={searching} onNewChat={openNewChat} {...rowActions}/>
             ) : (
-              groupedSessions.map(([bucket, items]) => {
-                const isRunningBucket = bucket.startsWith('Running') || bucket.startsWith('실행 중');
-                return (
-                  <div key={bucket}>
-                    <div
-                      className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold"
-                      style={{ color: isRunningBucket ? 'var(--ok-ink)' : 'var(--ink-muted)' }}
-                    >
-                      {isRunningBucket && (
-                        <span
-                          className="h-1.5 w-1.5 animate-pulse rounded-full"
-                          style={{ backgroundColor: 'var(--ok-ink)' }}
-                        />
-                      )}
-                      <span>{bucket}</span>
+              <RecentList groups={recentGroups} {...rowActions}/>
+            )}
+          </div>
+
+          {/* Cook order + quotas: one line until opened, so the list keeps the sidebar. */}
+          <div className="shrink-0 border-t border-[var(--border)]">
+            <div className="flex items-center gap-0.5 p-1.5">
+              <button type="button" aria-expanded={dockOpen} aria-controls="sessions-quota-dock" onClick={() => setDockOpen(v => !v)}
+                title={dockOpen ? (ko ? '소진 순서 · 한도 접기' : 'Hide cook order and quotas') : (ko ? '소진 순서 · 한도 펼치기' : 'Show cook order and quotas')}
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-[var(--ink)] transition-colors hover:bg-[var(--surface-hover)]">
+                {top ? <>
+                  <strong className="shrink-0 font-mono-num">#1</strong>
+                  <span className="min-w-0 truncate">{maskIdentity(top.label, privacy)}</span>
+                  <span className="shrink-0 font-mono-num text-[var(--ink-secondary)]">· {topRemaining}</span>
+                </> : <span className="truncate text-[var(--ink-muted)]">{ko ? '소진 순서 · 추천 계정 없음' : 'Cook order · no recommendation'}</span>}
+                <ChevronUp size={14} aria-hidden="true" className={'ml-auto shrink-0 text-[var(--ink-muted)] transition-transform ' + (dockOpen ? 'rotate-180' : '')}/>
+              </button>
+              <button type="button" onClick={onOpenPairing} className={iconButton + ' cursor-pointer'}
+                title={ko ? '모바일 페어링' : 'Mobile Pair'} aria-label={ko ? '모바일 페어링' : 'Mobile Pair'}>
+                <Smartphone size={14}/>
+              </button>
+            </div>
+            <div id="sessions-quota-dock"
+              className={'grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none ' + (dockOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')}>
+              <div className="min-h-0 overflow-hidden" inert={!dockOpen}>
+                <div className="max-h-[52vh] space-y-2 overflow-y-auto px-2.5 pb-2.5">
+                  <div className="space-y-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-[11px]">{ko ? '소진 순서' : 'Cook Order'}</strong>
+                      <button type="button" onClick={onOpenPairing} className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] hover:bg-[var(--surface-hover)]">
+                        <Smartphone size={12}/>{ko ? '모바일 페어링' : 'Mobile Pair'}
+                      </button>
                     </div>
-                    <div className="space-y-0.5">
-                      {items.map((s) => {
-                        const key = `${s.provider}:${s.id}`;
-                        const linked = linkedThreads.get(key);
-                        const isSelected = key === selectedKey || (!!linked && linked.thread_id === liveId);
-                        const meta = providerMeta(s.provider);
-                        const approvals = linked ? linked.pending_approval_count || (linked.status === 'needs_approval' ? 1 : 0) : 0;
-                        const streaming = !!linked && (linked.status === 'running' || linked.status === 'stopping');
-                        const badge = 'shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ';
+                    {top ? <div className="flex items-center gap-2 text-xs">
+                      <strong>#1</strong><span className="truncate">{maskIdentity(top.label, privacy)}</span>
+                      <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : (top.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%'}</span>
+                      {topAccount?.provider === 'codex' && !topAccount.is_active_local && <button type="button" className="underline" onClick={() => onActivateCodex(topAccount)}>{ko ? '전환' : 'Switch'}</button>}
+                    </div> : <p className="text-[11px] text-[var(--ink-muted)]">{ko ? '추천 계정 없음' : 'No recommendation'}</p>}
+                  </div>
+                  {providerQuotaSummary.length > 0 && (
+                    <div
+                      className="max-h-[260px] space-y-1 overflow-y-auto rounded-xl border p-2"
+                      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                    >
+                      {providerQuotaSummary.map((item, idx) => {
+                        const isOpen = expandedQuotaProv === item.prov;
+                        const rank = idx + 1;
                         return (
                           <div
-                            key={key}
-                            onClick={() => linked ? openLinked(s, linked) : setSelectedKey(key)}
-                            className="group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition"
+                            key={item.prov}
+                            className="rounded-lg transition"
                             style={{
-                              backgroundColor: isSelected ? 'var(--surface-hover)' : 'transparent',
-                              color: 'var(--ink)',
+                              backgroundColor: isOpen ? 'var(--surface-subtle)' : 'transparent',
                             }}
                           >
-                            <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${s.status === 'active' || streaming ? 'animate-pulse' : ''}`}
-                              style={{ backgroundColor: meta.dotColor }}
-                              title={meta.name}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-[13px] leading-snug">
-                                {maskText(stripMarkdownPreview(s.title), ko ? `${meta.name} 대화` : `${meta.name} chat`)}
-                              </div>
-                              <ClaudeProfilePill session={s} privacy={privacy} ko={ko} compact/>
-                            </div>
-                            {/* The live thread's state lives on this row; it has no row of its own. */}
-                            {approvals > 0 ? (
-                              <span className={badge + 'bg-[var(--warn-bg)] text-[var(--warn-ink)]'}>
-                                {ko ? '승인 필요' : 'Approve'}{approvals > 1 ? ` ${approvals}` : ''}
-                              </span>
-                            ) : streaming ? (
-                              <span className={badge + 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'}>{ko ? '스트리밍' : 'Streaming'}</span>
-                            ) : linked ? (
-                              <span className={badge + 'border border-[var(--border)] text-[var(--ink-secondary)]'}>{ko ? '라이브' : 'Live'}</span>
-                            ) : s.status === 'active' && (
-                              <span className={badge + 'bg-[var(--ok-bg)] text-[var(--ok-ink)]'}>{ko ? '실행 중' : 'Running'}</span>
-                            )}
                             <button
                               type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleOpenApp(s.provider, undefined, undefined, s);
-                              }}
-                              title={ko ? `${meta.name} 앱에서 열기` : `Open in ${meta.name}`}
-                              className="shrink-0 rounded p-0.5 opacity-0 transition group-hover:opacity-100 hover:bg-black/5 cursor-pointer"
-                              style={{ color: 'var(--ink-muted)' }}
+                              onClick={() =>
+                                setExpandedQuotaProv((prev) => (prev === item.prov ? null : item.prov))
+                              }
+                              className="w-full space-y-1 rounded-lg px-1.5 py-1 text-left transition hover:opacity-85 cursor-pointer"
                             >
-                              <ArrowUpRight className="h-3.5 w-3.5" />
+                              <div className="flex items-center justify-between text-[10.5px]">
+                                <span className="inline-flex items-center gap-1.5 font-medium">
+                                  <span
+                                    className="font-mono-num text-[9.5px] font-bold"
+                                    style={{
+                                      color: rank === 1 ? 'var(--ink)' : 'var(--ink-muted)',
+                                    }}
+                                  >
+                                    #{rank}
+                                  </span>
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: item.meta.dotColor }}
+                                  />
+                                  <span>{item.meta.name}</span>
+                                  <ChevronDown
+                                    className={`h-3 w-3 opacity-50 transition-transform ${isOpen ? 'rotate-180' : ''}`}
+                                  />
+                                </span>
+                                <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
+                                  {item.minSession5h !== null && (
+                                    <span
+                                      className="mr-1 font-semibold"
+                                      style={{
+                                        color:
+                                          item.minSession5h <= 20
+                                            ? 'var(--danger-ink)'
+                                            : 'var(--ink)',
+                                      }}
+                                    >
+                                      5h {item.minSession5h}%
+                                    </span>
+                                  )}
+                                  {item.pct !== null ? `Wk ${item.pct}%` : ''}
+                                  {item.banked > 0 ? ` · +${item.banked}BR` : ''}
+                                </span>
+                              </div>
+                              <div
+                                className="h-1 w-full overflow-hidden rounded-full"
+                                style={{ backgroundColor: isOpen ? 'var(--border)' : 'var(--surface-subtle)' }}
+                              >
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${item.pct ?? 0}%`,
+                                    backgroundColor: quotaFillColor(item.pct),
+                                  }}
+                                />
+                              </div>
                             </button>
+
+                            {isOpen && (
+                              <div
+                                className="space-y-2 border-t px-2 pb-2 pt-1.5 text-[10px]"
+                                style={{ borderColor: 'var(--border)' }}
+                              >
+                                {item.list.map((acc) => {
+                                  const earliestBr = acc.banked_resets[0];
+                                  return (
+                                    <div key={acc.id} className="space-y-1">
+                                      <div className="flex items-center justify-between gap-1.5">
+                                        <span
+                                          className="truncate font-semibold"
+                                          style={{ color: 'var(--ink)' }}
+                                          title={maskIdentity(acc.label, privacy)}
+                                        >
+                                          {maskIdentity(acc.label, privacy)}
+                                        </span>
+                                        <span
+                                          className="shrink-0 font-mono-num"
+                                          style={{ color: 'var(--ink-muted)' }}
+                                        >
+                                          {acc.token_estimate.tier_label.split('·')[0].trim()}
+                                        </span>
+                                      </div>
+                                      <div
+                                        className="flex items-center justify-between font-mono-num"
+                                        style={{ color: 'var(--ink-secondary)' }}
+                                      >
+                                        <span>
+                                          {acc.token_estimate.total_available_tokens != null
+                                            ? `~${formatTokens(acc.token_estimate.total_available_tokens)} tok`
+                                            : '—'}
+                                          {acc.token_estimate.total_available_value_usd != null &&
+                                          acc.token_estimate.total_available_value_usd > 0
+                                            ? ` · ≈$${Math.round(acc.token_estimate.total_available_value_usd)}`
+                                            : ''}
+                                        </span>
+                                        {acc.banked_resets.length > 0 && (
+                                          <span
+                                            className="font-semibold"
+                                            style={{
+                                              color:
+                                                acc.earliest_banked_expiry_hours != null &&
+                                                acc.earliest_banked_expiry_hours <= 120
+                                                  ? 'var(--danger-ink)'
+                                                  : 'var(--ink-secondary)',
+                                            }}
+                                          >
+                                            +{acc.banked_resets.length}BR
+                                            {earliestBr?.expires_at
+                                              ? ` (${formatCountdown(earliestBr.expires_at, lang)})`
+                                              : ''}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="space-y-0.5">
+                                        {acc.windows.slice(0, 3).map((w) => {
+                                          const p =
+                                            w.remaining_percent != null
+                                              ? Math.round(w.remaining_percent)
+                                              : null;
+                                          return (
+                                            <div
+                                              key={w.label}
+                                              className="flex items-center justify-between gap-1 font-mono-num"
+                                              style={{ color: 'var(--ink-muted)' }}
+                                            >
+                                              <span className="truncate">{w.label}</span>
+                                              <span className="shrink-0">
+                                                {w.resets_at && (
+                                                  <span className="mr-1 opacity-80">
+                                                    {formatCountdown(w.resets_at, lang)} ·{' '}
+                                                    {formatShortDate(w.resets_at, lang)}
+                                                  </span>
+                                                )}
+                                                <strong
+                                                  style={{
+                                                    color:
+                                                      p !== null && p <= 15
+                                                        ? 'var(--danger-ink)'
+                                                        : 'var(--ink)',
+                                                  }}
+                                                >
+                                                  {p !== null ? `${p}%` : '—'}
+                                                </strong>
+                                              </span>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         );
                       })}
                     </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+                  )}
 
-          {/* Expandable Live Quota Mini-Strip + Terminal-Only Dock */}
-          <div className="border-t p-2.5 space-y-2" style={{ borderColor: 'var(--border)' }}>
-            <div className="space-y-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <strong className="text-[11px]">{ko ? '소진 순서' : 'Cook Order'}</strong>
-                <button type="button" onClick={onOpenPairing} className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] hover:bg-[var(--surface-hover)]">
-                  <Smartphone size={12}/>{ko ? '모바일 페어링' : 'Mobile Pair'}
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenApp('codex', undefined, 'Terminal')}
+                    className="inline-flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      <Terminal className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                      <span className="truncate">Terminal</span>
+                    </span>
+                    <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
+                  </button>
+                </div>
               </div>
-              {top ? <div className="flex items-center gap-2 text-xs">
-                <strong>#1</strong><span className="truncate">{maskIdentity(top.label, privacy)}</span>
-                <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : (top.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%'}</span>
-                {topAccount?.provider === 'codex' && !topAccount.is_active_local && <button type="button" className="underline" onClick={() => onActivateCodex(topAccount)}>{ko ? '전환' : 'Switch'}</button>}
-              </div> : <p className="text-[11px] text-[var(--ink-muted)]">{ko ? '추천 계정 없음' : 'No recommendation'}</p>}
             </div>
-            {providerQuotaSummary.length > 0 && (
-              <div
-                className="max-h-[260px] space-y-1 overflow-y-auto rounded-xl border p-2"
-                style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-              >
-                {providerQuotaSummary.map((item, idx) => {
-                  const isOpen = expandedQuotaProv === item.prov;
-                  const rank = idx + 1;
-                  return (
-                    <div
-                      key={item.prov}
-                      className="rounded-lg transition"
-                      style={{
-                        backgroundColor: isOpen ? 'var(--surface-subtle)' : 'transparent',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedQuotaProv((prev) => (prev === item.prov ? null : item.prov))
-                        }
-                        className="w-full space-y-1 rounded-lg px-1.5 py-1 text-left transition hover:opacity-85 cursor-pointer"
-                      >
-                        <div className="flex items-center justify-between text-[10.5px]">
-                          <span className="inline-flex items-center gap-1.5 font-medium">
-                            <span
-                              className="font-mono-num text-[9.5px] font-bold"
-                              style={{
-                                color: rank === 1 ? 'var(--ink)' : 'var(--ink-muted)',
-                              }}
-                            >
-                              #{rank}
-                            </span>
-                            <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{ backgroundColor: item.meta.dotColor }}
-                            />
-                            <span>{item.meta.name}</span>
-                            <ChevronDown
-                              className={`h-3 w-3 opacity-50 transition-transform ${isOpen ? 'rotate-180' : ''}`}
-                            />
-                          </span>
-                          <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
-                            {item.minSession5h !== null && (
-                              <span
-                                className="mr-1 font-semibold"
-                                style={{
-                                  color:
-                                    item.minSession5h <= 20
-                                      ? 'var(--danger-ink)'
-                                      : 'var(--ink)',
-                                }}
-                              >
-                                5h {item.minSession5h}%
-                              </span>
-                            )}
-                            {item.pct !== null ? `Wk ${item.pct}%` : ''}
-                            {item.banked > 0 ? ` · +${item.banked}BR` : ''}
-                          </span>
-                        </div>
-                        <div
-                          className="h-1 w-full overflow-hidden rounded-full"
-                          style={{ backgroundColor: isOpen ? 'var(--border)' : 'var(--surface-subtle)' }}
-                        >
-                          <div
-                            className="h-full rounded-full"
-                            style={{
-                              width: `${item.pct ?? 0}%`,
-                              backgroundColor: quotaFillColor(item.pct),
-                            }}
-                          />
-                        </div>
-                      </button>
-
-                      {isOpen && (
-                        <div
-                          className="space-y-2 border-t px-2 pb-2 pt-1.5 text-[10px]"
-                          style={{ borderColor: 'var(--border)' }}
-                        >
-                          {item.list.map((acc) => {
-                            const earliestBr = acc.banked_resets[0];
-                            return (
-                              <div key={acc.id} className="space-y-1">
-                                <div className="flex items-center justify-between gap-1.5">
-                                  <span
-                                    className="truncate font-semibold"
-                                    style={{ color: 'var(--ink)' }}
-                                    title={maskIdentity(acc.label, privacy)}
-                                  >
-                                    {maskIdentity(acc.label, privacy)}
-                                  </span>
-                                  <span
-                                    className="shrink-0 font-mono-num"
-                                    style={{ color: 'var(--ink-muted)' }}
-                                  >
-                                    {acc.token_estimate.tier_label.split('·')[0].trim()}
-                                  </span>
-                                </div>
-                                <div
-                                  className="flex items-center justify-between font-mono-num"
-                                  style={{ color: 'var(--ink-secondary)' }}
-                                >
-                                  <span>
-                                    {acc.token_estimate.total_available_tokens != null
-                                      ? `~${formatTokens(acc.token_estimate.total_available_tokens)} tok`
-                                      : '—'}
-                                    {acc.token_estimate.total_available_value_usd != null &&
-                                    acc.token_estimate.total_available_value_usd > 0
-                                      ? ` · ≈$${Math.round(acc.token_estimate.total_available_value_usd)}`
-                                      : ''}
-                                  </span>
-                                  {acc.banked_resets.length > 0 && (
-                                    <span
-                                      className="font-semibold"
-                                      style={{
-                                        color:
-                                          acc.earliest_banked_expiry_hours != null &&
-                                          acc.earliest_banked_expiry_hours <= 120
-                                            ? 'var(--danger-ink)'
-                                            : 'var(--ink-secondary)',
-                                      }}
-                                    >
-                                      +{acc.banked_resets.length}BR
-                                      {earliestBr?.expires_at
-                                        ? ` (${formatCountdown(earliestBr.expires_at, lang)})`
-                                        : ''}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="space-y-0.5">
-                                  {acc.windows.slice(0, 3).map((w) => {
-                                    const p =
-                                      w.remaining_percent != null
-                                        ? Math.round(w.remaining_percent)
-                                        : null;
-                                    return (
-                                      <div
-                                        key={w.label}
-                                        className="flex items-center justify-between gap-1 font-mono-num"
-                                        style={{ color: 'var(--ink-muted)' }}
-                                      >
-                                        <span className="truncate">{w.label}</span>
-                                        <span className="shrink-0">
-                                          {w.resets_at && (
-                                            <span className="mr-1 opacity-80">
-                                              {formatCountdown(w.resets_at, lang)} ·{' '}
-                                              {formatShortDate(w.resets_at, lang)}
-                                            </span>
-                                          )}
-                                          <strong
-                                            style={{
-                                              color:
-                                                p !== null && p <= 15
-                                                  ? 'var(--danger-ink)'
-                                                  : 'var(--ink)',
-                                            }}
-                                          >
-                                            {p !== null ? `${p}%` : '—'}
-                                          </strong>
-                                        </span>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => handleOpenApp('codex', undefined, 'Terminal')}
-              className="inline-flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <Terminal className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                <span className="truncate">Terminal</span>
-              </span>
-              <ArrowUpRight className="h-3 w-3 shrink-0 opacity-50" />
-            </button>
           </div>
-        </aside>
-      )}
+        </div>
+      </aside>
+      {sidebarOpen && <SidebarResizeHandle resize={resize} ko={ko}/>}
 
       {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
         draft={draftPrompt} setDraft={setDraftPrompt} observedModels={observedModels}
         priorMessages={priorMessagesByThreadId[liveId]} boundary={continuation}
         accounts={accounts} onActivateCodex={onActivateCodex}
-        sidebarOpen={sidebarOpen} toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section data-provider-skin={selectedSummary?.provider} className="relative flex min-w-0 flex-1 flex-col">
+        sidebarOpen={sidebarOpen} toggleSidebar={() => setSidebarOpen(v => !v)} onNewChat={() => openNewChat()}
+        wide={wide} toggleWide={toggleWide} find={find} openFind={openFind} closeFind={closeFind}/> : <section data-provider-skin={selectedSummary?.provider} className="relative flex min-w-0 flex-1 flex-col">
         {/* The provider's own top bar */}
         <header className={headerBar}>
           <div className="flex min-w-0 flex-auto items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((v) => !v)}
-              title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}
-              className={iconButton + ' cursor-pointer'}
-            >
-              {sidebarOpen ? (
-                <PanelLeftClose className="h-4 w-4" />
-              ) : (
-                <PanelLeftOpen className="h-4 w-4" />
-              )}
-            </button>
+            {/* The sidebar carries its own close button; folded away, the header offers the way back. */}
+            {!sidebarOpen && <SidebarReopen ko={ko} onOpen={() => setSidebarOpen(true)} onNewChat={() => openNewChat()}/>}
 
             {selectedSummary && (
               <div className="contents">
@@ -1413,6 +1322,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 </div>
               )}
 
+              <ChatPaneTools ko={ko} wide={wide} toggleWide={toggleWide} onFind={openFind}/>
               <button
                 type="button"
                 onClick={() => {
@@ -1461,14 +1371,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           onScroll={handleThreadScroll}
           className="h-full overflow-y-auto px-4"
         >
-          <div className="mx-auto max-w-3xl py-6 pb-10">
+          <div className={'mx-auto py-6 pb-10 ' + readingWidth(wide)}>
             {!selectedSummary ? (
-              <div
-                className="py-24 text-center text-sm"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                {ko ? '좌측에서 대화를 선택하세요.' : 'Select a conversation from the sidebar.'}
-              </div>
+              // The saved selection resolves once the first list arrives; until then, no landing flash.
+              loading ? (
+                <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '세션 불러오는 중...' : 'Loading sessions...'}
+                </div>
+              ) : (
+                <WorkspaceLanding ko={ko} order={providerOrder} counts={counts} cookProvider={cookProvider} onNewChat={openNewChat}/>
+              )
             ) : loadingDetail ? (
               <div
                 className="py-24 text-center text-xs"
@@ -1592,10 +1504,14 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         {showScrollBottom && <button type="button" onClick={() => scrollToBottom(true)} className={latestButton}>
           <ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}
         </button>}
+        {showScrollTop && selectedSummary && <ScrollTopButton ko={ko}
+          onClick={() => scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}/>}
+        {find.open && selectedSummary && <ConversationSearch key={selectedKey} scope={scrollContainerRef}
+          focusNonce={find.nonce} onClose={closeFind} onReveal={() => { isNearBottomRef.current = false; }} ko={ko}/>}
         </div>
         {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
           settings={linkedThread?.settings ?? archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
-          cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt}
+          cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt} wide={wide}
           safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
           settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
           // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
@@ -1635,7 +1551,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             className="space-y-4 p-5"
           >
             <div className="grid grid-cols-3 gap-2">
-              {providers.map((id) => (
+              {providerOrder.map((id) => (
                 <button
                   key={id}
                   type="button"
@@ -1771,16 +1687,6 @@ function ThreadTitle({ provider, title, className = '' }: { provider: ProviderKi
   </>;
 }
 
-function ClaudeProfilePill({ session, privacy, ko, compact = false }: {
-  session: SessionSummary; privacy: boolean; ko: boolean; compact?: boolean;
-}) {
-  const label = session.profile_label?.trim();
-  if (session.provider !== 'claude' || !label) return null;
-  const display = privacy ? (ko ? '전용 프로필' : 'Isolated profile') : label;
-  return <span title={display} className={'block w-fit min-w-0 truncate rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] ' +
-    (compact ? 'mt-0.5 max-w-full px-1.5 text-[10px]' : 'max-w-48 px-2 py-0.5 text-[11.5px]')}>{display}</span>;
-}
-
 function WorkspacePill({ provider, label, title }: { provider: ProviderKind; label: string; title?: string }) {
   return <span title={title} className={headerPill + ' hidden min-w-0 max-w-48 sm:inline-flex ' + providerStyle[provider].pill}>
     <FolderOpen size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="truncate font-mono-num">{label}</span>
@@ -1866,12 +1772,14 @@ async function interruptThread(command: ReturnType<typeof useCommandId>, thread:
   if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
 }
 
-function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen, toggleSidebar, onToast, priorMessages, boundary, observedModels, accounts, onActivateCodex }: {
+function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen, toggleSidebar, onNewChat, wide, toggleWide,
+  find, openFind, closeFind, onToast, priorMessages, boundary, observedModels, accounts, onActivateCodex }: {
   priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; observedModels: string[];
   accounts: PublicAccount[]; onActivateCodex: (account: PublicAccount) => void;
   draft: string; setDraft: React.Dispatch<React.SetStateAction<string>>;
   threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
-  sidebarOpen: boolean; toggleSidebar: () => void; onToast: (message: string) => void;
+  sidebarOpen: boolean; toggleSidebar: () => void; onNewChat: () => void; onToast: (message: string) => void;
+  wide: boolean; toggleWide: () => void; find: FindState; openFind: () => void; closeFind: () => void;
 }) {
   const { snapshot, connected, capabilities } = stream;
   const listed = stream.threads.find(t => t.thread_id === threadId);
@@ -1881,6 +1789,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [behind, setBehind] = useState(false);
+  const [far, setFar] = useState(false);
   const follow = useRef(true);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -1913,6 +1822,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
     const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
     follow.current = distance <= 3;
     setBehind(distance > LATEST_THRESHOLD);
+    setFar(isFarFromTop(el));
   }, []);
   useLayoutEffect(() => {
     const el = viewport.current;
@@ -1952,10 +1862,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
   return <section data-provider-skin={thread?.provider} className="relative flex min-w-0 flex-1 flex-col">
     <header className={headerBar}>
       <div className="flex min-w-0 flex-auto items-center gap-2.5">
-        <button type="button" onClick={toggleSidebar} className={iconButton}
-          title={sidebarOpen ? (ko ? '사이드바 숨기기 (⌘\\)' : 'Hide sidebar (⌘\\)') : (ko ? '사이드바 보기 (⌘\\)' : 'Show sidebar (⌘\\)')}>
-          {sidebarOpen ? <PanelLeftClose size={16}/> : <PanelLeftOpen size={16}/>}
-        </button>
+        {!sidebarOpen && <SidebarReopen ko={ko} onOpen={toggleSidebar} onNewChat={onNewChat}/>}
         {thread && <>
           <ThreadTitle provider={thread.provider} title={privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title}/>
           {folder && <WorkspacePill provider={thread.provider} label={privacy ? 'workspace' : folder} title={privacy ? undefined : thread.cwd}/>}
@@ -1982,6 +1889,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
         {!!diff && !privacy && <button type="button" className={headerPill + headerAction + ' ' + pill} onClick={() => setShowDiff(true)}>
           {ko ? '턴 변경 사항' : 'Turn Diff'}<DiffStat diff={diff}/>
         </button>}
+        <ChatPaneTools ko={ko} wide={wide} toggleWide={toggleWide} onFind={openFind}/>
         <button type="button" className={iconButton} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
           onClick={() => api.openNativeApp({
             provider: thread.provider,
@@ -2004,7 +1912,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
 
     <div className="relative min-h-0 flex-1">
       <div ref={viewport} onScroll={measure} className="h-full overflow-y-auto px-4">
-        <div ref={content} className="mx-auto max-w-3xl space-y-5 py-6">
+        <div ref={content} className={'mx-auto space-y-5 py-6 ' + readingWidth(wide)}>
           {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
           {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
           {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
@@ -2032,11 +1940,17 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
         if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
         setBehind(false);
       }}><ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}</button>}
+      {far && <ScrollTopButton ko={ko} onClick={() => {
+        follow.current = false;
+        viewport.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }}/>}
+      {find.open && <ConversationSearch scope={viewport} focusNonce={find.nonce} onClose={closeFind}
+        onReveal={() => { follow.current = false; }} ko={ko}/>}
     </div>
 
     {/* Pending approvals dock on the composer, so they never scroll out of view. */}
     {pendingApprovals.length > 0 && <div className="shrink-0 px-4 pt-2">
-      <div className="mx-auto max-h-[62vh] max-w-3xl space-y-2 overflow-y-auto">
+      <div className={'mx-auto max-h-[62vh] space-y-2 overflow-y-auto ' + readingWidth(wide)}>
         {privacy ? <p role="status" className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
           {ko ? `승인 대기 ${pendingApprovals.length}건 — 세부 정보를 보려면 프라이버시 모드를 끄세요.`
             : `${pendingApprovals.length} approval${pendingApprovals.length > 1 ? 's' : ''} waiting — turn off privacy mode to review.`}
@@ -2050,7 +1964,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
     </div>}
 
     {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={observedModels}
-      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast}
+      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast} wide={wide}
       settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)}
       onSettingsChange={settings => void perform(async () => {
         stream.remember(await api.updateHarnessSettings(threadId, settings));
@@ -2083,10 +1997,12 @@ const slashHelp: Record<string, [string, string]> = {
   help: ['List the available commands', '사용 가능한 명령 보기'],
 };
 
-function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, safeCopy,
+function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, safeCopy, wide,
   settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
   draft: string; setDraft: (value: string) => void; cwd?: string | null; ko: boolean; privacy: boolean;
+  /** Matches the transcript's reading width. */
+  wide: boolean;
   safeCopy?: boolean; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
   canSend: boolean; steering: boolean; onSend: () => void; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
@@ -2133,7 +2049,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   return <div className="shrink-0 px-4 pb-3 pt-2">
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
       style={{ boxShadow: 'var(--chat-composer-shadow)' }}
-      className={'relative mx-auto max-w-3xl border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
+      className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
       <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/></div>
       <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
         aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
@@ -2186,7 +2102,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
         </div>
       </div>
     </form>
-    {(cap?.cli_version || commands.length > 0) && <p className="mx-auto mt-1.5 flex max-w-3xl flex-wrap justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)]">
+    {(cap?.cli_version || commands.length > 0) && <p className={'mx-auto mt-1.5 flex flex-wrap justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)] ' + readingWidth(wide)}>
       {cap?.cli_version && <span className="font-mono-num">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
       {commands.length > 0 && <span>{ko ? '/ 로 명령 입력' : 'Type / for commands'}</span>}
     </p>}
