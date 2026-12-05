@@ -4,16 +4,74 @@ use super::*;
 /// the wait with its `init` frame, a failed one by exiting.
 const STARTUP_GRACE: Duration = Duration::from_secs(2);
 
+pub(super) const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub(super) const MODES: [&str; 4] = ["default", "plan", "accept-edits", "auto"];
+
+fn parse_agy_models(output: &str) -> Vec<ModelOption> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.rsplit('\r').next()?.trim();
+            // The spinner can leave CSI cursor/erase sequences in front of the first ID.
+            let mut row = line;
+            while let Some(csi) = row.strip_prefix("\x1b[") {
+                let end = csi.find(|c: char| ('@'..='~').contains(&c))?;
+                row = csi[end + 1..].trim_start();
+            }
+            let (id, name) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
+            let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            if !id.bytes().next().is_some_and(alnum)
+                || !id.bytes().all(|b| alnum(b) || b"._-".contains(&b))
+            {
+                return None;
+            }
+            let name = name.trim();
+            Some(ModelOption {
+                id: id.into(),
+                display_name: if name.is_empty() { id } else { name }.into(),
+                description: None,
+                default_effort: None,
+                supported_efforts: EFFORTS.map(String::from).into(),
+                service_tiers: vec![],
+                is_default: false,
+            })
+        })
+        .collect()
+}
+
 pub(super) struct AntigravityManager {
     bin: PathBuf,
+    models: RwLock<Vec<ModelOption>>,
 }
 impl AntigravityManager {
     pub(super) fn new(bin: PathBuf) -> Self {
-        Self { bin }
+        Self {
+            bin,
+            models: RwLock::new(parse_agy_models(
+                "gemini-4-neon-high    Gemini 4 Neon (High)\ngemini-4-neon-xhigh    Gemini 4 Neon (XHigh)\ngemini-4-carbon-high    Gemini 4 Carbon (High)\ngemini-4-hydrogen-high    Gemini 4 Hydrogen (High)",
+            )),
+        }
     }
-    pub(super) fn probe(&self) -> ProviderCapabilities {
-        if cli_binary(&self.bin).is_some() {
-            return capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
+    pub(super) async fn probe(&self) -> ProviderCapabilities {
+        if let Some(bin) = cli_binary(&self.bin) {
+            let mut cmd = cli_command(&bin);
+            cmd.arg("models")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(Ok(out)) = timeout(Duration::from_secs(5), cmd.output()).await
+                && out.status.success()
+            {
+                let models = parse_agy_models(&String::from_utf8_lossy(&out.stdout));
+                if !models.is_empty() {
+                    *self.models.write().unwrap() = models;
+                }
+            }
+            let mut cap = capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
+            cap.models = self.models.read().unwrap().clone();
+            cap.permission_modes = MODES.map(String::from).into();
+            cap.supports_live_settings = true;
+            return cap;
         }
         let mut c = unavailable(
             capability(Provider::Antigravity, HarnessSurface::NativeFocusOnly),
@@ -32,9 +90,6 @@ impl AntigravityManager {
         s: &AntigravitySettings,
     ) -> Result<()> {
         let mut cmd = cli_command(&cli_binary(&self.bin).ok_or("cli_missing")?);
-        if s.effort.is_some() || s.mode.is_some() {
-            return Err("unsupported agy effort or mode".into());
-        }
         cmd.args([
             "--input-format",
             "stream-json",
@@ -44,10 +99,22 @@ impl AntigravityManager {
         if resume.is_some_and(|id| !valid_resume_id(id)) {
             return Err("invalid_resume_id".into());
         }
-        validate_settings(&ProviderSettings::Antigravity(s.clone()))?;
+        let settings = ProviderSettings::Antigravity(s.clone());
+        validate_settings(&settings)?;
+        m.authorize_settings(None, &settings)?;
         // One `--flag=value` token each: a value can never be parsed as a flag of its own.
         if let Some(model) = &s.model {
             cmd.arg(format!("--model={model}"));
+        }
+        if let Some(effort) = &s.effort {
+            cmd.arg(format!("--effort={effort}"));
+        }
+        if let Some(mode) = s
+            .mode
+            .as_deref()
+            .filter(|m| !m.is_empty() && *m != "default")
+        {
+            cmd.arg(format!("--mode={mode}"));
         }
         if let Some(resume) = resume {
             cmd.arg(format!("--conversation={resume}"));
@@ -59,12 +126,12 @@ impl AntigravityManager {
         let (ready, started) = oneshot::channel();
         let mut ready = Some(ready);
         let pipe = Pipe::spawn(cmd, m, Some(id), move |m, p, v| {
+            frame(m, p, &tid, &v);
             if v["event"] == "init"
                 && let Some(ready) = ready.take()
             {
                 let _ = ready.send(());
             }
-            frame(m, p, &tid, &v)
         })?;
         // agy has no handshake. A process that exits at once (not logged in, unknown
         // flag) would otherwise look like a healthy thread until its first turn.
@@ -90,7 +157,9 @@ impl AntigravityManager {
 fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value) {
     let Ok(t) = m.summary(id) else { return };
     if v["event"] == "init" {
-        m.bind(id, p, string(v, "conversation_id"));
+        if !m.bind(id, p, string(v, "conversation_id")) {
+            return;
+        }
         if let Some(model) = string(&v["init"], "model") {
             m.modify_summary(id, |s| s.model = Some(model));
         }
@@ -162,7 +231,7 @@ fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value) {
                 .as_str()
             {
                 "success" | "ok" | "completed" => "completed",
-                "cancelled" | "interrupted" => "interrupted",
+                "canceled" | "cancelled" | "interrupted" => "interrupted",
                 _ => "failed",
             };
             m.finish(
@@ -177,5 +246,30 @@ fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value) {
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_models_discards_spinner_and_accepts_bare_ids() {
+        let models = parse_agy_models(
+            "Fetching available models...\r\n\x1b[2K⠏ Fetching...\r\x1b[2Kgemini-4-neon-high     Gemini 4 Neon (High)  \r\nClaude Header\ninvalid/id   Invalid\nclaude-opus-5-5-high  Claude Opus 5.5 (High)\nv1.2_test",
+        );
+        let rows: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.display_name.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                ("v1.2_test", "v1.2_test"),
+            ]
+        );
+        assert!(models.iter().all(|m| m.supported_efforts == EFFORTS));
     }
 }

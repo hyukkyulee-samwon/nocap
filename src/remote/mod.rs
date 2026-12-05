@@ -299,42 +299,61 @@ const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Run a CLI to completion on the calling (blocking) thread and return its stdout.
 /// `None` covers a failed start, a non-zero exit and a kill at the deadline alike.
 fn run_bounded(binary: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
+    use std::{
+        io::Read,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        time::Instant,
+    };
+
+    let deadline = Instant::now() + limit;
+    let (mut stdout, writer) = UnixStream::pair().ok()?;
     let mut child = std::process::Command::new(binary)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    // Drain on the side so a full pipe cannot stall the child until the deadline.
-    let output = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return output.join().ok()?.ok(),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+    // A descendant may inherit stdout even after the CLI exits. Bound every read
+    // by the original deadline, including when output keeps trickling in.
+    let mut read_stdout = || -> Option<Vec<u8>> {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            stdout.set_read_timeout(Some(remaining)).ok()?;
+            match stdout.read(&mut buf) {
+                Ok(0) => return Some(output),
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
             }
-            Ok(Some(_)) => return None,
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        }
+    };
+    if let Some(output) = read_stdout() {
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success().then_some(output),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
             }
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
+
+// The local tailscaled has a single HTTPS listener on port 443. Hold the lock
+// through the CLI operations so an ownership check and its mutation are atomic.
+static SERVE_GENERATION: Mutex<u64> = Mutex::new(0);
 
 struct ServeRoute {
     binary: PathBuf,
     host: String,
     origin: String,
     armed: bool,
+    generation: u64,
 }
 
 impl ServeRoute {
@@ -344,53 +363,35 @@ impl ServeRoute {
             host: format!("{dns}:443"),
             origin,
             armed: false,
+            generation: 0,
         };
-        let (mut route, adopted) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut route = route;
+            let mut generation = SERVE_GENERATION.lock().unwrap();
             let config = route.config()?;
-            // `serve --bg` lives in tailscaled and outlives a crash, a SIGKILL or a power
-            // loss. The caller has just bound this origin's port, so a tailnet-only
-            // route to it is our own leftover: take it back instead of refusing to start.
-            if route.owns_proxy(&config)
-                && config["AllowFunnel"][&route.host].as_bool() != Some(true)
-            {
-                route.armed = true;
-                return Ok((route, true));
-            }
-            if !config["TCP"]["443"].is_null()
-                || !config["Web"][&route.host].is_null()
-                || config["AllowFunnel"][&route.host].as_bool() == Some(true)
+            let adopted = route.owns_proxy(&config);
+            if config["AllowFunnel"][&route.host].as_bool() == Some(true)
+                || (!adopted
+                    && (!config["TCP"]["443"].is_null() || !config["Web"][&route.host].is_null()))
             {
                 return Err("Tailscale Serve port 443 is already in use".to_owned());
             }
-            Ok((route, false))
-        })
-        .await
-        .map_err(|_| "Tailscale Serve status check failed")??;
-        if adopted {
-            return Ok(route);
-        }
-        let mut cmd = Command::new(&route.binary);
-        cmd.args(["serve", "--bg", &route.origin])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // Arm cleanup before awaiting the CLI, including on cancellation.
-        route.armed = true;
-
-        let result = timeout(Duration::from_secs(15), cmd.status()).await;
-        if !matches!(result, Ok(Ok(status)) if status.success()) {
-            return Err(
-                "Tailscale Serve failed. Check tailnet HTTPS and Serve permissions.".into(),
-            );
-        }
-        tokio::task::spawn_blocking(move || {
-            let config = route.config()?;
-            if !route.owns_proxy(&config)
-                || config["AllowFunnel"][&route.host].as_bool() == Some(true)
-            {
-                return Err("Tailscale did not publish the requested tailnet-only route".into());
+            *generation += 1;
+            route.generation = *generation;
+            route.armed = true;
+            if !adopted {
+                run_bounded(
+                    &route.binary,
+                    &["serve", "--bg", &route.origin],
+                    Duration::from_secs(15),
+                )
+                .ok_or("Tailscale Serve failed. Check tailnet HTTPS and Serve permissions.")?;
+                let config = route.config()?;
+                if !route.owns_proxy(&config)
+                    || config["AllowFunnel"][&route.host].as_bool() == Some(true)
+                {
+                    return Err("Tailscale did not publish the requested tailnet-only route".into());
+                }
             }
             Ok(route)
         })
@@ -420,7 +421,8 @@ impl ServeRoute {
     }
 
     fn remove(&self) -> Result<(), String> {
-        if !self.owns_proxy(&self.config()?) {
+        let generation = SERVE_GENERATION.lock().unwrap();
+        if self.generation != *generation || !self.owns_proxy(&self.config()?) {
             return Ok(());
         }
         run_bounded(
@@ -450,6 +452,7 @@ impl Drop for ServeRoute {
             binary: std::mem::take(&mut self.binary),
             host: std::mem::take(&mut self.host),
             origin: std::mem::take(&mut self.origin),
+            generation: self.generation,
             armed: false,
         };
         // This runs wherever the owner is dropped, including on a runtime worker when a
@@ -925,7 +928,14 @@ mod tunnel_tests {
             let adopted = start().await.unwrap();
             assert!(!fs::read_to_string(&calls).unwrap().contains("--bg"));
             assert_eq!(fs::read_to_string(&config).unwrap(), orphan);
-            drop(adopted);
+            let current = start().await.unwrap();
+            // Finish the older generation's cleanup after the next adoption.
+            tokio::task::spawn_blocking(move || adopted.stop())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), orphan);
+            drop(current);
             removed().await;
 
             // The same route opened to the internet is not ours to adopt.
@@ -966,6 +976,10 @@ mod tunnel_tests {
             .unwrap();
             assert!(output.is_none());
             assert!(started.elapsed() < Duration::from_secs(5));
+            let inherited = FakeCli::new("sleep 2 &");
+            let started = std::time::Instant::now();
+            assert!(run_bounded(&inherited.0, &[], Duration::from_millis(150)).is_none());
+            assert!(started.elapsed() < Duration::from_secs(1));
             let cli = FakeCli::new("echo '{}'");
             assert_eq!(
                 run_bounded(&cli.0, &[], TAILSCALE_TIMEOUT).as_deref(),
