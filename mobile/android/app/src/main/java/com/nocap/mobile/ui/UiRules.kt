@@ -1,6 +1,12 @@
 package com.nocap.mobile.ui
 
+import com.nocap.mobile.R
+import com.nocap.mobile.core.ChatItem
 import com.nocap.mobile.core.Provider
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** Presentation rules with no Android dependencies, kept apart so they can be unit tested. */
 internal object SettingsRules {
@@ -20,8 +26,248 @@ internal object SettingsRules {
         "claude-fable-5-2" to "Fable 5.2", "claude-opus-5-5" to "Opus 5.5", "claude-sonnet-5-5" to "Sonnet 5.5",
         "claude-haiku-5-5" to "Haiku 5.5", "fable" to "Fable", "opus" to "Opus", "sonnet" to "Sonnet", "haiku" to "Haiku",
     )
+    private val claudeAliases = listOf("fable", "opus", "sonnet", "haiku")
 
-    fun modelName(id: String, advertised: Map<String, String>): String = advertised[id] ?: claudeModels[id] ?: id
+    // "claude-opus-5-5", optionally dated or with a context suffix, as the CLI reports the running model.
+    private val claudeVersioned = Regex("^claude-([a-z]+)-(\\d+)-(\\d+)(?:-\\d{8})?(\\[1m])?$")
+
+    /**
+     * The Mac may advertise a Claude model with its id as the display name, so a
+     * name that only repeats the id gives way to the app's own.
+     */
+    fun modelName(id: String, advertised: Map<String, String>): String =
+        advertised[id]?.takeIf { it != id } ?: claudeModels[id] ?: claudeVersioned.matchEntire(id)?.let { match ->
+            val (family, major, minor, wide) = match.destructured
+            family.replaceFirstChar { it.uppercase() } + " $major.$minor" + if (wide.isEmpty()) "" else " (1M)"
+        } ?: id
+
+    /** "opus" for both the alias and `claude-opus-5-5`; null for a model that is not Claude's. */
+    private fun claudeFamily(id: String) = claudeAliases.find { id == it || id.startsWith("claude-$it-") }
+
+    /**
+     * Collapses a Claude alias and the one full id it stands for into a single
+     * entry. The alias stays, as in Claude Code's own picker, unless [selected]
+     * is the full id. A family with several full ids is left alone, since the
+     * alias cannot be matched to one of them.
+     */
+    fun dedupeModels(ids: List<String>, selected: String? = null): List<String> {
+        val unique = ids.distinct()
+        val dropped = HashSet<String>()
+        for (alias in claudeAliases) {
+            val full = unique.filter { it != alias && claudeFamily(it) == alias }
+            if (alias in unique && full.size == 1) dropped += if (selected == full[0]) alias else full[0]
+        }
+        return unique.filterNot { it in dropped }
+    }
+
+    /** Why a provider cannot be used, as a next step for the user. The Mac's own hint is English only. */
+    fun unavailableHintResId(reason: String?): Int =
+        if (reason == "cli_missing") R.string.unavailable_hint_cli_missing else R.string.unavailable_hint_default
+}
+
+internal object RateLimitRules {
+    /** A string for a Claude rate-limit status, or null for one this build has no word for. */
+    fun statusResId(status: String): Int? = when (status) {
+        "allowed" -> R.string.rate_limit_allowed
+        "allowed_warning", "warning" -> R.string.rate_limit_warning
+        "rejected", "blocked" -> R.string.rate_limit_rejected
+        else -> null
+    }
+
+    /** "5h" for `five_hour`: a window name short enough for a pill and the same in every language. */
+    fun windowLabel(window: String): String = when (window) {
+        "five_hour" -> "5h"
+        "seven_day" -> "7d"
+        "seven_day_opus" -> "7d Opus"
+        "seven_day_sonnet" -> "7d Sonnet"
+        else -> SettingsRules.prettify(window)
+    }
+}
+
+internal object TranscriptRules {
+    /**
+     * Whether an item belongs in the transcript. The Mac publishes bookkeeping
+     * (session init, turn results) as system items and as artifacts that carry
+     * only metadata; drawn, they are empty cards.
+     */
+    fun visible(item: ChatItem): Boolean =
+        item.role != "system" && !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
+}
+
+internal object ErrorRules {
+    private val codes = mapOf(
+        "thread_not_found" to R.string.error_thread_not_found,
+        "turn_active" to R.string.error_turn_active,
+        "turn_mismatch" to R.string.error_turn_mismatch,
+        "thread_initializing" to R.string.error_thread_initializing,
+        "thread_already_open" to R.string.error_thread_already_open,
+        "session_unavailable" to R.string.error_session_unavailable,
+        "resume_id_mismatch" to R.string.error_session_unavailable,
+        "unsupported_provider" to R.string.error_unsupported_provider,
+        "settings_provider_mismatch" to R.string.error_unsupported_provider,
+        "steer_unsupported" to R.string.error_steer_unsupported,
+        "interrupt_unsupported" to R.string.error_interrupt_unsupported,
+        "approval_expired" to R.string.error_approval_expired,
+        "approval_not_pending" to R.string.error_approval_expired,
+        "invalid_answers" to R.string.error_invalid_answers,
+        "missing_answers" to R.string.error_invalid_answers,
+        "permission_denied" to R.string.error_forbidden,
+        "forbidden" to R.string.error_forbidden,
+        "unrequested_permissions" to R.string.error_forbidden,
+        "rpc_timeout" to R.string.error_timeout,
+        "transport_closed" to R.string.error_mac_restarting,
+        "shutdown" to R.string.error_mac_restarting,
+        "restart_required" to R.string.error_mac_restarting,
+        "command_id_conflict" to R.string.error_invalid_command,
+        "invalid_command" to R.string.error_invalid_command,
+        "invalid_approval_decision" to R.string.error_invalid_command,
+        "control_error" to R.string.error_invalid_command,
+        "antigravity_desktop_only" to R.string.error_antigravity_desktop_only,
+        "approval_scope_required" to R.string.error_approval_scope_required,
+        "remote_cwd_not_allowed" to R.string.error_remote_cwd_not_allowed,
+        "cwd_not_found" to R.string.error_cwd_not_found,
+        "cwd_required" to R.string.error_cwd_required,
+        "invalid_resume_id" to R.string.error_invalid_resume_id,
+        "invalid_settings" to R.string.error_invalid_settings,
+        "command_queue_full" to R.string.error_command_queue_full,
+        "no_active_turn" to R.string.error_no_active_turn,
+        "invalid_message" to R.string.error_invalid_message,
+        "dispatch_cancelled" to R.string.error_dispatch_cancelled,
+        "cli_missing" to R.string.error_cli_missing,
+        "agy_login_required" to R.string.error_agy_login_required,
+        "repair_required" to R.string.connection_repair_required,
+        "Could not reach pairing endpoint" to R.string.pairing_error_unreachable,
+        // The Mac's harness names a missing login first among the reasons agy quits at launch.
+        "agy exited during startup" to R.string.error_agy_login_required,
+    )
+    private val slug = Regex("^[a-z0-9_]+$")
+
+    /** The Mac appends detail to some codes, as in "transport_closed: broken pipe". */
+    private fun head(raw: String) = raw.substringBefore(": ").trim()
+
+    /** The sentence for a wire error, matched whole or by the code before ": ". Null for anything else. */
+    fun resId(raw: String): Int? = codes[raw.trim()] ?: codes[head(raw)]
+
+    /**
+     * The code to name in the generic sentence when [raw] is a wire code this
+     * build has no sentence for. Null when it is already a sentence, which is
+     * shown as it is.
+     */
+    fun unknownCode(raw: String): String? {
+        val text = raw.trim()
+        if (resId(text) != null) return null
+        if (slug.matches(text)) return text
+        // A lone word before a colon is prose ("error: disk full"); a snake_case one is a code.
+        return head(text).takeIf { it != text && '_' in it && slug.matches(it) }
+    }
+}
+
+/** What an approval or a tool call is about, in the form a phone can show: a command, or a diff. */
+internal data class ToolView(val command: String? = null, val diff: String? = null, val note: String? = null)
+
+/** Pure rules for showing a tool call: its one-line form, and the command or diff inside its JSON input. */
+internal object ToolCallRules {
+    // In the order a reader wants them: what was run, then which file, then what was searched for.
+    private val argumentKeys = listOf("command", "file_path", "notebook_path", "pattern", "query", "url", "description", "path", "prompt", "skill")
+    private val inputKeys = listOf("input", "arguments", "args")
+    private val shellTools = setOf("bash", "shell", "local_shell", "run_command", "run_shell_command", "exec_command", "execute_command")
+    private val editTools = setOf("edit", "multiedit", "write")
+
+    private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    /** A tool call's arguments. Claude nests the call under `block` once the message is complete. */
+    fun input(metadata: JsonElement?): JsonObject? {
+        val root = metadata as? JsonObject ?: return null
+        return inputKeys.firstNotNullOfOrNull { root[it] as? JsonObject }
+            ?: (root["block"] as? JsonObject)?.let { block -> inputKeys.firstNotNullOfOrNull { block[it] as? JsonObject } }
+    }
+
+    /** The one argument worth showing inline, such as the path in `Read(src/main.rs)`. */
+    fun argument(command: String?, metadata: JsonElement?): String? {
+        command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { return it.trim() }
+        val input = input(metadata) ?: return null
+        for (key in argumentKeys) {
+            val line = input.text(key).orEmpty().lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: continue
+            return if (key.endsWith("path")) shortPath(line) else line
+        }
+        return null
+    }
+
+    /** The file name and its folder: enough to recognise a path without filling the row. */
+    fun shortPath(path: String): String = path.trimEnd('/').split('/').takeLast(2).joinToString("/").ifEmpty { path }
+
+    /** The first non-blank line of [output] and how many non-blank lines follow it, or null when there is nothing to show. */
+    fun firstLine(output: String): Pair<String, Int>? {
+        val lines = output.lineSequence().filter { it.isNotBlank() }.toList()
+        return lines.firstOrNull()?.let { it.trim() to lines.size - 1 }
+    }
+
+    // A trailing newline ends the last line; it is not one more empty line.
+    private fun lines(text: String): List<String> = if (text.isEmpty()) emptyList() else text.removeSuffix("\n").split('\n')
+
+    /**
+     * One hunk replacing [old] with [new]. The input does not say where in the
+     * file the text sits, so the hunk is numbered from 1; the counts are real and
+     * keep a changed line that itself starts with "-- " or "++ " from reading as
+     * a file header.
+     */
+    private fun hunk(old: String, new: String): List<String> {
+        val removed = lines(old)
+        val added = lines(new)
+        val from = if (removed.isEmpty()) 0 else 1
+        return listOf("@@ -$from,${removed.size} +1,${added.size} @@") + removed.map { "-$it" } + added.map { "+$it" }
+    }
+
+    /**
+     * The readable form of a tool's JSON input: the command of a shell tool, or
+     * a unified diff built from an Edit, MultiEdit or Write. Null when the input
+     * is some other tool's, which is then shown as it came.
+     */
+    fun approvalView(toolName: String?, toolInput: JsonElement?): ToolView? {
+        val input = toolInput as? JsonObject ?: return null
+        val tool = toolName.orEmpty().lowercase()
+        if (tool in shellTools) {
+            val command = input.text("command")
+                ?: (input["command"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.joinToString(" ")
+            return command?.takeIf { it.isNotBlank() }?.let { ToolView(command = it, note = input.text("description")?.takeIf(String::isNotBlank)) }
+        }
+        if (tool !in editTools) return null
+        val path = input.text("file_path")?.takeIf { it.isNotBlank() } ?: return null
+        val edits = (input["edits"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: listOf(input)
+        val hunks = edits.flatMap { edit ->
+            val old = edit.text("old_string")
+            val new = edit.text("new_string") ?: edit.text("content")
+            if (new == null || (old.isNullOrEmpty() && new.isEmpty())) emptyList() else hunk(old.orEmpty(), new)
+        }
+        return if (hunks.isEmpty()) null else ToolView(diff = (listOf("--- $path", "+++ $path") + hunks).joinToString("\n"))
+    }
+
+    /** The unified diff of a finished Claude edit, whose tool result carries the file path and structured hunks. */
+    fun claudePatch(metadata: JsonElement?): String? {
+        val result = (metadata as? JsonObject)?.get("tool_use_result") as? JsonObject ?: return null
+        val path = result.text("filePath")?.takeIf { it.isNotBlank() } ?: return null
+        val hunks = result["structuredPatch"] as? JsonArray ?: return null
+        val body = hunks.mapNotNull { it as? JsonObject }.flatMap { hunk ->
+            val lines = (hunk["lines"] as? JsonArray)?.mapNotNull { line -> (line as? JsonPrimitive)?.takeIf { it.isString }?.content }
+                ?: return@flatMap emptyList()
+            fun number(key: String) = (hunk[key] as? JsonPrimitive)?.content.orEmpty()
+            listOf("@@ -${number("oldStart")},${number("oldLines")} +${number("newStart")},${number("newLines")} @@") + lines
+        }
+        return if (body.isEmpty()) null else (listOf("--- $path", "+++ $path") + body).joinToString("\n")
+    }
+
+    /**
+     * The unified diff an item contributes to its turn, whichever provider made
+     * it: Codex sends one, Claude's is rebuilt from its edit. A Claude edit still
+     * running, or a Write whose result has no hunks, shows what it was asked to
+     * change. Null for an item that changed nothing.
+     */
+    fun itemDiff(item: ChatItem): String? = when (item.kind) {
+        "diff", "file_change" -> (item.diff ?: item.text).takeIf { it.isNotBlank() }
+        "tool_call" -> claudePatch(item.metadata)
+            ?: approvalView(item.toolName ?: item.title, input(item.metadata))?.diff?.takeIf { item.status !in setOf("failed", "error") }
+        else -> null
+    }
 }
 
 internal object IdentityMask {
@@ -45,6 +291,12 @@ internal class DiffSummary(val kinds: List<DiffLine>, val files: List<String>, v
 }
 
 internal object DiffRules {
+    /** A diff longer than this folds to its first lines until opened. */
+    const val FOLD_LINES = 40
+
+    /** How many of [lines] a folded diff leaves out. */
+    fun hidden(lines: Int): Int = (lines - FOLD_LINES).coerceAtLeast(0)
+
     private val gitHeader = Regex("^diff --git a/(.+) b/(.+)$")
 
     private fun path(line: String): String? = line.drop(4).substringBefore('\t').trim()

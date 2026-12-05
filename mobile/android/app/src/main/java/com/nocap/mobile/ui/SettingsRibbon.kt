@@ -150,7 +150,7 @@ private fun OptionSheet(
 internal fun SettingsRibbon(
     settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean,
     rateLimit: LiveRateLimit? = null, appliesNextTurn: Boolean = false, modifier: Modifier = Modifier,
-    skin: ProviderChatSkin? = null, onChange: (ProviderSettings) -> Unit,
+    skin: ProviderChatSkin? = null, runningModel: String? = null, onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
     fun modelFor(id: String?) = if (id == null) models.find { it.isDefault } else models.find { it.id == id }
@@ -161,10 +161,11 @@ internal fun SettingsRibbon(
 
     val defaultLabel = stringResource(R.string.option_default)
     val defaultModel = Choice(null, defaultLabel, models.find { it.isDefault }?.displayName)
+    // The Mac lists a Claude alias and its full id side by side; one row stands for both.
     val modelChoices = when (settings) {
-        is ProviderSettings.Claude -> models.map { it.id } + listOf("fable", "opus", "sonnet")
-        else -> models.map { it.id }
-    }.distinct().map { id -> Choice(id, SettingsRules.modelName(id, names), models.find { it.id == id }?.description) }
+        is ProviderSettings.Claude -> SettingsRules.dedupeModels(models.map { it.id } + listOf("fable", "opus", "sonnet"), settings.model)
+        else -> models.map { it.id }.distinct()
+    }.map { id -> Choice(id, SettingsRules.modelName(id, names), models.find { it.id == id }?.description) }
     val efforts = when (settings) {
         is ProviderSettings.Codex -> model?.supportedEfforts.orEmpty()
         is ProviderSettings.Claude -> claudeEfforts(model)
@@ -198,7 +199,9 @@ internal fun SettingsRibbon(
     val modelLabel = when (settings) {
         is ProviderSettings.Antigravity -> settings.model ?: model?.id
         else -> settings.model
-    }?.let { SettingsRules.modelName(it, names) } ?: model?.displayName ?: stringResource(R.string.model_default)
+    // With nothing chosen, the chip names the model the thread is actually running.
+    }?.let { SettingsRules.modelName(it, names) } ?: runningModel?.takeIf { it.isNotBlank() }?.let { SettingsRules.modelName(it, names) }
+        ?: model?.displayName ?: stringResource(R.string.model_default)
     val effortLabel = (settings.effort ?: model?.defaultEffort)?.takeIf { efforts.isNotEmpty() }?.let { valueLabel(it) }
 
     // The access chip names the effective value. An unset sandbox is shown as what it resolves to.
@@ -267,9 +270,20 @@ internal fun SettingsRibbon(
         }
         if (settings is ProviderSettings.Claude && rateLimit != null) {
             val used = rateLimit.utilization?.let { if (it <= 1.0) it * 100 else it }?.roundToInt()
-            Pill(listOfNotNull(stringResource(R.string.rate_limit), rateLimit.windowLabel, used?.let { "$it%" },
-                rateLimit.status.takeIf { it != "allowed" }?.let { SettingsRules.prettify(it) }).joinToString(" · "),
-                skin?.accentInk ?: Provider.Claude.accent())
+            val window = rateLimit.windowLabel?.let { RateLimitRules.windowLabel(it) }
+            val state = RateLimitRules.statusResId(rateLimit.status)
+            // "OK" is worth saying only when there is no window or percentage to say it.
+            val status = when {
+                state == null -> SettingsRules.prettify(rateLimit.status)
+                state != R.string.rate_limit_allowed || (window == null && used == null) -> stringResource(state)
+                else -> null
+            }
+            Pill(listOfNotNull(stringResource(R.string.rate_limit), window, used?.let { "$it%" }, status).joinToString(" · "),
+                when (state) {
+                    R.string.rate_limit_rejected -> MaterialTheme.colorScheme.error
+                    R.string.rate_limit_warning -> amber()
+                    else -> skin?.accentInk ?: Provider.Claude.accent()
+                })
         }
     }
 
@@ -292,7 +306,8 @@ internal fun UnavailableBanner(capability: ProviderCapabilities?) {
     val label = if (capability.unavailableReason == "cli_missing") {
         stringResource(R.string.cli_missing, if (capability.provider == Provider.Antigravity) "agy" else capability.provider.label)
     } else stringResource(R.string.cli_unavailable, capability.provider.label)
-    Text(listOfNotNull(label, capability.installHint).joinToString("\n"),
+    // The Mac's install hint is English only, so the next step is worded here from the reason.
+    Text(label + "\n" + stringResource(SettingsRules.unavailableHintResId(capability.unavailableReason)),
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp), color = amber(),
         style = MaterialTheme.typography.bodySmall)
 }
