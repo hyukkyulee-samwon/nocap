@@ -17,6 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
@@ -56,17 +58,25 @@ internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
     onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
+    draftState: MutableState<TextFieldValue>, onLocalCommand: (ChatCommand) -> Boolean,
 ) {
     if (!allowWrite) {
         ReadOnlyBar()
         return
     }
-    var value by rememberSaveable(thread.threadId, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var value by draftState
+    var manualPalette by rememberSaveable(thread.threadId) { mutableStateOf<Boolean?>(null) }
+    val focus = remember { FocusRequester() }
     val turn = thread.activeTurnId
     val canSteer = ComposerRules.canSteer(thread.provider, thread.status, turn, capability?.supportsSteer == true)
     val idle = turn == null && thread.status in setOf("idle", "error")
     val usable = canWrite && capability?.available == true
-    fun canSubmit() = usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
+    val action = remember(value.text) { SlashCommandRules.dispatch(value.text) }
+    fun canSubmit(current: ChatCommand = action) = when (current) {
+        ChatCommand.Diff, ChatCommand.Clear -> true
+        ChatCommand.Fork, is ChatCommand.SideChat -> usable
+        ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
+    }
     val owner = "composer:${thread.threadId}"
     val command = studio.commandFor(owner)
     // The text on its way to the Mac. The field is cleared as it leaves, and gets it back if the send does not go through.
@@ -94,19 +104,28 @@ internal fun Composer(
                 else -> null
             }
             // A send that timed out had its text put back; a late ack means it was delivered after all.
-            if (draft == null && value.text == sent) value = TextFieldValue()
+            if (draft == null && SlashCommandRules.promptForSend(value.text) == sent) value = TextFieldValue()
             studio.consumeCommand(owner, command.id)
         }
     }
 
     fun submit() {
-        if (!canSubmit()) return
-        val text = value.text
+        val draft = value.text
+        val current = SlashCommandRules.dispatch(draft)
+        if (!canSubmit(current)) return
+        if (current != ChatCommand.Send) {
+            if (onLocalCommand(current)) {
+                value = TextFieldValue()
+                manualPalette = null
+            }
+            return
+        }
+        val text = SlashCommandRules.promptForSend(draft)
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
             else studio.sendTurn(thread.threadId, text, turnSettings)
         if (queued) {
             // Clears even mid-composition: the composing syllable was part of what was sent.
-            pendingDraft = text
+            pendingDraft = draft
             value = TextFieldValue()
         }
     }
@@ -114,17 +133,33 @@ internal fun Composer(
     val provider = thread.provider
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
-    val suggestions = remember(value.text, capability?.slashCommands) {
-        ComposerRules.slashSuggestions(value.text, capability?.slashCommands.orEmpty())
+    val typedPrefix = (value.text.startsWith('/') || (provider == Provider.Codex && value.text.startsWith('$'))) &&
+        value.text.none(Char::isWhitespace)
+    val palette = manualPalette ?: typedPrefix
+    val filter = if (typedPrefix) value.text else "/"
+    val suggestions = remember(filter, provider, capability?.slashCommands) {
+        SlashCommandRules.suggestions(filter, provider, capability?.slashCommands.orEmpty())
     }
     Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (suggestions.isNotEmpty()) {
+        if (palette && suggestions.isEmpty()) {
+            Text(stringResource(R.string.slash_empty), Modifier.padding(horizontal = 8.dp), color = skin.inkMuted,
+                style = MaterialTheme.typography.labelSmall)
+        } else if (palette) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (suggestion in suggestions) {
-                    Surface(onClick = { value = TextFieldValue("$suggestion ", TextRange(suggestion.length + 1)) }, shape = skin.chipShape,
+                    Surface(onClick = {
+                        val tail = if (typedPrefix) "" else value.text
+                        value = TextFieldValue("$suggestion $tail", TextRange(suggestion.length + 1))
+                        manualPalette = null
+                        focus.requestFocus()
+                    }, shape = skin.chipShape,
                         color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
-                        Text(suggestion, Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.labelLarge)
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            Text(suggestion, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelLarge)
+                            val description = SlashCommandRules.description(suggestion)
+                            Text(if (description != null) stringResource(description) else stringResource(R.string.slash_provider, provider.label),
+                                color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
@@ -133,8 +168,8 @@ internal fun Composer(
             border = BorderStroke(1.dp, if (focused) skin.composerFocusedBorder else skin.composerBorder)) {
             Column {
                 val textStyle = skin.prose.copy(color = skin.ink)
-                BasicTextField(value, { value = it },
-                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
+                BasicTextField(value, { value = it; manualPalette = null },
+                    Modifier.fillMaxWidth().focusRequester(focus).padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
                         val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
                         if (enter && canSubmit() && ComposerRules.submitOnEnter(
                                 event.type == KeyEventType.KeyDown, event.nativeKeyEvent.repeatCount,
@@ -160,6 +195,16 @@ internal fun Composer(
                         }
                     })
                 Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
+                    val paletteLabel = stringResource(R.string.slash_palette)
+                    IconButton(onClick = {
+                        if (!palette && value.text.isEmpty()) {
+                            value = TextFieldValue("/", TextRange(1))
+                            focus.requestFocus()
+                        }
+                        manualPalette = !palette
+                    }, modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
+                        Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                    }
                     Column(Modifier.weight(1f)) {
                         // Settings stay editable during a turn; they just take effect on the next one.
                         if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
@@ -171,7 +216,7 @@ internal fun Composer(
                     Row(Modifier.padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         // During a turn the send button gives way to Stop, and returns beside it once there is a steer to send.
                         // A steer on its way keeps the button, and its spinner, though the field is already empty.
-                        val sending = idle || (canSteer && (value.text.isNotBlank() || pendingDraft != null))
+                        val sending = idle || action != ChatCommand.Send || (canSteer && (value.text.isNotBlank() || pendingDraft != null))
                         if (!idle && turn != null) {
                             ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
                                 enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {

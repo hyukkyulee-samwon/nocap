@@ -10,9 +10,12 @@ import java.text.Normalizer
 import java.time.Instant
 import java.time.OffsetDateTime
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 /** Presentation rules with no Android dependencies, kept apart so they can be unit tested. */
 internal object SettingsRules {
@@ -180,32 +183,142 @@ internal object ErrorRules {
 /** What an approval or a tool call is about, in the form a phone can show: a command, or a diff. */
 internal data class ToolView(val command: String? = null, val diff: String? = null, val note: String? = null)
 
+internal data class ToolDetails(
+    val command: String?, val path: String?, val startLine: Int?, val endLine: Int?,
+    val summary: String?, val query: String?, val pattern: String?, val url: String?,
+    val output: String, val durationSeconds: String?,
+) {
+    val location: String? get() = path?.let {
+        when {
+            startLine == null -> it
+            endLine == null || endLine == startLine -> "$it:$startLine"
+            else -> "$it:$startLine–$endLine"
+        }
+    }
+}
+
 /** Pure rules for showing a tool call: its one-line form, and the command or diff inside its JSON input. */
 internal object ToolCallRules {
     // In the order a reader wants them: what was run, then which file, then what was searched for.
-    private val argumentKeys = listOf("command", "file_path", "notebook_path", "pattern", "query", "url", "description", "path", "prompt", "skill")
+    private val argumentKeys = listOf("CommandLine", "command", "cmd", "Path", "file_path", "notebook_path", "Pattern", "pattern",
+        "Query", "query", "Url", "url", "toolSummary", "description", "path", "prompt", "skill")
     private val inputKeys = listOf("input", "arguments", "args")
     private val shellTools = setOf("bash", "shell", "local_shell", "run_command", "run_shell_command", "exec_command", "execute_command")
     private val editTools = setOf("edit", "multiedit", "write")
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
+    private fun JsonObject?.field(vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key -> this?.text(key)?.takeIf(String::isNotBlank) }
+
+    private fun parameters(value: JsonElement?): JsonObject? {
+        val parsed = if (value is JsonPrimitive && value.isString)
+            runCatching { Json.parseToJsonElement(value.content) }.getOrNull() else value
+        return when (parsed) {
+            is JsonObject -> parsed
+            is JsonArray -> buildJsonObject {
+                for (entry in parsed.filterIsInstance<JsonObject>()) {
+                    val key = entry.field("name", "key") ?: continue
+                    put(key, entry["value"] ?: continue)
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun JsonElement?.outputText(): String? = when (this) {
+        null, JsonNull -> null
+        is JsonPrimitive -> content.takeIf(String::isNotBlank)
+        is JsonArray -> mapNotNull { it.outputText() }.joinToString("\n").takeIf(String::isNotBlank)
+        is JsonObject -> listOfNotNull(field("stdout"), field("stderr")).takeIf { it.isNotEmpty() }?.joinToString("\n")
+            ?: field("text", "output", "content") ?: if (isEmpty()) null else toString()
+    }
+
     /** A tool call's arguments. Claude nests the call under `block` once the message is complete. */
     fun input(metadata: JsonElement?): JsonObject? {
         val root = metadata as? JsonObject ?: return null
-        return inputKeys.firstNotNullOfOrNull { root[it] as? JsonObject }
+        return parameters((root["tool_info"] as? JsonObject)?.get("parameters"))
+            ?: inputKeys.firstNotNullOfOrNull { parameters(root[it]) }
             ?: (root["block"] as? JsonObject)?.let { block -> inputKeys.firstNotNullOfOrNull { block[it] as? JsonObject } }
+    }
+
+    fun toolName(item: ChatItem): String? {
+        val root = item.metadata as? JsonObject
+        return item.toolName?.takeIf(String::isNotBlank) ?: (root?.get("tool_info") as? JsonObject).field("name", "tool_name")
+            ?: (root?.get("block") as? JsonObject).field("name") ?: root.field("name")
     }
 
     /** The one argument worth showing inline, such as the path in `Read(src/main.rs)`. */
     fun argument(command: String?, metadata: JsonElement?): String? {
         command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { return it.trim() }
-        val input = input(metadata) ?: return null
+        val input = input(metadata)
         for (key in argumentKeys) {
-            val line = input.text(key).orEmpty().lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: continue
-            return if (key.endsWith("path")) shortPath(line) else line
+            val line = input?.text(key).orEmpty().lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: continue
+            return if (key.endsWith("path", ignoreCase = true)) shortPath(line) else line
         }
-        return null
+        val root = metadata as? JsonObject
+        return (root?.get("tool_info") as? JsonObject).field("toolSummary") ?: root.field("toolSummary")
+    }
+
+    /** Preserve the full operands and output for inspection, independently of the one-line preview. */
+    fun details(item: ChatItem): ToolDetails {
+        val root = item.metadata as? JsonObject
+        val info = root?.get("tool_info") as? JsonObject
+        val args = input(root)
+        fun line(key: String) = (args?.get(key) as? JsonPrimitive)?.content?.toIntOrNull()?.takeIf { it > 0 }
+        val seconds = (info?.get("duration_seconds") ?: root?.get("duration_seconds")) as? JsonPrimitive
+        val duration = seconds?.content?.takeIf { it.toDoubleOrNull()?.let { n -> n.isFinite() && n >= 0 } == true }
+        val output = info?.get("output").outputText()
+            ?: item.text.takeIf(String::isNotBlank)
+            ?: root.field("aggregatedOutput", "aggregated_output")
+            ?: (root?.get("tool_use_result") as? JsonObject)?.let { result ->
+                listOfNotNull(result.field("stdout"), result.field("stderr")).joinToString("\n")
+            }
+        return ToolDetails(
+            item.command?.takeIf(String::isNotBlank) ?: args.field("CommandLine", "command", "cmd")
+                ?: (args?.get("command") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.joinToString(" "),
+            args.field("Path", "file_path", "notebook_path", "path"), line("StartLine"), line("EndLine"),
+            args.field("toolSummary", "description") ?: info.field("toolSummary") ?: root.field("toolSummary"),
+            args.field("Query", "query"), args.field("Pattern", "pattern"), args.field("Url", "url"),
+            output.orEmpty(), duration,
+        )
+    }
+
+    private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning")
+
+    /** One display row per message, single step, or contiguous run of steps from the same turn. */
+    fun groupSteps(items: List<ChatItem>): List<List<ChatItem>> = buildList {
+        var start = 0
+        while (start < items.size) {
+            val first = items[start]
+            var end = start + 1
+            if (first.kind in stepKinds) {
+                while (end < items.size && items[end].kind in stepKinds && items[end].turnId == first.turnId) end++
+            }
+            add(items.subList(start, end))
+            start = end
+        }
+    }
+
+    data class StepCounts(val commands: Int, val files: Int)
+
+    fun countSteps(steps: List<ChatItem>): StepCounts {
+        var commands = 0
+        var unnamedFiles = 0
+        val paths = mutableSetOf<String>()
+        for (item in steps) {
+            val args = input(item.metadata)
+            if (item.kind == "command" || !item.command.isNullOrBlank() || args.field("CommandLine", "command", "cmd") != null ||
+                toolName(item)?.lowercase() in shellTools) commands++
+            val changed = itemDiff(item)?.let { DiffRules.summarize(it).files }.orEmpty()
+            val path = args.field("Path", "file_path", "notebook_path", "path")
+            when {
+                changed.isNotEmpty() -> paths.addAll(changed)
+                path != null -> paths.add(path)
+                item.kind == "file_change" -> unnamedFiles++
+            }
+        }
+        return StepCounts(commands, paths.size + unnamedFiles)
     }
 
     /** The file name and its folder: enough to recognise a path without filling the row. */
@@ -278,8 +391,9 @@ internal object ToolCallRules {
      * change. Null for an item that changed nothing.
      */
     fun itemDiff(item: ChatItem): String? = when (item.kind) {
-        "diff", "file_change" -> (item.diff ?: item.text).takeIf { it.isNotBlank() }
-        "tool_call" -> claudePatch(item.metadata)
+        "diff", "file_change" -> item.diff?.takeIf(String::isNotBlank) ?: item.text.takeIf(String::isNotBlank)
+            ?: (item.metadata as? JsonObject).field("diff")
+        "tool_call" -> item.diff?.takeIf(String::isNotBlank) ?: claudePatch(item.metadata)
             ?: approvalView(item.toolName ?: item.title, input(item.metadata))?.diff?.takeIf { item.status !in setOf("failed", "error") }
         else -> null
     }
