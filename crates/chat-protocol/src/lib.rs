@@ -194,6 +194,8 @@ pub struct HarnessThreadSummary {
     pub pending_approval_count: usize,
     pub epoch: String,
     pub last_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_seq: Option<u64>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -525,6 +527,8 @@ fn is_false(v: &bool) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitWorktreeInfo {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
@@ -542,6 +546,10 @@ pub struct GitStatusInfo {
     pub is_worktree: bool,
     #[serde(default)]
     pub dirty_files: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_files_known: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_commits: Option<bool>,
     #[serde(default)]
     pub worktrees: Vec<GitWorktreeInfo>,
 }
@@ -864,6 +872,9 @@ impl OrderedThreadState {
                 } else {
                     ThreadRunStatus::Idle
                 };
+                if status != "failed" && status != "interrupted" {
+                    self.snapshot.thread.last_completed_seq = Some(event.seq);
+                }
                 self.snapshot.thread.last_error = error;
             }
             HarnessEventPayload::ItemUpserted { item } => {
@@ -1202,6 +1213,7 @@ mod tests {
                 pending_approval_count: 0,
                 epoch: epoch.into(),
                 last_seq: 0,
+                last_completed_seq: None,
                 updated_at: "2026-12-05T00:00:00Z".into(),
                 model: None,
                 last_error: None,

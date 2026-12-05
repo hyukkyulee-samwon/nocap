@@ -583,6 +583,7 @@ export interface HarnessThreadSummary {
   pending_approval_count: number;
   epoch: string;
   last_seq: number;
+  last_completed_seq?: number;
   updated_at: string;
   model?: string;
   last_error?: string;
@@ -783,6 +784,7 @@ export interface ContinueFrom {
 
 export interface GitWorktreeInfo {
   path: string;
+  worktree_root?: string | null;
   branch?: string | null;
   is_nocap_managed: boolean;
 }
@@ -793,6 +795,8 @@ export interface GitStatusInfo {
   branch?: string | null;
   is_worktree: boolean;
   dirty_files: number;
+  dirty_files_known?: boolean;
+  has_commits?: boolean;
   worktrees: GitWorktreeInfo[];
 }
 

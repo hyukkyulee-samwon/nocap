@@ -1727,6 +1727,7 @@ impl HarnessManager {
             pending_approval_count: 0,
             epoch: self.inner.epoch.clone(),
             last_seq: 0,
+            last_completed_seq: None,
             updated_at: now(),
             model,
             last_error: None,

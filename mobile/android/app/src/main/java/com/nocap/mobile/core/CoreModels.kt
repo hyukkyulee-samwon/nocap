@@ -105,6 +105,7 @@ data class HarnessThreadSummary(
     @SerialName("pending_approval_count") val pendingApprovalCount: ULong = 0uL,
     val epoch: String,
     @SerialName("last_seq") val lastSeq: ULong,
+    @SerialName("last_completed_seq") val lastCompletedSeq: ULong? = null,
     @SerialName("updated_at") val updatedAt: String,
     val model: String? = null,
     @SerialName("last_error") val lastError: String? = null,
