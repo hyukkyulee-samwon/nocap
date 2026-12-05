@@ -1990,7 +1990,7 @@ async fn agy_settings_relaunch_in_place_and_enforce_remote_approvals() {
     f.install("agy", AGY_LOOSE);
     let m = f.manager();
     let cap = &m.probe_capabilities().await[2];
-    assert!(cap.supports_live_settings);
+    assert!(!cap.supports_live_settings);
     assert_eq!(cap.models[0].display_name, "Fixture V2");
     assert_eq!(
         cap.permission_modes,
@@ -2127,6 +2127,10 @@ async fn agy_startup_failure_fresh_relaunch_interrupt_and_crash_reason() {
     })
     .await
     .unwrap();
+    // A local reply on the fresh thread must leave last_started unset so relaunch works.
+    let receipt = m.send_turn(&id, "/quota", None, "quota").await.unwrap();
+    assert!(receipt.turn_id.starts_with("local:"));
+    assert!(m.get_snapshot(&id).unwrap().thread.last_completed_seq.is_none());
     fs::remove_file(f.0.join("agy.late")).unwrap();
     let turn = m.send_turn(&id, "hello", None, "fresh").await.unwrap();
     until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
@@ -3150,6 +3154,13 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
     let agy_id = open(Provider::Antigravity).await;
     let png = Upload::new("shot.png", b"\x89PNG synthetic fixture");
     let jpeg = Upload::new("photo.JPEG", b"synthetic jpeg fixture");
+    for id in [&codex_id, &claude_id, &agy_id] {
+        let before = m.get_snapshot(id).unwrap().items;
+        let error = m.send_turn_with_attachments(id, "/status foo", None, &[png.attachment()], "slash-image")
+            .await.unwrap_err();
+        assert_eq!(error, "slash_attachments_unsupported");
+        assert_eq!(m.get_snapshot(id).unwrap().items, before);
+    }
 
     // A client names a path on this Mac. Only an image in the upload folder is read.
     let outside = f.0.join("outside.png");
@@ -3426,6 +3437,13 @@ async fn inline_slash_commands_work_natively_and_guard_claude_tui_only() {
     let f = Fixture::new();
     f.install("claude", CLAUDE_NATIVE);
     f.install("codex", CODEX);
+    let commands = f.0.join(".claude/commands");
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(
+        commands.join("fixture-project.md"),
+        "Project-only slash command",
+    )
+    .unwrap();
     let m = f.manager();
     // /status, /help, /hooks, and /model must all answer inline without hitting the CLI
     // or returning Claude's headless "isn't available in this environment" error.
@@ -3447,14 +3465,48 @@ async fn inline_slash_commands_work_natively_and_guard_claude_tui_only() {
         .unwrap();
     for (cmd, expected) in [
         ("/status", "## Claude Code Status"),
-        ("/help", "## Claude Code Commands"),
+        ("/help", "/fixture-project"),
+        ("/skills", "/fixture-project"),
+        ("/memory", "interactive terminal-only command"),
+        ("/status foo", "Usage: `/status`"),
+        ("/help foo", "Usage: `/help`"),
+        ("/skills foo", "Usage: `/skills`"),
+        ("/hooks foo", "Usage: `/hooks`"),
         ("/hooks", "interactive terminal-only command"),
         ("/model", "Model"),
     ] {
-        let receipt = m.send_turn(&claude.thread_id, cmd, None, cmd).await.unwrap();
-        assert!(receipt.turn_id.starts_with("local:"), "{cmd} should run inline");
+        let before = m.get_snapshot(&claude.thread_id).unwrap();
+        let receipt = m
+            .send_turn(&claude.thread_id, cmd, None, cmd)
+            .await
+            .unwrap();
+        assert!(
+            receipt.turn_id.starts_with("local:"),
+            "{cmd} should run inline"
+        );
         let snap = m.get_snapshot(&claude.thread_id).unwrap();
         assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+        assert_eq!(
+            snap.thread.last_completed_seq,
+            before.thread.last_completed_seq
+        );
+        let ReplayResult::Events(events) = m.replay_since(&claude.thread_id, None, before.seq)
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(events.len(), 2);
+        for (event, (suffix, role)) in events
+            .iter()
+            .zip([("user", ChatRole::User), ("reply", ChatRole::Assistant)])
+        {
+            let HarnessEventPayload::ItemUpserted { item } = &event.payload else {
+                panic!("unexpected slash event: {:?}", event.payload);
+            };
+            assert_eq!(item.id, format!("{}:{suffix}", receipt.turn_id));
+            assert_eq!(item.role, role);
+            assert!(event.turn_id.is_none() && item.turn_id.is_none());
+            assert_eq!(item.status.as_deref(), Some("completed"));
+        }
         let reply = snap
             .items
             .iter()
@@ -3487,5 +3539,230 @@ async fn inline_slash_commands_work_natively_and_guard_claude_tui_only() {
         .find(|i| i.role == ChatRole::Assistant)
         .unwrap();
     assert!(reply.text.contains("## OpenAI Codex Status"));
+    m.send_turn(&codex.thread_id, "/help", None, "help")
+        .await
+        .unwrap();
+    let items = m.get_snapshot(&codex.thread_id).unwrap().items;
+    let help = &items.last().unwrap().text;
+    assert!(help.contains("/status") && !help.contains("/plan"));
+    for cmd in ["/side", "/fork"] {
+        assert_eq!(
+            m.send_turn(&codex.thread_id, cmd, None, cmd)
+                .await
+                .unwrap_err(),
+            "use_thread_command"
+        );
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn inline_slash_steering_preserves_the_active_turn_plan_and_diff() {
+    let f = Fixture::new();
+    f.install("claude", CLAUDE_NATIVE);
+    f.install("codex", CODEX);
+    let m = f.manager();
+    for provider in [Provider::Claude, Provider::Codex] {
+        let thread = m
+            .create_thread(
+                provider,
+                f.cwd(),
+                None,
+                None,
+                None,
+                &format!("{provider:?}"),
+            )
+            .await
+            .unwrap();
+        let id = &thread.thread_id;
+        let turn = m.send_turn(id, "hold", None, "hold").await.unwrap().turn_id;
+        let steps = vec![PlanStep {
+            step: "keep this step".into(),
+            status: "pending".into(),
+        }];
+        m.publish_event(
+            id,
+            Some(&turn),
+            HarnessEventPayload::PlanUpdated {
+                explanation: None,
+                steps: steps.clone(),
+            },
+        );
+        m.publish_event(
+            id,
+            Some(&turn),
+            HarnessEventPayload::DiffUpdated {
+                diff: "+keep".into(),
+            },
+        );
+        let before = m.get_snapshot(id).unwrap();
+        m.steer_turn(id, &turn, "/status", "status").await.unwrap();
+        let after = m.get_snapshot(id).unwrap();
+        assert_eq!(after.thread.active_turn_id.as_deref(), Some(turn.as_str()));
+        assert_eq!(
+            after.thread.last_completed_seq,
+            before.thread.last_completed_seq
+        );
+        assert_eq!(after.latest_plan, steps);
+        assert_eq!(after.latest_diff.as_deref(), Some("+keep"));
+        assert_eq!(after.items.len(), before.items.len() + 2);
+        assert!(after.items.last().unwrap().text.contains("Status"));
+        if provider == Provider::Codex {
+            for cmd in ["/compact", "/review changes"] {
+                assert_eq!(
+                    m.steer_turn(id, &turn, cmd, cmd).await.unwrap_err(),
+                    "turn_in_progress"
+                );
+            }
+        }
+        // The interrupt round trip ensures the provider has consumed all preceding input.
+        m.interrupt_turn(id, Some(&turn), "interrupt")
+            .await
+            .unwrap();
+        let frames = log(
+            &f,
+            if provider == Provider::Claude {
+                "claude"
+            } else {
+                "codex"
+            },
+        );
+        assert!(!frames.iter().any(
+            |v| v["method"] == "turn/steer" || v["message"]["content"][0]["text"] == "/status"
+        ));
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn inline_slash_antigravity_guards_and_quota_alias() {
+    let f = Fixture::new();
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Antigravity).await;
+    for (prompt, expected) in [
+        ("/mcp", "Antigravity terminal"),
+        ("/plugins", "Antigravity terminal"),
+        ("/cs needle", "Antigravity terminal"),
+        ("/search needle", "Antigravity terminal"),
+        ("/context", "Antigravity terminal"),
+        ("/credits", "Antigravity terminal"),
+        ("/copy 2", "Antigravity terminal"),
+        ("/quota", "Antigravity Usage"),
+        ("/usage foo", "Usage: `/usage`"),
+    ] {
+        let receipt = m.send_turn(&id, prompt, None, prompt).await.unwrap();
+        let items = m.get_snapshot(&id).unwrap().items;
+        let reply = items.last().unwrap();
+        assert_eq!(reply.id, format!("{}:reply", receipt.turn_id));
+        assert!(reply.text.contains(expected), "{}", reply.text);
+    }
+    assert!(!f.0.join("agy.log").exists());
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn inline_slash_continuation_delivers_usage_before_preamble() {
+    let f = Fixture::new();
+    f.install("claude", CLAUDE_NATIVE);
+    let m = f.manager();
+    let past = format!("past-{}", Uuid::new_v4());
+    sessions::archive(
+        Provider::Claude,
+        &past,
+        "fixture",
+        &[("assistant", "remember me")],
+    );
+    let thread = m
+        .create_thread_ext(
+            Provider::Claude,
+            f.cwd(),
+            None,
+            Some(ContinueFrom {
+                provider: Provider::Claude,
+                session_id: past,
+            }),
+            None,
+            Some("  /usage".into()),
+            "continue",
+        )
+        .await
+        .unwrap();
+    let id = &thread.thread_id;
+    let frame = logged(&f, "claude", |v| v["type"] == "user").await;
+    assert_eq!(frame["message"]["content"][0]["text"], "/usage");
+    until(&m, id, |s| s.thread.active_turn_id.is_none()).await;
+    m.send_turn(id, "carry on", None, "next").await.unwrap();
+    let frame = logged(&f, "claude", |v| {
+        v["message"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("carry on"))
+    })
+    .await;
+    assert!(
+        frame["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("remember me")
+    );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn inline_slash_codex_rpc_errors_and_native_compaction() {
+    let f = Fixture::new();
+    f.install("codex", &CODEX.replace("    assert initialized", r#"    assert initialized
+    if method in ('thread/compact/start', 'review/start', 'mcpServerStatus/list') and (root/'refuse').exists():
+        emit(dict(id=r['id'],error=dict(message='fixture refusal')))
+        continue"#));
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    fs::write(f.0.join("refuse"), []).unwrap();
+    for cmd in ["/mcp", "/review changes", "/compact"] {
+        assert_eq!(
+            m.send_turn(&id, cmd, None, cmd).await.unwrap_err(),
+            "fixture refusal"
+        );
+        assert!(m.get_snapshot(&id).unwrap().items.is_empty());
+    }
+    for cmd in ["/mcp foo", "/compact foo", "/usage foo"] {
+        m.send_turn(&id, cmd, None, cmd).await.unwrap();
+        assert!(
+            m.get_snapshot(&id)
+                .unwrap()
+                .items
+                .last()
+                .unwrap()
+                .text
+                .contains("takes no arguments")
+        );
+    }
+    fs::remove_file(f.0.join("refuse")).unwrap();
+    let seq = m.get_snapshot(&id).unwrap().seq;
+    let receipt = m.send_turn(&id, "/compact", None, "retry").await.unwrap();
+    until(&m, &id, |s| s.thread.last_completed_seq.is_some()).await;
+    let ReplayResult::Events(events) = m.replay_since(&id, None, seq) else {
+        panic!("expected replay")
+    };
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut local_items = Vec::new();
+    for event in &events {
+        match &event.payload {
+            HarnessEventPayload::TurnStarted { turn_id, .. } => starts.push(turn_id),
+            HarnessEventPayload::TurnCompleted { turn_id, .. } => ends.push(turn_id),
+            HarnessEventPayload::ItemUpserted { item } if item.id.starts_with("local:") => {
+                local_items.push(item)
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(starts.len(), 1);
+    assert_eq!(ends, starts);
+    assert_ne!(starts[0], &receipt.turn_id);
+    assert_eq!(local_items.len(), 1);
+    assert_eq!(local_items[0].id, format!("{}:reply", receipt.turn_id));
+    assert_eq!(local_items[0].role, ChatRole::Assistant);
+    assert!(local_items[0].turn_id.is_none());
     m.shutdown().await;
 }
