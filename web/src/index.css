@@ -597,3 +597,26 @@
     outline-offset: 2px;
   }
 }
+
+/* Orca 2-pane split workspace: side-by-side >= 640px, collapses to focused pane below 640px. */
+.ws-split-grid {
+  container-type: inline-size;
+  container-name: ws;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.ws-split-grid.is-split > .ws-pane-unfocused {
+  display: none;
+}
+@container ws (min-width: 640px) {
+  .ws-split-grid.is-split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .ws-split-grid.is-split > .ws-pane-unfocused {
+    display: grid;
+  }
+  .ws-split-grid.is-split > .ws-pane-b {
+    border-left: 1px solid var(--border);
+  }
+}

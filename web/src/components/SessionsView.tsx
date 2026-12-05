@@ -941,12 +941,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       {sidebarOpen && <SidebarResizeHandle resize={resize} ko={ko}/>}
 
       {/* Zone 2 · Workspace: one pane, or two side by side (auto-collapses to focused pane below 640px). */}
-      <main className={'@container/ws grid h-full min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] ' + (splitOpen ? 'grid-cols-1 @[640px]/ws:grid-cols-2 @[640px]/ws:divide-x divide-[var(--border)]' : 'grid-cols-1')}>
-        <div className={'min-h-0 min-w-0 ' + (splitOpen && focus !== 'a' ? 'hidden @[640px]/ws:grid' : 'grid')}>
+      <main className={'ws-split-grid h-full min-h-0 min-w-0 flex-1' + (splitOpen ? ' is-split' : '')}>
+        <div className={'grid min-h-0 min-w-0' + (splitOpen && focus !== 'a' ? ' ws-pane-unfocused' : '')}>
           {renderPane('a')}
         </div>
         {splitOpen && (
-          <div className={'min-h-0 min-w-0 ' + (focus !== 'b' ? 'hidden @[640px]/ws:grid' : 'grid')}>
+          <div className={'ws-pane-b grid min-h-0 min-w-0' + (focus !== 'b' ? ' ws-pane-unfocused' : '')}>
             {renderPane('b')}
           </div>
         )}
