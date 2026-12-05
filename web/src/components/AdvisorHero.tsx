@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { ArrowDownRight, ArrowLeftRight, ExternalLink, Flame, Plus, Radar, Ticket } from 'lucide-react';
+import { AppWindow, ArrowDownRight, ArrowLeftRight, ExternalLink, Flame, Plus, Radar, Ticket } from 'lucide-react';
 import type { BurnRecommendation, PublicAccount } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import { formatCountdown, formatShortDate, formatTokens, maskIdentity, providerMeta } from '../utils';
@@ -15,6 +15,7 @@ interface Props {
   onSelectAccount: (id: string) => void;
   onActivateCodex?: (acc: PublicAccount) => void;
   onActivateClaude?: (acc: PublicAccount) => void;
+  onOpenClaudeApp?: (acc: PublicAccount) => void;
   onActivateAntigravity?: (acc: PublicAccount) => void;
   onOpenUsage?: (acc: PublicAccount) => void;
   onJumpToValue?: () => void;
@@ -45,6 +46,7 @@ export const AdvisorHero = memo(function AdvisorHero({
   onSelectAccount,
   onActivateCodex,
   onActivateClaude,
+  onOpenClaudeApp,
   onActivateAntigravity,
   onOpenUsage,
   onJumpToValue,
@@ -305,6 +307,22 @@ export const AdvisorHero = memo(function AdvisorHero({
               >
                 <span>{ko ? `${topMeta.name} 공식 사용량 열기` : `Open ${topMeta.name} Usage`}</span>
                 <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {topAcc?.provider === 'claude' && onOpenClaudeApp && (
+              <button
+                type="button"
+                onClick={() => onOpenClaudeApp(topAcc)}
+                className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <AppWindow className="h-3.5 w-3.5" />
+                {ko ? '전용 Claude 앱 열기' : 'Open Claude App'}
               </button>
             )}
 
