@@ -1,5 +1,24 @@
 @import "tailwindcss";
 
+/* Hangul in a serif context would otherwise fall through to Myungjo. These
+   faces cover only Hangul code points, so Latin text keeps the serif face. */
+@font-face {
+  font-family: "Nocap Hangul";
+  font-weight: 100 500;
+  src: local("AppleSDGothicNeo-Regular"), local("Apple SD Gothic Neo"), local("Pretendard"), local("Noto Sans KR"), local("Malgun Gothic");
+  unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7FF;
+}
+@font-face {
+  font-family: "Nocap Hangul";
+  font-weight: 600 900;
+  src: local("AppleSDGothicNeo-SemiBold"), local("Apple SD Gothic Neo SemiBold"), local("Pretendard SemiBold"), local("Noto Sans KR Bold"), local("Malgun Gothic Bold");
+  unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7FF;
+}
+
+@theme {
+  --font-serif: "Nocap Hangul", ui-serif, Georgia, Cambria, "Times New Roman", Times, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", serif;
+}
+
 :root {
   color-scheme: light;
   --bg: #f5f5f7;
@@ -10,7 +29,7 @@
   --border-strong: rgba(17, 17, 19, 0.14);
   --ink: #0f0f12;
   --ink-secondary: #52525b;
-  --ink-muted: #868692;
+  --ink-muted: #6b6b76;
   --btn-primary-bg: #111113;
   --btn-primary-ink: #ffffff;
   --btn-primary-hover: #27272a;
@@ -224,11 +243,16 @@
   margin: 0.15rem 0;
 }
 
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
+/* In the base layer so that a utility such as `outline-none` can replace the
+   default indicator where a wrapper draws its own focus ring. */
+@layer base {
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
 }

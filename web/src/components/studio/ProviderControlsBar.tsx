@@ -1,18 +1,26 @@
-import { useId } from 'react';
-import { ArrowUpRight, Brain, ChevronDown, Cpu, Gauge, LockKeyhole, Shield, Zap, type LucideIcon } from 'lucide-react';
+import { useId, useState, type CSSProperties } from 'react';
+import { ArrowUpRight, Brain, ChevronDown, Cpu, Gauge, LockKeyhole, Shield, TriangleAlert, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api';
 import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
+import { providerAccent } from '../../utils';
 
+// Colours come from `providerAccent`; every tint below is mixed from `--accent`.
 export const providerStyle = {
-  codex: { name: 'OpenAI Codex', color: '#10b981', composer: 'rounded-[24px] bg-[var(--surface)]', badge: 'bg-emerald-500/10 text-emerald-700 [.dark_&]:text-emerald-300' },
-  claude: { name: 'Claude Code', color: '#c77750', composer: 'rounded-2xl bg-[#fcf8f4] [.dark_&]:bg-[#292522]', badge: 'bg-[#c77750]/12 text-[#915030] [.dark_&]:text-[#ebb899] font-serif' },
-  antigravity: { name: 'Antigravity', color: '#6366f1', composer: 'rounded-2xl bg-[var(--surface)]', badge: 'bg-indigo-500/10 text-indigo-700 [.dark_&]:text-indigo-300' },
+  codex: { name: 'OpenAI Codex', color: providerAccent.codex, composer: 'rounded-[24px] bg-[var(--surface)]' },
+  claude: { name: 'Claude Code', color: providerAccent.claude, composer: 'rounded-2xl bg-[color-mix(in_srgb,var(--accent)_6%,var(--surface))]' },
+  antigravity: { name: 'Antigravity', color: providerAccent.antigravity, composer: 'rounded-2xl bg-[var(--surface)]' },
 } satisfies Record<ProviderKind, object>;
+
+export const accentStyle = (provider: ProviderKind) => ({ '--accent': providerAccent[provider] }) as CSSProperties;
+export const accentInk = 'text-[color-mix(in_srgb,var(--accent)_65%,var(--ink))]';
+export const accentTint = 'bg-[color-mix(in_srgb,var(--accent)_10%,transparent)]';
 
 export function ProviderBadge({ provider }: { provider: ProviderKind }) {
   const brand = providerStyle[provider];
-  return <span className={'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ' + brand.badge}>
-    <span aria-hidden="true" className="size-1.5 rounded-full" style={{ background: brand.color }}/>
+  return <span style={accentStyle(provider)}
+    className={'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ' +
+      accentTint + ' ' + accentInk + (provider === 'claude' ? ' font-serif' : '')}>
+    <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--accent)]"/>
     {brand.name}
   </span>;
 }
@@ -27,7 +35,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy }: {
       ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
       {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
     </span>
-    {agy && <button type="button" className="ml-auto inline-flex items-center gap-1 font-medium text-indigo-600 [.dark_&]:text-indigo-300"
+    {agy && <button type="button" style={accentStyle('antigravity')} className={'ml-auto inline-flex items-center gap-1 font-medium ' + accentInk}
       onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
       {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
     </button>}
@@ -39,7 +47,7 @@ const labels: Record<string, [string, string]> = {
   max: ['Max', '최대'], ultra: ['Ultra', '울트라'], priority: ['Fast', '빠르게'], ultrafast: ['Ultrafast', '초고속'],
   'read-only': ['Read-only', '읽기 전용'], 'workspace-write': ['Workspace', '작업공간 쓰기'], 'danger-full-access': ['Full Access', '전체 접근'],
   'on-request': ['On request', '요청 시'], untrusted: ['Untrusted', '신뢰하지 않음'], never: ['Never', '승인 요청 안 함'],
-  default: ['Default', '기본값'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동'],
+  default: ['Ask', '확인 후 실행'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동'],
   dontAsk: ["Don't Ask", '묻지 않기'], bypassPermissions: ['Bypass', '권한 검사 생략'],
 };
 const claudeModels: Record<string, string> = {
@@ -59,24 +67,31 @@ export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, 
   return patterns[provider].test(name) ? { provider, model: name } : { provider };
 }
 
+// Modes that let the agent act without a sandbox or without asking first.
+const dangerous = new Set(['danger-full-access', 'never', 'bypassPermissions', 'dontAsk']);
+
 type Choice = { id: string; label: string };
-function Select({ icon: Icon, name, value, choices, fallback, onChange, advertisedOnly, unavailable }: {
-  icon: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string;
+function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable }: {
+  icon: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; hint?: string;
   advertisedOnly?: boolean; unavailable?: string; onChange: (value?: string) => void;
 }) {
   const option = choices.find(c => c.id === value);
   const custom = value && !option && !advertisedOnly;
   const stale = !!value && !option && advertisedOnly;
   const current = option?.label ?? (custom ? value : stale ? unavailable : fallback);
-  return <label title={name + ' · ' + current}
-    className="relative inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] focus-within:ring-2 focus-within:ring-current">
-    <Icon size={12} aria-hidden="true" className="shrink-0"/><span className="max-w-36 truncate">{current}</span><ChevronDown size={10} aria-hidden="true"/>
+  const danger = !!value && dangerous.has(value);
+  const Glyph = danger ? TriangleAlert : Icon;
+  return <label title={name + ' · ' + current + (!value && hint ? ' — ' + hint : '')}
+    className={'relative inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium focus-within:ring-2 focus-within:ring-current ' +
+      (danger ? 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-ink)]'
+        : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]')}>
+    <Glyph size={12} aria-hidden="true" className="shrink-0"/><span className="max-w-36 truncate">{current}</span><ChevronDown size={10} aria-hidden="true"/>
     <select aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
       className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
       <option value="">{fallback}</option>
       {custom && <option value={value}>{value}</option>}
-      {choices.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+      {choices.map(c => <option key={c.id} value={c.id}>{dangerous.has(c.id) ? '⚠ ' : ''}{c.label}</option>)}
     </select>
   </label>;
 }
@@ -86,7 +101,14 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean;
 }) {
   const suggestionsId = useId();
+  const [confirm, setConfirm] = useState<{
+    provider: ProviderKind; label: string; apply: (current: ProviderSettings) => ProviderSettings;
+  } | null>(null);
+  const pending = confirm?.provider === settings.provider ? confirm : null;
   const unavailable = ko ? '사용 불가' : 'Unavailable';
+  // What the CLI resolves an unset value to, so the pill never reads just "default".
+  const resolved = (text: string) => text + (ko ? ' (기본)' : ' (default)');
+  const codexHint = ko ? '미지정 시 Codex 설정(config.toml)을 따릅니다' : 'Unset follows your Codex config.toml';
   const models = cap?.models ?? [];
   const defaultModel = models.find(m => m.is_default);
   const selected = settings.model ? models.find(m => m.id === settings.model) : defaultModel;
@@ -110,6 +132,17 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
     if (next.provider === 'codex' && !option?.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
     onChange(next);
   }
+  // Entering a dangerous mode takes one explicit confirmation; leaving one does not.
+  function guarded(value: string | undefined, current: string | undefined, apply: (current: ProviderSettings) => ProviderSettings) {
+    if (value && value !== current && dangerous.has(value)) {
+      setConfirm({ provider: settings.provider, label: label(value), apply });
+    } else {
+      setConfirm(null);
+      onChange(apply(settings));
+    }
+  }
+  const claudeModes = (cap?.permission_modes.length ? cap.permission_modes
+    : ['acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']).filter(id => id !== 'default');
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
     className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
     {settings.provider === 'antigravity' && allowModelInput && cap?.available && !models.length
@@ -125,23 +158,33 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
     {(settings.provider !== 'antigravity' || effortsFor(selected).length > 0) &&
       <Select icon={Brain} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
-        fallback={selected?.default_effort ? label(selected.default_effort) : (ko ? '자동 강도' : 'Auto effort')}
+        fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
         value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
     {settings.provider === 'codex' && <>
       {!!selected?.service_tiers.length && <Select icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
-        fallback={ko ? '표준' : 'Standard'} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}
+        fallback={resolved(ko ? '표준' : 'Standard')} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}
         onChange={service_tier => onChange({ ...settings, service_tier })}/>}
-      <Select icon={Shield} name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} fallback={ko ? '기본 샌드박스' : 'Default sandbox'}
+      <Select icon={Shield} name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} fallback={resolved(label('workspace-write'))} hint={codexHint}
         choices={choices(cap?.sandbox_modes.length ? cap.sandbox_modes : ['read-only', 'workspace-write', 'danger-full-access'])}
-        onChange={sandbox_mode => onChange({ ...settings, sandbox_mode })}/>
-      <Select icon={LockKeyhole} name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} fallback={ko ? '기본 승인 정책' : 'Default approval'}
+        onChange={sandbox_mode => guarded(sandbox_mode, settings.sandbox_mode, s => s.provider === 'codex' ? { ...s, sandbox_mode } : s)}/>
+      <Select icon={LockKeyhole} name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} fallback={resolved(label('on-request'))} hint={codexHint}
         choices={choices(cap?.approval_policies.length ? cap.approval_policies : ['on-request', 'untrusted', 'never'])}
-        onChange={approval_policy => onChange({ ...settings, approval_policy })}/>
+        onChange={approval_policy => guarded(approval_policy, settings.approval_policy, s => s.provider === 'codex' ? { ...s, approval_policy } : s)}/>
     </>}
-    {settings.provider === 'claude' && <Select icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={ko ? '기본 권한' : 'Default permission'}
-      choices={choices(cap?.permission_modes.length ? cap.permission_modes : ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'])}
-      value={settings.permission_mode} onChange={permission_mode => onChange({ ...settings, permission_mode })}/>}
+    {/* Claude treats an unset mode as `default`, so the two share one entry. */}
+    {settings.provider === 'claude' && <Select icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={resolved(label('default'))}
+      choices={choices(claudeModes)} value={settings.permission_mode === 'default' ? undefined : settings.permission_mode}
+      onChange={permission_mode => guarded(permission_mode, settings.permission_mode, s => s.provider === 'claude' ? { ...s, permission_mode } : s)}/>}
     {settings.provider === 'antigravity' && <Select icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={ko ? '기본 모드' : 'Default mode'}
-      choices={choices(cap?.permission_modes ?? [])} value={settings.mode} advertisedOnly unavailable={unavailable} onChange={mode => onChange({ ...settings, mode })}/>}
+      choices={choices(cap?.permission_modes ?? [])} value={settings.mode} advertisedOnly unavailable={unavailable}
+      onChange={mode => guarded(mode, settings.mode, s => s.provider === 'antigravity' ? { ...s, mode } : s)}/>}
+    {pending && <span role="alert" className="inline-flex items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-bg)] py-0.5 pl-2 pr-0.5 text-[11px] font-medium text-[var(--danger-ink)]">
+      <TriangleAlert size={12} aria-hidden="true" className="shrink-0"/>
+      <span className="mr-0.5">{ko ? `${pending.label} — 정말 전환?` : `Switch to ${pending.label}?`}</span>
+      <button type="button" className="rounded-full bg-[var(--danger-ink)] px-2 py-0.5 font-semibold text-[var(--surface)]"
+        onClick={() => { setConfirm(null); onChange(pending.apply(settings)); }}>{ko ? '확인' : 'Confirm'}</button>
+      <button type="button" className="rounded-full px-2 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+        onClick={() => setConfirm(null)}>{ko ? '취소' : 'Cancel'}</button>
+    </span>}
   </fieldset>;
 }
