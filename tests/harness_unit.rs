@@ -3420,3 +3420,72 @@ async fn claude_shows_local_output_answers_beside_a_turn_and_changes_effort_live
     until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
     m.shutdown().await;
 }
+
+#[tokio::test]
+async fn inline_slash_commands_work_natively_and_guard_claude_tui_only() {
+    let f = Fixture::new();
+    f.install("claude", CLAUDE_NATIVE);
+    f.install("codex", CODEX);
+    let m = f.manager();
+    // /status, /help, /hooks, and /model must all answer inline without hitting the CLI
+    // or returning Claude's headless "isn't available in this environment" error.
+    let claude = m
+        .create_thread(
+            Provider::Claude,
+            f.cwd(),
+            None,
+            Some(ProviderSettings::Claude(ClaudeSettings {
+                model: Some("claude-fable-5-2".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("acceptEdits".into()),
+                ..Default::default()
+            })),
+            None,
+            "claude-slash",
+        )
+        .await
+        .unwrap();
+    for (cmd, expected) in [
+        ("/status", "## Claude Code Status"),
+        ("/help", "## Claude Code Commands"),
+        ("/hooks", "interactive terminal-only command"),
+        ("/model", "Model"),
+    ] {
+        let receipt = m.send_turn(&claude.thread_id, cmd, None, cmd).await.unwrap();
+        assert!(receipt.turn_id.starts_with("local:"), "{cmd} should run inline");
+        let snap = m.get_snapshot(&claude.thread_id).unwrap();
+        assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+        let reply = snap
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.role == ChatRole::Assistant)
+            .expect("assistant reply");
+        assert!(
+            reply.text.contains(expected),
+            "{cmd} reply missing {expected:?}: {}",
+            reply.text
+        );
+        assert!(!reply.text.contains("isn't available in this environment"));
+    }
+
+    // Codex /status and /help also answer inline without spawning Codex.
+    let codex = m
+        .create_thread(Provider::Codex, f.cwd(), None, None, None, "codex-slash")
+        .await
+        .unwrap();
+    let receipt = m
+        .send_turn(&codex.thread_id, "/status", None, "codex-status")
+        .await
+        .unwrap();
+    assert!(receipt.turn_id.starts_with("local:"));
+    let snap = m.get_snapshot(&codex.thread_id).unwrap();
+    let reply = snap
+        .items
+        .iter()
+        .rev()
+        .find(|i| i.role == ChatRole::Assistant)
+        .unwrap();
+    assert!(reply.text.contains("## OpenAI Codex Status"));
+    m.shutdown().await;
+}
