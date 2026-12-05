@@ -70,13 +70,15 @@ private const val VISIBLE_WORKSPACES = 5
  * dialog opens on the #1 cook-order provider that is available on the Mac.
  * [workspaces] are recent Mac folders (see [WorkspaceRules.merge]); the newest one
  * for the chosen provider is preselected so a chat never starts in an accidental folder.
+ * [initialCwd] is a project's folder, when the dialog was opened from that project.
+ * [onCreate]'s last argument asks for the chat to run in its own Git worktree of the folder.
  */
 @Composable
 internal fun NewThreadDialog(
     capabilities: List<ProviderCapabilities>, cookOrder: List<CookOrderProjection>, workspaces: List<RecentWorkspace>,
     preferred: Provider?, enabled: Boolean, ack: CommandAckState?, onDismiss: () -> Unit,
-    onCreate: (Provider, String?, ProviderSettings, String?) -> Boolean,
-    allowApprovals: Boolean = true, opening: Boolean = false,
+    onCreate: (Provider, String?, ProviderSettings, String?, Boolean) -> Boolean,
+    allowApprovals: Boolean = true, opening: Boolean = false, initialCwd: String? = null,
 ) {
     fun available(provider: Provider) = capabilities.find { it.provider == provider }?.available == true
     var provider by rememberSaveable {
@@ -88,8 +90,9 @@ internal fun NewThreadDialog(
     var settings by rememberSaveable(provider, stateSaver = providerSettingsSaver) { mutableStateOf(provider.defaultSettings()) }
     val offered = remember(workspaces, provider) { WorkspaceRules.forProvider(workspaces, provider) }
     // The folder follows the provider (and a late-arriving list) until the user picks or types one.
-    var cwdChosen by rememberSaveable { mutableStateOf(false) }
-    var cwd by rememberSaveable { mutableStateOf(offered.firstOrNull()?.path.orEmpty()) }
+    var cwdChosen by rememberSaveable { mutableStateOf(!initialCwd.isNullOrBlank()) }
+    var cwd by rememberSaveable { mutableStateOf(initialCwd?.takeIf { it.isNotBlank() } ?: offered.firstOrNull()?.path.orEmpty()) }
+    var worktree by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(offered) { if (!cwdChosen) cwd = offered.firstOrNull()?.path.orEmpty() }
     var query by rememberSaveable { mutableStateOf("") }
     var prompt by rememberSaveable { mutableStateOf("") }
@@ -148,6 +151,24 @@ internal fun NewThreadDialog(
                     }
                 }
             }
+            // Isolation needs a folder to cut the worktree from, and a pairing that may start chats.
+            if (cwd.isNotBlank() && (enabled || opening)) {
+                Surface(checked = worktree, onCheckedChange = { worktree = it }, enabled = !opening, modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                    Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("🌿 " + stringResource(R.string.worktree_toggle), style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.worktree_hint), style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        // The row is the toggle; the switch only shows its state.
+                        Switch(checked = worktree, onCheckedChange = null, enabled = !opening)
+                    }
+                }
+            }
             // Without approval scope the Mac runs Antigravity in plan mode only; say so before the chat starts.
             if (provider == Provider.Antigravity && !allowApprovals) {
                 Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer,
@@ -169,7 +190,8 @@ internal fun NewThreadDialog(
         }
     }, confirmButton = {
         Button(enabled = enabled && !opening && capability?.available == true, onClick = {
-            submitted = onCreate(provider, cwd.trim().takeIf { it.isNotEmpty() }, settings, prompt.takeIf { it.isNotBlank() })
+            val folder = cwd.trim().takeIf { it.isNotEmpty() }
+            submitted = onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null)
         }) { Text(stringResource(R.string.create_chat)) }
     }, dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } })
 }
