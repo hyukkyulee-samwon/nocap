@@ -941,16 +941,18 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       {sidebarOpen && <SidebarResizeHandle resize={resize} ko={ko}/>}
 
       {/* Zone 2 · Workspace: one pane, or two side by side (auto-collapses to focused pane below 640px). */}
-      <main className={'ws-split-grid h-full min-h-0 min-w-0 flex-1' + (splitOpen ? ' is-split' : '')}>
-        <div className={'grid min-h-0 min-w-0' + (splitOpen && focus !== 'a' ? ' ws-pane-unfocused' : '')}>
-          {renderPane('a')}
-        </div>
-        {splitOpen && (
-          <div className={'ws-pane-b grid min-h-0 min-w-0' + (focus !== 'b' ? ' ws-pane-unfocused' : '')}>
-            {renderPane('b')}
+      <div className="ws-split-host h-full min-h-0 min-w-0 flex-1">
+        <main className={'ws-split-grid h-full w-full min-h-0 min-w-0 overflow-hidden' + (splitOpen ? ' is-split' : '')}>
+          <div className={'grid h-full min-h-0 min-w-0 overflow-hidden' + (splitOpen && focus !== 'a' ? ' ws-pane-unfocused' : '')}>
+            {renderPane('a')}
           </div>
-        )}
-      </main>
+          {splitOpen && (
+            <div className={'ws-pane-b grid h-full min-h-0 min-w-0 overflow-hidden' + (focus !== 'b' ? ' ws-pane-unfocused' : '')}>
+              {renderPane('b')}
+            </div>
+          )}
+        </main>
+      </div>
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
       {diffOpen && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
