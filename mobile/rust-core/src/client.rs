@@ -88,7 +88,8 @@ type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(5);
+// Leave room for the HTTP round trip within the five-second permission sync window.
+const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(4);
 // How long a socket gets to answer the ping sent when the network changes.
 const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 // The gateway drops the socket on a frame above 64 KiB.
@@ -159,8 +160,8 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
         {
             return Err(DisconnectReason::AuthRevoked);
         }
-        // The store reads the missing thread from `message`, where this gateway puts it.
-        // A gateway that sends prose there names the thread in `thread_id` instead.
+        // Prefer the explicit ID on newer gateways, even when the shared protocol
+        // type doesn't expose it yet. Older gateways put the ID in `message`.
         WsServerMsg::Error { code, message, .. } if code == "thread_not_found" => {
             let raw: Value = serde_json::from_slice(data).unwrap_or_default();
             if let Some(id) = raw["thread_id"].as_str() {
@@ -406,8 +407,8 @@ impl Shared {
         subscribe(&mut socket, targets).await?;
         let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // The socket streams only the subscribed thread, so the thread index, cook order
-        // and recent sessions are polled. The fetch runs as one more branch of this loop.
+        // The socket streams only the subscribed thread. The bootstrap poll refreshes
+        // device permissions along with the thread index, cook order and recent sessions.
         let mut poll = interval(BOOTSTRAP_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut fetch: Option<BootstrapFetch> = None;
@@ -463,8 +464,8 @@ impl Shared {
                 polled = in_flight(&mut fetch) => {
                     // A slow link gets a full interval of rest after each answer.
                     poll.reset();
-                    if let Some(index) = polled {
-                        self.current(generation, |_| self.state.apply_bootstrap(index))?;
+                    if let Some(bootstrap) = polled {
+                        self.current(generation, |_| self.state.apply_bootstrap(bootstrap))?;
                         // The index may have dropped the selected thread.
                         self.follow_selection(generation, &mut socket, &mut subscribed).await?;
                     }
@@ -944,57 +945,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_thread_is_pruned_and_unsubscribed() {
-        let engine = engine_viewing("t");
-        let (mut peer, _task) = link(&engine, no_bootstrap()).await;
-        push(
-            &mut peer,
-            hello(vec![snapshot("t").thread, snapshot("kept").thread]),
-        )
-        .await;
-        assert!(matches!(
-            incoming(&mut peer).await,
-            WsClientMsg::Subscribe { .. }
-        ));
-        push_raw(
-            &mut peer,
+        for frame in [
             json!({"op": "error", "code": "thread_not_found",
                 "message": "That session was closed.", "thread_id": "t"}),
-        )
-        .await;
-        assert_eq!(
-            incoming(&mut peer).await,
-            WsClientMsg::Unsubscribe {
-                thread_ids: vec!["t".into()]
-            }
-        );
-        let state = ui(&engine);
-        assert!(state["selected_thread_id"].is_null());
-        assert_eq!(state["threads"].as_array().unwrap().len(), 1);
-        assert_eq!(state["threads"][0]["thread_id"], "kept");
-        // Selecting the thread again must subscribe again rather than look unchanged.
-        engine.select_thread("t");
-        assert_eq!(incoming(&mut peer).await, cold("t"));
+            json!({"op": "error", "code": "thread_not_found", "message": "t"}),
+        ] {
+            let engine = engine_viewing("t");
+            let (mut peer, _task) = link(&engine, no_bootstrap()).await;
+            push(
+                &mut peer,
+                hello(vec![snapshot("t").thread, snapshot("kept").thread]),
+            )
+            .await;
+            assert!(matches!(
+                incoming(&mut peer).await,
+                WsClientMsg::Subscribe { .. }
+            ));
+            push_raw(&mut peer, frame).await;
+            assert_eq!(
+                incoming(&mut peer).await,
+                WsClientMsg::Unsubscribe {
+                    thread_ids: vec!["t".into()]
+                }
+            );
+            let state = ui(&engine);
+            assert!(state["selected_thread_id"].is_null());
+            assert_eq!(state["threads"].as_array().unwrap().len(), 1);
+            assert_eq!(state["threads"][0]["thread_id"], "kept");
+            // Selecting the thread again must subscribe again rather than look unchanged.
+            engine.select_thread("t");
+            assert_eq!(incoming(&mut peer).await, cold("t"));
+        }
     }
 
     #[tokio::test]
     async fn bootstrap_is_polled_after_hello_without_holding_up_the_socket() {
         let engine = engine_viewing("t");
         let index: RemoteBootstrap = serde_json::from_value(json!({
+            "device": {"allow_write": false, "allow_approvals": true},
             "capabilities": [], "cook_order": [],
             "threads": [snapshot("t").thread, snapshot("shared-later").thread],
             "recent_sessions": [{"id": "r1", "provider": "claude", "title": "Earlier",
                 "resume_id": "resume-1"}],
         }))
         .unwrap();
-        let (release, gate) = watch::channel(false);
+        let (response, gate) = watch::channel(None::<RemoteBootstrap>);
         let source: Box<BootstrapSource> = Box::new(move || {
-            let (index, mut gate) = (index.clone(), gate.clone());
-            Box::pin(async move {
-                gate.wait_for(|open| *open).await.ok()?;
-                Some(index)
-            })
+            let mut gate = gate.clone();
+            Box::pin(async move { gate.wait_for(Option::is_some).await.ok()?.clone() })
         });
-        let (mut peer, _task) = link(&engine, source).await;
+        let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
         assert!(matches!(
             incoming(&mut peer).await,
@@ -1009,11 +1009,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        release.send_replace(true);
+        response.send_replace(Some(index.clone()));
         let state = eventually(&engine, |ui| ui["threads"].as_array().unwrap().len() == 2).await;
         assert_eq!(state["recent_sessions"][0]["resume_id"], "resume-1");
         assert_eq!(state["selected_thread_id"], "t");
         assert_eq!(state["active_snapshot"]["thread"]["thread_id"], "t");
+        assert_eq!(state["allow_write"], false);
+        assert_eq!(state["allow_approvals"], true);
+
+        let mut updated = index;
+        let device = updated.device.as_mut().unwrap();
+        device.allow_write = true;
+        device.allow_approvals = false;
+        response.send_replace(Some(updated));
+        let state = eventually(&engine, |ui| ui["allow_write"] == true).await;
+        assert_eq!(state["allow_approvals"], false);
+        assert_eq!(state["connection"]["status"], "connected");
+        assert!(!task.is_finished());
     }
 
     #[tokio::test]
