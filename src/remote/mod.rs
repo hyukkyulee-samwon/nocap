@@ -393,66 +393,61 @@ async fn cloudflare_once(binary: &Path, origin: &str) -> Result<(Child, String),
         .spawn()
         .map_err(|_| ("could not start cloudflared".to_owned(), false))?;
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
-    let url = timeout(Duration::from_secs(15), async {
-        let mut line = String::new();
-        let mut transient_quick_id = false;
-        let mut found_url: Option<String> = None;
-        loop {
-            line.clear();
-            let read = if found_url.is_some() {
-                match timeout(Duration::from_secs(5), stderr.read_line(&mut line)).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if let Some(url) = found_url {
-                            return Ok(url);
-                        }
-                        unreachable!()
-                    }
-                }
-            } else {
-                stderr.read_line(&mut line).await
-            };
-            if read
-                .map_err(|_| ("could not read cloudflared output".to_owned(), false))?
-                == 0
-            {
-                if let Some(url) = found_url {
-                    return Ok(url);
-                }
-                let msg = if transient_quick_id {
-                    "Cloudflare quick tunnel rate-limited (try again in a few seconds or use Tailscale HTTPS)"
-                } else {
-                    "cloudflared exited before publishing a URL"
-                };
-                return Err((msg.to_owned(), transient_quick_id));
-            }
-            if line.contains("failed to parse quick Tunnel ID") {
-                transient_quick_id = true;
-            }
-            if found_url.is_none()
-                && let Some(url) = quick_tunnel_url(&line)
-            {
-                found_url = Some(url);
-            }
-            if line.contains("Registered tunnel connection")
-                && let Some(url) = found_url
-            {
-                return Ok(url);
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        (
-            "cloudflared did not publish a URL within 15 seconds".to_owned(),
-            false,
-        )
-    })??;
+    let url = read_cloudflare_url(&mut stderr, Duration::from_secs(15)).await?;
     // Continue draining the pipe so later logging cannot stall the tunnel.
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
     Ok((child, url))
+}
+
+async fn read_cloudflare_url(
+    stderr: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    startup_timeout: Duration,
+) -> Result<String, (String, bool)> {
+    let mut found_url = None;
+    let mut transient_quick_id = false;
+    let mut line = String::new();
+    let deadline = tokio::time::Instant::now() + startup_timeout;
+    loop {
+        line.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = if found_url.is_some() {
+            remaining.min(Duration::from_secs(5))
+        } else {
+            remaining
+        };
+        if wait.is_zero() {
+            break;
+        }
+        let Ok(read) = timeout(wait, stderr.read_line(&mut line)).await else {
+            break;
+        };
+        if read.map_err(|_| ("could not read cloudflared output".to_owned(), false))? == 0 {
+            if found_url.is_some() {
+                break;
+            }
+            let msg = if transient_quick_id {
+                "Cloudflare quick tunnel rate-limited (try again in a few seconds or use Tailscale HTTPS)"
+            } else {
+                "cloudflared exited before publishing a URL"
+            };
+            return Err((msg.to_owned(), transient_quick_id));
+        }
+        transient_quick_id |= line.contains("failed to parse quick Tunnel ID");
+        if found_url.is_none() {
+            found_url = quick_tunnel_url(&line);
+        }
+        if found_url.is_some() && line.contains("Registered tunnel connection") {
+            break;
+        }
+    }
+    found_url.ok_or_else(|| {
+        (
+            "cloudflared did not publish a URL within 15 seconds".to_owned(),
+            false,
+        )
+    })
 }
 
 async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), String> {
@@ -545,14 +540,6 @@ async fn wait_for_tunnel_ready(
     max_wait: Duration,
     poll_interval: Duration,
 ) -> bool {
-    let Ok(parsed) = url::Url::parse(base_url) else {
-        return false;
-    };
-    let host = parsed.host_str().map(str::to_owned);
-    let is_trycloudflare = parsed.scheme() == "https"
-        && host
-            .as_deref()
-            .is_some_and(|h| h.ends_with(".trycloudflare.com"));
     let Ok(base_client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -561,12 +548,29 @@ async fn wait_for_tunnel_ready(
     else {
         return false;
     };
+    probe_tunnel(&base_client, base_url, max_wait, poll_interval).await
+}
+
+async fn probe_tunnel(
+    base_client: &reqwest::Client,
+    base_url: &str,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let Ok(parsed) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let host = parsed.host_str().map(str::to_owned);
+    let is_trycloudflare = parsed.scheme() == "https"
+        && host
+            .as_deref()
+            .is_some_and(|h| h.ends_with(".trycloudflare.com"));
     let probe_url = format!("{}/api/remote/bootstrap", base_url.trim_end_matches('/'));
     let deadline = tokio::time::Instant::now() + max_wait;
 
-    // For newly created trycloudflare.com subdomains, NEVER query OS DNS before
-    // Cloudflare publishes the A record — trycloudflare.com's SOA minimum TTL is 60s,
-    // so an early OS DNS lookup poisons macOS mDNSResponder / router negative caches!
+    // Prefer DoH to avoid caching NXDOMAIN locally, but reserve time for the OS
+    // resolver when both DoH services are blocked.
+    let doh_deadline = deadline - Duration::from_secs(6);
     let mut resolved_ips: Vec<Ipv4Addr> = Vec::new();
     let mut ip_cursor: usize = 0;
     let mut empty_doh_rounds: u32 = 0;
@@ -574,7 +578,10 @@ async fn wait_for_tunnel_ready(
         if is_trycloudflare {
             if let Some(ref h) = host {
                 if resolved_ips.is_empty() || ip_cursor >= resolved_ips.len() {
-                    let fresh = resolve_doh_ipv4s(&base_client, h).await;
+                    let fresh =
+                        tokio::time::timeout_at(doh_deadline, resolve_doh_ipv4s(base_client, h))
+                            .await
+                            .unwrap_or_default();
                     if !fresh.is_empty() {
                         resolved_ips = fresh;
                         empty_doh_rounds = 0;
@@ -598,7 +605,8 @@ async fn wait_for_tunnel_ready(
                         tokio::time::sleep(CLOUDFLARE_PROPAGATION_CUSHION).await;
                         return true;
                     }
-                } else if empty_doh_rounds >= 6
+                }
+                if (empty_doh_rounds >= 2 || tokio::time::Instant::now() >= doh_deadline)
                     && let Ok(resp) = base_client.get(&probe_url).send().await
                     && is_tunnel_origin_ready(resp.status())
                 {
@@ -1068,6 +1076,8 @@ impl Running {
 
 pub struct RemoteGateway {
     pub auth: RemoteAuthStore,
+    /// Serializes settings writes and invalidates enables still probing when disabled.
+    pub(crate) disable_generation: AsyncMutex<u64>,
     status: Arc<Mutex<RemoteStatus>>,
     /// Why paired devices are not being saved. It outlives listener restarts.
     storage_error: Mutex<Option<String>>,
@@ -1085,6 +1095,7 @@ impl RemoteGateway {
     pub fn new(auth: RemoteAuthStore) -> Self {
         Self {
             auth,
+            disable_generation: AsyncMutex::new(0),
             status: Arc::new(Mutex::new(RemoteStatus {
                 enabled: false,
                 listening: false,
@@ -1286,15 +1297,7 @@ impl RemoteGateway {
             status.tunnel_url = tunnel_url.clone().filter(|_| mode != TunnelMode::Cloudflare);
             status.tunnel_mode = Some(mode.name().into());
             status.suggested_endpoint = status.tunnel_url.clone().or_else(|| {
-                if mode == TunnelMode::Cloudflare { return None; }
-                if ip.is_loopback() {
-                    status
-                        .tailscale_dns
-                        .as_ref()
-                        .map(|dns| format!("https://{dns}"))
-                } else {
-                    Some(format!("http://{addr}"))
-                }
+                (mode == TunnelMode::None && !ip.is_loopback()).then(|| format!("http://{addr}"))
             });
             status.last_error = cloudflare_probe_url.as_ref().map(|_| TUNNEL_NOT_READY.to_owned());
         }
@@ -1392,6 +1395,13 @@ impl RemoteGateway {
     }
 
     pub async fn stop(&self) -> RemoteStatus {
+        self.stop_after(|| {}).await
+    }
+
+    pub(crate) async fn stop_after(&self, before_stop: impl FnOnce()) -> RemoteStatus {
+        let mut generation = self.disable_generation.lock().await;
+        *generation += 1;
+        before_stop();
         let mut running = self.running.lock().await;
         self.auth.clear_invites();
         if let Some(active) = running.as_mut() {
@@ -1437,6 +1447,84 @@ mod tunnel_tests {
         ] {
             assert!(quick_tunnel_url(word).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_doh_reaches_system_dns_within_the_probe_budget() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use tokio::sync::mpsc;
+        struct BlockedDns {
+            lookups: mpsc::UnboundedSender<String>,
+            hang: bool,
+        }
+        impl Resolve for BlockedDns {
+            fn resolve(&self, name: Name) -> Resolving {
+                let _ = self.lookups.send(name.as_str().to_owned());
+                if self.hang {
+                    Box::pin(std::future::pending())
+                } else {
+                    Box::pin(async { Err("synthetic DNS failure".into()) })
+                }
+            }
+        }
+        for hang in [false, true] {
+            let (lookups, mut received) = mpsc::unbounded_channel();
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(BlockedDns { lookups, hang }))
+                .build()
+                .unwrap();
+            // With hanging DoH this leaves 100ms to resolve before the six-second reserve.
+            let budget = if hang {
+                Duration::from_millis(6100)
+            } else {
+                Duration::from_secs(25)
+            };
+            let probe = probe_tunnel(
+                &client,
+                "https://fixture.trycloudflare.com",
+                budget,
+                Duration::from_millis(5),
+            );
+            let observed = async {
+                let mut resolvers = Vec::new();
+                while let Some(name) = received.recv().await {
+                    if name == "fixture.trycloudflare.com" {
+                        break;
+                    }
+                    resolvers.push(name);
+                }
+                resolvers
+            };
+            tokio::select! {
+                result = timeout(Duration::from_secs(2), observed) => {
+                    let names = result.expect("OS resolver was never tried");
+                    if hang {
+                        assert_eq!(names, ["cloudflare-dns.com"]);
+                    } else {
+                        assert_eq!(names, ["cloudflare-dns.com", "dns.google", "cloudflare-dns.com", "dns.google"]);
+                    }
+                }
+                _ = probe => panic!("probe ended before DNS fallback"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_startup_deadline_preserves_the_published_url() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut log = BufReader::new(reader);
+        let budget = Duration::from_millis(30);
+        assert!(read_cloudflare_url(&mut log, budget).await.is_err());
+        writer
+            .write_all(b"INF https://fixture.trycloudflare.com\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_cloudflare_url(&mut log, budget).await.unwrap(),
+            "https://fixture.trycloudflare.com"
+        );
     }
 
     #[test]
