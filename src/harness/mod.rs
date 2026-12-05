@@ -2,6 +2,7 @@
 mod antigravity;
 mod claude;
 mod codex;
+pub mod worktree;
 pub mod ws;
 
 use antigravity::AntigravityManager;
@@ -231,6 +232,15 @@ fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Opti
     }
     let path = std::path::absolute(path).map_err(|_| "cwd_not_found")?;
     Ok((Some(path.to_string_lossy().into_owned()), moved))
+}
+
+/// A fresh worktree of the repository `cwd` is in, named after what the chat is about.
+async fn isolated_cwd(cwd: Option<String>, prompt: Option<String>) -> Result<String> {
+    let cwd = cwd.ok_or("not_a_git_repo")?;
+    let made = tokio::task::spawn_blocking(move || {
+        worktree::create_worktree(&cwd, prompt.as_deref())
+    });
+    Ok(made.await.map_err(|_| "worktree_create_failed")??.path)
 }
 
 /// The thread ID inside a `rollout-<timestamp>-<uuid>` file stem, which is how the
@@ -1505,6 +1515,33 @@ impl HarnessManager {
         initial_prompt: Option<String>,
         command_id: &str,
     ) -> Result<HarnessThreadSummary> {
+        self.create_thread_with_worktree(
+            provider,
+            cwd,
+            resume_id,
+            continue_from,
+            settings,
+            initial_prompt,
+            false,
+            command_id,
+        )
+        .await
+    }
+    /// `create_worktree` runs a new chat in a Git worktree of its own, made from the
+    /// commit `cwd` is on, so it cannot disturb the user's checkout or a parallel chat.
+    /// A resumed chat stays in the folder it was started in.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_thread_with_worktree(
+        &self,
+        provider: Provider,
+        cwd: Option<String>,
+        resume_id: Option<String>,
+        continue_from: Option<ContinueFrom>,
+        settings: Option<ProviderSettings>,
+        initial_prompt: Option<String>,
+        create_worktree: bool,
+        command_id: &str,
+    ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
         let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         self.pin_remote_defaults(&mut settings);
@@ -1541,6 +1578,7 @@ impl HarnessManager {
         {
             return Err("thread_not_found".into());
         }
+        let isolate = create_worktree && resume_id.is_none();
         let scope = self.remote_scope.map(|s| (s.write, s.approvals));
         let args = json!([
             scope,
@@ -1549,13 +1587,14 @@ impl HarnessManager {
             resume_id,
             continue_from,
             settings,
-            initial_prompt
+            initial_prompt,
+            isolate
         ])
         .to_string();
         let (rx, tx) = lock(&self.inner.global_commands).reserve(command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
-            let new = NewThread {
+            let mut new = NewThread {
                 cwd,
                 resume: resume_id,
                 moved,
@@ -1563,8 +1602,27 @@ impl HarnessManager {
                 settings,
                 prompt: initial_prompt,
             };
+            // Past the reservation, so a retried command never makes a second worktree.
             tokio::spawn(async move {
+                let mut made = None;
+                if isolate {
+                    match isolated_cwd(new.cwd.take(), new.prompt.clone()).await {
+                        Ok(path) => {
+                            made = Some(path.clone());
+                            new.cwd = Some(path);
+                        }
+                        Err(err) => {
+                            tx.send_replace(Some(Err(err)));
+                            return;
+                        }
+                    }
+                }
                 let res = m.create(new).await;
+                // A chat that never started leaves no worktree behind.
+                if let (Err(_), Some(path)) = (&res, made) {
+                    let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(&path))
+                        .await;
+                }
                 tx.send_replace(Some(res.map(Box::new).map(Receipt::Created)));
             });
         }
