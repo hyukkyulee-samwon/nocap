@@ -775,10 +775,28 @@ export interface SubscribeTarget {
   after_seq: number;
 }
 
+/** A desktop session whose recent turns seed a fresh CLI thread. */
+export interface ContinueFrom {
+  provider: ProviderKind;
+  session_id: string;
+}
+
+export interface CreateHarnessThreadRequest {
+  provider: ProviderKind;
+  cwd?: string;
+  /** Resume the provider's own conversation in place. */
+  resume_id?: string;
+  /** Start a new CLI conversation that carries this session's context. Takes the place of `resume_id`. */
+  continue_from?: ContinueFrom;
+  settings?: ProviderSettings;
+  initial_prompt?: string;
+}
+
 export type WsClientMsg =
   | { op: 'subscribe'; targets: SubscribeTarget[]; }
   | { op: 'unsubscribe'; thread_ids: string[]; }
-  | { op: 'create_thread'; command_id: string; provider: ProviderKind; cwd?: string; resume_id?: string; settings?: ProviderSettings; initial_prompt?: string; }
+  | ({ op: 'create_thread'; command_id: string; } & CreateHarnessThreadRequest)
+  | { op: 'close_thread'; command_id: string; thread_id: string; }
   | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; }
   | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string; }
   | { op: 'interrupt_turn'; command_id: string; thread_id: string; turn_id?: string; }
