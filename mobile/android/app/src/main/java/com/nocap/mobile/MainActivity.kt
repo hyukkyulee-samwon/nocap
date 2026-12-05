@@ -1,7 +1,11 @@
 package com.nocap.mobile
 
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,6 +24,14 @@ import com.nocap.mobile.ui.*
 
 class MainActivity : ComponentActivity() {
     private val studio by lazy { ViewModelProvider(this)[NocapViewModel::class.java] }
+
+    // A Wi-Fi/cellular switch leaves the old socket dead until a ping times out.
+    // Telling the core right away lets it reconnect on the new network.
+    private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = studio.onNetworkChanged()
+        override fun onLost(network: Network) = studio.onNetworkChanged()
+    }
+    private var watchingNetwork = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,13 +62,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Returning to the foreground: the socket may have died while the app was in the background.
+        studio.onNetworkChanged()
+        val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            // Callbacks arrive on the main thread, where the view model keeps its state.
+            connectivity.registerDefaultNetworkCallback(networkWatcher, Handler(Looper.getMainLooper()))
+            watchingNetwork = true
+        } catch (_: RuntimeException) {
+            // The system caps callbacks per app; the core's own timers still recover the connection.
+        }
+    }
+
+    override fun onStop() {
+        if (watchingNetwork) {
+            watchingNetwork = false
+            try {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkWatcher)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered.
+            }
+        }
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         consumeLink(intent)
     }
 
     private fun consumeLink(intent: Intent) {
-        if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let(studio::openInvite)
+        // Reopening the app from Recents redelivers the original intent. A one-time invite must not be replayed.
+        val replayed = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (intent.action == Intent.ACTION_VIEW && !replayed) intent.dataString?.let(studio::openInvite)
         setIntent(Intent(this, MainActivity::class.java))
     }
 }

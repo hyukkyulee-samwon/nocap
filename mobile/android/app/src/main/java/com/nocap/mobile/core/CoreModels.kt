@@ -173,6 +173,7 @@ data class UserInputQuestion(
     val header: String,
     val question: String,
     @SerialName("is_secret") val isSecret: Boolean = false,
+    @SerialName("multi_select") val multiSelect: Boolean = false,
     val options: List<UserInputOption> = emptyList(),
 )
 
@@ -232,6 +233,27 @@ data class CookOrderProjection(
     @SerialName("is_active_local") val isActiveLocal: Boolean = false,
 )
 
+/** An archived session on the Mac that can be resumed as a live thread. */
+@Serializable
+data class RemoteRecentSession(
+    val id: String,
+    val provider: String,
+    val title: String,
+    val cwd: String? = null,
+    val model: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("resume_id") val resumeId: String,
+) {
+    /** Null when the Mac reports a provider this build does not know. */
+    val providerKind: Provider?
+        get() = when (provider.lowercase()) {
+            "codex" -> Provider.Codex
+            "claude" -> Provider.Claude
+            "antigravity", "agy" -> Provider.Antigravity
+            else -> null
+        }
+}
+
 @Serializable
 data class CommandAckState(
     @SerialName("command_id") val commandId: String,
@@ -258,6 +280,7 @@ data class MobileUiState(
     val capabilities: List<ProviderCapabilities> = emptyList(),
     @SerialName("cook_order") val cookOrder: List<CookOrderProjection> = emptyList(),
     val threads: List<HarnessThreadSummary> = emptyList(),
+    @SerialName("recent_sessions") val recentSessions: List<RemoteRecentSession> = emptyList(),
     @SerialName("selected_thread_id") val selectedThreadId: String? = null,
     @SerialName("active_snapshot") val activeSnapshot: ThreadSnapshot? = null,
     @SerialName("pending_approvals_total") val pendingApprovalsTotal: ULong = 0uL,

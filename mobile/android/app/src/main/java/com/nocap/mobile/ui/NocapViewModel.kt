@@ -1,12 +1,14 @@
 package com.nocap.mobile.ui
 
 import android.app.Application
+import androidx.annotation.StringRes
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -68,6 +70,13 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
     internal val commandPending get() = activeOwner != null
     internal var submittedApproval by mutableStateOf<ApprovalRequest?>(null)
         private set
+    // The banner text the user closed. The Mac can keep reporting the same
+    // failure in its state, so the dismissal is remembered until something new happens.
+    internal var dismissedProblem by mutableStateOf<String?>(null)
+        private set
+    private var nativeSignals = true
+    private var networkSignal: Job? = null
+    private fun text(@StringRes id: Int) = getApplication<Application>().getString(id)
     internal fun commandFor(owner: String) = commands[owner]
     internal fun consumeCommand(owner: String, id: String) {
         if (commands[owner]?.id == id && activeOwner != owner) commands.remove(owner)
@@ -84,13 +93,14 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
-                    if (id == handle) report("Could not read the studio state from the Mac.")
+                    if (id == handle) report(text(R.string.vm_state_unreadable))
                     continue
                 }
                 if (id != handle) continue
                 val previous = mutableState.value
                 mutableState.value = next
                 val ack = next.lastCommandAck
+                if (next.lastError != previous.lastError || ack != previous.lastCommandAck) dismissedProblem = null
                 if (ack != null && ack != previous.lastCommandAck) {
                     val message = acknowledge(ack)
                     if (ack.ok && message is WsClientMsg.CreateThread && ack.threadId != null &&
@@ -114,11 +124,11 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val device = withContext(Dispatchers.IO) { vault.load() }
                 if (device != null) connect(device)
-                if (handle == 0L) report("Could not start the mobile core. Reopen the app to retry.")
+                if (handle == 0L) report(text(R.string.vm_core_failed))
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                report("Could not open the device vault. Reopen the app to retry.")
+                report(text(R.string.vm_vault_failed))
             } finally {
                 sessionState.update { it.copy(ready = true) }
             }
@@ -128,8 +138,8 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
     fun openInvite(link: String) {
         val invite = try {
             PairingUriParser.parse(link)
-        } catch (error: IllegalArgumentException) {
-            sessionState.update { it.copy(openPairing = true, invite = null, error = error.message) }
+        } catch (failure: IllegalArgumentException) {
+            sessionState.update { it.copy(openPairing = true, invite = null, error = text(pairingProblemRes(failure))) }
             return
         }
         sessionState.update { it.copy(openPairing = true, invite = invite, error = null) }
@@ -137,7 +147,48 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeInvite() = sessionState.update { it.copy(invite = null, openPairing = false, error = null) }
     fun clearError() = sessionState.update { it.copy(error = null) }
-    private fun report(message: String) = sessionState.update { it.copy(error = message) }
+    private fun report(message: String) {
+        dismissedProblem = null
+        sessionState.update { it.copy(error = message) }
+    }
+
+    /**
+     * Closes the error banner. [shown] is the text on screen; it stays hidden
+     * until the Mac reports something different, even when the core cannot
+     * clear its own copy.
+     */
+    fun dismissError(shown: String? = null) {
+        dismissedProblem = shown
+        clearError()
+        signal { NativeCore.nativeDismissError(it) }
+    }
+
+    /**
+     * Tells the core the network changed or the app returned to the foreground,
+     * so it reconnects now instead of waiting out a backoff sleep. Bursts (a
+     * lost/available pair during a Wi-Fi to cellular handoff) collapse into one.
+     */
+    fun onNetworkChanged() {
+        // A revoked pairing or an outdated app cannot be fixed by retrying.
+        if (!session.value.paired || networkSignal?.isActive == true ||
+            state.value.connection.status in setOf("auth_revoked", "update_required")) return
+        networkSignal = viewModelScope.launch {
+            delay(250)
+            if (session.value.paired) signal { NativeCore.nativeNetworkChanged(it) }
+        }
+    }
+
+    // These entry points are newer than the rest of the JNI surface. A core
+    // library built before them has nothing registered, which must not crash the app.
+    private inline fun signal(call: (Long) -> Unit) {
+        val target = handle
+        if (target == 0L || !nativeSignals) return
+        try {
+            call(target)
+        } catch (_: UnsatisfiedLinkError) {
+            nativeSignals = false
+        }
+    }
 
     private fun connect(device: PairingRecord) {
         check(handle != 0L)
@@ -160,12 +211,12 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
         if (!session.value.ready || session.value.busy) return
         val address = try {
             PairingUriParser.validateEndpoint(endpoint)
-        } catch (error: IllegalArgumentException) {
-            report(error.message ?: "Invalid Mac endpoint")
+        } catch (failure: IllegalArgumentException) {
+            report(text(pairingProblemRes(failure)))
             return
         }
         if (inviteCode.isBlank() || deviceName.isBlank()) {
-            report("Enter the pairing code and a device name.")
+            report(text(R.string.vm_pairing_incomplete))
             return
         }
         sessionState.update { it.copy(busy = true, error = null) }
@@ -175,7 +226,7 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
                     WireJson.decodeFromString<PairReply>(NativeCore.nativePair(address, inviteCode.trim(), deviceName.trim()))
                 }
                 if (!reply.ok) {
-                    report(reply.error ?: "The Mac declined pairing.")
+                    report(reply.error ?: text(R.string.vm_pairing_declined))
                     return@launch
                 }
                 check(!reply.deviceId.isNullOrBlank() && !reply.bearerToken.isNullOrBlank())
@@ -193,7 +244,7 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                report("Could not finish secure pairing. Request a fresh code and try again.")
+                report(text(R.string.vm_pairing_failed))
             } finally {
                 sessionState.update { it.copy(busy = false) }
             }
@@ -211,12 +262,12 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
                 if (device == null) {
                     retireHandle()
                     sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
-                    report("Pair this device again to reconnect.")
+                    report(text(R.string.vm_pair_again))
                 } else connect(device)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                report("Could not reconnect using the device vault.")
+                report(text(R.string.vm_reconnect_failed))
             } finally {
                 sessionState.update { it.copy(busy = false) }
             }
@@ -234,7 +285,7 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                report("Device vault removal failed. Check device storage before pairing again.")
+                report(text(R.string.vm_vault_clear_failed))
             } finally {
                 sessionState.update { it.copy(busy = false) }
             }
@@ -261,7 +312,7 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
     private fun markUnconfirmed() {
         val owner = activeOwner ?: return
         val pending = commands.getValue(owner)
-        val error = "The Mac did not confirm this command. Reconnect and retry."
+        val error = text(R.string.vm_unconfirmed)
         finish(owner, pending.copy(ack = CommandAckState(pending.id, false, error), uncertain = true))
         report(error)
     }
@@ -273,9 +324,9 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
         val message = build(id)
         val allowed = if (message is WsClientMsg.ResolveApproval) session.value.allowApprovals else session.value.allowWrite
         val error = when {
-            !allowed -> "This pairing does not allow that action."
+            !allowed -> text(R.string.vm_not_allowed)
             state.value.connection.status != "connected" || !NativeCore.nativeSendCommand(handle, message.toWireJson()) ->
-                "The command could not be queued. Check the connection and retry."
+                text(R.string.vm_not_queued)
             else -> null
         }
         if (error != null) {
@@ -284,6 +335,7 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
         clearError()
+        dismissedProblem = null
         commands[owner] = TrackedCommand(id, message)
         activeOwner = owner
         ackTimeout = viewModelScope.launch {
@@ -295,6 +347,12 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createThread(provider: Provider, cwd: String?, settings: ProviderSettings, initialPrompt: String?) =
         submit("create") { WsClientMsg.CreateThread(it, provider, cwd, settings = settings, initialPrompt = initialPrompt) }
+
+    /** Reopens an archived Mac session as a live thread; the ack selects it like any new thread. */
+    fun resumeSession(recent: RemoteRecentSession): Boolean {
+        val provider = recent.providerKind ?: return false
+        return submit("create") { WsClientMsg.CreateThread(it, provider, recent.cwd, resumeId = recent.resumeId) }
+    }
 
     fun sendTurn(threadId: String, prompt: String, settings: ProviderSettings?) =
         submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings) }
