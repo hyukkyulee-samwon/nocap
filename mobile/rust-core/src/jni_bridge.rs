@@ -285,6 +285,35 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDisconnect(
     })
 }
 
+// The two exports below are bound by name on first call rather than through
+// RegisterNatives, which fails the whole library load when the installed
+// NativeCore class does not declare one of the registered methods.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    guarded((), || {
+        if let Some(slot) = slot(handle) {
+            slot.engine.network_changed();
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDismissError(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    guarded((), || {
+        if let Some(slot) = slot(handle) {
+            slot.engine.dismiss_error();
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePair(
     mut env: JNIEnv,
