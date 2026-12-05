@@ -17,6 +17,10 @@ import com.nocap.mobile.ui.recentChatPreviewColor
 import com.nocap.mobile.ui.wireAnswers
 import com.nocap.mobile.ui.AgentInboxStatus
 import com.nocap.mobile.ui.ComposerRules
+import com.nocap.mobile.ui.ChatCommand
+import com.nocap.mobile.ui.SlashCommandRules
+import com.nocap.mobile.ui.SideChatSession
+import com.nocap.mobile.ui.branchMessage
 import com.nocap.mobile.ui.DeviceNames
 import com.nocap.mobile.ui.DiffLine
 import com.nocap.mobile.ui.DiffRules
@@ -137,6 +141,47 @@ class CoreModelsTest {
         assertFalse(ComposerRules.canSteer(Provider.Codex, "running", null, true))
         assertFalse(ComposerRules.canSteer(Provider.Codex, "running", "turn", false))
         assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
+    }
+
+    @Test fun paletteMergesBuiltinsAndCapabilitiesAndRespectsTheCodexSkillPrefix() {
+        val commands = listOf("init", "/COMPACT", "/inspect", "/lint", "\$inspect-skill", "", "/")
+        for (provider in Provider.entries) {
+            val all = SlashCommandRules.suggestions("/", provider, commands)
+            for (name in listOf("/btw", "/compact", "/plan", "/review", "/diff", "/fork", "/clear")) {
+                assertEquals(1, all.count { it.equals(name, ignoreCase = true) })
+                assertNotNull(SlashCommandRules.description(name))
+            }
+            assertTrue(all.containsAll(listOf("/init", "/inspect", "/lint")))
+            assertEquals(listOf("/init", "/inspect", "/lint"), SlashCommandRules.suggestions("/IN", provider, commands))
+            for (draft in listOf("", " /", "a/b", "/btw 질문", "/di\n")) {
+                assertTrue(SlashCommandRules.suggestions(draft, provider, commands).isEmpty())
+            }
+            val skills = SlashCommandRules.suggestions("\$ins", provider, commands)
+            if (provider == Provider.Codex) {
+                assertEquals(listOf("\$inspect-skill", "/inspect"), skills)
+                assertTrue("\$inspect-skill" in all)
+            } else {
+                assertTrue(skills.isEmpty())
+                assertFalse("\$inspect-skill" in all)
+            }
+        }
+    }
+
+    @Test fun dispatchMatchesWholeCommandsAndKeepsProviderArgumentsIntact() {
+        assertEquals(ChatCommand.SideChat(""), SlashCommandRules.dispatch("/btw "))
+        assertEquals(ChatCommand.SideChat("첫 줄\n둘째 줄"), SlashCommandRules.dispatch("/BTW\t첫 줄\n둘째 줄 "))
+        assertEquals(ChatCommand.Diff, SlashCommandRules.dispatch("/Diff\n"))
+        assertEquals(ChatCommand.Fork, SlashCommandRules.dispatch("/fork"))
+        assertEquals(ChatCommand.Clear, SlashCommandRules.dispatch("/clear "))
+        for (draft in listOf("/review staged", "/compact", "/plan", "/btween", "/forked", "/clear context",
+            "\$btw", "say /diff", " /btw literal", "/unknown --flag")) {
+            assertEquals(draft, ChatCommand.Send, SlashCommandRules.dispatch(draft))
+        }
+        assertEquals("/compact", SlashCommandRules.promptForSend("/compact "))
+        assertEquals("\$inspect", SlashCommandRules.promptForSend("\$inspect "))
+        for (draft in listOf("prose  ", "/review first\nsecond  ", " /literal ")) {
+            assertEquals(draft, SlashCommandRules.promptForSend(draft))
+        }
     }
 
     @Test fun pairingRecordPreservesIndependentGrantsAndReadsLegacyRecordsAsReadOnly() {
@@ -605,6 +650,104 @@ class CoreModelsTest {
         toolName: String? = null, diff: String? = null, metadata: String? = null,
     ) = ChatItem(id, role = role, kind = kind, text = text, title = title, status = status, toolName = toolName, diff = diff,
         metadata = metadata?.let(::element), timestamp = "2026-12-05T00:00:00Z")
+
+    @Test fun antigravityEmptyTextRetainsFullCommandLocationSearchOutputAndElapsedTime() {
+        val item = chatItem("tool", "assistant", "tool_call", metadata = """{
+            "tool_info":{"parameters":{"CommandLine":"echo one\necho two","Path":"/fixture/src/File.kt",
+            "StartLine":4,"EndLine":"9","toolSummary":"Inspect fixture","Query":"needle","Pattern":"^hit","Url":"https://example.test"},
+            "output":"first line\nsecond line"},"duration_seconds":0.125}""")
+        val detail = ToolCallRules.details(item)
+        assertEquals("echo one", ToolCallRules.argument(null, item.metadata))
+        assertEquals("echo one\necho two", detail.command)
+        assertEquals("/fixture/src/File.kt:4–9", detail.location)
+        assertEquals("Inspect fixture", detail.summary)
+        assertEquals("needle", detail.query)
+        assertEquals("^hit", detail.pattern)
+        assertEquals("https://example.test", detail.url)
+        assertEquals("first line\nsecond line", detail.output)
+        assertEquals("0.125", detail.durationSeconds)
+    }
+
+    @Test fun toolMetadataAcceptsEncodedParametersAndSparseOrMalformedHistory() {
+        val encoded = chatItem("read", "assistant", "tool_call", metadata = """{"tool_info":{
+            "parameters":"{\"Path\":\"/fixture/src/File.kt\",\"StartLine\":2}","duration_seconds":0,
+            "output":[{"text":"one"},{"text":"two"}]}}""")
+        assertEquals("src/File.kt", ToolCallRules.argument(null, encoded.metadata))
+        assertEquals("/fixture/src/File.kt:2", ToolCallRules.details(encoded).location)
+        assertEquals("one\ntwo", ToolCallRules.details(encoded).output)
+        assertEquals("0", ToolCallRules.details(encoded).durationSeconds)
+        val named = chatItem("search", "assistant", "tool_call", text = "Searching", metadata = """{"tool_info":{
+            "name":"search","parameters":[{"name":"Query","value":"needle"},{"key":"Pattern","value":"[0-9]"}],
+            "output":{"content":"match"}}}""")
+        assertEquals("search", ToolCallRules.toolName(named))
+        assertEquals("needle", ToolCallRules.details(named).query)
+        assertEquals("[0-9]", ToolCallRules.details(named).pattern)
+        assertEquals("match", ToolCallRules.details(named).output)
+        for (meta in listOf("null", "[]", """{"tool_info":{"parameters":"{bad","output":null},"duration_seconds":"NaN"}""")) {
+            val detail = ToolCallRules.details(chatItem("old", "assistant", "tool_call", text = "existing output", metadata = meta))
+            assertNull(detail.location)
+            assertNull(detail.durationSeconds)
+            assertEquals("existing output", detail.output)
+        }
+        val result = chatItem("bash", "assistant", "tool_call", metadata =
+            """{"input":{"command":"pwd"},"tool_use_result":{"stdout":"path","stderr":"warning"}}""")
+        assertEquals("pwd", ToolCallRules.details(result).command)
+        assertEquals("path\nwarning", ToolCallRules.details(result).output)
+    }
+
+    @Test fun groupsPreserveStepOrderAndStopAtMessagesNonStepsAndTurnBoundaries() {
+        val items = listOf("command", "message", "tool_call", "reasoning", "file_change", "plan", "reasoning", "command")
+            .mapIndexed { index, kind -> chatItem(index.toString(), "assistant", kind).copy(turnId = if (index == 7) "b" else "a") }
+        val groups = ToolCallRules.groupSteps(items)
+        assertEquals(listOf(1, 1, 3, 1, 1, 1), groups.map { it.size })
+        assertEquals(items, groups.flatten())
+        assertTrue(ToolCallRules.groupSteps(emptyList()).isEmpty())
+        assertEquals(listOf(2), ToolCallRules.groupSteps(items.takeLast(2).map { it.copy(turnId = null) }).map { it.size })
+    }
+
+    @Test fun groupCountsRecognizeShellToolsAndCountDistinctFilesInsideDiffs() {
+        val items = listOf(
+            chatItem("shell", "assistant", "command"),
+            chatItem("agy", "assistant", "tool_call", metadata = """{"tool_info":{"parameters":{"CommandLine":"pwd"}}}"""),
+            chatItem("bash", "assistant", "tool_call", toolName = "Bash"),
+            chatItem("patch", "assistant", "file_change", diff = "--- a/a\n+++ b/a\n--- a/b\n+++ b/b"),
+            chatItem("read", "assistant", "tool_call", metadata = """{"input":{"file_path":"a"}}"""),
+            chatItem("thought", "assistant", "reasoning"),
+        )
+        assertEquals(ToolCallRules.StepCounts(3, 2), ToolCallRules.countSteps(items))
+    }
+
+    @Test fun forkAndSideQuestionSeedTheActiveLiveThreadAcrossProviders() {
+        for (provider in Provider.entries) {
+            val parent = live("live-id", provider, cwd = "/fixture", resume = "native-id")
+            for (question in listOf(null, "왜 그런가요?")) {
+                val create = parent.branchMessage("request", question)
+                assertEquals(ContinueFrom(provider, "live-id"), create.continueFrom)
+                assertEquals(parent.settings, create.settings)
+                assertEquals("/fixture", create.cwd)
+                assertEquals(question, create.initialPrompt)
+                assertNull(create.resumeId)
+                assertEquals(create, WireJson.decodeFromString<WsClientMsg>(create.toWireJson()))
+            }
+        }
+    }
+
+    @Test fun onlyTheCurrentSideCreateCanSelectAThreadAndOnlyOnce() {
+        val parent = live("main", Provider.Claude)
+        val snapshot = ThreadSnapshot(parent, epoch = parent.epoch, seq = parent.lastSeq)
+        val side = SideChatSession(parent, snapshot, "question", createId = "expected")
+        val ok = CommandAckState("expected", true, threadId = "side")
+        assertNull(side.created(CommandAckState("other", true, threadId = "unrelated"), null))
+        assertNull(side.created(CommandAckState("expected", false), null))
+        assertNull(side.created(CommandAckState("expected", true), null))
+        assertNull(side.copy(returning = true).created(ok, null))
+        val newest = snapshot.copy(seq = parent.lastSeq + 1uL)
+        val selected = side.created(ok, newest)!!
+        assertEquals("side", selected.threadId)
+        assertEquals(newest, selected.parentSnapshot)
+        assertNull(selected.created(ok, null))
+        assertEquals(snapshot, side.created(ok, newest.copy(thread = live("other", Provider.Claude)))?.parentSnapshot)
+    }
 
     @Test fun bookkeepingItemsNeverReachTheTranscript() {
         // What the Mac publishes for Claude's init, a Claude turn result and Antigravity's init.

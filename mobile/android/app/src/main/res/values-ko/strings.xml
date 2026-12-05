@@ -268,4 +268,39 @@
     <string name="approval_choose_next">다음 승인 요청을 선택하세요.</string>
     <string name="error_tls_verification_failed">Mac의 TLS 인증서를 확인할 수 없습니다. 인증서와 휴대전화의 날짜 및 시간을 확인하세요.</string>
     <string name="error_pairing_rejected">페어링 코드가 잘못되었거나 만료되었습니다. Mac에서 새 QR 코드를 생성한 후 스캔하세요.</string>
+    <string name="slash_palette">채팅 명령어</string>
+    <string name="slash_symbol">/</string>
+    <string name="slash_btw">사이드 챗에서 질문</string>
+    <string name="slash_compact">대화 맥락 요약</string>
+    <string name="slash_plan">다음 단계 계획</string>
+    <string name="slash_review">변경 내용 검토</string>
+    <string name="slash_diff">최근 변경 내용 보기</string>
+    <string name="slash_fork">이 대화에서 분기</string>
+    <string name="slash_clear">새 대화 시작</string>
+    <string name="slash_provider">%1$s에서 실행</string>
+    <string name="side_chat">사이드 챗</string>
+    <string name="side_full_screen">전체 화면으로 열기</string>
+    <string name="side_insert">메인 입력창에 삽입</string>
+    <string name="side_context">현재 대화의 맥락을 이어서 질문하세요.</string>
+    <string name="side_question">사이드 챗에 질문하기</string>
+    <string name="tool_duration">%1$s초</string>
+    <string name="tokens_units">%1$d 토큰</string>
+    <string name="tokens_thousands">%1$.1fK 토큰</string>
+    <string name="tokens_millions">%1$.1fM 토큰</string>
+    <string name="tokens_billions">%1$.1fB 토큰</string>
+    <plurals name="chat_steps">
+        <item quantity="other">%1$d개 단계</item>
+    </plurals>
+    <plurals name="chat_commands">
+        <item quantity="other">명령 %1$d회</item>
+    </plurals>
+    <plurals name="chat_files">
+        <item quantity="other">파일 %1$d개</item>
+    </plurals>
+    <string name="slash_empty">일치하는 명령어 없음</string>
+    <plurals name="chat_steps_done">
+        <item quantity="other">%1$d개 단계 완료</item>
+    </plurals>
+    <string name="steps_expanded">펼쳐짐</string>
+    <string name="steps_collapsed">접힘</string>
 </resources>
