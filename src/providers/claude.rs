@@ -4,7 +4,10 @@ use chrono::{DateTime, Datelike, Local, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 use tokio::process::Command;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -47,6 +50,165 @@ fn decode_credential_json(bytes: &[u8]) -> Option<Value> {
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn desktop_profile_key(account: &AccountRecord) -> String {
+    nonempty(account.email.as_deref())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| account.id.clone())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn claude_app_profile_dir(data_dir: &Path, account: &AccountRecord) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let key = desktop_profile_key(account);
+    let suffix = encode_hex(&Sha256::digest(key.as_bytes())[..4]);
+    let mut slug = String::with_capacity(48);
+    for c in key.chars() {
+        let c = match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9' | '.' | '-') => c,
+            _ => '_',
+        };
+        if (slug.is_empty() && matches!(c, '.' | '_')) || (c == '_' && slug.ends_with('_')) {
+            continue;
+        }
+        slug.push(c);
+        if slug.len() == 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches(['.', '_']);
+    let slug = if slug.is_empty() { "account" } else { slug };
+    data_dir
+        .join("nocap")
+        .join("claude-profiles")
+        .join(format!("{slug}-{suffix}"))
+}
+
+// The short suffix is only a directory name. Compare the entire canonical key
+// before inspecting or opening an existing profile, including after restarts.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn claim_desktop_profile(profile_dir: &Path, account: &AccountRecord) -> Result<(), String> {
+    let dir = fs::File::open(profile_dir).map_err(|e| e.to_string())?;
+    dir.try_lock().map_err(|e| format!("Claude 프로필 잠금 실패: {e}"))?;
+    let marker = profile_dir.join(".nocap-owner");
+    let key = desktop_profile_key(account);
+    match read_optional_file(&marker)?.as_deref() {
+        Some(owner) if owner != key.as_bytes() => Err("다른 Claude 계정이 사용하는 프로필입니다".into()),
+        Some(_) => Ok(()),
+        None => atomic_write_private(&marker, key.as_bytes())
+            .map_err(|e| format!("Claude 프로필 소유자 저장 실패: {e}")),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_running_claude_profile_pid_in_ps(ps_output: &str, profile_dir: &Path) -> Option<u32> {
+    let profile_arg = format!("--user-data-dir={}", profile_dir.to_str()?);
+    ps_output.lines().find_map(|line| {
+        let (pid, command) = line.trim_start().split_once(char::is_whitespace)?;
+        let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0)?;
+        let (parent, args) = command
+            .trim_start()
+            .split_once("Claude.app/Contents/MacOS/Claude")?;
+        if !(parent.is_empty() || (parent.starts_with('/') && parent.ends_with('/')))
+            || parent
+                .split_ascii_whitespace()
+                .skip(1)
+                .any(|s| s.starts_with('/'))
+            || !args.starts_with(char::is_whitespace)
+            || args.split_ascii_whitespace().next() == Some("Helper")
+            || args
+                .split_ascii_whitespace()
+                .any(|s| s.starts_with("--type="))
+        {
+            return None;
+        }
+        // ps flattens argv, and the profile path itself can contain spaces.
+        let matches_profile = args.match_indices(&profile_arg).any(|(i, arg)| {
+            let rest = &args[i + arg.len()..];
+            args[..i].ends_with(char::is_whitespace)
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        });
+        matches_profile.then_some(pid)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub async fn launch_isolated_desktop_app(
+    account: &AccountRecord,
+) -> Result<(PathBuf, bool, bool), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let app_path = std::iter::once(PathBuf::from("/Applications/Claude.app"))
+        .chain(dirs::home_dir().map(|home| home.join("Applications/Claude.app")))
+        .find(|app| app.join("Contents/MacOS/Claude").is_file())
+        .ok_or("Claude 데스크톱 앱(/Applications/Claude.app)을 찾을 수 없습니다")?;
+    let data_dir = dirs::data_local_dir()
+        .or_else(dirs::home_dir)
+        .ok_or("데이터 디렉터리를 찾을 수 없습니다")?;
+    let profile_dir = claude_app_profile_dir(&data_dir, account);
+    let profile = profile_dir
+        .to_str()
+        .ok_or("Claude 프로필 경로가 유효한 UTF-8이 아닙니다")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profile_dir)
+        .and_then(|()| fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700)))
+        .map_err(|e| format!("Claude 프로필 디렉터리 준비 실패: {e}"))?;
+    claim_desktop_profile(&profile_dir, account)?;
+    let first_launch = !profile_dir.join("Cookies").exists();
+
+    let processes = Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,command="])
+        .output()
+        .await
+        .map_err(|e| format!("Claude 프로세스 조회 실패: {e}"))?;
+    if !processes.status.success() {
+        return Err(format!("Claude 프로세스 조회 실패 ({})", processes.status));
+    }
+    if let Some(pid) = find_running_claude_profile_pid_in_ps(
+        &String::from_utf8_lossy(&processes.stdout),
+        &profile_dir,
+    ) {
+        let status = Command::new("/usr/bin/osascript")
+            .args([
+                "-e", "on run argv",
+                "-e",
+                "tell application \"System Events\" to set frontmost of (first process whose unix id is (item 1 of argv as integer)) to true",
+                "-e", "end run",
+            ])
+            .arg(pid.to_string())
+            .status()
+            .await
+            .map_err(|e| format!("Claude 창 활성화 실패: {e}"))?;
+        if !status.success() {
+            return Err(format!("Claude 창 활성화 실패 ({status})"));
+        }
+        return Ok((profile_dir, true, false));
+    }
+
+    let status = Command::new("/usr/bin/open")
+        .args(["-n", "-a"])
+        .arg(app_path)
+        .arg("--args")
+        .arg(format!("--user-data-dir={profile}"))
+        .status()
+        .await
+        .map_err(|e| format!("Claude 데스크톱 앱 실행 실패: {e}"))?;
+    if !status.success() {
+        return Err(format!("Claude 데스크톱 앱 실행 실패 ({status})"));
+    }
+    Ok((profile_dir, false, first_launch))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn launch_isolated_desktop_app(
+    _account: &AccountRecord,
+) -> Result<(PathBuf, bool, bool), String> {
+    Err("Claude 데스크톱 앱 독립 프로필 실행은 현재 macOS에서만 지원됩니다".into())
 }
 
 fn string_at<'a>(obj: Option<&'a Value>, pointer: &str) -> Option<&'a str> {
@@ -2037,6 +2199,109 @@ mod tests {
                 "expires_at": 1796412821, "external_account_id": "org-a"
             }
         })).unwrap()
+    }
+
+    #[test]
+    fn desktop_profile_paths_are_stable_and_confined_to_one_component() {
+        let data = Path::new("/fixture/Application Support");
+        let base = data.join("nocap/claude-profiles");
+        let mut account = fixture_account();
+        for (email, folder) in [
+            ("../evil", "evil-2d6afc71"),
+            ("a+b@x.com", "a_b_x.com-cbef0d20"),
+            ("a_b@x.com", "a_b_x.com-b6ee04c7"),
+            (" A+B@X.COM ", "a_b_x.com-cbef0d20"),
+        ] {
+            account.email = Some(email.into());
+            assert_eq!(claude_app_profile_dir(data, &account), base.join(folder));
+        }
+        account.id = "../ID/A".into();
+        for email in [None, Some("  ".into())] {
+            account.email = email;
+            assert_eq!(
+                claude_app_profile_dir(data, &account),
+                base.join("id_a-f5794aab")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_profile_refuses_a_different_owner_even_if_the_folder_matches() {
+        let profile = TempHome::new();
+        let mut account = fixture_account();
+        claim_desktop_profile(&profile.0, &account).unwrap();
+        let original = account.email.take();
+        account.email = Some("another@example.test".into());
+        assert!(claim_desktop_profile(&profile.0, &account).is_err());
+        account.email = original;
+        claim_desktop_profile(&profile.0, &account).unwrap();
+        assert_private(&profile.0.join(".nocap-owner"));
+    }
+
+    #[test]
+    fn desktop_profile_slugs_collapse_strip_and_limit_characters() {
+        let mut account = fixture_account();
+        let long_slug = "a".repeat(48);
+        for (email, slug) in [
+            ("/../_.한글@_%", "account"),
+            ("._A++@__B..._", "a_b"),
+            (&format!("{long_slug}tail"), long_slug.as_str()),
+        ] {
+            account.email = Some(email.into());
+            let path = claude_app_profile_dir(Path::new("/fixture"), &account);
+            let (prefix, hash) = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .rsplit_once('-')
+                .unwrap();
+            assert_eq!(prefix, slug);
+            assert_eq!(hash.len(), 8);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn desktop_process_matches_the_exact_profile_including_spaces() {
+        let app = "/Users/Test User/Applications/Claude.app/Contents/MacOS/Claude";
+        let profile = Path::new("/fixture/Application Support/profile");
+        let arg = format!("--user-data-dir={}", profile.display());
+        for rest in ["", " --lang=en"] {
+            let ps = format!(
+                "  17 {app} {arg}-2\n  invalid {app} {arg}\n    42\t{app} --flag\t{arg}{rest}"
+            );
+            assert_eq!(
+                find_running_claude_profile_pid_in_ps(&ps, profile),
+                Some(42)
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_process_rejects_helpers_renderers_and_partial_arguments() {
+        let app = "/Applications/Claude.app/Contents/MacOS/Claude";
+        let helper = "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper";
+        let profile = Path::new("/fixture/Application Support/profile");
+        let arg = format!("--user-data-dir={}", profile.display());
+        for command in [
+            format!("{app} Helper {arg}"),
+            format!("{helper} {arg}"),
+            format!("{app} --type=renderer {arg}"),
+            format!("{app} {arg} --type=gpu-process"),
+            format!("{app} {arg}-2"),
+            format!("{app} {arg}2"),
+            format!("{app} --other={arg}"),
+            format!("{app}Tool {arg}"),
+            format!("/bin/echo {app} {arg}"),
+        ] {
+            assert_eq!(
+                find_running_claude_profile_pid_in_ps(&format!(" 42 {command}"), profile),
+                None,
+                "{command}"
+            );
+        }
     }
 
     fn read_json(path: &Path) -> Value {

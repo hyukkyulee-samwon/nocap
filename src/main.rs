@@ -556,6 +556,7 @@ async fn main() {
         .route("/accounts/{id}/start-5h", post(post_start_5h_window))
         .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
         .route("/accounts/{id}/open-usage", post(post_open_account_usage))
+        .route("/accounts/{id}/open-claude-app", post(post_open_claude_app))
         .route(
             "/accounts/{id}/google-billing-parse",
             post(post_google_billing_parse),
@@ -1798,6 +1799,40 @@ async fn post_open_account_usage(
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+async fn post_open_claude_app(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(acc) = state.store.account_by_id(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다" })),
+        );
+    };
+    if acc.provider != ProviderKind::Claude {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Claude 계정에서만 실행할 수 있습니다" })),
+        );
+    }
+
+    let lock = state.account_locks.lock_for_account(&id).await;
+    let _guard = lock.lock().await;
+    match providers::claude::launch_isolated_desktop_app(&acc).await {
+        Ok((profile_dir, already_running, first_launch)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "label": acc.label,
+                "already_running": already_running,
+                "first_launch": first_launch,
+                "profile_dir": profile_dir,
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))),
     }
 }
 
