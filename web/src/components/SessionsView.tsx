@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { BurnRecommendation, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionSummary, ThreadRunStatus } from '../types';
+import type { BurnRecommendation, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus } from '../types';
 import {
   formatCountdown,
   formatShortDate,
@@ -33,8 +33,8 @@ import {
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 
 import { useCommandId, useHarnessStream } from './studio/useHarnessStream';
-import ProviderControlsBar, { AvailabilityBanner, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { PlanCard } from './studio/ChatItemRenderer';
+import ProviderControlsBar, { AvailabilityBanner, defaultSettingsFor, ProviderBadge, providerStyle } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { reconcileHistory, PlanCard, PriorConversation, userMessageStyle, type HistoryBoundary } from './studio/ChatItemRenderer';
 import ApprovalCard from './studio/ApprovalCard';
 import DiffDrawer from './studio/DiffDrawer';
 
@@ -138,16 +138,18 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const visibleThreads = stream.threads.filter(t =>
     (providerFilter === 'all' || t.provider === providerFilter) &&
     [t.title, t.cwd, t.provider].some(s => s?.toLowerCase().includes(query.trim().toLowerCase())));
-  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loadedDetail, setDetail] = useState<SessionDetail | null>(null);
+  const detail = loadedDetail && selectedKey === `${loadedDetail.summary.provider}:${loadedDetail.summary.id}` ? loadedDetail : null;
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [liveDrafts, setLiveDrafts] = useState<Record<string, string>>({});
-  const [archiveDrafts, setArchiveDrafts] = useState<Record<string, string>>({});
-  const draftPrompt = selectedKey ? archiveDrafts[selectedKey] ?? '' : '';
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
+  const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({});
+  const [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
+  const [archiveLinks, setArchiveLinks] = useState<Record<string, HistoryBoundary & { threadId: string }>>({});
+  const draftPrompt = selectedKey ? draftsByKey[selectedKey] ?? '' : '';
   function setDraftPrompt(update: React.SetStateAction<string>) {
-    if (selectedKey) setArchiveDrafts(previous => ({ ...previous, [selectedKey]:
+    if (selectedKey) setDraftsByKey(previous => ({ ...previous, [selectedKey]:
       typeof update === 'function' ? update(previous[selectedKey] ?? '') : update }));
   }
-  const archivedComposer = useComposerGuard();
   const newComposer = useComposerGuard();
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -164,7 +166,6 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const isNearBottomRef = useRef(true);
 
@@ -203,14 +204,6 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
-
-  // Auto-resize composer textarea cleanly
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
-  }, [draftPrompt]);
 
   useEffect(() => {
     localStorage.setItem('nocap-sessions-sidebar', sidebarOpen ? '1' : '0');
@@ -276,6 +269,37 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     if (!selectedKey) return null;
     return sessions.find((s) => `${s.provider}:${s.id}` === selectedKey) ?? null;
   }, [sessions, selectedKey]);
+
+  const selectedCap = stream.capabilities.find(c => c.provider === selectedSummary?.provider);
+  const linkedId = selectedKey ? archiveLinks[selectedKey]?.threadId : undefined;
+  const findLinked = (threads: HarnessThreadSummary[]) => selectedSummary && threads.find(t =>
+    t.provider === selectedSummary.provider && (t.thread_id === linkedId ||
+      t.thread_id === selectedSummary.resume_id || t.thread_id === selectedSummary.id));
+  const linkedThread = findLinked(stream.threads);
+  const archivedSettings = selectedSummary && selectedKey
+    ? archivedSettingsByKey[selectedKey] ?? defaultSettingsFor(selectedSummary.provider, selectedSummary.model, selectedCap)
+    : null;
+  const linkedActive = !!linkedThread && isActiveThread(linkedThread);
+  const archiveCanSteer = linkedThread?.status === 'running' && !!linkedThread.active_turn_id && !!selectedCap?.supports_steer;
+  const safeCopy = selectedCap?.provider === 'antigravity' && !selectedCap.available;
+  const observedModels = useMemo(() => Array.from(new Set(sessions.flatMap(s => {
+    const model = s.provider === 'antigravity' && defaultSettingsFor('antigravity', s.model).model;
+    return model ? [model] : [];
+  }))), [sessions]);
+
+  // Claude and agy expose their native conversation ID in the init artifact,
+  // while their thread summaries use a daemon-assigned ID.
+  const init = stream.snapshot?.items.find(i => i.kind === 'artifact' && i.id === 'session:' + liveId)?.metadata;
+  const liveProvider = stream.snapshot?.thread.provider;
+  const nativeId = init && typeof init === 'object' && !Array.isArray(init)
+    ? init[liveProvider === 'claude' ? 'session_id' : 'conversation_id'] : undefined;
+  useEffect(() => {
+    if (!liveId || !liveProvider || typeof nativeId !== 'string') return;
+    const archive = sessions.find(s => s.provider === liveProvider && (s.resume_id === nativeId || s.id === nativeId));
+    if (!archive) return;
+    const key = liveProvider + ':' + archive.id;
+    setArchiveLinks(prev => prev[key]?.threadId === liveId ? prev : { ...prev, [key]: { threadId: liveId } });
+  }, [liveId, liveProvider, nativeId, sessions]);
 
   const detailReqSeqRef = useRef(0);
   const activeThreadKeyRef = useRef<string | null>(null);
@@ -437,6 +461,14 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       .sort((a, b) => b.burn_score - a.burn_score);
   }, [accounts, selectedSummary]);
 
+  const claudeAccount = selectedSummary?.provider === 'claude' ? selectedProviderAccounts[0] : undefined;
+  const claudeWindow = claudeAccount?.windows.find(w => w.window_seconds === 18000 && w.remaining_percent != null);
+  const archiveRate = claudeAccount && claudeWindow?.remaining_percent != null ? {
+    status: maskIdentity(claudeAccount.label, privacy),
+    window_label: ko ? `5시간 잔여 ${Math.round(claudeWindow.remaining_percent)}%` : `5h remaining ${Math.round(claudeWindow.remaining_percent)}%`,
+    resets_at: claudeWindow.resets_at ?? undefined,
+  } : undefined;
+
   const providerQuotaSummary = useMemo(() => {
     const providers: ProviderKind[] = ['codex', 'claude', 'antigravity'];
     return providers
@@ -485,6 +517,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       .sort((a, b) => b.priorityScore - a.priorityScore);
   }, [accounts]);
 
+  function enterLive(thread: HarnessThreadSummary, messages: SessionMessage[], boundary?: HistoryBoundary) {
+    if (!selectedKey) return;
+    const threadId = thread.thread_id;
+    setPriorMessagesByThreadId(prev => prev[threadId]?.length ? prev : { ...prev, [threadId]: messages });
+    setArchiveLinks(prev => {
+      const earlier = prev[selectedKey];
+      if (earlier?.threadId === threadId && earlier.capturedAt) return prev;
+      return { ...prev, [selectedKey]: { threadId, ...boundary, capturedAt: thread.updated_at } };
+    });
+    stream.remember(thread);
+    setSelectedKey(prev => prev === selectedKey ? 'live:' + threadId : prev);
+  }
+
   const handleOpenApp = async (
     provider: ProviderKind,
     prompt?: string,
@@ -503,18 +548,38 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       !appOverride &&
       sessionCtx != null &&
       sessionCtx.provider === provider;
-    const isCliDirect = provider === 'codex' || provider === 'claude';
-
+    const direct = provider !== 'antigravity' || selectedCap?.available === true;
     if (launching) return;
 
     setLaunching(true);
     try {
-      if (isDirectThreadSend && sessionCtx && isCliDirect) {
-        if (!sessionCtx.resume_id) throw Error(ko ? '이 기록에 원본 대화 ID가 없습니다.' : 'This transcript has no native resume ID.');
-        const body = { provider, cwd: sessionCtx.cwd ?? undefined, resume_id: sessionCtx.resume_id, initial_prompt: trimmedPrompt };
-        const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
-        stream.remember(thread);
-        setSelectedKey(prev => prev === selectedKey ? 'live:' + thread.thread_id : prev);
+      if (isDirectThreadSend && direct && sessionCtx && selectedKey) {
+        const settings = archivedSettings ?? defaultSettingsFor(provider, sessionCtx.model, selectedCap);
+        const messages = detail?.messages ?? (await api.getSessionDetail(provider, sessionCtx.id)).messages;
+        let thread = linkedThread;
+        if (!thread) {
+          if (!sessionCtx.resume_id) throw Error(ko ? '이 기록에 원본 대화 ID가 없습니다.' : 'This transcript has no native resume ID.');
+          const body = { provider, cwd: sessionCtx.cwd ?? undefined, resume_id: sessionCtx.resume_id, settings, initial_prompt: trimmedPrompt };
+          try {
+            thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+            enterLive(thread, messages, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmedPrompt });
+            setDraftPrompt(prev => prev === prompt ? '' : prev);
+            return;
+          } catch (error) {
+            // Another window may have resumed it after our last thread-index update.
+            if (!(error instanceof Error) || !error.message.includes('thread_already_open')) throw error;
+            thread = findLinked(await api.getHarnessThreads());
+            if (!thread) throw error;
+          }
+        }
+        const steerable = thread.status === 'running' && thread.active_turn_id && selectedCap?.supports_steer;
+        if (isActiveThread(thread) && !steerable) {
+          enterLive(thread, messages);
+          onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 기존 세션에 보관했습니다.' : 'A turn is running. Your draft is saved in the archived session.');
+          return;
+        }
+        const firstNewTurn = await sendToThread(command, thread, trimmedPrompt, settings, ko);
+        enterLive(thread, messages, { firstNewTurn });
         setDraftPrompt(prev => prev === prompt ? '' : prev);
         return;
       }
@@ -553,7 +618,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             : 'This thread is already active in Codex Desktop. Click "Open Thread in Codex" to continue directly.',
         );
       } else {
-        onToast(rawMsg);
+        onToast(privacy ? (ko ? '요청 실패' : 'Request failed') : rawMsg);
       }
     } finally {
       setLaunching(false);
@@ -645,11 +710,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const stopId = selectedSummary.id;
     setStopping(true);
     try {
+      if (linkedThread?.active_turn_id && selectedCap?.supports_interrupt) {
+        await interruptThread(command, linkedThread, ko);
+        await stream.refresh();
+        return;
+      }
       await api.stopSessionRun({
         provider: stopProv,
         session_id: stopId,
       });
-      setDetail((prev) => (prev ? { ...prev, active_run: false } : prev));
+      setDetail(prev => prev?.summary.provider === stopProv && prev.summary.id === stopId ? { ...prev, active_run: false } : prev);
       onToast(ko ? '실행을 중단했습니다.' : 'Stopped active run.');
       scheduleTimer(() => loadDetail(stopProv, stopId, false), 500);
     } catch {
@@ -678,6 +748,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     }
   };
 
+  const continuation = liveId ? Object.values(archiveLinks).find(link => link.threadId === liveId) : undefined;
   const maskText = (txt: string, fallback: string) => (privacy ? fallback : txt);
 
   return (
@@ -1135,12 +1206,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       )}
 
       {liveId ? <LivePane key={liveId} threadId={liveId} stream={stream} ko={ko} privacy={privacy} onToast={onToast}
-        draft={liveDrafts[liveId] ?? ''} setDraft={update => setLiveDrafts(previous => ({ ...previous,
-          [liveId]: typeof update === 'function' ? update(previous[liveId] ?? '') : update }))}
+        draft={draftPrompt} setDraft={setDraftPrompt} observedModels={observedModels}
+        priorMessages={priorMessagesByThreadId[liveId]} boundary={continuation}
         toggleSidebar={() => setSidebarOpen(v => !v)}/> : <section className="relative flex min-w-0 flex-1 flex-col">
         {/* Minimal Airy Header */}
         <div
-          className="flex h-12 shrink-0 items-center justify-between gap-3 px-4"
+          className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-1"
           style={{ borderBottom: '1px solid var(--border)' }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1160,13 +1231,15 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
             {selectedSummary && (
               <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: providerMeta(selectedSummary.provider).dotColor }}
-                />
-                <span className="truncate text-sm font-semibold">
-                  {selectedSummary.provider_name}
-                </span>
+                <ProviderBadge provider={selectedSummary.provider}/>
+                {!privacy && <h2 className={'min-w-0 max-w-48 truncate text-sm font-semibold ' + (selectedSummary.provider === 'claude' ? 'font-serif' : '')}>
+                  {stripMarkdownPreview(selectedSummary.title)}
+                </h2>}
+                {linkedThread && <button type="button" disabled={!detail || launching}
+                  onClick={() => detail && enterLive(linkedThread, detail.messages)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--surface-hover)] disabled:opacity-50">
+                  {ko ? 'Live 스트리밍 보기' : 'View live stream'} <ArrowUpRight size={12}/>
+                </button>}
                 {selectedSummary.project && (
                   <span
                     className="hidden truncate rounded-md px-1.5 py-0.5 font-mono-num text-[11px] sm:inline"
@@ -1320,7 +1393,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
-              <button
+              {!safeCopy && <button
                 type="button"
                 disabled={launching}
                 onClick={() => handleOpenApp(selectedSummary.provider, undefined, undefined, selectedSummary)}
@@ -1350,7 +1423,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       : 'Open Antigravity App'}
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
-              </button>
+              </button>}
             </div>
           )}
         </div>
@@ -1389,13 +1462,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   const isUser = msg.role === 'user';
                   if (isUser) {
                     return (
-                      <div key={i} className="group flex flex-col items-end gap-1">
+                      <div key={i} className={'group flex flex-col gap-1 ' + (selectedSummary.provider === 'claude' ? 'items-start' : 'items-end')}>
                         <div
-                          className="max-w-[78%] whitespace-pre-wrap break-words rounded-3xl px-5 py-3 text-[14.5px] leading-relaxed"
-                          style={{
-                            backgroundColor: 'var(--surface-subtle)',
-                            color: 'var(--ink)',
-                          }}
+                          className={'whitespace-pre-wrap break-words text-sm leading-relaxed ' + userMessageStyle(selectedSummary.provider)}
                         >
                           {privacy
                             ? '[Prompt hidden in privacy mode]'
@@ -1583,174 +1652,22 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           </div>
         </div>
 
-        {/* Floating ChatGPT-style Scroll-to-Bottom Button */}
-        {showScrollBottom && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-[106px] z-20 flex justify-center">
-            <button
-              type="button"
-              onClick={() => scrollToBottom(true)}
-              title={ko ? '맨 아래로 스크롤' : 'Scroll to bottom'}
-              className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full border shadow-md transition hover:scale-105 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface)',
-                borderColor: 'var(--border-strong)',
-                color: 'var(--ink)',
-              }}
-            >
-              <ArrowDown className="h-4 w-4" />
-            </button>
-          </div>
-        )}
-
-        {/* Iconic ChatGPT Floating Pill Composer */}
-        {selectedSummary && (
-          <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
-            <form
-              {...archivedComposer.formEvents}
-              onSubmit={e => archivedComposer.submit(e, () => handleOpenApp(selectedSummary.provider, draftPrompt))}
-              className="mx-auto max-w-[740px]"
-            >
-              {selectedSummary.provider === 'antigravity' &&
-                <AvailabilityBanner cap={stream.capabilities.find(c => c.provider === 'antigravity')} ko={ko} onError={onToast}/>}
-              {selectedSummary.provider === 'antigravity' && (
-                <div
-                  className="mb-2 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[11px]"
-                  style={{
-                    backgroundColor: '#2563eb0d',
-                    borderColor: '#2563eb2e',
-                    color: 'var(--ink-secondary)',
-                  }}
-                >
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: '#2563eb' }}
-                  />
-                  <span>
-                    {ko
-                      ? 'Antigravity는 외부 대화 딥링크·직접 전송을 아직 미지원합니다. 다른 대화 오염을 막기 위해 Enter 시 프롬프트를 복사하고 앱만 엽니다 — 앱에서 해당 대화를 선택한 뒤 ⌘V 해주세요.'
-                      : 'Antigravity does not expose external thread deep links yet. To prevent pasting into the wrong chat, Enter safely copies your prompt & focuses the app — select the matching chat, then press ⌘V.'}
-                  </span>
-                </div>
-              )}
-              <div
-                className="flex items-end gap-2 rounded-[26px] border px-4 py-2.5 shadow-sm transition"
-                style={{
-                  backgroundColor: 'var(--surface-subtle)',
-                  borderColor: 'var(--border-strong)',
-                }}
-              >
-                <textarea
-                  ref={textareaRef}
-                  rows={1}
-                  value={draftPrompt}
-                  onChange={(e) => setDraftPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (archivedComposer.blocked()) return;
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      if (!launching && draftPrompt.trim()) {
-                        e.currentTarget.form?.requestSubmit();
-                      }
-                    }
-                  }}
-                  placeholder={
-                    selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
-                      ? ko
-                        ? `${selectedSummary.provider_name} 스레드에 이어서 보낼 프롬프트 입력...`
-                        : `Message ${selectedSummary.provider_name} (resumes exact thread)...`
-                      : ko
-                        ? 'Antigravity로 안전 복사할 프롬프트 입력 (다른 대화 오염 방지를 위해 자동 전송 안 함)...'
-                        : 'Draft prompt for Antigravity (copies safely — never auto-pastes into wrong chat)...'
-                  }
-                  className="max-h-36 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed outline-none"
-                  style={{ color: 'var(--ink)' }}
-                />
-                {detail?.active_run && !draftPrompt.trim() ? (
-                  <button
-                    type="button"
-                    disabled={stopping}
-                    onClick={handleStopRun}
-                    title={ko ? '실행 중단' : 'Stop run'}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--danger-ink)',
-                      color: '#ffffff',
-                    }}
-                  >
-                    <Square className="h-3 w-3 fill-current" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    disabled={launching}
-                    title={
-                      draftPrompt.trim()
-                        ? selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
-                          ? ko
-                            ? '이 스레드로 바로 전송'
-                            : 'Send directly to this thread'
-                          : ko
-                            ? '복사 후 앱에서 전송'
-                            : 'Paste & send in native app'
-                        : ko
-                          ? '네이티브 앱 열기'
-                          : 'Open App'
-                    }
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-85 cursor-pointer disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--btn-primary-bg)',
-                      color: 'var(--btn-primary-ink)',
-                    }}
-                  >
-                    {draftPrompt.trim() ? (
-                      <ArrowUp className="h-4 w-4" />
-                    ) : (
-                      <ArrowUpRight className="h-4 w-4" />
-                    )}
-                  </button>
-                )}
-              </div>
-              <div className="mt-1.5 flex items-center justify-between px-2 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                <span>
-                  {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude'
-                    ? ko
-                      ? `네이티브 ${selectedSummary.provider_name} CLI로 이 대화·프로젝트(${privacy ? 'workspace' : selectedSummary.project || '원본'})에 직접 전송됩니다`
-                      : `Resumes this exact ${selectedSummary.provider_name} thread & project (${privacy ? 'workspace' : selectedSummary.project || 'original'}) directly via native CLI`
-                    : ko
-                      ? '안전 복사 모드: 다른 대화 오염 방지를 위해 복사 후 Antigravity만 엽니다 (해당 대화 선택 후 ⌘V)'
-                      : 'Safe copy mode: copies prompt & focuses Antigravity without auto-pasting into the wrong chat (select chat then ⌘V)'}
-                </span>
-                {selectedSummary.provider === 'codex' || selectedSummary.provider === 'claude' ? (
-                  <span
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                    style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: 'var(--ok-ink)' }}
-                    />
-                    <span>{ko ? '네이티브 CLI 직접 전송' : 'Direct CLI'}</span>
-                  </span>
-                ) : (
-                  <span
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-                    style={{
-                      backgroundColor: 'var(--surface)',
-                      color: 'var(--ink-secondary)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: '#2563eb' }}
-                    />
-                    <span>{ko ? '안전 복사 (오염 방지)' : 'Safe Copy'}</span>
-                  </span>
-                )}
-              </div>
-            </form>
-          </div>
-        )}
+        {showScrollBottom && <button type="button" onClick={() => scrollToBottom(true)}
+          title={ko ? '맨 아래로 스크롤' : 'Scroll to bottom'}
+          className="mx-auto flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--border)] shadow-sm">
+          <ArrowDown size={14}/>
+        </button>}
+        {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
+          settings={archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
+          cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt}
+          rate={archiveRate} safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
+          settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
+          onSettingsChange={settings => setArchivedSettingsByKey(prev => ({ ...prev, [selectedKey]: settings }))}
+          canSend={!launching && !!draftPrompt.trim() && (!!selectedCap?.available || safeCopy) && (!linkedActive || archiveCanSteer)}
+          onSend={() => handleOpenApp(selectedSummary.provider, draftPrompt)}
+          onStop={detail?.active_run || (linkedActive && linkedThread.active_turn_id && selectedCap?.supports_interrupt) ? handleStopRun : undefined}
+          stopDisabled={stopping || launching || linkedThread?.status === 'stopping'}
+        />}
       </section>}
 
       {/* New Chat Modal (Codex / Claude via Native CLI) */}
@@ -1831,7 +1748,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 })}
               </div>
 
-              <ProviderControlsBar settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
+              <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
               <AvailabilityBanner cap={newCap} ko={ko} onError={onToast}/>
               {!newCap && <p role="status" className="text-xs">{stream.error
                 ? (ko ? '하네스에 연결할 수 없습니다. 데몬 상태를 확인하세요.' : 'Harness unavailable. Check the daemon connection.')
@@ -1952,7 +1869,35 @@ function statusLabel(status: ThreadRunStatus, ko: boolean) {
   return labels[status][ko ? 1 : 0];
 }
 
-function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSidebar, onToast }: {
+function isActiveThread(thread: HarnessThreadSummary) {
+  return !!thread.active_turn_id || thread.status === 'running' || thread.status === 'needs_approval' || thread.status === 'stopping';
+}
+
+async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary,
+  prompt: string, settings: ProviderSettings, ko: boolean) {
+  const id = thread.thread_id;
+  const turn = thread.active_turn_id;
+  if (turn) {
+    const result = await command(['steer', id, turn, prompt], command_id =>
+      api.steerHarnessTurn(id, { expected_turn_id: turn, prompt, command_id }));
+    if (!result.ok) throw Error(ko ? '방향 조정 실패' : 'Steer failed');
+    return;
+  }
+  const result = await command(['send', id, prompt, settings], command_id =>
+    api.sendHarnessTurn(id, { prompt, settings, command_id }));
+  if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
+  return result.turn_id ?? undefined;
+}
+
+async function interruptThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, ko: boolean) {
+  const id = thread.thread_id;
+  const turn_id = thread.active_turn_id;
+  const result = await command(['interrupt', id, turn_id], command_id => api.interruptHarnessTurn(id, { turn_id, command_id }));
+  if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
+}
+
+function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSidebar, onToast, priorMessages, boundary, observedModels }: {
+  priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; observedModels: string[];
   draft: string; setDraft: React.Dispatch<React.SetStateAction<string>>;
   threadId: string; stream: ReturnType<typeof useHarnessStream>; ko: boolean; privacy: boolean;
   toggleSidebar: () => void; onToast: (message: string) => void;
@@ -1963,26 +1908,24 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
     ? listed : snapshot?.thread;
   const cap = capabilities.find(c => c.provider === thread?.provider);
   const brand = thread && providerStyle[thread.provider];
-  const composer = useComposerGuard();
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [following, setFollowing] = useState(true);
   const follow = useRef(true);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const draftField = useRef<HTMLTextAreaElement>(null);
   const pending = useRef(false);
   const command = useCommandId();
   const diff = snapshot?.latest_diff ?? '';
   const lines = useMemo(() => diff ? diff.trimEnd().split('\n').length : 0, [diff]);
   const rate = snapshot?.rate_limit;
   const ready = !!(connected && stream.synchronized && cap?.available && snapshot);
-  const active = !!thread?.active_turn_id || thread?.status === 'running' || thread?.status === 'needs_approval' || thread?.status === 'stopping';
+  const active = !!thread && isActiveThread(thread);
+  const timeline = useMemo(() => reconcileHistory(priorMessages ?? [], snapshot?.items ?? [], boundary),
+    [priorMessages, snapshot?.items, boundary]);
+  const history = timeline.prior;
   const canSteer = thread?.status === 'running' && !!thread.active_turn_id && cap?.supports_steer;
   const canSend = ready && !busy && draft.trim().length > 0 && (!active || canSteer);
-  const slash = thread?.provider === 'claude' && /^\/[^\s]*$/.test(draft)
-    ? (cap?.slash_commands ?? []).map(c => c.startsWith('/') ? c : '/' + c).filter(c => c.startsWith(draft)).slice(0, 8) : [];
-
   useLayoutEffect(() => {
     const el = viewport.current;
     const body = content.current;
@@ -1998,10 +1941,6 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   useLayoutEffect(() => {
     if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [snapshot]);
-  useLayoutEffect(() => {
-    const el = draftField.current;
-    if (el) { el.style.height = 'auto'; el.style.height = Math.min(144, el.scrollHeight) + 'px'; }
-  }, [draft, thread?.thread_id]);
   async function perform(action: () => Promise<void>) {
     if (pending.current) return;
     pending.current = true;
@@ -2012,13 +1951,8 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
   }
   function sendDraft() {
     if (!thread || !canSend) return;
-    const prompt = draft.trim();
-    const turn = thread.active_turn_id;
     void perform(async () => {
-      const result = await command([threadId, turn, prompt, thread.settings], command_id => turn
-        ? api.steerHarnessTurn(threadId, { expected_turn_id: turn, prompt, command_id })
-        : api.sendHarnessTurn(threadId, { prompt, settings: thread.settings, command_id }));
-      if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
+      await sendToThread(command, thread, draft.trim(), thread.settings, ko);
       setDraft(previous => previous === draft ? '' : previous);
     });
   }
@@ -2027,8 +1961,8 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
     <header className="flex min-h-12 flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-2">
       <button type="button" onClick={toggleSidebar} title={ko ? '사이드바 전환 (⌘\\)' : 'Toggle sidebar (⌘\\)'} className="p-1"><PanelLeftOpen size={16}/></button>
       {thread && brand && <>
-        <span className={'rounded-full px-2.5 py-1 text-[11px] font-semibold ' + brand.badge}>{brand.name}</span>
-        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{privacy ? (ko ? '라이브 대화' : 'Live thread') : thread.title}</h2>
+        <ProviderBadge provider={thread.provider}/>
+        <h2 className={'min-w-0 flex-1 truncate text-sm font-semibold ' + (thread.provider === 'claude' ? 'font-serif' : '')}>{privacy ? (ko ? '라이브 대화' : 'Live thread') : thread.title}</h2>
         <span className="text-[11px] text-[var(--ink-muted)]">{connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
         {thread.provider === 'codex' && !privacy && <button type="button" className={actionClass} onClick={() => setShowDiff(true)}>
           {ko ? '턴 변경 사항' : 'Turn Diff'}{lines > 0 && <span className="rounded bg-[var(--surface-subtle)] px-1 font-mono">{lines}</span>}
@@ -2046,15 +1980,16 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
     }} className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-6">
       <div ref={content} className="mx-auto max-w-[740px] space-y-4 py-6">
         {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
-        {!snapshot ? <p role="status" hidden={!!stream.error} className="py-10 text-center text-sm text-[var(--ink-muted)]">
+        {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
+        {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
           {connected ? (ko ? '대화 불러오는 중…' : 'Loading conversation…') : (ko ? '하네스 연결 대기 중…' : 'Waiting for harness connection…')}
         </p> : privacy ? <p className="text-center text-sm text-[var(--ink-muted)]">
           {ko ? '프라이버시 모드에서 대화와 승인 세부 정보를 숨깁니다.' : 'Conversation and approval details are hidden in privacy mode.'}
         </p> : <>
-          {!snapshot.items.length && !snapshot.pending_approvals.length &&
+          {!history.length && !snapshot.items.length && !snapshot.pending_approvals.length &&
             <div className="py-14 text-center"><h3 className={'text-xl ' + (thread?.provider === 'claude' ? 'font-serif' : 'font-semibold')}>
               {brand?.name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread?.cwd || (ko ? '새 대화' : 'New conversation')}</p></div>}
-          <ChatItemRenderer items={snapshot.items} provider={snapshot.thread.provider} ko={ko}/>
+          <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko}/>
           {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
             <PlanCard steps={snapshot.latest_plan} ko={ko}/>}
           {snapshot.pending_approvals.map(a => <ApprovalCard key={a.approval_id + ':' + a.revision}
@@ -2074,54 +2009,108 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, toggleSideba
       setFollowing(true);
     }}><ArrowDown size={13}/>{ko ? '최신 메시지' : 'Latest messages'}</button>}
 
-    {thread && brand && <div className="mx-auto w-full max-w-[790px] shrink-0 space-y-2 px-4 py-3">
-      <AvailabilityBanner cap={cap} ko={ko} onError={onToast}/>
-      <form {...composer.formEvents} onSubmit={e => composer.submit(e, sendDraft)}
-        style={{ borderTopColor: brand.color }}
-        className={'space-y-2.5 border border-[var(--border)] border-t-2 bg-[var(--surface-subtle)] px-4 py-3 shadow-sm ' + brand.composer}>
-        {(cap?.cli_version || rate) && <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
-          {cap?.cli_version && <span className="font-mono">{thread.provider === 'antigravity' ? 'agy' : thread.provider} {cap.cli_version}</span>}
-          {rate && <span className="ml-auto rounded-full bg-[var(--surface)] px-2 py-1" title={rate.resets_at}>
-            {ko ? '사용 제한' : 'Rate limit'} · {[rate.status, rate.window_label].filter(Boolean).join(' · ')}{rate.utilization != null && ' · ' + rate.utilization}
-          </span>}
-        </div>}
-        <div className="flex items-baseline gap-2">
-          {thread.provider === 'claude' && <span aria-hidden="true" className="font-mono text-[var(--warn-ink)]">❯</span>}
-          <textarea ref={draftField} rows={1} value={draft} onChange={e => setDraft(e.target.value)}
-          aria-label={ko ? '메시지' : 'Message'} placeholder={thread.provider === 'claude'
-            ? (ko ? 'Claude에 요청하거나 / 명령을 입력하세요' : 'Ask Claude, or type / for commands')
-            : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
-          className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm outline-none"
-          onKeyDown={e => {
-            if (composer.blocked()) return;
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
-            if (e.key === 'Tab' && !e.shiftKey && slash.length) { e.preventDefault(); setDraft(slash[0] + ' '); }
-          }}/>
-        </div>
-        {!!slash.length && <div className="flex flex-wrap gap-1">
-          {slash.map(c => <button type="button" key={c} className={actionClass} onClick={() => { setDraft(c + ' '); draftField.current?.focus(); }}>{c}</button>)}
-        </div>}
-        <div className="flex flex-wrap items-end justify-between gap-2">
-          <ProviderControlsBar cap={cap} settings={thread.settings} ko={ko}
-            disabled={!ready || busy || (active && !cap?.supports_live_settings)}
-            onChange={settings => void perform(async () => {
-              stream.remember(await api.updateHarnessSettings(threadId, settings));
-            })}/>
-          <div className="ml-auto flex gap-1">
-            {active && cap?.supports_interrupt && <button type="button" disabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}
-              className={actionClass} onClick={() => void perform(async () => {
-                const turn_id = thread.active_turn_id;
-                const result = await command(['interrupt', threadId, turn_id], command_id => api.interruptHarnessTurn(threadId, { turn_id, command_id }));
-                if (!result.ok) throw Error(ko ? '중단 실패' : 'Interrupt failed');
-              })}><Square size={12}/>{ko ? '중단' : 'Stop'}</button>}
-            {(!active || canSteer) && <button type="submit" disabled={!canSend}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] disabled:opacity-40">
-              <ArrowUp size={14}/>{active ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send')}
-            </button>}
-          </div>
-        </div>
-      </form>
-    </div>}
+    {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={observedModels}
+      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast} rate={rate}
+      settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)}
+      onSettingsChange={settings => void perform(async () => {
+        stream.remember(await api.updateHarnessSettings(threadId, settings));
+      })}
+      canSend={!!canSend} steering={!!canSteer} onSend={sendDraft}
+      onStop={active && cap?.supports_interrupt ? () => void perform(() => interruptThread(command, thread, ko)) : undefined}
+      stopDisabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}
+    />}
     {showDiff && !privacy && <DiffDrawer diff={diff} ko={ko} onClose={() => setShowDiff(false)}/>}
   </section>;
+}
+
+function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, rate, safeCopy,
+  settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
+  settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
+  draft: string; setDraft: (value: string) => void; cwd?: string | null; ko: boolean; privacy: boolean;
+  rate?: LiveRateLimit; safeCopy?: boolean; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
+  canSend: boolean; steering: boolean; onSend: () => void; onStop?: () => void; stopDisabled?: boolean;
+  onError: (message: string) => void;
+}) {
+  const provider = settings.provider;
+  const brand = providerStyle[provider];
+  const guard = useComposerGuard();
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [highlight, setHighlight] = useState(-1);
+  const [dismissed, setDismissed] = useState(false);
+  const commands = cap?.slash_commands.length ? cap.slash_commands : ['/compact', '/init'];
+  const slash = provider === 'claude' && cap?.available && !dismissed && /^\/[^\s]*$/.test(draft)
+    ? commands.map(c => c.startsWith('/') ? c : '/' + c).filter(c => c.startsWith(draft)).slice(0, 8) : [];
+  const action = safeCopy ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steering
+    ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send');
+  const workspace = privacy ? (ko ? '작업공간' : 'Workspace') : cwd;
+  const roundButton = 'inline-flex size-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-80 disabled:opacity-40';
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(144, el.scrollHeight) + 'px';
+  }, [draft]);
+  function complete(command: string) {
+    setDraft(command + ' ');
+    setHighlight(-1);
+    field.current?.focus();
+  }
+  return <div className="mx-auto w-full max-w-[790px] shrink-0 px-4 pb-3 pt-2">
+    <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
+      className={'relative space-y-2 border border-[var(--border-strong)] px-3.5 py-2.5 shadow-sm ' + brand.composer}>
+      <AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <ProviderBadge provider={provider}/>
+        {cwd && <span title={workspace ?? undefined} className="inline-flex min-w-0 max-w-[50%] items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2 py-1 text-[10px] text-[var(--ink-secondary)]">
+          <FolderOpen size={11} className="shrink-0"/><span className="truncate">{workspace}</span>
+        </span>}
+        {cap?.cli_version && <span className="truncate font-mono text-[10px] text-[var(--ink-muted)]">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
+        {rate && <span title={rate.resets_at} className="ml-auto rounded-full bg-[var(--surface-subtle)] px-2 py-1 text-[10px] text-[var(--ink-secondary)]">
+          {ko ? '사용 제한' : 'Rate limit'} · {[rate.status, rate.window_label, rate.utilization].filter(v => v != null && v !== '').join(' · ')}
+        </span>}
+      </div>
+      <div className="flex items-baseline gap-2">
+        {provider === 'claude' && <span aria-hidden="true" style={{ color: brand.color }} className="font-mono">❯</span>}
+        <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
+          aria-autocomplete={provider === 'claude' ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
+          aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}
+          placeholder={safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
+            : provider === 'claude' ? (ko ? 'Claude에 요청하거나 / 명령을 입력하세요' : 'Ask Claude, or type / for commands')
+            : (ko ? brand.name + '에 메시지 보내기…' : 'Message ' + brand.name + '…')}
+          className="block max-h-36 min-h-8 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--ink)] outline-none"
+          onChange={e => { setDraft(e.target.value); setHighlight(-1); setDismissed(false); }}
+          onKeyDown={e => {
+            if (guard.blocked()) return;
+            if (slash.length && !e.shiftKey) {
+              if (e.key === 'Escape') { e.preventDefault(); setDismissed(true); return; }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                setHighlight(i => e.key === 'ArrowDown' ? (i + 1) % slash.length : (i <= 0 ? slash.length - 1 : i - 1));
+                return;
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && slash[highlight])) {
+                e.preventDefault(); complete(slash[highlight] ?? slash[0]); return;
+              }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+          }}/>
+      </div>
+      {!!slash.length && <div id="studio-slash-commands" role="listbox" aria-label={ko ? '명령어' : 'Slash commands'}
+        className="absolute bottom-full left-2 z-20 mb-1 max-h-48 min-w-40 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-md">
+        {slash.map((c, i) => <button key={c} id={'studio-command-' + i} type="button" role="option" aria-selected={i === highlight}
+          className="block w-full rounded-lg px-2 py-1 text-left font-mono text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]"
+          onClick={() => complete(c)}>{c}</button>)}
+      </div>}
+      <div className="flex items-end gap-2">
+        <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} disabled={settingsDisabled} onChange={onSettingsChange}/>
+        <div className="ml-auto flex shrink-0 gap-1">
+          {onStop && <button type="button" title={ko ? '중단' : 'Stop'} aria-label={ko ? '중단' : 'Stop'} disabled={stopDisabled}
+            onClick={onStop} className={roundButton + ' bg-[var(--danger-bg)] text-[var(--danger-ink)]'}><Square size={12} fill="currentColor"/></button>}
+          {(!onStop || steering || canSend) && <button type="submit" title={action} aria-label={action} disabled={!canSend}
+            style={{ backgroundColor: provider === 'codex' ? 'var(--btn-primary-bg)' : brand.color, color: provider === 'codex' ? 'var(--btn-primary-ink)' : 'white' }}
+            className={roundButton}>{safeCopy ? <Copy size={14}/> : steering ? <ArrowUpRight size={16}/> : <ArrowUp size={16}/>}</button>}
+        </div>
+      </div>
+    </form>
+  </div>;
 }
