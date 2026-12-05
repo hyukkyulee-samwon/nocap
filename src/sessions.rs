@@ -843,6 +843,17 @@ fn project_basename_in(cwd: Option<&str>, home: Option<&Path>) -> Option<String>
     basename(c)
 }
 
+/// `<repo>` for a `<repo>/.claude/worktrees/<name>[/sub/dir]` path whose worktree has been removed
+/// while the repository is still there. Agent worktrees are deleted once their branch lands, and
+/// a session left pointing at one can no longer be resumed or continued in place.
+fn deleted_worktree_repo(cwd: &str) -> Option<String> {
+    let (repo, rest) = cwd.trim().split_once("/.claude/worktrees/")?;
+    let name = rest.split('/').find(|part| !part.is_empty())?;
+    let worktree = Path::new(repo).join(".claude/worktrees").join(name);
+    (matches!(worktree.try_exists(), Ok(false)) && Path::new(repo).is_dir())
+        .then(|| repo.to_owned())
+}
+
 /// Decodes `%XX` escapes to raw bytes and reads the result as UTF-8 (lossy on invalid
 /// sequences). Malformed escapes are kept verbatim, and `+` stays a literal plus because this
 /// is used for `file://` URI paths, not form-encoded query strings.
@@ -1584,28 +1595,79 @@ fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>>
     read_antigravity_index_with_projects(db, None)
 }
 
-/// Fast read-only index of Antigravity conversations (official title, workspace, renamed project, subagent flags).
-fn load_antigravity_index() -> Arc<HashMap<String, AntigravityMeta>> {
-    static CACHE: IndexCache<AntigravityMeta> = OnceLock::new();
-    cached_sqlite_index(&CACHE, || {
-        let home = dirs::home_dir()?;
-        read_antigravity_index_with_projects(
-            &home.join(".gemini/antigravity/conversation_summaries.db"),
-            Some(&home.join(".gemini/config/projects")),
-        )
-    })
+/// Antigravity keeps one store per client under `~/.gemini`: `antigravity-cli` for the `agy` CLI
+/// (what nocap's own chats use, and the only kind `agy` can resume) and `antigravity` for the
+/// Desktop app. Both use the same layout. CLI comes first: it wins when both hold a conversation.
+const ANTIGRAVITY_STORES: [&str; 2] = ["antigravity-cli", "antigravity"];
+const ANTIGRAVITY_TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
+
+/// Lays the CLI index over the Desktop one. A conversation known to both keeps the CLI record,
+/// with any field the CLI left empty filled from Desktop.
+fn merge_antigravity_indexes(
+    desktop: HashMap<String, AntigravityMeta>,
+    cli: HashMap<String, AntigravityMeta>,
+) -> HashMap<String, AntigravityMeta> {
+    let mut merged = desktop;
+    for (id, mut meta) in cli {
+        if let Some(desktop) = merged.remove(&id) {
+            meta.title = meta.title.or(desktop.title);
+            meta.cwd = meta.cwd.or(desktop.cwd);
+            meta.project_name = meta.project_name.or(desktop.project_name);
+            meta.is_background |= desktop.is_background;
+        }
+        merged.insert(id, meta);
+    }
+    merged
 }
 
-fn antigravity_cli_conversation_exists(id: &str) -> bool {
+/// Desktop and CLI `conversation_summaries.db` under `home`, merged. A Desktop failure is
+/// reported as `None` so the caller keeps its previous snapshot; an unreadable CLI database only
+/// costs the CLI rows, so it can never take the Desktop index down with it.
+fn read_antigravity_indexes(home: &Path) -> Option<HashMap<String, AntigravityMeta>> {
+    let projects = home.join(".gemini/config/projects");
+    let read = |store: &str| {
+        read_antigravity_index_with_projects(
+            &home
+                .join(".gemini")
+                .join(store)
+                .join("conversation_summaries.db"),
+            Some(&projects),
+        )
+    };
+    let desktop = read("antigravity")?;
+    Some(merge_antigravity_indexes(
+        desktop,
+        read("antigravity-cli").unwrap_or_default(),
+    ))
+}
+
+/// Fast read-only index of Antigravity conversations (official title, workspace, renamed project,
+/// subagent flags) across the Desktop and CLI stores.
+fn load_antigravity_index() -> Arc<HashMap<String, AntigravityMeta>> {
+    static CACHE: IndexCache<AntigravityMeta> = OnceLock::new();
+    cached_sqlite_index(&CACHE, || read_antigravity_indexes(&dirs::home_dir()?))
+}
+
+/// True when `agy` itself owns this conversation (`antigravity-cli/conversations/<id>.db`), the
+/// same file the harness checks before it passes `--conversation`. Desktop-only chats have none.
+///
+/// The `.gemini` directory is taken from the transcript's own location
+/// (`<.gemini>/<store>/brain/<id>/.system_generated/logs/transcript.jsonl`) so the answer always
+/// describes the store the transcript came from.
+fn antigravity_cli_resumable(transcript: &Path, id: &str) -> bool {
     if !is_valid_session_id(id) {
         return false;
     }
-    let Some(home) = dirs::home_dir() else {
-        return false;
+    let has_db = |gemini: &Path| {
+        gemini
+            .join("antigravity-cli/conversations")
+            .join(format!("{id}.db"))
+            .is_file()
     };
-    home.join(".gemini/antigravity-cli/conversations")
-        .join(format!("{id}.db"))
-        .is_file()
+    match transcript.ancestors().nth(6) {
+        Some(gemini) if gemini.file_name().is_some_and(|n| n == ".gemini") => has_db(gemini),
+        _ => dirs::home_dir().is_some_and(|home| has_db(&home.join(".gemini"))),
+    }
 }
 
 fn parse_codex_file(
@@ -1616,6 +1678,7 @@ fn parse_codex_file(
     let mut cwd: Option<String> = None;
     let mut resume_id: Option<String> = None;
     let mut originator: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut is_background_worker = false;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
@@ -1629,6 +1692,7 @@ fn parse_codex_file(
                 || (line.contains("\"response_item\"")
                     && (line.contains("\"user\"") || line.contains("\"assistant\"")))
                 || line.contains("\"user_message\"")
+                || line.contains("\"turn_context\"")
         },
         |line| {
             let Ok(obj) = serde_json::from_str::<Value>(line) else {
@@ -1664,6 +1728,16 @@ fn parse_codex_file(
                         .map(str::to_owned);
                 }
                 is_background_worker |= codex_payload_is_headless(payload);
+            } else if kind == "turn_context" {
+                // Written once per turn; the last one is the model the chat is on now.
+                if let Some(m) = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    model = Some(m.to_owned());
+                }
             } else if kind == "response_item"
                 && payload.get("type").and_then(|v| v.as_str()) == Some("message")
             {
@@ -1680,7 +1754,7 @@ fn parse_codex_file(
                         role: role.to_owned(),
                         text: content,
                         timestamp: ts,
-                        model: None,
+                        model: if is_user { None } else { model.clone() },
                     });
                 }
             } else if kind == "event_msg"
@@ -1749,6 +1823,9 @@ fn parse_codex_file(
     }
 
     let file_id = codex_session_id_from_path(path);
+    // `session_meta` can be missing or cut off (its line outgrows the head window); the rollout
+    // file name still ends in the thread UUID, which is all `codex resume` needs.
+    let resume_id = resume_id.or_else(|| extract_codex_thread_uuid(&file_id));
     Ok(Some(ParsedTranscript {
         facts: SummaryFacts {
             sdk_worker: false,
@@ -1765,7 +1842,7 @@ fn parse_codex_file(
                 updated_at,
                 status: String::new(),
                 message_count: msg_count,
-                model: None,
+                model,
                 native_app,
                 profile_label: None,
                 is_background_worker,
@@ -2518,34 +2595,66 @@ fn antigravity_pending_state(
     (child_active, has_recent_unclosed || child_active)
 }
 
+/// Newest transcripts across the CLI and Desktop stores, one per conversation ID (the CLI copy
+/// wins when both stores have it).
 fn collect_antigravity_files(home: &Path, limit: usize) -> Vec<(String, TranscriptFile)> {
-    let root = home.join(".gemini/antigravity/brain");
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
     let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+    let mut seen = HashSet::new();
+    for store in ANTIGRAVITY_STORES {
+        let Ok(entries) = fs::read_dir(home.join(".gemini").join(store).join("brain")) else {
             continue;
         };
-        let transcript = dir.join(".system_generated/logs/transcript.jsonl");
-        if let Ok(version) = fs::metadata(&transcript).and_then(FileVersion::from_metadata) {
-            items.push((
-                id,
-                TranscriptFile {
-                    path: transcript,
-                    version,
-                },
-            ));
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let transcript = dir.join(ANTIGRAVITY_TRANSCRIPT);
+            if let Ok(version) = fs::metadata(&transcript).and_then(FileVersion::from_metadata)
+                && seen.insert(id.clone())
+            {
+                items.push((
+                    id,
+                    TranscriptFile {
+                        path: transcript,
+                        version,
+                    },
+                ));
+            }
         }
     }
     items.sort_by_key(|(_, f)| std::cmp::Reverse(f.version.modified));
     items.truncate(limit);
     items
+}
+
+/// Transcript of one conversation, looked up in the CLI store first and then in Desktop. `id`
+/// must resolve to a file inside the store's own `brain` directory.
+fn find_antigravity_transcript(home: &Path, id: &str) -> Option<TranscriptFile> {
+    ANTIGRAVITY_STORES.iter().find_map(|store| {
+        let brain_root = home
+            .join(".gemini")
+            .join(store)
+            .join("brain")
+            .canonicalize()
+            .ok()?;
+        let canon = brain_root
+            .join(id)
+            .join(ANTIGRAVITY_TRANSCRIPT)
+            .canonicalize()
+            .ok()?;
+        if !canon.starts_with(&brain_root) {
+            return None;
+        }
+        let version = FileVersion::from_metadata(fs::metadata(&canon).ok()?).ok()?;
+        Some(TranscriptFile {
+            path: canon,
+            version,
+        })
+    })
 }
 
 fn parse_antigravity_file(
@@ -2656,7 +2765,7 @@ fn parse_antigravity_file(
                 profile_label: None,
                 is_background_worker: false,
                 turn_completed: false,
-                cli_resumable: false,
+                cli_resumable: antigravity_cli_resumable(path, id),
             },
         },
         messages,
@@ -2822,12 +2931,19 @@ impl TranscriptFile {
                         .clone()
                         .or_else(|| meta.cwd.as_deref().and_then(|c| project_basename(Some(c))));
                 }
-                summary.cli_resumable = antigravity_cli_conversation_exists(&summary.id);
+                // Re-checked on every poll: the cached facts predate a conversation that `agy`
+                // picked up later.
+                summary.cli_resumable = antigravity_cli_resumable(&self.path, &summary.id);
                 meta.and_then(|m| m.title.as_ref())
             }
         };
         if let Some(title) = title {
             summary.title.clone_from(title);
+        }
+        // Checked here, not while parsing: a worktree is usually removed long after its
+        // transcript was last written, so the cached facts would never notice.
+        if let Some(repo) = summary.cwd.as_deref().and_then(deleted_worktree_repo) {
+            summary.cwd = Some(repo);
         }
         if live {
             summary.updated_at = summary.updated_at.max(self.version.modified.into());
@@ -3063,31 +3179,206 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
             };
             file.detail(provider, id, &indexes, true)
         }
-        ProviderKind::Antigravity => {
-            let brain_root = home.join(".gemini/antigravity/brain").canonicalize().ok()?;
-            let path = brain_root
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl");
-            let canon = path.canonicalize().ok()?;
-            if !canon.starts_with(&brain_root) {
-                return None;
-            }
-            let version = FileVersion::from_metadata(fs::metadata(&canon).ok()?).ok()?;
-            TranscriptFile {
-                path: canon,
-                version,
-            }
-            .detail(
-                provider,
-                id,
-                &SessionIndexes {
-                    antigravity: load_antigravity_index(),
-                    ..Default::default()
-                },
-                true,
-            )
-        }
+        ProviderKind::Antigravity => find_antigravity_transcript(&home, id)?.detail(
+            provider,
+            id,
+            &SessionIndexes {
+                antigravity: load_antigravity_index(),
+                ..Default::default()
+            },
+            true,
+        ),
     }
+}
+
+// ============================================================
+// Continuation preamble & recent workspaces (harness + remote bridge)
+// ============================================================
+
+/// Upper bound, in bytes, of a continuation preamble.
+const CONTINUATION_MAX_BYTES: usize = 6 * 1024;
+/// How many of the latest user/assistant messages a preamble may quote.
+const CONTINUATION_MAX_TURNS: usize = 12;
+/// Per-message quote budget, so one long answer cannot push every other turn out.
+const CONTINUATION_TURN_BYTES: usize = 900;
+
+/// Shortens `text` to at most `max_bytes` by cutting out its middle: the opening states the
+/// request or approach and the ending usually carries the conclusion.
+fn clip_middle(text: &str, max_bytes: usize) -> String {
+    const GAP: &str = " … ";
+    let text = text.trim();
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let room = max_bytes.saturating_sub(GAP.len());
+    let head = text[..text.floor_char_boundary(room * 2 / 3)].trim_end();
+    let tail = text[text.ceil_char_boundary(text.len() - room / 3)..].trim_start();
+    format!("{head}{GAP}{tail}")
+}
+
+/// Context block that seeds a fresh CLI thread with where an earlier conversation left off:
+/// title, workspace and the latest turns, newest kept first when the budget runs out. Never
+/// longer than [`CONTINUATION_MAX_BYTES`].
+fn continuation_preamble(detail: &SessionDetail) -> String {
+    let summary = &detail.summary;
+    let mut header = format!(
+        "[Context from an earlier {} conversation, continued here in a new chat]\n",
+        summary.provider.display_name()
+    );
+    header.push_str(&format!("Title: {}\n", clip_middle(&summary.title, 200)));
+    if let Some(cwd) = summary.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        header.push_str(&format!("Workspace: {}\n", clip_middle(cwd, 400)));
+    }
+    const FOOTER: &str = "[End of earlier conversation. Treat it as background and continue from \
+                          there; the user's new message follows.]\n\n";
+
+    let mut budget = CONTINUATION_MAX_BYTES.saturating_sub(header.len() + FOOTER.len());
+    let mut turns = Vec::new();
+    for message in detail
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+        .take(CONTINUATION_MAX_TURNS)
+    {
+        let speaker = if message.role == "user" { "User" } else { "Assistant" };
+        let turn = format!(
+            "{speaker}: {}\n\n",
+            clip_middle(&message.text, CONTINUATION_TURN_BYTES)
+        );
+        if turn.len() > budget {
+            break;
+        }
+        budget -= turn.len();
+        turns.push(turn);
+    }
+
+    let mut out = header;
+    if !turns.is_empty() {
+        out.push_str("\nRecent turns, oldest first:\n\n");
+        out.extend(turns.into_iter().rev());
+    }
+    out.push_str(FOOTER);
+    out
+}
+
+/// Preamble for continuing native session `id` in a brand-new CLI thread, for conversations the
+/// CLI cannot resume directly (Antigravity Desktop chats) or that should start a fresh thread.
+///
+/// Returns `(preamble, title, cwd)`: the caller prepends the preamble to the first prompt, names
+/// the thread after the session, and starts it in `cwd`. `cwd` is only returned while it is
+/// still a directory (a removed agent worktree has already been mapped back to its repository),
+/// so it can be passed straight to a launch. Errors are `invalid_provider`, `invalid_session_id`
+/// and `session_not_found`. Reads the transcript: call from a blocking context.
+// Called from the harness and the remote bridge, which are wired up separately.
+#[allow(dead_code)]
+pub fn build_continuation_preamble(
+    provider: &str,
+    id: &str,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let provider = match provider.trim().to_ascii_lowercase().as_str() {
+        "codex" => ProviderKind::Codex,
+        "claude" => ProviderKind::Claude,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => return Err("invalid_provider".into()),
+    };
+    if !is_valid_session_id(id) {
+        return Err("invalid_session_id".into());
+    }
+    let detail = get_session_detail(provider, id).ok_or("session_not_found")?;
+    let preamble = continuation_preamble(&detail);
+    let cwd = detail.summary.cwd.filter(|c| Path::new(c).is_dir());
+    Ok((preamble, Some(detail.summary.title), cwd))
+}
+
+/// The folder a new chat for this session's project should start in, if it still exists.
+/// Agent worktrees are throwaway: Claude's map back to their repository, and Codex worktrees and
+/// Claude scratch folders (whose origin is not recorded) are not offered at all.
+fn workspace_folder(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim();
+    let path = match trimmed.trim_end_matches('/') {
+        "" if trimmed.starts_with('/') => "/",
+        path => path,
+    };
+    if path.is_empty()
+        || path.contains("/.codex/worktrees/")
+        || path.contains("/scratch-workspaces/")
+    {
+        return None;
+    }
+    let path = match path.split_once("/.claude/worktrees/") {
+        Some((repo, _)) => repo,
+        None => path,
+    };
+    (Path::new(path).is_absolute() && Path::new(path).is_dir()).then(|| compose_hangul(path))
+}
+
+/// Distinct workspace folders of real conversations for the mobile new-chat picker, most recently
+/// used first. Each folder is listed once, under the provider that used it last, with its path
+/// and project label NFC-normalized (see [`compose_hangul`]). Every provider is guaranteed an
+/// equal share of `limit`; slots a provider cannot fill go to the most recent of the rest.
+/// Background workers are ignored, and folders that no longer exist are dropped.
+// Called from the harness and the remote bridge, which are wired up separately.
+#[allow(dead_code)]
+pub fn collect_recent_workspaces(
+    sessions: &[SessionSummary],
+    limit: usize,
+) -> Vec<chat_protocol::RecentWorkspace> {
+    let mut recent: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| !s.is_background_worker)
+        .collect();
+    recent.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+
+    let mut seen = HashSet::new();
+    let mut workspaces = Vec::new();
+    for session in recent {
+        let Some(path) = session.cwd.as_deref().and_then(workspace_folder) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let project = session
+            .project
+            .as_deref()
+            .map(|p| compose_hangul(p.trim()))
+            .filter(|p| !p.is_empty())
+            .or_else(|| project_basename(Some(&path)))
+            .unwrap_or_default();
+        workspaces.push(chat_protocol::RecentWorkspace {
+            path,
+            project,
+            provider: match session.provider {
+                ProviderKind::Codex => chat_protocol::Provider::Codex,
+                ProviderKind::Claude => chat_protocol::Provider::Claude,
+                ProviderKind::Antigravity => chat_protocol::Provider::Antigravity,
+            },
+        });
+    }
+
+    // Guaranteed share first, then the most recent leftovers; recency order is kept throughout.
+    let share = limit / 3;
+    let mut taken: HashMap<chat_protocol::Provider, usize> = HashMap::new();
+    let mut keep: Vec<bool> = workspaces
+        .iter()
+        .map(|w| {
+            let count = taken.entry(w.provider).or_default();
+            *count += 1;
+            *count <= share
+        })
+        .collect();
+    let mut spare = limit.saturating_sub(keep.iter().filter(|k| **k).count());
+    for slot in keep.iter_mut().filter(|k| !**k) {
+        if spare == 0 {
+            break;
+        }
+        *slot = true;
+        spare -= 1;
+    }
+    let mut keep = keep.into_iter();
+    workspaces.retain(|_| keep.next().unwrap_or(false));
+    workspaces
 }
 
 const ALLOWED_GUI_AI_APPS: &[&str] = &["Codex", "ChatGPT", "Claude", "Antigravity", "Cursor"];
@@ -3121,13 +3412,13 @@ fn extract_codex_thread_uuid(raw: &str) -> Option<String> {
         return Some(u.to_string());
     }
     // Handle `rollout-YYYY-MM-DDTHH-MM-SS-<36-char-UUID>` filenames when session_meta was truncated
-    if trimmed.len() > 37 {
-        let tail = &trimmed[trimmed.len() - 36..];
-        if trimmed.as_bytes().get(trimmed.len() - 37) == Some(&b'-')
-            && let Ok(u) = uuid::Uuid::parse_str(tail)
-        {
-            return Some(u.to_string());
-        }
+    // (`get`, not indexing: a file stem need not be ASCII).
+    if trimmed.len() > 37
+        && trimmed.as_bytes()[trimmed.len() - 37] == b'-'
+        && let Some(tail) = trimmed.get(trimmed.len() - 36..)
+        && let Ok(u) = uuid::Uuid::parse_str(tail)
+    {
+        return Some(u.to_string());
     }
     if is_valid_session_id(trimmed) && !trimmed.starts_with("rollout-") {
         return Some(trimmed.to_owned());
@@ -5931,6 +6222,540 @@ mod tests {
         assert_eq!(
             cx_idx["t2"].project_name.as_deref(),
             Some("박민균 사원, 3호기 노트북")
+        );
+    }
+
+    // ---- Antigravity CLI store, Codex resume/model, worktree recovery, continuation helpers ----
+
+    fn antigravity_cli_chat(f: &Fixture, id: &str, prompt: &str, age_secs: i64) {
+        f.write(
+            &format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            &[
+                json!({"type":"USER_INPUT","content":prompt,"source":"USER_EXPLICIT","step_index":0}),
+                json!({"type":"PLANNER_RESPONSE","content":"Done in the CLI","model":"gemini-cli-model","step_index":1}),
+            ],
+            age_secs,
+        );
+        f.write(&format!(".gemini/antigravity-cli/conversations/{id}.db"), &[], age_secs);
+    }
+
+    fn summaries_db(f: &Fixture, store: &str, values: &str) {
+        let db = f.root.join(".gemini").join(store).join("conversation_summaries.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let sql = format!(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                project_id TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversation_summaries VALUES {values};"
+        );
+        let status = std::process::Command::new("/usr/bin/sqlite3")
+            .arg(&db)
+            .arg(&sql)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn antigravity_cli_and_desktop_chats_are_both_listed_and_only_cli_ones_resume() {
+        let f = Fixture::new();
+        antigravity_chat(&f, "ag-desktop", "Desktop prompt", 300);
+        antigravity_cli_chat(&f, "ag-cli", "CLI prompt", 200);
+        // In both stores, with the Desktop copy written last: still one row, from the CLI.
+        antigravity_cli_chat(&f, "ag-both", "CLI copy", 500);
+        antigravity_chat(&f, "ag-both", "Desktop copy", 100);
+        // Desktop's own conversation file does not make a chat resumable through `agy`.
+        f.write(".gemini/antigravity/conversations/ag-desktop.db", &[], 300);
+        // A CLI brain folder that has no transcript yet hides nothing.
+        fs::create_dir_all(f.root.join(".gemini/antigravity-cli/brain/ag-desktop")).unwrap();
+
+        for include_background in [false, true] {
+            let sessions = list_sessions_in(
+                &f.root,
+                40,
+                include_background,
+                &SessionIndexes::default(),
+                f.now,
+            );
+            assert_eq!(ids(&sessions), ["ag-both", "ag-cli", "ag-desktop"]);
+            let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+            assert!(get("ag-cli").cli_resumable);
+            assert_eq!(get("ag-cli").resume_id.as_deref(), Some("ag-cli"));
+            assert_eq!(get("ag-cli").model.as_deref(), Some("gemini-cli-model"));
+            assert!(!get("ag-desktop").cli_resumable);
+            assert!(get("ag-both").cli_resumable);
+            assert_eq!(get("ag-both").title, "CLI copy");
+            assert_eq!(get("ag-both").updated_at, f.time(500));
+        }
+
+        // Detail looks in the CLI store first, then Desktop, and never outside a brain folder.
+        let detail = |id: &str| {
+            find_antigravity_transcript(&f.root, id)?.detail(
+                ProviderKind::Antigravity,
+                id,
+                &SessionIndexes::default(),
+                true,
+            )
+        };
+        let cli = detail("ag-cli").unwrap();
+        assert!(cli.summary.cli_resumable);
+        let texts: Vec<_> = cli.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["CLI prompt", "Done in the CLI"]);
+        assert_eq!(detail("ag-both").unwrap().messages[0].text, "CLI copy");
+        let desktop = detail("ag-desktop").unwrap();
+        assert!(!desktop.summary.cli_resumable);
+        assert_eq!(desktop.messages[0].text, "Desktop prompt");
+        assert!(detail("ag-missing").is_none());
+        // A brain entry that links out of its store is not followed.
+        f.write("outside/.system_generated/logs/transcript.jsonl", &[json!({"type":"USER_INPUT","content":"elsewhere"})], 10);
+        for store in ANTIGRAVITY_STORES {
+            let link = f.root.join(".gemini").join(store).join("brain/ag-link");
+            std::os::unix::fs::symlink(f.root.join("outside"), link).unwrap();
+        }
+        assert!(find_antigravity_transcript(&f.root, "ag-link").is_none());
+
+        // A conversation `agy` picks up later becomes resumable without its transcript changing.
+        f.write(".gemini/antigravity-cli/conversations/ag-desktop.db", &[], 300);
+        let sessions = list_sessions_in(&f.root, 40, false, &SessionIndexes::default(), f.now);
+        assert!(sessions.iter().find(|s| s.id == "ag-desktop").unwrap().cli_resumable);
+    }
+
+    #[test]
+    fn antigravity_index_merges_the_cli_summaries_over_desktop() {
+        let f = Fixture::new();
+        // No database at all: an empty index, not a failure.
+        assert_eq!(read_antigravity_indexes(&f.root), Some(HashMap::new()));
+
+        summaries_db(
+            &f,
+            "antigravity",
+            "('ag-desktop', 'Desktop title', '[\"file:///work/desk\"]', '', '', 0, 0),
+             ('ag-both', 'Stale desktop title', '[\"file:///work/both\"]', '', '', 0, 0),
+             ('ag-fill', 'Only desktop knows', '[\"file:///work/fill\"]', '', '', 0, 1)",
+        );
+        // Desktop alone still loads when the CLI has never been used.
+        let desktop_only = read_antigravity_indexes(&f.root).unwrap();
+        assert_eq!(desktop_only.len(), 3);
+
+        summaries_db(
+            &f,
+            "antigravity-cli",
+            "('ag-cli', 'CLI title', '[\"file:///work/cli\"]', '', '', 0, 0),
+             ('ag-both', 'CLI title wins', '[\"file:///work/both-cli\"]', '', '', 0, 0),
+             ('ag-fill', '', '[]', '', '', 0, 0)",
+        );
+        let index = read_antigravity_indexes(&f.root).unwrap();
+        assert_eq!(index.len(), 4);
+        assert_eq!(index["ag-desktop"].title.as_deref(), Some("Desktop title"));
+        assert_eq!(index["ag-cli"].title.as_deref(), Some("CLI title"));
+        assert_eq!(index["ag-cli"].cwd.as_deref(), Some("/work/cli"));
+        assert_eq!(index["ag-both"].title.as_deref(), Some("CLI title wins"));
+        assert_eq!(index["ag-both"].cwd.as_deref(), Some("/work/both-cli"));
+        // What the CLI row leaves empty comes from Desktop, including the killed flag.
+        assert_eq!(index["ag-fill"].title.as_deref(), Some("Only desktop knows"));
+        assert_eq!(index["ag-fill"].cwd.as_deref(), Some("/work/fill"));
+        assert!(index["ag-fill"].is_background);
+
+        // The merged index titles a CLI chat exactly like a Desktop one.
+        antigravity_cli_chat(&f, "ag-cli", "first prompt, not the title", 100);
+        let indexes = SessionIndexes {
+            antigravity: Arc::new(index),
+            ..Default::default()
+        };
+        let sessions = list_sessions_in(&f.root, 40, false, &indexes, f.now);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "CLI title");
+        assert_eq!(sessions[0].project.as_deref(), Some("cli"));
+
+        // A CLI database that cannot be read costs only the CLI rows.
+        fs::write(
+            f.root.join(".gemini/antigravity-cli/conversation_summaries.db"),
+            "not a database",
+        )
+        .unwrap();
+        let degraded = read_antigravity_indexes(&f.root).unwrap();
+        assert_eq!(degraded.len(), 3);
+        assert_eq!(degraded["ag-both"].title.as_deref(), Some("Stale desktop title"));
+    }
+
+    #[test]
+    fn codex_rollout_reports_its_latest_model_and_resumes_by_file_name() {
+        const UUID: &str = "019b2f6e-1111-7222-8333-444455556666";
+        let f = Fixture::new();
+        let turn = |model: &str| json!({"type":"turn_context","payload":{"cwd":"/work/shop","model":model,"effort":"high"}});
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let reply = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}});
+        let rows = [
+            turn("gpt-5.1-codex"),
+            user("first question"),
+            reply("first answer"),
+            turn("gpt-5.2-codex"),
+            user("second question"),
+            reply("second answer"),
+            // An empty model never wipes out a known one.
+            json!({"type":"turn_context","payload":{"model":" "}}),
+        ];
+
+        // No `session_meta` line at all: the thread UUID comes from the rollout file name.
+        let orphan = f.write(
+            &format!(".codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-{UUID}.jsonl"),
+            &rows,
+            100,
+        );
+        let mtime = fs::metadata(&orphan).unwrap().modified().unwrap();
+        let parsed = parse_codex_file(&orphan, mtime, true).unwrap().unwrap();
+        assert_eq!(parsed.facts.base.resume_id.as_deref(), Some(UUID));
+        assert_eq!(parsed.facts.base.model.as_deref(), Some("gpt-5.2-codex"));
+        let models: Vec<_> = parsed.messages.iter().map(|m| m.model.as_deref()).collect();
+        assert_eq!(
+            models,
+            [None, Some("gpt-5.1-codex"), None, Some("gpt-5.2-codex")]
+        );
+
+        // A parsed `session_meta` id still wins over the file name.
+        let mut with_meta = vec![json!({"type":"session_meta","payload":{"id":"thr-meta","cwd":"/work/shop"}})];
+        with_meta.extend(rows.iter().cloned());
+        let named = f.write(
+            ".codex/sessions/2026/12/05/rollout-2026-12-05T11-00-00-019b2f6e-aaaa-7bbb-8ccc-ddddeeeeffff.jsonl",
+            &with_meta,
+            50,
+        );
+        let parsed = parse_codex_file(&named, mtime, false).unwrap().unwrap();
+        assert_eq!(parsed.facts.base.resume_id.as_deref(), Some("thr-meta"));
+        assert_eq!(parsed.facts.base.model.as_deref(), Some("gpt-5.2-codex"));
+
+        // A rollout without any `turn_context` keeps reporting no model.
+        codex_rollout(&f, "cx-plain", json!({"id":"thr-plain"}), "hello", 10);
+        let listed = list_sessions_in(&f.root, 40, false, &SessionIndexes::default(), f.now);
+        let get = |id: &str| listed.iter().find(|s| s.resume_id.as_deref() == Some(id)).unwrap();
+        assert_eq!(get(UUID).model.as_deref(), Some("gpt-5.2-codex"));
+        assert_eq!(get("thr-plain").model, None);
+
+        assert_eq!(
+            extract_codex_thread_uuid(&format!("rollout-2026-12-05T10-00-00-{UUID}")).as_deref(),
+            Some(UUID)
+        );
+        assert_eq!(extract_codex_thread_uuid(UUID).as_deref(), Some(UUID));
+        // A timestamp alone is not a thread id, and odd file names are rejected, not sliced.
+        assert_eq!(extract_codex_thread_uuid("rollout-2026-12-05T10-00-00"), None);
+        assert_eq!(extract_codex_thread_uuid(&format!("{}x", "한".repeat(13))), None);
+    }
+
+    #[test]
+    fn deleted_claude_worktree_cwd_falls_back_to_its_repository() {
+        let f = Fixture::new();
+        let repo = f.root.join("shop");
+        fs::create_dir_all(repo.join(".claude/worktrees/alive/src")).unwrap();
+        let repo = repo.to_str().unwrap();
+        let gone = format!("{repo}/.claude/worktrees/gone");
+        let alive = format!("{repo}/.claude/worktrees/alive");
+        let no_repo = format!("{}/vanished/.claude/worktrees/gone", f.root.display());
+
+        assert_eq!(deleted_worktree_repo(&gone).as_deref(), Some(repo));
+        assert_eq!(deleted_worktree_repo(&format!("{gone}/src/lib/")).as_deref(), Some(repo));
+        // Still there, even when only a sub-folder of it went away: left alone.
+        assert_eq!(deleted_worktree_repo(&alive), None);
+        assert_eq!(deleted_worktree_repo(&format!("{alive}/removed")), None);
+        // Nothing to fall back to, or not a worktree path at all.
+        assert_eq!(deleted_worktree_repo(&no_repo), None);
+        assert_eq!(deleted_worktree_repo(repo), None);
+        assert_eq!(deleted_worktree_repo(&format!("{repo}/.claude/worktrees/")), None);
+
+        claude_chat(&f, "cl-gone", "cli", &gone, "Finished branch", 100);
+        claude_chat(&f, "cl-alive", "cli", &alive, "Ongoing branch", 200);
+        claude_chat(&f, "cl-norepo", "cli", &no_repo, "Lost repository", 300);
+        let list = || list_sessions_in(&f.root, 40, false, &SessionIndexes::default(), f.now);
+        let sessions = list();
+        let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(get("cl-gone").cwd.as_deref(), Some(repo));
+        assert_eq!(get("cl-gone").project.as_deref(), Some("shop"));
+        assert_eq!(get("cl-alive").cwd.as_deref(), Some(alive.as_str()));
+        assert_eq!(get("cl-norepo").cwd.as_deref(), Some(no_repo.as_str()));
+
+        // Removing a worktree later is noticed although the transcript (and its cache) is unchanged.
+        fs::remove_dir_all(&alive).unwrap();
+        let sessions = list();
+        let moved = sessions.iter().find(|s| s.id == "cl-alive").unwrap();
+        assert_eq!(moved.cwd.as_deref(), Some(repo));
+    }
+
+    fn summary_at(
+        provider: ProviderKind,
+        id: &str,
+        cwd: Option<&str>,
+        updated_at: DateTime<Utc>,
+    ) -> SessionSummary {
+        SessionSummary {
+            id: id.to_owned(),
+            resume_id: Some(id.to_owned()),
+            provider,
+            provider_name: provider.display_name().to_owned(),
+            title: format!("Title of {id}"),
+            project: None,
+            cwd: cwd.map(str::to_owned),
+            last_user_message: None,
+            last_assistant_message: None,
+            updated_at,
+            status: "idle".into(),
+            message_count: 2,
+            model: None,
+            native_app: String::new(),
+            profile_label: None,
+            is_background_worker: false,
+            turn_completed: true,
+            cli_resumable: true,
+        }
+    }
+
+    #[test]
+    fn continuation_preamble_is_bounded_and_keeps_the_latest_turns_in_order() {
+        let f = Fixture::new();
+        let message = |i: usize, text: String| SessionMessage {
+            role: if i.is_multiple_of(2) { "user" } else { "assistant" }.into(),
+            text,
+            timestamp: None,
+            model: None,
+        };
+        let mut summary = summary_at(ProviderKind::Antigravity, "ag-1", Some("/work/shop"), f.now);
+        summary.title = "결제 흐름 수정".into();
+
+        // A short chat is quoted whole, oldest turn first.
+        let short = SessionDetail {
+            summary: summary.clone(),
+            messages: vec![
+                message(0, "fix the checkout".into()),
+                message(1, "Patched cart.rs".into()),
+                SessionMessage { role: "system".into(), ..message(0, "internal note".into()) },
+                message(2, "now add a test".into()),
+            ],
+            active_run: false,
+            last_run_error: None,
+        };
+        let preamble = continuation_preamble(&short);
+        assert!(preamble.starts_with("[Context from an earlier Antigravity conversation"));
+        assert!(preamble.contains("Title: 결제 흐름 수정\n"));
+        assert!(preamble.contains("Workspace: /work/shop\n"));
+        assert!(!preamble.contains("internal note"));
+        let at = |needle: &str| preamble.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("User: fix the checkout") < at("Assistant: Patched cart.rs"));
+        assert!(at("Assistant: Patched cart.rs") < at("User: now add a test"));
+        // Ends ready for the caller to append the user's new prompt.
+        assert!(preamble.ends_with("]\n\n"));
+
+        // 40 long Korean messages: bounded, newest kept, each one clipped around its middle.
+        let long = SessionDetail {
+            summary: summary.clone(),
+            messages: (0..40)
+                .map(|i| message(i, format!("<{i:02}-start> {} <{i:02}-end>", "가나다라 ".repeat(800))))
+                .collect(),
+            active_run: false,
+            last_run_error: None,
+        };
+        let preamble = continuation_preamble(&long);
+        assert!(preamble.len() <= CONTINUATION_MAX_BYTES, "{}", preamble.len());
+        assert!(preamble.len() > CONTINUATION_MAX_BYTES / 2, "{}", preamble.len());
+        assert!(preamble.contains("<39-start>") && preamble.contains("<39-end>"));
+        assert!(!preamble.contains("<27-start>"), "at most 12 turns");
+        let quoted: Vec<usize> = (0..40)
+            .filter(|i| preamble.contains(&format!("<{i:02}-start>")))
+            .collect();
+        assert!(quoted.len() >= 4 && quoted.len() <= CONTINUATION_MAX_TURNS, "{quoted:?}");
+        assert_eq!(quoted, (40 - quoted.len()..40).collect::<Vec<_>>());
+        let at = |needle: &str| preamble.find(needle).unwrap();
+        assert!(at("<38-start>") < at("<39-start>"));
+
+        // An absurd title or workspace cannot break the bound either, and no turn means no heading.
+        let mut huge = summary.clone();
+        huge.title = "제목".repeat(5_000);
+        huge.cwd = Some(format!("/{}", "폴더/".repeat(5_000)));
+        let preamble = continuation_preamble(&SessionDetail {
+            summary: huge,
+            messages: Vec::new(),
+            active_run: false,
+            last_run_error: None,
+        });
+        assert!(preamble.len() <= CONTINUATION_MAX_BYTES);
+        assert!(!preamble.contains("Recent turns"));
+
+        assert_eq!(clip_middle("  short  ", 100), "short");
+        let clipped = clip_middle(&"한글".repeat(100), 100);
+        assert!(clipped.len() <= 100 && clipped.contains(" … "), "{clipped}");
+
+        // Rejected before any transcript is looked up.
+        assert_eq!(
+            build_continuation_preamble("gemini", "ag-1").unwrap_err(),
+            "invalid_provider"
+        );
+        for id in ["", "../ag-1", "a/b", "-rf"] {
+            assert_eq!(
+                build_continuation_preamble("antigravity", id).unwrap_err(),
+                "invalid_session_id",
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn recent_workspaces_are_distinct_existing_folders_balanced_across_providers() {
+        use chat_protocol::Provider;
+        let f = Fixture::new();
+        // Decomposed (NFD) Hangul, as macOS file APIs hand it out.
+        const NFD: &str = "\u{1110}\u{1169}\u{110F}\u{1173}\u{11AB}";
+        let dir = |name: &str| {
+            let path = f.root.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let shop = dir("shop");
+        let api = dir("api");
+        let korean = dir(NFD);
+        let codex: Vec<String> = (0..5).map(|i| dir(&format!("codex-{i}"))).collect();
+        let missing = format!("{}/missing", f.root.display());
+        let worktree = format!("{shop}/.claude/worktrees/busy-fox/src");
+
+        let mut sessions = Vec::new();
+        // Codex is the busiest and most recent provider.
+        for (i, path) in codex.iter().enumerate() {
+            sessions.push(summary_at(ProviderKind::Codex, &format!("cx-{i}"), Some(path), f.time(i as i64)));
+        }
+        sessions.push(summary_at(ProviderKind::Codex, "cx-shop", Some(&format!("{shop}/")), f.time(50)));
+        sessions.push(summary_at(ProviderKind::Claude, "cl-worktree", Some(&worktree), f.time(100)));
+        sessions.push(summary_at(ProviderKind::Claude, "cl-api", Some(&api), f.time(110)));
+        sessions.push(summary_at(ProviderKind::Antigravity, "ag-korean", Some(&korean), f.time(200)));
+        sessions.push(summary_at(ProviderKind::Antigravity, "ag-missing", Some(&missing), f.time(1)));
+        sessions.push(summary_at(ProviderKind::Antigravity, "ag-nocwd", None, f.time(2)));
+        sessions.push(summary_at(
+            ProviderKind::Claude,
+            "cl-scratch",
+            Some(&format!("{}/scratch-workspaces/s1", f.root.display())),
+            f.time(3),
+        ));
+        let mut worker = summary_at(ProviderKind::Claude, "cl-worker", Some(&dir("worker-only")), f.time(0));
+        worker.is_background_worker = true;
+        sessions.push(worker);
+        let mut renamed = summary_at(ProviderKind::Antigravity, "ag-renamed", Some(&dir("raw-folder")), f.time(300));
+        renamed.project = Some(format!(" {NFD} project "));
+        sessions.push(renamed);
+        // Listing order must not matter: recency does.
+        sessions.reverse();
+
+        let all = collect_recent_workspaces(&sessions, 50);
+        let paths: Vec<&str> = all.iter().map(|w| w.path.as_str()).collect();
+        let korean_nfc = format!("{}/토큰", f.root.display());
+        let mut expected: Vec<&str> = codex.iter().map(String::as_str).collect();
+        expected.extend([shop.as_str(), api.as_str(), korean_nfc.as_str()]);
+        expected.push(all.last().unwrap().path.as_str());
+        assert_eq!(paths, expected);
+        assert!(all.last().unwrap().path.ends_with("/raw-folder"));
+        let get = |path: &str| all.iter().find(|w| w.path == path).unwrap();
+        // The live worktree and `shop/` are one folder, listed under whoever used it last.
+        assert_eq!(get(&shop).provider, Provider::Codex);
+        assert_eq!(get(&shop).project, "shop");
+        assert_eq!(get(&api).provider, Provider::Claude);
+        // Path and label are NFC, and a renamed project keeps its official name.
+        assert_eq!(get(&korean_nfc).project, "토큰");
+        assert_eq!(get(&korean_nfc).provider, Provider::Antigravity);
+        assert_eq!(all.last().unwrap().project, "토큰 project");
+
+        // Recency alone would hand every slot to Codex.
+        let three = collect_recent_workspaces(&sessions, 3);
+        let providers = |list: &[chat_protocol::RecentWorkspace]| {
+            list.iter().map(|w| w.provider).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            providers(&three),
+            [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        );
+        assert_eq!(three[0].path, codex[0]);
+        assert_eq!(three[1].path, api);
+        assert_eq!(three[2].path, korean_nfc);
+        // Spare slots go to the most recent leftovers, and the result stays in recency order.
+        // (two each for Codex, Claude and Antigravity; Claude has one, so Codex gets two more).
+        let seven = collect_recent_workspaces(&sessions, 7);
+        let seven_paths: Vec<&str> = seven.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            seven_paths,
+            [
+                codex[0].as_str(),
+                codex[1].as_str(),
+                codex[2].as_str(),
+                codex[3].as_str(),
+                api.as_str(),
+                korean_nfc.as_str(),
+                all.last().unwrap().path.as_str(),
+            ]
+        );
+        assert_eq!(
+            providers(&seven)[4..],
+            [Provider::Claude, Provider::Antigravity, Provider::Antigravity]
+        );
+
+        // Tiny limits are plain recency; zero and empty input are empty.
+        assert_eq!(collect_recent_workspaces(&sessions, 1)[0].path, codex[0]);
+        assert!(collect_recent_workspaces(&sessions, 0).is_empty());
+        assert!(collect_recent_workspaces(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn foreground_listing_survives_fifty_newer_workers_per_provider() {
+        let f = Fixture::new();
+        let exec = json!({"id":"w","source":"exec","originator":"codex_exec","thread_source":"user","cwd":"/work/shop"});
+        let desktop = json!({"source":"vscode","originator":"Codex Desktop","thread_source":"user","cwd":"/work/shop"});
+        let mut antigravity = HashMap::new();
+        for i in 0..50 {
+            codex_rollout(&f, &format!("exec-{i}"), exec.clone(), "Run the audit", 100 + i);
+            claude_chat(&f, &format!("worker-{i}"), "sdk-cli", "/work/shop", "Reply with just OK", 100 + i);
+            // Subagents live in both stores, like the chats they belong to.
+            let id = format!("ag-sub-{i}");
+            if i % 2 == 0 {
+                antigravity_chat(&f, &id, "You are a review worker", 100 + i);
+            } else {
+                antigravity_cli_chat(&f, &id, "You are a review worker", 100 + i);
+            }
+            antigravity.insert(id, AntigravityMeta { is_background: true, ..Default::default() });
+        }
+        for i in 0..2 {
+            codex_rollout(&f, &format!("cx-chat-{i}"), desktop.clone(), "Codex chat", 50_000 + i);
+            claude_chat(&f, &format!("cl-chat-{i}"), "cli", "/work/shop", "Claude chat", 60_000 + i);
+        }
+        antigravity_chat(&f, "ag-chat-0", "Antigravity Desktop chat", 70_000);
+        antigravity_cli_chat(&f, "ag-chat-1", "Antigravity CLI chat", 70_001);
+        let indexes = SessionIndexes {
+            antigravity: Arc::new(antigravity),
+            ..Default::default()
+        };
+
+        // What the phone's recent list asks for.
+        let sessions = list_sessions_in(&f.root, 40, false, &indexes, f.now);
+        assert_eq!(
+            ids(&sessions),
+            ["ag-chat-0", "ag-chat-1", "cl-chat-0", "cl-chat-1", "cx-chat-0", "cx-chat-1"]
+        );
+        assert!(sessions.iter().all(|s| !s.is_background_worker));
+        for provider in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity] {
+            assert_eq!(sessions.iter().filter(|s| s.provider == provider).count(), 2, "{provider:?}");
+        }
+        let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+        assert!(get("ag-chat-1").cli_resumable && !get("ag-chat-0").cli_resumable);
+        // Even a page far smaller than the swarm reaches every provider.
+        let small = list_sessions_in(&f.root, 3, false, &indexes, f.now);
+        let mut providers: Vec<_> = small.iter().map(|s| s.provider.as_str()).collect();
+        providers.sort();
+        assert_eq!(providers, ["antigravity", "claude", "codex"]);
+
+        // The worker-inclusive listing of the same size is all workers for Codex and Claude,
+        // which is why a recent-chats view must not be built from it.
+        let crowded = list_sessions_in(&f.root, 40, true, &indexes, f.now);
+        assert!(
+            crowded
+                .iter()
+                .all(|s| s.provider == ProviderKind::Antigravity || s.is_background_worker)
         );
     }
 }
