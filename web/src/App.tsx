@@ -55,6 +55,9 @@ declare global {
     __nocapNativeGoogleBilling?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions') => void;
+    __nocapOpenThread?: (threadId: string) => void;
+    __nocapFocusThread?: (threadId: string) => void;
+    __nocapPendingThreadId?: string;
     __nocapOnGoogleBillingSynced?: (payload: {
       status?: string;
       account_id?: string;
@@ -391,6 +394,15 @@ export default function App() {
     };
     window.__nocapOpenView = (v: 'quotas' | 'sessions') => {
       setView(v);
+    };
+    window.__nocapOpenThread = (threadId: string) => {
+      if (!threadId) return;
+      setView('sessions');
+      if (window.__nocapFocusThread) {
+        window.__nocapFocusThread(threadId);
+      } else {
+        window.__nocapPendingThreadId = threadId;
+      }
     };
     window.__nocapOnGoogleBillingSynced = (payload) => {
       window.dispatchEvent(new CustomEvent('nocap-google-billing-synced', { detail: payload }));

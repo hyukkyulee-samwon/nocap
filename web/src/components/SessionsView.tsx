@@ -534,8 +534,13 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       // The thread may be newer than the index on screen.
       void refreshStream();
     };
-    window.__nocapOpenThread = open;
-    return () => { if (window.__nocapOpenThread === open) delete window.__nocapOpenThread; };
+    window.__nocapFocusThread = open;
+    if (window.__nocapPendingThreadId) {
+      const pending = window.__nocapPendingThreadId;
+      delete window.__nocapPendingThreadId;
+      open(pending);
+    }
+    return () => { if (window.__nocapFocusThread === open) delete window.__nocapFocusThread; };
   }, [refreshStream]);
 
   // Smart scroll: always jump to bottom when switching sessions; only auto-follow if already near bottom
