@@ -38,6 +38,7 @@ const PRIVATE: &str = "fixture-private-field-canary";
 fn thread(id: &str) -> HarnessThreadSummary {
     HarnessThreadSummary {
         thread_id: id.into(),
+        native_resume_id: None,
         provider: Provider::Codex,
         title: id.into(),
         cwd: None,
@@ -386,6 +387,20 @@ async fn invite_has_one_winner_across_sixteen_concurrent_redeemers() {
     }
     assert_eq!((winners, rejected), (1, 15));
     assert_eq!(auth.devices().len(), 1);
+}
+
+#[test]
+fn new_pairing_invalidates_the_previous_unredeemed_invite() {
+    let auth = RemoteAuthStore::new();
+    let first = auth.create_invite("https://fixture.invalid", 60, true, true);
+    let replacement = auth.create_invite("https://fixture.invalid", 60, false, false);
+    assert!(matches!(
+        auth.redeem_invite(&first.code, "old QR"),
+        Err(AuthError::Unauthorized)
+    ));
+    let paired = auth.redeem_invite(&replacement.code, "new QR").unwrap();
+    let device = auth.device(&paired.device_id).unwrap();
+    assert!(!device.allow_write && !device.allow_approvals);
 }
 
 #[tokio::test]
@@ -1004,6 +1019,13 @@ async fn patch_devices_edits_scopes_in_place_on_the_desktop_router() {
     assert_eq!(reply.json()["allow_write"], false);
     assert_eq!(reply.json()["allow_approvals"], true);
 
+    let reply = app
+        .request("PATCH", &path, &[], r#"{"allow_write":true}"#)
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["allow_write"], true);
+    assert_eq!(reply.json()["allow_approvals"], true);
+
     for (path, body, status) in [
         (path.as_str(), "{}", 400),
         (path.as_str(), r#"{"allow_write":"yes"}"#, 422),
@@ -1018,7 +1040,7 @@ async fn patch_devices_edits_scopes_in_place_on_the_desktop_router() {
         assert_eq!(reply.status, status, "{body}");
     }
     let unchanged = app.auth.device(&paired.device_id).unwrap();
-    assert!(!unchanged.allow_write && unchanged.allow_approvals);
+    assert!(unchanged.allow_write && unchanged.allow_approvals);
     assert_eq!(app.auth.devices().len(), 1);
 }
 

@@ -29,8 +29,9 @@ pub struct WsDevice {
     pub scope: Box<dyn Fn() -> Option<RemoteScope> + Send + Sync>,
 }
 
-fn thread_gone() -> WsServerMsg {
+fn thread_gone(id: String) -> WsServerMsg {
     WsServerMsg::Error {
+        thread_id: Some(id),
         code: "thread_not_found".into(),
         message: THREAD_GONE.into(),
     }
@@ -146,9 +147,10 @@ pub async fn handle_harness_ws(
                         }
                         subscriptions.retain(|_, task| !task.is_finished());
                         if id.len() > MAX_THREAD_ID {
-                            replies.push(thread_gone());
+                            replies.push(thread_gone(id));
                         } else if subscriptions.len() >= MAX_SUBSCRIPTIONS {
                             replies.push(WsServerMsg::Error {
+                                thread_id: None,
                                 code: "subscription_limit".into(),
                                 message: "Too many thread subscriptions on this connection".into(),
                             });
@@ -191,6 +193,7 @@ pub async fn handle_harness_ws(
                     }),
                 },
                 Err(_) => replies.push(WsServerMsg::Error {
+                    thread_id: None,
                     code: "invalid_message".into(),
                     message: "Invalid client message".into(),
                 }),
@@ -266,7 +269,7 @@ pub async fn handle_harness_ws(
 async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: SubscribeTarget) {
     let id = target.thread_id;
     let Some(mut live) = m.subscribe_thread(&id) else {
-        let _ = tx.send(thread_gone()).await;
+        let _ = tx.send(thread_gone(id)).await;
         return;
     };
     let mut cursor = target.after_seq;
@@ -331,10 +334,11 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: Subscr
     }
     // The thread was unshared or closed under the subscription. Without this the client
     // keeps a dead subscription and shows a thread that will never update again.
-    let _ = tx.send(thread_gone()).await;
+    let _ = tx.send(thread_gone(id)).await;
 }
 fn invalid_command() -> WsServerMsg {
     WsServerMsg::Error {
+        thread_id: None,
         code: "invalid_command".into(),
         message: "Expected a mutation".into(),
     }

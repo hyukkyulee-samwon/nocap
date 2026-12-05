@@ -1035,20 +1035,20 @@ async fn websocket_cursor_permissions_and_revocation() {
         },
     );
     // The live subscription is told that its thread went away, in words a person can read.
-    let gone = json!({"op":"error","code":"thread_not_found","message":"Thread not found or no longer shared"});
-    assert_eq!(recv(&mut ws).await, gone);
+    let gone = |id: &str| json!({"op":"error","thread_id":id,"code":"thread_not_found","message":"Thread not found or no longer shared"});
+    assert_eq!(recv(&mut ws).await, gone(&id));
     send(
         &mut ws,
         json!({"op":"subscribe","targets":[{"thread_id":id,"after_seq":0}]}),
     )
     .await;
-    assert_eq!(recv(&mut ws).await, gone);
+    assert_eq!(recv(&mut ws).await, gone(&id));
     send(
         &mut ws,
         json!({"op":"subscribe","targets":[{"thread_id":"x".repeat(129),"after_seq":0}]}),
     )
     .await;
-    assert_eq!(recv(&mut ws).await, gone);
+    assert_eq!(recv(&mut ws).await, gone(&"x".repeat(129)));
     revoke.send("another".into()).unwrap();
     send(&mut ws, json!({"op":"ping","ts":42})).await;
     assert_eq!(recv(&mut ws).await, json!({"op":"pong","ts":42}));
@@ -1122,6 +1122,9 @@ fn claude_fixture() -> String {
 }
 const AGY_LOOSE: &str = r#"
 import time
+if sys.argv[1:] == ['models']:
+    print('fixture-v2    Fixture V2')
+    sys.exit(0)
 with (root/'agy.argv').open('a') as launches:
     launches.write(json.dumps(sys.argv[1:]) + '\n')
 if (root/'agy.fail').exists():
@@ -1139,7 +1142,7 @@ for r in frames():
         sys.stderr.write('fatal: quota exhausted\n')
         sys.stderr.flush()
         os._exit(2)
-    emit(dict(event='result',result=dict(status='success',response='ok')))
+    emit(dict(event='result',result=dict(status='canceled' if text == 'cancel' else 'success',response='ok')))
 "#;
 async fn exited(pid: &str) {
     timeout(Duration::from_secs(3), async {
@@ -1191,7 +1194,14 @@ fn codex(policy: Option<&str>, sandbox: Option<&str>) -> ProviderSettings {
 #[tokio::test]
 async fn write_scope_alone_cannot_arrange_unattended_execution() {
     let f = Fixture::new();
-    f.install("claude", &claude_fixture());
+    // Each fresh CLI in this test creates a distinct native conversation.
+    f.install(
+        "claude",
+        &claude_fixture().replace(
+            "session_id='session-authoritative'",
+            "session_id=str(os.getpid())",
+        ),
+    );
     f.install("codex", CODEX);
     let m = f.manager();
     let writer = m.with_remote_scope(true, false);
@@ -1608,6 +1618,137 @@ async fn idle_cli_processes_are_reaped_and_threads_can_be_closed() {
         m.send_turn(&id, "hold", None, "closed").await.unwrap_err(),
         "thread_not_found"
     );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_resumes_share_one_writer_per_provider() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    f.install("claude", &claude_fixture());
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    for (provider, native) in [
+        (Provider::Codex, "thread-x"),
+        (Provider::Claude, "session-authoritative"),
+        (Provider::Antigravity, "agy-authoritative"),
+    ] {
+        let open = async |command: String| {
+            m.create_thread(provider, f.cwd(), Some(native.into()), None, None, &command)
+                .await
+        };
+        let first = format!("{provider:?}-first");
+        let second = format!("{provider:?}-second");
+        let (a, b) = tokio::join!(open(first), open(second));
+        let (Ok(thread), Err(error)) = (if a.is_ok() { (a, b) } else { (b, a) }) else {
+            panic!("expected one writer for {provider:?}");
+        };
+        assert_eq!(thread.native_resume_id.as_deref(), Some(native));
+        assert_eq!(error, "thread_already_open");
+        m.close_thread(&thread.thread_id).await.unwrap();
+        let reopened = open(format!("{provider:?}-reopen")).await.unwrap();
+        assert_eq!(reopened.native_resume_id.as_deref(), Some(native));
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_settings_relaunch_in_place_and_enforce_remote_approvals() {
+    let f = Fixture::new();
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    let cap = &m.probe_capabilities().await[2];
+    assert!(cap.supports_live_settings);
+    assert_eq!(cap.models[0].display_name, "Fixture V2");
+    assert_eq!(
+        cap.permission_modes,
+        ["default", "plan", "accept-edits", "auto"]
+    );
+    let settings = |effort: &str, mode: &str| {
+        ProviderSettings::Antigravity(AntigravitySettings {
+            model: Some("fixture-v2".into()),
+            effort: Some(effort.into()),
+            mode: Some(mode.into()),
+        })
+    };
+    let remote = m.with_remote_scope(true, false);
+    for mode in ["auto", "accept-edits"] {
+        let err = remote
+            .create_thread(
+                Provider::Antigravity,
+                f.cwd(),
+                None,
+                Some(settings("low", mode)),
+                None,
+                mode,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "approval_scope_required");
+    }
+    let thread = m
+        .create_thread(
+            Provider::Antigravity,
+            f.cwd(),
+            None,
+            Some(settings("medium", "default")),
+            None,
+            "new",
+        )
+        .await
+        .unwrap();
+    let id = &thread.thread_id;
+    assert_eq!(
+        thread.native_resume_id.as_deref(),
+        Some("agy-authoritative")
+    );
+    let duplicate = m
+        .create_thread(
+            Provider::Antigravity,
+            f.cwd(),
+            thread.native_resume_id.clone(),
+            None,
+            None,
+            "duplicate",
+        )
+        .await;
+    assert_eq!(duplicate.unwrap_err(), "thread_already_open");
+    for invalid in [settings("ultra", ""), settings("high", "bypass")] {
+        assert_eq!(
+            m.update_settings(id, invalid).await.unwrap_err(),
+            "invalid_settings"
+        );
+    }
+    remote
+        .update_settings(id, settings("xhigh", "plan"))
+        .await
+        .unwrap();
+    for mode in ["auto", "accept-edits", "default", ""] {
+        let err = remote
+            .update_settings(id, settings("xhigh", mode))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "approval_scope_required");
+    }
+    let turn = remote.send_turn(id, "cancel", None, "send").await.unwrap();
+    until(&m, id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(completion(&m, id, &turn.turn_id).0, "interrupted");
+    let launches: Vec<Vec<String>> = fs::read_to_string(f.0.join("agy.argv"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(launches.len(), 2);
+    assert!(!launches[0].iter().any(|arg| arg.starts_with("--mode=")));
+    assert!(launches[0].iter().any(|arg| arg == "--effort=medium"));
+    for arg in [
+        "--model=fixture-v2",
+        "--conversation=agy-authoritative",
+        "--effort=xhigh",
+        "--mode=plan",
+    ] {
+        assert!(launches[1].iter().any(|a| a == arg));
+    }
     m.shutdown().await;
 }
 
