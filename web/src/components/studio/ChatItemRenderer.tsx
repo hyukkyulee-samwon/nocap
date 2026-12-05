@@ -582,7 +582,7 @@ const isBreak = (item: ChatItem) => isPrompt(item) || isCompactBoundary(item);
 // Harnesses publish bookkeeping (session init, per-turn result, unknown item types) as
 // artifacts with no body. They stay in the snapshot for their metadata but are never drawn.
 const isHiddenArtifact = (item: ChatItem) =>
-  (item.kind === 'artifact' && !isCompactBoundary(item) && (item.role === 'system' || !item.text?.trim()))
+  (item.kind === 'artifact' && !isCompactBoundary(item) && !item.text?.trim())
   // Blocks that would draw nothing must not leave a header or a gap behind.
   || (item.kind === 'reasoning' && !item.text?.trim())
   || (item.kind === 'plan' && !item.plan_steps?.length && !item.text?.trim());

@@ -34,18 +34,14 @@ const builtins: Record<ProviderKind, Record<string, Builtin>> = {
     review: { text: ['Review the current changes', '현재 변경 사항 리뷰'], hint: '[instructions]' },
     compact: { text: shared.compact },
     fork: { text: ['Fork this conversation into a new thread', '현재 대화를 새 스레드로 분기'] },
-    plan: { text: shared.plan, hint: '[prompt]' },
     diff: { text: shared.diff },
     new: { text: ['Start a new conversation here', '이 폴더에서 새 대화 시작'] },
     clear: { text: shared.clear },
     copy: { text: shared.copy },
     export: { text: shared.export },
-    model: { text: ['Choose the model and reasoning effort', '모델과 추론 강도 선택'] },
-    permissions: { text: ['Choose what Codex may do without asking', 'Codex가 묻지 않고 할 수 있는 작업 설정'] },
     status: { text: ['Show model, effort, speed tier and token usage', '모델·추론 강도·속도 등급·토큰 사용량 보기'] },
     mcp: { text: ['List configured MCP tools', '설정된 MCP 도구 보기'] },
     skills: { text: shared.skills },
-    init: { text: ['Write an AGENTS.md for this repo', '이 저장소의 AGENTS.md 작성'] },
     worktree: { text: ['Start a new chat in an isolated Git worktree', '격리된 Git Worktree에서 새 대화 시작'] },
   },
   claude: {
@@ -147,6 +143,9 @@ function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | unde
     const text = trigger + bare;
     if (!bare || (trigger === '$' && provider !== 'codex') || (privacy && group !== 'builtin')) return;
     if (group === 'builtin' && foreign[provider].includes(bare)) return;
+    // Hide TUI-only local built-ins that this GUI does not implement, so selecting one
+    // never sends literal `/stop` or `/ps` text as a billed prompt turn.
+    if (group === 'builtin' && trigger === '/' && info?.execution === 'local' && !known[bare]) return;
     const local = group === 'builtin' && trigger === '/' ? known[bare] : undefined;
     // The daemon's wording wins. Korean comes from the table, the only translation there is.
     const description = (ko && local?.text[1]) || info?.description || local?.text[0] || '';

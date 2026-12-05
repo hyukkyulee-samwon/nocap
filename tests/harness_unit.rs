@@ -3012,19 +3012,15 @@ async fn codex_runs_compact_review_fork_and_info_commands_natively() {
     assert_eq!(child.native_resume_id.as_deref(), Some("fork-1"));
     assert_eq!(
         (child.provider, &child.cwd, &child.settings, child.remote_shared),
-        (Provider::Codex, &parent.cwd, &parent.settings, true)
+        (Provider::Codex, &parent.cwd, &parent.settings, false)
     );
     assert_eq!(child.model.as_deref(), Some("m-fork"));
     assert_ne!(child.epoch, parent.epoch);
     assert_eq!((child.status, &child.active_turn_id), (ThreadRunStatus::Idle, &None));
-    // The copy shows the history it starts from. What was running there is not running here.
+    // An ephemeral side fork starts with an empty visible drawer so only side Q&A appears;
+    // Codex keeps the parent conversation context server-side.
     let copy = m.get_snapshot("fork-1").unwrap();
-    let shown: Vec<_> = copy
-        .items
-        .iter()
-        .map(|i| (i.id.as_str(), i.text.as_str(), i.status.as_deref()))
-        .collect();
-    assert_eq!(shown, [("u1", "earlier", None), ("a1", "partial", Some("interrupted"))]);
+    assert!(copy.items.is_empty());
     assert!(copy.thread.active_turn_id.is_none());
     let ReplayResult::Events(events) = m.replay_since("fork-1", None, 0) else {
         panic!()
@@ -3033,12 +3029,19 @@ async fn codex_runs_compact_review_fork_and_info_commands_natively() {
         if thread.thread_id == "fork-1"));
     assert!(m.list_threads().iter().any(|t| t.thread_id == "fork-1"));
 
-    // A lasting fork of a thread kept off paired devices stays off them too.
+    // A lasting fork copies the parent history (with running items interrupted) and inherits remote_shared.
     m.set_remote_shared(&id, false).unwrap();
     let fork = run("fork", None).await.unwrap();
     assert_eq!(fork.kind, "forked");
     let forked = fork.thread.unwrap();
     assert!(!forked.remote_shared);
+    let forked_snap = m.get_snapshot(&forked.thread_id).unwrap();
+    let shown: Vec<_> = forked_snap
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.text.as_str(), i.status.as_deref()))
+        .collect();
+    assert_eq!(shown, [("u1", "earlier", None), ("a1", "partial", Some("interrupted"))]);
     assert!(m.with_remote_scope(true, true).get_snapshot(&forked.thread_id).is_none());
     m.set_remote_shared(&id, true).unwrap();
     assert_eq!(

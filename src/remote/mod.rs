@@ -321,6 +321,9 @@ where
                         if failures <= 7 {
                             tracing::warn!("remote gateway restore attempt {failures} failed: {err}");
                         }
+                        if !RemoteConfig::load(&config_path).is_some_and(|saved| saved.enabled) {
+                            gateway.stop().await;
+                        }
                     }
                 }
             }
@@ -566,6 +569,7 @@ async fn wait_for_tunnel_ready(
     // so an early OS DNS lookup poisons macOS mDNSResponder / router negative caches!
     let mut resolved_ips: Vec<Ipv4Addr> = Vec::new();
     let mut ip_cursor: usize = 0;
+    let mut empty_doh_rounds: u32 = 0;
     loop {
         if is_trycloudflare {
             if let Some(ref h) = host {
@@ -573,6 +577,9 @@ async fn wait_for_tunnel_ready(
                     let fresh = resolve_doh_ipv4s(&base_client, h).await;
                     if !fresh.is_empty() {
                         resolved_ips = fresh;
+                        empty_doh_rounds = 0;
+                    } else {
+                        empty_doh_rounds = empty_doh_rounds.saturating_add(1);
                     }
                     ip_cursor = 0;
                 }
@@ -591,6 +598,12 @@ async fn wait_for_tunnel_ready(
                         tokio::time::sleep(CLOUDFLARE_PROPAGATION_CUSHION).await;
                         return true;
                     }
+                } else if empty_doh_rounds >= 6
+                    && let Ok(resp) = base_client.get(&probe_url).send().await
+                    && is_tunnel_origin_ready(resp.status())
+                {
+                    // Last-resort OS-DNS fallback when corporate/ISP firewalls block DoH.
+                    return true;
                 }
             }
         } else if let Ok(resp) = base_client.get(&probe_url).send().await
@@ -1107,17 +1120,21 @@ impl RemoteGateway {
     }
 
     /// Re-probe a running Cloudflare quick tunnel if its public URL is not yet marked ready.
-    /// Used by pairing creation so a tunnel that finished propagating after startup recovers
-    /// immediately instead of falling back to a loopback address.
+    /// Drops the `running` lock before network I/O so `stop()` cancels the probe immediately.
     pub async fn ensure_tunnel_ready(&self) -> Result<RemoteStatus, String> {
-        let running = self.running.lock().await;
-        let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
-            return Err("remote listener is disabled".into());
+        let probe = {
+            let running = self.running.lock().await;
+            let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
+                return Err("remote listener is disabled".into());
+            };
+            active
+                .cloudflare_url
+                .clone()
+                .filter(|_| self.status.lock().unwrap().tunnel_url.is_none())
+                .map(|url| (url, active.shutdown.subscribe()))
         };
-        if let Some(url) = &active.cloudflare_url
-            && self.status.lock().unwrap().tunnel_url.is_none()
-        {
-            self.probe_cloudflare_bounded(url, CLOUDFLARE_REPROBE_MAX_WAIT)
+        if let Some((url, stopped)) = probe {
+            self.probe_cloudflare_cancellable(&url, CLOUDFLARE_REPROBE_MAX_WAIT, stopped)
                 .await?;
         }
         Ok(self.status())
@@ -1155,12 +1172,19 @@ impl RemoteGateway {
     }
 
     async fn check_running_tunnel(&self) -> Result<Option<RemoteStatus>, String> {
-        let running = self.running.lock().await;
-        let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
-            return Ok(None);
+        let probe = {
+            let running = self.running.lock().await;
+            let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
+                return Ok(None);
+            };
+            active
+                .cloudflare_url
+                .clone()
+                .map(|url| (url, active.shutdown.subscribe()))
         };
-        if let Some(url) = &active.cloudflare_url {
-            self.probe_cloudflare(url).await?;
+        if let Some((url, stopped)) = probe {
+            self.probe_cloudflare_cancellable(&url, CLOUDFLARE_READY_MAX_WAIT, stopped)
+                .await?;
         }
         Ok(Some(self.status()))
     }
@@ -1291,21 +1315,29 @@ impl RemoteGateway {
             self.auth.clone(),
             self.signals.clone(),
         );
+        let probe_shutdown = active.shutdown.subscribe();
         active.cloudflare_url = cloudflare_probe_url.clone();
         *running = Some(active);
+        // Release the running lock before network probing so `stop()` can cancel immediately.
+        drop(running);
         if let Some(url) = cloudflare_probe_url {
-            let _ = self.probe_cloudflare(&url).await;
+            let _ = self
+                .probe_cloudflare_cancellable(&url, CLOUDFLARE_READY_MAX_WAIT, probe_shutdown)
+                .await;
         }
         Ok(self.status())
     }
 
-    async fn probe_cloudflare(&self, url: &str) -> Result<(), String> {
-        self.probe_cloudflare_bounded(url, CLOUDFLARE_READY_MAX_WAIT)
-            .await
-    }
-
-    async fn probe_cloudflare_bounded(&self, url: &str, max_wait: Duration) -> Result<(), String> {
-        let ready = wait_for_tunnel_ready(url, max_wait, CLOUDFLARE_READY_POLL_INTERVAL).await;
+    async fn probe_cloudflare_cancellable(
+        &self,
+        url: &str,
+        max_wait: Duration,
+        mut stopped: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let ready = tokio::select! {
+            _ = stopped.wait_for(|v| *v) => return Err("remote listener is disabled".into()),
+            ready = wait_for_tunnel_ready(url, max_wait, CLOUDFLARE_READY_POLL_INTERVAL) => ready,
+        };
         self.record_cloudflare_readiness(url, ready)
     }
 
@@ -1842,6 +1874,65 @@ mod tunnel_tests {
                 status.tunnel_url = None;
             }
             assert!(!gateway.needs_attention());
+        }
+
+        #[tokio::test]
+        async fn stop_cancels_in_flight_cloudflare_reprobe_immediately() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let gateway = Arc::new(RemoteGateway::default());
+            assert_eq!(
+                gateway.ensure_tunnel_ready().await.unwrap_err(),
+                "remote listener is disabled"
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 530 Origin DNS Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+            let (shutdown, mut stopped) = watch::channel(false);
+            let dummy = async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+                Ok(())
+            };
+            let mut active = Running::spawn(
+                dummy,
+                shutdown,
+                ManagedTunnel::None,
+                gateway.status.clone(),
+                gateway.auth.clone(),
+                gateway.signals.clone(),
+            );
+            active.cloudflare_url = Some(format!("http://{addr}"));
+            *gateway.running.lock().await = Some(active);
+            {
+                let mut status = gateway.status.lock().unwrap();
+                status.enabled = true;
+                status.tunnel_mode = Some("cloudflare".into());
+                status.tunnel_url = None;
+            }
+            let gw = gateway.clone();
+            let probe = tokio::spawn(async move { gw.ensure_tunnel_ready().await });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let started = std::time::Instant::now();
+            timeout(Duration::from_secs(2), gateway.stop())
+                .await
+                .expect("stop blocked behind in-flight probe");
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                timeout(Duration::from_secs(2), probe)
+                    .await
+                    .expect("probe did not cancel on stop")
+                    .unwrap()
+                    .unwrap_err(),
+                "remote listener is disabled"
+            );
+            server.abort();
         }
     }
 }
