@@ -769,7 +769,7 @@ fn project_basename(cwd: Option<&str>) -> Option<String> {
 /// Composes decomposed Hangul jamo into precomposed syllables (the Hangul part of Unicode NFC).
 /// macOS hands out the same Korean folder name in either form depending on the API a tool used,
 /// so without this one folder yields two project labels that look identical but compare unequal.
-fn compose_hangul(s: &str) -> String {
+pub(crate) fn compose_hangul(s: &str) -> String {
     const S_BASE: u32 = 0xAC00;
     const L_BASE: u32 = 0x1100;
     const V_BASE: u32 = 0x1161;

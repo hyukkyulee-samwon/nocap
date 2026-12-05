@@ -303,7 +303,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (home || session.value.previewSource != null || next.selectedThreadId != id) displayThread(id)
         val link = ThreadLink(id, saved[KEY_LINK_APPROVAL])
         val snapshot = link.readySnapshot(next) ?: return true
-        if (snapshot.pendingApprovals.isNotEmpty()) setReview(link)
+        if (snapshot.pendingApprovals.isNotEmpty()) updateReview(link)
         clearThreadLink()
         return true
     }
@@ -313,7 +313,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         saved.remove<String>(KEY_LINK_APPROVAL)
     }
 
-    private fun setReview(link: ThreadLink?) {
+    private fun updateReview(link: ThreadLink?) {
         review = link
         saved[KEY_REVIEW] = link?.threadId
         saved[KEY_REVIEW_APPROVAL] = link?.approvalId
@@ -321,7 +321,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     internal fun reviewThread(id: String) {
         selectThread(id)
-        setReview(ThreadLink(id))
+        updateReview(ThreadLink(id))
     }
 
     internal fun leaveCreate() { createNavigation.commandId = null }
@@ -737,7 +737,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     internal fun closeApproval() {
-        setReview(null)
+        updateReview(null)
         if (activeOwner == "approval") return
         submittedApproval = null
         commands["approval"]?.takeUnless { it.uncertain }?.let { consumeCommand("approval", it.id) }

@@ -206,27 +206,11 @@ fn balanced_recent_sessions(
     }).cloned().collect()
 }
 
-/// Normalize a batch with the system Perl's core Unicode tables. NUL separates paths
-/// and prevents composition across boundaries. The original spellings stay in the response.
+/// Normalize workspace paths to Unicode NFC in-process so macOS NFD/NFC spellings
+/// collapse to the same deduplication key while preserving each original spelling for launch.
 fn workspace_keys(paths: &[&str]) -> Vec<String> {
-    use std::{io::Write, process::{Command, Stdio}};
-    let normalized = || -> Option<Vec<String>> {
-        if paths.iter().all(|path| path.is_ascii()) {
-            return None;
-        }
-        let mut child = Command::new("/usr/bin/perl")
-            .args(["-T", "-CSDA", "-MUnicode::Normalize=NFC", "-0777", "-pe", "$_ = NFC($_)"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().ok()?;
-        let written = child.stdin.take()?.write_all(paths.join("\0").as_bytes());
-        let output = child.wait_with_output().ok()?;
-        written.ok()?;
-        if !output.status.success() { return None; }
-        let text = String::from_utf8(output.stdout).ok()?;
-        let keys: Vec<_> = text.split('\0').map(str::to_owned).collect();
-        (keys.len() == paths.len()).then_some(keys)
-    };
-    normalized().unwrap_or_else(|| paths.iter().map(|path| (*path).to_owned()).collect())
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+    paths.iter().map(|path| nfc.normalize(path).into_owned()).collect()
 }
 
 /// The distinct workspace folders of the sessions a device may see, in their order
