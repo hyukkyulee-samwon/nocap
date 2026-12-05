@@ -2039,13 +2039,18 @@ async fn get_google_callback(
 #[derive(Deserialize, Default)]
 struct SessionsQuery {
     limit: Option<usize>,
+    /// Also list headless workers, subagents and archived chats (hidden by default).
+    include_agents: Option<bool>,
 }
 
 async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(40).clamp(1, 100);
-    let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions(limit))
-        .await
-        .unwrap_or_default();
+    let limit = q.limit.unwrap_or(120).clamp(1, 200);
+    let include_agents = q.include_agents.unwrap_or(false);
+    let list = tokio::task::spawn_blocking(move || {
+        sessions::list_unified_sessions_with_options(limit, include_agents)
+    })
+    .await
+    .unwrap_or_default();
     Json(list)
 }
 
@@ -3968,9 +3973,11 @@ async fn handle_telegram_command(
             }
         }
         "/sessions" => {
-            let list = tokio::task::spawn_blocking(|| sessions::list_unified_sessions(10))
-                .await
-                .unwrap_or_default();
+            let list = tokio::task::spawn_blocking(|| {
+                sessions::list_unified_sessions_with_options(20, false)
+            })
+            .await
+            .unwrap_or_default();
             let active: Vec<_> = list.iter().filter(|s| s.status == "active").collect();
             let recent: Vec<_> = list.iter().filter(|s| s.status == "recent").take(5).collect();
             let mut out = String::from("💻 <b>AI 코딩 세션 현황</b>\n");
