@@ -3,9 +3,13 @@ mod jni_bridge;
 pub mod reconnect;
 pub mod state;
 
-pub use client::{MobileCoreEngine, NormalizedEndpoints, pair_device, validate_endpoint_url};
+pub use client::{
+    MobileCoreEngine, NormalizedEndpoints, fetch_session_transcript, pair_device,
+    validate_endpoint_url,
+};
 pub use state::{
-    ConnectionStatus, MobileStateStore, MobileUiState, RemoteBootstrap, RemoteRecentSession,
+    ConnectionStatus, MobileStateStore, MobileUiState, RecentWorkspace, RemoteBootstrap,
+    RemoteRecentSession,
 };
 
 pub fn mobile_core_version() -> &'static str {
@@ -101,7 +105,13 @@ mod tests {
         assert!(one.next_delay_ms() <= 1000);
         assert_eq!(one.attempt(), 1);
         assert!(should_retry(ServerClose) && should_retry(TransientNetwork));
-        for reason in [AuthRevoked, ManualDisconnect, TlsError, UpdateRequired] {
+        for reason in [
+            AuthRevoked,
+            ManualDisconnect,
+            TlsError,
+            UpdateRequired,
+            EndpointGone,
+        ] {
             assert!(!should_retry(reason));
         }
     }
