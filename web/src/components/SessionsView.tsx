@@ -52,7 +52,14 @@ const headerAction = ' transition-colors hover:bg-[var(--surface-hover)] hover:t
 const paneTool = 'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent aria-pressed:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-pressed:text-[var(--ink)]';
 const metaChip = 'min-w-0 shrink items-center gap-1 rounded-[5px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
 
+export type SessionsNavigation = { kind: 'new' | 'pairing' } | { kind: 'thread'; threadId: string };
+
 interface Props {
+  navigation: SessionsNavigation | null;
+  onNavigated: (request: SessionsNavigation) => void;
+  privacyRef: React.RefObject<boolean>;
+  onActivateClaude: (account: PublicAccount) => void;
+  onActivateAntigravity: (account: PublicAccount) => void;
   lang: Lang;
   privacy: boolean;
   accounts: PublicAccount[];
@@ -104,14 +111,7 @@ const fold = (text: string) => text.normalize('NFC').toLowerCase();
 type PaneId = 'a' | 'b';
 
 /** Find-in-conversation belongs to one pane at a time. */
-interface FindState { open: boolean; nonce: number; pane: PaneId; }
-
-declare global {
-  interface Window {
-    /** Lets the native shell jump to a live thread, e.g. from an approval or completion notification. */
-    __nocapOpenThread?: (threadId: string) => void;
-  }
-}
+interface FindState { open: boolean; nonce: number; pane: PaneId; key: string | null; }
 
 // Which archived conversation each live thread continues. Kept across launches,
 // so a thread lost to a daemon restart falls back to its own archive.
@@ -141,6 +141,9 @@ function rememberThreadArchive(threadId: string, archiveKey: string) {
 const harnessErrors: Record<string, [string, string]> = {
   antigravity_desktop_only: ['This chat lives in the Antigravity app. Continue it in a CLI chat, or open the app.', 'Antigravity 앱 전용 대화입니다. CLI에서 이어가거나 앱에서 열어 주세요.'],
   cwd_not_found: ['That workspace folder does not exist. Check the path.', '프로젝트 폴더를 찾을 수 없습니다. 경로를 확인해 주세요.'],
+  not_a_git_repo: ['Choose a Git repository to run in a worktree.', 'Worktree에서 실행하려면 Git 저장소를 선택해 주세요.'],
+  git_repo_has_no_commits: ['Create the first commit before starting a worktree.', 'Worktree를 만들려면 먼저 첫 커밋을 만들어 주세요.'],
+  worktree_create_failed: ['Could not create the worktree. Check the repository and folder permissions.', 'Worktree를 만들 수 없습니다. 저장소와 폴더 권한을 확인해 주세요.'],
   remote_cwd_not_allowed: ['That folder is not an allowed workspace.', '허용되지 않은 작업 폴더입니다.'],
   session_unavailable: ['This conversation can no longer be loaded. Refresh and try again.', '이 대화를 불러올 수 없습니다. 새로고침 후 다시 시도해 주세요.'],
   approval_scope_required: ['This device is not allowed to answer approvals.', '이 기기에는 승인 권한이 없습니다.'],
@@ -189,20 +192,32 @@ const baseName = (path?: string | null) => path?.split('/').filter(Boolean).pop(
 const holds = (row: ChatRow, key: string | null, liveId: string | null) =>
   row.key === key || (!!liveId && row.thread?.thread_id === liveId);
 
+function migrateDraft(drafts: Record<string, string>, archiveKey: string, liveKey: string, sent?: string) {
+  const held = drafts[archiveKey];
+  if (!held || archiveKey === liveKey) return drafts;
+  const next = { ...drafts };
+  delete next[archiveKey];
+  if (held !== sent) next[liveKey] = next[liveKey]?.trim() ? next[liveKey] + '\n\n' + held : held;
+  return next;
+}
+
 // ── Git status, asked for only when a pane or the dialog shows a folder ─────
 
 const GIT_TTL_MS = 10_000;
 const gitCache = new Map<string, { at: number; value: GitStatusInfo | null }>();
 const gitPending = new Map<string, Promise<GitStatusInfo | null>>();
 
-function fetchGitStatus(cwd: string) {
+function fetchGitStatus(cwd: string, force: boolean) {
   const cached = gitCache.get(cwd);
-  if (cached && Date.now() - cached.at < GIT_TTL_MS) return Promise.resolve(cached.value);
+  if (!force && cached && Date.now() - cached.at < GIT_TTL_MS) return Promise.resolve(cached.value);
   let pending = gitPending.get(cwd);
-  if (!pending) {
+  if (!pending || force) {
     // A daemon without the endpoint, or a folder that is gone: simply no badge.
     pending = api.getGitStatus(cwd).catch(() => null).then(value => {
+      if (gitPending.get(cwd) !== pending) return value;
+      gitCache.delete(cwd);
       gitCache.set(cwd, { at: Date.now(), value });
+      if (gitCache.size > 64) gitCache.delete(gitCache.keys().next().value!);
       gitPending.delete(cwd);
       return value;
     });
@@ -214,13 +229,16 @@ function fetchGitStatus(cwd: string) {
 /** The folder's branch and worktree state. `refreshKey` asks again, e.g. when a turn ends. */
 function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown) {
   const [loaded, setLoaded] = useState<{ cwd: string; git: GitStatusInfo | null } | null>(null);
+  const previous = useRef({ cwd, refreshKey });
   useEffect(() => {
+    const force = previous.current.cwd === cwd && previous.current.refreshKey !== refreshKey;
+    previous.current = { cwd, refreshKey };
     if (!cwd) return;
     let current = true;
-    void fetchGitStatus(cwd).then(git => { if (current) setLoaded({ cwd, git }); });
+    void fetchGitStatus(cwd, force).then(git => { if (current) setLoaded({ cwd, git }); });
     return () => { current = false; };
   }, [cwd, refreshKey]);
-  return cwd && loaded?.cwd === cwd ? loaded.git : null;
+  return cwd && loaded?.cwd === cwd ? loaded.git : undefined;
 }
 
 /** `⎇ main ±3` for a repository, `🌿 feature-x` for an isolated worktree. */
@@ -229,7 +247,7 @@ function GitBadge({ cwd, refreshKey, privacy, ko }: { cwd?: string | null; refre
   const worktree = detectWorktree(cwd);
   if (!git?.is_git_repo && !worktree) return null;
   const isolated = !!worktree || !!git?.is_worktree;
-  const branch = git?.branch || worktree?.slug || (ko ? '분리된 HEAD' : 'detached');
+  const branch = git?.is_git_repo ? git.branch || (ko ? '분리된 HEAD' : 'detached HEAD') : worktree?.slug;
   const dirty = git?.dirty_files ?? 0;
   const hint = (isolated ? (ko ? '격리된 Git Worktree' : 'Isolated Git worktree') : (ko ? 'Git 브랜치' : 'Git branch'))
     + (privacy ? '' : ' · ' + branch) + (dirty ? (ko ? ` · 미커밋 ${dirty}개` : ` · ${dirty} uncommitted`) : '');
@@ -253,9 +271,9 @@ function turnDiff(snapshot?: StudioSnapshot | null) {
 }
 
 /** Opens the provider's own app on a conversation and says what happened. Resolves to whether the prompt was copied. */
-async function openNativeWithToast({ provider, prompt, appOverride, session, ko, hidden, onToast }: {
+async function openNativeWithToast({ provider, prompt, appOverride, session, ko, privacyRef, onToast }: {
   provider: ProviderKind; prompt?: string; appOverride?: string; session?: SessionSummary | null;
-  ko: boolean; hidden: boolean; onToast: (message: string) => void;
+  ko: boolean; privacyRef: React.RefObject<boolean>; onToast: (message: string) => void;
 }) {
   const res = await api.openNativeApp({
     provider,
@@ -266,13 +284,14 @@ async function openNativeWithToast({ provider, prompt, appOverride, session, ko,
     auto_paste: false,
     auto_send: false,
   });
+  const hidden = privacyRef.current;
   if (!res.deep_linked && res.paste_hint) {
     if (!hidden) onToast(res.paste_hint);
     else if (res.copied_prompt) onToast(ko ? '앱에서 대화를 선택하고 복사한 프롬프트를 붙여넣으세요.' : 'Select the conversation in the app and paste the copied prompt.');
     else onToast(ko ? '앱을 열었습니다. 앱에서 대화를 선택하세요.' : 'App opened. Select the conversation in the app.');
     return !!res.copied_prompt;
   }
-  const appName = provider === 'claude' && hidden ? 'Claude' : res.app_opened;
+  const appName = hidden ? providerStyle[provider].short : res.app_opened;
   onToast(
     provider === 'antigravity' && res.copied_prompt
       ? (ko ? '프롬프트를 복사했습니다. 앱에서 대화를 선택하고 붙여넣으세요.' : 'Prompt copied. Select the conversation in Antigravity and paste.')
@@ -384,32 +403,32 @@ interface Workspace {
   archivedSettingsByKey: Record<string, ProviderSettings>;
   setArchivedSettingsByKey: React.Dispatch<React.SetStateAction<Record<string, ProviderSettings>>>;
   setDraftsByKey: React.Dispatch<React.SetStateAction<Record<string, string>>>;
-  setPriorMessages: React.Dispatch<React.SetStateAction<Record<string, SessionMessage[]>>>;
+  rememberPrior: (threadId: string, messages: SessionMessage[]) => void;
+  privacyRef: React.RefObject<boolean>;
+  command: ReturnType<typeof useCommandId>;
   reloadSessions: () => void;
 }
 
-export default function SessionsView({ lang, privacy, accounts, recommendations, onActivateCodex, onOpenPairing, onToast }: Props) {
+export default function SessionsView({ lang, privacy, privacyRef, accounts, recommendations, onActivateCodex,
+  onActivateClaude, onActivateAntigravity, onOpenPairing, onToast, navigation, onNavigated }: Props) {
   const ko = lang === 'ko';
-  const privacyRef = useRef(privacy);
-  useLayoutEffect(() => { privacyRef.current = privacy; }, [privacy]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(
-    () => localStorage.getItem('nocap-sessions-sidebar') !== '0',
-  );
+  const [sidebarOpen, setSidebarOpen] = useStoredFlag('nocap-sessions-sidebar', true);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const resize = useSidebarResize(rootRef);
   const [showAgents, setShowAgents] = useStoredFlag('nocap-sessions-show-agents', false);
   const [wide, setWide] = useStoredFlag('nocap-sessions-wide', false);
   const toggleWide = useCallback(() => setWide(v => !v), [setWide]);
   const [query, setQuery] = useState('');
+  useLayoutEffect(() => { if (privacy) setQuery(''); }, [privacy]);
 
   // The workspace: pane A always, pane B beside it while the split is open.
-  const [primaryKey, setPrimaryKey] = useState<string | null>(
-    () => localStorage.getItem('nocap-sessions-selected') || null,
-  );
-  const [secondaryKey, setSecondaryKey] = useStoredState<string | null>('nocap-sessions-split-key', raw => raw || null, key => key ?? '');
+  const restoreKey = (raw: string | null) => raw && raw !== 'live:' ? raw : null;
+  const [primaryKey, setPrimaryKey] = useStoredState('nocap-sessions-selected', restoreKey, key => key ?? '');
+  const [secondaryKey, setSecondaryKey] = useStoredState('nocap-sessions-split-key', restoreKey, key => key ?? '');
+  const restored = useRef({ a: primaryKey, b: secondaryKey });
   const [splitOpen, setSplitOpen] = useStoredFlag('nocap-sessions-split-open', false);
   const [focusedPane, setFocusedPane] = useState<PaneId>('a');
   const [diffOpen, setDiffOpen] = useStoredFlag('nocap-sessions-diff-open', false);
@@ -419,21 +438,50 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const panes = useRef({ primaryKey, secondaryKey: paneBKey, splitOpen, focus });
   useLayoutEffect(() => { panes.current = { primaryKey, secondaryKey: paneBKey, splitOpen, focus }; });
 
-  const [find, setFind] = useState<FindState>({ open: false, nonce: 0, pane: 'a' });
-  const openFind = useCallback((pane: PaneId) => setFind(f => ({ open: true, nonce: f.nonce + 1, pane })), []);
+  const [find, setFind] = useState<FindState>({ open: false, nonce: 0, pane: 'a', key: null });
+  const openFind = useCallback((pane: PaneId) => {
+    const key = pane === 'a' ? panes.current.primaryKey : panes.current.secondaryKey;
+    setFind(f => ({ open: true, nonce: f.nonce + 1, pane, key }));
+  }, []);
   const closeFind = useCallback(() => setFind(f => f.open ? { ...f, open: false } : f), []);
 
   const liveA = liveIdOf(primaryKey);
   const liveB = splitOpen ? liveIdOf(paneBKey) : null;
   const extraThreads = useMemo(() => liveB ? [liveB] : [], [liveB]);
+  // The default selection is made once. After that the selection is the user's,
+  // including "nothing selected" (the landing).
+  const didInitialSelectRef = useRef(false);
+  const sessionByKey = useMemo(() => new Map(sessions.map(s => [sessionKey(s), s])), [sessions]);
   // A thread the daemon no longer has (it restarted) gives way to the archive it continued.
   const clearMissingThread = useCallback((id: string) => {
-    const fallBack = (key: string | null) => key === 'live:' + id ? readThreadArchives()[id] ?? null : key;
+    const archive = readThreadArchives()[id];
+    const fallbackKey = archive && (!didInitialSelectRef.current || sessionByKey.has(archive)) ? archive : null;
+    const fallBack = (key: string | null) => key === 'live:' + id ? fallbackKey : key;
     setPrimaryKey(fallBack);
     setSecondaryKey(fallBack);
-  }, [setSecondaryKey]);
+  }, [sessionByKey, setPrimaryKey, setSecondaryKey]);
+  const splitHost = useRef<HTMLDivElement>(null);
+  const [bothVisible, setBothVisible] = useState(false);
+  useLayoutEffect(() => {
+    const el = splitHost.current;
+    if (!el) return;
+    const update = () => setBothVisible(el.getBoundingClientRect().width >= 640);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const [archiveLinks, setArchiveLinks] = useState<Record<string, HistoryBoundary & { threadId: string }>>({});
+  const visibleA = focus === 'a' || bothVisible ? primaryKey : null;
+  const visibleB = splitOpen && (focus === 'b' || bothVisible) ? paneBKey : null;
+  const isVisible = useCallback((thread: HarnessThreadSummary) => [visibleA, visibleB].some(key => {
+    if (!key) return false;
+    if (liveIdOf(key) === thread.thread_id) return true;
+    const archive = sessionByKey.get(key);
+    return !!archive && isThreadOf(thread, archive, archiveLinks[key]?.threadId);
+  }), [visibleA, visibleB, sessionByKey, archiveLinks]);
   // One socket for both panes: each streams live, and neither tears the other down.
-  const stream = useHarnessStream(liveA, extraThreads, clearMissingThread);
+  const stream = useHarnessStream(liveA, extraThreads, clearMissingThread, isVisible);
   const command = useCommandId();
 
   // One ranking for the #1 pill, the #1 badges and the new-chat default: the
@@ -450,12 +498,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({});
   const [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
-  const [archiveLinks, setArchiveLinks] = useState<Record<string, HistoryBoundary & { threadId: string }>>({});
   const setDraftFor = useCallback((key: string, update: React.SetStateAction<string>) => setDraftsByKey(previous => {
     const current = previous[key] ?? '';
     const next = typeof update === 'function' ? update(current) : update;
     return next === current ? previous : { ...previous, [key]: next };
   }), []);
+
+  const rememberPrior = useCallback((threadId: string, messages: SessionMessage[]) => {
+    setPriorMessagesByThreadId(prev => {
+      if (prev[threadId]?.length) return prev;
+      const entries = Object.entries(prev).filter(([id]) => id !== threadId);
+      return Object.fromEntries([...entries.slice(-29), [threadId, messages]]);
+    });
+  }, []);
 
   const newComposer = useComposerGuard();
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -482,7 +537,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     return () => window.clearTimeout(timer);
   }, [newChatOpen, typedCwd]);
   const newChatGit = useGitStatus(newChatOpen && gitCwd ? gitCwd : null);
-  const canIsolate = !!newChatGit?.is_git_repo && gitCwd === typedCwd;
+  const canIsolate = !!newChatGit?.is_git_repo && newChatGit.has_commits !== false && gitCwd === typedCwd;
+  const checkingGit = !!typedCwd && (gitCwd !== typedCwd || newChatGit === undefined);
+  const isolationBlocked = newChatIsolate && !canIsolate;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -495,7 +552,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const key = e.key.toLowerCase();
-      const modal = () => !!document.querySelector('dialog[open]');
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if ((key === 'k' || e.code === 'KeyK') && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen(true);
@@ -508,8 +565,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         setSidebarOpen((v) => !v);
       } else if (((key === 'o' || e.code === 'KeyO') && e.shiftKey) || ((key === 'n' || e.code === 'KeyN') && !e.shiftKey)) {
         e.preventDefault();
-        if (!modal()) shortcuts.current.newChat();
-      } else if ((key === 'f' || e.code === 'KeyF') && !e.shiftKey && shortcuts.current.canFind && !modal()) {
+        shortcuts.current.newChat();
+      } else if ((key === 'f' || e.code === 'KeyF') && !e.shiftKey && shortcuts.current.canFind) {
         e.preventDefault();
         shortcuts.current.find();
       }
@@ -519,24 +576,15 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   }, []);
 
   // A find belongs to the conversation it was opened in.
-  useEffect(() => closeFind(), [primaryKey, secondaryKey, splitOpen, closeFind]);
+  const findKey = find.pane === 'a' ? primaryKey : splitOpen ? paneBKey : null;
+  useLayoutEffect(() => { if (find.open && find.key !== findKey) closeFind(); }, [find, findKey, closeFind]);
 
-  useEffect(() => {
-    localStorage.setItem('nocap-sessions-sidebar', sidebarOpen ? '1' : '0');
-  }, [sidebarOpen]);
-
-  useEffect(() => {
-    if (primaryKey) localStorage.setItem('nocap-sessions-selected', primaryKey);
-    else localStorage.removeItem('nocap-sessions-selected');
-  }, [primaryKey]);
-
-  const sessionsRequest = useRef(0);
-  // The default selection is made once. After that the selection is the user's,
-  // including "nothing selected" (the landing).
-  const didInitialSelectRef = useRef(false);
+  const sessionsRequest = useRef<{ showAgents: boolean } | null>(null);
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
-    const request = ++sessionsRequest.current;
+    if (sessionsRequest.current?.showAgents === showAgents) return;
+    const request = { showAgents };
+    sessionsRequest.current = request;
     try {
       // Background agent runs stay out unless asked for; the filter is repeated
       // here in case an older daemon ignores the query parameter.
@@ -548,22 +596,24 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       if (!didInitialSelectRef.current) {
         didInitialSelectRef.current = true;
         setPrimaryKey((prev) => {
-          if (prev?.startsWith('live:')) return prev;
+          if (liveIdOf(prev)) return prev;
           if (prev && list.some((s) => sessionKey(s) === prev)) return prev;
           // Default selection: prefer actively running session first
           const running = list.find((s) => s.status === 'active') ?? list[0];
           return running ? sessionKey(running) : null;
         });
+        setSecondaryKey(prev => !prev || liveIdOf(prev) || list.some(s => sessionKey(s) === prev) ? prev : null);
       }
     } catch (e) {
-      console.error(e);
+      console.error(failureText(e, ko, privacyRef.current));
     } finally {
       if (request === sessionsRequest.current) {
+        sessionsRequest.current = null;
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [showAgents]);
+  }, [showAgents, ko, privacyRef, setPrimaryKey, setSecondaryKey]);
 
   useEffect(() => {
     loadSessions(false);
@@ -572,11 +622,24 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(id);
+      sessionsRequest.current = null;
       window.removeEventListener('focus', onFocus);
     };
   }, [loadSessions]);
 
-  const sessionByKey = useMemo(() => new Map(sessions.map(s => [sessionKey(s), s])), [sessions]);
+
+  useEffect(() => {
+    if (!stream.indexLoaded || !didInitialSelectRef.current) return;
+    for (const pane of ['a', 'b'] as const) {
+      const key = restored.current[pane];
+      restored.current[pane] = null;
+      const id = liveIdOf(key);
+      if (!id || stream.threads.some(t => t.thread_id === id)) continue;
+      const archive = readThreadArchives()[id];
+      const fallback = archive && sessionByKey.has(archive) ? archive : null;
+      (pane === 'a' ? setPrimaryKey : setSecondaryKey)(prev => prev === key ? fallback : prev);
+    }
+  }, [stream.indexLoaded, stream.threads, sessionByKey, setPrimaryKey, setSecondaryKey]);
 
   // Every archived session that already has a live thread, so the sidebar can
   // show one row for the pair instead of two.
@@ -614,59 +677,58 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
   // Puts a conversation in a pane. One conversation is never shown twice: if
   // the other pane already holds it, the two panes trade places.
-  const place = useCallback((pane: PaneId, key: string) => {
+  const linksRef = useRef(linkedThreads);
+  useLayoutEffect(() => { linksRef.current = linkedThreads; }, [linkedThreads]);
+  const place = useCallback((pane: PaneId, key: string, archiveKey?: string, focusPane = true) => {
     const now = panes.current;
-    if (pane === 'b') {
-      if (now.primaryKey === key) {
-        // Nothing to trade it for: the split opens empty, ready for the next pick.
-        if (now.secondaryKey && now.secondaryKey !== key) {
-          setPrimaryKey(now.secondaryKey);
-          setSecondaryKey(key);
-        }
-      } else setSecondaryKey(key);
-      setSplitOpen(true);
-    } else {
-      if (now.secondaryKey === key) setSecondaryKey(now.primaryKey);
-      setPrimaryKey(key);
-    }
-    setFocusedPane(pane);
-  }, [setSecondaryKey, setSplitOpen]);
-
-  // A macOS approval or completion notification opens its thread directly.
-  const refreshStream = stream.refresh;
-  const markRead = stream.markRead;
-  useEffect(() => {
-    const open = (threadId: string) => {
-      if (!threadId) return;
-      const key = 'live:' + threadId;
-      const now = panes.current;
-      // Already on screen: just hand it the focus.
-      if (now.splitOpen && now.secondaryKey === key) setFocusedPane('b');
-      else if (now.primaryKey === key) setFocusedPane('a');
-      else place(now.focus, key);
-      markRead(key);
-      // The thread may be newer than the index on screen.
-      void refreshStream();
+    const target = pane === 'a' ? now.primaryKey : now.secondaryKey;
+    const other = pane === 'a' ? now.secondaryKey : now.primaryKey;
+    const canonical = (k: string | null) => {
+      if (k === archiveKey) return key;
+      const thread = k && linksRef.current.get(k);
+      return thread ? 'live:' + thread.thread_id : k;
     };
-    window.__nocapFocusThread = open;
-    if (window.__nocapPendingThreadId) {
-      const pending = window.__nocapPendingThreadId;
-      delete window.__nocapPendingThreadId;
-      open(pending);
+    if (liveIdOf(key)) {
+      for (const alias of [archiveKey, target, other]) {
+        if (alias && alias !== key && canonical(alias) === key) setDraftsByKey(prev => migrateDraft(prev, alias, key));
+      }
     }
-    return () => { if (window.__nocapFocusThread === open) delete window.__nocapFocusThread; };
-  }, [refreshStream, markRead, place]);
+    if (pane === 'b' && !target && canonical(other) === canonical(key)) {
+      // Opening a split from its only chat leaves the second pane ready for a different chat.
+      setPrimaryKey(key);
+      setSecondaryKey(null);
+      setSplitOpen(true);
+      setFocusedPane('b');
+      return;
+    }
+    if (canonical(other) === canonical(key)) {
+      const replacement = canonical(target) === canonical(key) ? null : target;
+      (pane === 'a' ? setSecondaryKey : setPrimaryKey)(replacement);
+    }
+    (pane === 'a' ? setPrimaryKey : setSecondaryKey)(key);
+    if (pane === 'b') setSplitOpen(true);
+    if (focusPane) setFocusedPane(pane);
+  }, [setPrimaryKey, setSecondaryKey, setSplitOpen]);
+
+  // A restored pair can predate discovery of the archive's live thread.
+  useLayoutEffect(() => {
+    if (!primaryKey || !secondaryKey) return;
+    if (primaryKey === secondaryKey) { setSecondaryKey(null); return; }
+    const a = liveIdOf(primaryKey) || linkedThreads.get(primaryKey)?.thread_id;
+    const b = liveIdOf(secondaryKey) || linkedThreads.get(secondaryKey)?.thread_id;
+    if (a && a === b) place(focus, 'live:' + a);
+  }, [primaryKey, secondaryKey, linkedThreads, place, focus, setSecondaryKey]);
 
   const filtered = useMemo(() => !needle ? sessions : sessions.filter(s =>
-    [s.title, s.project, s.last_user_message, s.last_assistant_message].some(text => !!text && fold(text).includes(needle))),
-  [sessions, needle]);
+    (privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]).some(text => !!text && fold(text).includes(needle))),
+  [sessions, needle, privacy]);
 
   // Live threads that no archived row already stands for.
   const sidebarThreads = useMemo(() => {
     const merged = new Set(filtered.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
     return stream.threads.filter(t => !merged.has(t.thread_id) &&
-      (!needle || [t.title, t.cwd, t.provider].some(text => !!text && fold(text).includes(needle))));
-  }, [filtered, linkedThreads, stream.threads, needle]);
+      (!needle || (privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider]).some(text => !!text && fold(text).includes(needle))));
+  }, [filtered, linkedThreads, stream.threads, needle, privacy]);
 
   // Archived sessions and live threads as one list; the sidebar files them by status and by project.
   const rows = useMemo(() => toRows(filtered, linkedThreads, sidebarThreads), [filtered, linkedThreads, sidebarThreads]);
@@ -689,15 +751,14 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const threadId = thread.thread_id;
     setArchiveLinks(prev => prev[key]?.threadId === threadId ? prev : { ...prev, [key]: { threadId } });
     rememberThreadArchive(threadId, key);
-    place(pane, 'live:' + threadId);
+    place(pane, 'live:' + threadId, key);
     if (priorMessagesByThreadId[threadId]) return;
     api.getSessionDetail(session.provider, session.id).then(loaded =>
-      setPriorMessagesByThreadId(prev => prev[threadId]?.length ? prev : { ...prev, [threadId]: loaded.messages }),
+      rememberPrior(threadId, loaded.messages),
     ).catch(() => { /* The live thread still renders without its archive. */ });
   }
 
   function openRow(row: ChatRow, pane: PaneId) {
-    if (row.thread) stream.markRead('live:' + row.thread.thread_id);
     if (row.session && row.thread) openLinked(row.session, row.thread, pane);
     else place(pane, row.key);
   }
@@ -741,29 +802,48 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     };
   });
 
+  useEffect(() => {
+    if (!navigation) return;
+    if (navigation.kind === 'new') {
+      if (!startingNewChat) shortcuts.current.newChat();
+    } else {
+      closeNewChat();
+      if (navigation.kind === 'thread') {
+        const key = 'live:' + navigation.threadId;
+        const now = panes.current;
+        const matches = (held: string | null) => held === key || (!!held && linksRef.current.get(held)?.thread_id === navigation.threadId);
+        const pane = now.splitOpen && matches(now.secondaryKey) ? 'b' : matches(now.primaryKey) ? 'a' : now.focus;
+        place(pane, key);
+        void stream.refresh();
+      }
+    }
+    onNavigated(navigation);
+  }, [navigation, onNavigated, place, startingNewChat, stream.refresh]);
+
   const handleStartNewChat = async () => {
     const prompt = newChatPrompt.trim();
-    if (startingNewChat || !newCap?.available) return;
+    if (startingNewChat || !newCap?.available || isolationBlocked) return;
+    const submitPane = panes.current.focus;
     setStartingNewChat(true);
     setNewChatCwdError('');
     try {
       const body: CreateHarnessThreadRequest = {
         provider: newChatProvider, cwd: typedCwd || undefined,
         // The daemon cuts a worktree under `<repo>/.nocap-worktrees/` and starts the agent inside it.
-        create_worktree: newChatIsolate && canIsolate ? true : undefined,
+        create_worktree: newChatIsolate || undefined,
         initial_prompt: prompt || undefined, settings: newSettings,
       };
       const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
       stream.remember(thread);
-      // The new agent lands in whichever pane has focus, beside whatever the other one is doing.
-      place(panes.current.focus, 'live:' + thread.thread_id);
+      // A native notification may have moved focus while the launch was pending.
+      place(submitPane, 'live:' + thread.thread_id, undefined, false);
       setNewChatPrompt('');
       closeNewChat();
     } catch (e) {
       const raw = errorMessage(e);
       // A bad folder is fixed in the field beside it, so the message goes there.
-      if (raw.includes('cwd_not_found') || raw.includes('remote_cwd_not_allowed')) setNewChatCwdError(harnessErrorText(raw, ko));
-      else onToast(failureText(e, ko, privacy || privacyRef.current));
+      if (['cwd_not_found', 'remote_cwd_not_allowed', 'not_a_git_repo', 'git_repo_has_no_commits'].some(code => raw.includes(code))) setNewChatCwdError(harnessErrorText(raw, ko));
+      else onToast(failureText(e, ko, privacyRef.current));
     } finally {
       setStartingNewChat(false);
     }
@@ -772,19 +852,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const workspace: Workspace = {
     ko, privacy, onToast, accounts, onActivateCodex, stream, observedModels,
     archiveLinks, setArchiveLinks, archivedSettingsByKey, setArchivedSettingsByKey,
-    setDraftsByKey, setPriorMessages: setPriorMessagesByThreadId, reloadSessions: () => void loadSessions(false),
+    setDraftsByKey, rememberPrior, command, privacyRef, reloadSessions: () => void loadSessions(false),
   };
 
   // The inspector follows the focused pane: its turn diff, and its composer for line comments.
   const focusLive = liveIdOf(focusKey);
   const focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusDiff = useMemo(() => turnDiff(focusSnapshot), [focusSnapshot]);
-  const commentOnLine = ({ file, line, comment }: DiffLineComment) => {
+  const commentOnLine = useCallback(({ file, line, comment }: DiffLineComment) => {
     if (!focusKey) return;
     const quoted = line.trim().slice(0, 160);
     const note = `[Diff review] ${file || (ko ? '변경' : 'changes')} (${quoted}): ${comment}`;
     setDraftFor(focusKey, previous => previous.trim() ? previous.replace(/\s+$/, '') + '\n' + note : note);
-  };
+  }, [focusKey, ko, setDraftFor]);
 
   function renderPane(pane: PaneId) {
     const key = pane === 'a' ? primaryKey : paneBKey;
@@ -814,7 +894,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       find: find.pane === pane ? find : { ...find, open: false },
       openFind: () => openFind(pane), closeFind,
     };
-    const navigate = pane === 'a' ? setPrimaryKey : setSecondaryKey;
+    const navigate = (liveKey: string) => {
+      if (!key) return;
+      const now = panes.current;
+      if (now.primaryKey === key) place('a', liveKey, key);
+      else if (now.splitOpen && now.secondaryKey === key) place('b', liveKey, key);
+    };
     const liveId = liveIdOf(key);
     if (key && liveId) {
       return <LivePane key={pane + key} threadId={liveId} workspace={workspace} chrome={chrome}
@@ -835,7 +920,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const cookPill = 'inline-flex h-[22px] min-w-0 shrink items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)]';
   // The top bar is one line at any sidebar width, so its tools are a size smaller than the pane's.
   const barTool = 'cursor-pointer rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
-  const canSwitchTop = topAccount?.provider === 'codex' && !topAccount.is_active_local;
+  const canSwitchTop = topAccount?.has_credentials && !topAccount.is_active_local;
+  const activate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity };
   const cookHint = top ? `${ko ? '소진 순서' : 'Cook order'} #1 · ${maskIdentity(top.label, privacy)} · ${topRemaining}` : '';
   const cookBody = top && <>
     <span aria-hidden="true" className="text-[10px] leading-none">🔥</span>
@@ -868,7 +954,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             <h2 className="shrink-0 pr-0.5 text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink)]">Sessions</h2>
             {/* The whole quota story in one pill: who to burn first, and how much is left. */}
             {top && (canSwitchTop
-              ? <button type="button" onClick={() => onActivateCodex(topAccount)} title={cookHint + (ko ? ' — 눌러서 이 계정으로 전환' : ' — click to switch to it')}
+              ? <button type="button" onClick={() => activate[topAccount.provider](topAccount)} title={cookHint + (ko ? ' — 눌러서 이 계정으로 전환' : ' — click to switch to it')}
                 className={cookPill + ' cursor-pointer transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'}>{cookBody}</button>
               : <span title={cookHint} className={cookPill}>{cookBody}</span>)}
             <div className="ml-auto flex shrink-0 items-center">
@@ -931,8 +1017,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               <OrcaHerdrSidebar rows={rows} unreadDoneIds={unreadDone} searching={searching}
                 ko={ko} privacy={privacy} isSelected={isSelectedRow} isSplit={isSplitRow}
                 onOpen={row => openRow(row, focus)} onOpenSplit={row => openRow(row, 'b')}
-                onOpenNative={session => void openNativeWithToast({ provider: session.provider, session, ko, hidden: privacy || privacyRef.current, onToast })
-                  .catch(e => onToast(failureText(e, ko, privacy || privacyRef.current)))}
+                onOpenNative={session => void openNativeWithToast({ provider: session.provider, session, ko, privacyRef, onToast })
+                  .catch(e => onToast(failureText(e, ko, privacyRef.current)))}
                 onNewChat={openNewChat} newChatProvider={cookProvider}/>
             )}
           </div>
@@ -941,7 +1027,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       {sidebarOpen && <SidebarResizeHandle resize={resize} ko={ko}/>}
 
       {/* Zone 2 · Workspace: one pane, or two side by side (auto-collapses to focused pane below 640px). */}
-      <div className="ws-split-host h-full min-h-0 min-w-0 flex-1">
+      <div ref={splitHost} className="ws-split-host h-full min-h-0 min-w-0 flex-1">
         <main className={'ws-split-grid h-full w-full min-h-0 min-w-0 overflow-hidden' + (splitOpen ? ' is-split' : '')}>
           <div className={'grid h-full min-h-0 min-w-0 overflow-hidden' + (splitOpen && focus !== 'a' ? ' ws-pane-unfocused' : '')}>
             {renderPane('a')}
@@ -956,7 +1042,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
       {diffOpen && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
-        <DiffPanel diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
+        <DiffPanel key={focusKey ?? "none"} diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
       </div>}
 
       {newChatOpen && (
@@ -1006,7 +1092,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             </div>
 
             <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko}/>
-            <AvailabilityBanner cap={newCap} ko={ko} onError={onToast}/>
+            <AvailabilityBanner cap={newCap} ko={ko} onError={e => onToast(failureText(e, ko, privacyRef.current))}/>
             {!newCap && <p role="status" className="text-xs">{stream.connectionError
               ? (ko ? '라이브 연결을 사용할 수 없습니다. nocap이 실행 중인지 확인하세요.' : 'Live connection unavailable. Check that nocap is running.')
               : (ko ? '연결 중…' : 'Connecting…')}</p>}
@@ -1043,7 +1129,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 </div>
               )}
               {/* Offered only where it can work: the folder is a Git repository. */}
-              {canIsolate && newChatGit && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 transition-colors hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
+              {gitCwd === typedCwd && newChatGit?.is_git_repo && newChatGit.has_commits === false &&
+                <p role="status" className="text-[11px] text-[var(--warn-ink)]">{harnessErrors.git_repo_has_no_commits[ko ? 1 : 0]}</p>}
+              {isolationBlocked && !checkingGit && <p role="status" className="text-[11px] text-[var(--warn-ink)]">
+                {ko ? '커밋이 있는 Git 폴더를 선택하거나 격리 옵션을 해제해 주세요.' : 'Choose a Git folder with a commit, or uncheck isolation to continue.'}
+              </p>}
+              {(canIsolate || newChatIsolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 transition-colors hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
                 <input type="checkbox" checked={newChatIsolate} disabled={startingNewChat}
                   onChange={e => setNewChatIsolate(e.target.checked)}
                   className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
@@ -1051,7 +1142,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                   <span className="block text-xs font-medium text-[var(--ink)]">
                     {ko ? '🌿 새 Git Worktree로 격리 실행 (병렬 충돌 방지)' : '🌿 Run isolated in a new Git worktree (no parallel conflicts)'}
                   </span>
-                  <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                  {canIsolate && newChatGit && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]">
                     <GitBranch size={11} aria-hidden="true" className="shrink-0"/>
                     <span>{ko ? '기준 브랜치' : 'Base branch'}</span>
                     <code className="rounded bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">
@@ -1061,7 +1152,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       · {ko ? `미커밋 변경 ${newChatGit.dirty_files}개는 원본에 남습니다` : `${newChatGit.dirty_files} uncommitted file${newChatGit.dirty_files > 1 ? 's' : ''} stay behind`}
                     </span>}
                     {newChatGit.worktrees.length > 1 && <span>· {ko ? `worktree ${newChatGit.worktrees.length}개 사용 중` : `${newChatGit.worktrees.length} worktrees in use`}</span>}
-                  </span>
+                  </span>}
                 </span>
               </label>}
             </div>
@@ -1101,10 +1192,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               </button>
               <button
                 type="submit"
-                disabled={startingNewChat || !newCap?.available}
+                disabled={startingNewChat || !newCap?.available || isolationBlocked}
                 className="cursor-pointer rounded-lg bg-[var(--btn-primary-bg)] px-4 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:cursor-default disabled:opacity-40"
               >
-                {startingNewChat ? (ko ? '시작 중...' : 'Starting...') : newChatIsolate && canIsolate ? (ko ? 'Worktree에서 시작' : 'Start in worktree') : (ko ? '에이전트 시작' : 'Start agent')}
+                {startingNewChat ? (ko ? '시작 중...' : 'Starting...') : newChatIsolate && checkingGit ? (ko ? 'Git 확인 중…' : 'Checking Git…') : newChatIsolate ? (ko ? 'Worktree에서 시작' : 'Start in worktree') : (ko ? '에이전트 시작' : 'Start agent')}
               </button>
             </div>
           </form>
@@ -1150,17 +1241,14 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary;
   draft: string; setDraft: (update: React.SetStateAction<string>) => void;
   /** Moves this pane to another conversation, given the one it holds now. */
-  navigate: (update: (previous: string | null) => string | null) => void;
+  navigate: (liveKey: string) => void;
 }) {
-  const { ko, privacy, onToast, stream, accounts } = workspace;
-  const privacyRef = useRef(privacy);
-  useLayoutEffect(() => { privacyRef.current = privacy; }, [privacy]);
-  const hidden = () => privacy || privacyRef.current;
-  const command = useCommandId();
+  const { ko, privacy, privacyRef, onToast, stream, accounts, command } = workspace;
   const provider = summary.provider;
   const sessionId = summary.id;
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -1207,17 +1295,19 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   const requested = useRef(0);
   const applied = useRef(0);
   const loadDetail = useCallback(async (foreground: boolean) => {
+    if (foreground) setLoadingDetail(true);
     const seq = ++requested.current;
     try {
       const res = await api.getSessionDetail(provider, sessionId);
       if (!mounted.current || seq < applied.current) return;
       applied.current = seq;
       setDetail(res);
+      setLoadError(false);
       setLoadingDetail(false);
     } catch {
       // Only the first load may come up empty; a transient poll hiccup never wipes a visible chat.
       if (mounted.current && foreground && seq > applied.current) {
-        setDetail(null);
+        setLoadError(true);
         setLoadingDetail(false);
       }
     }
@@ -1260,7 +1350,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
 
   function enterLive(thread: HarnessThreadSummary, messages: SessionMessage[], boundary?: HistoryBoundary) {
     const threadId = thread.thread_id;
-    workspace.setPriorMessages(prev => prev[threadId]?.length ? prev : { ...prev, [threadId]: messages });
+    workspace.rememberPrior(threadId, messages);
     workspace.setArchiveLinks(prev => {
       const earlier = prev[paneKey];
       if (earlier?.threadId === threadId && earlier.capturedAt) return prev;
@@ -1268,16 +1358,10 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     });
     rememberThreadArchive(threadId, paneKey);
     // Whatever is still typed here goes along, so a draft held back by a busy turn is not left behind.
-    workspace.setDraftsByKey(prev => {
-      const held = prev[paneKey];
-      if (!held) return prev;
-      const next = { ...prev };
-      delete next[paneKey];
-      if (!next['live:' + threadId]) next['live:' + threadId] = held;
-      return next;
-    });
+    const liveKey = 'live:' + threadId;
+    workspace.setDraftsByKey(prev => migrateDraft(prev, paneKey, liveKey));
     stream.remember(thread);
-    navigate(prev => prev === paneKey ? 'live:' + threadId : prev);
+    navigate(liveKey);
   }
 
   // An Antigravity desktop chat cannot be resumed by the CLI, so it continues in
@@ -1296,15 +1380,8 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     stream.remember(thread);
     rememberThreadArchive(thread.thread_id, paneKey);
     // The sent draft is spent; anything typed while the thread was starting follows it into the live chat.
-    workspace.setDraftsByKey(prev => {
-      const current = prev[paneKey] ?? '';
-      if (!current) return prev;
-      const next = { ...prev };
-      delete next[paneKey];
-      if (current !== text || !prompt) next[liveKey] = current;
-      return next;
-    });
-    navigate(prev => prev === paneKey ? liveKey : prev);
+    workspace.setDraftsByKey(prev => migrateDraft(prev, paneKey, liveKey, prompt ? text : undefined));
+    navigate(liveKey);
   };
 
   const handleContinueInCli = async () => {
@@ -1313,7 +1390,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     try {
       await continueInCli(draft);
     } catch (e) {
-      onToast(failureText(e, ko, hidden()));
+      onToast(failureText(e, ko, privacyRef.current));
     } finally {
       if (mounted.current) setLaunching(false);
     }
@@ -1360,7 +1437,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
         enterLive(thread, messages, { firstNewTurn });
         return;
       }
-      const copied = await openNativeWithToast({ provider, prompt, session: summary, ko, hidden: hidden(), onToast });
+      const copied = await openNativeWithToast({ provider, prompt, session: summary, ko, privacyRef, onToast });
       if (copied) setDraft(prev => prev === prompt ? '' : prev);
     } catch (e) {
       const rawMsg = e instanceof Error ? e.message : 'Failed to send prompt';
@@ -1371,7 +1448,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
             : 'This thread is already active in Codex Desktop. Click "Open Thread in Codex" to continue directly.',
         );
       } else {
-        onToast(failureText(e, ko, hidden()));
+        onToast(failureText(e, ko, privacyRef.current));
       }
     } finally {
       if (mounted.current) setLaunching(false);
@@ -1512,6 +1589,11 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
         <div className={'mx-auto py-6 pb-10 ' + readingWidth(chrome.wide)}>
           {loadingDetail && !detail ? (
             <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{ko ? '대화 불러오는 중...' : 'Loading conversation...'}</div>
+          ) : loadError && !detail ? (
+            <div role="alert" className="py-24 text-center text-xs text-[var(--danger-ink)]">
+              <p>{ko ? '대화를 불러올 수 없습니다.' : 'Could not load this conversation.'}</p>
+              <button type="button" className={paneTool} onClick={() => void loadDetail(true)}>{ko ? '다시 시도' : 'Retry'}</button>
+            </div>
           ) : !detail || detail.messages.length === 0 ? (
             <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{ko ? '표시할 메시지가 없습니다.' : 'No messages found in this session.'}</div>
           ) : (
@@ -1594,11 +1676,11 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
       cwd={summary.cwd} projectLabel={summary.project} ko={ko} privacy={privacy} draft={draft} setDraft={setDraft} wide={chrome.wide}
       safeCopy={safeCopy} desktopOnly={antigravityDesktopOnly}
       onContinueInCli={canContinueInCli ? () => void handleContinueInCli() : undefined} continueDisabled={launching}
-      onError={onToast} steering={archiveCanSteer}
+      onError={e => onToast(failureText(e, ko, privacyRef.current))} steering={archiveCanSteer}
       settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
       onSettingsChange={settings => linkedThread
-        ? void api.updateHarnessSettings(linkedThread.thread_id, settings).then(stream.remember, e => onToast(failureText(e, ko, privacy)))
+        ? void api.updateHarnessSettings(linkedThread.thread_id, settings).then(stream.remember, e => onToast(failureText(e, ko, privacyRef.current)))
         : workspace.setArchivedSettingsByKey(prev => ({ ...prev, [paneKey]: settings }))}
       canSend={!launching && !!draft.trim() && (!!cap?.available || safeCopy) && (!linkedActive || archiveCanSteer)}
       onSend={() => void handleOpenApp(draft)}
@@ -1614,7 +1696,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   draft: string; setDraft: (update: React.SetStateAction<string>) => void;
   priorMessages?: SessionMessage[]; boundary?: HistoryBoundary;
 }) {
-  const { ko, privacy, onToast, stream, accounts } = workspace;
+  const { ko, privacy, privacyRef, onToast, stream, accounts, command } = workspace;
   const { connected, capabilities } = stream;
   // Each pane reads its own thread off the shared socket.
   const snapshot = stream.snapshotsById[threadId] ?? null;
@@ -1631,7 +1713,6 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const pending = useRef(false);
-  const command = useCommandId();
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]);
   const rate = snapshot?.rate_limit;
   const pendingApprovals = snapshot?.pending_approvals ?? [];
@@ -1677,7 +1758,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
     pending.current = true;
     setBusy(true);
     try { await action(); await stream.refresh(); }
-    catch (e) { onToast(failureText(e, ko, privacy)); }
+    catch (e) { onToast(failureText(e, ko, privacyRef.current)); }
     finally { pending.current = false; setBusy(false); }
   }
   function sendDraft() {
@@ -1695,7 +1776,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   return <section data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className={paneSection}>
     <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider}
       title={!thread ? (ko ? '라이브 대화' : 'Live chat') : privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title || (ko ? '새 대화' : 'New chat')}
-      cwd={thread?.cwd} gitKey={thread?.status} diff={thread ? diff : undefined}
+      cwd={thread?.cwd} gitKey={thread && thread.status + (thread.last_completed_seq ?? 0)} diff={thread ? diff : undefined}
       status={thread && <span className={'inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ' +
         (!connected ? 'text-[var(--ink-muted)]' : needsYou ? 'text-[var(--warn-ink)]'
           : thread.status === 'error' ? 'text-[var(--danger-ink)]' : 'text-[var(--ink-muted)]')}>
@@ -1726,15 +1807,15 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
             auto_paste: false,
             auto_send: false,
           }).then(res => {
-            const safeApp = thread.provider === 'claude' && privacy ? 'Claude' : res.app_opened;
+            const safeApp = privacyRef.current ? providerStyle[thread.provider].short : res.app_opened;
             if (!res.deep_linked && res.paste_hint) {
-              onToast(privacy
+              onToast(privacyRef.current
                 ? (ko ? '대상 Claude 창을 열었습니다. 앱에서 해당 대화를 선택해 주세요.' : 'Opened the target Claude window. Select the thread in Claude.')
                 : res.paste_hint);
             } else if (res.deep_linked) {
               onToast(ko ? `${safeApp}의 해당 대화로 이동했습니다.` : `Opened thread in ${safeApp}.`);
             }
-          }).catch(e => onToast(privacy ? (ko ? '앱을 열지 못했습니다.' : 'Could not open app.') : String(e)))}><ArrowUpRight size={15}/></button>
+          }).catch(e => onToast(privacyRef.current ? (ko ? '앱을 열지 못했습니다.' : 'Could not open app.') : String(e)))}><ArrowUpRight size={15}/></button>
       </>}
     </PaneHeader>
 
@@ -1793,7 +1874,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
     </div>}
 
     {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={workspace.observedModels}
-      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={onToast} wide={chrome.wide}
+      draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={e => onToast(failureText(e, ko, privacyRef.current))} wide={chrome.wide}
       settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)}
       onSettingsChange={settings => void perform(async () => {
         stream.remember(await api.updateHarnessSettings(threadId, settings));
@@ -1943,7 +2024,9 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const advertised = cap?.slash_commands ?? [];
   const commands = (advertised.length ? advertised : provider === 'claude' ? ['compact', 'init'] : [])
     .map(c => c.startsWith('/') ? c : '/' + c);
-  const typed = draft.toLowerCase();
+  const hiddenReview = privacy && draft.includes('[Diff review]');
+  const visibleDraft = hiddenReview ? '' : draft;
+  const typed = visibleDraft.toLowerCase();
   const slash = cap?.available && !dismissed && /^\/[^\s]*$/.test(draft)
     ? commands.filter(c => c.toLowerCase().startsWith(typed)).slice(0, 8) : [];
   const action = safeCopy ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steering
@@ -1965,28 +2048,28 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = Math.min(144, el.scrollHeight) + 'px';
-  }, [draft]);
+  }, [visibleDraft]);
   function complete(command: string) {
     setDraft(command + ' ');
     setHighlight(-1);
     field.current?.focus();
   }
   return <div className="shrink-0 px-4 pb-3 pt-2">
-    <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
+    <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend && !hiddenReview) onSend(); })}
       style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
       {onContinueInCli ? <div role="status" className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
         <span>{ko ? 'Antigravity 앱 대화 · 메시지를 보내면 맥락을 담아 CLI 대화로 이어갑니다'
           : 'Antigravity desktop chat · Sending continues it in a CLI chat, context included'}</span>
-        <button type="button" disabled={continueDisabled} onClick={onContinueInCli}
+        <button type="button" disabled={continueDisabled || hiddenReview} onClick={onContinueInCli}
           className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45 disabled:no-underline">
           {ko ? 'CLI에서 이어가기 (맥락 포함)' : 'Continue in CLI (with context)'} <ArrowUpRight size={12}/>
         </button>
       </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
-      <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
+      <textarea ref={field} rows={1} value={visibleDraft} readOnly={hiddenReview} aria-label={ko ? '메시지' : 'Message'}
         aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? listId : undefined}
         aria-activedescendant={slash[highlight] ? listId + '-' + highlight : undefined}
-        placeholder={placeholder}
+        placeholder={hiddenReview ? (ko ? 'Diff 검토 초안을 편집하려면 프라이버시 모드를 꺼 주세요.' : 'Turn off privacy mode to edit your diff review draft.') : placeholder}
         className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
         onChange={e => { setDraft(e.target.value); setHighlight(-1); setDismissed(false); }}
         onKeyDown={e => {
@@ -2028,7 +2111,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
           {/* While a turn runs the send button gives way to Stop; a steerable turn keeps both. */}
           {onStop && <button type="button" title={ko ? '중단' : 'Stop'} aria-label={ko ? '중단' : 'Stop'} disabled={stopDisabled}
             onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></button>}
-          {sending && <button type="submit" title={action} aria-label={action} disabled={!canSend} className={solid}>
+          {sending && <button type="submit" title={action} aria-label={action} disabled={!canSend || hiddenReview} className={solid}>
             {safeCopy ? <Copy size={15}/> : steering ? <ArrowUpRight size={18}/> : <ArrowUp size={18} strokeWidth={2.25}/>}
           </button>}
         </div>
