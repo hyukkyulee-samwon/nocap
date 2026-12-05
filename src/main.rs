@@ -13,6 +13,12 @@ mod store;
 mod telegram;
 mod updater;
 
+// Keep the legacy Claude provider entry points available while switches use checked reads and backups.
+pub use providers::claude::{
+    activate_local_account as activate_local_claude_account,
+    read_local_auth_credentials as read_local_claude_credentials,
+};
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -786,6 +792,10 @@ async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<A
 }
 
 async fn refresh_all_accounts(state: &AppState) {
+    {
+        let _guard = state.antigravity_switch_lock.lock().await;
+        providers::antigravity::refresh_active_local_email_cache().await;
+    }
     for id in state.store.enabled_account_ids().await {
         let _ = sync_account_serialized(state, &id).await;
     }
@@ -928,6 +938,44 @@ fn matches_claude_oauth(acc: &AccountRecord, org: Option<&str>, email: Option<&s
             .is_some_and(|(a, b)| !b.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()))
 }
 
+fn antigravity_discovery_conflicts(prev: &AccountRecord, acc: &AccountRecord) -> bool {
+    if acc.provider != ProviderKind::Antigravity || prev.provider != acc.provider || prev.credentials.is_none() {
+        return false;
+    }
+    let email = acc.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let Some(old) = prev.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        // Only attach an identity to an anonymous backup when the credentials prove ownership.
+        return prev.id == acc.id && (email.is_some() || acc.credentials.is_some())
+            && prev.credentials != acc.credentials;
+    };
+    let same_email = email.is_some_and(|new| old.eq_ignore_ascii_case(new));
+    // A running app can reuse its RPC ID after a login change. Neither move a saved
+    // login to that identity nor create a second saved row for the same email.
+    if prev.id == acc.id {
+        !same_email
+    } else {
+        same_email
+    }
+}
+
+fn preserve_discovered_identity(acc: &mut AccountRecord, prev: &AccountRecord) {
+    if acc.credentials.is_none() {
+        acc.credentials = prev.credentials.clone();
+    }
+    if prev.label.is_empty()
+        || matches!(prev.label.as_str(), "Claude 로컬 계정" | "Claude Code 로컬 계정")
+    {
+        return;
+    }
+    let email_label = prev.source == AccountSource::LocalAuto
+        && prev.email.as_deref().is_some_and(|old| prev.label.trim().eq_ignore_ascii_case(old.trim()));
+    acc.label = if email_label {
+        acc.email.as_deref().filter(|new| !new.trim().is_empty()).unwrap_or(&prev.label).to_owned()
+    } else {
+        prev.label.clone()
+    };
+}
+
 async fn discover_accounts(
     state: &Arc<AppState>,
     include_keychain: bool,
@@ -937,15 +985,13 @@ async fn discover_accounts(
     let _switch_guard = state.claude_switch_lock.lock().await;
     let _antigravity_guard = state.antigravity_switch_lock.lock().await;
     let existing = state.store.snapshot().await;
-    let known_claude = existing
-        .accounts
-        .iter()
-        .any(|a| a.provider == ProviderKind::Claude);
+    let initial_import = existing.accounts.is_empty();
     let mut updated = 0;
     let mut added = 0;
-    let discovered = if known_claude {
-        // The bulk discovery helper syncs immediately. Classify Claude before allowing
-        // it to rotate a refresh token shared with an existing OAuth account.
+    let discovered = if initial_import {
+        providers::discover_local_accounts(&state.http, include_keychain).await
+    } else {
+        // Check Claude and Antigravity ownership before sync can rotate a shared refresh token.
         let mut found = Vec::new();
         if let Some(mut acc) = providers::codex::discover_local() {
             providers::sync_account(&state.http, &mut acc).await;
@@ -954,8 +1000,7 @@ async fn discover_accounts(
         if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
             found.push(acc);
         } else if include_keychain {
-            if let Some(mut acc) = providers::antigravity::discover_keychain().await {
-                providers::sync_account(&state.http, &mut acc).await;
+            if let Some(acc) = providers::antigravity::discover_keychain().await {
                 found.push(acc);
             }
         }
@@ -968,13 +1013,11 @@ async fn discover_accounts(
             found.push(acc);
         }
         found
-    } else {
-        providers::discover_local_accounts(&state.http, include_keychain).await
     };
     for mut acc in discovered {
         let snapshot = state.store.snapshot().await;
         // Check the discovered credentials too. Some installations lack identity metadata.
-        let claude_lock = if acc.provider == ProviderKind::Claude {
+        if acc.provider == ProviderKind::Claude {
             let org = acc
                 .credentials
                 .as_ref()
@@ -989,26 +1032,42 @@ async fn discover_accounts(
             }) {
                 continue;
             }
-            Some(
-                state
-                    .account_locks
-                    .lock_for_account(&acc.id)
-                    .await
-                    .lock_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
-        let previous = if claude_lock.is_some() {
-            state.store.account_by_id(&acc.id).await
-        } else {
-            snapshot.accounts.into_iter().find(|a| accounts_match(a, &acc))
-        };
+        }
+        let previous = snapshot.accounts.iter().find(|a| accounts_match(a, &acc));
         if startup && previous.is_some() {
             continue;
         }
-        if known_claude && acc.provider == ProviderKind::Claude {
+        if let Some(prev) = previous
+            && prev.id != acc.id && prev.source == AccountSource::OAuth
+        {
+            let _ = sync_account_serialized(state, &prev.id).await;
+            updated += 1;
+            continue;
+        }
+        let id = previous.map_or(&acc.id, |prev| &prev.id);
+        let lock = state.account_locks.lock_for_account(id).await;
+        let _guard = lock.lock().await;
+        let previous = if acc.provider == ProviderKind::Antigravity {
+            let accounts = state.store.snapshot().await.accounts;
+            if accounts.iter().any(|prev| antigravity_discovery_conflicts(prev, &acc)) {
+                continue;
+            }
+            accounts.into_iter().find(|a| a.id == *id)
+        } else {
+            state.store.account_by_id(id).await
+        };
+        if !initial_import && acc.provider == ProviderKind::Antigravity && acc.credentials.is_some() {
+            if let Some(prev) = &previous && let Some(live) = acc.credentials.take() {
+                acc.credentials = prev.credentials.clone();
+                merge_live_credentials(&mut acc, live);
+            }
+            providers::sync_account(&state.http, &mut acc).await;
+            // Sync can fill in an email, and OAuth registration can finish during the request.
+            if state.store.snapshot().await.accounts.iter().any(|prev| antigravity_discovery_conflicts(prev, &acc)) {
+                continue;
+            }
+        }
+        if !initial_import && acc.provider == ProviderKind::Claude {
             // If the CLI is still using the saved login, retain newer vault rotations.
             if let Some(prev) = previous.as_ref() {
                 let same_email = prev
@@ -1037,12 +1096,8 @@ async fn discover_accounts(
             providers::sync_account(&state.http, &mut acc).await;
         }
         if let Some(prev) = previous {
-            if prev.id != acc.id && prev.source == AccountSource::OAuth {
-                let _ = sync_account_serialized(state, &prev.id).await;
-                updated += 1;
-                continue;
-            }
             // Preserve user billing, label, native note, manual banked resets, task tags, enabled, profile stats
+            preserve_discovered_identity(&mut acc, &prev);
             acc.id = prev.id.clone();
             acc.billing = prev.billing.clone();
             acc.manual_banked_resets = prev.manual_banked_resets.clone();
@@ -1052,11 +1107,6 @@ async fn discover_accounts(
             }
             if acc.profile_stats.is_none() {
                 acc.profile_stats = prev.profile_stats.clone();
-            }
-            if !prev.label.is_empty()
-                && !matches!(prev.label.as_str(), "Claude 로컬 계정" | "Claude Code 로컬 계정")
-            {
-                acc.label = prev.label.clone();
             }
             if prev.native_app_note.is_some() {
                 acc.native_app_note = prev.native_app_note.clone();
@@ -2728,6 +2778,82 @@ fn validate_switch_target(target: &AccountRecord, provider: ProviderKind) -> Res
     Ok(())
 }
 
+fn outgoing_local_account(
+    accounts: &[AccountRecord],
+    provider: ProviderKind,
+    email: Option<&str>,
+    live: AccountCredentials,
+) -> AccountRecord {
+    let email = email.map(str::trim).filter(|s| !s.is_empty());
+    let base = match email {
+        Some(email) => {
+            let suffix = email.to_ascii_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            format!("{}-local-{suffix}", provider.as_str())
+        }
+        None if provider == ProviderKind::Antigravity => "antigravity-keychain-default".into(),
+        None => format!("{}-local-default", provider.as_str()),
+    };
+    // Distinct emails can sanitize to the same ID. A default ID can also belong to a legacy login.
+    let mut id = base.clone();
+    for n in 2.. {
+        if accounts.iter().all(|a| a.id != id) {
+            break;
+        }
+        id = format!("{base}-{n}");
+    }
+    AccountRecord {
+        id,
+        provider,
+        source: AccountSource::LocalAuto,
+        label: email.map(str::to_owned).unwrap_or_else(|| format!("{} 로컬 계정", provider.display_name())),
+        email: email.map(str::to_owned),
+        plan: None,
+        native_app_note: None,
+        preferred_browser: None,
+        task_tags: provider.default_task_tags(),
+        billing: BillingInfo::default(),
+        manual_banked_resets: vec![],
+        api_banked_resets: vec![],
+        windows: vec![],
+        extra_credits_balance: None,
+        profile_stats: None,
+        last_synced_at: None,
+        last_error: None,
+        enabled: true,
+        credentials: Some(live),
+    }
+}
+
+async fn preserve_outgoing_login(
+    store: &Store,
+    locks: &AccountLocks,
+    provider: ProviderKind,
+    email: Option<&str>,
+    live: AccountCredentials,
+    resolve_owner: impl Fn(&[AccountRecord]) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let accounts = store.snapshot().await.accounts;
+    let changed = format!("기존 {} 계정이 변경되었습니다. 다시 시도하세요", provider.display_name());
+    if let Some(id) = resolve_owner(&accounts)? {
+        let lock = locks.lock_for_account(&id).await;
+        let _guard = lock.lock().await;
+        if resolve_owner(&store.snapshot().await.accounts)?.as_ref() != Some(&id) {
+            return Err(changed);
+        }
+        store.update_account(&id, |acc| merge_live_credentials(acc, live)).await?.ok_or(changed)?;
+        return Ok(id);
+    }
+
+    let account = outgoing_local_account(&accounts, provider, email, live);
+    let lock = locks.lock_for_account(&account.id).await;
+    let _guard = lock.lock().await;
+    let current = store.snapshot().await.accounts;
+    if current.iter().any(|a| a.id == account.id) || resolve_owner(&current)?.is_some() {
+        return Err(changed);
+    }
+    Ok(store.upsert_account(account).await?.id)
+}
+
 async fn switch_claude_account(
     store: &Store,
     http: &Client,
@@ -2742,44 +2868,58 @@ async fn switch_claude_account(
         .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
     validate_switch_target(target, ProviderKind::Claude)?;
     let active = providers::claude::read_active_local_full_identity();
-    if let Some(outgoing) = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active) {
-        let lock = locks.lock_for_account(&outgoing).await;
-        let _guard = lock.lock().await;
-        let live_local = providers::claude::read_local_auth_credentials().await;
-        if active != providers::claude::read_active_local_full_identity() {
-            return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
-        }
-        if let Some((live, email)) = live_local {
-            let observed = providers::claude::ActiveLocalIdentity {
-                org_uuid: live.external_account_id.clone().or(active.org_uuid),
-                email: email.or(active.email),
-                account_uuid: active.account_uuid,
-            };
-            let fresh = store.snapshot().await;
-            if advisor::resolve_active_claude_account_id(&fresh.accounts, &observed).as_ref()
-                != Some(&outgoing)
-            {
+    let mut outgoing_id = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active);
+    let live_local = providers::claude::read_local_auth_credentials_checked().await?;
+    if active != providers::claude::read_active_local_full_identity() {
+        return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
+    }
+    if let Some((live, email)) = live_local {
+        let observed = providers::claude::ActiveLocalIdentity {
+            org_uuid: live.external_account_id.clone().or_else(|| active.org_uuid.clone()),
+            email: email.or_else(|| active.email.clone()),
+            account_uuid: active.account_uuid.clone(),
+        };
+        let resolve_owner = |accounts: &[AccountRecord]| {
+            let owner = advisor::resolve_active_claude_account_id(accounts, &observed);
+            if outgoing_id.is_some() && owner != outgoing_id {
                 return Err("로컬 Claude 자격 증명의 소유자를 확인할 수 없습니다".into());
             }
-            store
-                .update_account(&outgoing, |acc| {
-                    if providers::claude::matches_active_local_identity(acc, &observed) {
-                        merge_live_credentials(acc, live);
-                    }
-                })
-                .await?
-                .ok_or("기존 Claude 계정을 저장할 수 없습니다")?;
-        }
+            Ok(owner)
+        };
+        outgoing_id = Some(preserve_outgoing_login(
+            store, locks, ProviderKind::Claude, observed.email.as_deref(), live, resolve_owner,
+        ).await?);
     }
 
     let lock = locks.lock_for_account(target_id).await;
-    let _guard = lock.lock().await;
+    let target_guard = lock.lock().await;
     let merged = sync_switch_target(
         store, http, target_id, ProviderKind::Claude, CLAUDE_ACCOUNT_NOT_FOUND,
     )
     .await?;
     let profile = providers::claude::fetch_profile_for_account(http, &merged).await;
-    let note = providers::claude::activate_local_account(&merged, profile.as_ref()).await?;
+    if active != providers::claude::read_active_local_full_identity() {
+        return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
+    }
+    let (note, previous_creds) =
+        providers::claude::activate_local_account_with_previous(&merged, profile.as_ref()).await?;
+    drop(target_guard);
+    match (outgoing_id, previous_creds) {
+        (Some(id), Some(previous)) if id != target_id => {
+            let lock = locks.lock_for_account(&id).await;
+            let _guard = lock.lock().await;
+            store.update_account(&id, |acc| merge_live_credentials(acc, previous))
+                .await?
+                .ok_or("기존 Claude 계정을 저장할 수 없습니다")?;
+        }
+        (None, Some(previous)) => {
+            // The CLI established a login between the checked read and activation.
+            preserve_outgoing_login(
+                store, locks, ProviderKind::Claude, active.email.as_deref(), previous, |_| Ok(None),
+            ).await?;
+        }
+        _ => {}
+    }
     Ok((merged.label, false, note))
 }
 
@@ -2803,7 +2943,11 @@ async fn switch_antigravity_account(
         .ok_or(ANTIGRAVITY_ACCOUNT_NOT_FOUND)?;
     validate_switch_target(&target, ProviderKind::Antigravity)?;
 
-    preserve_outgoing_antigravity_credentials(store, locks).await?;
+    if let Some((live, email)) = providers::antigravity::read_local_auth_credentials_checked().await? {
+        preserve_outgoing_login(store, locks, ProviderKind::Antigravity, email.as_deref(), live,
+            |accounts| outgoing_antigravity_owner(accounts, email.as_deref()),
+        ).await?;
+    }
 
     let lock = locks.lock_for_account(target_id).await;
     let _guard = lock.lock().await;
@@ -2815,37 +2959,20 @@ async fn switch_antigravity_account(
     Ok((merged.label, false, note))
 }
 
-async fn preserve_outgoing_antigravity_credentials(store: &Store, locks: &AccountLocks) -> Result<(), String> {
-    // The native login can change after the dashboard identity was cached.
-    let Some((live, Some(email))) = providers::antigravity::read_local_auth_credentials().await else {
-        return Ok(());
-    };
-    let resolve_owner = |accounts: &[AccountRecord]| {
-        advisor::resolve_active_antigravity_account_id(accounts, Some(&email))
-    };
-    let Some(outgoing) = resolve_owner(&store.snapshot().await.accounts) else {
-        return Ok(());
-    };
-    let lock = locks.lock_for_account(&outgoing).await;
-    let _guard = lock.lock().await;
-    let changed = "기존 Antigravity 계정이 변경되었습니다. 다시 시도하세요";
-    if resolve_owner(&store.snapshot().await.accounts).as_ref() != Some(&outgoing) {
-        return Err(changed.into());
+fn outgoing_antigravity_owner(accounts: &[AccountRecord], email: Option<&str>) -> Result<Option<String>, String> {
+    let email = email.map(str::trim).filter(|s| !s.is_empty());
+    // A disabled saved login still owns its refresh token.
+    let mut saved = accounts.iter().filter(|a| {
+        a.provider == ProviderKind::Antigravity && a.credentials.is_some()
+            && a.email.as_deref().zip(email).is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+    });
+    if let Some(owner) = saved.next() {
+        if saved.next().is_some() {
+            return Err("기존 Antigravity 자격 증명의 소유자를 확인할 수 없습니다".into());
+        }
+        return Ok(Some(owner.id.clone()));
     }
-    let mut same_owner = false;
-    store
-        .update_account(&outgoing, |acc| {
-            same_owner = resolve_owner(std::slice::from_ref(acc)).is_some();
-            if same_owner {
-                merge_live_credentials(acc, live);
-            }
-        })
-        .await?
-        .ok_or(changed)?;
-    if !same_owner {
-        return Err(changed.into());
-    }
-    Ok(())
+    Ok(advisor::resolve_active_antigravity_account_id(accounts, email))
 }
 
 // The caller holds the target account lock through sync, guarded merge and native activation.
@@ -4037,6 +4164,71 @@ mod account_switch_tests {
             assert_eq!(matched.id, "claude-oauth-test");
         }
         assert!(!matches_claude_oauth(&rows[1], Some(" "), None));
+    }
+
+    #[test]
+    fn antigravity_rediscovery_preserves_credentials_and_respects_email_ownership() {
+        let mut saved = account("antigravity-keychain-default", ProviderKind::Antigravity);
+        saved.source = AccountSource::LocalAuto;
+        let mut rpc = saved.clone();
+        rpc.email = Some("USER@example.test".into());
+        rpc.credentials = None;
+        assert!(!antigravity_discovery_conflicts(&saved, &rpc));
+        preserve_discovered_identity(&mut rpc, &saved);
+        assert_eq!(rpc.credentials, saved.credentials);
+
+        let mut other = saved.clone();
+        other.email = Some("other@example.test".into());
+        other.credentials.as_mut().unwrap().refresh_token = Some("different-login".into());
+        assert!(antigravity_discovery_conflicts(&saved, &other));
+        other.credentials = None;
+        assert!(antigravity_discovery_conflicts(&saved, &other));
+        rpc.id = "antigravity-local-user-example-test".into();
+        assert!(antigravity_discovery_conflicts(&saved, &rpc));
+
+        saved.email = None;
+        assert!(antigravity_discovery_conflicts(&saved, &other));
+    }
+
+    #[test]
+    fn rediscovery_updates_local_email_labels_and_retains_custom_labels() {
+        let mut prev = account("local", ProviderKind::Claude);
+        prev.source = AccountSource::LocalAuto;
+        let mut acc = prev.clone();
+        acc.email = Some("new@example.test".into());
+        for (label, expected) in [("USER@example.test", "new@example.test"), ("Office", "Office")] {
+            prev.label = label.into();
+            preserve_discovered_identity(&mut acc, &prev);
+            assert_eq!(acc.label, expected);
+        }
+    }
+
+    #[test]
+    fn outgoing_import_retains_the_pair_even_if_default_or_sanitized_id_is_taken() {
+        for provider in [ProviderKind::Claude, ProviderKind::Antigravity] {
+            for email in [None, Some(" User@example.test ")] {
+                let live = account("fixture", provider).credentials.unwrap();
+                let first = outgoing_local_account(&[], provider, email, live.clone());
+                let base = first.id.clone();
+                let second = outgoing_local_account(&[first], provider, email, live.clone());
+                assert_ne!(base, second.id);
+                assert_eq!(second.credentials, Some(live));
+                assert_eq!(second.source, AccountSource::LocalAuto);
+                assert_eq!(second.email.as_deref(), email.map(str::trim));
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_backup_respects_disabled_credential_owners() {
+        let mut owner = account("owner", ProviderKind::Antigravity);
+        owner.enabled = false;
+        let mut rpc = owner.clone();
+        rpc.id = "rpc".into();
+        rpc.enabled = true;
+        rpc.credentials = None;
+        assert_eq!(outgoing_antigravity_owner(&[rpc, owner], Some("USER@example.test")).unwrap().as_deref(),
+            Some("owner"));
     }
 
     #[test]
