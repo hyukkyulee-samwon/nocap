@@ -1,96 +1,147 @@
-import { ArrowUpRight } from 'lucide-react';
+import { useId } from 'react';
+import { ArrowUpRight, Brain, ChevronDown, Cpu, Gauge, LockKeyhole, Shield, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api';
 import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
 
 export const providerStyle = {
-  codex: { name: 'OpenAI Codex', color: '#10b981', composer: 'rounded-3xl', badge: 'bg-emerald-500/10 text-emerald-700 [.dark_&]:text-emerald-300' },
-  claude: { name: 'Claude Code', color: '#c77750', composer: 'rounded-xl', badge: 'bg-amber-500/10 text-amber-800 [.dark_&]:text-amber-300' },
-  antigravity: { name: 'Antigravity', color: '#6366f1', composer: 'rounded-2xl', badge: 'bg-indigo-500/10 text-indigo-700 [.dark_&]:text-indigo-300' },
+  codex: { name: 'OpenAI Codex', color: '#10b981', composer: 'rounded-[24px] bg-[var(--surface)]', badge: 'bg-emerald-500/10 text-emerald-700 [.dark_&]:text-emerald-300' },
+  claude: { name: 'Claude Code', color: '#c77750', composer: 'rounded-2xl bg-[#fcf8f4] [.dark_&]:bg-[#292522]', badge: 'bg-[#c77750]/12 text-[#915030] [.dark_&]:text-[#ebb899] font-serif' },
+  antigravity: { name: 'Antigravity', color: '#6366f1', composer: 'rounded-2xl bg-[var(--surface)]', badge: 'bg-indigo-500/10 text-indigo-700 [.dark_&]:text-indigo-300' },
 } satisfies Record<ProviderKind, object>;
 
-export function AvailabilityBanner({ cap, ko, onError }: {
-  cap?: ProviderCapabilities; ko: boolean; onError: (message: string) => void;
+export function ProviderBadge({ provider }: { provider: ProviderKind }) {
+  const brand = providerStyle[provider];
+  return <span className={'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ' + brand.badge}>
+    <span aria-hidden="true" className="size-1.5 rounded-full" style={{ background: brand.color }}/>
+    {brand.name}
+  </span>;
+}
+
+export function AvailabilityBanner({ cap, ko, onError, safeCopy }: {
+  cap?: ProviderCapabilities; ko: boolean; onError: (message: string) => void; safeCopy?: boolean;
 }) {
   if (!cap || cap.available) return null;
   const agy = cap.provider === 'antigravity';
-  return <div role="status" className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-xs">
-    <strong>{agy && cap.unavailable_reason === 'cli_missing'
-      ? (ko ? 'agy CLI 설치 필요' : 'agy CLI required')
-      : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}</strong>
-    <p className="my-1 text-[var(--ink-secondary)]">{cap.install_hint || (agy
-      ? (ko ? 'Antigravity의 agy CLI를 설치하고 PATH에 추가하세요.' : 'Install the Antigravity agy CLI and add it to your PATH.')
-      : cap.unavailable_reason)}</p>
-    {agy && <button type="button" className="inline-flex items-center gap-1 font-semibold"
-      onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false })
-        .catch(e => onError(String(e)))}>
-      {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={13}/>
+  return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-secondary)]">
+    <span title={cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
+      ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
+      {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
+    </span>
+    {agy && <button type="button" className="ml-auto inline-flex items-center gap-1 font-medium text-indigo-600 [.dark_&]:text-indigo-300"
+      onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
+      {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
     </button>}
   </div>;
 }
 
+const labels: Record<string, [string, string]> = {
+  low: ['Low', '낮음'], medium: ['Medium', '중간'], high: ['High', '높음'], xhigh: ['XHigh', '매우 높음'],
+  max: ['Max', '최대'], ultra: ['Ultra', '울트라'], priority: ['Fast', '빠르게'], ultrafast: ['Ultrafast', '초고속'],
+  'read-only': ['Read-only', '읽기 전용'], 'workspace-write': ['Workspace', '작업공간 쓰기'], 'danger-full-access': ['Full Access', '전체 접근'],
+  'on-request': ['On request', '요청 시'], untrusted: ['Untrusted', '신뢰하지 않음'], never: ['Never', '승인 요청 안 함'],
+  default: ['Default', '기본값'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동'],
+  dontAsk: ["Don't Ask", '묻지 않기'], bypassPermissions: ['Bypass', '권한 검사 생략'],
+};
+const claudeModels: Record<string, string> = {
+  'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-5': 'Opus 5.5', fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet',
+};
+
+export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, cap?: ProviderCapabilities): ProviderSettings {
+  const name = raw?.trim().toLowerCase();
+  if (!name) return { provider };
+  const advertised = cap?.models.find(m => [m.id, m.display_name].some(s => s.toLowerCase() === name));
+  if (advertised) return { provider, model: advertised.id };
+  const patterns = {
+    codex: /^(?:gpt-[a-z0-9]+|codex-[a-z0-9]+|o[1-9]\d*)(?:[.-][a-z0-9]+)*$/,
+    claude: /^(?:claude-(?:[a-z0-9]+-)*[a-z0-9]+|fable|opus|sonnet|haiku)$/,
+    antigravity: /^(?:gemini|claude|gpt|agy)-[a-z0-9]+(?:[.-][a-z0-9]+)*$/,
+  };
+  return patterns[provider].test(name) ? { provider, model: name } : { provider };
+}
+
 type Choice = { id: string; label: string };
-function Select({ name, value, choices, onChange, ko, fallback, advertisedOnly }: {
-  name: string; value?: string; choices: (string | Choice)[]; ko: boolean;
-  fallback?: string; advertisedOnly?: boolean; onChange: (value?: string) => void;
+function Select({ icon: Icon, name, value, choices, fallback, onChange, advertisedOnly, unavailable }: {
+  icon: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string;
+  advertisedOnly?: boolean; unavailable?: string; onChange: (value?: string) => void;
 }) {
-  const entries = choices.map(v => typeof v === 'string' ? { id: v, label: v } : v);
-  const missing = !!value && !entries.some(v => v.id === value);
-  if (missing && !advertisedOnly) entries.push({ id: value, label: value });
-  return <label className="flex min-w-0 flex-col gap-0.5 text-[10px] font-medium text-[var(--ink-muted)]">
-    {name}
-    <select value={missing && advertisedOnly ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
-      className="max-w-44 rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1 text-[11px] text-[var(--ink)]">
-      {missing && advertisedOnly && <option disabled hidden value="__unavailable__">{ko ? '사용 불가' : 'Unavailable'}</option>}
-      <option value="">{fallback || (ko ? '자동' : 'Auto')}</option>
-      {entries.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+  const option = choices.find(c => c.id === value);
+  const custom = value && !option && !advertisedOnly;
+  const stale = !!value && !option && advertisedOnly;
+  const current = option?.label ?? (custom ? value : stale ? unavailable : fallback);
+  return <label title={name + ' · ' + current}
+    className="relative inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] focus-within:ring-2 focus-within:ring-current">
+    <Icon size={12} aria-hidden="true" className="shrink-0"/><span className="max-w-36 truncate">{current}</span><ChevronDown size={10} aria-hidden="true"/>
+    <select aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
+      className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
+      {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
+      <option value="">{fallback}</option>
+      {custom && <option value={value}>{value}</option>}
+      {choices.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
     </select>
   </label>;
 }
 
-export default function ProviderControlsBar({ settings, cap, onChange, disabled, ko }: {
+export default function ProviderControlsBar({ settings, cap, onChange, disabled, ko, observedModels = [], allowModelInput }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; onChange: (next: ProviderSettings) => void;
-  disabled?: boolean; ko: boolean;
+  disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean;
 }) {
+  const suggestionsId = useId();
+  const unavailable = ko ? '사용 불가' : 'Unavailable';
   const models = cap?.models ?? [];
   const defaultModel = models.find(m => m.is_default);
   const selected = settings.model ? models.find(m => m.id === settings.model) : defaultModel;
+  const label = (id: string, fallback = id) => labels[id]?.[ko ? 1 : 0] ?? fallback;
+  const choices = (ids: string[]) => ids.map(id => ({ id, label: label(id) }));
   const modelsById = new Map(models.map(m => [m.id, m.display_name]));
   if (settings.provider === 'claude') {
-    for (const id of ['fable', 'opus', 'sonnet', 'claude-fable-5-2', 'claude-opus-5-5'])
-      if (!modelsById.has(id)) modelsById.set(id, id);
+    for (const [id, name] of Object.entries(claudeModels)) {
+      if (!modelsById.has(id) || modelsById.get(id) === id) modelsById.set(id, name);
+    }
   }
-  const supportedEfforts = (option?: ModelOption) => option?.supported_efforts
+  if (settings.provider === 'antigravity' && !models.length) {
+    for (const id of observedModels) modelsById.set(id, id);
+  }
+  const effortsFor = (model?: ModelOption) => model?.supported_efforts
     ?? (settings.provider === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : []);
-  const changeModel = (model?: string) => {
+  function changeModel(model?: string) {
     const next = { ...settings, model };
     const option = model ? models.find(m => m.id === model) : defaultModel;
-    if (next.effort && !supportedEfforts(option).includes(next.effort)) delete next.effort;
+    if (next.effort && !effortsFor(option).includes(next.effort)) delete next.effort;
     if (next.provider === 'codex' && !option?.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
     onChange(next);
-  };
-  const efforts = supportedEfforts(selected);
+  }
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
-    className="flex flex-wrap items-end gap-x-2 gap-y-1.5 disabled:opacity-55">
-    <Select name={ko ? '모델' : 'Model'} value={settings.model} ko={ko} fallback={defaultModel?.display_name}
-      choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>
-    {(settings.provider !== 'antigravity' || efforts.length > 0) &&
-      <Select name={ko ? '추론 강도' : 'Reasoning effort'} choices={efforts} fallback={selected?.default_effort}
-        value={efforts.find(e => e === settings.effort)} ko={ko} onChange={effort => onChange({ ...settings, effort })}/>}
+    className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
+    {settings.provider === 'antigravity' && allowModelInput && cap?.available && !models.length
+      ? <label className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] focus-within:ring-2">
+        <Cpu size={12} aria-hidden="true"/>
+        <input aria-label={ko ? '모델' : 'Model'} list={suggestionsId} value={settings.model ?? ''} autoComplete="off" spellCheck={false}
+          placeholder={ko ? '기본 모델' : 'Default model'} className="w-28 min-w-0 bg-transparent outline-none"
+          onChange={e => changeModel(e.target.value || undefined)}
+          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
+        <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>
+      </label>
+      : <Select icon={Cpu} name={ko ? '모델' : 'Model'} value={settings.model} fallback={defaultModel?.display_name ?? (ko ? '기본 모델' : 'Default model')}
+        choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
+    {(settings.provider !== 'antigravity' || effortsFor(selected).length > 0) &&
+      <Select icon={Brain} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
+        fallback={selected?.default_effort ? label(selected.default_effort) : (ko ? '자동 강도' : 'Auto effort')}
+        value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
     {settings.provider === 'codex' && <>
-      <Select name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly ko={ko}
-        choices={selected?.service_tiers.map(t => ({ id: t.id, label: t.name })) ?? []}
-        onChange={service_tier => onChange({ ...settings, service_tier })}/>
-      <Select name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} ko={ko}
-        choices={cap?.approval_policies.length ? cap.approval_policies : ['untrusted', 'on-request', 'never']}
-        onChange={approval_policy => onChange({ ...settings, approval_policy })}/>
-      <Select name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} ko={ko}
-        choices={cap?.sandbox_modes.length ? cap.sandbox_modes : ['read-only', 'workspace-write', 'danger-full-access']}
+      {!!selected?.service_tiers.length && <Select icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
+        fallback={ko ? '표준' : 'Standard'} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}
+        onChange={service_tier => onChange({ ...settings, service_tier })}/>}
+      <Select icon={Shield} name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} fallback={ko ? '기본 샌드박스' : 'Default sandbox'}
+        choices={choices(cap?.sandbox_modes.length ? cap.sandbox_modes : ['read-only', 'workspace-write', 'danger-full-access'])}
         onChange={sandbox_mode => onChange({ ...settings, sandbox_mode })}/>
+      <Select icon={LockKeyhole} name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} fallback={ko ? '기본 승인 정책' : 'Default approval'}
+        choices={choices(cap?.approval_policies.length ? cap.approval_policies : ['on-request', 'untrusted', 'never'])}
+        onChange={approval_policy => onChange({ ...settings, approval_policy })}/>
     </>}
-    {settings.provider === 'claude' && <Select name={ko ? '권한 모드' : 'Permission mode'} ko={ko}
-      choices={cap?.permission_modes.length ? cap.permission_modes : ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']}
+    {settings.provider === 'claude' && <Select icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={ko ? '기본 권한' : 'Default permission'}
+      choices={choices(cap?.permission_modes.length ? cap.permission_modes : ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'])}
       value={settings.permission_mode} onChange={permission_mode => onChange({ ...settings, permission_mode })}/>}
-    {settings.provider === 'antigravity' && <Select name={ko ? '모드' : 'Mode'} ko={ko}
-      choices={cap?.permission_modes ?? []} value={settings.mode} onChange={mode => onChange({ ...settings, mode })}/>}
+    {settings.provider === 'antigravity' && <Select icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={ko ? '기본 모드' : 'Default mode'}
+      choices={choices(cap?.permission_modes ?? [])} value={settings.mode} advertisedOnly unavailable={unavailable} onChange={mode => onChange({ ...settings, mode })}/>}
   </fieldset>;
 }
