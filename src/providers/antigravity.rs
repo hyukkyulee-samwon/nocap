@@ -36,7 +36,6 @@ fn local_email(email: Option<&str>) -> Option<&str> {
     email.map(str::trim).filter(|s| !s.is_empty())
 }
 
-#[allow(dead_code, reason = "public API for dashboard polling")]
 pub fn cached_active_local_email() -> Option<String> {
     active_email_cache().read().unwrap().clone()
 }
@@ -203,7 +202,7 @@ async fn probe_local_rpc(
     let windows = parse_summary_windows(&quota)?;
 
     Ok(AccountRecord {
-        id: format!("antigravity-local-{}", sanitize_id(&email)),
+        id: local_account_id(&email),
         provider: ProviderKind::Antigravity,
         source: AccountSource::LocalAuto,
         label: email.clone(),
@@ -226,7 +225,7 @@ async fn probe_local_rpc(
 }
 
 #[cfg(target_os = "macos")]
-async fn read_keychain_raw() -> Option<Vec<u8>> {
+async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
     let mut cmd = Command::new("/usr/bin/security");
     cmd.args([
         "find-generic-password",
@@ -239,17 +238,23 @@ async fn read_keychain_raw() -> Option<Vec<u8>> {
     .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
         .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return None;
+        .map_err(|_| "Antigravity Keychain 읽기 실패 (시간 초과)")?
+        .map_err(|e| format!("Antigravity Keychain 읽기 실패 ({e})"))?;
+    keychain_read_output(out)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn keychain_read_output(out: std::process::Output) -> Result<Option<Vec<u8>>, String> {
+    match out.status.code() {
+        Some(0) => Ok(Some(out.stdout)),
+        Some(44) => Ok(None), // errSecItemNotFound
+        _ => Err(format!("Antigravity Keychain 읽기 실패 ({})", out.status)),
     }
-    Some(out.stdout)
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn read_keychain_raw() -> Option<Vec<u8>> {
-    None
+async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
+    Err("Antigravity Keychain 읽기 실패 (macOS에서만 지원됩니다)".into())
 }
 
 fn keychain_json(raw: &[u8]) -> Option<Value> {
@@ -261,8 +266,10 @@ fn keychain_json(raw: &[u8]) -> Option<Value> {
     }
 }
 
-fn decode_keychain_payload(raw: &[u8]) -> Option<(AccountCredentials, Option<String>, Value)> {
-    let val = keychain_json(raw)?;
+fn decode_keychain_payload(
+    raw: &[u8],
+) -> Result<(AccountCredentials, Option<String>, Value), String> {
+    let val = keychain_json(raw).ok_or("Antigravity Keychain 읽기 실패 (잘못된 데이터 형식)")?;
     let tok = val.get("token").unwrap_or(&val);
     let access_token = tok
         .get("access_token")
@@ -275,7 +282,7 @@ fn decode_keychain_payload(raw: &[u8]) -> Option<(AccountCredentials, Option<Str
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     if access_token.is_none() && refresh_token.is_none() {
-        return None;
+        return Err("Antigravity Keychain 읽기 실패 (토큰 없음)".into());
     }
 
     let expires_at = tok
@@ -284,7 +291,7 @@ fn decode_keychain_payload(raw: &[u8]) -> Option<(AccountCredentials, Option<Str
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|expiry| expiry.timestamp());
     let email = local_email(val.get("id_token_email").and_then(Value::as_str)).map(str::to_owned);
-    Some((
+    Ok((
         AccountCredentials {
             access_token,
             refresh_token,
@@ -298,20 +305,34 @@ fn decode_keychain_payload(raw: &[u8]) -> Option<(AccountCredentials, Option<Str
     ))
 }
 
-pub async fn read_local_auth_credentials() -> Option<(AccountCredentials, Option<String>)> {
+pub async fn read_local_auth_credentials_checked()
+-> Result<Option<(AccountCredentials, Option<String>)>, String> {
     let _guard = KEYCHAIN_IO.lock().await;
-    let decoded = read_keychain_raw()
-        .await
-        .as_deref()
-        .and_then(decode_keychain_payload);
-    let credentials = decoded.map(|(creds, email, _)| (creds, email));
-    set_cached_active_local_email(credentials.as_ref().and_then(|(_, email)| email.clone()));
-    credentials
+    apply_keychain_read(read_keychain_raw_checked().await)
+}
+
+fn apply_keychain_read(
+    read: Result<Option<Vec<u8>>, String>,
+) -> Result<Option<(AccountCredentials, Option<String>)>, String> {
+    let Some(raw) = read? else {
+        set_cached_active_local_email(None);
+        return Ok(None);
+    };
+    let (credentials, email, _) = decode_keychain_payload(&raw)?;
+    if email.is_some() {
+        set_cached_active_local_email(email.clone());
+    }
+    Ok(Some((credentials, email)))
+}
+
+pub async fn read_local_auth_credentials() -> Option<(AccountCredentials, Option<String>)> {
+    read_local_auth_credentials_checked().await.ok().flatten()
 }
 
 #[allow(dead_code, reason = "public API for background cache refresh")]
 pub async fn refresh_active_local_email_cache() -> Option<String> {
-    read_local_auth_credentials().await?.1
+    let _ = read_local_auth_credentials_checked().await;
+    cached_active_local_email()
 }
 
 pub async fn discover_keychain() -> Option<AccountRecord> {
@@ -319,9 +340,17 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
     Some(keychain_account(credentials, email))
 }
 
+fn local_account_id(email: &str) -> String {
+    format!("antigravity-local-{}", sanitize_id(email))
+}
+
 fn keychain_account(credentials: AccountCredentials, email: Option<String>) -> AccountRecord {
+    let email = local_email(email.as_deref()).map(str::to_owned);
     AccountRecord {
-        id: "antigravity-keychain-default".into(),
+        id: email
+            .as_deref()
+            .map(local_account_id)
+            .unwrap_or_else(|| "antigravity-keychain-default".into()),
         provider: ProviderKind::Antigravity,
         source: AccountSource::LocalAuto,
         label: email
@@ -392,11 +421,17 @@ fn build_keychain_payload(
     }
 
     let (creds, email) = switch_target(account)?;
+    let refresh_token = creds
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("");
     let (expiry, expires_in) = match creds.expires_at {
         Some(ts) => (
             DateTime::from_timestamp(ts, 0).ok_or("Antigravity 토큰 만료 시간 오류")?,
             ts.saturating_sub(now.timestamp()).clamp(0, 3600),
         ),
+        None if !refresh_token.is_empty() => (now - chrono::Duration::seconds(60), 0),
         None => (now + chrono::Duration::seconds(3500), 3599),
     };
     let expiry = expiry.with_timezone(&Local);
@@ -425,17 +460,11 @@ fn build_keychain_payload(
     }
     extra.remove("id_token_email");
     let auth_method = extra.remove("auth_method");
-    let writer_id = extra
-        .remove("writer_id")
-        .as_ref()
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let mut bytes = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut bytes);
-            URL_SAFE_NO_PAD.encode(bytes)
-        });
+    extra.remove("writer_id");
+    let mut writer_bytes = [0u8; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut writer_bytes)
+        .map_err(|_| "Antigravity Keychain writer_id 생성 실패")?;
     let payload = Payload {
         token: Token {
             access_token: creds
@@ -444,11 +473,7 @@ fn build_keychain_payload(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(""),
             token_type: "Bearer",
-            refresh_token: creds
-                .refresh_token
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(""),
+            refresh_token,
             expiry: expiry.to_rfc3339_opts(SecondsFormat::Secs, true),
             expires_in,
         },
@@ -457,7 +482,7 @@ fn build_keychain_payload(
             .and_then(Value::as_str)
             .unwrap_or("consumer"),
         id_token_email: email,
-        writer_id,
+        writer_id: URL_SAFE_NO_PAD.encode(writer_bytes),
         extra,
     };
     let bytes = serde_json::to_vec(&payload).map_err(|_| "Antigravity Keychain 인코딩 실패")?;
@@ -497,7 +522,10 @@ pub async fn activate_local_account(account: &AccountRecord) -> Result<Option<St
 
     switch_target(account)?;
     let _guard = KEYCHAIN_IO.lock().await;
-    let existing = read_keychain_raw().await.as_deref().and_then(keychain_json);
+    let existing = match read_keychain_raw_checked().await? {
+        Some(raw) => Some(decode_keychain_payload(&raw)?.2),
+        None => None,
+    };
     let payload = build_keychain_payload(existing.as_ref(), account, Utc::now())?;
     let line = keychain_write_line(&payload)?;
     let write = async {
@@ -1442,7 +1470,7 @@ mod tests {
 
     #[test]
     fn reads_wrapped_and_raw_keychain_items() {
-        let raw = br#"{"token":{"access_token":"test-access","refresh_token":"test-refresh","expiry":"2026-12-05T11:27:06+09:00"},"id_token_email":" test@example.test ","writer_id":"fixture"}"#;
+        let raw = br#"{"token":{"access_token":"test-access","refresh_token":"test-refresh","expiry":"2026-12-05T11:27:06+09:00"},"id_token_email":" Test+2@example.test ","writer_id":"fixture"}"#;
         let wrapped = format!("go-keyring-base64:{}\n", STANDARD.encode(raw));
         let expected_expiry: DateTime<Utc> = "2026-12-05T02:27:06Z".parse().unwrap();
         for bytes in [raw.as_slice(), wrapped.as_bytes()] {
@@ -1450,9 +1478,11 @@ mod tests {
             assert_eq!(creds.access_token.as_deref(), Some("test-access"));
             assert_eq!(creds.refresh_token.as_deref(), Some("test-refresh"));
             assert_eq!(creds.expires_at, Some(expected_expiry.timestamp()));
-            assert_eq!(email.as_deref(), Some("test@example.test"));
+            assert_eq!(email.as_deref(), Some("Test+2@example.test"));
             assert_eq!(value, serde_json::from_slice::<Value>(raw).unwrap());
             let record = keychain_account(creds.clone(), email);
+            assert_eq!(record.id, "antigravity-local-test-2-example-test");
+            assert_eq!(record.label, "Test+2@example.test");
             assert_eq!(record.email.as_deref(), Some(record.label.as_str()));
             assert_eq!(record.credentials, Some(creds));
         }
@@ -1466,7 +1496,7 @@ mod tests {
             b"[]",
             br#"{"token":{"refresh_token":"  "}}"#,
         ] {
-            assert!(decode_keychain_payload(bytes).is_none());
+            assert!(decode_keychain_payload(bytes).is_err());
         }
         let (creds, email, _) = decode_keychain_payload(
             br#"{"refresh_token":"test-refresh","expiry":"invalid","id_token_email":" "}"#,
@@ -1476,10 +1506,9 @@ mod tests {
         assert_eq!(creds.refresh_token.as_deref(), Some("test-refresh"));
         assert_eq!(creds.access_token, None);
         assert_eq!(creds.expires_at, None);
-        assert_eq!(
-            keychain_account(creds, email).label,
-            "Antigravity 로컬 계정"
-        );
+        let record = keychain_account(creds, email);
+        assert_eq!(record.id, "antigravity-keychain-default");
+        assert_eq!(record.label, "Antigravity 로컬 계정");
     }
 
     #[test]
@@ -1487,23 +1516,27 @@ mod tests {
         let existing = json!({
             "token": {"access_token": "previous-access", "obsolete": 42},
             "id_token_email": "previous@example.test",
-            "writer_id": "preserved-writer",
+            "writer_id": "previous-writer",
             "auth_method": "fixture-method",
             "extension": {"nested": [true, 7, null]}
         });
         let account = fixture_account();
         let wrapped = build_keychain_payload(Some(&existing), &account, fixture_now()).unwrap();
+        let (creds, email, value) = decode_keychain_payload(wrapped.as_bytes()).unwrap();
+        let writer = value["writer_id"].as_str().unwrap();
+        assert_ne!(writer, existing["writer_id"].as_str().unwrap());
+        let next = build_keychain_payload(Some(&value), &account, fixture_now()).unwrap();
+        assert_ne!(keychain_json(next.as_bytes()).unwrap()["writer_id"], writer);
         let expiry = (fixture_now() + chrono::Duration::seconds(1200))
             .with_timezone(&chrono::Local)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let expected = format!(
-            r#"{{"token":{{"access_token":"test-access","token_type":"Bearer","refresh_token":"test-refresh","expiry":"{expiry}","expires_in":1200}},"auth_method":"fixture-method","id_token_email":"target@example.test","writer_id":"preserved-writer","extension":{{"nested":[true,7,null]}}}}"#
+            r#"{{"token":{{"access_token":"test-access","token_type":"Bearer","refresh_token":"test-refresh","expiry":"{expiry}","expires_in":1200}},"auth_method":"fixture-method","id_token_email":"target@example.test","writer_id":"{writer}","extension":{{"nested":[true,7,null]}}}}"#
         );
         assert_eq!(
             wrapped,
             format!("go-keyring-base64:{}", STANDARD.encode(expected))
         );
-        let (creds, email, _) = decode_keychain_payload(wrapped.as_bytes()).unwrap();
         assert_eq!(Some(creds), account.credentials);
         assert_eq!(email.as_deref(), Some("target@example.test"));
     }
@@ -1520,8 +1553,8 @@ mod tests {
         for previous in [None, Some(&existing)] {
             let wrapped = build_keychain_payload(previous, &account, fixture_now()).unwrap();
             let (creds, _, value) = decode_keychain_payload(wrapped.as_bytes()).unwrap();
-            assert_eq!(creds.expires_at, Some(fixture_now().timestamp() + 3500));
-            assert_eq!(value["token"]["expires_in"], 3599);
+            assert_eq!(creds.expires_at, Some(fixture_now().timestamp() - 60));
+            assert_eq!(value["token"]["expires_in"], 0);
             assert_eq!(value["token"]["access_token"], "");
             assert_eq!(value["token"]["refresh_token"], "test-refresh");
             assert_eq!(value["auth_method"], "consumer");
@@ -1534,6 +1567,23 @@ mod tests {
             writers.push(writer);
         }
         assert_ne!(writers[0], writers[1]);
+    }
+
+    #[test]
+    fn unknown_access_token_age_expires_immediately_if_refreshable() {
+        let mut account = fixture_account();
+        account.credentials.as_mut().unwrap().expires_at = None;
+        for (refresh, offset, expires_in) in [
+            (Some("test-refresh"), -60, 0),
+            (Some("  "), 3500, 3599),
+            (None, 3500, 3599),
+        ] {
+            account.credentials.as_mut().unwrap().refresh_token = refresh.map(str::to_owned);
+            let wrapped = build_keychain_payload(None, &account, fixture_now()).unwrap();
+            let (creds, _, value) = decode_keychain_payload(wrapped.as_bytes()).unwrap();
+            assert_eq!(creds.expires_at, Some(fixture_now().timestamp() + offset));
+            assert_eq!(value["token"]["expires_in"], expires_in);
+        }
     }
 
     #[test]
@@ -1593,7 +1643,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn classifies_keychain_exit_status_without_exposing_command_output() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |status, stdout: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: stdout.into(),
+            stderr: b"fixture diagnostic".into(),
+        };
+        for bytes in [b"fixture item".as_slice(), b""] {
+            assert_eq!(
+                keychain_read_output(output(0, bytes)),
+                Ok(Some(bytes.into()))
+            );
+        }
+        assert_eq!(keychain_read_output(output(44 << 8, b"")), Ok(None));
+        for status in [1 << 8, 36 << 8, 9] {
+            let error = keychain_read_output(output(status, b"fixture item")).unwrap_err();
+            assert!(error.starts_with("Antigravity Keychain 읽기 실패"));
+            assert!(!error.contains("fixture"));
+        }
+    }
+
+    #[test]
+    fn checked_read_preserves_cached_email_until_item_absence_is_confirmed() {
+        let _guard = KEYCHAIN_IO.blocking_lock();
+        let item = br#"{"refresh_token":"test-refresh","id_token_email":" active@example.test "}"#;
+        let (_, email) = apply_keychain_read(Ok(Some(item.to_vec())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(email.as_deref(), Some("active@example.test"));
+        assert_eq!(cached_active_local_email(), email);
+
+        let error = "Antigravity Keychain 읽기 실패 (시간 초과)";
+        assert_eq!(apply_keychain_read(Err(error.into())).unwrap_err(), error);
+        assert_eq!(cached_active_local_email(), email);
+        assert!(apply_keychain_read(Ok(Some(b"not-json".to_vec()))).is_err());
+        assert_eq!(cached_active_local_email(), email);
+        let anonymous = br#"{"refresh_token":"test-refresh"}"#;
+        let (_, missing_email) = apply_keychain_read(Ok(Some(anonymous.to_vec())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing_email, None);
+        assert_eq!(cached_active_local_email(), email);
+
+        assert!(apply_keychain_read(Ok(None)).unwrap().is_none());
+        assert_eq!(cached_active_local_email(), None);
+    }
+
+    #[test]
     fn tracks_local_email_and_only_commits_successful_switches() {
+        let _guard = KEYCHAIN_IO.blocking_lock();
         set_cached_active_local_email(Some("  \n".into()));
         assert_eq!(cached_active_local_email(), None);
         cache_rpc_email_if_missing(Some("  rpc@example.test "));
