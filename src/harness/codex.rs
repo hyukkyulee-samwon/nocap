@@ -845,9 +845,13 @@ fn update(
             status: string(&v["turn"], "status")?,
             error: string(&v["turn"]["error"], "message").or_else(|| string(&v["turn"], "error")),
         },
-        "item/started" | "item/completed" => Payload::ItemUpserted {
-            item: native_item(&v["item"], turn)?,
-        },
+        "item/started" | "item/completed" => {
+            let mut item = native_item(&v["item"], turn)?;
+            item.status.get_or_insert_with(|| {
+                if method == "item/started" { "inProgress" } else { "completed" }.into()
+            });
+            Payload::ItemUpserted { item }
+        }
         "item/agentMessage/delta" => {
             let (item_id, delta) = delta()?;
             Payload::TextDelta { item_id, delta }
@@ -1227,6 +1231,16 @@ mod tests {
     }
     fn manager() -> HarnessManager {
         HarnessManager::with_binaries("no-codex", "no-claude", "no-agy")
+    }
+
+    #[test]
+    fn native_item_status_defaults_follow_the_notification() {
+        let mut frame = json!({"item": {"id": "m", "type": "agentMessage", "text": "hi"}});
+        for (method, expected) in [("item/started", "inProgress"), ("item/completed", "completed")] {
+            assert_eq!(upserted(method, frame.clone(), none).status.as_deref(), Some(expected));
+        }
+        frame["item"]["status"] = json!("failed");
+        assert_eq!(upserted("item/completed", frame, none).status.as_deref(), Some("failed"));
     }
 
     #[test]

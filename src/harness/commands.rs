@@ -36,13 +36,13 @@ const CODEX: &[Builtin] = &[
     ("usage", "View account usage or use a usage limit reset", None, &[], "local"),
     ("mcp", "List MCP tools", None, &[], "rpc"),
     ("skills", "Use skills to improve how Codex performs specific tasks", None, &[], "rpc"),
-    ("init", "Create an AGENTS.md file with instructions for Codex", None, &[], "passthrough"),
+    ("init", "Create an AGENTS.md file with instructions for Codex", None, &[], "local"),
     ("mention", "Mention a file", None, &[], "local"),
     ("copy", "Copy the last response", None, &[], "local"),
     ("export", "Export the conversation as markdown", None, &[], "local"),
     ("worktree", "Start or continue a conversation in a new worktree", None, &[], "local"),
-    ("goal", "Set or view the goal for a long-running task", None, &[], "passthrough"),
-    ("recap", "Summarize the current conversation now", None, &[], "passthrough"),
+    ("goal", "Set or view the goal for a long-running task", None, &[], "local"),
+    ("recap", "Summarize the current conversation now", None, &[], "local"),
     ("agents", "Open the agent command center", None, &[], "local"),
     ("subagents", "Switch between this session's subagents", None, &[], "local"),
     ("hooks", "View and manage lifecycle hooks", None, &[], "local"),
@@ -76,13 +76,13 @@ const CLAUDE: &[Builtin] = &[
     ("rename", "Rename the current conversation", Some("<title>"), &["name"], "local"),
     ("export", "Export the conversation as markdown", None, &[], "local"),
     ("resume", "Resume a previous session", None, &[], "local"),
-    ("memory", "View or edit project memory files", None, &[], "passthrough"),
+    ("memory", "View or edit project memory files", None, &[], "local"),
     ("mcp", "Inspect connected MCP servers", None, &[], "passthrough"),
     ("hooks", "Inspect configured lifecycle hooks", None, &[], "local"),
     ("permissions", "Manage tool permission rules", None, &["allowed-tools"], "local"),
     ("init", "Initialize CLAUDE.md instructions for this repo", None, &[], "passthrough"),
     ("help", "Show available Claude Code commands", None, &[], "local"),
-    ("doctor", "Check Claude Code installation health", None, &["checkup"], "passthrough"),
+    ("doctor", "Check Claude Code installation health", None, &["checkup"], "local"),
     ("tasks", "List active background tasks", None, &["bashes"], "local"),
     ("skills", "List available Claude skills", None, &[], "local"),
     ("config", "View or update Claude settings", None, &["settings"], "local"),
@@ -117,18 +117,18 @@ const ANTIGRAVITY: &[Builtin] = &[
     ("rename", "Rename the current conversation", Some("<title>"), &[], "local"),
     ("model", "Set a model, or run a single prompt on another model", None, &[], "local"),
     ("effort", "Set reasoning effort level", None, &[], "local"),
-    ("mcp", "Manage MCP servers", None, &[], "passthrough"),
-    ("plugin", "Manage, discover, install, enable, and disable plugins", None, &["plugins"], "passthrough"),
+    ("mcp", "Manage MCP servers", None, &[], "local"),
+    ("plugin", "Manage, discover, install, enable, and disable plugins", None, &["plugins"], "local"),
     ("skills", "List available skills", None, &[], "local"),
     ("hooks", "Manage hook configurations for tool events", None, &[], "local"),
     ("permissions", "Manage tool permissions", None, &[], "local"),
     ("usage", "View model quota usage", None, &["quota"], "local"),
-    ("credits", "Show remaining G1 credits", None, &[], "passthrough"),
+    ("credits", "Show remaining G1 credits", None, &[], "local"),
     ("tasks", "View background tasks", None, &[], "local"),
     ("artifact", "View and review artifacts", None, &[], "local"),
     ("open", "Open a file or view opened/edited files", Some("<file_path>"), &[], "local"),
-    ("codesearch", "Search code in the workspace", Some("<query>"), &["cs", "search"], "passthrough"),
-    ("context", "Inspect conversation context usage", None, &[], "passthrough"),
+    ("codesearch", "Search code in the workspace", Some("<query>"), &["cs", "search"], "local"),
+    ("context", "Inspect conversation context usage", None, &[], "local"),
     ("help", "Show available commands and keybindings", None, &[], "local"),
 ];
 
@@ -439,6 +439,21 @@ pub fn discover_commands(
     discover_under(provider, home.as_deref(), cwd.map(Path::new), live_commands)
 }
 
+fn builtin_table(provider: Provider) -> &'static [Builtin] {
+    match provider {
+        Provider::Claude => CLAUDE,
+        Provider::Codex => CODEX,
+        Provider::Antigravity => ANTIGRAVITY,
+    }
+}
+
+pub(super) fn reserved_slash(provider: Provider, name: &str) -> bool {
+    matches!(name, "help" | "status" | "allowed-tools")
+        || builtin_table(provider).iter().any(|&(command, _, _, aliases, execution)| {
+            execution != "passthrough" && (command == name || aliases.contains(&name))
+        })
+}
+
 fn discover_under(
     provider: Provider,
     home: Option<&Path>,
@@ -455,12 +470,7 @@ fn discover_under(
         aliases: Vec::new(),
         execution: None,
     };
-    let builtins = match provider {
-        Provider::Claude => CLAUDE,
-        Provider::Codex => CODEX,
-        Provider::Antigravity => ANTIGRAVITY,
-    };
-    for &(name, description, argument_hint, aliases, execution) in builtins {
+    for &(name, description, argument_hint, aliases, execution) in builtin_table(provider) {
         catalog.insert(SlashCommandInfo {
             argument_hint: argument_hint.map(Into::into),
             aliases: aliases.iter().map(|&alias| alias.into()).collect(),
@@ -531,13 +541,14 @@ fn discover_under(
     catalog.entries
 }
 
-/// The full catalog as seen from `home` alone, for capability probes that have no thread cwd.
+/// Capability probes omit the cwd; thread commands include the project catalog.
 pub(super) async fn command_entries(
     provider: Provider,
     home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
     live: Vec<String>,
 ) -> Vec<SlashCommandInfo> {
-    tokio::task::spawn_blocking(move || discover_under(provider, home.as_deref(), None, &live))
+    tokio::task::spawn_blocking(move || discover_under(provider, home.as_deref(), cwd.as_deref(), &live))
         .await
         .expect("command discovery worker panicked")
 }
@@ -549,7 +560,7 @@ pub(super) async fn command_names(
     home: Option<PathBuf>,
     live: Vec<String>,
 ) -> Vec<String> {
-    command_entries(provider, home, live)
+    command_entries(provider, home, None, live)
         .await
         .into_iter()
         .map(legacy_command_name)
@@ -839,7 +850,9 @@ mod tests {
         assert_eq!(review.description, "Review my current changes and find issues");
         assert_eq!(review.argument_hint.as_deref(), Some("[target]"));
         assert_eq!(review.execution.as_deref(), Some("rpc"));
-        assert_eq!(find(&codex, "init").unwrap().execution.as_deref(), Some("passthrough"));
+        for name in ["init", "goal", "recap"] {
+            assert_eq!(find(&codex, name).unwrap().execution.as_deref(), Some("local"));
+        }
         assert_eq!(find(&codex, "rename").unwrap().argument_hint.as_deref(), Some("<title>"));
         assert!(codex.iter().all(|c| c.aliases.is_empty()));
 
@@ -850,6 +863,9 @@ mod tests {
         assert_eq!(btw.execution.as_deref(), Some("side"));
         for absent in ["side", "review", "agents", "cost", "new", "grill-me", "worktree"] {
             assert!(find(&claude, absent).is_none(), "claude {absent}");
+        }
+        for name in ["memory", "doctor"] {
+            assert_eq!(find(&claude, name).unwrap().execution.as_deref(), Some("local"));
         }
         assert_eq!(find(&claude, "usage").unwrap().aliases, ["cost", "stats"]);
         assert_eq!(find(&claude, "clear").unwrap().aliases, ["reset", "new"]);
@@ -872,6 +888,9 @@ mod tests {
         }
         assert_eq!(names(&agy)[..3], ["goal", "compact", "plan"]);
         assert!(agy[..10].iter().all(|c| c.execution.as_deref() == Some("passthrough")));
+        for name in ["mcp", "plugin", "codesearch", "context", "credits"] {
+            assert_eq!(find(&agy, name).unwrap().execution.as_deref(), Some("local"));
+        }
         assert_eq!(find(&agy, "codesearch").unwrap().aliases, ["cs", "search"]);
         assert_eq!(find(&agy, "plugin").unwrap().aliases, ["plugins"]);
         assert_eq!(find(&agy, "copy").unwrap().argument_hint.as_deref(), Some("[n|btw]"));
@@ -1100,7 +1119,7 @@ mod tests {
         let claude = command_names(Provider::Claude, Some(home.0.clone()), vec!["live".into()]).await;
         assert!(["btw", "pdf", "live"].iter().all(|name| claude.iter().any(|c| c == name)));
         assert!(!claude.iter().any(|name| name.starts_with('$') || name == "side"));
-        let entries = command_entries(Provider::Codex, Some(home.0.clone()), Vec::new()).await;
+        let entries = command_entries(Provider::Codex, Some(home.0.clone()), None, Vec::new()).await;
         assert_eq!(entries.len(), codex.len());
         assert_eq!(find(&entries, "imagegen").unwrap().trigger, "$");
     }
