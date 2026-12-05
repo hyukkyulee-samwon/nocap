@@ -1,3 +1,4 @@
+use crate::state::ConnectionStatus;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,22 @@ pub enum DisconnectReason {
     ManualDisconnect,
     // The paired address no longer leads to the Mac, so only pairing again can help.
     EndpointGone,
+}
+
+impl DisconnectReason {
+    pub(crate) fn terminal_status(self) -> ConnectionStatus {
+        match self {
+            Self::AuthRevoked => ConnectionStatus::AuthRevoked,
+            Self::UpdateRequired => ConnectionStatus::UpdateRequired,
+            Self::EndpointGone => ConnectionStatus::RepairRequired {
+                message: "endpoint_gone".into(),
+            },
+            Self::TlsError => ConnectionStatus::Error {
+                message: "tls_verification_failed".into(),
+            },
+            _ => ConnectionStatus::Disconnected,
+        }
+    }
 }
 
 pub fn should_retry(reason: DisconnectReason) -> bool {
@@ -53,5 +70,26 @@ impl BackoffPolicy {
 
     pub fn reset(&mut self) {
         self.attempt = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_verification_has_a_localizable_error_and_only_endpoint_loss_requests_repair() {
+        assert_eq!(
+            DisconnectReason::TlsError.terminal_status(),
+            ConnectionStatus::Error {
+                message: "tls_verification_failed".into()
+            }
+        );
+        assert_eq!(
+            DisconnectReason::EndpointGone.terminal_status(),
+            ConnectionStatus::RepairRequired {
+                message: "endpoint_gone".into()
+            }
+        );
     }
 }

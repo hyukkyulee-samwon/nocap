@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,52 +31,74 @@ import kotlinx.serialization.json.JsonNull
 private val standardDecisions = listOf("accept", "accept_session", "decline", "cancel")
 private val PrettyInput = Json { prettyPrint = true }
 
+internal class ApprovalChoices(
+    approvals: List<ApprovalRequest>, selected: String?, submitted: ApprovalRequest?, ack: CommandAckState?,
+) {
+    private val resolved = submitted?.approvalId?.takeIf { ack?.ok == true }
+    val remaining = approvals.filterNot { it.approvalId == resolved }
+    val request = remaining.find { it.approvalId == selected } ?: when {
+        resolved != null -> null
+        submitted != null -> remaining.find { it.approvalId == submitted.approvalId }
+            ?: remaining.firstOrNull()?.takeIf { ack?.ok == false }
+        selected == null -> remaining.firstOrNull()
+        else -> null
+    }
+    val rejected = submitted?.takeIf { ack?.ok == false }
+}
+
+internal fun UserInputQuestion.wireAnswers(chosen: List<String>): List<String> =
+    if (options.isEmpty()) chosen.map { it.trim() }.filter(String::isNotEmpty) else chosen
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ApprovalBottomSheet(
     approvals: List<ApprovalRequest>, allowApprovals: Boolean, enabled: Boolean, onDismiss: () -> Unit,
     submitted: ApprovalRequest?, ack: CommandAckState?, skin: ProviderChatSkin? = null,
+    initialApprovalId: String? = null,
     onResolve: (ApprovalRequest, String, Map<String, List<String>>?) -> Unit,
 ) {
-    val remaining = if (submitted != null && ack?.ok == true) approvals.filterNot { it.approvalId == submitted.approvalId } else approvals
-    var selected by remember { mutableStateOf<String?>(null) }
-    val request = remaining.find { it.approvalId == selected }
-        ?: submitted?.takeUnless { ack?.ok == true } ?: remaining.firstOrNull()
-    if (request == null) {
+    var selected by rememberSaveable(initialApprovalId) { mutableStateOf(initialApprovalId) }
+    val choices = ApprovalChoices(approvals, selected, submitted, ack)
+    val request = choices.request
+    if (choices.remaining.isEmpty() && (submitted == null || ack?.ok == true)) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    val answers = remember(request.approvalId, request.revision) { mutableStateMapOf<String, List<String>>() }
-    val offered = request.options.map { it.id }.ifEmpty { standardDecisions }
-    // Without the approval permission the sheet is a preview: nothing here can be answered.
-    val editable = enabled && allowApprovals
-    val answered = request.questions.all { question -> answers[question.id].orEmpty().any { it.isNotBlank() } }
-    fun resolve(decision: String) {
-        val rejecting = decision in setOf("cancel", "decline")
-        // The Mac expects exactly one entry per question, each with trimmed non-empty values.
-        val values = if (rejecting || request.questions.isEmpty()) null
-        else request.questions.associate { question -> question.id to answers[question.id].orEmpty().map { it.trim() }.filter { it.isNotEmpty() } }
-        onResolve(request, decision, values)
-    }
-
     val buttonShape = skin?.buttonShape ?: ButtonDefaults.shape
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // The asking provider's mark, so a request is never answered for the wrong agent.
-                if (skin != null) ProviderEmblem(request.provider, size = 22.dp, dark = skin.dark)
-                Pill(stringResource(R.string.approval_needed_for, request.provider.label), amber())
+            choices.rejected?.let { failed ->
+                val reason = errorText(ack?.error ?: stringResource(R.string.approval_declined_by_mac))
+                Text("${failed.title} — $reason", color = MaterialTheme.colorScheme.error)
             }
-            if (remaining.size > 1) {
+            if (request == null && choices.remaining.isNotEmpty()) Text(stringResource(R.string.approval_choose_next))
+            if (choices.remaining.size > 1 || (request == null && choices.remaining.isNotEmpty())) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    remaining.forEachIndexed { index, approval ->
-                        FilterChip(approval.approvalId == request.approvalId, { selected = approval.approvalId },
+                    choices.remaining.forEachIndexed { index, approval ->
+                        FilterChip(approval.approvalId == request?.approvalId, { selected = approval.approvalId },
                             enabled = submitted == null || ack != null,
                             label = { Text(stringResource(R.string.approval_request_n, index + 1)) })
                     }
                 }
+            }
+            if (submitted != null && ack == null) Text(stringResource(R.string.waiting_for_mac), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (request == null) return@Column
+            val answers = remember(request.approvalId, request.revision) { mutableStateMapOf<String, List<String>>() }
+            val offered = request.options.map { it.id }.ifEmpty { standardDecisions }
+            val editable = enabled && allowApprovals
+            val answered = request.questions.all { it.wireAnswers(answers[it.id].orEmpty()).isNotEmpty() }
+            fun resolve(decision: String) {
+                val values = if (decision in setOf("cancel", "decline") || request.questions.isEmpty()) null
+                    else request.questions.associate { it.id to it.wireAnswers(answers[it.id].orEmpty()) }
+                selected = request.approvalId
+                onResolve(request, decision, values)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // The asking provider's mark, so a request is never answered for the wrong agent.
+                if (skin != null) ProviderEmblem(request.provider, size = 22.dp, dark = skin.dark)
+                Pill(stringResource(R.string.approval_needed_for, request.provider.label), amber())
             }
             // Claude sends only a tool name and its JSON input. The command or edit inside is what is being approved.
             val derived = remember(request.toolName, request.toolInput) { ToolCallRules.approvalView(request.toolName, request.toolInput) }
@@ -136,11 +159,6 @@ internal fun ApprovalBottomSheet(
             }
 
             HorizontalDivider(Modifier.padding(vertical = 2.dp))
-            if (submitted?.approvalId == request.approvalId) {
-                if (ack == null) Text(stringResource(R.string.waiting_for_mac), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                else if (!ack.ok) Text(errorText(ack.error ?: stringResource(R.string.approval_declined_by_mac)), color = MaterialTheme.colorScheme.error)
-            }
-
             if (!allowApprovals) {
                 Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

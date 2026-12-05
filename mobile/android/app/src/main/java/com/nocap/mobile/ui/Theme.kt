@@ -43,7 +43,7 @@ private val Night = darkColorScheme(
 )
 
 // Clean Pro.
-private val Day = lightColorScheme(
+internal val Day = lightColorScheme(
     primary = Ink, onPrimary = Color.White,
     primaryContainer = Color(0xFFE5E7EB), onPrimaryContainer = Ink,
     inversePrimary = Paper,
