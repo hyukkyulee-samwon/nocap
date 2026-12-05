@@ -125,6 +125,8 @@ function groupBucket(iso: string, ko: boolean): string {
 
 export default function SessionsView({ lang, privacy, accounts, recommendations, onActivateCodex, onOpenPairing, onToast }: Props) {
   const ko = lang === 'ko';
+  const privacyRef = useRef(privacy);
+  useLayoutEffect(() => { privacyRef.current = privacy; }, [privacy]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -654,20 +656,28 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         auto_send: false,
       });
       if (res.copied_prompt) setDraftPrompt(prev => prev === prompt ? '' : prev);
+      const privateToast = privacy || privacyRef.current;
+      if (!res.deep_linked && res.paste_hint) {
+        if (!privateToast) onToast(res.paste_hint);
+        else if (res.copied_prompt) onToast(ko ? '앱에서 대화를 선택하고 복사한 프롬프트를 붙여넣으세요.' : 'Select the conversation in the app and paste the copied prompt.');
+        else onToast(ko ? '앱을 열었습니다. 앱에서 대화를 선택하세요.' : 'App opened. Select the conversation in the app.');
+        return;
+      }
+      const appName = provider === 'claude' && privateToast ? 'Claude' : res.app_opened;
       onToast(
         provider === 'antigravity' && res.copied_prompt
           ? (ko ? '프롬프트를 복사했습니다. 앱에서 대화를 선택하고 붙여넣으세요.' : 'Prompt copied. Select the conversation in Antigravity and paste.')
           : res.deep_linked
           ? ko
-            ? `${res.app_opened}의 해당 대화로 바로 이동했습니다.`
-            : `Opened exact thread in ${res.app_opened}.`
+            ? `${appName}의 해당 대화로 바로 이동했습니다.`
+            : `Opened exact thread in ${appName}.`
           : provider === 'antigravity'
             ? ko
               ? 'Antigravity 앱을 열었습니다. (외부 대화 딥링크 미지원 — 앱에서 대화를 선택해 주세요)'
               : 'Focused Antigravity app (Antigravity has no external thread deep link yet).'
             : ko
-              ? `${res.app_opened} 앱을 열었습니다.`
-              : `Opened ${res.app_opened}`,
+              ? `${appName} 앱을 열었습니다.`
+              : `Opened ${appName}`,
       );
     } catch (e) {
       const rawMsg = e instanceof Error ? e.message : 'Failed to send prompt';
@@ -678,7 +688,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             : 'This thread is already active in Codex Desktop. Click "Open Thread in Codex" to continue directly.',
         );
       } else {
-        onToast(privacy ? (ko ? '요청 실패' : 'Request failed') : rawMsg);
+        onToast(privacy || privacyRef.current ? (ko ? '요청 실패' : 'Request failed') : rawMsg);
       }
     } finally {
       setLaunching(false);
@@ -996,6 +1006,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                               <div className="truncate text-[13px] leading-snug">
                                 {maskText(stripMarkdownPreview(s.title), ko ? `${meta.name} 대화` : `${meta.name} chat`)}
                               </div>
+                              <ClaudeProfilePill session={s} privacy={privacy} ko={ko} compact/>
                             </div>
                             {/* The live thread's state lives on this row; it has no row of its own. */}
                             {approvals > 0 ? (
@@ -1266,6 +1277,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               <div className="contents">
                 <ThreadTitle provider={selectedSummary.provider} className="max-w-64"
                   title={privacy ? providerStyle[selectedSummary.provider].name : stripMarkdownPreview(selectedSummary.title)}/>
+                <ClaudeProfilePill session={selectedSummary} privacy={privacy} ko={ko}/>
                 {linkedThread && <button type="button" disabled={!detail || launching}
                   onClick={() => detail && enterLive(linkedThread, detail.messages)}
                   className={headerPill + headerAction + ' ' + providerStyle[selectedSummary.provider].pill}>
@@ -1757,6 +1769,16 @@ function ThreadTitle({ provider, title, className = '' }: { provider: ProviderKi
     <ProviderMark provider={provider} size={provider === 'codex' ? 19 : 21} className="text-[var(--ink)]"/>
     <h2 title={title} className={'min-w-0 truncate text-[var(--ink)] ' + titleFace[provider] + ' ' + className}>{title}</h2>
   </>;
+}
+
+function ClaudeProfilePill({ session, privacy, ko, compact = false }: {
+  session: SessionSummary; privacy: boolean; ko: boolean; compact?: boolean;
+}) {
+  const label = session.profile_label?.trim();
+  if (session.provider !== 'claude' || !label) return null;
+  const display = privacy ? (ko ? '전용 프로필' : 'Isolated profile') : label;
+  return <span title={display} className={'block w-fit min-w-0 truncate rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] ' +
+    (compact ? 'mt-0.5 max-w-full px-1.5 text-[10px]' : 'max-w-48 px-2 py-0.5 text-[11.5px]')}>{display}</span>;
 }
 
 function WorkspacePill({ provider, label, title }: { provider: ProviderKind; label: string; title?: string }) {
