@@ -222,6 +222,7 @@
     <string name="continue_in_cli">CLI에서 이어가기 (맥락 포함)</string>
     <string name="opening_chat">여는 중…</string>
     <string name="read_only_hint">읽기 전용 — Mac에서 채팅 권한을 켜세요</string>
+    <string name="plan_feedback_hint">Claude가 계획에서 어떤 부분을 수정하면 좋을까요? (선택 사항)</string>
     <string name="plan_only_badge">계획 전용</string>
     <string name="error_antigravity_desktop_only">Antigravity 데스크톱 앱 전용 대화입니다. CLI 이어가기로 새 대화를 시작해 주세요.</string>
     <string name="error_approval_scope_required">이 모드를 쓰려면 Mac에서 이 휴대폰의 승인 권한을 켜 주세요.</string>

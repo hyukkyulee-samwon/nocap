@@ -4,6 +4,7 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.ChatItem
 import com.nocap.mobile.core.HarnessThreadSummary
 import com.nocap.mobile.core.Provider
+import com.nocap.mobile.core.ProviderSettings
 import com.nocap.mobile.core.RecentWorkspace
 import com.nocap.mobile.core.RemoteRecentSession
 import java.text.Normalizer
@@ -24,6 +25,9 @@ internal object SettingsRules {
 
     fun isDangerous(value: String?, provider: Provider? = null): Boolean =
         value in dangerous || (provider == Provider.Antigravity && value == "auto")
+
+    fun forApprovalScope(settings: ProviderSettings, allowApprovals: Boolean): ProviderSettings =
+        if (!allowApprovals && settings is ProviderSettings.Antigravity) settings.copy(mode = "plan") else settings
 
     /** Last-resort label for a value the app has no name for: "some-new_mode" becomes "Some new mode". */
     fun prettify(slug: String): String {
@@ -111,7 +115,16 @@ internal object TranscriptRules {
      * only metadata; drawn, they are empty cards.
      */
     fun visible(item: ChatItem): Boolean =
-        item.role != "system" && !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
+        (item.role != "system" || item.kind == "error") && !isFocus(item) &&
+            !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
+
+    private fun isFocus(item: ChatItem) = item.kind == "artifact" && item.title == "focus"
+
+    fun activeFocus(items: List<ChatItem>, activeTurnId: String?): String? {
+        if (activeTurnId == null) return null
+        return items.lastOrNull { it.turnId == activeTurnId && isFocus(it) && it.text.isNotBlank() }
+            ?.text?.trim()?.lineSequence()?.first()
+    }
 }
 
 internal object ErrorRules {

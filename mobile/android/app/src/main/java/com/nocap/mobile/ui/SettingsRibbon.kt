@@ -148,7 +148,7 @@ private fun OptionSheet(
  */
 @Composable
 internal fun SettingsRibbon(
-    settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean,
+    settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean, allowApprovals: Boolean,
     rateLimit: LiveRateLimit? = null, appliesNextTurn: Boolean = false, modifier: Modifier = Modifier,
     skin: ProviderChatSkin? = null, runningModel: String? = null, onChange: (ProviderSettings) -> Unit,
 ) {
@@ -169,7 +169,7 @@ internal fun SettingsRibbon(
     val efforts = when (settings) {
         is ProviderSettings.Codex -> model?.supportedEfforts.orEmpty()
         is ProviderSettings.Claude -> claudeEfforts(model)
-        is ProviderSettings.Antigravity -> listOf("low", "medium", "high", "xhigh", "max")
+        is ProviderSettings.Antigravity -> model?.supportedEfforts.orEmpty()
     }
     val effortChoices = listOf(Choice(null, defaultLabel, model?.defaultEffort?.let { valueLabel(it) })) +
         efforts.distinct().map { Choice(it, valueLabel(it)) }
@@ -185,7 +185,8 @@ internal fun SettingsRibbon(
                 effort = settings.effort?.takeIf { it in target?.supportedEfforts.orEmpty() },
                 serviceTier = settings.serviceTier?.takeIf { tier -> target?.serviceTiers.orEmpty().any { it.id == tier } })
             is ProviderSettings.Claude -> settings.copy(model = id, effort = settings.effort?.takeIf { it in claudeEfforts(target) })
-            is ProviderSettings.Antigravity -> settings.copy(model = id)
+            is ProviderSettings.Antigravity -> settings.copy(model = id,
+                effort = settings.effort?.takeIf { it in target?.supportedEfforts.orEmpty() })
         })
     }
     val effortSection = Section(stringResource(R.string.setting_effort), settings.effort, effortChoices) { effort ->
@@ -242,7 +243,7 @@ internal fun SettingsRibbon(
             accessDanger = SettingsRules.isDangerous(settings.permissionMode)
         }
         is ProviderSettings.Antigravity -> {
-            val modes = listOf("default", "plan", "accept-edits", "auto")
+            val modes = if (allowApprovals) listOf("default", "plan", "accept-edits", "auto") else listOf("plan")
             accessSections = listOf(
                 Section(stringResource(R.string.setting_mode), settings.mode ?: "default",
                     modes.map { Choice(it, valueLabel(it), dangerous = SettingsRules.isDangerous(it, Provider.Antigravity)) }) {

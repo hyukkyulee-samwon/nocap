@@ -26,8 +26,9 @@ internal fun SideChatBottomSheet(
     val snapshot = state.activeSnapshot?.takeIf { id != null && it.thread.threadId == id && state.selectedThreadId == id }
     val thread = state.threads.find { it.threadId == id } ?: snapshot?.thread
     val capability = state.capabilities.find { it.provider == side.parent.provider }
-    val reply = remember(snapshot?.items) {
-        snapshot?.items?.lastOrNull { it.kind == "message" && it.role == "assistant" && it.text.isNotBlank() }?.text
+    val items = remember(snapshot?.items) { snapshot?.items.orEmpty().filterNot { it.id.startsWith("hist:") } }
+    val reply = remember(items) {
+        items.lastOrNull { it.kind == "message" && it.role == "assistant" && it.text.isNotBlank() }?.text
     }
     var question by rememberSaveable(side.parent.threadId, id) { mutableStateOf(if (id == null) side.initialQuestion else "") }
     val command = studio.sideCommand
@@ -57,7 +58,7 @@ internal fun SideChatBottomSheet(
             }
             if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage)
             HorizontalDivider(color = skin.divider)
-            if (id != null) ChatCanvas(snapshot, skin, Modifier.weight(1f)) else {
+            if (id != null) ChatCanvas(snapshot?.copy(items = items), skin, Modifier.weight(1f)) else {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     if (command != null && ack == null) CircularProgressIndicator(color = skin.accentInk)
                     else Text(stringResource(R.string.side_context), color = skin.inkMuted)

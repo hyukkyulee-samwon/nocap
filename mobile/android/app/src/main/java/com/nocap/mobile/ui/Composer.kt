@@ -57,8 +57,8 @@ internal fun ReadOnlyBar(modifier: Modifier = Modifier) {
 @Composable
 internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
-    settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
-    onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
+    allowApprovals: Boolean, settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
+    onSendTurn: (String, ProviderSettings?) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
     draftState: MutableState<TextFieldValue>, onLocalCommand: (ChatCommand) -> Boolean,
 ) {
     if (!allowWrite) {
@@ -129,7 +129,7 @@ internal fun Composer(
         }
         val text = ComposerRules.promptForSend(draft)
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
-            else studio.sendTurn(thread.threadId, text, turnSettings)
+            else onSendTurn(text, turnSettings)
         if (queued) {
             // Clears even mid-composition: the composing syllable was part of what was sent.
             pendingDraft = draft
@@ -246,7 +246,7 @@ internal fun Composer(
                         // Settings stay editable during a turn; they just take effect on the next one.
                         if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
                             style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
-                        SettingsRibbon(settings, capability, usable, rateLimit, appliesNextTurn = !idle, skin = skin,
+                        SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle, skin = skin,
                             runningModel = thread.model, onChange = onSettings)
                     }
                     Spacer(Modifier.width(6.dp))
