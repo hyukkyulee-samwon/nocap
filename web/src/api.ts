@@ -1,5 +1,6 @@
 import type {
   ApprovalResolution,
+  CreateHarnessThreadRequest,
   HarnessThreadSummary,
   ProviderCapabilities,
   ProviderSettings,
@@ -43,27 +44,51 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-  });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const body = await res.json();
-      if (body?.error) msg = body.error;
-    } catch {
-      // ignore
+/** How long a call may hang before it is given up on, so no dialog stays locked behind it. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** For calls that wait on a person (a Keychain prompt) or on several upstream services. */
+const SLOW_REQUEST_TIMEOUT_MS = 180_000;
+
+async function request<T>(path: string, init?: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  // A manual controller: `AbortSignal.timeout` is missing from older WebKit.
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const outer = init?.signal;
+  const forward = () => controller.abort();
+  if (outer?.aborted) controller.abort();
+  else outer?.addEventListener('abort', forward, { once: true });
+  try {
+    const res = await fetch(path, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body?.error) msg = body.error;
+      } catch {
+        // ignore
+      }
+      throw new HttpError(res.status, msg);
     }
-    throw new HttpError(res.status, msg);
+    const text = await res.text();
+    return text ? (JSON.parse(text) as T) : (undefined as T);
+  } catch (e) {
+    // The daemon may still have acted on it: a 5xx keeps the command id for an idempotent retry.
+    if (timedOut) throw new HttpError(504, 'request_timeout');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', forward);
   }
-  const text = await res.text();
-  return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
 type CommandBody<Op extends WsClientMsg['op']> =
   Omit<Extract<WsClientMsg, { op: Op }>, 'op' | 'thread_id' | 'command_id'> & { command_id?: string };
+const slow = SLOW_REQUEST_TIMEOUT_MS;
 
 const threadPath = (id: string) => `/api/harness/threads/${encodeURIComponent(id)}`;
 const post = (body?: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
@@ -71,7 +96,8 @@ const post = (body?: unknown): RequestInit => ({ method: 'POST', body: JSON.stri
 export const api = {
   getHarnessCapabilities: () => request<ProviderCapabilities[]>('/api/harness/capabilities'),
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
-  createHarnessThread: (body: CommandBody<'create_thread'>) =>
+  // `continue_from` starts a fresh CLI thread seeded with a desktop session's context.
+  createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) =>
     request<HarnessThreadSummary>('/api/harness/threads', post(body)),
   getHarnessThread: (id: string) => request<ThreadSnapshot>(threadPath(id)),
   sendHarnessTurn: (id: string, body: CommandBody<'send_turn'>) =>
@@ -87,21 +113,21 @@ export const api = {
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) =>
     request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
-  enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body)),
+  enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body), slow),
   disableRemote: () => request<RemoteStatus>('/api/remote/disable', post()),
   createRemotePairing: (body: { endpoint?: string; ttl_secs?: number; allow_write?: boolean; allow_approvals?: boolean }) =>
-    request<RemotePairingInvite>('/api/remote/pairings', post(body)),
+    request<RemotePairingInvite>('/api/remote/pairings', post(body), slow),
   revokeRemoteDevice: (id: string) =>
     request<{ ok: boolean; status: RemoteStatus }>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   updateRemoteDevicePermissions: (deviceId: string, body: { allow_write?: boolean; allow_approvals?: boolean }) =>
     request<RemoteDeviceInfo>(`/api/remote/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getDashboard: (lang: 'en' | 'ko' = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
   refreshAll: (lang: 'en' | 'ko' = 'en') =>
-    request<DashboardResponse>(`/api/refresh?lang=${lang}`, { method: 'POST' }),
+    request<DashboardResponse>(`/api/refresh?lang=${lang}`, { method: 'POST' }, slow),
   refreshOne: (id: string, lang: 'en' | 'ko' = 'en') =>
     request<DashboardResponse>(`/api/accounts/${encodeURIComponent(id)}/refresh?lang=${lang}`, {
       method: 'POST',
-    }),
+    }, slow),
   discoverLocal: (includeKeychain = true, lang: 'en' | 'ko' = 'en') =>
     request<{ added: number; updated: number; dashboard: DashboardResponse }>(
       `/api/discover?lang=${lang}`,
@@ -109,6 +135,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ include_keychain: includeKeychain, lang }),
       },
+      slow,
     ),
   createManualAccount: (payload: {
     provider: ProviderKind;
@@ -146,7 +173,7 @@ export const api = {
     }),
   deleteAccount: (id: string) =>
     request<void>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  refreshNews: () => request<NewsSnapshot>('/api/news/refresh', { method: 'POST' }),
+  refreshNews: () => request<NewsSnapshot>('/api/news/refresh', { method: 'POST' }, slow),
   addPromo: (payload: {
     provider: ProviderKind | null;
     title: string;
@@ -171,6 +198,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ code }),
       },
+      slow,
     ),
   openOAuthInBrowser: (id: string, browser: string) =>
     request<{ ok: boolean; browser?: string }>(`/api/oauth/sessions/${encodeURIComponent(id)}/open`, {
@@ -190,6 +218,7 @@ export const api = {
     request<ProbeResetResp>(
       `/api/accounts/${encodeURIComponent(id)}/probe-reset?lang=${lang}`,
       { method: 'POST' },
+      slow,
     ),
   updateNotifications: (settings: NotificationSettings) =>
     request<NotificationSettings>('/api/notifications', {
@@ -210,7 +239,7 @@ export const api = {
     }>(`/api/accounts/${encodeURIComponent(accountId)}/start-5h?lang=${lang}`, {
       method: 'POST',
       body: JSON.stringify({ window_id: windowId ?? null }),
-    }),
+    }, slow),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', { method: 'POST' }),
   getSessions: (limit = 120, includeAgents = false) =>
     request<SessionSummary[]>(`/api/sessions?limit=${limit}&include_agents=${includeAgents ? 'true' : 'false'}`),
@@ -228,7 +257,7 @@ export const api = {
     request<OpenNativeAppResp>('/api/sessions/open', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    }, slow),
   sendSessionPrompt: (payload: {
     provider: ProviderKind;
     session_id: string;
@@ -240,7 +269,7 @@ export const api = {
     request<SendSessionPromptResp>('/api/sessions/send', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    }, slow),
   stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) =>
     request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', {
       method: 'POST',
@@ -253,6 +282,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+      slow,
     ),
   getSetupStatus: () => request<SetupStatus>('/api/setup/status'),
   getServiceStatus: () => request<ServiceStatusItem[]>('/api/status'),
@@ -265,6 +295,7 @@ export const api = {
     request<{ ok: boolean; cli_path: string; skills_installed: string[]; status: SetupStatus }>(
       '/api/setup/install-cli',
       { method: 'POST' },
+      slow,
     ),
   setLaunchAtLogin: (enabled: boolean) =>
     request<{ ok: boolean; launch_at_login: boolean; status: SetupStatus }>('/api/setup/autostart', {
@@ -273,8 +304,8 @@ export const api = {
     }),
   getUpdateStatus: () => request<UpdateStatus>('/api/update/status'),
   checkUpdates: (force = false) =>
-    request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`),
-  applyUpdate: () => request<UpdateStatus>('/api/update/apply', { method: 'POST' }),
+    request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`, undefined, slow),
+  applyUpdate: () => request<UpdateStatus>('/api/update/apply', { method: 'POST' }, slow),
   setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) =>
     request<UpdateStatus>('/api/update/prefs', {
       method: 'PATCH',
@@ -284,11 +315,13 @@ export const api = {
     request<ActivateAccountResponse>(
       `/api/accounts/${encodeURIComponent(id)}/activate-codex?lang=${lang}`,
       { method: 'POST' },
+      slow,
     ),
   activateClaudeAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
     request<ActivateAccountResponse>(
       `/api/accounts/${encodeURIComponent(id)}/activate-claude?lang=${lang}`,
       { method: 'POST' },
+      slow,
     ),
   openClaudeApp: (id: string) =>
     request<{
@@ -297,23 +330,26 @@ export const api = {
       already_running: boolean;
       first_launch: boolean;
       profile_dir: string;
-    }>(`/api/accounts/${encodeURIComponent(id)}/open-claude-app`, post()),
+    }>(`/api/accounts/${encodeURIComponent(id)}/open-claude-app`, post(), slow),
   activateAntigravityAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
     request<ActivateAccountResponse>(
       `/api/accounts/${encodeURIComponent(id)}/activate-antigravity?lang=${lang}`,
       { method: 'POST' },
+      slow,
     ),
   useBankedReset: (accountId: string, creditId: string, lang: 'en' | 'ko' = 'en') =>
     request<{ ok: boolean; outcome: string; dashboard: DashboardResponse }>(
       `/api/accounts/${encodeURIComponent(accountId)}/banked-resets/${encodeURIComponent(creditId)}/use?lang=${lang}`,
       { method: 'POST' },
+      slow,
     ),
   getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') =>
-    request<UsageAnalytics>(`/api/analytics?range=${encodeURIComponent(range)}`),
+    request<UsageAnalytics>(`/api/analytics?range=${encodeURIComponent(range)}`, undefined, slow),
   exportAnalyticsFile: (range: '30d' | '90d' | '365d' | 'all', format: 'csv' | 'json') =>
     request<{ ok: boolean; path: string; filename: string }>(
       `/api/analytics/export?range=${encodeURIComponent(range)}&format=${format}`,
       { method: 'POST' },
+      slow,
     ),
   setMenuBarMode: (menu_bar_mode: MenuBarMode) =>
     request<{ ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number }>('/api/prefs', {
@@ -335,7 +371,7 @@ export const api = {
     request<TelegramStatus>('/api/telegram/pair', {
       method: 'POST',
       body: JSON.stringify({ bot_token, chat_id: chat_id ?? null }),
-    }),
+    }, slow),
   updateTelegramSettings: (patch: {
     enabled?: boolean;
     notify_alerts?: boolean;
@@ -347,6 +383,6 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  testTelegram: () => request<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }),
+  testTelegram: () => request<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }, slow),
   disconnectTelegram: () => request<TelegramStatus>('/api/telegram', { method: 'DELETE' }),
 };

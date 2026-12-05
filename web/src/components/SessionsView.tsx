@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { Lang } from '../i18n';
-import type { BurnRecommendation, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus } from '../types';
+import type { BurnRecommendation, CreateHarnessThreadRequest, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus } from '../types';
 import {
   formatCountdown,
   formatShortDate,
@@ -39,7 +39,7 @@ import ChatItemRenderer, { itemDiff, reconcileHistory, PlanCard, PriorConversati
 import ApprovalCard from './studio/ApprovalCard';
 import DiffDrawer, { DiffStat } from './studio/DiffDrawer';
 import {
-  buildRecent, buildTree, ClaudeProfilePill, isProjectOpen, providerOrder, RecentList, SessionTree, stripMarkdownPreview,
+  buildRecent, buildTree, ClaudeProfilePill, countChats, isProjectOpen, providerOrder, RecentList, SessionTree, stripMarkdownPreview,
   toRows, useTreeCollapse, type ChatRow,
 } from './studio/SessionTree';
 import {
@@ -115,6 +115,82 @@ const fold = (text: string) => text.normalize('NFC').toLowerCase();
 
 interface FindState { open: boolean; nonce: number; }
 
+declare global {
+  interface Window {
+    /** Lets the native shell jump to a live thread, e.g. from an approval or completion notification. */
+    __nocapOpenThread?: (threadId: string) => void;
+  }
+}
+
+// Which archived conversation each live thread continues. Kept across launches,
+// so a thread lost to a daemon restart falls back to its own archive.
+const THREAD_ARCHIVES_KEY = 'nocap-sessions-thread-archives';
+const THREAD_ARCHIVES_KEPT = 200;
+
+function readThreadArchives(): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(THREAD_ARCHIVES_KEY) || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+function rememberThreadArchive(threadId: string, archiveKey: string) {
+  const stored = readThreadArchives();
+  if (stored[threadId] === archiveKey) return;
+  delete stored[threadId];
+  const entries = [...Object.entries(stored), [threadId, archiveKey]].slice(-THREAD_ARCHIVES_KEPT);
+  try { localStorage.setItem(THREAD_ARCHIVES_KEY, JSON.stringify(Object.fromEntries(entries))); }
+  catch { /* Storage is full or unavailable: the link simply lasts for this launch only. */ }
+}
+
+// The daemon answers with stable codes; each gets a sentence a person can act on.
+const harnessErrors: Record<string, [string, string]> = {
+  antigravity_desktop_only: ['This chat lives in the Antigravity app. Continue it in a CLI chat, or open the app.', 'Antigravity 앱 전용 대화입니다. CLI에서 이어가거나 앱에서 열어 주세요.'],
+  cwd_not_found: ['That workspace folder does not exist. Check the path.', '프로젝트 폴더를 찾을 수 없습니다. 경로를 확인해 주세요.'],
+  remote_cwd_not_allowed: ['That folder is not an allowed workspace.', '허용되지 않은 작업 폴더입니다.'],
+  session_unavailable: ['This conversation can no longer be loaded. Refresh and try again.', '이 대화를 불러올 수 없습니다. 새로고침 후 다시 시도해 주세요.'],
+  approval_scope_required: ['This device is not allowed to answer approvals.', '이 기기에는 승인 권한이 없습니다.'],
+  agy_login_required: ['Sign in to Antigravity first (run `agy` once, or open the app).', 'Antigravity 로그인이 필요합니다. 터미널에서 agy를 한 번 실행하거나 앱에서 로그인해 주세요.'],
+  thread_already_open: ['This conversation is already open as a live chat.', '이미 라이브로 열려 있는 대화입니다.'],
+  thread_not_found: ['This live chat has ended. Start it again from the conversation.', '라이브 대화가 종료되었습니다. 대화에서 다시 시작해 주세요.'],
+  cli_missing: ['The CLI is not installed.', 'CLI가 설치되어 있지 않습니다.'],
+  permission_denied: ['Permission denied.', '권한이 없습니다.'],
+  local_only: ['This is only available on the Mac itself.', 'Mac 본체에서만 사용할 수 있습니다.'],
+  restart_required: ['Restart nocap to finish applying the change.', '변경을 적용하려면 nocap을 다시 시작해 주세요.'],
+  subscription_limit: ['The plan limit has been reached. Switch accounts or wait for the reset.', '요금제 한도에 도달했습니다. 계정을 전환하거나 리셋을 기다려 주세요.'],
+  monthly_limit: ['The monthly limit has been reached.', '월간 한도에 도달했습니다.'],
+  rate_limit: ['Rate limited. Try again in a moment.', '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.'],
+  request_timeout: ['nocap did not answer in time. Try again.', '응답이 지연되고 있습니다. 다시 시도해 주세요.'],
+  rpc_timeout: ['The CLI did not answer in time. Try again.', 'CLI 응답이 지연되고 있습니다. 다시 시도해 주세요.'],
+  write_timeout: ['The CLI did not accept the message in time. Try again.', 'CLI가 메시지를 제때 받지 못했습니다. 다시 시도해 주세요.'],
+};
+const harnessErrorCodes = Object.keys(harnessErrors);
+
+/** The sentence for a daemon error code, wherever it sits in `raw`; undefined for free-form text. */
+function knownHarnessError(raw: string, ko: boolean) {
+  const code = harnessErrorCodes.find(c => raw.includes(c));
+  return code ? harnessErrors[code][ko ? 1 : 0] : undefined;
+}
+
+function harnessErrorText(raw: string, ko: boolean) {
+  return knownHarnessError(raw, ko) ?? raw;
+}
+
+const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+/** What to show for a failure. A known code carries nothing private; free-form text is withheld in privacy mode. */
+function failureText(e: unknown, ko: boolean, hidden: boolean) {
+  const raw = errorMessage(e);
+  return knownHarnessError(raw, ko) ?? (hidden ? (ko ? '요청 실패' : 'Request failed') : raw);
+}
+
+/** One ranked account, from either the live socket or the dashboard. */
+type CookRank = Pick<BurnRecommendation, 'rank' | 'account_id' | 'provider' | 'label'> &
+  { session_remaining?: number | null; weekly_remaining?: number | null };
+
 export default function SessionsView({ lang, privacy, accounts, recommendations, onActivateCodex, onOpenPairing, onToast }: Props) {
   const ko = lang === 'ko';
   const privacyRef = useRef(privacy);
@@ -147,14 +223,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     () => localStorage.getItem('nocap-sessions-selected') || null,
   );
   const liveId = selectedKey?.startsWith('live:') ? selectedKey.slice(5) : null;
+  // A thread the daemon no longer has (it restarted) gives way to the archive it continued.
   const clearMissingThread = useCallback((id: string) => {
-    setSelectedKey(key => key === 'live:' + id ? null : key);
+    setSelectedKey(key => key === 'live:' + id ? readThreadArchives()[id] ?? null : key);
   }, []);
   const stream = useHarnessStream(liveId, clearMissingThread);
   const command = useCommandId();
-  const top = recommendations.find(r => r.rank === 1);
+  // One ranking for the dock, the #1 badges and the new-chat default: the
+  // socket's live order once it has arrived, the dashboard's until then.
+  const cookRanking = useMemo<CookRank[]>(() => [...(stream.cookOrder ?? recommendations)].sort((a, b) => a.rank - b.rank),
+    [stream.cookOrder, recommendations]);
+  const top = cookRanking[0];
   const remaining = top?.session_remaining ?? top?.weekly_remaining;
-  const topRemaining = remaining == null ? '—' : (top?.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%';
+  const topRemaining = remaining == null ? '—' : (top?.session_remaining != null ? '5h ' : (ko ? '주간 ' : 'Week ')) + Math.round(remaining) + '%';
   const topAccount = accounts.find(a => a.id === top?.account_id);
   const needle = fold(query.trim());
   const searching = needle.length > 0;
@@ -178,13 +259,14 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const newChatProvider = newSettings.provider;
   const newCap = stream.capabilities.find(c => c.provider === newChatProvider);
   const [newChatCwd, setNewChatCwd] = useState('');
+  const [newChatCwdError, setNewChatCwdError] = useState('');
   const [newChatPrompt, setNewChatPrompt] = useState('');
   const [startingNewChat, setStartingNewChat] = useState(false);
   // Until a provider is picked by hand, a new chat starts on the #1 cook-order one.
   const providerPicked = useRef(false);
-  const cookProvider = useMemo(() => [...recommendations].sort((a, b) => a.rank - b.rank)
+  const cookProvider = useMemo(() => cookRanking
     .find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider,
-  [recommendations, stream.capabilities]);
+  [cookRanking, stream.capabilities]);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [expandedQuotaProv, setExpandedQuotaProv] = useState<ProviderKind | null>(null);
@@ -265,6 +347,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   }, [selectedKey]);
 
   const sessionsRequest = useRef(0);
+  // The default selection is made once. After that the selection is the user's,
+  // including "nothing selected" (the New Chat landing).
+  const didInitialSelectRef = useRef(false);
   const loadSessions = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
     const request = ++sessionsRequest.current;
@@ -277,6 +362,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       const list = showAgents ? all : all.filter(s => !s.is_background_worker);
       setSessions(list);
       setSelectedKey((prev) => {
+        if (didInitialSelectRef.current) return prev;
+        didInitialSelectRef.current = true;
         if (prev?.startsWith('live:')) return prev;
         if (prev && list.some((s) => `${s.provider}:${s.id}` === prev)) return prev;
         // Default selection: prefer actively running session first
@@ -332,27 +419,31 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const linkedActive = !!linkedThread && isActiveThread(linkedThread);
   const archiveCanSteer = linkedThread?.status === 'running' && !!linkedThread.active_turn_id && !!selectedCap?.supports_steer;
   const antigravityDesktopOnly = selectedSummary?.provider === 'antigravity' && selectedSummary.cli_resumable === false;
-  const safeCopy = selectedSummary?.provider === 'antigravity' && (!selectedCap?.available || antigravityDesktopOnly);
+  // Without the agy CLI all that is left is copying the prompt into the app.
+  // With it, a desktop-only chat continues in a fresh CLI thread instead.
+  const safeCopy = selectedSummary?.provider === 'antigravity' && !selectedCap?.available;
+  const canContinueInCli = antigravityDesktopOnly && !!selectedCap?.available;
   const observedModels = useMemo(() => Array.from(new Set(sessions.flatMap(s => {
     const model = s.provider === 'antigravity' && defaultSettingsFor('antigravity', s.model).model;
     return model ? [model] : [];
   }))), [sessions]);
 
-  // Claude and agy expose their native conversation ID in the init artifact,
-  // while their thread summaries use a daemon-assigned ID.
-  const init = stream.snapshot?.items.find(i => i.kind === 'artifact' && i.id === 'session:' + liveId)?.metadata;
+  // Claude and agy threads carry a daemon-assigned ID; the thread summary names
+  // the provider's own conversation ID beside it.
   const liveProvider = stream.snapshot?.thread.provider;
-  const nativeId = init && typeof init === 'object' && !Array.isArray(init)
-    ? init[liveProvider === 'claude' ? 'session_id' : 'conversation_id'] : undefined;
+  const nativeId = stream.snapshot?.thread.native_resume_id;
   useEffect(() => {
-    if (!liveId || !liveProvider || typeof nativeId !== 'string') return;
+    if (!liveId || !liveProvider || !nativeId) return;
     const archive = sessions.find(s => s.provider === liveProvider && (s.resume_id === nativeId || s.id === nativeId));
     if (!archive) return;
     const key = liveProvider + ':' + archive.id;
+    rememberThreadArchive(liveId, key);
     setArchiveLinks(prev => prev[key]?.threadId === liveId ? prev : { ...prev, [key]: { threadId: liveId } });
   }, [liveId, liveProvider, nativeId, sessions]);
 
+  // Orders answers only: a slower, older fetch must not replace a newer one.
   const detailReqSeqRef = useRef(0);
+  const detailAppliedSeqRef = useRef(0);
   const activeThreadKeyRef = useRef<string | null>(null);
   const pendingTimersRef = useRef<number[]>([]);
 
@@ -379,31 +470,35 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       const reqSeq = ++detailReqSeqRef.current;
       const reqKey = `${provider}:${id}`;
       if (showLoader) setLoadingDetail(true);
+      // The loader belongs to the open conversation, not to any one request: a
+      // background poll or focus sync may overtake the fetch that raised it.
+      let settled = showLoader;
       try {
         const res = await api.getSessionDetail(provider, id);
-        if (reqSeq !== detailReqSeqRef.current || activeThreadKeyRef.current !== reqKey) {
-          return;
-        }
+        if (activeThreadKeyRef.current !== reqKey || reqSeq < detailAppliedSeqRef.current) return;
+        detailAppliedSeqRef.current = reqSeq;
         setDetail(res);
+        settled = true;
       } catch {
         // Only clear detail on initial foreground load failure; never wipe visible chat on transient poll hiccup!
-        if (showLoader && reqSeq === detailReqSeqRef.current && activeThreadKeyRef.current === reqKey) {
+        if (showLoader && activeThreadKeyRef.current === reqKey && reqSeq > detailAppliedSeqRef.current) {
           setDetail(null);
         }
       } finally {
-        if (showLoader && reqSeq === detailReqSeqRef.current) {
-          setLoadingDetail(false);
-        }
+        if (settled && activeThreadKeyRef.current === reqKey) setLoadingDetail(false);
       }
     },
     [],
   );
 
+  // Load on opening a conversation, and again whenever the index says it changed.
   useEffect(() => {
     clearPendingTimers();
     if (!selectedSummary) {
       activeThreadKeyRef.current = null;
-      detailReqSeqRef.current += 1;
+      // Coming back to this archive is a fresh open: loader first, never "no messages".
+      lastSessionIdRef.current = null;
+      setLoadingDetail(false);
       setDetail(null);
       return;
     }
@@ -411,18 +506,37 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const sid = selectedSummary.id;
     const key = `${prov}:${sid}`;
     activeThreadKeyRef.current = key;
-    const switchingThread = lastSessionIdRef.current !== key;
-    loadDetail(prov, sid, switchingThread);
+    loadDetail(prov, sid, lastSessionIdRef.current !== key);
+  }, [selectedSummary?.provider, selectedSummary?.id, selectedSummary?.updated_at, loadDetail, clearPendingTimers]);
 
-    // Fast 2.5s live sync for the open conversation + immediate sync on window focus
-    const timer = window.setInterval(() => loadDetail(prov, sid, false), 2500);
-    const onFocus = () => loadDetail(prov, sid, false);
-    window.addEventListener('focus', onFocus);
+  // An idle archive is settled history; only a conversation that is still
+  // being written is worth the fast 2.5s sync.
+  const detailIsLive = !!selectedSummary && (selectedSummary.status === 'active' || !!detail?.active_run);
+  useEffect(() => {
+    if (!selectedSummary) return;
+    const prov = selectedSummary.provider;
+    const sid = selectedSummary.id;
+    const sync = () => loadDetail(prov, sid, false);
+    const timer = detailIsLive ? window.setInterval(sync, 2500) : undefined;
+    window.addEventListener('focus', sync);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', sync);
     };
-  }, [selectedSummary?.provider, selectedSummary?.id, loadDetail, clearPendingTimers]);
+  }, [selectedSummary?.provider, selectedSummary?.id, detailIsLive, loadDetail]);
+
+  // A macOS approval or completion notification opens its thread directly.
+  const refreshStream = stream.refresh;
+  useEffect(() => {
+    const open = (threadId: string) => {
+      if (!threadId) return;
+      setSelectedKey('live:' + threadId);
+      // The thread may be newer than the index on screen.
+      void refreshStream();
+    };
+    window.__nocapOpenThread = open;
+    return () => { if (window.__nocapOpenThread === open) delete window.__nocapOpenThread; };
+  }, [refreshStream]);
 
   // Smart scroll: always jump to bottom when switching sessions; only auto-follow if already near bottom
   useEffect(() => {
@@ -464,15 +578,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const anyProjectOpen = tree.some(node => !collapse.providers.includes(node.provider) &&
     node.projects.some(project => isProjectOpen(project, collapse, false)));
 
-  const counts = useMemo(
-    () => ({
-      all: sessions.length,
-      codex: sessions.filter((s) => s.provider === 'codex').length,
-      claude: sessions.filter((s) => s.provider === 'claude').length,
-      antigravity: sessions.filter((s) => s.provider === 'antigravity').length,
-    }),
-    [sessions],
-  );
+  // Live-only threads are conversations too, so the pills count them.
+  const counts = useMemo(() => countChats(sessions, linkedThreads, stream.threads), [sessions, linkedThreads, stream.threads]);
 
   // Provider-level live quota pills for the thread header & sidebar strip
   const selectedProviderAccounts = useMemo(() => {
@@ -491,6 +598,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   } : undefined;
 
   const providerQuotaSummary = useMemo(() => {
+    const cookPlace = (provider: ProviderKind) => {
+      const place = cookRanking.findIndex(r => r.provider === provider);
+      return place < 0 ? Infinity : place;
+    };
     return providerOrder
       .map((prov) => {
         const list = accounts
@@ -534,8 +645,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         return { prov, meta: providerMeta(prov), pct, minSession5h, totalAvail, banked, priorityScore, list };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
-      .sort((a, b) => b.priorityScore - a.priorityScore);
-  }, [accounts]);
+      // Same order as the #1 line above; a provider the ranking leaves out goes last.
+      .sort((a, b) => cookPlace(a.prov) - cookPlace(b.prov) || b.priorityScore - a.priorityScore);
+  }, [accounts, cookRanking]);
 
   function enterLive(thread: HarnessThreadSummary, messages: SessionMessage[], boundary?: HistoryBoundary) {
     if (!selectedKey) return;
@@ -545,6 +657,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       const earlier = prev[selectedKey];
       if (earlier?.threadId === threadId && earlier.capturedAt) return prev;
       return { ...prev, [selectedKey]: { threadId, ...boundary, capturedAt: thread.updated_at } };
+    });
+    rememberThreadArchive(threadId, selectedKey);
+    // Whatever is still typed here goes along, so a draft held back by a busy turn is not left behind.
+    setDraftsByKey(prev => {
+      const draft = prev[selectedKey];
+      if (!draft) return prev;
+      const next = { ...prev };
+      delete next[selectedKey];
+      if (!next['live:' + threadId]) next['live:' + threadId] = draft;
+      return next;
     });
     stream.remember(thread);
     setSelectedKey(prev => prev === selectedKey ? 'live:' + threadId : prev);
@@ -556,6 +678,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const key = `${session.provider}:${session.id}`;
     const threadId = thread.thread_id;
     setArchiveLinks(prev => prev[key]?.threadId === threadId ? prev : { ...prev, [key]: { threadId } });
+    rememberThreadArchive(threadId, key);
     setSelectedKey('live:' + threadId);
     if (priorMessagesByThreadId[threadId]) return;
     api.getSessionDetail(session.provider, session.id).then(loaded =>
@@ -566,12 +689,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   // A `+` on a provider or project opens the dialog already pointed there:
   // `presetCwd` null means "no workspace", undefined keeps the usual default.
   function openNewChat(presetProvider?: ProviderKind, presetCwd?: string | null) {
-    if (presetCwd !== undefined) setNewChatCwd(presetCwd ?? '');
-    else if (!privacy && !newChatCwd && recentCwds[0]) setNewChatCwd(recentCwds[0]);
+    // An unpreset open starts from the usual default, not from wherever the last dialog pointed.
+    setNewChatCwd(presetCwd !== undefined ? presetCwd ?? '' : privacy ? '' : recentCwds[0] ?? '');
+    setNewChatCwdError('');
     // The last chat's model and effort carry over; a mode that skips the sandbox or approvals does not.
     const provider = presetProvider ?? (!providerPicked.current && cookProvider ? cookProvider : newSettings.provider);
     setNewSettings(provider !== newSettings.provider ? { provider } : withoutDangerousModes(newSettings));
     setNewChatOpen(true);
+  }
+  function closeNewChat() {
+    setNewChatOpen(false);
+    setNewChatCwdError('');
+    // A hand-picked provider holds for one dialog; the next open follows the cook order again.
+    providerPicked.current = false;
   }
   useLayoutEffect(() => {
     shortcuts.current = { newChat: () => openNewChat(), canFind: !!liveId || !!selectedSummary };
@@ -581,6 +711,46 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     ko, privacy, isSelected: isSelectedRow,
     onOpen: (row: ChatRow) => row.session && row.thread ? openLinked(row.session, row.thread) : setSelectedKey(row.key),
     onOpenNative: (session: SessionSummary) => void handleOpenApp(session.provider, undefined, undefined, session),
+  };
+
+  // An Antigravity desktop chat cannot be resumed by the CLI, so it continues in
+  // a fresh CLI thread that the daemon seeds with this chat's recent turns.
+  const continueInCli = async (session: SessionSummary, draft: string) => {
+    const key = `${session.provider}:${session.id}`;
+    const prompt = draft.trim();
+    const body: CreateHarnessThreadRequest = {
+      provider: 'antigravity',
+      cwd: session.cwd ?? undefined,
+      continue_from: { provider: 'antigravity', session_id: session.id },
+      settings: archivedSettingsByKey[key] ?? defaultSettingsFor('antigravity', session.model, selectedCap),
+      initial_prompt: prompt || undefined,
+    };
+    const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+    const liveKey = 'live:' + thread.thread_id;
+    stream.remember(thread);
+    rememberThreadArchive(thread.thread_id, key);
+    // The sent draft is spent; anything typed while the thread was starting follows it into the live chat.
+    setDraftsByKey(prev => {
+      const current = prev[key] ?? '';
+      if (!current) return prev;
+      const next = { ...prev };
+      delete next[key];
+      if (current !== draft || !prompt) next[liveKey] = current;
+      return next;
+    });
+    setSelectedKey(prev => prev === key ? liveKey : prev);
+  };
+
+  const handleContinueInCli = async () => {
+    if (!selectedSummary || !canContinueInCli || launching) return;
+    setLaunching(true);
+    try {
+      await continueInCli(selectedSummary, draftPrompt);
+    } catch (e) {
+      onToast(failureText(e, ko, privacy || privacyRef.current));
+    } finally {
+      setLaunching(false);
+    }
   };
 
   const handleOpenApp = async (
@@ -606,6 +776,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
 
     setLaunching(true);
     try {
+      if (isDirectThreadSend && sessionCtx && provider === 'antigravity' && sessionCtx.cli_resumable === false && selectedCap?.available) {
+        await continueInCli(sessionCtx, prompt ?? '');
+        return;
+      }
       if (isDirectThreadSend && direct && sessionCtx && selectedKey) {
         const settings = archivedSettings ?? defaultSettingsFor(provider, sessionCtx.model, selectedCap);
         const messages = detail?.messages ?? (await api.getSessionDetail(provider, sessionCtx.id)).messages;
@@ -615,8 +789,9 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           const body = { provider, cwd: sessionCtx.cwd ?? undefined, resume_id: sessionCtx.resume_id, settings, initial_prompt: trimmedPrompt };
           try {
             thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
-            enterLive(thread, messages, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmedPrompt });
+            // Cleared first: entering the live thread carries along whatever draft is left.
             setDraftPrompt(prev => prev === prompt ? '' : prev);
+            enterLive(thread, messages, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmedPrompt });
             return;
           } catch (error) {
             // Another window may have resumed it after our last thread-index update.
@@ -628,12 +803,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         const steerable = thread.status === 'running' && thread.active_turn_id && selectedCap?.supports_steer;
         if (isActiveThread(thread) && !steerable) {
           enterLive(thread, messages);
-          onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 기존 세션에 보관했습니다.' : 'A turn is running. Your draft is saved in the archived session.');
+          onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 라이브 대화에 그대로 있습니다.' : 'A turn is running. Your draft is waiting in the live chat.');
           return;
         }
         const firstNewTurn = await sendToThread(command, thread, trimmedPrompt, ko);
-        enterLive(thread, messages, { firstNewTurn });
         setDraftPrompt(prev => prev === prompt ? '' : prev);
+        enterLive(thread, messages, { firstNewTurn });
         return;
       }
 
@@ -679,7 +854,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
             : 'This thread is already active in Codex Desktop. Click "Open Thread in Codex" to continue directly.',
         );
       } else {
-        onToast(privacy || privacyRef.current ? (ko ? '요청 실패' : 'Request failed') : rawMsg);
+        onToast(failureText(e, ko, privacy || privacyRef.current));
       }
     } finally {
       setLaunching(false);
@@ -788,6 +963,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     const prompt = newChatPrompt.trim();
     if (startingNewChat || !newCap?.available) return;
     setStartingNewChat(true);
+    setNewChatCwdError('');
     try {
       const body = { provider: newChatProvider, cwd: newChatCwd.trim() || undefined,
         initial_prompt: prompt || undefined, settings: newSettings };
@@ -795,9 +971,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       stream.remember(thread);
       setSelectedKey('live:' + thread.thread_id);
       setNewChatPrompt('');
-      setNewChatOpen(false);
+      closeNewChat();
     } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Failed to start new chat');
+      const raw = errorMessage(e);
+      // A bad folder is fixed in the field beside it, so the message goes there.
+      if (raw.includes('cwd_not_found') || raw.includes('remote_cwd_not_allowed')) setNewChatCwdError(harnessErrorText(raw, ko));
+      else onToast(failureText(e, ko, privacy || privacyRef.current));
     } finally {
       setStartingNewChat(false);
     }
@@ -968,7 +1147,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                     </div>
                     {top ? <div className="flex items-center gap-2 text-xs">
                       <strong>#1</strong><span className="truncate">{maskIdentity(top.label, privacy)}</span>
-                      <span className="ml-auto shrink-0 font-mono-num">{remaining == null ? '—' : (top.session_remaining != null ? '5h ' : 'Week ') + Math.round(remaining) + '%'}</span>
+                      <span className="ml-auto shrink-0 font-mono-num">{topRemaining}</span>
                       {topAccount?.provider === 'codex' && !topAccount.is_active_local && <button type="button" className="underline" onClick={() => onActivateCodex(topAccount)}>{ko ? '전환' : 'Switch'}</button>}
                     </div> : <p className="text-[11px] text-[var(--ink-muted)]">{ko ? '추천 계정 없음' : 'No recommendation'}</p>}
                   </div>
@@ -1335,7 +1514,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
-              {!safeCopy && <button
+              {/* Always offered, draft or not: an Antigravity desktop chat can only be opened in its own app. */}
+              <button
                 type="button"
                 disabled={launching}
                 onClick={() => handleOpenApp(selectedSummary.provider, undefined, undefined, selectedSummary)}
@@ -1360,7 +1540,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                       : 'Open Antigravity App'}
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
-              </button>}
+              </button>
             </div>
           )}
         </header>
@@ -1382,7 +1562,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               ) : (
                 <WorkspaceLanding ko={ko} order={providerOrder} counts={counts} cookProvider={cookProvider} onNewChat={openNewChat}/>
               )
-            ) : loadingDetail ? (
+            ) : loadingDetail && !detail ? (
               <div
                 className="py-24 text-center text-xs"
                 style={{ color: 'var(--ink-muted)' }}
@@ -1514,12 +1694,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
           settings={linkedThread?.settings ?? archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
           cwd={selectedSummary.cwd} projectLabel={selectedSummary.project} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt} wide={wide}
           safeCopy={safeCopy} desktopOnly={antigravityDesktopOnly}
-          onStartNewCli={antigravityDesktopOnly ? () => openNewChat('antigravity', selectedSummary.cwd) : undefined}
+          onContinueInCli={canContinueInCli ? () => void handleContinueInCli() : undefined} continueDisabled={launching}
           onError={onToast} steering={archiveCanSteer}
           settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
           // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
           onSettingsChange={settings => linkedThread
-            ? void api.updateHarnessSettings(linkedThread.thread_id, settings).then(stream.remember, e => onToast(e instanceof Error ? e.message : String(e)))
+            ? void api.updateHarnessSettings(linkedThread.thread_id, settings).then(stream.remember, e => onToast(failureText(e, ko, privacy)))
             : setArchivedSettingsByKey(prev => ({ ...prev, [selectedKey]: settings }))}
           canSend={!launching && !!draftPrompt.trim() && (!!selectedCap?.available || safeCopy) && (!linkedActive || archiveCanSteer)}
           onSend={() => handleOpenApp(selectedSummary.provider, draftPrompt)}
@@ -1529,7 +1709,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       </section>}
 
       {newChatOpen && (
-        <ModalDialog labelledBy="new-chat-title" locked={startingNewChat} onClose={() => setNewChatOpen(false)}>
+        <ModalDialog labelledBy="new-chat-title" locked={startingNewChat} onClose={closeNewChat}>
           <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
             <div>
               <h3 id="new-chat-title" className="text-sm font-bold">{ko ? '새 대화' : 'New chat'}</h3>
@@ -1541,7 +1721,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               type="button"
               aria-label={ko ? '닫기 (Esc)' : 'Close (Esc)'}
               title={ko ? '닫기 (Esc)' : 'Close (Esc)'}
-              disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
+              disabled={startingNewChat} onClick={closeNewChat}
               className="rounded-lg p-1.5 text-[var(--ink-muted)] transition hover:opacity-70 cursor-pointer"
             >
               <X className="h-4 w-4" />
@@ -1589,10 +1769,12 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                 type={privacy ? 'password' : 'text'}
                 autoComplete="off" disabled={startingNewChat}
                 value={newChatCwd}
-                onChange={(e) => setNewChatCwd(e.target.value)}
+                onChange={(e) => { setNewChatCwd(e.target.value); setNewChatCwdError(''); }}
                 placeholder="~/Documents/my-project"
-                className={fieldClass + ' font-mono-num'}
+                aria-invalid={!!newChatCwdError} aria-describedby={newChatCwdError ? 'new-chat-cwd-error' : undefined}
+                className={fieldClass + ' font-mono-num aria-invalid:border-[var(--danger-border)]'}
               />
+              {newChatCwdError && <p id="new-chat-cwd-error" role="alert" className="text-[11px] text-[var(--danger-ink)]">{newChatCwdError}</p>}
               {recentCwds.length > 0 && !privacy && (
                 <div className="flex flex-wrap gap-1 pt-0.5">
                   {recentCwds.slice(0, 5).map((dir) => {
@@ -1602,7 +1784,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
                         key={dir}
                         type="button"
                         aria-pressed={newChatCwd === dir}
-                        onClick={() => setNewChatCwd(dir)}
+                        onClick={() => { setNewChatCwd(dir); setNewChatCwdError(''); }}
                         title={dir}
                         className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] transition hover:opacity-80 cursor-pointer aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]"
                       >
@@ -1642,7 +1824,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
               <span className="mr-auto text-[10.5px] text-[var(--ink-muted)]">{ko ? '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기' : '↵ start · ⇧↵ new line · Esc close'}</span>
               <button
                 type="button"
-                disabled={startingNewChat} onClick={() => setNewChatOpen(false)}
+                disabled={startingNewChat} onClick={closeNewChat}
                 className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:opacity-80 cursor-pointer"
               >
                 {ko ? '취소' : 'Cancel'}
@@ -1814,8 +1996,14 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
   const pendingApprovals = snapshot?.pending_approvals ?? [];
   const ready = !!(connected && stream.synchronized && cap?.available && snapshot);
   const active = !!thread && isActiveThread(thread);
-  const timeline = useMemo(() => reconcileHistory(priorMessages ?? [], snapshot?.items ?? [], boundary),
-    [priorMessages, snapshot?.items, boundary]);
+  // A thread the daemon seeded with its earlier turns (`hist:` items) already
+  // reads as one conversation; laying the archive above it would show it twice.
+  const timeline = useMemo(() => {
+    const live = snapshot?.items ?? [];
+    return live.some(item => item.id.startsWith('hist:'))
+      ? { prior: [], items: live }
+      : reconcileHistory(priorMessages ?? [], live, boundary);
+  }, [priorMessages, snapshot?.items, boundary]);
   const history = timeline.prior;
   const canSteer = thread?.status === 'running' && !!thread.active_turn_id && cap?.supports_steer;
   const canSend = ready && !busy && draft.trim().length > 0 && (!active || canSteer);
@@ -1848,7 +2036,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
     pending.current = true;
     setBusy(true);
     try { await action(); await stream.refresh(); }
-    catch (e) { onToast(privacy ? (ko ? '요청 실패' : 'Request failed') : e instanceof Error ? e.message : String(e)); }
+    catch (e) { onToast(failureText(e, ko, privacy)); }
     finally { pending.current = false; setBusy(false); }
   }
   function sendDraft() {
@@ -1916,7 +2104,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
     <div className="relative min-h-0 flex-1">
       <div ref={viewport} onScroll={measure} className="h-full overflow-y-auto px-4">
         <div ref={content} className={'mx-auto space-y-5 py-6 ' + readingWidth(wide)}>
-          {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error}</p>}
+          {stream.error && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownHarnessError(stream.error, ko) ?? (privacy ? (ko ? '연결 오류' : 'Connection error') : stream.error)}</p>}
           {!privacy && thread && history.length > 0 && <PriorConversation messages={history} provider={thread.provider} ko={ko}/>}
           {!snapshot ? <p role="status" hidden={!!stream.error || (!privacy && !!history.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">
             {connected ? (ko ? '대화 불러오는 중…' : 'Loading conversation…') : (ko ? '연결 중…' : 'Connecting…')}
@@ -1933,7 +2121,7 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
             {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
               <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko}/></div>}
             {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
-              <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{thread.last_error}</p>}
+              <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{harnessErrorText(thread.last_error, ko)}</p>}
           </>}
         </div>
       </div>
@@ -2000,13 +2188,16 @@ const slashHelp: Record<string, [string, string]> = {
   help: ['List the available commands', '사용 가능한 명령 보기'],
 };
 
-function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onStartNewCli, wide,
+function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onContinueInCli, continueDisabled, wide,
   settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
   draft: string; setDraft: (value: string) => void; cwd?: string | null; projectLabel?: string | null; ko: boolean; privacy: boolean;
   /** Matches the transcript's reading width. */
   wide: boolean;
-  safeCopy?: boolean; desktopOnly?: boolean; onStartNewCli?: () => void; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
+  safeCopy?: boolean; desktopOnly?: boolean;
+  /** Offered for an Antigravity desktop chat: carry it into a fresh CLI thread, draft included. */
+  onContinueInCli?: () => void; continueDisabled?: boolean;
+  settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
   canSend: boolean; steering: boolean; onSend: () => void; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
 }) {
@@ -2053,7 +2244,14 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
       style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
-      <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly} onStartNewCli={onStartNewCli}/></div>
+      {onContinueInCli ? <div role="status" className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+        <span>{ko ? 'Antigravity 앱 대화 · 메시지를 보내면 맥락을 담아 CLI 대화로 이어갑니다'
+          : 'Antigravity desktop chat · Sending continues it in a CLI chat, context included'}</span>
+        <button type="button" disabled={continueDisabled} onClick={onContinueInCli}
+          className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45 disabled:no-underline">
+          {ko ? 'CLI에서 이어가기 (맥락 포함)' : 'Continue in CLI (with context)'} <ArrowUpRight size={12}/>
+        </button>
+      </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
       <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
         aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
         aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}
