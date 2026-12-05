@@ -154,7 +154,7 @@ impl AntigravityManager {
             cap.slash_commands = names;
             cap.models = self.models.read().unwrap().clone();
             cap.permission_modes = MODES.map(String::from).into();
-            cap.supports_live_settings = true;
+            cap.supports_live_settings = false;
             return cap;
         }
         let mut c = unavailable(
@@ -445,7 +445,8 @@ fn tool_step(turn: &str, step: &Value, out: &mut Vec<Payload>) {
                 .status
                 .as_deref()
                 .is_some_and(|state| state.eq_ignore_ascii_case("error"));
-            if failed || info["error"].is_object() {
+            if failed || !info["error"].is_null() {
+                i.diff = None;
                 i.status = Some("failed".into());
                 if let Some(message) = info["error"]["message"].as_str().filter(|m| !m.is_empty())
                 {
@@ -862,6 +863,24 @@ mod tests {
         assert_eq!(items[3].status.as_deref(), Some("failed"));
         assert_eq!(snapshot.thread.status, ThreadRunStatus::Error);
         assert_eq!(snapshot.thread.last_error.as_deref(), Some("quota exceeded"));
+    }
+
+    #[test]
+    fn failed_edit_replaces_its_pending_diff() {
+        let edit = |state: &str, error: Value| step(json!({
+            "step_index": 1, "state": state, "step_type": "tool", "tool_info": {
+                "name": "edit_file", "parameters": {"Path":"f", "Target":"old", "Replacement":"new"},
+                "error": error
+            }
+        }));
+        let pending = edit("ACTIVE", Value::Null);
+        assert!(replay(std::slice::from_ref(&pending)).items[0].diff.is_some());
+        for failed in [edit("ERROR", Value::Null), edit("DONE", json!({"message":"refused"}))] {
+            let items = replay(&[pending.clone(), failed]).items;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].status.as_deref(), Some("failed"));
+            assert!(items[0].diff.is_none());
+        }
     }
 
     #[test]
