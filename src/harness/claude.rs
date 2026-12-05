@@ -23,8 +23,9 @@ impl ClaudeManager {
     pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
         let live = self.live_commands();
-        cap.slash_commands = commands::command_names(Provider::Claude, home, live.clone()).await;
-        cap.slash_command_entries = command_entries(Provider::Claude, live).await;
+        let (names, entries) = command_catalog(Provider::Claude, home, live).await;
+        cap.slash_commands = names;
+        cap.slash_command_entries = entries;
         let result = timeout(
             Duration::from_secs(5),
             cli_command(&self.bin)
@@ -866,7 +867,28 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
             // Nobody refused. Stop the turn so the agent does not carry on as if they had.
             Some(d) if d.decision == TIMEOUT_DECISION =>
                 json!({"behavior":"deny","message":"Approval request timed out with no answer from the user","interrupt":true}),
-            _ => json!({"behavior":"deny","message":"User declined","interrupt":false}),
+            other => {
+                let feedback = other.and_then(|d| {
+                    let from_answers = d.answers.as_ref().and_then(|map| {
+                        map.get("feedback").and_then(|vals| {
+                            vals.iter()
+                                .map(|s| s.trim())
+                                .find(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                    });
+                    let from_input = d.updated_input.as_ref().and_then(|v| {
+                        v.get("feedback")
+                            .and_then(|f| f.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                    from_answers.or(from_input).map(|s| s.chars().take(4096).collect::<String>())
+                });
+                let message = feedback.unwrap_or_else(|| "User declined".into());
+                json!({"behavior":"deny","message":message,"interrupt":false})
+            }
         };
         json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":response}})
     });

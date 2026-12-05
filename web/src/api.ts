@@ -144,6 +144,7 @@ export const api = {
   removeWorktree: (path: string) =>
     request<{ ok: boolean }>('/api/harness/worktrees', { method: 'DELETE', body: JSON.stringify({ path }) }),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
+  ensureRemote: () => request<RemoteStatus>('/api/remote/ensure', post(), slow),
   enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body), slow),
   disableRemote: () => request<RemoteStatus>('/api/remote/disable', post()),
   createRemotePairing: (body: { endpoint?: string; ttl_secs?: number; allow_write?: boolean; allow_approvals?: boolean }) =>

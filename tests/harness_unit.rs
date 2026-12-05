@@ -427,7 +427,11 @@ async fn finder_path_and_home_workspace() {
     fs::write(skills.join("SKILL.md"), "---\nname: fixture-from-home\n---").unwrap();
     let caps = m.probe_capabilities().await;
     assert!(caps.iter().all(|c| c.available));
-    assert!(caps[0].slash_commands.iter().any(|name| name == "fixture-from-home"));
+    assert!(caps[0].slash_commands.iter().any(|name| name == "$fixture-from-home"));
+    assert!(caps[0]
+        .slash_command_entries
+        .iter()
+        .any(|cmd| cmd.name == "fixture-from-home" && cmd.trigger == "$"));
     let info = harness::commands::discover_commands(Provider::Codex, None, &[]);
     assert!(info.iter().any(|cmd| cmd.name == "fixture-from-home" && cmd.trigger == "$"));
     let remote = m.with_remote_scope(true, false);

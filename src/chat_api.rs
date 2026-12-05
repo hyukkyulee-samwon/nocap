@@ -1342,11 +1342,34 @@ pub async fn post_remote_pairing(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreatePairingReq>,
 ) -> impl IntoResponse {
-    let status = enriched_remote_status(&state).await;
-    let endpoint = req
+    let explicit = req
         .endpoint
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let mut status = enriched_remote_status(&state).await;
+    let managed_tunnel = matches!(
+        status.tunnel_mode.as_deref(),
+        Some("cloudflare" | "tailscale_serve")
+    );
+    if explicit.is_none()
+        && status.enabled
+        && status.tunnel_mode.as_deref() == Some("cloudflare")
+        && status.tunnel_url.is_none()
+    {
+        let _ = state.remote.ensure_tunnel_ready().await;
+        status = enriched_remote_status(&state).await;
+    }
+    if explicit.is_none() && status.enabled && managed_tunnel && status.tunnel_url.is_none() {
+        let err = status
+            .last_error
+            .unwrap_or_else(|| remote::TUNNEL_NOT_READY.to_owned());
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response();
+    }
+    let endpoint = explicit
         .or(status.tunnel_url)
         .or(status.suggested_endpoint)
         .unwrap_or_else(|| {

@@ -618,11 +618,19 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         observed_at: now(),
     }
 }
-/// A provider's commands with their descriptions. Reading them touches the disk.
-async fn command_entries(provider: Provider, live: Vec<String>) -> Vec<SlashCommandInfo> {
-    tokio::task::spawn_blocking(move || commands::discover_commands(provider, None, &live))
-        .await
-        .unwrap_or_default()
+/// A provider's commands with their descriptions, respecting `home` so tests stay isolated.
+async fn command_catalog(
+    provider: Provider,
+    home: Option<PathBuf>,
+    live: Vec<String>,
+) -> (Vec<String>, Vec<SlashCommandInfo>) {
+    let entries = commands::command_entries(provider, home, live).await;
+    let names = entries
+        .iter()
+        .cloned()
+        .map(commands::legacy_command_name)
+        .collect();
+    (names, entries)
 }
 fn unavailable(mut cap: ProviderCapabilities, reason: String) -> ProviderCapabilities {
     cap.available = false;

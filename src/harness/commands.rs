@@ -543,6 +543,7 @@ pub(super) async fn command_entries(
 }
 
 /// Legacy flat list: bare names for `/` commands and `$name` for Codex skills.
+#[cfg(test)]
 pub(super) async fn command_names(
     provider: Provider,
     home: Option<PathBuf>,
@@ -551,11 +552,15 @@ pub(super) async fn command_names(
     command_entries(provider, home, live)
         .await
         .into_iter()
-        .map(|entry| match entry.trigger.as_str() {
-            "$" => format!("${}", entry.name),
-            _ => entry.name,
-        })
+        .map(legacy_command_name)
         .collect()
+}
+
+pub(super) fn legacy_command_name(entry: SlashCommandInfo) -> String {
+    match entry.trigger.as_str() {
+        "$" => format!("${}", entry.name),
+        _ => entry.name,
+    }
 }
 
 const SKIP: &[&str] = &[
