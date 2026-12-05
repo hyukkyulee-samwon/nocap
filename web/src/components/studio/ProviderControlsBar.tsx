@@ -4,22 +4,24 @@ import { api } from '../../api';
 import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
 import { providerAccent } from '../../utils';
 
-// `color` is the sidebar dot. Inside a chat pane the colours come from the
-// `data-provider-skin` scope in index.css; these are the shapes that go with it.
+// `color` is the provider's micro-accent in the shared workspace chrome:
+// monochrome for Codex, terracotta for Claude, blue for Antigravity. Inside a
+// chat pane the colours come from the `data-provider-skin` scope in index.css;
+// these are the shapes that go with it.
 export const providerStyle = {
-  codex: { name: 'OpenAI Codex', short: 'Codex', color: providerAccent.codex,
+  codex: { name: 'OpenAI Codex', short: 'Codex', color: 'var(--ink)',
     composer: 'rounded-[26px]', send: 'rounded-full', pill: 'rounded-full' },
-  claude: { name: 'Claude Code', short: 'Claude', color: providerAccent.claude,
+  claude: { name: 'Claude Code', short: 'Claude', color: '#D97757',
     composer: 'rounded-[20px]', send: 'rounded-xl', pill: 'rounded-lg' },
-  antigravity: { name: 'Antigravity', short: 'Antigravity', color: providerAccent.antigravity,
+  antigravity: { name: 'Antigravity', short: 'Antigravity', color: '#4285F4',
     composer: 'rounded-[22px]', send: 'rounded-full', pill: 'rounded-full' },
 } satisfies Record<ProviderKind, object>;
 
 export const accentStyle = (provider: ProviderKind) => ({ '--accent': providerAccent[provider] }) as CSSProperties;
 
 // Each provider's own mark, drawn to sit crisply at 14–24px: a monochrome
-// knot for Codex, the terracotta spark for Claude, a blue-violet spark in
-// orbit for Antigravity.
+// knot for Codex, the terracotta spark for Claude, a blue spark in orbit for
+// Antigravity.
 export function ProviderMark({ provider, size = 20, streaming, className = '' }: {
   provider: ProviderKind; size?: number; streaming?: boolean; className?: string;
 }) {
@@ -42,7 +44,7 @@ export function ProviderMark({ provider, size = 20, streaming, className = '' }:
   return <svg {...common} fill="none">
     <defs>
       <linearGradient id={gradient} x1="3" y1="4" x2="21" y2="20" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#4285F4"/><stop offset="1" stopColor="#7B61FF"/>
+        <stop stopColor="#4285F4"/><stop offset="1" stopColor="#8AB4F8"/>
       </linearGradient>
     </defs>
     <ellipse cx="12" cy="12" rx="10.6" ry="4.1" transform="rotate(-32 12 12)" stroke={`url(#${gradient})`} strokeWidth="1.25" opacity="0.6"/>
@@ -161,9 +163,9 @@ type Choice = { id: string; label: string };
 // Codex and Claude set their controls as borderless text triggers; Antigravity as bordered chips.
 const borderless = 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 const trigger: Record<ProviderKind, { shape: string; tone: string }> = {
-  codex: { shape: 'rounded-full px-2.5 py-1.5 text-[12.5px]', tone: borderless },
-  claude: { shape: 'rounded-lg px-2 py-1.5 text-[12.5px]', tone: borderless },
-  antigravity: { shape: 'rounded-full px-2.5 py-1 text-[12px]',
+  codex: { shape: 'rounded-full px-2 py-1 text-[12px]', tone: borderless },
+  claude: { shape: 'rounded-lg px-2 py-1 text-[12px]', tone: borderless },
+  antigravity: { shape: 'rounded-full px-2 py-[3px] text-[12px]',
     tone: 'border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]' },
 };
 const tinted = 'border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] text-[var(--chat-accent-ink)]';
@@ -181,10 +183,10 @@ function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, ad
   const danger = !!value && risky.has(value);
   const Glyph = danger ? TriangleAlert : Icon;
   return <label title={name + ' · ' + current + (!value && hint ? ' — ' + hint : '')}
-    className={'relative inline-flex min-w-0 max-w-full items-center gap-1 border font-medium transition-colors focus-within:ring-2 focus-within:ring-current ' +
+    className={'relative inline-flex min-w-0 max-w-full items-center gap-1 border font-medium leading-5 transition-colors focus-within:ring-1 focus-within:ring-[var(--border-strong)] ' +
       trigger[variant].shape + ' ' + (danger ? warning : accent ? tinted : trigger[variant].tone)}>
-    {Glyph && <Glyph size={13} aria-hidden="true" className="shrink-0"/>}<span className="max-w-40 truncate">{current}</span>
-    <ChevronDown size={12} aria-hidden="true" className="shrink-0 opacity-60"/>
+    {Glyph && <Glyph size={12} aria-hidden="true" className="shrink-0 opacity-80"/>}<span className="max-w-40 truncate">{current}</span>
+    <ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-45"/>
     <select aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
       className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
@@ -257,7 +259,7 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   // Codex and Claude name the model and effort in plain text; Antigravity gives every chip its glyph.
   const glyph = (icon: LucideIcon) => agy ? icon : undefined;
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
-    className={'flex min-w-0 flex-wrap items-center disabled:opacity-55 ' + (agy ? 'gap-1.5' : 'gap-0.5')}>
+    className={'flex min-w-0 flex-wrap items-center disabled:opacity-55 ' + (agy ? 'gap-1' : 'gap-px')}>
     {settings.provider === 'antigravity' && allowModelInput && cap?.available && !models.length
       ? <label className={'inline-flex min-w-0 items-center gap-1 border focus-within:ring-2 focus-within:ring-current ' + trigger.antigravity.shape + ' ' + tinted}>
         <Cpu size={13} aria-hidden="true" className="shrink-0"/>
