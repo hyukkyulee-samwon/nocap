@@ -285,9 +285,34 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDisconnect(
     })
 }
 
-// The two exports below are bound by name on first call rather than through
+// The three exports below are bound by name on first call rather than through
 // RegisterNatives, which fails the whole library load when the installed
 // NativeCore class does not declare one of the registered methods.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchSessionTranscript(
+    mut env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    provider: JString,
+    session_id: JString,
+) -> jstring {
+    guarded(ptr::null_mut(), || {
+        let response = match (
+            string(&mut env, &endpoint),
+            string(&mut env, &bearer),
+            string(&mut env, &provider),
+            string(&mut env, &session_id),
+        ) {
+            (Some(endpoint), Some(bearer), Some(provider), Some(id)) => {
+                MobileCoreEngine::fetch_session_transcript(&endpoint, &bearer, &provider, &id)
+            }
+            _ => r#"{"ok":false,"error":"invalid_command"}"#.into(),
+        };
+        java_string(&env, &response)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged(
     _env: JNIEnv,

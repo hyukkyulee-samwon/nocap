@@ -8,6 +8,8 @@ pub enum DisconnectReason {
     TlsError,
     UpdateRequired,
     ManualDisconnect,
+    // The paired address no longer leads to the Mac, so only pairing again can help.
+    EndpointGone,
 }
 
 pub fn should_retry(reason: DisconnectReason) -> bool {

@@ -8,7 +8,8 @@ use chat_protocol::{
     ApplyOutcome, CookOrderProjection, HarnessThreadSummary, OrderedThreadState,
     ProviderCapabilities, SubscribeTarget, ThreadRunStatus, ThreadSnapshot, WsServerMsg,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -23,12 +24,15 @@ pub enum ConnectionStatus {
     },
     AuthRevoked,
     UpdateRequired,
+    // The paired address is gone for good. The app offers to scan a new pairing code.
+    RepairRequired {
+        message: String,
+    },
     Error {
         message: String,
     },
 }
 
-const THREAD_GONE: &str = "That session is no longer available on your Mac.";
 const UPDATE_REQUIRED: &str =
     "This app and your Mac run incompatible nocap versions. Update both to reconnect.";
 
@@ -49,10 +53,43 @@ pub struct RemoteRecentSession {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
     pub resume_id: String,
+    // False for a session only its desktop app can reopen. Older gateways list resumable ones only.
+    #[serde(default = "yes")]
+    pub cli_resumable: bool,
+    #[serde(default)]
+    pub message_count: u32,
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A folder on the Mac offered when starting a new chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentWorkspace {
+    pub path: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub provider: String,
+}
+
+// These lists only feed pickers, so an entry this build cannot read is left out
+// rather than failing the whole poll.
+fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(source: D) -> Result<Vec<T>, D::Error> {
+    let entries = Option::<Vec<Value>>::deserialize(source)?.unwrap_or_default();
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,12 +105,18 @@ pub struct RemoteBootstrapDevice {
 pub struct RemoteBootstrap {
     #[serde(default)]
     pub device: Option<RemoteBootstrapDevice>,
+    #[serde(default)]
     pub capabilities: Vec<ProviderCapabilities>,
+    #[serde(default)]
     pub cook_order: Vec<CookOrderProjection>,
+    #[serde(default)]
     pub threads: Vec<HarnessThreadSummary>,
     // Gateways older than the recent-sessions list omit it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable")]
     pub recent_sessions: Vec<RemoteRecentSession>,
+    // Gateways older than the workspace list omit it, and the UI derives one instead.
+    #[serde(default, deserialize_with = "readable")]
+    pub recent_cwds: Vec<RecentWorkspace>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -91,6 +134,8 @@ pub struct MobileUiState {
     pub threads: Vec<HarnessThreadSummary>,
     #[serde(default)]
     pub recent_sessions: Vec<RemoteRecentSession>,
+    #[serde(default)]
+    pub recent_cwds: Vec<RecentWorkspace>,
     pub selected_thread_id: Option<String>,
     pub active_snapshot: Option<ThreadSnapshot>,
     pub pending_approvals_total: usize,
@@ -160,6 +205,37 @@ impl MobileUiState {
         self.pending_approvals_total = self.threads.iter().fold(0usize, |total, t| {
             total.saturating_add(t.pending_approval_count)
         });
+    }
+
+    // The folders of the listed chats, most recent first, for a gateway that sends no
+    // workspace list of its own. Expects `threads` to be sorted already.
+    fn derive_recent_cwds(&mut self) {
+        let open = self
+            .threads
+            .iter()
+            .map(|t| (t.cwd.as_deref(), None, t.provider.as_str().to_owned()));
+        let recent = self
+            .recent_sessions
+            .iter()
+            .map(|s| (s.cwd.as_deref(), s.project.as_deref(), s.provider.clone()));
+        let mut seen = HashSet::new();
+        let mut workspaces = Vec::new();
+        for (path, project, provider) in open.chain(recent) {
+            let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            if !seen.insert((path, provider.clone())) {
+                continue;
+            }
+            let folder = path.trim_end_matches('/').rsplit('/').next();
+            let project = project.or(folder).unwrap_or_default().to_owned();
+            workspaces.push(RecentWorkspace {
+                path: path.to_owned(),
+                project,
+                provider,
+            });
+        }
+        self.recent_cwds = workspaces;
     }
 }
 
@@ -275,7 +351,10 @@ impl MobileStateStore {
                     ui.last_error = Some("Device authorization revoked".into())
                 }
                 ConnectionStatus::UpdateRequired => ui.last_error = Some(UPDATE_REQUIRED.into()),
-                ConnectionStatus::Connected => ui.last_error = None,
+                // The status itself drives the re-pairing prompt, so no banner competes with it.
+                ConnectionStatus::Connected | ConnectionStatus::RepairRequired { .. } => {
+                    ui.last_error = None
+                }
                 _ => {}
             }
             ui.connection = status;
@@ -394,12 +473,15 @@ impl MobileStateStore {
                 });
             }
             WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
-            // The client normalizes the missing thread ID to `message`.
-            WsServerMsg::Error { code, message, .. } if code == "thread_not_found" => {
-                inner.forget(&message);
-                inner.ui.last_error = Some(THREAD_GONE.into());
+            // The app words each error from its code, in the phone's language. The
+            // gateway's own message is English and written for logs.
+            WsServerMsg::Error { code, message, .. } => {
+                // The client normalizes the missing thread ID to `message`.
+                if code == "thread_not_found" {
+                    inner.forget(&message);
+                }
+                inner.ui.last_error = Some(if code.is_empty() { message } else { code });
             }
-            WsServerMsg::Error { message, .. } => inner.ui.last_error = Some(message),
             WsServerMsg::Pong { .. } => return Vec::new(),
         }
         inner.ui.version += 1;
@@ -408,7 +490,8 @@ impl MobileStateStore {
 
     /// Folds a polled device and thread index into the live state. The index is authoritative
     /// for which threads exist; a thread the socket is streaming keeps its newer head.
-    pub fn apply_bootstrap(&self, bootstrap: RemoteBootstrap) {
+    /// Returns whether the poll changed anything.
+    pub fn apply_bootstrap(&self, bootstrap: RemoteBootstrap) -> bool {
         let mut inner = self.lock();
         let discovered = std::mem::take(&mut inner.discovered);
         let mut threads = Vec::with_capacity(bootstrap.threads.len());
@@ -444,6 +527,7 @@ impl MobileStateStore {
             || ui.capabilities != bootstrap.capabilities
             || ui.cook_order != bootstrap.cook_order
             || ui.recent_sessions != bootstrap.recent_sessions
+            || ui.recent_cwds != bootstrap.recent_cwds
             || ui.allow_write != allow_write
             || ui.allow_approvals != allow_approvals
         {
@@ -451,10 +535,22 @@ impl MobileStateStore {
             ui.capabilities = bootstrap.capabilities;
             ui.cook_order = bootstrap.cook_order;
             ui.recent_sessions = bootstrap.recent_sessions;
+            ui.recent_cwds = bootstrap.recent_cwds;
             ui.allow_write = allow_write;
             ui.allow_approvals = allow_approvals;
             ui.version += 1;
+            return true;
         }
+        false
+    }
+
+    /// Whether any chat has a turn in flight or is waiting on an approval.
+    pub(crate) fn busy(&self) -> bool {
+        self.lock()
+            .ui
+            .threads
+            .iter()
+            .any(|t| !matches!(t.status, ThreadRunStatus::Idle | ThreadRunStatus::Error))
     }
 
     /// Requests a fresh snapshot after an event for `thread_id` could not be read,
@@ -522,6 +618,9 @@ impl MobileStateStore {
             ui
         };
         snapshot.sort_threads();
+        if snapshot.recent_cwds.is_empty() {
+            snapshot.derive_recent_cwds();
+        }
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into())
     }
 }
@@ -764,8 +863,8 @@ mod tests {
         let ui = view(&store);
         assert_eq!(ids(&ui), ["kept", "other"]);
         assert!(ui["selected_thread_id"].is_null() && ui["active_snapshot"].is_null());
-        // The banner explains what happened instead of echoing the raw thread id.
-        assert_eq!(ui["last_error"], THREAD_GONE);
+        // The banner gets the code to word, never the raw thread id.
+        assert_eq!(ui["last_error"], "thread_not_found");
         // The cached transcript is gone too, so a later thread of that id starts cold.
         assert_eq!(
             store.select_thread(Some("stale".into())).unwrap().epoch,
@@ -778,7 +877,7 @@ mod tests {
         assert_eq!(ids(&ui), ["kept"]);
         assert_eq!(ui["selected_thread_id"], "kept");
 
-        // Other gateway errors keep their message and leave the threads alone.
+        // Other gateway errors leave the threads alone.
         store.apply_server_msg(
             serde_json::from_value(json!({
                 "op": "error", "code": "invalid_message", "message": "kept",
@@ -787,7 +886,127 @@ mod tests {
         );
         let ui = view(&store);
         assert_eq!(ids(&ui), ["kept"]);
-        assert_eq!(ui["last_error"], "kept");
+        assert_eq!(ui["last_error"], "invalid_message");
+    }
+
+    #[test]
+    fn a_gateway_error_reaches_the_ui_as_its_code() {
+        let store = MobileStateStore::default();
+        store.apply_server_msg(hello(vec![snapshot("t").thread]));
+        for (code, thread_id) in [
+            ("approval_scope_required", Some("t")),
+            ("cwd_not_found", None),
+            ("some_code_from_a_newer_mac", None),
+        ] {
+            let version = store.version();
+            store.apply_server_msg(WsServerMsg::Error {
+                thread_id: thread_id.map(Into::into),
+                code: code.into(),
+                message: "English text meant for the gateway log".into(),
+            });
+            assert_eq!(view(&store)["last_error"], code);
+            assert!(store.version() > version);
+        }
+        assert_eq!(ids(&view(&store)), ["t"]);
+    }
+
+    #[test]
+    fn a_partial_bootstrap_decodes_and_still_offers_workspaces() {
+        // Nothing but the device: every list defaults instead of failing the poll.
+        let bare: RemoteBootstrap =
+            serde_json::from_value(json!({"device": {"allow_write": true}})).unwrap();
+        assert!(bare.capabilities.is_empty() && bare.cook_order.is_empty());
+        assert!(bare.threads.is_empty() && bare.recent_sessions.is_empty());
+        assert!(bare.recent_cwds.is_empty());
+        let empty: RemoteBootstrap = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.device.is_none());
+
+        let store = MobileStateStore::default();
+        store.apply_server_msg(hello(vec![]));
+        assert!(store.apply_bootstrap(bare));
+        let ui = view(&store);
+        assert_eq!(ui["allow_write"], true);
+        assert_eq!(ui["recent_cwds"], json!([]));
+
+        // An older gateway sends no workspace list, so one is derived from the chats it
+        // does list: open threads first, one entry per folder and provider.
+        let mut open = summary("open", "idle", "2026-12-05T03:00:00Z");
+        open.cwd = Some("/Users/me/nocap/".into());
+        let polled: RemoteBootstrap = serde_json::from_value(json!({
+            "threads": [open],
+            "recent_sessions": [
+                {"id": "r1", "provider": "claude", "title": "One", "cwd": "/Users/me/site",
+                    "project": "Storefront", "resume_id": "a", "cli_resumable": false,
+                    "message_count": 12, "preview": "Last reply"},
+                {"id": "r2", "provider": "claude", "title": "Two", "cwd": "/Users/me/site",
+                    "resume_id": "b"},
+                {"id": "r3", "provider": "codex", "title": "Three", "cwd": "/Users/me/site",
+                    "resume_id": "c"},
+                {"id": "r4", "provider": "codex", "title": "No folder", "resume_id": "d"},
+                // Neither of these is readable, and neither may cost the rest of the poll.
+                {"id": "r5", "provider": "codex"},
+                "garbage",
+            ],
+        }))
+        .unwrap();
+        assert_eq!(polled.recent_sessions.len(), 4);
+        let first = &polled.recent_sessions[0];
+        assert_eq!(first.project.as_deref(), Some("Storefront"));
+        assert_eq!((first.cli_resumable, first.message_count), (false, 12));
+        assert_eq!(first.preview.as_deref(), Some("Last reply"));
+        // Fields an older gateway leaves out read as a resumable session.
+        let second = &polled.recent_sessions[1];
+        assert!(second.cli_resumable && second.message_count == 0 && second.preview.is_none());
+        store.apply_bootstrap(polled);
+        let ui = view(&store);
+        assert_eq!(ui["recent_sessions"][0]["cli_resumable"], false);
+        assert_eq!(ui["recent_sessions"][0]["preview"], "Last reply");
+        assert_eq!(
+            ui["recent_cwds"],
+            json!([
+                {"path": "/Users/me/nocap/", "project": "nocap", "provider": "codex"},
+                {"path": "/Users/me/site", "project": "Storefront", "provider": "claude"},
+                {"path": "/Users/me/site", "project": "site", "provider": "codex"},
+            ])
+        );
+
+        // A gateway that sends the list is taken at its word, bar unreadable entries.
+        let listed: RemoteBootstrap = serde_json::from_value(json!({
+            "recent_cwds": [
+                {"path": "/work/api", "project": "API", "provider": "antigravity"},
+                {"path": "/work/bare"},
+                {"project": "No path"},
+            ],
+        }))
+        .unwrap();
+        assert!(store.apply_bootstrap(listed.clone()));
+        assert!(!store.apply_bootstrap(listed));
+        assert_eq!(
+            view(&store)["recent_cwds"],
+            json!([
+                {"path": "/work/api", "project": "API", "provider": "antigravity"},
+                {"path": "/work/bare", "project": "", "provider": ""},
+            ])
+        );
+        let nulled: RemoteBootstrap =
+            serde_json::from_value(json!({"recent_sessions": null, "recent_cwds": null})).unwrap();
+        assert!(nulled.recent_sessions.is_empty() && nulled.recent_cwds.is_empty());
+    }
+
+    #[test]
+    fn a_vanished_endpoint_asks_for_pairing_again() {
+        let store = MobileStateStore::default();
+        store.report_error("command_queue_full");
+        store.set_connection(ConnectionStatus::RepairRequired {
+            message: "gone".into(),
+        });
+        let ui = view(&store);
+        assert_eq!(
+            ui["connection"],
+            json!({"status": "repair_required", "message": "gone"})
+        );
+        // The status carries the prompt, so no stale banner sits on top of it.
+        assert!(ui["last_error"].is_null());
     }
 
     #[test]

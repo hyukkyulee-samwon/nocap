@@ -15,13 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
     runtime::{Builder, Runtime},
     sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior, interval, interval_at, sleep, sleep_until, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
-    WebSocketStream, connect_async,
+    MaybeTlsStream, WebSocketStream, client_async_tls, connect_async,
     tungstenite::{
         Error as WsError, Message,
         client::IntoClientRequest,
@@ -83,18 +84,47 @@ pub fn validate_endpoint_url(endpoint: &str) -> Result<NormalizedEndpoints, Stri
 }
 
 type OnChange = Arc<dyn Fn(u64) + Send + Sync>;
-type BootstrapFetch = Pin<Box<dyn Future<Output = Option<RemoteBootstrap>> + Send>>;
+// Why a bootstrap poll brought nothing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollError {
+    // The Mac no longer accepts this device's token.
+    Unauthorized,
+    Unavailable,
+}
+
+type Polled = Result<RemoteBootstrap, PollError>;
+type BootstrapFetch = Pin<Box<dyn Future<Output = Polled> + Send>>;
 type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-// Leave room for the HTTP round trip within the five-second permission sync window.
+// How long one frame may take to leave. A healthy socket writes at once, so a longer
+// wait means the radio is wedged and the socket is better replaced.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// While a chat is running or the index just changed, leave room for the HTTP round
+// trip within the five-second permission sync window.
 const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(4);
-// How long a socket gets to answer the ping sent when the network changes.
-const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+// With nothing running and nothing new, the radio gets to rest between polls.
+const BOOTSTRAP_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+// How long a socket gets to answer the ping sent when the network changes. Slow 5G
+// and VPN links routinely need a few seconds right after the app is resumed.
+const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const DOH_URL: &str = "https://cloudflare-dns.com/dns-query";
+const DOH_TIMEOUT: Duration = Duration::from_secs(6);
+// A quick tunnel answering this many upgrades in a row with 530 or 404 has been rotated away.
+const GONE_ANSWERS: u32 = 2;
+// A brand-new tunnel can be missing from DNS for a moment, so its absence only counts
+// once this many dials in a row have failed.
+const GONE_DIALS: u32 = 3;
+const ENDPOINT_GONE: &str =
+    "This Mac address no longer works. Scan a new pairing code on your Mac to reconnect.";
 // The gateway drops the socket on a frame above 64 KiB.
 const MAX_COMMAND_BYTES: usize = 61_440;
 const COMMAND_TOO_LARGE: &str = "That message is too large to send. Shorten it and try again.";
+// Each rejection is an error code for the app to word, paired with the text returned to the caller.
+const INVALID_COMMAND: (&str, &str) = ("invalid_command", "Invalid WebSocket command");
+const DEVICE_OFFLINE: (&str, &str) = ("device_offline", "Device is offline");
+const QUEUE_FULL: (&str, &str) = ("command_queue_full", "Command queue is full");
 
 // `rustls` is only a transitive dependency, so its error type is named through
 // tungstenite's wrapper for it and its variant through the derived `Debug` name.
@@ -193,48 +223,235 @@ fn unix_millis() -> u64 {
         .as_millis() as u64
 }
 
-async fn send_within(
-    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
-    msg: WsClientMsg,
+// Android's monotonic clock stops in Doze while the wall clock keeps going, so a gap
+// here means the device slept through the timers that would have noticed a dead socket.
+fn slept_through(last_seen: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(last_seen)
+        .is_ok_and(|gap| gap > IDLE_TIMEOUT)
+}
+
+fn poll_rest(changed: bool, busy: bool) -> Duration {
+    if changed || busy {
+        BOOTSTRAP_INTERVAL
+    } else {
+        BOOTSTRAP_IDLE_INTERVAL
+    }
+}
+
+fn http_client(
     limit: Duration,
-) -> Result<(), DisconnectReason> {
-    let json = serde_json::to_string(&msg).map_err(|_| DisconnectReason::ServerClose)?;
-    timeout(limit, socket.send(Message::Text(json.into())))
-        .await
-        .map_err(|_| DisconnectReason::TransientNetwork)?
-        .map_err(classify_error)
-}
-
-async fn send(
-    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
-    msg: WsClientMsg,
-) -> Result<(), DisconnectReason> {
-    send_within(socket, msg, HANDSHAKE_TIMEOUT).await
-}
-
-fn http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    pin: Option<(&str, SocketAddr)>,
+) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(HANDSHAKE_TIMEOUT)
-        .build()
+        .timeout(limit);
+    if let Some((host, addr)) = pin {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build()
 }
 
-fn remote_bootstrap(http_base: &str, auth: HeaderValue) -> reqwest::Result<Box<BootstrapSource>> {
-    let client = http_client()?;
+fn bearer_header(bearer_token: &str) -> Result<HeaderValue, String> {
+    if bearer_token.is_empty() || !bearer_token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Invalid device authorization".into());
+    }
+    let mut auth = HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+        .map_err(|_| "Invalid device authorization")?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+
+/// A Cloudflare quick tunnel: the one kind of address that can vanish for good, and
+/// the one whose name is also looked up over DoH when the local resolver fails.
+#[derive(Debug, Clone)]
+struct Tunnel {
+    host: String,
+    port: u16,
+    doh_url: String,
+}
+
+impl Tunnel {
+    fn of(http_base: &str) -> Option<Self> {
+        let url = Url::parse(http_base).ok()?;
+        if url.scheme() != "https" {
+            return None;
+        }
+        let host = url.host_str()?;
+        host.ends_with(".trycloudflare.com").then(|| Self {
+            host: host.to_owned(),
+            port: 443,
+            doh_url: DOH_URL.into(),
+        })
+    }
+
+    fn pinned(&self, ip: Ipv4Addr) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(ip), self.port)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DohOutcome {
+    Resolved(Ipv4Addr),
+    // The name does not exist anywhere, as opposed to a stale answer from a local resolver.
+    NxDomain,
+    Error,
+}
+
+fn read_doh(body: &Value) -> DohOutcome {
+    match body["Status"].as_u64() {
+        Some(3) => DohOutcome::NxDomain,
+        Some(0) => body["Answer"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["type"].as_u64() == Some(1))
+            .find_map(|entry| entry["data"].as_str()?.parse().ok())
+            .map_or(DohOutcome::Error, DohOutcome::Resolved),
+        _ => DohOutcome::Error,
+    }
+}
+
+async fn resolve_trycloudflare_doh(client: &reqwest::Client, tunnel: &Tunnel) -> DohOutcome {
+    let answer = async {
+        let mut url = Url::parse(&tunnel.doh_url).ok()?;
+        url.query_pairs_mut()
+            .append_pair("name", &tunnel.host)
+            .append_pair("type", "A");
+        let request = client.get(url).header("accept", "application/dns-json");
+        let response = timeout(DOH_TIMEOUT, request.send()).await.ok()?.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok()
+    };
+    answer.await.as_ref().map_or(DohOutcome::Error, read_doh)
+}
+
+/// Authorized GETs to the Mac. When the local resolver cannot find a quick tunnel that
+/// DoH can, requests go to the DoH address instead, with TLS still verifying the name.
+struct Http {
+    plain: reqwest::Client,
+    pinned: Mutex<Option<reqwest::Client>>,
+    tunnel: Option<Tunnel>,
+}
+
+impl Http {
+    fn new(tunnel: Option<Tunnel>) -> reqwest::Result<Self> {
+        Ok(Self {
+            plain: http_client(HANDSHAKE_TIMEOUT, None)?,
+            pinned: Mutex::default(),
+            tunnel,
+        })
+    }
+
+    fn pin(&self) -> MutexGuard<'_, Option<reqwest::Client>> {
+        self.pinned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn get(&self, url: &str, auth: &HeaderValue) -> reqwest::Result<reqwest::Response> {
+        let get = |client: &reqwest::Client| client.get(url).header(AUTHORIZATION, auth).send();
+        let pinned = self.pin().clone();
+        let failed = match get(pinned.as_ref().unwrap_or(&self.plain)).await {
+            Ok(response) => return Ok(response),
+            Err(failed) => failed,
+        };
+        if pinned.is_some() {
+            // The address may have moved, so the next request starts from the resolver again.
+            *self.pin() = None;
+            return Err(failed);
+        }
+        let Some(tunnel) = &self.tunnel else {
+            return Err(failed);
+        };
+        let DohOutcome::Resolved(ip) = resolve_trycloudflare_doh(&self.plain, tunnel).await else {
+            return Err(failed);
+        };
+        let pin = Some((tunnel.host.as_str(), tunnel.pinned(ip)));
+        let Ok(client) = http_client(HANDSHAKE_TIMEOUT, pin) else {
+            return Err(failed);
+        };
+        let response = get(&client).await?;
+        *self.pin() = Some(client);
+        Ok(response)
+    }
+}
+
+fn remote_bootstrap(
+    http_base: &str,
+    auth: HeaderValue,
+    tunnel: Option<Tunnel>,
+) -> reqwest::Result<Box<BootstrapSource>> {
+    let http = Arc::new(Http::new(tunnel)?);
     let url = format!("{http_base}/api/remote/bootstrap");
     Ok(Box::new(move || {
-        let request = client.get(&url).header(AUTHORIZATION, auth.clone());
+        let (http, url, auth) = (http.clone(), url.clone(), auth.clone());
         Box::pin(async move {
-            let response = request.send().await.ok()?.error_for_status().ok()?;
-            response.json().await.ok()
+            let response = http.get(&url, &auth).await;
+            let response = response.map_err(|_| PollError::Unavailable)?;
+            match response.status().as_u16() {
+                401 | 403 => Err(PollError::Unauthorized),
+                200..300 => response.json().await.map_err(|_| PollError::Unavailable),
+                _ => Err(PollError::Unavailable),
+            }
         })
     }))
 }
 
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+// Dialing a pinned address skips the resolver only: the request still names the
+// tunnel, so SNI and certificate verification are the same as for a plain dial.
+async fn dial(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    pinned: Option<SocketAddr>,
+) -> Result<Socket, Box<WsError>> {
+    let dialed = match pinned {
+        Some(addr) => match TcpStream::connect(addr).await {
+            Ok(stream) => client_async_tls(request, stream).await,
+            Err(error) => Err(WsError::Io(error)),
+        },
+        None => connect_async(request).await,
+    };
+    dialed.map(|(socket, _)| socket).map_err(Box::new)
+}
+
+/// Where a connection goes and how it signs in.
+struct Route {
+    urls: NormalizedEndpoints,
+    auth: HeaderValue,
+    tunnel: Option<Tunnel>,
+}
+
+/// What has gone wrong since the Mac last greeted this device.
+#[derive(Debug, Default)]
+struct Outage {
+    dials: u32,
+    // Upgrades in a row that the tunnel's edge answered with 530 or 404.
+    gone: u32,
+    // The last dial reached something that spoke HTTP, so DNS is not the problem.
+    answered: bool,
+    // The address DoH gave for the tunnel, used for the next dial.
+    pin: Option<Ipv4Addr>,
+}
+
+impl Outage {
+    fn dial_failed(&mut self, error: &WsError) {
+        let status = match error {
+            WsError::Http(response) => Some(response.status().as_u16()),
+            _ => None,
+        };
+        self.answered = status.is_some();
+        self.gone = match status {
+            Some(404 | 530) => self.gone + 1,
+            _ => 0,
+        };
+    }
+}
+
 // Resolves with the running fetch and stays pending while there is none.
-async fn in_flight(fetch: &mut Option<BootstrapFetch>) -> Option<RemoteBootstrap> {
+async fn in_flight(fetch: &mut Option<BootstrapFetch>) -> Polled {
     match fetch {
         Some(running) => {
             let polled = running.await;
@@ -243,16 +460,6 @@ async fn in_flight(fetch: &mut Option<BootstrapFetch>) -> Option<RemoteBootstrap
         }
         None => pending().await,
     }
-}
-
-async fn subscribe(
-    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
-    targets: Vec<SubscribeTarget>,
-) -> Result<(), DisconnectReason> {
-    if !targets.is_empty() {
-        send(socket, WsClientMsg::Subscribe { targets }).await?;
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -331,21 +538,76 @@ impl Shared {
         self.take_wake(policy);
     }
 
+    async fn send_within(
+        &self,
+        socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+        msg: WsClientMsg,
+        limit: Duration,
+    ) -> Result<(), DisconnectReason> {
+        let json = serde_json::to_string(&msg).map_err(|_| DisconnectReason::ServerClose)?;
+        tokio::select! {
+            // A write that completes at once wins, leaving the wake for the probe.
+            biased;
+            sent = timeout(limit, socket.send(Message::Text(json.into()))) => sent
+                .map_err(|_| DisconnectReason::TransientNetwork)?
+                .map_err(classify_error),
+            // A write still blocked when the network changes is stuck on the old route.
+            // The wake flag stays set, so the redial that follows is immediate.
+            _ = self.wake_reconnect.notified() => Err(DisconnectReason::TransientNetwork),
+        }
+    }
+
+    async fn send(
+        &self,
+        socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+        msg: WsClientMsg,
+    ) -> Result<(), DisconnectReason> {
+        self.send_within(socket, msg, WRITE_TIMEOUT).await
+    }
+
+    async fn subscribe(
+        &self,
+        socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+        targets: Vec<SubscribeTarget>,
+    ) -> Result<(), DisconnectReason> {
+        if !targets.is_empty() {
+            self.send(socket, WsClientMsg::Subscribe { targets })
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn session(
         &self,
         generation: u64,
-        ws_url: &str,
-        auth: &HeaderValue,
+        route: &Route,
         policy: &mut BackoffPolicy,
+        outage: &mut Outage,
         bootstrap: &BootstrapSource,
     ) -> Result<(), DisconnectReason> {
+        let ws_url = route.urls.ws_url.as_str();
         let mut request = ws_url.into_client_request().map_err(classify_error)?;
-        request.headers_mut().insert(AUTHORIZATION, auth.clone());
-        let (socket, _) = loop {
+        let auth = route.auth.clone();
+        request.headers_mut().insert(AUTHORIZATION, auth);
+        let pinned = outage
+            .pin
+            .zip(route.tunnel.as_ref())
+            .map(|(ip, tunnel)| tunnel.pinned(ip));
+        outage.dials += 1;
+        outage.answered = false;
+        let socket = loop {
             tokio::select! {
-                dialed = timeout(HANDSHAKE_TIMEOUT, connect_async(request.clone())) => break dialed
-                    .map_err(|_| DisconnectReason::TransientNetwork)?
-                    .map_err(classify_error)?,
+                dialed = timeout(HANDSHAKE_TIMEOUT, dial(request.clone(), pinned)) => match dialed {
+                    Ok(Ok(socket)) => break socket,
+                    Ok(Err(error)) => {
+                        outage.dial_failed(&error);
+                        return Err(classify_error(*error));
+                    }
+                    Err(_) => {
+                        outage.gone = 0;
+                        return Err(DisconnectReason::TransientNetwork);
+                    }
+                },
                 // This dial may be routed over the network that just went away, so start
                 // it over rather than wait out its timeout.
                 _ = self.wake_reconnect.notified() => {
@@ -353,7 +615,48 @@ impl Shared {
                 }
             }
         };
-        self.exchange(generation, socket, policy, bootstrap).await
+        outage.answered = true;
+        outage.gone = 0;
+        self.exchange(generation, socket, policy, outage, bootstrap)
+            .await
+    }
+
+    // Decides what a failed dial to a quick tunnel means: a tunnel that is gone for
+    // good, one the local resolver merely cannot find yet, or an ordinary outage.
+    // Returns whether DoH supplied a fresh address worth dialing at once.
+    async fn diagnose(
+        &self,
+        tunnel: &Tunnel,
+        doh: &reqwest::Client,
+        outage: &mut Outage,
+        reason: &mut DisconnectReason,
+    ) -> bool {
+        if outage.gone >= GONE_ANSWERS {
+            *reason = DisconnectReason::EndpointGone;
+            return false;
+        }
+        if outage.answered {
+            return false;
+        }
+        let tried = outage.pin.take();
+        let outcome = tokio::select! {
+            outcome = resolve_trycloudflare_doh(doh, tunnel) => outcome,
+            // The lookup may be stuck on the network that just went away.
+            _ = self.wake_reconnect.notified() => DohOutcome::Error,
+        };
+        match outcome {
+            // An address that just failed is not pinned twice in a row, so the
+            // resolver gets its turn again.
+            DohOutcome::Resolved(ip) if tried != Some(ip) => {
+                outage.pin = Some(ip);
+                return true;
+            }
+            DohOutcome::NxDomain if outage.dials >= GONE_DIALS => {
+                *reason = DisconnectReason::EndpointGone;
+            }
+            _ => {}
+        }
+        false
     }
 
     async fn follow_selection(
@@ -367,10 +670,11 @@ impl Shared {
         if next != *subscribed {
             if let Some(id) = subscribed.take() {
                 let thread_ids = vec![id];
-                send(socket, WsClientMsg::Unsubscribe { thread_ids }).await?;
+                self.send(socket, WsClientMsg::Unsubscribe { thread_ids })
+                    .await?;
             }
             *subscribed = next;
-            subscribe(socket, targets).await?;
+            self.subscribe(socket, targets).await?;
         }
         Ok(())
     }
@@ -380,6 +684,7 @@ impl Shared {
         generation: u64,
         mut socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
         policy: &mut BackoffPolicy,
+        outage: &mut Outage,
         bootstrap: &BootstrapSource,
     ) -> Result<(), DisconnectReason> {
         // A wake that lands here stays pending and probes the socket once it is greeted.
@@ -403,19 +708,31 @@ impl Shared {
             self.state.subscriptions_for_reconnect()
         })?;
         policy.reset();
+        *outage = Outage::default();
         let mut subscribed = targets.first().map(|t| t.thread_id.clone());
-        subscribe(&mut socket, targets).await?;
+        self.subscribe(&mut socket, targets).await?;
         let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // The socket streams only the subscribed thread. The bootstrap poll refreshes
         // device permissions along with the thread index, cook order and recent sessions.
-        let mut poll = interval(BOOTSTRAP_INTERVAL);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The first poll follows the greeting at once.
+        let mut next_poll = Instant::now();
+        // A command was acknowledged while a fetch that may predate it was in flight.
+        let mut repoll = false;
         let mut fetch: Option<BootstrapFetch> = None;
         let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
         // The ping awaiting its pong after a network change, and when to give up on it.
         let mut probe: Option<(u64, Instant)> = None;
+        let mut last_seen = SystemTime::now();
         loop {
+            // Every arm below fires well within the idle timeout while the device is awake.
+            let now = SystemTime::now();
+            if slept_through(last_seen, now) {
+                // The Mac gave up on this socket long ago. Redial without a backoff.
+                self.reset_backoff.store(true, Ordering::Release);
+                return Err(DisconnectReason::TransientNetwork);
+            }
+            last_seen = now;
             let deadline = probe.map_or(idle_deadline, |(_, by)| by.min(idle_deadline));
             tokio::select! {
                 frame = socket.next() => {
@@ -437,43 +754,58 @@ impl Shared {
                                 WsServerMsg::Error { code, .. } => code == "thread_not_found",
                                 _ => false,
                             };
+                            // An accepted command changes the index, so look right away.
+                            if matches!(msg, WsServerMsg::CommandAck { .. }) {
+                                next_poll = Instant::now();
+                                repoll = fetch.is_some();
+                            }
                             let targets = self.current(generation, |_| self.state.apply_server_msg(msg))?;
-                            subscribe(&mut socket, targets).await?;
+                            self.subscribe(&mut socket, targets).await?;
                             if deselects {
                                 self.follow_selection(generation, &mut socket, &mut subscribed).await?;
                             }
                         }
                         Frame::UnreadableEvent(id) => {
                             let targets = self.current(generation, |_| self.state.resync_thread(&id))?;
-                            subscribe(&mut socket, targets).await?;
+                            self.subscribe(&mut socket, targets).await?;
                         }
                         Frame::Skip => {}
                     }
                 }
                 cmd = commands.recv() => {
-                    send(&mut socket, cmd.ok_or(DisconnectReason::ManualDisconnect)?).await?;
+                    self.send(&mut socket, cmd.ok_or(DisconnectReason::ManualDisconnect)?).await?;
                 }
                 changed = selected.changed() => {
                     changed.map_err(|_| DisconnectReason::ManualDisconnect)?;
                     self.follow_selection(generation, &mut socket, &mut subscribed).await?;
                 }
                 _ = ping.tick() => {
-                    send(&mut socket, WsClientMsg::Ping { ts: unix_millis() }).await?;
+                    self.send(&mut socket, WsClientMsg::Ping { ts: unix_millis() }).await?;
                 }
-                _ = poll.tick(), if fetch.is_none() => fetch = Some(bootstrap()),
+                _ = sleep_until(next_poll), if fetch.is_none() => {
+                    fetch = Some(bootstrap());
+                    repoll = false;
+                }
                 polled = in_flight(&mut fetch) => {
+                    let changed = match polled {
+                        Ok(bootstrap) => {
+                            let changed = self.current(generation, |_| self.state.apply_bootstrap(bootstrap))?;
+                            // The index may have dropped the selected thread.
+                            self.follow_selection(generation, &mut socket, &mut subscribed).await?;
+                            changed
+                        }
+                        // The socket would go on streaming to a device the Mac has unpaired.
+                        Err(PollError::Unauthorized) => return Err(DisconnectReason::AuthRevoked),
+                        Err(PollError::Unavailable) => false,
+                    };
                     // A slow link gets a full interval of rest after each answer.
-                    poll.reset();
-                    if let Some(bootstrap) = polled {
-                        self.current(generation, |_| self.state.apply_bootstrap(bootstrap))?;
-                        // The index may have dropped the selected thread.
-                        self.follow_selection(generation, &mut socket, &mut subscribed).await?;
-                    }
+                    let rest = if repoll { Duration::ZERO } else { poll_rest(changed, self.state.busy()) };
+                    next_poll = Instant::now() + rest;
                 }
                 _ = self.wake_reconnect.notified() => {
                     if probe.is_none() {
                         let ts = unix_millis();
-                        send_within(&mut socket, WsClientMsg::Ping { ts }, WAKE_PROBE_TIMEOUT).await?;
+                        self.send_within(&mut socket, WsClientMsg::Ping { ts }, WAKE_PROBE_TIMEOUT).await?;
                         probe = Some((ts, Instant::now() + WAKE_PROBE_TIMEOUT));
                     }
                 }
@@ -482,11 +814,16 @@ impl Shared {
         }
     }
 
-    async fn reconnect(&self, generation: u64, urls: NormalizedEndpoints, auth: HeaderValue) {
+    async fn reconnect(&self, generation: u64, route: Route) {
         // A wake from before this connection began has nothing left to interrupt.
         self.reset_backoff.store(false, Ordering::Release);
         let _ = self.wake_reconnect.notified().now_or_never();
-        let Ok(bootstrap) = remote_bootstrap(&urls.http_base, auth.clone()) else {
+        let bootstrap = remote_bootstrap(
+            &route.urls.http_base,
+            route.auth.clone(),
+            route.tunnel.clone(),
+        );
+        let (Ok(bootstrap), Ok(doh)) = (bootstrap, http_client(DOH_TIMEOUT, None)) else {
             let _ = self.current(generation, |_| {
                 self.state.set_connection(ConnectionStatus::Error {
                     message: "Could not initialize secure HTTP".into(),
@@ -495,18 +832,26 @@ impl Shared {
             return;
         };
         let mut policy = BackoffPolicy::default();
+        let mut outage = Outage::default();
         loop {
-            let Err(reason) = self
-                .session(generation, &urls.ws_url, &auth, &mut policy, &*bootstrap)
+            let Err(mut reason) = self
+                .session(generation, &route, &mut policy, &mut outage, &*bootstrap)
                 .await
             else {
                 return;
+            };
+            // Only a dial that never reached the greeting says anything about the address.
+            let repinned = match &route.tunnel {
+                Some(tunnel) if should_retry(reason) && outage.dials > 0 => {
+                    self.diagnose(tunnel, &doh, &mut outage, &mut reason).await
+                }
+                _ => false,
             };
             // A network change that this socket did not survive redials at once.
             let woken = self.take_wake(&mut policy);
             let delay = should_retry(reason).then(|| {
                 let backoff_ms = policy.next_delay_ms();
-                if woken { 0 } else { backoff_ms }
+                if woken || repinned { 0 } else { backoff_ms }
             });
             let status = match (reason, delay) {
                 (_, Some(retry_in_ms)) => ConnectionStatus::Reconnecting {
@@ -515,6 +860,9 @@ impl Shared {
                 },
                 (DisconnectReason::AuthRevoked, _) => ConnectionStatus::AuthRevoked,
                 (DisconnectReason::UpdateRequired, _) => ConnectionStatus::UpdateRequired,
+                (DisconnectReason::EndpointGone, _) => ConnectionStatus::RepairRequired {
+                    message: ENDPOINT_GONE.into(),
+                },
                 (DisconnectReason::TlsError, _) => ConnectionStatus::Error {
                     message: "TLS verification failed".into(),
                 },
@@ -567,17 +915,14 @@ impl MobileCoreEngine {
         let mut control = self.shared.control();
         let generation = self.shared.cancel(&mut control);
         let connection = validate_endpoint_url(endpoint).and_then(|urls| {
-            if bearer_token.is_empty() || !bearer_token.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err("Invalid device authorization".into());
-            }
-            let mut auth = HeaderValue::from_str(&format!("Bearer {bearer_token}"))
-                .map_err(|_| "Invalid device authorization")?;
-            auth.set_sensitive(true);
-            Ok((urls, auth))
+            let auth = bearer_header(bearer_token)?;
+            let tunnel = Tunnel::of(&urls.http_base);
+            Ok(Route { urls, auth, tunnel })
         });
         let result = match connection {
-            Ok((urls, auth)) => {
-                self.shared.state.begin_connection(urls.http_base.clone());
+            Ok(route) => {
+                let endpoint = route.urls.http_base.clone();
+                self.shared.state.begin_connection(endpoint);
                 let shared = self.shared.clone();
                 let previous = control.task.take();
                 let (cancel, cancelled) = oneshot::channel();
@@ -590,7 +935,7 @@ impl MobileCoreEngine {
                     tokio::select! {
                         biased;
                         _ = cancelled => {}
-                        _ = shared.reconnect(generation, urls, auth) => {}
+                        _ = shared.reconnect(generation, route) => {}
                     }
                 }));
                 Ok(())
@@ -641,17 +986,21 @@ impl MobileCoreEngine {
                 .update(|state| state.report_error(COMMAND_TOO_LARGE));
             return Err(COMMAND_TOO_LARGE.into());
         }
-        let cmd = serde_json::from_str(json).map_err(|_| "Invalid WebSocket command")?;
-        self.shared
-            .control()
-            .outbound
-            .as_ref()
-            .ok_or("Device is offline")?
-            .try_send(cmd)
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "Command queue is full".into(),
-                mpsc::error::TrySendError::Closed(_) => "Device is offline".into(),
-            })
+        let queued = match serde_json::from_str(json) {
+            Ok(cmd) => match &self.shared.control().outbound {
+                Some(outbound) => outbound.try_send(cmd).map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => QUEUE_FULL,
+                    mpsc::error::TrySendError::Closed(_) => DEVICE_OFFLINE,
+                }),
+                None => Err(DEVICE_OFFLINE),
+            },
+            Err(_) => Err(INVALID_COMMAND),
+        };
+        // The caller only learns that the command failed. The UI state says why.
+        queued.map_err(|(code, message)| {
+            self.shared.update(|state| state.report_error(code));
+            message.into()
+        })
     }
 
     pub fn select_thread(&self, thread_id: &str) {
@@ -676,6 +1025,15 @@ impl MobileCoreEngine {
 
     pub fn pair_device(endpoint: &str, invite_code: &str, device_name: &str) -> String {
         pair_device(endpoint, invite_code, device_name)
+    }
+
+    pub fn fetch_session_transcript(
+        endpoint: &str,
+        bearer_token: &str,
+        provider: &str,
+        session_id: &str,
+    ) -> String {
+        fetch_session_transcript(endpoint, bearer_token, provider, session_id)
     }
 
     pub fn shutdown(&self) {
@@ -714,53 +1072,6 @@ const PAIR_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_millis(2_500),
 ];
 
-fn pair_http_client(resolve_override: Option<(&str, Ipv4Addr)>) -> reqwest::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .use_rustls_tls()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(PAIR_ATTEMPT_TIMEOUT);
-    if let Some((host, ip)) = resolve_override {
-        builder = builder.resolve(host, SocketAddr::new(IpAddr::V4(ip), 443));
-    }
-    builder.build()
-}
-
-fn trycloudflare_host(http_base: &str) -> Option<String> {
-    let url = Url::parse(http_base).ok()?;
-    if url.scheme() != "https" {
-        return None;
-    }
-    let host = url.host_str()?;
-    host.ends_with(".trycloudflare.com").then(|| host.to_owned())
-}
-
-async fn resolve_trycloudflare_doh(client: &reqwest::Client, host: &str) -> Option<Ipv4Addr> {
-    let mut url = Url::parse("https://cloudflare-dns.com/dns-query").ok()?;
-    url.query_pairs_mut()
-        .append_pair("name", host)
-        .append_pair("type", "A");
-    let resp = client
-        .get(url)
-        .header("accept", "application/dns-json")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body: Value = resp.json().await.ok()?;
-    if body.get("Status").and_then(Value::as_u64) != Some(0) {
-        return None;
-    }
-    body.get("Answer")?.as_array()?.iter().find_map(|entry| {
-        if entry.get("type").and_then(Value::as_u64) != Some(1) {
-            return None;
-        }
-        entry.get("data")?.as_str()?.parse::<Ipv4Addr>().ok()
-    })
-}
-
 fn is_retryable_pair_status(status: reqwest::StatusCode) -> bool {
     let code = status.as_u16();
     matches!(code, 502..=504 | 520..=530)
@@ -774,9 +1085,9 @@ async fn pair_with_retries(
 ) -> Result<PairResponse, String> {
     let urls = validate_endpoint_url(endpoint)?;
     let default_client =
-        pair_http_client(None).map_err(|_| "Could not initialize secure HTTP")?;
+        http_client(PAIR_ATTEMPT_TIMEOUT, None).map_err(|_| "Could not initialize secure HTTP")?;
     let mut active_client = default_client.clone();
-    let cf_host = trycloudflare_host(&urls.http_base);
+    let tunnel = Tunnel::of(&urls.http_base);
     let mut doh_pinned = false;
     let pair_url = format!("{}/api/remote/pair", urls.http_base);
     let body = json!({ "code": invite_code, "device_name": device_name });
@@ -801,9 +1112,13 @@ async fn pair_with_retries(
                 // If mobile / VPN DNS cached a 60s NXDOMAIN for a brand-new quick tunnel,
                 // bypass stale local DNS via Cloudflare DoH while preserving full TLS verification.
                 if !doh_pinned
-                    && let Some(ref host) = cf_host
-                    && let Some(ip) = resolve_trycloudflare_doh(&default_client, host).await
-                    && let Ok(pinned) = pair_http_client(Some((host, ip)))
+                    && let Some(tunnel) = &tunnel
+                    && let DohOutcome::Resolved(ip) =
+                        resolve_trycloudflare_doh(&default_client, tunnel).await
+                    && let Ok(pinned) = http_client(
+                        PAIR_ATTEMPT_TIMEOUT,
+                        Some((&tunnel.host, tunnel.pinned(ip))),
+                    )
                 {
                     active_client = pinned;
                     doh_pinned = true;
@@ -827,25 +1142,82 @@ async fn pair(
     pair_with_retries(endpoint, invite_code, device_name, &PAIR_RETRY_DELAYS).await
 }
 
-pub fn pair_device(endpoint: &str, invite_code: &str, device_name: &str) -> String {
+// Runs one request to completion for a JNI call, which may arrive on any thread.
+fn run_blocking<T: Send>(
+    request: impl Future<Output = Result<T, String>> + Send,
+) -> Result<T, String> {
     let run = || {
         Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| "Could not start pairing runtime".to_string())?
-            .block_on(pair(endpoint, invite_code, device_name))
+            .map_err(|_| "Could not start networking runtime".to_string())?
+            .block_on(request)
     };
-    let result = if tokio::runtime::Handle::try_current().is_ok() {
+    if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| scope.spawn(run).join())
-            .unwrap_or_else(|_| Err("Pairing failed".into()))
+            .unwrap_or_else(|_| Err("Request failed".into()))
     } else {
         run()
-    };
-    match result {
+    }
+}
+
+pub fn pair_device(endpoint: &str, invite_code: &str, device_name: &str) -> String {
+    match run_blocking(pair(endpoint, invite_code, device_name)) {
         Ok(response) => json!({"ok": true, "device_id": response.device_id, "bearer_token": response.bearer_token,
             "allow_write": response.allow_write, "allow_approvals": response.allow_approvals}),
         Err(error) => json!({"ok": false, "error": error}),
     }.to_string()
+}
+
+// The transcript is handed to the app as the Mac sent it, so a build of the app
+// newer than this core still sees every field.
+async fn session_transcript(
+    endpoint: &str,
+    bearer_token: &str,
+    provider: &str,
+    session_id: &str,
+) -> Result<Value, String> {
+    let urls = validate_endpoint_url(endpoint)?;
+    let auth = bearer_header(bearer_token)?;
+    if provider.is_empty() || session_id.is_empty() {
+        return Err("session_unavailable".into());
+    }
+    let mut url = Url::parse(&urls.http_base).map_err(|_| "Invalid endpoint URL")?;
+    // Each segment is percent-encoded, so an ID cannot reach another route.
+    url.path_segments_mut()
+        .map_err(|_| "Invalid endpoint URL")?
+        .pop_if_empty()
+        .extend(["api", "remote", "sessions", provider, session_id]);
+    let http =
+        Http::new(Tunnel::of(&urls.http_base)).map_err(|_| "Could not initialize secure HTTP")?;
+    let response = http.get(url.as_str(), &auth).await;
+    let response = response.map_err(|_| "mac_unreachable")?;
+    match response.status().as_u16() {
+        200..300 => {}
+        401 | 403 => return Err("auth_revoked".into()),
+        404 | 410 => return Err("session_unavailable".into()),
+        status => return Err(format!("http_{status}")),
+    }
+    match response.json().await {
+        Ok(transcript @ Value::Object(_)) => Ok(transcript),
+        _ => Err("invalid_response".into()),
+    }
+}
+
+/// Fetches the read-only transcript of a recent session. Returns
+/// `{"ok":true,"transcript":…}` or `{"ok":false,"error":…}` with an error code.
+pub fn fetch_session_transcript(
+    endpoint: &str,
+    bearer_token: &str,
+    provider: &str,
+    session_id: &str,
+) -> String {
+    let request = session_transcript(endpoint, bearer_token, provider, session_id);
+    match run_blocking(request) {
+        Ok(transcript) => json!({"ok": true, "transcript": transcript}),
+        Err(error) => json!({"ok": false, "error": error}),
+    }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -919,13 +1291,25 @@ mod tests {
         engine: &MobileCoreEngine,
         bootstrap: Box<BootstrapSource>,
     ) -> (WebSocketStream<DuplexStream>, Session) {
-        let (a, b) = duplex(8192);
+        link_buffering(8192, engine, bootstrap).await
+    }
+
+    // `buffer` is how many bytes either side can write before the other has to read.
+    async fn link_buffering(
+        buffer: usize,
+        engine: &MobileCoreEngine,
+        bootstrap: Box<BootstrapSource>,
+    ) -> (WebSocketStream<DuplexStream>, Session) {
+        let (a, b) = duplex(buffer);
         let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
         let shared = engine.shared.clone();
         let task = tokio::spawn(async move {
             let mut backoff = BackoffPolicy::seeded(2);
-            shared.exchange(0, client, &mut backoff, &*bootstrap).await
+            let mut outage = Outage::default();
+            shared
+                .exchange(0, client, &mut backoff, &mut outage, &*bootstrap)
+                .await
         });
         (peer, task)
     }
@@ -1089,7 +1473,12 @@ mod tests {
         let (response, gate) = watch::channel(None::<RemoteBootstrap>);
         let source: Box<BootstrapSource> = Box::new(move || {
             let mut gate = gate.clone();
-            Box::pin(async move { gate.wait_for(Option::is_some).await.ok()?.clone() })
+            Box::pin(async move {
+                let index = gate.wait_for(Option::is_some).await.ok();
+                index
+                    .and_then(|index| index.clone())
+                    .ok_or(PollError::Unavailable)
+            })
         });
         let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
@@ -1197,7 +1586,7 @@ mod tests {
             engine.send_command_json(&largest).unwrap_err(),
             "Device is offline"
         );
-        assert!(ui(&engine)["last_error"].is_null());
+        engine.dismiss_error();
         let oversized = command(MAX_COMMAND_BYTES - overhead + 1);
         assert_eq!(
             engine.send_command_json(&oversized).unwrap_err(),
@@ -1251,6 +1640,450 @@ mod tests {
             socket.send(Message::text(greeting)).await.unwrap();
             while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
         }
+    }
+
+    // A loopback server that reads one request head per connection, answers it with
+    // `reply` and hangs up. Yields the base URL and every head it was sent.
+    async fn canned(reply: String) -> (String, mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (reply, seen) = (reply.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                            _ => return,
+                        }
+                    }
+                    let _ = seen.send(String::from_utf8_lossy(&head).into_owned());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base, requests)
+    }
+
+    fn http_reply(status: &str, body: &Value) -> String {
+        let body = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    // An address on this machine that refuses every connection.
+    async fn refused() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    fn port_of(base: &str) -> u16 {
+        Url::parse(base).unwrap().port().unwrap()
+    }
+
+    // Stands in for a quick tunnel: dials go to `base`, name lookups to the DoH
+    // server at `doh`, and an address DoH supplies is dialed on `pinned_port`.
+    fn tunnel_route(base: &str, doh: &str, pinned_port: u16) -> Route {
+        Route {
+            urls: validate_endpoint_url(base).unwrap(),
+            auth: bearer_header("device-token").unwrap(),
+            tunnel: Some(Tunnel {
+                host: "rotated-away.trycloudflare.com".into(),
+                port: pinned_port,
+                doh_url: format!("{doh}/dns-query"),
+            }),
+        }
+    }
+
+    fn drain(requests: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| requests.try_recv().ok()).collect()
+    }
+
+    const REPAIR: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn only_https_quick_tunnels_are_treated_as_tunnels() {
+        let tunnel = Tunnel::of("https://calm-river.trycloudflare.com").unwrap();
+        assert_eq!(tunnel.host, "calm-river.trycloudflare.com");
+        assert_eq!(
+            tunnel.pinned(Ipv4Addr::new(104, 16, 0, 1)).to_string(),
+            "104.16.0.1:443"
+        );
+        assert_eq!(tunnel.doh_url, "https://cloudflare-dns.com/dns-query");
+        for other in [
+            "http://100.64.0.1:4747",
+            "https://mac.example.com",
+            "https://trycloudflare.com.example.net",
+        ] {
+            assert!(Tunnel::of(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn doh_answers_tell_a_missing_name_from_a_failed_lookup() {
+        let resolved = json!({"Status": 0, "Answer": [
+            {"name": "x.trycloudflare.com", "type": 5, "data": "edge.example."},
+            {"name": "x.trycloudflare.com", "type": 1, "data": "104.16.230.132"},
+        ]});
+        assert_eq!(
+            read_doh(&resolved),
+            DohOutcome::Resolved(Ipv4Addr::new(104, 16, 230, 132))
+        );
+        assert_eq!(read_doh(&json!({"Status": 3})), DohOutcome::NxDomain);
+        // A server failure, an answer without an address and a reply that is not DNS
+        // JSON at all say nothing about whether the name exists.
+        for unclear in [
+            json!({"Status": 2}),
+            json!({"Status": 0}),
+            json!({"Status": 0, "Answer": [{"type": 1, "data": "not an address"}]}),
+            json!({"login": "captive portal"}),
+        ] {
+            assert_eq!(read_doh(&unclear), DohOutcome::Error, "{unclear}");
+        }
+    }
+
+    #[tokio::test]
+    async fn doh_lookups_ask_for_the_tunnel_name_and_survive_a_dead_resolver() {
+        let (doh, mut asked) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
+        let client = http_client(DOH_TIMEOUT, None).unwrap();
+        let route = tunnel_route("http://127.0.0.1:9", &doh, 443);
+        let tunnel = route.tunnel.unwrap();
+        assert_eq!(
+            resolve_trycloudflare_doh(&client, &tunnel).await,
+            DohOutcome::NxDomain
+        );
+        let head = asked.recv().await.unwrap();
+        assert!(
+            head.starts_with("GET /dns-query?name=rotated-away.trycloudflare.com&type=A "),
+            "{head}"
+        );
+        assert!(head.contains("accept: application/dns-json\r\n"));
+
+        let (broken, _) = canned(http_reply("502 Bad Gateway", &json!({"Status": 3}))).await;
+        for doh in [broken, refused().await] {
+            let route = tunnel_route("http://127.0.0.1:9", &doh, 443);
+            let outcome = resolve_trycloudflare_doh(&client, &route.tunnel.unwrap()).await;
+            assert_eq!(outcome, DohOutcome::Error);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_answering_530_twice_ends_in_repair_required() {
+        for status in ["530 Origin DNS Error", "404 Not Found"] {
+            let (edge, mut upgrades) = canned(http_reply(status, &json!({}))).await;
+            let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 0}))).await;
+            let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+            engine.shared.state.report_error("device_offline");
+            let route = tunnel_route(&edge, &doh, 443);
+            timeout(REPAIR, engine.shared.reconnect(0, route))
+                .await
+                .expect("the dead tunnel was dialed forever");
+            let state = ui(&engine);
+            assert_eq!(state["connection"]["status"], "repair_required");
+            assert_eq!(state["connection"]["message"], ENDPOINT_GONE);
+            assert!(state["last_error"].is_null());
+            let upgrades = drain(&mut upgrades);
+            assert_eq!(upgrades.len(), 2, "{status}");
+            assert!(upgrades[0].starts_with("GET /ws/chat "));
+            // The edge answered, so the name plainly resolves and DoH is left alone.
+            assert!(drain(&mut lookups).is_empty());
+            assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn other_gateway_answers_and_plain_hosts_keep_retrying() {
+        // A tunnel whose Mac is merely restarting answers 502 and is dialed again.
+        let (edge, mut upgrades) = canned(http_reply("502 Bad Gateway", &json!({}))).await;
+        let (doh, _lookups) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let route = tunnel_route(&edge, &doh, 443);
+        let retrying = timeout(Duration::from_secs(4), engine.shared.reconnect(0, route));
+        assert!(retrying.await.is_err());
+        assert!(drain(&mut upgrades).len() >= 3);
+        assert_eq!(ui(&engine)["connection"]["status"], "reconnecting");
+
+        // An address that is not a quick tunnel never asks for pairing again.
+        let (edge, mut upgrades) = canned(http_reply("530 Origin DNS Error", &json!({}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let mut route = tunnel_route(&edge, &doh, 443);
+        route.tunnel = None;
+        let retrying = timeout(Duration::from_secs(4), engine.shared.reconnect(0, route));
+        assert!(retrying.await.is_err());
+        assert!(drain(&mut upgrades).len() >= 3);
+        assert_eq!(ui(&engine)["connection"]["status"], "reconnecting");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_missing_from_dns_ends_in_repair_required_after_three_dials() {
+        let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let route = tunnel_route(&refused().await, &doh, 443);
+        timeout(REPAIR, engine.shared.reconnect(0, route))
+            .await
+            .expect("the dead tunnel was dialed forever");
+        assert_eq!(ui(&engine)["connection"]["status"], "repair_required");
+        // One lookup per failed dial, and the first two absences are not believed yet.
+        assert_eq!(drain(&mut lookups).len(), GONE_DIALS as usize);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_local_resolver_is_bypassed_through_the_doh_address() {
+        let answer = json!({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]});
+        let (doh, mut lookups) = canned(http_reply("200 OK", &answer)).await;
+        let greeting = serde_json::to_value(hello(vec![snapshot("t").thread])).unwrap();
+        let (mac, mut requests) = gateway(greeting, json!({})).await;
+        let engine = Arc::new(MobileCoreEngine::new(Arc::new(|_| {})).unwrap());
+        // The plain dial is refused, as with a resolver that lost the tunnel's name.
+        let route = tunnel_route(&refused().await, &doh, port_of(&mac));
+        let (shared, started) = (engine.shared.clone(), Instant::now());
+        let task = tokio::spawn(async move { shared.reconnect(0, route).await });
+        let state = eventually(&engine, |ui| ui["connection"]["status"] == "connected").await;
+        assert_eq!(state["threads"][0]["thread_id"], "t");
+        // The pinned dial follows the lookup at once rather than after a backoff.
+        assert!(started.elapsed() < Duration::from_millis(900));
+        let head = requests.recv().await.unwrap();
+        assert!(head.starts_with("get /ws/chat "));
+        assert!(head.contains("authorization: bearer device-token\r\n"));
+        assert!(!drain(&mut lookups).is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_write_still_honors_network_changed() {
+        let engine = engine_viewing("t");
+        // The peer never reads, so the subscription cannot leave the client.
+        let (mut peer, task) = link_buffering(16, &engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        eventually(&engine, |ui| ui["connection"]["status"] == "connected").await;
+        sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+
+        // Commands pile up behind the stuck frame until the queue says so.
+        let ping = r#"{"op":"ping","ts":1}"#;
+        let refusal = (0..200).find_map(|_| engine.send_command_json(ping).err());
+        assert_eq!(refusal.unwrap(), "Command queue is full");
+        assert_eq!(ui(&engine)["last_error"], "command_queue_full");
+
+        let started = Instant::now();
+        engine.network_changed();
+        let ended = timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            ended
+                .expect("the blocked write outlived the network change")
+                .unwrap(),
+            Err(DisconnectReason::TransientNetwork)
+        );
+        assert!(started.elapsed() < WRITE_TIMEOUT / 2);
+        // The wake is still pending for the redial, which therefore skips its backoff.
+        let mut policy = BackoffPolicy::seeded(1);
+        assert!(engine.shared.take_wake(&mut policy));
+    }
+
+    #[tokio::test]
+    async fn a_write_nobody_reads_is_given_up_after_the_write_timeout() {
+        let engine = engine_viewing("t");
+        let (mut peer, task) = link_buffering(16, &engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        let started = Instant::now();
+        let ended = timeout(WRITE_TIMEOUT + Duration::from_secs(2), task).await;
+        assert_eq!(
+            ended.expect("the write was never abandoned").unwrap(),
+            Err(DisconnectReason::TransientNetwork)
+        );
+        assert!(started.elapsed() >= WRITE_TIMEOUT - Duration::from_millis(500));
+    }
+
+    #[test]
+    fn rejected_commands_tell_the_ui_why() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let mut changes = engine.shared.state.version();
+        for (command, error, code) in [
+            ("{not json", "Invalid WebSocket command", "invalid_command"),
+            (
+                r#"{"op":"teleport"}"#,
+                "Invalid WebSocket command",
+                "invalid_command",
+            ),
+            (
+                r#"{"op":"ping","ts":1}"#,
+                "Device is offline",
+                "device_offline",
+            ),
+        ] {
+            assert_eq!(engine.send_command_json(command).unwrap_err(), error);
+            assert_eq!(ui(&engine)["last_error"], code);
+            engine.dismiss_error();
+            assert!(engine.shared.state.version() > changes);
+            changes = engine.shared.state.version();
+        }
+    }
+
+    #[test]
+    fn a_wall_clock_jump_past_the_idle_timeout_means_the_device_slept() {
+        let before = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(!slept_through(before, before));
+        assert!(!slept_through(before, before + IDLE_TIMEOUT));
+        assert!(slept_through(
+            before,
+            before + IDLE_TIMEOUT + Duration::from_secs(1)
+        ));
+        assert!(slept_through(
+            before,
+            before + Duration::from_secs(8 * 3600)
+        ));
+        // A clock set backwards is not a nap.
+        assert!(!slept_through(
+            before,
+            before - Duration::from_secs(8 * 3600)
+        ));
+    }
+
+    #[test]
+    fn polling_rests_longer_once_nothing_is_happening() {
+        assert_eq!(poll_rest(false, false), BOOTSTRAP_IDLE_INTERVAL);
+        for (changed, busy) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(poll_rest(changed, busy), BOOTSTRAP_INTERVAL);
+        }
+        assert_eq!(BOOTSTRAP_INTERVAL, Duration::from_secs(4));
+        assert_eq!(BOOTSTRAP_IDLE_INTERVAL, Duration::from_secs(15));
+        assert_eq!(WAKE_PROBE_TIMEOUT, Duration::from_secs(4));
+        assert_eq!(WRITE_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_command_ack_polls_the_bootstrap_again_at_once() {
+        let engine = engine_viewing("t");
+        let polls = Arc::new(AtomicU64::new(0));
+        let counted = polls.clone();
+        let source: Box<BootstrapSource> = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                serde_json::from_value(json!({"threads": [snapshot("t").thread]}))
+                    .map_err(|_| PollError::Unavailable)
+            })
+        });
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        assert!(matches!(
+            incoming(&mut peer).await,
+            WsClientMsg::Subscribe { .. }
+        ));
+        // The greeting is followed by one poll, and then the interval has to pass.
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        push(
+            &mut peer,
+            WsServerMsg::CommandAck {
+                command_id: "c".into(),
+                ok: true,
+                error: None,
+                thread_id: Some("t".into()),
+                turn_id: None,
+            },
+        )
+        .await;
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert!(!task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_bootstrap_refused_as_unauthorized_ends_in_auth_revoked() {
+        for (status, expected) in [
+            ("401 Unauthorized", Some(DisconnectReason::AuthRevoked)),
+            ("403 Forbidden", Some(DisconnectReason::AuthRevoked)),
+            // Anything else is an outage the next poll may be past.
+            ("503 Service Unavailable", None),
+        ] {
+            let (mac, mut requests) = canned(http_reply(status, &json!({}))).await;
+            let auth = bearer_header("device-token").unwrap();
+            let source = remote_bootstrap(&mac, auth, None).unwrap();
+            let engine = engine_viewing("t");
+            let (mut peer, task) = link(&engine, source).await;
+            push(&mut peer, hello(vec![snapshot("t").thread])).await;
+            let head = timeout(Duration::from_secs(2), requests.recv()).await;
+            let head = head.unwrap().unwrap();
+            assert!(head.starts_with("GET /api/remote/bootstrap "));
+            assert!(head.contains("authorization: Bearer device-token\r\n"));
+            let ended = timeout(Duration::from_millis(500), task).await;
+            match expected {
+                Some(reason) => assert_eq!(ended.unwrap().unwrap(), Err(reason), "{status}"),
+                None => assert!(ended.is_err(), "{status}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_session_transcript_returns_the_transcript_from_the_mac() {
+        let transcript = json!({
+            "id": "sess 1/2", "provider": "claude", "title": "Earlier chat",
+            "cwd": "/Users/me/site", "project": "Storefront", "cli_resumable": false,
+            "items": [{"id": "m1", "kind": "from_a_newer_mac", "text": "안녕하세요"}],
+        });
+        let (mac, mut requests) = canned(http_reply("200 OK", &transcript)).await;
+        let reply = fetch_session_transcript(&mac, "device-token", "claude", "sess 1/2");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        // Fields this core does not model reach the app untouched.
+        assert_eq!(reply, json!({"ok": true, "transcript": transcript}));
+        let head = requests.recv().await.unwrap();
+        assert!(
+            head.starts_with("GET /api/remote/sessions/claude/sess%201%2F2 "),
+            "{head}"
+        );
+        assert!(head.contains("authorization: Bearer device-token\r\n"));
+
+        // The engine-level entry point used by the JNI bridge is the same call.
+        let reply = MobileCoreEngine::fetch_session_transcript(&mac, "device-token", "codex", "s");
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_session_transcript_reports_failures_as_error_codes() {
+        let failed = |reply: String| {
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["ok"], false);
+            assert!(reply.get("transcript").is_none());
+            reply["error"].as_str().unwrap().to_owned()
+        };
+        for (status, body, code) in [
+            ("404 Not Found", json!({}), "session_unavailable"),
+            ("401 Unauthorized", json!({}), "auth_revoked"),
+            ("403 Forbidden", json!({}), "auth_revoked"),
+            ("500 Internal Server Error", json!({}), "http_500"),
+            (
+                "200 OK",
+                json!(["not", "a", "transcript"]),
+                "invalid_response",
+            ),
+        ] {
+            let (mac, _requests) = canned(http_reply(status, &body)).await;
+            let reply = fetch_session_transcript(&mac, "device-token", "claude", "s1");
+            assert_eq!(failed(reply), code, "{status}");
+        }
+        let gone = refused().await;
+        let reply = fetch_session_transcript(&gone, "device-token", "claude", "s1");
+        assert_eq!(failed(reply), "mac_unreachable");
+        let (mac, mut requests) = canned(http_reply("200 OK", &json!({}))).await;
+        // Nothing is sent for arguments that cannot name a session or sign in.
+        assert_eq!(
+            failed(fetch_session_transcript(&mac, "device-token", "claude", "")),
+            "session_unavailable"
+        );
+        assert_eq!(
+            failed(fetch_session_transcript(&mac, "", "claude", "s1")),
+            "Invalid device authorization"
+        );
+        let insecure =
+            fetch_session_transcript("http://example.com", "device-token", "claude", "s1");
+        assert!(failed(insecure).contains("Cleartext"));
+        assert!(requests.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1349,10 +2182,17 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut backoff = BackoffPolicy::seeded(2);
             backoff.next_delay_ms();
+            // The greeting ends the outage along with the backoff.
+            let mut outage = Outage {
+                dials: 2,
+                pin: Some(Ipv4Addr::LOCALHOST),
+                ..Outage::default()
+            };
             let result = shared
-                .exchange(0, client, &mut backoff, &*no_bootstrap())
+                .exchange(0, client, &mut backoff, &mut outage, &*no_bootstrap())
                 .await;
             assert_eq!(backoff.attempt(), 0);
+            assert_eq!((outage.dials, outage.pin), (0, None));
             result
         });
         assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
