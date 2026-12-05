@@ -18,8 +18,9 @@ import com.nocap.mobile.ui.wireAnswers
 import com.nocap.mobile.ui.AgentInboxStatus
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.ChatCommand
-import com.nocap.mobile.ui.SlashCommandRules
+import com.nocap.mobile.ui.SlashSuggestion
 import com.nocap.mobile.ui.SideChatSession
+import com.nocap.mobile.ui.TokenRules
 import com.nocap.mobile.ui.branchMessage
 import com.nocap.mobile.ui.DeviceNames
 import com.nocap.mobile.ui.DiffLine
@@ -123,15 +124,22 @@ class CoreModelsTest {
 
     @Test fun slashSuggestionsAppearOnlyWhileTheDraftIsOneSlashToken() {
         val commands = listOf("compact", "/init", "/review", "/compact", " ", "/")
-        assertEquals(listOf("/compact", "/init", "/review"), ComposerRules.slashSuggestions("/", commands))
-        assertEquals(listOf("/compact"), ComposerRules.slashSuggestions("/co", commands))
-        assertEquals(listOf("/init", "/review"), ComposerRules.slashSuggestions("/i", commands))
-        assertEquals(listOf("/review"), ComposerRules.slashSuggestions("/RE", commands))
-        for (draft in listOf("", "hello", "/compact now", " /co", "a/co", "/co\n"))
-            assertEquals(draft, emptyList<String>(), ComposerRules.slashSuggestions(draft, commands))
-        // Nothing left to suggest once the command is typed in full.
-        assertEquals(emptyList<String>(), ComposerRules.slashSuggestions("/init", commands))
-        assertEquals(emptyList<String>(), ComposerRules.slashSuggestions("/", emptyList()))
+        for (provider in Provider.entries) {
+            fun suggest(draft: String, known: List<String> = commands) = ComposerRules.slashSuggestions(draft, provider, known)
+            assertEquals(listOf("/compact", "/init", "/review"), suggest("/"))
+            assertEquals(listOf("/compact"), suggest("/co"))
+            assertEquals(listOf("/init", "/review"), suggest("/i"))
+            assertEquals(listOf("/review"), suggest("/RE"))
+            for (draft in listOf("", "hello", "/compact now", " /co", "a/co", "/co\n"))
+                assertEquals(draft, emptyList<String>(), suggest(draft))
+            // Nothing left to suggest once the command is typed in full.
+            assertEquals(emptyList<String>(), suggest("/init"))
+            assertEquals(emptyList<String>(), suggest("/", emptyList()))
+            // Only Codex has '$' skills, whichever provider the list is read for.
+            val skills = if (provider == Provider.Codex) listOf("\$lint") else emptyList()
+            assertEquals(skills, suggest("\$", listOf("\$lint", "/init")).filter { it.startsWith('$') })
+            assertEquals(skills + "/init", suggest("/", listOf("\$lint", "/init")))
+        }
     }
 
     @Test fun steerRequiresAnActiveRunningCodexTurnAndCapability() {
@@ -143,45 +151,197 @@ class CoreModelsTest {
         assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
     }
 
-    @Test fun paletteMergesBuiltinsAndCapabilitiesAndRespectsTheCodexSkillPrefix() {
-        val commands = listOf("init", "/COMPACT", "/inspect", "/lint", "\$inspect-skill", "", "/")
+    private fun palette(
+        provider: Provider, draft: String = "/", entries: List<SlashCommandInfo> = emptyList(), advertised: List<String> = emptyList(),
+    ) = ComposerRules.suggestions(draft, provider, entries, advertised).map { it.command }
+
+    @Test fun eachProviderOffersItsOwnCommandsAndNoneOfAnothers() {
+        val codex = palette(Provider.Codex)
+        assertEquals(listOf("/side", "/review", "/compact", "/fork", "/plan", "/diff", "/new", "/clear", "/status", "/mcp",
+            "/skills", "/init"), codex)
+        assertFalse("/btw" in codex)
+
+        val claude = palette(Provider.Claude)
+        assertEquals(listOf("/btw", "/compact", "/clear", "/plan", "/security-review", "/code-review", "/context", "/usage",
+            "/effort", "/fast", "/diff", "/fork", "/branch", "/rewind", "/mcp", "/init", "/help"), claude)
+        for (absent in listOf("/side", "/review")) assertFalse(absent, absent in claude)
+
+        val antigravity = palette(Provider.Antigravity)
+        assertEquals(listOf("/btw", "/goal", "/compact", "/plan", "/browser", "/computer", "/grill-me", "/teamwork", "/learn",
+            "/boost", "/diff", "/fork", "/clear", "/usage", "/mcp", "/plugin", "/skills", "/swarm", "/automation", "/help"),
+            antigravity)
+        for (absent in listOf("/side", "/status")) assertFalse(absent, absent in antigravity)
+
         for (provider in Provider.entries) {
-            val all = SlashCommandRules.suggestions("/", provider, commands)
-            for (name in listOf("/btw", "/compact", "/plan", "/review", "/diff", "/fork", "/clear")) {
-                assertEquals(1, all.count { it.equals(name, ignoreCase = true) })
-                assertNotNull(SlashCommandRules.description(name))
+            val own = ComposerRules.localCommands(provider)
+            // The side command leads, with the hint for what follows it.
+            assertEquals(ComposerRules.sideCommand(provider), own.first().command)
+            assertEquals("[question]", own.first().argumentHint)
+            assertEquals(own.size, own.distinctBy { it.command }.size)
+            // Each is described in this app's own words until the Mac says otherwise.
+            assertTrue(own.all { it.descriptionRes != null && it.description == null })
+        }
+        assertEquals("/side", ComposerRules.sideCommand(Provider.Codex))
+        assertEquals("/btw", ComposerRules.sideCommand(Provider.Claude))
+        assertEquals("/btw", ComposerRules.sideCommand(Provider.Antigravity))
+
+        // Claude's aliases find the command they stand for.
+        val claudeOwn = ComposerRules.localCommands(Provider.Claude).associateBy { it.command }
+        assertEquals(listOf("reset", "new"), claudeOwn.getValue("/clear").aliases)
+        assertEquals(listOf("cost", "stats"), claudeOwn.getValue("/usage").aliases)
+        assertEquals(listOf("/clear"), palette(Provider.Claude, "/new"))
+        assertEquals(listOf("/usage"), palette(Provider.Claude, "/cos"))
+        assertEquals(listOf("/new"), palette(Provider.Codex, "/new"))
+        assertTrue(palette(Provider.Antigravity, "/new").isEmpty())
+    }
+
+    @Test fun aStaleCatalogueCannotBleedAnotherProvidersCommands() {
+        // The Mac lists these as built-ins for every provider, whether or not the provider has them.
+        val names = listOf("btw", "side", "review", "status", "compact")
+        val absent = mapOf(Provider.Codex to listOf("/btw"), Provider.Claude to listOf("/side", "/review"),
+            Provider.Antigravity to listOf("/side", "/status"))
+        for (provider in Provider.entries) {
+            val palettes = listOf(palette(provider, entries = names.map { SlashCommandInfo(it) }), palette(provider, advertised = names),
+                palette(provider, advertised = names.map { "/" + it.uppercase() }))
+            for (commands in palettes) {
+                for (command in absent.getValue(provider)) assertFalse("$provider $command", commands.any { it.equals(command, true) })
+                assertEquals(1, commands.count { it == ComposerRules.sideCommand(provider) })
+                assertEquals(1, commands.count { it == "/compact" })
+                assertEquals(commands.size, commands.distinctBy { it.lowercase() }.size)
             }
-            assertTrue(all.containsAll(listOf("/init", "/inspect", "/lint")))
-            assertEquals(listOf("/init", "/inspect", "/lint"), SlashCommandRules.suggestions("/IN", provider, commands))
-            for (draft in listOf("", " /", "a/b", "/btw 질문", "/di\n")) {
-                assertTrue(SlashCommandRules.suggestions(draft, provider, commands).isEmpty())
+        }
+        // A project command or skill is the user's own, whatever it is called.
+        val team = palette(Provider.Claude, entries = listOf(SlashCommandInfo("review", "Team checklist", source = "project")))
+        assertEquals("/review", team.last())
+        // Except the other provider's side command, which the app would only answer with a hint.
+        assertFalse("/side" in palette(Provider.Claude, entries = listOf(SlashCommandInfo("side", source = "skill"))))
+        assertFalse("/btw" in palette(Provider.Codex, entries = listOf(SlashCommandInfo("btw", source = "project"))))
+    }
+
+    @Test fun catalogueEntriesKeepTheirTriggerDescriptionArgumentHintAndAliases() {
+        val wire = WireJson.decodeFromString<SlashCommandInfo>(
+            """{"name":"inspect-skill","description":"Inspect the fixture","source":"skill","trigger":"$","argument_hint":"[path]","aliases":["look"]}""")
+        assertEquals(SlashCommandInfo("inspect-skill", "Inspect the fixture", "skill", "$", "[path]", listOf("look")), wire)
+        assertEquals("/", WireJson.decodeFromString<SlashCommandInfo>("""{"name":"fork","source":"builtin"}""").trigger)
+        val entries = listOf(
+            SlashCommandInfo("side", "Fork a quick aside", argumentHint = "[prompt]", aliases = listOf("aside")),
+            wire,
+            SlashCommandInfo("lint", source = "project"),
+            SlashCommandInfo("compact"),
+            SlashCommandInfo("/deploy", "  "),
+            // None of these can be typed into the palette.
+            SlashCommandInfo("mention", trigger = "@"), SlashCommandInfo("two words"), SlashCommandInfo(""),
+        )
+        val advertised = listOf("lint", "\$inspect-skill", "\$legacy-skill", "extra", "", "/", "$")
+        val own = ComposerRules.localCommands(Provider.Codex)
+        val codex = ComposerRules.suggestions("/", Provider.Codex, entries, advertised)
+        // Codex's own commands keep their order; the rest follow as the Mac listed them, entries before bare names.
+        assertEquals(own.map { it.command } + listOf("\$inspect-skill", "/lint", "/deploy", "\$legacy-skill", "/extra"),
+            codex.map { it.command })
+        val byCommand = codex.associateBy { it.command }
+
+        val side = byCommand.getValue("/side")
+        assertEquals("Fork a quick aside", side.description)
+        assertEquals("[prompt]", side.argumentHint)
+        assertEquals(listOf("aside"), side.aliases)
+        assertEquals(own.first().descriptionRes, side.descriptionRes)
+        assertEquals(listOf("/side"), palette(Provider.Codex, "/asi", entries))
+
+        // An entry that says nothing about a known command leaves this app's wording in place.
+        assertEquals(own.first { it.command == "/compact" }, byCommand.getValue("/compact"))
+
+        val skill = byCommand.getValue("\$inspect-skill")
+        assertEquals(SlashSuggestion("\$inspect-skill", "Inspect the fixture", argumentHint = "[path]", aliases = listOf("look")), skill)
+        assertEquals(SlashSuggestion("/deploy"), byCommand.getValue("/deploy"))
+        assertEquals(SlashSuggestion("\$legacy-skill"), byCommand.getValue("\$legacy-skill"))
+
+        // '$' lists skills first and completes by name or alias; '/' completes slash commands only.
+        assertEquals(listOf("\$inspect-skill", "\$legacy-skill"), palette(Provider.Codex, "\$", entries, advertised).take(2))
+        assertEquals(listOf("\$inspect-skill"), palette(Provider.Codex, "\$loo", entries, advertised))
+        assertEquals(listOf("\$inspect-skill"), palette(Provider.Codex, "\$ins", entries, advertised))
+        assertEquals(listOf("/init"), palette(Provider.Codex, "/ini", entries, advertised))
+        assertEquals(listOf("/deploy"), palette(Provider.Codex, "/DEP", entries, advertised))
+
+        for (provider in listOf(Provider.Claude, Provider.Antigravity)) {
+            val all = palette(provider, entries = entries, advertised = advertised)
+            assertTrue(all.none { it.startsWith('$') })
+            assertFalse("/side" in all)
+            assertTrue(all.containsAll(listOf("/lint", "/deploy", "/extra")))
+            assertTrue(palette(provider, "\$ins", entries, advertised).isEmpty())
+        }
+        for (provider in Provider.entries) for (draft in listOf("", " /", "a/b", "/btw 질문", "/di\n", "@file")) {
+            assertTrue(draft, palette(provider, draft, entries, advertised).isEmpty())
+        }
+    }
+
+    @Test fun sideCommandsOpenTheSideChatOnTheirOwnProviderAndGetAHintOnAnother() {
+        assertEquals(ChatCommand.SideChat("hi"), ComposerRules.dispatch("/side hi", Provider.Codex))
+        assertEquals(ChatCommand.SideChat("hi"), ComposerRules.dispatch("/btw hi", Provider.Claude))
+        assertEquals(ChatCommand.SideChat("hi"), ComposerRules.dispatch("/btw hi", Provider.Antigravity))
+
+        val useSide = ChatCommand.Hint(R.string.wrong_side_cmd_codex)
+        val useBtw = ChatCommand.Hint(R.string.wrong_side_cmd_btw)
+        assertNotEquals(useSide, useBtw)
+        for (draft in listOf("/btw hi", "/btw", "/BTW\t질문", "/btw\n")) {
+            assertEquals(draft, useSide, ComposerRules.dispatch(draft, Provider.Codex))
+        }
+        for (provider in listOf(Provider.Claude, Provider.Antigravity)) for (draft in listOf("/side hi", "/side", "/SIDE\t질문", "/side\n")) {
+            assertEquals(draft, useBtw, ComposerRules.dispatch(draft, provider))
+        }
+
+        for (provider in Provider.entries) {
+            val side = ComposerRules.sideCommand(provider)
+            assertEquals(ChatCommand.SideChat(""), ComposerRules.dispatch("$side ", provider))
+            assertEquals(ChatCommand.SideChat("첫 줄\n둘째 줄"), ComposerRules.dispatch(side.uppercase() + "\t첫 줄\n둘째 줄 ", provider))
+            // Neither side command is ever sent to a provider as a prompt.
+            for (draft in listOf("/side", "/btw", "/side why?", "/btw why?")) {
+                assertNotEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
             }
-            val skills = SlashCommandRules.suggestions("\$ins", provider, commands)
-            if (provider == Provider.Codex) {
-                assertEquals(listOf("\$inspect-skill", "/inspect"), skills)
-                assertTrue("\$inspect-skill" in all)
-            } else {
-                assertTrue(skills.isEmpty())
-                assertFalse("\$inspect-skill" in all)
+            // Only the whole command counts, and only at the start of the draft.
+            for (draft in listOf("/btween", "/sidebar", "\$btw", "\$side", "say /side", " /btw literal", "side", "btw hi")) {
+                assertEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
             }
         }
     }
 
-    @Test fun dispatchMatchesWholeCommandsAndKeepsProviderArgumentsIntact() {
-        assertEquals(ChatCommand.SideChat(""), SlashCommandRules.dispatch("/btw "))
-        assertEquals(ChatCommand.SideChat("첫 줄\n둘째 줄"), SlashCommandRules.dispatch("/BTW\t첫 줄\n둘째 줄 "))
-        assertEquals(ChatCommand.Diff, SlashCommandRules.dispatch("/Diff\n"))
-        assertEquals(ChatCommand.Fork, SlashCommandRules.dispatch("/fork"))
-        assertEquals(ChatCommand.Clear, SlashCommandRules.dispatch("/clear "))
-        for (draft in listOf("/review staged", "/compact", "/plan", "/btween", "/forked", "/clear context",
-            "\$btw", "say /diff", " /btw literal", "/unknown --flag")) {
-            assertEquals(draft, ChatCommand.Send, SlashCommandRules.dispatch(draft))
+    @Test fun localCommandsRunInTheAppOnlyOnProvidersThatHaveThem() {
+        for (provider in Provider.entries) {
+            assertEquals(ChatCommand.Diff, ComposerRules.dispatch("/Diff\n", provider))
+            assertEquals(ChatCommand.Fork, ComposerRules.dispatch("/fork", provider))
+            assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/clear ", provider))
+            // With arguments, or by any other name, a command is the provider's to run.
+            for (draft in listOf("/review staged", "/compact", "/plan", "/forked", "/clear context", "/diff HEAD", "/new idea",
+                "/branch main", "say /diff", "/unknown --flag")) {
+                assertEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
+            }
         }
-        assertEquals("/compact", SlashCommandRules.promptForSend("/compact "))
-        assertEquals("\$inspect", SlashCommandRules.promptForSend("\$inspect "))
+        // /branch is Claude's other way to fork.
+        assertEquals(ChatCommand.Fork, ComposerRules.dispatch("/branch", Provider.Claude))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/branch", Provider.Codex))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/branch", Provider.Antigravity))
+        // /new starts over in Codex and, as an alias of /clear, in Claude. /reset is Claude's alone.
+        assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/new", Provider.Codex))
+        assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/NEW ", Provider.Claude))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/new", Provider.Antigravity))
+        assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/reset", Provider.Claude))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/reset", Provider.Codex))
+        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/reset", Provider.Antigravity))
+
+        assertEquals("/compact", ComposerRules.promptForSend("/compact "))
+        assertEquals("\$inspect", ComposerRules.promptForSend("\$inspect "))
         for (draft in listOf("prose  ", "/review first\nsecond  ", " /literal ")) {
-            assertEquals(draft, SlashCommandRules.promptForSend(draft))
+            assertEquals(draft, ComposerRules.promptForSend(draft))
         }
+    }
+
+    @Test fun contextShareIsAWholePercentOfTheWindowTheProviderReports() {
+        assertEquals(12, TokenRules.contextPercent(15_400uL, 128_000uL))
+        assertEquals(0, TokenRules.contextPercent(1uL, 1_000_000uL))
+        assertEquals(100, TokenRules.contextPercent(200_000uL, 200_000uL))
+        // A thread's running total can pass the window; the share cannot.
+        assertEquals(100, TokenRules.contextPercent(900_000uL, 200_000uL))
+        assertNull(TokenRules.contextPercent(15_400uL, null))
+        assertNull(TokenRules.contextPercent(15_400uL, 0uL))
     }
 
     @Test fun pairingRecordPreservesIndependentGrantsAndReadsLegacyRecordsAsReadOnly() {
@@ -714,7 +874,20 @@ class CoreModelsTest {
             chatItem("read", "assistant", "tool_call", metadata = """{"input":{"file_path":"a"}}"""),
             chatItem("thought", "assistant", "reasoning"),
         )
-        assertEquals(ToolCallRules.StepCounts(3, 2), ToolCallRules.countSteps(items))
+        // Every step but the thought is a tool call.
+        assertEquals(ToolCallRules.StepCounts(commands = 3, files = 2, tools = 5), ToolCallRules.countSteps(items))
+    }
+
+    @Test fun subagentsStayInsideTheStepGroupTheyRunIn() {
+        val items = listOf("tool_call", "subagent", "reasoning", "subagent", "message", "subagent", "command")
+            .mapIndexed { index, kind -> chatItem(index.toString(), "assistant", kind).copy(turnId = "a") }
+        val groups = ToolCallRules.groupSteps(items)
+        // One run of four up to the message, and one of two after it: a subagent neither ends a run nor stands apart from it.
+        assertEquals(listOf(4, 1, 2), groups.map { it.size })
+        assertEquals(items, groups.flatten())
+        assertEquals(3, ToolCallRules.countSteps(groups.first()).tools)
+        // A subagent from another turn still starts its own run.
+        assertEquals(listOf(1, 1), ToolCallRules.groupSteps(listOf(items[0], items[1].copy(turnId = "b"))).map { it.size })
     }
 
     @Test fun forkAndSideQuestionSeedTheActiveLiveThreadAcrossProviders() {
