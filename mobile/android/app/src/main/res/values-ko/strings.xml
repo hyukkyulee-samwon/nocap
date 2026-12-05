@@ -262,4 +262,7 @@
     <string name="status_working">작업 중</string>
     <string name="status_done_unread">완료</string>
     <string name="status_idle">대기</string>
+    <string name="error_not_a_git_repo">Git 저장소가 아닌 폴더입니다. Worktree 격리 실행을 끄거나 Git 저장소 폴더를 선택해 주세요.</string>
+    <string name="error_git_repo_has_no_commits">아직 커밋이 없는 Git 저장소라 Worktree를 만들 수 없습니다.</string>
+    <string name="error_worktree_create_failed">Mac에서 Git Worktree를 만들지 못했습니다. 다시 시도하거나 격리 실행을 꺼 주세요.</string>
 </resources>

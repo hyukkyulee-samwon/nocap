@@ -247,16 +247,23 @@ pub fn create_worktree(cwd: &str, hint: Option<&str>) -> Result<GitWorktreeInfo>
             CHECKOUT_TIMEOUT,
         );
         if added.is_some() && path.is_dir() {
+            let prefix = git(&cwd, &["rev-parse", "--show-prefix"], QUERY_TIMEOUT)
+                .map(|p| p.trim_end_matches('/').to_owned())
+                .filter(|p| !p.is_empty());
+            let final_path = prefix
+                .map(|sub| path.join(sub))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| path.clone());
             return Ok(GitWorktreeInfo {
-                path: text(&canonical(&path)),
+                path: text(&canonical(&final_path)),
                 branch: Some(branch),
                 is_nocap_managed: true,
             });
         }
-        // A parallel creation may have drawn the same slug. Then it is theirs, and we go on.
-        if !path.exists() {
-            break;
-        }
+        // Clean up any partial checkout/branch left by a timed-out or failed `worktree add`.
+        let _ = git(&repo.root, &["worktree", "remove", "--force", &text(&path)], QUERY_TIMEOUT);
+        let _ = git(&repo.root, &["branch", "-D", &branch], QUERY_TIMEOUT);
+        return Err("worktree_create_failed".into());
     }
     Err("worktree_create_failed".into())
 }

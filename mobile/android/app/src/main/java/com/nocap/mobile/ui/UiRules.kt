@@ -141,8 +141,9 @@ internal object ErrorRules {
         "dispatch_cancelled" to R.string.error_dispatch_cancelled,
         "cli_missing" to R.string.error_cli_missing,
         "agy_login_required" to R.string.error_agy_login_required,
-        // Worktree isolation was asked for in a folder that is not a Git repository: another folder is the way out.
-        "not_a_git_repo" to R.string.error_cwd_required,
+        "not_a_git_repo" to R.string.error_not_a_git_repo,
+        "git_repo_has_no_commits" to R.string.error_git_repo_has_no_commits,
+        "worktree_create_failed" to R.string.error_worktree_create_failed,
         "repair_required" to R.string.connection_repair_required,
         "device_offline" to R.string.connection_disconnected,
         "mac_unreachable" to R.string.pairing_error_unreachable,
@@ -464,7 +465,7 @@ internal object InboxRules {
         val needle = GroupingText.fold(query)
         val byStatus = threads.asSequence()
             .filter { providerFilter == null || it.provider == providerFilter }
-            .filter { GroupingText.matches(needle, it.title, it.cwd?.let(::folderName), worktreeBadge(it.cwd), it.provider.label) }
+            .filter { GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label) }
             .sortedByDescending { GroupingText.millis(it.updatedAt) }
             .groupBy { statusOf(it, unreadDoneIds) }
         return InboxSections(
@@ -538,6 +539,7 @@ internal object ProjectGroupRules {
         // The Mac's own name for each folder. A workspace entry wins over a session's.
         val named = HashMap<String, String>()
         fun learn(path: String?, project: String?) {
+            if (InboxRules.worktreeBadge(path) != null) return
             val name = GroupingText.nfc(project.orEmpty()).trim()
             if (!path.isNullOrBlank() && name.isNotEmpty()) named.putIfAbsent(GroupingText.nfc(InboxRules.projectRoot(path)), name)
         }
@@ -547,8 +549,9 @@ internal object ProjectGroupRules {
         val buckets = LinkedHashMap<String, Bucket>()
         fun bucket(cwd: String?, project: String?): Bucket {
             val root = cwd?.takeIf { it.isNotBlank() }?.let(InboxRules::projectRoot)
+            val explicit = project.takeUnless { InboxRules.worktreeBadge(cwd) != null }
             val name = root?.let { named[GroupingText.nfc(it)] }
-                ?: GroupingText.nfc(project.orEmpty()).trim().ifEmpty { root?.let(InboxRules::folderName).orEmpty() }
+                ?: GroupingText.nfc(explicit.orEmpty()).trim().ifEmpty { root?.let(InboxRules::folderName).orEmpty() }
             val group = buckets.getOrPut(name.lowercase()) { Bucket(name) }
             if (group.cwd == null) group.cwd = root
             return group

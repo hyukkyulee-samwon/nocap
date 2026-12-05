@@ -150,7 +150,7 @@ internal object StatusColors {
 
     /** The state colour deepened or lifted until it clears WCAG AA as small text on the workspace canvas. */
     fun ink(status: AgentInboxStatus, dark: Boolean): Color = when (status) {
-        AgentInboxStatus.NeedsYou -> if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
+        AgentInboxStatus.NeedsYou -> if (dark) Color(0xFFFBBF24) else Color(0xFF92400E)
         AgentInboxStatus.Working -> if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
         AgentInboxStatus.DoneUnread -> if (dark) Color(0xFF34D399) else Color(0xFF047857)
         AgentInboxStatus.Idle -> if (dark) Color(0xFF939AA8) else Color(0xFF646B7A)
