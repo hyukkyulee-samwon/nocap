@@ -4,25 +4,50 @@ import { api } from '../../api';
 import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
 import { providerAccent } from '../../utils';
 
-// Colours come from `providerAccent`; every tint below is mixed from `--accent`.
+// `color` is the sidebar dot. Inside a chat pane the colours come from the
+// `data-provider-skin` scope in index.css; these are the shapes that go with it.
 export const providerStyle = {
-  codex: { name: 'OpenAI Codex', color: providerAccent.codex, composer: 'rounded-[24px] bg-[var(--surface)]' },
-  claude: { name: 'Claude Code', color: providerAccent.claude, composer: 'rounded-2xl bg-[color-mix(in_srgb,var(--accent)_6%,var(--surface))]' },
-  antigravity: { name: 'Antigravity', color: providerAccent.antigravity, composer: 'rounded-2xl bg-[var(--surface)]' },
+  codex: { name: 'OpenAI Codex', short: 'Codex', color: providerAccent.codex,
+    composer: 'rounded-[26px]', send: 'rounded-full', pill: 'rounded-full' },
+  claude: { name: 'Claude Code', short: 'Claude', color: providerAccent.claude,
+    composer: 'rounded-[20px]', send: 'rounded-xl', pill: 'rounded-lg' },
+  antigravity: { name: 'Antigravity', short: 'Antigravity', color: providerAccent.antigravity,
+    composer: 'rounded-[22px]', send: 'rounded-full', pill: 'rounded-full' },
 } satisfies Record<ProviderKind, object>;
 
 export const accentStyle = (provider: ProviderKind) => ({ '--accent': providerAccent[provider] }) as CSSProperties;
-export const accentInk = 'text-[color-mix(in_srgb,var(--accent)_65%,var(--ink))]';
-export const accentTint = 'bg-[color-mix(in_srgb,var(--accent)_10%,transparent)]';
 
-export function ProviderBadge({ provider }: { provider: ProviderKind }) {
-  const brand = providerStyle[provider];
-  return <span style={accentStyle(provider)}
-    className={'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ' +
-      accentTint + ' ' + accentInk + (provider === 'claude' ? ' font-serif' : '')}>
-    <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--accent)]"/>
-    {brand.name}
-  </span>;
+// Each provider's own mark, drawn to sit crisply at 14–24px: a monochrome
+// knot for Codex, the terracotta spark for Claude, a blue-violet spark in
+// orbit for Antigravity.
+export function ProviderMark({ provider, size = 20, streaming, className = '' }: {
+  provider: ProviderKind; size?: number; streaming?: boolean; className?: string;
+}) {
+  const gradient = 'agy-mark-' + useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const common = {
+    width: size, height: size, viewBox: '0 0 24 24', role: 'img', 'aria-label': providerStyle[provider].name,
+    className: 'shrink-0 ' + (streaming ? 'chat-mark-streaming ' : '') + className,
+  };
+  if (provider === 'codex') {
+    return <svg {...common} fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinejoin="round">
+      {[0, 60, 120].map(angle => <rect key={angle} x="7.5" y="2.7" width="9" height="18.6" rx="4.5" transform={`rotate(${angle} 12 12)`}/>)}
+    </svg>;
+  }
+  if (provider === 'claude') {
+    return <svg {...common} fill="#D97757">
+      {[0, 45, 90, 135, 180, 225, 270, 315].map((angle, i) => <path key={angle} transform={`rotate(${angle} 12 12)`}
+        d={i % 2 ? 'M12 12.4 10.95 4.7Q12 3.8 13.05 4.7Z' : 'M12 12.4 10.8 2.6Q12 1.6 13.2 2.6Z'}/>)}
+    </svg>;
+  }
+  return <svg {...common} fill="none">
+    <defs>
+      <linearGradient id={gradient} x1="3" y1="4" x2="21" y2="20" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#4285F4"/><stop offset="1" stopColor="#7B61FF"/>
+      </linearGradient>
+    </defs>
+    <ellipse cx="12" cy="12" rx="10.6" ry="4.1" transform="rotate(-32 12 12)" stroke={`url(#${gradient})`} strokeWidth="1.25" opacity="0.6"/>
+    <path fill={`url(#${gradient})`} d="M12 3.6c.55 4.6 3.8 7.85 8.4 8.4-4.6.55-7.85 3.8-8.4 8.4-.55-4.6-3.8-7.85-8.4-8.4 4.6-.55 7.85-3.8 8.4-8.4Z"/>
+  </svg>;
 }
 
 export function AvailabilityBanner({ cap, ko, onError, safeCopy }: {
@@ -30,12 +55,12 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy }: {
 }) {
   if (!cap || cap.available) return null;
   const agy = cap.provider === 'antigravity';
-  return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-secondary)]">
+  return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
     <span title={cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
       ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
       {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
     </span>
-    {agy && <button type="button" style={accentStyle('antigravity')} className={'ml-auto inline-flex items-center gap-1 font-medium ' + accentInk}
+    {agy && <button type="button" className="ml-auto inline-flex items-center gap-1 font-medium text-[var(--chat-accent-ink)]"
       onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
       {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
     </button>}
@@ -95,9 +120,21 @@ export function withoutDangerousModes(settings: ProviderSettings): ProviderSetti
 }
 
 type Choice = { id: string; label: string };
-function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable, risky = dangerous }: {
-  icon: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; hint?: string;
+// Codex and Claude set their controls as borderless text triggers; Antigravity as bordered chips.
+const borderless = 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
+const trigger: Record<ProviderKind, { shape: string; tone: string }> = {
+  codex: { shape: 'rounded-full px-2.5 py-1.5 text-[12.5px]', tone: borderless },
+  claude: { shape: 'rounded-lg px-2 py-1.5 text-[12.5px]', tone: borderless },
+  antigravity: { shape: 'rounded-full px-2.5 py-1 text-[12px]',
+    tone: 'border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]' },
+};
+const tinted = 'border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] text-[var(--chat-accent-ink)]';
+const warning = 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-ink)]';
+
+function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable, risky = dangerous, variant, accent }: {
+  icon?: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; hint?: string;
   advertisedOnly?: boolean; unavailable?: string; risky?: Set<string>; onChange: (value?: string) => void;
+  variant: ProviderKind; accent?: boolean;
 }) {
   const option = choices.find(c => c.id === value);
   const custom = value && !option && !advertisedOnly;
@@ -106,10 +143,10 @@ function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, ad
   const danger = !!value && risky.has(value);
   const Glyph = danger ? TriangleAlert : Icon;
   return <label title={name + ' · ' + current + (!value && hint ? ' — ' + hint : '')}
-    className={'relative inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium focus-within:ring-2 focus-within:ring-current ' +
-      (danger ? 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-ink)]'
-        : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]')}>
-    <Glyph size={12} aria-hidden="true" className="shrink-0"/><span className="max-w-36 truncate">{current}</span><ChevronDown size={10} aria-hidden="true"/>
+    className={'relative inline-flex min-w-0 max-w-full items-center gap-1 border font-medium transition-colors focus-within:ring-2 focus-within:ring-current ' +
+      trigger[variant].shape + ' ' + (danger ? warning : accent ? tinted : trigger[variant].tone)}>
+    {Glyph && <Glyph size={13} aria-hidden="true" className="shrink-0"/>}<span className="max-w-40 truncate">{current}</span>
+    <ChevronDown size={12} aria-hidden="true" className="shrink-0 opacity-60"/>
     <select aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)}
       className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
@@ -173,46 +210,49 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   }
   const claudeModes = (cap?.permission_modes.length ? cap.permission_modes
     : ['acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']).filter(id => id !== 'default');
+  const variant = settings.provider;
+  // Codex and Claude name the model and effort in plain text; Antigravity gives every chip its glyph.
+  const glyph = (icon: LucideIcon) => agy ? icon : undefined;
   return <fieldset disabled={disabled || !cap?.available} aria-label={ko ? '모델 설정' : 'Model settings'}
-    className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
+    className={'flex min-w-0 flex-wrap items-center disabled:opacity-55 ' + (agy ? 'gap-1.5' : 'gap-0.5')}>
     {settings.provider === 'antigravity' && allowModelInput && cap?.available && !models.length
-      ? <label className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] focus-within:ring-2">
-        <Cpu size={12} aria-hidden="true"/>
+      ? <label className={'inline-flex min-w-0 items-center gap-1 border focus-within:ring-2 focus-within:ring-current ' + trigger.antigravity.shape + ' ' + tinted}>
+        <Cpu size={13} aria-hidden="true" className="shrink-0"/>
         <input aria-label={ko ? '모델' : 'Model'} list={suggestionsId} value={settings.model ?? ''} autoComplete="off" spellCheck={false}
-          placeholder={ko ? '기본 모델' : 'Default model'} className="w-28 min-w-0 bg-transparent outline-none"
+          placeholder={ko ? '기본 모델' : 'Default model'} className="w-28 min-w-0 bg-transparent outline-none placeholder:text-current"
           onChange={e => changeModel(e.target.value || undefined)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
         <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>
       </label>
-      : <Select icon={Cpu} name={ko ? '모델' : 'Model'} value={settings.model} fallback={defaultModel?.display_name ?? (ko ? '기본 모델' : 'Default model')}
+      : <Select variant={variant} accent={agy} icon={glyph(Cpu)} name={ko ? '모델' : 'Model'} value={settings.model} fallback={defaultModel?.display_name ?? (ko ? '기본 모델' : 'Default model')}
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
-    <Select icon={Brain} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
+    <Select variant={variant} icon={glyph(Brain)} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
       fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
       value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>
     {settings.provider === 'codex' && <>
-      {!!selected?.service_tiers.length && <Select icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
+      {!!selected?.service_tiers.length && <Select variant={variant} icon={Zap} name={ko ? '속도' : 'Speed'} value={settings.service_tier} advertisedOnly unavailable={unavailable}
         fallback={resolved(ko ? '표준' : 'Standard')} choices={selected.service_tiers.map(t => ({ id: t.id, label: label(t.id, t.name) }))}
         onChange={service_tier => onChange({ ...settings, service_tier })}/>}
-      <Select icon={Shield} name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} fallback={resolved(label('workspace-write'))} hint={codexHint}
+      <Select variant={variant} icon={Shield} name={ko ? '샌드박스' : 'Sandbox'} value={settings.sandbox_mode} fallback={resolved(label('workspace-write'))} hint={codexHint}
         choices={choices(cap?.sandbox_modes.length ? cap.sandbox_modes : ['read-only', 'workspace-write', 'danger-full-access'])}
         onChange={sandbox_mode => guarded(sandbox_mode, settings.sandbox_mode, s => s.provider === 'codex' ? { ...s, sandbox_mode } : s)}/>
-      <Select icon={LockKeyhole} name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} fallback={resolved(label('on-request'))} hint={codexHint}
+      <Select variant={variant} icon={LockKeyhole} name={ko ? '승인 정책' : 'Approval policy'} value={settings.approval_policy} fallback={resolved(label('on-request'))} hint={codexHint}
         choices={choices(cap?.approval_policies.length ? cap.approval_policies : ['on-request', 'untrusted', 'never'])}
         onChange={approval_policy => guarded(approval_policy, settings.approval_policy, s => s.provider === 'codex' ? { ...s, approval_policy } : s)}/>
     </>}
     {/* Claude treats an unset mode as `default`, so the two share one entry. */}
-    {settings.provider === 'claude' && <Select icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={resolved(label('default'))}
+    {settings.provider === 'claude' && <Select variant={variant} icon={Shield} name={ko ? '권한 모드' : 'Permission mode'} fallback={resolved(label('default'))}
       choices={choices(claudeModes)} value={settings.permission_mode === 'default' ? undefined : settings.permission_mode}
       onChange={permission_mode => guarded(permission_mode, settings.permission_mode, s => s.provider === 'claude' ? { ...s, permission_mode } : s)}/>}
     {/* As with Claude, an unset mode and `default` share one entry. */}
-    {settings.provider === 'antigravity' && <Select icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={label('default')} risky={risky}
+    {settings.provider === 'antigravity' && <Select variant={variant} icon={Gauge} name={ko ? '모드' : 'Mode'} fallback={label('default')} risky={risky}
       choices={choices((cap?.permission_modes.length ? cap.permission_modes : agyModes).filter(id => id !== 'default'))}
       value={settings.mode === 'default' ? undefined : settings.mode} advertisedOnly unavailable={unavailable}
       onChange={mode => guarded(mode, settings.mode, s => s.provider === 'antigravity' ? { ...s, mode } : s)}/>}
-    {pending && <span role="alert" className="inline-flex items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-bg)] py-0.5 pl-2 pr-0.5 text-[11px] font-medium text-[var(--danger-ink)]">
+    {pending && <span role="alert" className="inline-flex items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-bg)] py-0.5 pl-2 pr-0.5 text-[11.5px] font-medium text-[var(--danger-ink)]">
       <TriangleAlert size={12} aria-hidden="true" className="shrink-0"/>
       <span className="mr-0.5">{ko ? `${pending.label} — 정말 전환?` : `Switch to ${pending.label}?`}</span>
-      <button type="button" className="rounded-full bg-[var(--danger-ink)] px-2 py-0.5 font-semibold text-[var(--surface)]"
+      <button type="button" className="rounded-full bg-[var(--danger-ink)] px-2 py-0.5 font-semibold text-[var(--chat-canvas)]"
         onClick={() => { setConfirm(null); onChange(pending.apply(settings)); }}>{ko ? '확인' : 'Confirm'}</button>
       <button type="button" className="rounded-full px-2 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
         onClick={() => setConfirm(null)}>{ko ? '취소' : 'Cancel'}</button>

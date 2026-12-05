@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ShieldQuestion } from 'lucide-react';
-import type { ApprovalRequest, ApprovalResolution } from '../../types';
+import type { ApprovalRequest, ApprovalResolution, ProviderKind } from '../../types';
 import { UnifiedDiff } from './DiffDrawer';
+import { ProviderMark } from './ProviderControlsBar';
 
 // The daemon sends `accept*`; `allow*` is the same decision under its UI name.
 type Rank = 'allow' | 'allow_session' | 'decline' | 'cancel' | 'other';
@@ -10,17 +10,25 @@ const ranks: Record<string, Rank> = {
   decline: 'decline', deny: 'decline', cancel: 'cancel',
 };
 const order: Rank[] = ['allow', 'allow_session', 'other', 'decline', 'cancel'];
-const base = 'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition disabled:opacity-45 ';
+// The card docks on the composer and wears the same skin: its corners, its
+// button shape and the way each app words the request are the provider's own.
+const skins: Record<ProviderKind, { card: string; button: string; ask: [string, string]; input: [string, string] }> = {
+  codex: { card: 'rounded-[22px]', button: 'rounded-full', ask: ['Codex needs your approval', 'Codex가 승인을 요청합니다'], input: ['Codex needs your input', 'Codex가 응답을 기다립니다'] },
+  claude: { card: 'rounded-2xl', button: 'rounded-lg', ask: ['Claude needs your permission', 'Claude가 권한을 요청합니다'], input: ['Claude has a question', 'Claude가 질문합니다'] },
+  antigravity: { card: 'rounded-[18px]', button: 'rounded-full', ask: ['Antigravity needs your approval', 'Antigravity가 승인을 요청합니다'], input: ['Antigravity needs your input', 'Antigravity가 응답을 기다립니다'] },
+};
+const base = 'inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium transition-colors disabled:opacity-45 ';
+const quiet = base + 'border border-[var(--border-strong)] bg-[var(--chat-raised)] text-[var(--ink)] enabled:hover:bg-[var(--surface-hover)]';
 // Emphasis follows the decision, never the style string a server happens to send.
 const styles: Record<Rank, string> = {
-  allow: base + 'bg-[var(--btn-primary-bg)] font-semibold text-[var(--btn-primary-ink)] hover:bg-[var(--btn-primary-hover)]',
-  allow_session: base + 'border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]',
-  other: base + 'border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]',
-  decline: base + 'border border-[var(--danger-border)] text-[var(--danger-ink)] hover:bg-[var(--danger-bg)]',
-  cancel: 'ml-auto rounded-lg px-2 py-1.5 text-[11px] text-[var(--ink-muted)] underline-offset-2 hover:text-[var(--ink)] hover:underline disabled:opacity-45',
+  allow: base + 'bg-[var(--btn-primary-bg)] font-semibold text-[var(--btn-primary-ink)] enabled:hover:bg-[var(--btn-primary-hover)]',
+  allow_session: quiet,
+  other: quiet,
+  decline: base + 'border border-[var(--danger-border)] text-[var(--danger-ink)] enabled:hover:bg-[var(--danger-bg)]',
+  cancel: 'ml-auto rounded-lg px-2 py-1.5 text-[11.5px] text-[var(--ink-muted)] underline-offset-2 hover:text-[var(--ink)] hover:underline disabled:opacity-45',
 };
-const code = 'overflow-hidden rounded-lg bg-zinc-900 font-mono text-[11px] text-zinc-100';
-const key = 'rounded border border-current/25 px-1 font-mono text-[10px] font-normal opacity-75';
+const code = 'overflow-hidden rounded-lg border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] text-[var(--chat-term-ink)]';
+const key = 'rounded border border-current/25 px-1 font-mono text-[10px] font-normal';
 // App modals are plain `role="dialog"` overlays as well as native <dialog>s.
 const modal = '[role="dialog"], [aria-modal="true"], dialog[open]';
 const shown = (selector: string) => Array.from(document.querySelectorAll(selector)).some(el => el.getClientRects().length > 0);
@@ -106,19 +114,20 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     });
   }
 
-  return <section aria-label={ko ? '승인 필요' : 'Approval needed'}
-    className="flex max-h-[min(52vh,30rem)] flex-col rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] text-xs shadow-sm">
+  const skin = skins[approval.provider];
+  return <section aria-label={ko ? '승인 필요' : 'Approval needed'} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
+    className={'flex max-h-[min(52vh,30rem)] flex-col overflow-hidden border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ' + skin.card}>
     <div className="min-h-0 space-y-3 overflow-y-auto p-4 pb-3">
-      <header className="space-y-1">
-        <p className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--warn-ink)]">
-          <ShieldQuestion size={14} aria-hidden="true"/>{asking ? (ko ? '응답 필요' : 'Input needed') : (ko ? '승인 필요' : 'Approval needed')}
+      <header className="space-y-1.5">
+        <p className="flex items-center gap-2 text-[12px] font-semibold text-[var(--chat-accent-ink)]">
+          <ProviderMark provider={approval.provider} size={16}/>{(asking ? skin.input : skin.ask)[ko ? 1 : 0]}
         </p>
-        <h3 className="text-sm font-semibold">{approval.title}</h3>
+        <h3 className={'text-[15px] font-semibold ' + (approval.provider === 'claude' ? 'font-serif' : '')}>{approval.title}</h3>
       </header>
-      {approval.description && <p className="whitespace-pre-wrap">{approval.description}</p>}
-      {approval.cwd && <p className="break-all font-mono text-[var(--ink-muted)]">{approval.cwd}</p>}
+      {approval.description && <p className="whitespace-pre-wrap text-[var(--ink-secondary)]">{approval.description}</p>}
+      {approval.cwd && <p className="break-all font-mono text-[11.5px] text-[var(--ink-muted)]">{approval.cwd}</p>}
       {(heading || input != null) && <div className={code}>
-        {heading && <p className="whitespace-pre-wrap break-all border-b border-white/15 px-3 py-2 text-zinc-300 last:border-b-0">{heading}</p>}
+        {heading && <p className="whitespace-pre-wrap break-all border-b border-[var(--chat-term-border)] px-3 py-2 last:border-b-0">{heading}</p>}
         {input != null && <pre className="max-h-64 overflow-auto p-3">{JSON.stringify(input, null, 2)}</pre>}
       </div>}
       {approval.diff && <UnifiedDiff diff={approval.diff}/>}
@@ -130,22 +139,22 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
           <p>{q.question}{many && <span className="ml-1.5 text-[var(--ink-muted)]">{ko ? '(여러 개 선택 가능)' : '(choose any)'}</span>}</p>
           {/* The provider rejects free text once it has offered closed options. */}
           {q.options.length ? <div className="flex flex-wrap gap-1.5">{q.options.map(o => <label key={o.label} title={o.description}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 has-[:checked]:border-[var(--warn-border)] has-[:checked]:bg-[var(--warn-bg)] has-[:checked]:font-medium has-[:disabled]:cursor-default">
-            <input type={many ? 'checkbox' : 'radio'} name={approval.approval_id + ':' + q.id} className="accent-[var(--warn-ink)]"
+            className={'inline-flex cursor-pointer items-center gap-1.5 border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 has-[:checked]:border-[var(--chat-accent)] has-[:checked]:bg-[var(--chat-accent-soft)] has-[:checked]:font-medium has-[:disabled]:cursor-default ' + (approval.provider === 'claude' ? 'rounded-lg' : 'rounded-xl')}>
+            <input type={many ? 'checkbox' : 'radio'} name={approval.approval_id + ':' + q.id} className="accent-[var(--chat-accent)]"
               checked={picked.includes(o.label)} onChange={() => toggle(q.id, o.label, many)}/>
-            <span>{o.label}{o.description && <small className="block max-w-64 text-[10.5px] font-normal text-[var(--ink-muted)]">{o.description}</small>}</span>
+            <span>{o.label}{o.description && <small className="block max-w-64 text-[11px] font-normal text-[var(--ink-muted)]">{o.description}</small>}</span>
           </label>)}</div>
           : <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={q.question} value={picked[0] ?? ''}
             onChange={e => setAnswers({ ...answers, [q.id]: [e.target.value] })}
-            className="block w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"/>}
+            className="block w-full rounded-lg border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 text-[var(--ink)]"/>}
         </fieldset>;
       })}
       {error && <p role="alert" className="text-[var(--danger-ink)]">{error}</p>}
     </div>
-    <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--warn-border)] px-4 py-2.5">
+    <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] px-4 py-2.5">
       {choices.map(o => {
         const withAnswers = answering(o.rank);
-        return <button key={o.id} type="button" className={styles[o.rank]}
+        return <button key={o.id} type="button" className={styles[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.button)}
           disabled={locked || (withAnswers && !complete)} onClick={() => void decide(o.id, withAnswers)}>
           {labels[o.rank] || o.label}
           {hotkeys && o === allow && <kbd className={key}>⌘↵</kbd>}
