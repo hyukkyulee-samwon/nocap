@@ -286,4 +286,6 @@ data class MobileUiState(
     @SerialName("pending_approvals_total") val pendingApprovalsTotal: ULong = 0uL,
     @SerialName("last_error") val lastError: String? = null,
     @SerialName("last_command_ack") val lastCommandAck: CommandAckState? = null,
+    @SerialName("allow_write") val allowWrite: Boolean? = null,
+    @SerialName("allow_approvals") val allowApprovals: Boolean? = null,
 )

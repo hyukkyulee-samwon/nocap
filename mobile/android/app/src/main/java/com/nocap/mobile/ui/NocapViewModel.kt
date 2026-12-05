@@ -34,7 +34,11 @@ data class SessionUi(
     val openPairing: Boolean = false,
     val invite: PairingInvite? = null,
     val error: String? = null,
-)
+) {
+    // Older snapshots omit live grants; an explicit false still revokes the pairing grant.
+    internal fun effectiveAllowWrite(uiState: MobileUiState) = uiState.allowWrite ?: allowWrite
+    internal fun effectiveAllowApprovals(uiState: MobileUiState) = uiState.allowApprovals ?: allowApprovals
+}
 
 @Serializable
 private class PairReply(
@@ -322,10 +326,14 @@ class NocapViewModel(application: Application) : AndroidViewModel(application) {
         val prior = commands[owner]
         val id = if (prior?.uncertain == true && build(prior.id) == prior.message) prior.id else commandId()
         val message = build(id)
-        val allowed = if (message is WsClientMsg.ResolveApproval) session.value.allowApprovals else session.value.allowWrite
+        val uiState = state.value
+        val pairing = session.value
+        val effectiveAllowWrite = pairing.effectiveAllowWrite(uiState)
+        val effectiveAllowApprovals = pairing.effectiveAllowApprovals(uiState)
+        val allowed = if (message is WsClientMsg.ResolveApproval) effectiveAllowApprovals else effectiveAllowWrite
         val error = when {
             !allowed -> text(R.string.vm_not_allowed)
-            state.value.connection.status != "connected" || !NativeCore.nativeSendCommand(handle, message.toWireJson()) ->
+            uiState.connection.status != "connected" || !NativeCore.nativeSendCommand(handle, message.toWireJson()) ->
                 text(R.string.vm_not_queued)
             else -> null
         }

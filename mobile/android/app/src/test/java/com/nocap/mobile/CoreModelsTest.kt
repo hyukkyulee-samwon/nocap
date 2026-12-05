@@ -10,6 +10,7 @@ import com.nocap.mobile.ui.Markdown
 import com.nocap.mobile.ui.MdAlign
 import com.nocap.mobile.ui.MdBlock
 import com.nocap.mobile.ui.MdInline
+import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
 import com.nocap.mobile.ui.plainText
 import javax.crypto.AEADBadTagException
@@ -201,6 +202,39 @@ class CoreModelsTest {
         assertTrue(state.recentSessions.isEmpty())
     }
 
+    @Test fun liveDevicePermissionsOverridePairingGrantsIndependently() {
+        val paired = SessionUi(paired = true, allowWrite = false, allowApprovals = true)
+        val live = WireJson.decodeFromString<MobileUiState>("""{"allow_write":true,"allow_approvals":false}""")
+        assertEquals(true, live.allowWrite)
+        assertEquals(false, live.allowApprovals)
+        assertTrue(paired.effectiveAllowWrite(live))
+        assertFalse(paired.effectiveAllowApprovals(live))
+
+        val granted = paired.copy(allowWrite = true, allowApprovals = false)
+        val partial = WireJson.decodeFromString<MobileUiState>("""{"allow_write":false}""")
+        assertEquals(false, partial.allowWrite)
+        assertNull(partial.allowApprovals)
+        assertFalse(granted.effectiveAllowWrite(partial))
+        assertTrue(paired.effectiveAllowApprovals(partial))
+
+        val approvalOnlyUpdate = WireJson.decodeFromString<MobileUiState>("""{"allow_approvals":true}""")
+        assertNull(approvalOnlyUpdate.allowWrite)
+        assertEquals(true, approvalOnlyUpdate.allowApprovals)
+        assertTrue(granted.effectiveAllowWrite(approvalOnlyUpdate))
+        assertTrue(granted.effectiveAllowApprovals(approvalOnlyUpdate))
+    }
+
+    @Test fun missingOrNullLivePermissionsUsePairingGrants() {
+        val paired = SessionUi(paired = true, allowWrite = false, allowApprovals = true)
+        for (json in listOf("{}", """{"allow_write":null,"allow_approvals":null}""")) {
+            val state = WireJson.decodeFromString<MobileUiState>(json)
+            assertNull(state.allowWrite)
+            assertNull(state.allowApprovals)
+            assertFalse(paired.effectiveAllowWrite(state))
+            assertTrue(paired.effectiveAllowApprovals(state))
+        }
+    }
+
     @Test fun readsEveryTaggedConnectionStatus() {
         for (status in listOf("disconnected", "connecting", "connected", "auth_revoked", "error", "reconnecting", "update_required")) {
             val extras = when (status) {
@@ -235,8 +269,9 @@ class CoreModelsTest {
         // Resuming a recent Mac session sends only its provider, folder and resume id.
         assertWire("""{"op":"create_thread","command_id":"2r","provider":"claude","cwd":"/work/app","resume_id":"r-1"}""",
             WsClientMsg.CreateThread("2r", Provider.Claude, "/work/app", resumeId = "r-1"))
-        assertWire("""{"op":"send_turn","command_id":"3","thread_id":"t","prompt":"안녕","settings":{"provider":"antigravity","mode":"fast"}}""",
-            WsClientMsg.SendTurn("3", "t", "안녕", ProviderSettings.Antigravity(mode = "fast")))
+        assertWire("""{"op":"send_turn","command_id":"3","thread_id":"t","prompt":"안녕",
+            "settings":{"provider":"antigravity","effort":"xhigh","mode":"accept-edits"}}""",
+            WsClientMsg.SendTurn("3", "t", "안녕", ProviderSettings.Antigravity(effort = "xhigh", mode = "accept-edits")))
         assertWire("""{"op":"steer_turn","command_id":"4","thread_id":"t","expected_turn_id":"old","prompt":"변경"}""",
             WsClientMsg.SteerTurn("4", "t", "old", "변경"))
         assertWire("""{"op":"interrupt_turn","command_id":"5","thread_id":"t","turn_id":"old"}""", WsClientMsg.InterruptTurn("5", "t", "old"))
@@ -359,6 +394,14 @@ class CoreModelsTest {
     }
 
     // ---- Presentation rules ------------------------------------------------
+
+    @Test fun onlyAntigravityAutoModeRequiresDangerConfirmation() {
+        assertTrue(SettingsRules.isDangerous("auto", Provider.Antigravity))
+        assertFalse(SettingsRules.isDangerous("auto", Provider.Claude))
+        for (mode in listOf(null, "default", "plan", "accept-edits")) {
+            assertFalse(mode.toString(), SettingsRules.isDangerous(mode, Provider.Antigravity))
+        }
+    }
 
     @Test fun dangerousSettingValuesAreFlaggedAndUnknownSlugsGetReadableNames() {
         for (value in listOf("danger-full-access", "never", "bypassPermissions", "dontAsk")) assertTrue(value, SettingsRules.isDangerous(value))
