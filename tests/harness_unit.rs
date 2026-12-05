@@ -311,6 +311,7 @@ async fn finder_path_and_home_workspace() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "finder_path_and_home_workspace"])
             .env("HOME", &fixture.0)
+            .current_dir(&fixture.0)
             .env("NOCAP_FINDER_FIXTURE", "1")
             .env("PATH", "/usr/bin:/bin")
             .status()
@@ -321,6 +322,39 @@ async fn finder_path_and_home_workspace() {
     let m = HarnessManager::new();
     assert!(m.probe_capabilities().await.iter().all(|c| c.available));
     let remote = m.with_remote_scope(true, false);
+    let home = dirs::home_dir().unwrap();
+    std::os::unix::fs::symlink(&home, home.join("home-link")).unwrap();
+    for approvals in [false, true] {
+        let device = m.with_remote_scope(true, approvals);
+        assert_eq!(
+            device
+                .create_thread(Provider::Codex, None, None, None, None, "implicit-home")
+                .await
+                .unwrap_err(),
+            "remote_cwd_not_allowed"
+        );
+        for cwd in [
+            "/",
+            "~",
+            home.to_str().unwrap(),
+            home.parent().unwrap().to_str().unwrap(),
+            "~/.bun/..",
+            "~/home-link",
+        ] {
+            let err = device
+                .create_thread(
+                    Provider::Codex,
+                    Some(cwd.into()),
+                    None,
+                    None,
+                    None,
+                    "blocked",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, "remote_cwd_not_allowed", "{cwd}");
+        }
+    }
     let err = remote
         .create_thread(
             Provider::Codex,
@@ -347,7 +381,7 @@ async fn finder_path_and_home_workspace() {
     assert!(t.remote_shared);
     assert_eq!(
         PathBuf::from(t.cwd.unwrap()),
-        dirs::home_dir().unwrap().join(".bun")
+        home.join(".bun").canonicalize().unwrap()
     );
     m.shutdown().await;
 }
@@ -1316,16 +1350,14 @@ async fn write_scope_alone_cannot_arrange_unattended_execution() {
         .await
         .unwrap();
     m.update_settings(id, bypass.clone()).await.unwrap();
-    // What the owner chose stays usable: keeping it while changing the model is no
-    // escalation, and neither is stepping down. There is no way back up.
-    let ProviderSettings::Claude(mut other_model) = bypass.clone() else {
-        unreachable!()
-    };
-    other_model.model = Some("opus".into());
-    writer
-        .update_settings(id, ProviderSettings::Claude(other_model))
-        .await
-        .unwrap();
+    assert_eq!(
+        writer
+            .send_turn(id, "hold", None, "owner-bypass")
+            .await
+            .unwrap_err(),
+        "approval_scope_required"
+    );
+    // The writer can explicitly tighten the thread before sending a new turn.
     writer
         .update_settings(id, claude(Some("default"), &[]))
         .await
@@ -1350,8 +1382,6 @@ async fn write_scope_alone_cannot_arrange_unattended_execution() {
         codex(Some("never"), Some("workspace-write")),
         codex(Some("on-request"), Some("danger-full-access")),
         codex(Some("on-failure"), Some("workspace-write")),
-        // Back to a configured default this code cannot see.
-        codex(None, None),
     ]
     .iter()
     .enumerate()
@@ -1382,6 +1412,162 @@ async fn write_scope_alone_cannot_arrange_unattended_execution() {
         "permission_denied"
     );
     m.shutdown().await;
+}
+
+#[tokio::test]
+async fn downgrade_blocks_send_and_steer_on_an_unattended_thread() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let device = m.with_remote_scope(true, true);
+    let writer = m.with_remote_scope(true, false);
+    let attended = codex(Some("on-request"), Some("workspace-write"));
+    let thread = device
+        .create_thread(
+            Provider::Codex,
+            f.cwd(),
+            None,
+            Some(codex(Some("never"), Some("danger-full-access"))),
+            None,
+            "create",
+        )
+        .await
+        .unwrap();
+    let id = &thread.thread_id;
+    for (cmd, settings) in [
+        ("send", None),
+        ("send-with-settings", Some(attended.clone())),
+    ] {
+        assert_eq!(
+            writer
+                .send_turn(id, "hold", settings, cmd)
+                .await
+                .unwrap_err(),
+            "approval_scope_required"
+        );
+    }
+    assert!(!log(&f, "codex").iter().any(|r| r["method"] == "turn/start"));
+
+    let turn = device
+        .send_turn(id, "hold", None, "authorized")
+        .await
+        .unwrap();
+    assert_eq!(
+        writer
+            .steer_turn(id, &turn.turn_id, "more", "steer")
+            .await
+            .unwrap_err(),
+        "approval_scope_required"
+    );
+    writer.update_settings(id, attended).await.unwrap();
+    assert_eq!(
+        writer
+            .steer_turn(id, &turn.turn_id, "more", "after-update")
+            .await
+            .unwrap_err(),
+        "approval_scope_required"
+    );
+    assert!(!log(&f, "codex").iter().any(|r| r["method"] == "turn/steer"));
+    writer
+        .interrupt_turn(id, Some(&turn.turn_id), "stop")
+        .await
+        .unwrap();
+    until(&m, id, |s| s.thread.active_turn_id.is_none()).await;
+    let safe = writer.send_turn(id, "hold", None, "safe").await.unwrap();
+    writer
+        .steer_turn(id, &safe.turn_id, "more", "safe-steer")
+        .await
+        .unwrap();
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn write_only_device_pins_settings_before_provider_execution() {
+    for (provider, expected) in [
+        (Provider::Claude, claude(Some("default"), &[])),
+        (
+            Provider::Codex,
+            codex(Some("on-request"), Some("workspace-write")),
+        ),
+        (
+            Provider::Antigravity,
+            ProviderSettings::Antigravity(AntigravitySettings {
+                mode: Some("plan".into()),
+                ..Default::default()
+            }),
+        ),
+    ] {
+        let f = Fixture::new();
+        f.install("claude", &claude_fixture());
+        f.install("codex", CODEX);
+        f.install("agy", AGY_LOOSE);
+        let m = f.manager();
+        let writer = m.with_remote_scope(true, false);
+        let t = writer
+            .create_thread(provider, f.cwd(), None, None, None, "create")
+            .await
+            .unwrap();
+        assert_eq!(t.settings, expected);
+        match provider {
+            Provider::Claude | Provider::Antigravity => {
+                let (file, flag) = if provider == Provider::Claude {
+                    ("claude.argv", "--permission-mode=default")
+                } else {
+                    ("agy.argv", "--mode=plan")
+                };
+                let argv: Vec<String> =
+                    serde_json::from_str(&fs::read_to_string(f.0.join(file)).unwrap()).unwrap();
+                assert!(argv.iter().any(|arg| arg == flag));
+            }
+            Provider::Codex => {
+                let frames = log(&f, "codex");
+                let params = &frames
+                    .iter()
+                    .find(|r| r["method"] == "thread/start")
+                    .unwrap()["params"];
+                assert_eq!(params["approvalPolicy"], "on-request");
+                assert_eq!(params["sandbox"], "workspace-write");
+            }
+        }
+        let id = &t.thread_id;
+        let unset = ProviderSettings::default_for(provider);
+        let update = writer.update_settings(id, unset.clone()).await.unwrap();
+        assert_eq!(update.settings, expected);
+        m.close_thread(id).await.unwrap();
+        // A thread created by the desktop may still have inherited settings.
+        let shared = m
+            .create_thread(provider, f.cwd(), None, None, None, "desktop")
+            .await
+            .unwrap();
+        assert_eq!(shared.settings, unset);
+        let id = &shared.thread_id;
+        writer.send_turn(id, "hold", None, "send").await.unwrap();
+        assert_eq!(m.get_snapshot(id).unwrap().thread.settings, expected);
+        match provider {
+            Provider::Claude => {
+                assert!(
+                    log(&f, "claude")
+                        .iter()
+                        .any(|r| r["request"]["subtype"] == "set_permission_mode"
+                            && r["request"]["mode"] == "default")
+                );
+            }
+            Provider::Codex => {
+                let frames = log(&f, "codex");
+                let params =
+                    &frames.iter().find(|r| r["method"] == "turn/start").unwrap()["params"];
+                assert_eq!(params["approvalPolicy"], "on-request");
+                assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+            }
+            Provider::Antigravity => {
+                let launches = fs::read_to_string(f.0.join("agy.argv")).unwrap();
+                let argv: Vec<String> =
+                    serde_json::from_str(launches.lines().last().unwrap()).unwrap();
+                assert!(argv.iter().any(|arg| arg == "--mode=plan"));
+            }
+        }
+        m.shutdown().await;
+    }
 }
 
 // P0-2: a session ID or a setting must never reach a CLI as a flag of its own.
@@ -1723,12 +1909,19 @@ async fn agy_settings_relaunch_in_place_and_enforce_remote_approvals() {
         .update_settings(id, settings("xhigh", "plan"))
         .await
         .unwrap();
-    for mode in ["auto", "accept-edits", "default", ""] {
+    for mode in ["auto", "accept-edits"] {
         let err = remote
             .update_settings(id, settings("xhigh", mode))
             .await
             .unwrap_err();
         assert_eq!(err, "approval_scope_required");
+    }
+    for inherited in ["default", ""] {
+        let updated = remote
+            .update_settings(id, settings("xhigh", inherited))
+            .await
+            .unwrap();
+        assert_eq!(updated.settings, settings("xhigh", "plan"));
     }
     let turn = remote.send_turn(id, "cancel", None, "send").await.unwrap();
     until(&m, id, |s| s.thread.active_turn_id.is_none()).await;

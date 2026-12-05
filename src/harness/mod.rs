@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -83,9 +83,11 @@ fn cli_command(bin: &Path) -> Command {
     cmd
 }
 
-fn resolve_cwd(cwd: Option<String>) -> Result<Option<String>> {
-    let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) else {
-        return Ok(None);
+fn resolve_cwd(cwd: Option<String>, remote: bool) -> Result<Option<String>> {
+    let cwd = match cwd.filter(|s| !s.trim().is_empty()) {
+        Some(cwd) => cwd,
+        None if remote => ".".into(),
+        None => return Ok(None),
     };
     let path = if let Ok(rest) = Path::new(&cwd).strip_prefix("~") {
         dirs::home_dir()
@@ -99,6 +101,32 @@ fn resolve_cwd(cwd: Option<String>) -> Result<Option<String>> {
             "cwd is not an existing directory: {}",
             path.display()
         ));
+    }
+    if remote {
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("could not resolve cwd: {e}"))?;
+        let home = dirs::home_dir()
+            .ok_or("cannot resolve home directory")?
+            .canonicalize()
+            .map_err(|e| format!("could not resolve home directory: {e}"))?;
+        // Directory identity also covers case-insensitive names and macOS volume aliases.
+        let directory = path
+            .metadata()
+            .map_err(|e| format!("could not inspect cwd: {e}"))?;
+        for ancestor in home.ancestors() {
+            let parent = ancestor
+                .metadata()
+                .map_err(|e| format!("could not inspect home ancestor: {e}"))?;
+            if (directory.dev(), directory.ino()) == (parent.dev(), parent.ino()) {
+                return Err("remote_cwd_not_allowed".into());
+            }
+        }
+        return path
+            .into_os_string()
+            .into_string()
+            .map(Some)
+            .map_err(|_| "remote_cwd_not_allowed".into());
     }
     let path = std::path::absolute(path).map_err(|e| format!("could not resolve cwd: {e}"))?;
     Ok(Some(path.to_string_lossy().into_owned()))
@@ -202,7 +230,6 @@ fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
     }
     match (old, new) {
         (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
-            // Live changes and relaunches both treat an unset mode as `default`.
             let mode = |s: &ClaudeSettings| s.permission_mode.clone().unwrap_or("default".into());
             looser(&["plan", "default"], Some(&mode(old)), Some(&mode(new)))
                 || new
@@ -765,6 +792,39 @@ impl HarnessManager {
         }
     }
 
+    fn lacks_approvals(&self) -> bool {
+        self.remote_scope.is_some_and(|scope| !scope.approvals)
+    }
+
+    fn pin_remote_defaults(&self, settings: &mut ProviderSettings) {
+        if !self.lacks_approvals() {
+            return;
+        }
+        match settings {
+            ProviderSettings::Claude(s) => {
+                s.permission_mode.get_or_insert_with(|| "default".into());
+            }
+            ProviderSettings::Codex(s) => {
+                s.approval_policy.get_or_insert_with(|| "on-request".into());
+                s.sandbox_mode
+                    .get_or_insert_with(|| "workspace-write".into());
+            }
+            ProviderSettings::Antigravity(s) => {
+                // All three spellings omit --mode at launch. Plan is explicit.
+                if matches!(s.mode.as_deref(), None | Some("" | "default")) {
+                    s.mode = Some("plan".into());
+                }
+            }
+        }
+    }
+
+    fn authorize_turn(&self, current: &ProviderSettings) -> Result<()> {
+        if self.lacks_approvals() && unattended(current) {
+            return Err("approval_scope_required".into());
+        }
+        Ok(())
+    }
+
     /// A device without the approvals scope must not arrange for nobody to be asked:
     /// neither by requesting unattended settings, nor by loosening a thread's own.
     fn authorize_settings(
@@ -772,12 +832,9 @@ impl HarnessManager {
         current: Option<&ProviderSettings>,
         requested: &ProviderSettings,
     ) -> Result<()> {
-        let Some(RemoteScope {
-            approvals: false, ..
-        }) = self.remote_scope
-        else {
+        if !self.lacks_approvals() {
             return Ok(());
-        };
+        }
         if matches!(requested, ProviderSettings::Antigravity(_)) && unattended(requested) {
             return Err("approval_scope_required".into());
         }
@@ -1154,7 +1211,8 @@ impl HarnessManager {
         command_id: &str,
     ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
-        let settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
+        let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
+        self.pin_remote_defaults(&mut settings);
         if settings.provider() != provider {
             return Err("settings_provider_mismatch".into());
         }
@@ -1164,7 +1222,7 @@ impl HarnessManager {
         }
         validate_settings(&settings)?;
         self.authorize_settings(None, &settings)?;
-        let cwd = resolve_cwd(cwd)?;
+        let cwd = resolve_cwd(cwd, self.is_remote())?;
         if let Some(native) = &resume_id
             && !self.may_resume(provider, native)
         {
@@ -1441,15 +1499,17 @@ impl HarnessManager {
         prompt: &str,
         settings: Option<ProviderSettings>,
     ) -> Result<String> {
-        if self.summary(id)?.active_turn_id.is_some() {
+        let mut thread = self.summary(id)?;
+        self.authorize_turn(&thread.settings)?;
+        if thread.active_turn_id.is_some() {
             return Err("turn_active".into());
         }
-        if let Some(settings) = settings {
-            self.apply_settings(id, settings).await?;
-        }
-        let thread = self.summary(id)?;
-        if matches!(thread.settings, ProviderSettings::Antigravity(_)) {
-            self.authorize_settings(Some(&thread.settings), &thread.settings)?;
+        let requested = settings.is_some();
+        let mut next = settings.unwrap_or_else(|| thread.settings.clone());
+        self.pin_remote_defaults(&mut next);
+        if requested || next != thread.settings {
+            self.apply_settings(id, next).await?;
+            thread = self.summary(id)?;
         }
         let cwd = thread.cwd.as_deref();
         if let ProviderSettings::Codex(settings) = &thread.settings {
@@ -1558,15 +1618,30 @@ impl HarnessManager {
         let turn = expected.to_owned();
         let input = prompt.to_owned();
         let args = json!(["steer", expected, prompt]);
-        self.dispatch(id,cmd,args,async move {
-            let thread=m.summary(&tid)?;
-            if thread.provider!=Provider::Codex{return Err("steer_unsupported".into())}
-            if thread.active_turn_id.as_ref()!=Some(&turn){return Err("turn_mismatch".into())}
-            let pipe=m.pipe(&tid)?;
-            let params=json!({"threadId":tid,"expectedTurnId":turn,"input":[{"type":"text","text":input}]});
-            codex::call(&pipe,"turn/steer",params).await?;
+        self.dispatch(id, cmd, args, async move {
+            let thread = m.summary(&tid)?;
+            m.authorize_turn(&thread.settings)?;
+            if thread.provider != Provider::Codex {
+                return Err("steer_unsupported".into());
+            }
+            if thread.active_turn_id.as_ref() != Some(&turn) {
+                return Err("turn_mismatch".into());
+            }
+            if m.lacks_approvals() {
+                // Settings edits during a turn only affect the next Codex turn.
+                let threads = m.threads();
+                let applied = threads.get(&tid).and_then(|t| t.codex_applied.as_ref())
+                    .ok_or("approval_scope_required")?;
+                if applied.approval_policy.is_none() || applied.sandbox_mode.is_none() {
+                    return Err("approval_scope_required".into());
+                }
+                m.authorize_turn(&ProviderSettings::Codex(applied.clone()))?;
+            }
+            let pipe = m.pipe(&tid)?;
+            let params = json!({"threadId":tid,"expectedTurnId":turn,"input":[{"type":"text","text":input}]});
+            codex::call(&pipe, "turn/steer", params).await?;
             Ok(Receipt::Done)
-        }).await.map(|_|())
+        }).await.map(|_| ())
     }
     pub async fn interrupt_turn(&self, id: &str, turn: Option<&str>, cmd: &str) -> Result<()> {
         self.require_write()?;
@@ -1637,10 +1712,13 @@ impl HarnessManager {
         .await
         .map(|_| ())
     }
-    async fn apply_settings(&self, id: &str, settings: ProviderSettings) -> Result<()> {
+    async fn apply_settings(&self, id: &str, mut settings: ProviderSettings) -> Result<()> {
         let t = self.summary(id)?;
+        let mut baseline = t.settings.clone();
+        self.pin_remote_defaults(&mut baseline);
+        self.pin_remote_defaults(&mut settings);
         validate_settings(&settings)?;
-        self.authorize_settings(Some(&t.settings), &settings)?;
+        self.authorize_settings(Some(&baseline), &settings)?;
         match (&t.settings, &settings) {
             (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
                 claude::live_settings(self, id, old, new).await?;
