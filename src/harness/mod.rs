@@ -2417,11 +2417,13 @@ impl HarnessManager {
             updated_at: now(),
             model: string(&forked, "model").or_else(|| parent.model.clone()),
             last_error: None,
-            remote_shared: parent.remote_shared,
+            remote_shared: !ephemeral && parent.remote_shared,
         };
         self.insert(child.clone(), pipe.generation.clone())?;
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
-        codex::restore_forked(self, &child_id, &forked["thread"]["turns"]);
+        if !ephemeral {
+            codex::restore_forked(self, &child_id, &forked["thread"]["turns"]);
+        }
         if let Some(r) = self.threads_mut().get_mut(&child_id) {
             r.ready = true;
         }

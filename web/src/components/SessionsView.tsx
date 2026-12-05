@@ -829,12 +829,13 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     (privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]).some(text => !!text && fold(text).includes(needle))),
   [sessions, needle, privacy]);
 
-  // Live threads that no archived row already stands for.
+  // Live threads that no archived row or side drawer already stands for.
+  const sideThreadIds = useMemo(() => new Set(Object.values(sideSessions).flatMap(s => s.threadId ? [s.threadId] : [])), [sideSessions]);
   const sidebarThreads = useMemo(() => {
     const merged = new Set(filtered.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
-    return stream.threads.filter(t => !merged.has(t.thread_id) &&
+    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) &&
       (!needle || (privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider]).some(text => !!text && fold(text).includes(needle))));
-  }, [filtered, linkedThreads, stream.threads, needle, privacy]);
+  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy]);
 
   // Archived sessions and live threads as one list; the sidebar files them by status and by project.
   const rows = useMemo(() => toRows(filtered, linkedThreads, sidebarThreads), [filtered, linkedThreads, sidebarThreads]);
@@ -848,7 +849,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   }, [stream.unreadDoneIds]);
 
   // Live-only threads are conversations too, so the landing counts them.
-  const counts = useMemo(() => countChats(sessions, linkedThreads, stream.threads), [sessions, linkedThreads, stream.threads]);
+  const counts = useMemo(() => countChats(sessions, linkedThreads, stream.threads.filter(t => !sideThreadIds.has(t.thread_id))), [sessions, linkedThreads, sideThreadIds, stream.threads]);
 
   // A linked session opens straight into its live thread; its earlier history
   // is fetched once so the transcript reads as one conversation.
@@ -1044,7 +1045,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
             exchanges: [...held.exchanges, { question: prompt, response: reply.response }] }));
           return;
         } catch (e) {
-          if (!unsupported(e)) throw e;
+          if (!unsupported(e) && !(e instanceof HttpError && e.message === 'side_question_unsupported')) throw e;
         } finally {
           patchSide(key, () => ({ asking: undefined }));
         }
