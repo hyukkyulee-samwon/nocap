@@ -58,6 +58,10 @@ const CONTINUE_PROMPT: &str = "이전 대화에 이어서 계속 진행해 주�
 const LONG_TURN: Duration = Duration::from_secs(20);
 /// An approval open for less than this resolves itself before anyone could answer.
 const NOTIFY_APPROVAL_MIN: Duration = Duration::from_secs(10);
+/// Where the desktop keeps uploaded images. Nothing outside it is ever attached.
+const ATTACHMENT_DIR: &str = "nocap-attachments";
+const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 8;
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
 
@@ -498,6 +502,66 @@ fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
     }
 }
 
+/// An uploaded image that passed `validate_attachments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Image {
+    /// Canonical, so no link stands between this check and the CLI that reads it.
+    path: String,
+    mime: &'static str,
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return None,
+    })
+}
+
+/// A client names files on this Mac. Each must be a regular image file inside the
+/// upload folder: not a link, and not a path that leaves the folder.
+fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Image>> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err("too_many_attachments".into());
+    }
+    let root = std::env::temp_dir()
+        .join(ATTACHMENT_DIR)
+        .canonicalize()
+        .map_err(|_| "attachment_not_found")?;
+    attachments
+        .iter()
+        .map(|attachment| {
+            let given = Path::new(&attachment.path);
+            if !given.is_absolute() {
+                return Err("attachment_not_allowed".into());
+            }
+            // Not followed, so a link is refused whatever it points at.
+            let meta = given
+                .symlink_metadata()
+                .map_err(|_| "attachment_not_found")?;
+            let path = given.canonicalize().map_err(|_| "attachment_not_found")?;
+            if !meta.is_file() || path == root || !path.starts_with(&root) {
+                return Err("attachment_not_allowed".into());
+            }
+            let mime = image_mime(&path).ok_or("unsupported_image_type")?;
+            if meta.len() > MAX_ATTACHMENT_BYTES {
+                return Err("attachment_too_large".into());
+            }
+            let path = path.into_os_string().into_string();
+            Ok(Image {
+                path: path.map_err(|_| "attachment_not_allowed")?,
+                mime,
+            })
+        })
+        .collect()
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -553,6 +617,12 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         slash_command_entries: vec![],
         observed_at: now(),
     }
+}
+/// A provider's commands with their descriptions. Reading them touches the disk.
+async fn command_entries(provider: Provider, live: Vec<String>) -> Vec<SlashCommandInfo> {
+    tokio::task::spawn_blocking(move || commands::discover_commands(provider, None, &live))
+        .await
+        .unwrap_or_default()
 }
 fn unavailable(mut cap: ProviderCapabilities, reason: String) -> ProviderCapabilities {
     cap.available = false;
@@ -769,6 +839,10 @@ impl Pipe {
         rx.await.map_err(|_| "transport_closed")?
     }
     async fn rpc(&self, key: String, msg: Value) -> Result<Value> {
+        self.rpc_within(key, msg, self.patience()).await
+    }
+    /// A request the model itself answers may take longer than the usual patience.
+    async fn rpc_within(&self, key: String, msg: Value, patience: Duration) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         let starting_thread = (msg["method"] == "turn/start")
             .then(|| string(&msg["params"], "threadId"))
@@ -780,7 +854,7 @@ impl Pipe {
                 starting_thread,
             },
         );
-        let result = timeout(self.patience(), async {
+        let result = timeout(patience, async {
             self.write_frame(msg).await?;
             rx.await.map_err(|_| "transport_closed")?
         })
@@ -833,6 +907,7 @@ enum Receipt {
     Created(Box<HarnessThreadSummary>),
     Turn(TurnDispatchReceipt),
     ApprovalResolved(String),
+    Command(Box<ThreadCommandResponse>),
     Done,
 }
 type ReceiptTx = watch::Sender<Option<Result<Receipt>>>;
@@ -2005,14 +2080,29 @@ impl HarnessManager {
         settings: Option<ProviderSettings>,
         cmd: &str,
     ) -> Result<TurnDispatchReceipt> {
+        self.send_turn_with_attachments(id, prompt, settings, &[], cmd)
+            .await
+    }
+    /// `attachments` are images the desktop uploaded. They reach the model with the prompt.
+    pub async fn send_turn_with_attachments(
+        &self,
+        id: &str,
+        prompt: &str,
+        settings: Option<ProviderSettings>,
+        attachments: &[AttachmentRef],
+        cmd: &str,
+    ) -> Result<TurnDispatchReceipt> {
         self.require_write()?;
-        let args = json!(["send", prompt, settings]);
+        let args = json!(["send", prompt, settings, attachments]);
         let m = self.clone();
         let tid = id.to_owned();
         let prompt = prompt.to_owned();
+        let attachments = attachments.to_vec();
         let result = self
             .dispatch(id, cmd, args, async move {
-                let turn = m.start_turn(&tid, &prompt, settings).await?;
+                let turn = m
+                    .start_turn(&tid, &prompt, settings, &attachments)
+                    .await?;
                 Ok(Receipt::Turn(TurnDispatchReceipt {
                     thread_id: tid,
                     turn_id: turn,
@@ -2030,11 +2120,17 @@ impl HarnessManager {
         id: &str,
         prompt: &str,
         settings: Option<ProviderSettings>,
+        attachments: &[AttachmentRef],
     ) -> Result<String> {
         let mut thread = self.summary(id)?;
         self.authorize_turn(&thread.settings)?;
         if thread.active_turn_id.is_some() {
             return Err("turn_active".into());
+        }
+        // Refused before anything changes, so a bad attachment leaves the thread as it was.
+        let images = validate_attachments(attachments)?;
+        if !images.is_empty() && thread.provider == Provider::Antigravity {
+            return Err("attachments_unsupported".into());
         }
         let requested = settings.is_some();
         let mut next = settings.unwrap_or_else(|| thread.settings.clone());
@@ -2051,23 +2147,16 @@ impl HarnessManager {
         if let ProviderSettings::Codex(settings) = &thread.settings {
             let started = async {
                 let _guard = self.inner.codex.lifecycle.read().await;
-                let pipe = self.inner.codex.connection(self).await?;
-                if !self.belongs(id, &pipe) {
-                    let previous = self.generation(id)?;
-                    let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
-                    if restored["thread"]["id"] != id {
-                        return Err("resume_id_mismatch".into());
-                    }
-                    if !self.replace_generation(id, &previous, &pipe) {
-                        return Err("thread_not_found".into());
-                    }
-                }
+                let pipe = self.codex_pipe(id, cwd, settings).await?;
                 let previous = self
                     .threads()
                     .get(id)
                     .and_then(|t| t.codex_applied.clone())
                     .unwrap_or_default();
-                codex::start(self, &pipe, id, &said, cwd, settings, &previous).await
+                // Skills are named by the user, never by the context sent along.
+                let skills = codex::mentioned_skills(&pipe, cwd, prompt).await;
+                let input = codex::input(&said, &images, &skills);
+                codex::start(self, &pipe, id, input, cwd, settings, &previous).await
             };
             return match started.await {
                 Ok(turn) => {
@@ -2121,6 +2210,17 @@ impl HarnessManager {
             }
         };
         self.ensure_visible(id)?;
+        // Read before the turn is announced. An image that vanished starts nothing.
+        let msg = match thread.provider {
+            Provider::Claude if images.is_empty() => claude_user(&said, &[])?,
+            Provider::Claude => {
+                let (said, images) = (said.clone(), images.clone());
+                tokio::task::spawn_blocking(move || claude_user(&said, &images))
+                    .await
+                    .map_err(|_| "attachment_not_found")??
+            }
+            _ => json!({"event":"user","message":{"content":said}}),
+        };
         let turn = uid();
         self.publish_event(
             id,
@@ -2133,11 +2233,14 @@ impl HarnessManager {
         let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
         user.role = ChatRole::User;
         user.text = prompt.into();
+        if !images.is_empty() {
+            let shown: Vec<_> = images
+                .iter()
+                .map(|image| json!({"path":image.path,"mime":image.mime}))
+                .collect();
+            user.metadata = json!({"attachments":shown});
+        }
         self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: user });
-        let msg = match thread.provider {
-            Provider::Claude => claude_user(&said),
-            _ => json!({"event":"user","message":{"content":said}}),
-        };
         if let Err(e) = pipe.send(msg).await {
             self.finish(id, &turn, "failed", Some(e.clone()));
             return Err(e);
@@ -2146,6 +2249,198 @@ impl HarnessManager {
             t.preamble = None;
         }
         Ok(turn)
+    }
+
+    /// The app-server connection a Codex thread lives on. A thread opened on a process
+    /// that is gone is resumed on the current one. The caller holds the lifecycle lock.
+    async fn codex_pipe(
+        &self,
+        id: &str,
+        cwd: Option<&str>,
+        settings: &CodexSettings,
+    ) -> Result<Arc<Pipe>> {
+        let pipe = self.inner.codex.connection(self).await?;
+        if !self.belongs(id, &pipe) {
+            let previous = self.generation(id)?;
+            let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
+            if restored["thread"]["id"] != id {
+                return Err("resume_id_mismatch".into());
+            }
+            if !self.replace_generation(id, &previous, &pipe) {
+                return Err("thread_not_found".into());
+            }
+        }
+        Ok(pipe)
+    }
+
+    /// Run a command the provider executes itself rather than reads as a prompt:
+    /// `compact`, `review`, `fork`, `side`, `mcp` or `skills` on a Codex thread.
+    pub async fn run_thread_command(
+        &self,
+        id: &str,
+        command: &str,
+        argument: Option<&str>,
+    ) -> Result<ThreadCommandResponse> {
+        self.require_write()?;
+        let command = command.trim().trim_start_matches('/').to_ascii_lowercase();
+        if !codex::THREAD_COMMANDS.contains(&command.as_str()) {
+            return Err("unknown_thread_command".into());
+        }
+        let argument = argument
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned);
+        let m = self.clone();
+        let tid = id.to_owned();
+        let args = json!(["command", command, argument]);
+        let cmd = uid();
+        // The thread's own queue orders this against a turn that is about to start.
+        let done = self.dispatch(id, &cmd, args, async move {
+            let response = m.thread_command(&tid, &command, argument.as_deref()).await?;
+            Ok(Receipt::Command(Box::new(response)))
+        });
+        match done.await? {
+            Receipt::Command(response) => Ok(*response),
+            _ => Err("command_id_conflict".into()),
+        }
+    }
+
+    async fn thread_command(
+        &self,
+        id: &str,
+        command: &str,
+        argument: Option<&str>,
+    ) -> Result<ThreadCommandResponse> {
+        let thread = self.summary(id)?;
+        let ProviderSettings::Codex(settings) = &thread.settings else {
+            return Err("thread_command_unsupported".into());
+        };
+        self.authorize_turn(&thread.settings)?;
+        // Both run as a turn of their own, and Codex runs one turn at a time.
+        if matches!(command, "compact" | "review") && thread.active_turn_id.is_some() {
+            return Err("turn_in_progress".into());
+        }
+        let said = |kind: &str, text: String| ThreadCommandResponse {
+            ok: true,
+            kind: kind.into(),
+            thread: None,
+            text: Some(text),
+        };
+        let cwd = thread.cwd.as_deref();
+        let _guard = self.inner.codex.lifecycle.read().await;
+        let pipe = self.codex_pipe(id, cwd, settings).await?;
+        match command {
+            "compact" => {
+                codex::call(&pipe, "thread/compact/start", json!({"threadId":id})).await?;
+                Ok(said("compacted", "Context compaction started.".into()))
+            }
+            "review" => {
+                let (target, about) = codex::review_target(argument);
+                let params = json!({"threadId":id,"target":target});
+                let reply = codex::call(&pipe, "review/start", params).await?;
+                // An inline review is a turn of this thread, as its reply already says.
+                if let Some(turn) = reply["turn"]["id"].as_str()
+                    && reply["reviewThreadId"].as_str().is_none_or(|t| t == id)
+                {
+                    let turn_id = turn.to_owned();
+                    let started = Payload::TurnStarted { turn_id, model: None };
+                    self.publish_event(id, Some(turn), started);
+                }
+                Ok(said("review_started", format!("Review started for {about}.")))
+            }
+            "fork" | "side" => {
+                let ephemeral = command == "side";
+                let child = self.fork(&pipe, &thread, settings, ephemeral).await?;
+                Ok(ThreadCommandResponse {
+                    ok: true,
+                    kind: if ephemeral { "side_forked" } else { "forked" }.into(),
+                    thread: Some(child),
+                    text: None,
+                })
+            }
+            "mcp" => {
+                let params = json!({"threadId":id});
+                let servers = codex::call(&pipe, "mcpServerStatus/list", params).await?;
+                Ok(said("info", codex::mcp_summary(&servers)))
+            }
+            "skills" => {
+                let skills = codex::call(&pipe, "skills/list", codex::skills_params(cwd)).await?;
+                Ok(said("info", codex::skills_summary(&skills)))
+            }
+            _ => Err("unknown_thread_command".into()),
+        }
+    }
+
+    /// Open a copy of a Codex thread as a thread of its own. An ephemeral copy is the
+    /// side conversation: Codex never writes it to disk.
+    async fn fork(
+        &self,
+        pipe: &Arc<Pipe>,
+        parent: &HarnessThreadSummary,
+        settings: &CodexSettings,
+        ephemeral: bool,
+    ) -> Result<HarnessThreadSummary> {
+        let id = &parent.thread_id;
+        let params = codex::fork_params(id, ephemeral, parent.cwd.as_deref(), settings)?;
+        let forked = match codex::call(pipe, "thread/fork", params).await {
+            Ok(forked) => forked,
+            Err(e) => {
+                // Codex has nothing to copy until a thread has run a turn.
+                let unstarted = self.threads().get(id).is_none_or(|r| {
+                    r.last_started.is_none() && r.state.snapshot.items.is_empty()
+                });
+                return Err(if unstarted { "side_requires_turn".into() } else { e });
+            }
+        };
+        let child_id = string(&forked["thread"], "id").ok_or("missing thread.id")?;
+        let child = HarnessThreadSummary {
+            thread_id: child_id.clone(),
+            native_resume_id: Some(child_id.clone()),
+            provider: Provider::Codex,
+            title: parent.title.clone(),
+            cwd: parent.cwd.clone(),
+            status: ThreadRunStatus::Idle,
+            active_turn_id: None,
+            settings: parent.settings.clone(),
+            pending_approval_count: 0,
+            epoch: uid(),
+            last_seq: 0,
+            last_completed_seq: None,
+            updated_at: now(),
+            model: string(&forked, "model").or_else(|| parent.model.clone()),
+            last_error: None,
+            remote_shared: parent.remote_shared,
+        };
+        self.insert(child.clone(), pipe.generation.clone())?;
+        self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
+        codex::restore_forked(self, &child_id, &forked["thread"]["turns"]);
+        if let Some(r) = self.threads_mut().get_mut(&child_id) {
+            r.ready = true;
+        }
+        self.summary(&child_id)
+    }
+
+    /// Ask the model something beside the conversation. The answer comes back to the
+    /// caller alone: the thread's transcript and its running turn are left as they are.
+    pub async fn ask_side_question(
+        &self,
+        id: &str,
+        question: &str,
+        history: &[SideExchange],
+    ) -> Result<SideQuestionResponse> {
+        self.require_write()?;
+        let thread = self.summary(id)?;
+        self.authorize_turn(&thread.settings)?;
+        if question.trim().is_empty() {
+            return Err("empty_question".into());
+        }
+        // Only a running Claude CLI answers beside its conversation. Starting one here
+        // would race the thread's queue, so the caller falls back to an ordinary turn.
+        let pipe = match self.pipe(id) {
+            Ok(pipe) if thread.provider == Provider::Claude => pipe,
+            _ => return Err(claude::SIDE_QUESTION_UNSUPPORTED.into()),
+        };
+        claude::side_question(&pipe, question, history).await
     }
 
     /// The prompt as the CLI gets it: behind the context of the conversation this
@@ -2200,7 +2495,7 @@ impl HarnessManager {
             }
             if thread.provider == Provider::Claude {
                 // Claude reads a message that arrives mid-turn at its next step.
-                m.pipe(&tid)?.send(claude_user(&input)).await?;
+                m.pipe(&tid)?.send(claude_user(&input, &[])?).await?;
                 let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
                 user.role = ChatRole::User;
                 user.text = input;
@@ -2299,9 +2594,10 @@ impl HarnessManager {
         self.pin_remote_defaults(&mut settings);
         validate_settings(&settings)?;
         self.authorize_settings(Some(&baseline), &settings)?;
+        let mut resolved = None;
         match (&t.settings, &settings) {
             (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
-                claude::live_settings(self, id, old, new).await?;
+                resolved = claude::live_settings(self, id, old, new).await?;
             }
             (ProviderSettings::Codex(_), ProviderSettings::Codex(s)) => {
                 codex::sandbox(s)?;
@@ -2319,9 +2615,10 @@ impl HarnessManager {
             _ => return Err("settings_provider_mismatch".into()),
         }
         self.modify_summary(id, |t| {
-            // An unset model keeps running on the one the CLI reported.
-            if let Some(model) = settings.model() {
-                t.model = Some(model.into());
+            // The CLI names the model an alias resolved to. An unset model keeps running
+            // on the one the CLI reported.
+            if let Some(model) = resolved.or_else(|| settings.model().map(str::to_owned)) {
+                t.model = Some(model);
             }
             t.settings = settings;
         });
@@ -2606,8 +2903,20 @@ impl HarnessManager {
         Ok(lock(&self.pipe(id)?.stderr).len())
     }
 }
-fn claude_user(text: &str) -> Value {
-    json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]},"parent_tool_use_id":null})
+/// A user message for the Claude CLI: each image as a base64 block, then the text.
+fn claude_user(text: &str, images: &[Image]) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        let bytes = std::fs::read(&image.path).map_err(|_| "attachment_not_found")?;
+        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            return Err("attachment_too_large".into());
+        }
+        content.push(json!({"type":"image","source":
+            {"type":"base64","media_type":image.mime,"data":STANDARD.encode(bytes)}}));
+    }
+    content.push(json!({"type":"text","text":text}));
+    Ok(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null}))
 }
 fn request(
     thread: &str,
