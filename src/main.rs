@@ -3513,7 +3513,11 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                             cwd: s.cwd.clone(),
                             bundle_id: Some(bundle_id),
                             deep_link_url,
-                            claude_profile_dir: None,
+                            claude_profile_dir: sessions::resolve_notification_claude_profile(
+                                s.provider,
+                                &s.id,
+                                s.resume_id.as_deref(),
+                            ),
                         },
                     );
                 }

@@ -186,14 +186,21 @@ pub(crate) fn find_claude_app_bundle() -> Result<PathBuf, String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn focus_pid(pid: u32) -> Result<(), String> {
-    let status = Command::new("/usr/bin/osascript")
-        .args([
-            "-e", "on run argv",
-            "-e", "tell application \"System Events\" to set frontmost of (first process whose unix id is (item 1 of argv as integer)) to true",
-            "-e", "end run",
-        ])
-        .arg(pid.to_string())
-        .status().await.map_err(|e| format!("Claude 창 활성화 실패: {e}"))?;
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-e", "on run argv",
+        "-e", "tell application \"System Events\" to set frontmost of (first process whose unix id is (item 1 of argv as integer)) to true",
+        "-e", "end run",
+    ])
+    .arg(pid.to_string())
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status())
+        .await
+        .map_err(|_| "Claude 창 활성화 시간 초과".to_owned())?
+        .map_err(|e| format!("Claude 창 활성화 실패: {e}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -249,7 +256,9 @@ impl ClaudeProcesses {
     #[cfg(target_os = "macos")]
     async fn inspect(profile: Option<&Path>) -> Result<Self, String> {
         let processes = Command::new("/bin/ps")
-            .args(["-ax", "-o", "pid=,command="])
+            .args(["-xww", "-o", "pid=,command="])
+            .stdin(std::process::Stdio::null())
+            .env_remove("COLUMNS")
             .output()
             .await
             .map_err(|e| format!("Claude 프로세스 조회 실패: {e}"))?;
@@ -273,7 +282,7 @@ pub async fn launch_isolated_desktop_app(
 ) -> Result<(PathBuf, bool, bool), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let _lock = DESKTOP_LAUNCH.lock().await;
+    let lock = DESKTOP_LAUNCH.lock().await;
     let app = find_claude_app_bundle()?;
     let data_dir = dirs::data_local_dir()
         .or_else(dirs::home_dir)
@@ -292,10 +301,13 @@ pub async fn launch_isolated_desktop_app(
     claim_desktop_profile(&profile_dir, account)?;
     let first_launch = !profile_dir.join("Cookies").exists();
     if let Some(pid) = ClaudeProcesses::inspect(Some(&profile_dir)).await?.target {
-        focus_pid(pid).await?;
+        drop(lock);
+        let _ = focus_pid(pid).await;
         return Ok((profile_dir, true, false));
     }
     launch_claude_window(&app, Some(&profile_dir)).await?;
+    let _ = wait_for_claude_pid(Some(&profile_dir)).await;
+    drop(lock);
     Ok((profile_dir, false, first_launch))
 }
 
@@ -445,7 +457,7 @@ pub(crate) async fn open_claude_profile_window(
 ) -> Result<ClaudeWindowOpenResult, String> {
     use tokio::time::{Duration, sleep};
 
-    let _lock = DESKTOP_LAUNCH.lock().await;
+    let lock = DESKTOP_LAUNCH.lock().await;
     if let Some(dir) = profile {
         let mut bases = dirs::data_local_dir()
             .into_iter()
@@ -467,6 +479,7 @@ pub(crate) async fn open_claude_profile_window(
             Some(pid) => Some(pid),
             None => wait_for_claude_pid(profile).await?,
         };
+        drop(lock);
         return Ok(ClaudeWindowOpenResult {
             pid,
             deep_linked: deep_url.is_some(),
@@ -474,8 +487,8 @@ pub(crate) async fn open_claude_profile_window(
         });
     }
 
-    let pid = if let Some(pid) = processes.target {
-        pid
+    let (pid, freshly_launched) = if let Some(pid) = processes.target {
+        (pid, false)
     } else {
         launch_claude_window(&find_claude_app_bundle()?, profile).await?;
         let pid = wait_for_claude_pid(profile)
@@ -484,8 +497,12 @@ pub(crate) async fn open_claude_profile_window(
         if deep_url.is_some() {
             sleep(Duration::from_millis(350)).await;
         }
-        pid
+        (pid, true)
     };
+    // Release launch serialization before UI focus / AppleEvent consent prompts so an
+    // unanswered macOS Automation dialog never stalls other Claude opens.
+    drop(lock);
+
     let focused = focus_pid(pid).await.is_ok();
     let mut result = ClaudeWindowOpenResult {
         pid: Some(pid),
@@ -496,13 +513,33 @@ pub(crate) async fn open_claude_profile_window(
         if resume {
             sleep(Duration::from_millis(250)).await;
         }
-        let owned_url = url.to_owned();
-        let sent = tokio::task::spawn_blocking(move || {
-            apple_event::send_gurl_apple_event_to_pid(pid, &owned_url)
-        })
-        .await
-        .map_err(|e| format!("Claude AppleEvent task failed: {e}"))?;
-        if sent.is_ok() {
+        let max_attempts = if freshly_launched { 4 } else { 1 };
+        let mut last_err = 0i32;
+        let mut sent_ok = false;
+        for attempt in 0..max_attempts {
+            let owned_url = url.to_owned();
+            let sent = tokio::task::spawn_blocking(move || {
+                apple_event::send_gurl_apple_event_to_pid(pid, &owned_url)
+            })
+            .await
+            .map_err(|e| format!("Claude AppleEvent task failed: {e}"))?;
+            match sent {
+                Ok(()) => {
+                    sent_ok = true;
+                    break;
+                }
+                Err(code) => {
+                    last_err = code;
+                    // Retry procNotFound (-600) briefly while a freshly launched Electron process registers its Mach port.
+                    if code == -600 && attempt + 1 < max_attempts {
+                        sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if sent_ok {
             result.deep_linked = true;
         } else {
             // LaunchServices can pick any running instance. Recheck identity as well
@@ -517,9 +554,15 @@ pub(crate) async fn open_claude_profile_window(
                 } else {
                     "Select the target Claude window."
                 };
-                result.paste_hint = Some(format!(
-                    "{action} Allow nocap → Claude in macOS Automation settings to jump directly to the thread."
-                ));
+                result.paste_hint = Some(if matches!(last_err, -1743 | -1744) {
+                    format!(
+                        "{action} Allow nocap → Claude in macOS Automation settings to jump directly to the thread."
+                    )
+                } else {
+                    format!(
+                        "{action} Open the thread directly in that Claude window (AE status {last_err})."
+                    )
+                });
             }
         }
     } else if !focused {
