@@ -445,11 +445,11 @@ export default function App() {
       confirmLabel: lang === 'ko' ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
-        const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.activateCodexAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || (lang === 'ko' ? 'Codex CLI 계정 전환 실패' : 'Failed to switch Codex CLI account'));
-          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          ++dashboardSeqRef.current;
+          setData(res.dashboard);
           const suffix = res.daemon_restarted
             ? lang === 'ko'
               ? ' (백그라운드 서버 재시작 완료 · 새 CLI 세션 즉시 적용)'
@@ -481,12 +481,12 @@ export default function App() {
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
-        const seq = ++dashboardSeqRef.current;
         const failure = ko ? 'Claude CLI 계정 전환 실패' : 'Failed to switch Claude CLI account';
         try {
           const res = await api.activateClaudeAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || failure);
-          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          ++dashboardSeqRef.current;
+          setData(res.dashboard);
           showToast(
             ko
               ? `Claude CLI 계정이 "${res.activated_label}"으로 전환되었습니다.`
@@ -511,12 +511,12 @@ export default function App() {
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
-        const seq = ++dashboardSeqRef.current;
         const failure = ko ? 'Antigravity 계정 전환 실패' : 'Failed to switch Antigravity account';
         try {
           const res = await api.activateAntigravityAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || failure);
-          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          ++dashboardSeqRef.current;
+          setData(res.dashboard);
           showToast(
             ko
               ? `Antigravity 계정을 "${res.activated_label}"으로 전환했습니다. 앱/CLI를 재시작해 주세요.`

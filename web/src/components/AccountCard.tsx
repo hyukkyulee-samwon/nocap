@@ -154,18 +154,19 @@ export function AccountCard({
 
   const canSwitchCodex =
     account.provider === 'codex' &&
+    account.enabled &&
     !account.is_active_local &&
     account.has_credentials &&
     Boolean(onActivateCodex);
   const isClaude = account.provider === 'claude';
   const canSwitchClaude =
-    isClaude && !account.is_active_local && account.has_credentials && Boolean(onActivateClaude);
+    isClaude && account.enabled && !account.is_active_local && account.has_credentials && Boolean(onActivateClaude);
   const isAgy = account.provider === 'antigravity';
   const canSwitchAgy =
-    isAgy && !account.is_active_local && account.has_credentials && Boolean(onActivateAntigravity);
+    isAgy && account.enabled && !account.is_active_local && account.has_credentials && Boolean(onActivateAntigravity);
   const switchLabel = { codex: 'Codex CLI', claude: 'Claude CLI', antigravity: 'Antigravity' }[account.provider];
   const onActivate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity }[account.provider];
-  const activeLabel = ko ? `${switchLabel} 활성` : isAgy ? 'Antigravity Active' : switchLabel;
+  const activeLabel = `${switchLabel} ${ko ? '활성' : 'Active'}`;
 
   return (
     <article
