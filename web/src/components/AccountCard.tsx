@@ -47,6 +47,7 @@ interface Props {
   onDelete: () => void;
   onActivateCodex?: () => void;
   onActivateClaude?: () => void;
+  onActivateAntigravity?: () => void;
   onProbeReset?: () => void;
   onOpenUsage?: () => void;
   onUseBankedReset?: (creditId: string) => void;
@@ -95,6 +96,7 @@ export function AccountCard({
   onDelete,
   onActivateCodex,
   onActivateClaude,
+  onActivateAntigravity,
   onProbeReset,
   onOpenUsage,
   onUseBankedReset,
@@ -158,7 +160,12 @@ export function AccountCard({
   const isClaude = account.provider === 'claude';
   const canSwitchClaude =
     isClaude && !account.is_active_local && account.has_credentials && Boolean(onActivateClaude);
-  const switchLabel = isClaude ? 'Claude CLI' : 'CLI';
+  const isAgy = account.provider === 'antigravity';
+  const canSwitchAgy =
+    isAgy && !account.is_active_local && account.has_credentials && Boolean(onActivateAntigravity);
+  const switchLabel = { codex: 'Codex CLI', claude: 'Claude CLI', antigravity: 'Antigravity' }[account.provider];
+  const onActivate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity }[account.provider];
+  const activeLabel = ko ? `${switchLabel} 활성` : isAgy ? 'Antigravity Active' : switchLabel;
 
   return (
     <article
@@ -166,8 +173,8 @@ export function AccountCard({
     >
       <div className="p-4 sm:p-5">
         {/* Layer 1: Clean Identity & Primary Action */}
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-[1_1_10rem]">
             <div className="flex flex-wrap items-center gap-1.5">
               {rank !== undefined && (
                 <span
@@ -196,20 +203,14 @@ export function AccountCard({
               >
                 {account.token_estimate.tier_label}
               </span>
-              {(isClaude || account.provider === 'codex') && account.is_active_local && (
+              {account.is_active_local && (
                 <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold"
                   style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
-                  title={
-                    isClaude
-                      ? ko ? '현재 Claude Code CLI에서 활성화된 계정입니다' : 'Currently active in Claude Code CLI'
-                      : ko
-                      ? '현재 ~/.codex/auth.json에 활성화된 Codex 계정입니다'
-                      : 'Currently active account in ~/.codex/auth.json'
-                  }
+                  title={ko ? `현재 활성 ${switchLabel} 계정` : `Currently active in ${switchLabel}`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
-                  {isClaude ? (ko ? 'Claude CLI 활성' : 'Claude CLI') : (ko ? '활성' : 'Active')}
+                  {activeLabel}
                 </span>
               )}
             </div>
@@ -218,20 +219,20 @@ export function AccountCard({
             </h3>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            {(canSwitchCodex || canSwitchClaude) && (
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {(canSwitchCodex || canSwitchClaude || canSwitchAgy) && (
               <button
                 type="button"
                 disabled={activating}
-                onClick={canSwitchClaude ? onActivateClaude : onActivateCodex}
+                onClick={onActivate}
                 title={
-                  isClaude
-                    ? ko ? 'Claude Code CLI를 이 계정으로 전환합니다' : 'Switch Claude Code CLI to this account'
+                  isClaude || isAgy
+                    ? ko ? `이 계정으로 ${switchLabel} 전환` : `Switch ${switchLabel} to this account`
                     : ko
                     ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다'
                     : 'Switch ~/.codex/auth.json and restart local Codex background daemon'
                 }
-                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
                 style={{
                   backgroundColor: 'var(--surface-subtle)',
                   borderColor: 'var(--border-strong)',
