@@ -66,6 +66,26 @@ internal data class TrackedCommand(
     val id: String, val message: WsClientMsg, val ack: CommandAckState? = null, val uncertain: Boolean = false,
 )
 
+/** The native client subscribes to one transcript at a time. Keep the parent mounted behind the sheet. */
+internal data class SideChatSession(
+    val parent: HarnessThreadSummary,
+    val parentSnapshot: ThreadSnapshot?,
+    val initialQuestion: String,
+    val createId: String? = null,
+    val threadId: String? = null,
+    val returning: Boolean = false,
+) {
+    fun created(ack: CommandAckState, latest: ThreadSnapshot?): SideChatSession? {
+        if (returning || threadId != null || !ack.ok || createId != ack.commandId || ack.threadId == null) return null
+        val snapshot = latest?.takeIf { it.thread.threadId == parent.threadId } ?: parentSnapshot
+        return copy(threadId = ack.threadId, parentSnapshot = snapshot)
+    }
+}
+
+internal fun HarnessThreadSummary.branchMessage(id: String, question: String? = null) =
+    WsClientMsg.CreateThread(id, provider, cwd, settings = settings, initialPrompt = question,
+        continueFrom = ContinueFrom(provider, threadId))
+
 /** The live thread already running [recent], if any: reopening it would be refused as `thread_already_open`. */
 internal fun List<HarnessThreadSummary>.liveThreadFor(recent: RemoteRecentSession): HarnessThreadSummary? {
     val provider = recent.providerKind ?: return null
@@ -172,6 +192,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
     internal val commandPending get() = activeOwner != null
+    internal var sideChat by mutableStateOf<SideChatSession?>(null)
+        private set
     internal var submittedApproval by mutableStateOf<ApprovalRequest?>(null)
         private set
     // The banner text the user closed. The Mac can keep reporting the same
@@ -215,7 +237,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val previous = mutableState.value
                 mutableState.value = next
                 // Survives process death, so the app reopens on the chat the user left.
-                next.selectedThreadId?.let { if (saved.get<String>(KEY_SELECTED) != it) saved[KEY_SELECTED] = it }
+                val side = sideChat
+                if (side != null && side.returning && next.selectedThreadId == side.parent.threadId &&
+                    next.activeSnapshot?.thread?.threadId == side.parent.threadId) sideChat = null
+                (sideChat?.parent?.threadId ?: next.selectedThreadId)?.let { if (saved.get<String>(KEY_SELECTED) != it) saved[KEY_SELECTED] = it }
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
                 if (next.lastError != previous.lastError || ack != previous.lastCommandAck) dismissedProblem = null
@@ -242,15 +267,35 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                             continue
                         }
                     }
+                    if (message is WsClientMsg.CreateThread && connected && previous.epoch == next.epoch) {
+                        val created = sideChat?.created(ack, next.activeSnapshot)
+                        if (created != null && ack.threadId != null) {
+                            sideChat = created
+                            displayThread(ack.threadId)
+                            continue
+                        }
+                    }
                 }
                 if (!connected || previous.epoch != next.epoch) markUnconfirmed()
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (previous.connection.status != "connected" || previous.epoch != next.epoch)
                 if (followThreadLink(next)) continue
+                val sideId = sideChat?.takeUnless { it.returning }?.threadId
+                if (connected && sideId != null) {
+                    val exists = next.threads.any { it.threadId == sideId }
+                    if (!exists && (hello || previous.threads.any { it.threadId == sideId })) {
+                        dismissSideChat()
+                        continue
+                    }
+                    if (hello && exists && next.selectedThreadId != sideId) {
+                        displayThread(sideId)
+                        continue
+                    }
+                }
                 if (hello && !home && session.value.previewSource == null &&
                     next.threads.none { it.threadId == next.selectedThreadId }) {
-                    val wanted = saved.get<String>(KEY_SELECTED)
+                    val wanted = sideChat?.takeUnless { it.returning }?.threadId ?: saved.get<String>(KEY_SELECTED)
                     val left = next.threads.find { it.threadId == wanted }
                     // The chat the user left is gone: the inbox is where they choose the next one.
                     if (left != null) NativeCore.nativeSelectThread(id, left.threadId) else markHome(true)
@@ -327,6 +372,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun leaveCreate() { createNavigation.commandId = null }
 
     private fun cancelNavigation() {
+        sideChat = null
         leaveCreate()
         clearThreadLink()
         closeApproval()
@@ -703,6 +749,41 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         return sent
     }
 
+    internal fun forkThread(parent: HarnessThreadSummary) = submit(CREATE) { parent.branchMessage(it) }
+
+    internal fun openSideChat(parent: HarnessThreadSummary, question: String = ""): Boolean {
+        if (sideChat != null || parent.threadId != state.value.selectedThreadId) return false
+        leaveCreate()
+        val snapshot = state.value.activeSnapshot?.takeIf { it.thread.threadId == parent.threadId }
+        sideChat = SideChatSession(parent, snapshot, question)
+        if (question.isNotBlank()) sendSideQuestion(question)
+        return true
+    }
+
+    internal fun sendSideQuestion(question: String): Boolean {
+        val side = sideChat ?: return false
+        if (side.returning || commandPending || question.isBlank()) return false
+        val id = side.threadId
+        if (id != null) return id == state.value.selectedThreadId && sendTurn(id, question, null)
+        val sent = submit(SIDE_CREATE) { side.parent.branchMessage(it, question) }
+        sideChat = side.copy(createId = commands.getValue(SIDE_CREATE).id)
+        return sent
+    }
+
+    internal val sideCommand: TrackedCommand? get() = sideChat?.let { side ->
+        side.threadId?.let { commands["composer:$it"] } ?: commands[SIDE_CREATE]?.takeIf { it.id == side.createId }
+    }
+
+    internal fun dismissSideChat() {
+        val side = sideChat ?: return
+        if (side.threadId == null) {
+            sideChat = null
+        } else if (state.value.threads.any { it.threadId == side.parent.threadId }) {
+            sideChat = side.copy(createId = null, returning = true)
+            displayThread(side.parent.threadId)
+        } else showHome()
+    }
+
     /** Closes a live thread on the Mac. Its session stays in the Mac's history and can be resumed later. */
     fun closeThread(threadId: String) = submit(CLOSE) { WsClientMsg.CloseThread(it, threadId) }
 
@@ -753,6 +834,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private companion object {
         const val CREATE = "create"
+        const val SIDE_CREATE = "side_create"
         const val CLOSE = "close"
         const val KEY_LINK = "link_thread"
         const val KEY_LINK_APPROVAL = "link_approval"

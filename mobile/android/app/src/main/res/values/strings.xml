@@ -269,4 +269,43 @@
     <string name="approval_choose_next">Choose the next approval request.</string>
     <string name="error_tls_verification_failed">Could not verify the TLS certificate for this Mac. Check the certificate and the date and time on your phone.</string>
     <string name="error_pairing_rejected">This pairing code is invalid or expired. Generate a new QR code on your Mac and scan it.</string>
+    <string name="slash_palette">Chat commands</string>
+    <string name="slash_symbol">/</string>
+    <string name="slash_btw">Ask a side question</string>
+    <string name="slash_compact">Summarize the context</string>
+    <string name="slash_plan">Plan the next steps</string>
+    <string name="slash_review">Review the changes</string>
+    <string name="slash_diff">Show the latest changes</string>
+    <string name="slash_fork">Branch from this chat</string>
+    <string name="slash_clear">Start a new thread</string>
+    <string name="slash_provider">Run in %1$s</string>
+    <string name="side_chat">Side Chat</string>
+    <string name="side_full_screen">Open full screen</string>
+    <string name="side_insert">Insert into main draft</string>
+    <string name="side_context">Ask a question using this chat’s context.</string>
+    <string name="side_question">Ask a side question</string>
+    <string name="tool_duration">%1$s s</string>
+    <string name="tokens_units">%1$d tok</string>
+    <string name="tokens_thousands">%1$.1fK tok</string>
+    <string name="tokens_millions">%1$.1fM tok</string>
+    <string name="tokens_billions">%1$.1fB tok</string>
+    <plurals name="chat_steps">
+        <item quantity="one">%1$d step</item>
+        <item quantity="other">%1$d steps</item>
+    </plurals>
+    <plurals name="chat_commands">
+        <item quantity="one">%1$d command</item>
+        <item quantity="other">%1$d commands</item>
+    </plurals>
+    <plurals name="chat_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="slash_empty">No matching commands</string>
+    <plurals name="chat_steps_done">
+        <item quantity="one">%1$d step complete</item>
+        <item quantity="other">%1$d steps complete</item>
+    </plurals>
+    <string name="steps_expanded">Expanded</string>
+    <string name="steps_collapsed">Collapsed</string>
 </resources>
