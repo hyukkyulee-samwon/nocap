@@ -34,6 +34,34 @@ impl Provider {
 /// The provider that owns a harness thread or a native session.
 pub type HarnessProvider = Provider;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub source: String,
+    #[serde(default = "default_slash_trigger")]
+    pub trigger: String,
+}
+
+fn default_slash_trigger() -> String {
+    "/".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub path: String,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadResponse {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessSurface {
@@ -1056,6 +1084,19 @@ fn is_in_progress(status: &str) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn discovery_defaults_and_attachment_wire_format() {
+        let command: SlashCommandInfo = serde_json::from_value(serde_json::json!({
+            "name":"fork", "source":"builtin"
+        })).unwrap();
+        assert_eq!((command.trigger.as_str(), command.description.as_str()), ("/", ""));
+        let file: WorkspaceFileEntry = serde_json::from_value(serde_json::json!({"path":"src/lib.rs"})).unwrap();
+        assert!(!file.is_dir);
+        let json = serde_json::json!({"path":"/tmp/fixture.png","name":"fixture.png","size":31});
+        let upload: AttachmentUploadResponse = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(upload).unwrap(), json);
+    }
 
     #[test]
     fn turn_completion_gives_its_running_items_a_terminal_status() {
