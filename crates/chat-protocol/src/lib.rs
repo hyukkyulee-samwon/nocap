@@ -518,6 +518,34 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitWorktreeInfo {
+    pub path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub is_nocap_managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitStatusInfo {
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub is_worktree: bool,
+    #[serde(default)]
+    pub dirty_files: u32,
+    #[serde(default)]
+    pub worktrees: Vec<GitWorktreeInfo>,
+}
+
 /// A native desktop session a paired device may resume with `CreateThread.resume_id`
 /// or continue in a fresh CLI chat via `CreateThread.continue_from`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -610,6 +638,8 @@ pub enum WsClientMsg {
         resume_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continue_from: Option<ContinueFrom>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        create_worktree: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings: Option<ProviderSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

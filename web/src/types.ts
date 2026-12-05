@@ -781,6 +781,21 @@ export interface ContinueFrom {
   session_id: string;
 }
 
+export interface GitWorktreeInfo {
+  path: string;
+  branch?: string | null;
+  is_nocap_managed: boolean;
+}
+
+export interface GitStatusInfo {
+  is_git_repo: boolean;
+  repo_root?: string | null;
+  branch?: string | null;
+  is_worktree: boolean;
+  dirty_files: number;
+  worktrees: GitWorktreeInfo[];
+}
+
 export interface CreateHarnessThreadRequest {
   provider: ProviderKind;
   cwd?: string;
@@ -788,6 +803,8 @@ export interface CreateHarnessThreadRequest {
   resume_id?: string;
   /** Start a new CLI conversation that carries this session's context. Takes the place of `resume_id`. */
   continue_from?: ContinueFrom;
+  /** Isolate this agent in a dedicated Git worktree under `<repo>/.nocap-worktrees/`. */
+  create_worktree?: boolean;
   settings?: ProviderSettings;
   initial_prompt?: string;
 }
