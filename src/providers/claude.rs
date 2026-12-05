@@ -104,11 +104,26 @@ fn claim_desktop_profile(profile_dir: &Path, account: &AccountRecord) -> Result<
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn find_running_claude_profile_pid_in_ps(ps_output: &str, profile_dir: &Path) -> Option<u32> {
-    let profile_arg = format!("--user-data-dir={}", profile_dir.to_str()?);
-    ps_output.lines().find_map(|line| {
+pub(crate) fn is_valid_claude_profile_dir(data_dir: &Path, candidate: &Path) -> bool {
+    let nocap = data_dir.join("nocap");
+    let base = nocap.join("claude-profiles");
+    let Some(name) = candidate.file_name() else { return false };
+    // A trailing slash can cause lstat to follow a directory symlink.
+    let child = base.join(name);
+    candidate.parent() == Some(base.as_path())
+        && !candidate
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && [data_dir, &nocap, &base, &child]
+            .iter()
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn claude_main_processes(ps_output: &str) -> impl Iterator<Item = (u32, &str)> {
+    ps_output.lines().filter_map(|line| {
         let (pid, command) = line.trim_start().split_once(char::is_whitespace)?;
-        let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0)?;
+        let pid = pid.parse::<i32>().ok().filter(|pid| *pid > 0)? as u32;
         let (parent, args) = command
             .trim_start()
             .split_once("Claude.app/Contents/MacOS/Claude")?;
@@ -117,7 +132,7 @@ fn find_running_claude_profile_pid_in_ps(ps_output: &str, profile_dir: &Path) ->
                 .split_ascii_whitespace()
                 .skip(1)
                 .any(|s| s.starts_with('/'))
-            || !args.starts_with(char::is_whitespace)
+            || !(args.is_empty() || args.starts_with(char::is_whitespace))
             || args.split_ascii_whitespace().next() == Some("Helper")
             || args
                 .split_ascii_whitespace()
@@ -125,15 +140,132 @@ fn find_running_claude_profile_pid_in_ps(ps_output: &str, profile_dir: &Path) ->
         {
             return None;
         }
-        // ps flattens argv, and the profile path itself can contain spaces.
-        let matches_profile = args.match_indices(&profile_arg).any(|(i, arg)| {
-            let rest = &args[i + arg.len()..];
-            args[..i].ends_with(char::is_whitespace)
-                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        });
-        matches_profile.then_some(pid)
+        Some((pid, args))
     })
 }
+
+#[cfg(any(target_os = "macos", test))]
+fn find_running_claude_profile_pid_in_ps(ps_output: &str, profile_dir: &Path) -> Option<u32> {
+    let profile_arg = format!("--user-data-dir={}", profile_dir.to_str()?);
+    claude_main_processes(ps_output).find_map(|(pid, args)| {
+        // ps flattens argv. A space within a longer profile name isn't a boundary.
+        args.match_indices(&profile_arg)
+            .any(|(i, arg)| {
+                let rest = &args[i + arg.len()..];
+                args[..i].ends_with(char::is_whitespace)
+                    && (rest.trim().is_empty()
+                        || (rest.starts_with(char::is_whitespace)
+                            && rest.trim_start().starts_with('-')))
+            })
+            .then_some(pid)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn find_default_claude_pid_in_ps(ps_output: &str) -> Option<u32> {
+    claude_main_processes(ps_output).find_map(|(pid, args)| {
+        (!args
+            .split_ascii_whitespace()
+            .any(|s| s == "--user-data-dir" || s.starts_with("--user-data-dir=")))
+        .then_some(pid)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn count_running_claude_main_pids_in_ps(ps_output: &str) -> usize {
+    claude_main_processes(ps_output).count()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn find_claude_app_bundle() -> Result<PathBuf, String> {
+    std::iter::once(PathBuf::from("/Applications/Claude.app"))
+        .chain(dirs::home_dir().map(|home| home.join("Applications/Claude.app")))
+        .find(|app| app.join("Contents/MacOS/Claude").is_file())
+        .ok_or_else(|| "Claude 데스크톱 앱(/Applications/Claude.app)을 찾을 수 없습니다".into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn focus_pid(pid: u32) -> Result<(), String> {
+    let status = Command::new("/usr/bin/osascript")
+        .args([
+            "-e", "on run argv",
+            "-e", "tell application \"System Events\" to set frontmost of (first process whose unix id is (item 1 of argv as integer)) to true",
+            "-e", "end run",
+        ])
+        .arg(pid.to_string())
+        .status().await.map_err(|e| format!("Claude 창 활성화 실패: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Claude 창 활성화 실패 ({status})"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn launch_claude_window(app: &Path, profile: Option<&Path>) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-n", "-a"]).arg(app);
+    if let Some(profile) = profile {
+        let path = profile.to_str().ok_or("Claude 프로필 경로가 유효한 UTF-8이 아닙니다")?;
+        cmd.arg("--args").arg(format!("--user-data-dir={path}"));
+    }
+    let status = cmd
+        .status()
+        .await
+        .map_err(|e| format!("Claude 데스크톱 앱 실행 실패: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Claude 데스크톱 앱 실행 실패 ({status})"))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct ClaudeProcesses {
+    target: Option<u32>,
+    count: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ClaudeProcesses {
+    fn from_ps(ps: &str, profile: Option<&Path>) -> Self {
+        Self {
+            target: match profile {
+                Some(dir) => find_running_claude_profile_pid_in_ps(ps, dir),
+                None => find_default_claude_pid_in_ps(ps),
+            },
+            count: count_running_claude_main_pids_in_ps(ps),
+        }
+    }
+
+    fn sole_target(&self, pid: u32) -> bool {
+        self.count == 1 && self.target == Some(pid)
+    }
+
+    fn can_open_default(&self, profile: Option<&Path>) -> bool {
+        profile.is_none() && (self.count == 0 || (self.count == 1 && self.target.is_some()))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn inspect(profile: Option<&Path>) -> Result<Self, String> {
+        let processes = Command::new("/bin/ps")
+            .args(["-ax", "-o", "pid=,command="])
+            .output()
+            .await
+            .map_err(|e| format!("Claude 프로세스 조회 실패: {e}"))?;
+        if !processes.status.success() {
+            return Err(format!("Claude 프로세스 조회 실패 ({})", processes.status));
+        }
+        Ok(Self::from_ps(
+            &String::from_utf8_lossy(&processes.stdout),
+            profile,
+        ))
+    }
+}
+
+// Serialize nocap launches so concurrent account and session requests see each other's windows.
+#[cfg(target_os = "macos")]
+static DESKTOP_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(target_os = "macos")]
 pub async fn launch_isolated_desktop_app(
@@ -141,66 +273,29 @@ pub async fn launch_isolated_desktop_app(
 ) -> Result<(PathBuf, bool, bool), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let app_path = std::iter::once(PathBuf::from("/Applications/Claude.app"))
-        .chain(dirs::home_dir().map(|home| home.join("Applications/Claude.app")))
-        .find(|app| app.join("Contents/MacOS/Claude").is_file())
-        .ok_or("Claude 데스크톱 앱(/Applications/Claude.app)을 찾을 수 없습니다")?;
+    let _lock = DESKTOP_LAUNCH.lock().await;
+    let app = find_claude_app_bundle()?;
     let data_dir = dirs::data_local_dir()
         .or_else(dirs::home_dir)
         .ok_or("데이터 디렉터리를 찾을 수 없습니다")?;
     let profile_dir = claude_app_profile_dir(&data_dir, account);
-    let profile = profile_dir
-        .to_str()
-        .ok_or("Claude 프로필 경로가 유효한 UTF-8이 아닙니다")?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&profile_dir)
-        .and_then(|()| fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700)))
+        .map_err(|e| format!("Claude 프로필 디렉터리 준비 실패: {e}"))?;
+    if !is_valid_claude_profile_dir(&data_dir, &profile_dir) {
+        return Err("Invalid Claude profile directory".into());
+    }
+    fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("Claude 프로필 디렉터리 준비 실패: {e}"))?;
     claim_desktop_profile(&profile_dir, account)?;
     let first_launch = !profile_dir.join("Cookies").exists();
-
-    let processes = Command::new("/bin/ps")
-        .args(["-ax", "-o", "pid=,command="])
-        .output()
-        .await
-        .map_err(|e| format!("Claude 프로세스 조회 실패: {e}"))?;
-    if !processes.status.success() {
-        return Err(format!("Claude 프로세스 조회 실패 ({})", processes.status));
-    }
-    if let Some(pid) = find_running_claude_profile_pid_in_ps(
-        &String::from_utf8_lossy(&processes.stdout),
-        &profile_dir,
-    ) {
-        let status = Command::new("/usr/bin/osascript")
-            .args([
-                "-e", "on run argv",
-                "-e",
-                "tell application \"System Events\" to set frontmost of (first process whose unix id is (item 1 of argv as integer)) to true",
-                "-e", "end run",
-            ])
-            .arg(pid.to_string())
-            .status()
-            .await
-            .map_err(|e| format!("Claude 창 활성화 실패: {e}"))?;
-        if !status.success() {
-            return Err(format!("Claude 창 활성화 실패 ({status})"));
-        }
+    if let Some(pid) = ClaudeProcesses::inspect(Some(&profile_dir)).await?.target {
+        focus_pid(pid).await?;
         return Ok((profile_dir, true, false));
     }
-
-    let status = Command::new("/usr/bin/open")
-        .args(["-n", "-a"])
-        .arg(app_path)
-        .arg("--args")
-        .arg(format!("--user-data-dir={profile}"))
-        .status()
-        .await
-        .map_err(|e| format!("Claude 데스크톱 앱 실행 실패: {e}"))?;
-    if !status.success() {
-        return Err(format!("Claude 데스크톱 앱 실행 실패 ({status})"));
-    }
+    launch_claude_window(&app, Some(&profile_dir)).await?;
     Ok((profile_dir, false, first_launch))
 }
 
@@ -209,6 +304,236 @@ pub async fn launch_isolated_desktop_app(
     _account: &AccountRecord,
 ) -> Result<(PathBuf, bool, bool), String> {
     Err("Claude 데스크톱 앱 독립 프로필 실행은 현재 macOS에서만 지원됩니다".into())
+}
+
+#[cfg(target_os = "macos")]
+mod apple_event {
+    use std::ffi::{c_long, c_void};
+    use std::ptr;
+
+    // AEDataModel.h uses two-byte packing, including on 64-bit macOS.
+    #[repr(C, packed(2))]
+    struct AEDesc {
+        descriptor_type: u32,
+        data_handle: *mut c_void,
+    }
+
+    impl AEDesc {
+        fn null() -> Self {
+            Self {
+                descriptor_type: u32::from_be_bytes(*b"null"),
+                data_handle: ptr::null_mut(),
+            }
+        }
+    }
+
+    impl Drop for AEDesc {
+        fn drop(&mut self) {
+            // SAFETY: self is either a null descriptor or owns a descriptor initialized by AE.
+            unsafe { AEDisposeDesc(self) };
+        }
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AECreateDesc(kind: u32, bytes: *const c_void, size: c_long, out: *mut AEDesc) -> i16;
+        fn AECreateAppleEvent(
+            class: u32,
+            id: u32,
+            target: *const AEDesc,
+            return_id: i16,
+            transaction: i32,
+            event: *mut AEDesc,
+        ) -> i16;
+        fn AEPutParamPtr(
+            event: *mut AEDesc,
+            key: u32,
+            kind: u32,
+            bytes: *const c_void,
+            size: c_long,
+        ) -> i16;
+        fn AESendMessage(
+            event: *const AEDesc,
+            reply: *mut AEDesc,
+            mode: i32,
+            timeout: c_long,
+        ) -> i32;
+        fn AEDisposeDesc(desc: *mut AEDesc) -> i16;
+    }
+
+    fn check(status: i32) -> Result<(), i32> {
+        if status == 0 { Ok(()) } else { Err(status) }
+    }
+
+    pub(super) fn send_gurl_apple_event_to_pid(pid: u32, url: &str) -> Result<(), i32> {
+        const GURL: u32 = u32::from_be_bytes(*b"GURL");
+        const NO_REPLY: i32 = 0x01;
+        const CAN_INTERACT: i32 = 0x20;
+        let mut target = AEDesc::null();
+        let mut event = AEDesc::null();
+        // SAFETY: AE copies the pid and UTF-8 bytes of the specified lengths. Both
+        // descriptors live through the send; a null reply is permitted with kAENoReply.
+        unsafe {
+            check(
+                AECreateDesc(
+                    u32::from_be_bytes(*b"kpid"),
+                    (&raw const pid).cast(),
+                    size_of::<u32>() as c_long,
+                    &mut target,
+                )
+                .into(),
+            )?;
+            check(AECreateAppleEvent(GURL, GURL, &target, -1, 0, &mut event).into())?;
+            check(
+                AEPutParamPtr(
+                    &mut event,
+                    u32::from_be_bytes(*b"----"),
+                    u32::from_be_bytes(*b"utf8"),
+                    url.as_ptr().cast(),
+                    url.len() as c_long,
+                )
+                .into(),
+            )?;
+            check(AESendMessage(
+                &event,
+                ptr::null_mut(),
+                NO_REPLY | CAN_INTERACT,
+                -1,
+            ))
+        }
+    }
+
+    #[test]
+    fn descriptor_matches_core_services_abi() {
+        assert_eq!(size_of::<AEDesc>(), 12);
+        assert_eq!(align_of::<AEDesc>(), 2);
+        assert_eq!(std::mem::offset_of!(AEDesc, data_handle), 4);
+    }
+}
+
+pub(crate) struct ClaudeWindowOpenResult {
+    pub pid: Option<u32>,
+    pub deep_linked: bool,
+    pub paste_hint: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+async fn open_claude_bundle(url: Option<&str>) -> bool {
+    Command::new("/usr/bin/open")
+        .args(["-b", "com.anthropic.claudefordesktop"])
+        .args(url)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_claude_pid(profile: Option<&Path>) -> Result<Option<u32>, String> {
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Some(pid) = ClaudeProcesses::inspect(profile).await?.target {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn open_claude_profile_window(
+    profile: Option<&Path>,
+    deep_url: Option<&str>,
+) -> Result<ClaudeWindowOpenResult, String> {
+    use tokio::time::{Duration, sleep};
+
+    let _lock = DESKTOP_LAUNCH.lock().await;
+    if let Some(dir) = profile {
+        let mut bases = dirs::data_local_dir()
+            .into_iter()
+            .chain(dirs::home_dir().map(|h| h.join("Library/Application Support")));
+        if !bases.any(|data| is_valid_claude_profile_dir(&data, dir))
+        {
+            return Err("Invalid Claude profile directory".into());
+        }
+    }
+    let mut processes = ClaudeProcesses::inspect(profile).await?;
+    let resume = deep_url.is_some_and(|u| u.starts_with("claude://resume"));
+    if processes.can_open_default(profile) && resume {
+        open_claude_bundle(None).await;
+        sleep(Duration::from_millis(280)).await;
+        processes = ClaudeProcesses::inspect(profile).await?;
+    }
+    if processes.can_open_default(profile) && open_claude_bundle(deep_url).await {
+        let pid = match processes.target {
+            Some(pid) => Some(pid),
+            None => wait_for_claude_pid(profile).await?,
+        };
+        return Ok(ClaudeWindowOpenResult {
+            pid,
+            deep_linked: deep_url.is_some(),
+            paste_hint: None,
+        });
+    }
+
+    let pid = if let Some(pid) = processes.target {
+        pid
+    } else {
+        launch_claude_window(&find_claude_app_bundle()?, profile).await?;
+        let pid = wait_for_claude_pid(profile)
+            .await?
+            .ok_or("Claude launched but its profile PID could not be identified")?;
+        if deep_url.is_some() {
+            sleep(Duration::from_millis(350)).await;
+        }
+        pid
+    };
+    let focused = focus_pid(pid).await.is_ok();
+    let mut result = ClaudeWindowOpenResult {
+        pid: Some(pid),
+        deep_linked: false,
+        paste_hint: None,
+    };
+    if let Some(url) = deep_url {
+        if resume {
+            sleep(Duration::from_millis(250)).await;
+        }
+        let owned_url = url.to_owned();
+        let sent = tokio::task::spawn_blocking(move || {
+            apple_event::send_gurl_apple_event_to_pid(pid, &owned_url)
+        })
+        .await
+        .map_err(|e| format!("Claude AppleEvent task failed: {e}"))?;
+        if sent.is_ok() {
+            result.deep_linked = true;
+        } else {
+            // LaunchServices can pick any running instance. Recheck identity as well
+            // as count: the original process may have exited while awaiting consent.
+            let sole_target = ClaudeProcesses::inspect(profile)
+                .await
+                .is_ok_and(|ps| ps.sole_target(pid));
+            result.deep_linked = sole_target && open_claude_bundle(Some(url)).await;
+            if !result.deep_linked {
+                let action = if focused {
+                    "Target Claude window focused."
+                } else {
+                    "Select the target Claude window."
+                };
+                result.paste_hint = Some(format!(
+                    "{action} Allow nocap → Claude in macOS Automation settings to jump directly to the thread."
+                ));
+            }
+        }
+    } else if !focused {
+        result.paste_hint = Some("Select the target Claude window.".into());
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn open_claude_profile_window(
+    _profile: Option<&Path>,
+    _deep_url: Option<&str>,
+) -> Result<ClaudeWindowOpenResult, String> {
+    Err("Opening Claude Desktop windows requires macOS".into())
 }
 
 fn string_at<'a>(obj: Option<&'a Value>, pointer: &str) -> Option<&'a str> {
@@ -2302,6 +2627,80 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn default_and_isolated_window_routing_uses_only_main_processes() {
+        let app = "/Applications/Claude.app/Contents/MacOS/Claude";
+        let a = Path::new("/fixture/Application Support/profile");
+        let b = Path::new("/fixture/Application Support/profile two");
+        let default = format!("11 {app}");
+        let isolated = format!("12 {app} --user-data-dir={}", b.display());
+        let noise = format!("15 {app} Helper\n16 {app} --type=renderer\n0 {app}\n17 /bin/echo {app}\n18 {app}Tool");
+        for args in ["", " --lang=en --flag"] {
+            let ps = format!("{noise}\n{default}{args}");
+            assert_eq!(find_default_claude_pid_in_ps(&ps), Some(11));
+            assert_eq!(count_running_claude_main_pids_in_ps(&ps), 1);
+            assert!(ClaudeProcesses::from_ps(&ps, None).can_open_default(None));
+        }
+        let only_b = ClaudeProcesses::from_ps(&isolated, Some(b));
+        assert!(only_b.sole_target(12));
+        assert!(!only_b.sole_target(11));
+        assert!(!only_b.can_open_default(Some(b)));
+        assert!(!ClaudeProcesses::from_ps(&isolated, None).can_open_default(None));
+        assert_eq!(find_default_claude_pid_in_ps(&isolated), None);
+        assert_eq!(find_running_claude_profile_pid_in_ps(&isolated, a), None);
+        assert!(ClaudeProcesses::from_ps(&noise, None).can_open_default(None));
+        let ps = format!(
+            "{isolated}\n{noise}\n13 {app} --user-data-dir={} --lang=en\n{default}",
+            a.display()
+        );
+        assert_eq!(count_running_claude_main_pids_in_ps(&ps), 3);
+        for (profile, pid) in [(None, 11), (Some(a), 13), (Some(b), 12)] {
+            let processes = ClaudeProcesses::from_ps(&ps, profile);
+            assert_eq!(processes.target, Some(pid));
+            assert!(!processes.sole_target(pid));
+            assert!(!processes.can_open_default(profile));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validates_direct_profile_children_and_rejects_symlinks_and_traversal() {
+        use std::os::unix::fs::symlink;
+        let home = TempHome::new();
+        let base = home.0.join("nocap/claude-profiles");
+        let profile = base.join("profile one");
+        fs::create_dir_all(profile.join("nested")).unwrap();
+        fs::write(base.join("file"), []).unwrap();
+        symlink(&home.0, base.join("escape")).unwrap();
+        assert!(is_valid_claude_profile_dir(&home.0, &profile));
+        for invalid in [
+            base.clone(),
+            base.join("file"),
+            base.join("missing"),
+            base.join("escape"),
+            base.join("escape/"),
+            base.join("escape/."),
+            profile.join("nested"),
+            profile.join("../profile one"),
+            base.join(".."),
+            home.0.clone(),
+        ] {
+            assert!(
+                !is_valid_claude_profile_dir(&home.0, &invalid),
+                "{invalid:?}"
+            );
+        }
+        let elsewhere = TempHome::new();
+        symlink(home.0.join("nocap"), elsewhere.0.join("nocap")).unwrap();
+        assert!(!is_valid_claude_profile_dir(
+            &elsewhere.0,
+            &elsewhere.0.join("nocap/claude-profiles/profile one")
+        ));
+        fs::rename(&base, home.0.join("moved")).unwrap();
+        symlink(home.0.join("moved"), &base).unwrap();
+        assert!(!is_valid_claude_profile_dir(&home.0, &profile));
     }
 
     fn read_json(path: &Path) -> Value {
