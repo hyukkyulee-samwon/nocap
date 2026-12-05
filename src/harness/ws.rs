@@ -388,15 +388,17 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             continue_from,
             settings,
             initial_prompt,
+            create_worktree,
             ..
         } => m
-            .create_thread_ext(
+            .create_thread_with_worktree(
                 provider,
                 cwd,
                 resume_id,
                 continue_from,
                 settings,
                 initial_prompt,
+                create_worktree,
                 &command_id,
             )
             .await
