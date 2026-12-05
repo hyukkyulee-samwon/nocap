@@ -413,6 +413,7 @@ export interface SessionSummary {
   resume_id: string | null;
   provider: ProviderKind;
   provider_name: string;
+  profile_label?: string | null;
   title: string;
   project: string | null;
   cwd: string | null;
@@ -450,6 +451,7 @@ export interface SendSessionPromptResp {
 export interface OpenNativeAppResp {
   ok: boolean;
   app_opened: string;
+  target_pid?: number | null;
   deep_linked?: boolean;
   copied_prompt: boolean;
   auto_pasted: boolean;
