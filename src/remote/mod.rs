@@ -244,14 +244,29 @@ async fn cloudflare_once(binary: &Path, origin: &str) -> Result<(Child, String),
     let url = timeout(Duration::from_secs(15), async {
         let mut line = String::new();
         let mut transient_quick_id = false;
+        let mut found_url: Option<String> = None;
         loop {
             line.clear();
-            if stderr
-                .read_line(&mut line)
-                .await
+            let read = if found_url.is_some() {
+                match timeout(Duration::from_secs(5), stderr.read_line(&mut line)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if let Some(url) = found_url {
+                            return Ok(url);
+                        }
+                        unreachable!()
+                    }
+                }
+            } else {
+                stderr.read_line(&mut line).await
+            };
+            if read
                 .map_err(|_| ("could not read cloudflared output".to_owned(), false))?
                 == 0
             {
+                if let Some(url) = found_url {
+                    return Ok(url);
+                }
                 let msg = if transient_quick_id {
                     "Cloudflare quick tunnel rate-limited (try again in a few seconds or use Tailscale HTTPS)"
                 } else {
@@ -262,7 +277,14 @@ async fn cloudflare_once(binary: &Path, origin: &str) -> Result<(Child, String),
             if line.contains("failed to parse quick Tunnel ID") {
                 transient_quick_id = true;
             }
-            if let Some(url) = quick_tunnel_url(&line) {
+            if found_url.is_none()
+                && let Some(url) = quick_tunnel_url(&line)
+            {
+                found_url = Some(url);
+            }
+            if line.contains("Registered tunnel connection")
+                && let Some(url) = found_url
+            {
                 return Ok(url);
             }
         }
@@ -292,9 +314,10 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
     }
 }
 
-const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(12);
-const CLOUDFLARE_READY_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(15);
+const CLOUDFLARE_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CLOUDFLARE_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOUDFLARE_PROPAGATION_CUSHION: Duration = Duration::from_secs(2);
 
 /// Returns true once the local origin behind a quick tunnel answers (e.g. `401` on
 /// `/api/remote/bootstrap`), confirming both DNS propagation and Cloudflare edge routing.
@@ -302,12 +325,53 @@ fn is_tunnel_origin_ready(status: reqwest::StatusCode) -> bool {
     status.as_u16() < 500
 }
 
+fn parse_doh_ipv4(body: &serde_json::Value) -> Option<Ipv4Addr> {
+    if body.get("Status").and_then(|v| v.as_u64()) != Some(0) {
+        return None;
+    }
+    body.get("Answer")?
+        .as_array()?
+        .iter()
+        .find_map(|entry| {
+            if entry.get("type").and_then(|v| v.as_u64()) != Some(1) {
+                return None;
+            }
+            entry.get("data")?.as_str()?.parse::<Ipv4Addr>().ok()
+        })
+}
+
+async fn resolve_doh_ipv4(client: &reqwest::Client, host: &str) -> Option<Ipv4Addr> {
+    let mut url = url::Url::parse("https://cloudflare-dns.com/dns-query").ok()?;
+    url.query_pairs_mut()
+        .append_pair("name", host)
+        .append_pair("type", "A");
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    parse_doh_ipv4(&body)
+}
+
 async fn wait_for_tunnel_ready(
     base_url: &str,
     max_wait: Duration,
     poll_interval: Duration,
 ) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(parsed) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let host = parsed.host_str().map(str::to_owned);
+    let is_trycloudflare = parsed.scheme() == "https"
+        && host
+            .as_deref()
+            .is_some_and(|h| h.ends_with(".trycloudflare.com"));
+    let Ok(base_client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(CLOUDFLARE_READY_PROBE_TIMEOUT)
@@ -317,8 +381,34 @@ async fn wait_for_tunnel_ready(
     };
     let probe_url = format!("{}/api/remote/bootstrap", base_url.trim_end_matches('/'));
     let deadline = tokio::time::Instant::now() + max_wait;
+
+    // For newly created trycloudflare.com subdomains, NEVER query OS DNS before
+    // Cloudflare publishes the A record — trycloudflare.com's SOA minimum TTL is 60s,
+    // so an early OS DNS lookup poisons macOS mDNSResponder / router negative caches!
+    let mut pinned_client: Option<reqwest::Client> = None;
     loop {
-        if let Ok(resp) = client.get(&probe_url).send().await
+        if is_trycloudflare {
+            if pinned_client.is_none()
+                && let Some(ref h) = host
+                && let Some(ip) = resolve_doh_ipv4(&base_client, h).await
+            {
+                pinned_client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(CLOUDFLARE_READY_PROBE_TIMEOUT)
+                    .resolve(h, SocketAddr::new(IpAddr::V4(ip), 443))
+                    .build()
+                    .ok();
+            }
+            if let Some(ref client) = pinned_client
+                && let Ok(resp) = client.get(&probe_url).send().await
+                && is_tunnel_origin_ready(resp.status())
+            {
+                // Give recursive ISP/VPN DNS resolvers a brief cushion after authoritative readiness.
+                tokio::time::sleep(CLOUDFLARE_PROPAGATION_CUSHION).await;
+                return true;
+            }
+        } else if let Ok(resp) = base_client.get(&probe_url).send().await
             && is_tunnel_origin_ready(resp.status())
         {
             return true;
@@ -883,6 +973,7 @@ mod tunnel_tests {
                 r#"
                 test "$*" = 'tunnel --config /dev/null --url http://127.0.0.1:54321 --no-autoupdate'
                 echo 'INF | https://unit-test.trycloudflare.com |' >&2
+                echo 'INF Registered tunnel connection connIndex=0' >&2
                 exec sleep 60
             "#,
             );
@@ -1083,6 +1174,20 @@ mod tunnel_tests {
             .await;
             assert!(!ready);
             server.abort();
+        }
+
+        #[test]
+        fn parse_doh_ipv4_extracts_valid_a_record_only_on_noerror() {
+            let ok = serde_json::json!({
+                "Status": 0,
+                "Answer": [
+                    {"type": 5, "data": "alias.example."},
+                    {"type": 1, "data": "104.16.230.132"}
+                ]
+            });
+            assert_eq!(parse_doh_ipv4(&ok), Some(Ipv4Addr::new(104, 16, 230, 132)));
+            let nxdomain = serde_json::json!({ "Status": 3, "Answer": [] });
+            assert_eq!(parse_doh_ipv4(&nxdomain), None);
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::{
     future::{Future, pending},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -714,13 +714,51 @@ const PAIR_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_millis(2_500),
 ];
 
-fn pair_http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn pair_http_client(resolve_override: Option<(&str, Ipv4Addr)>) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(PAIR_ATTEMPT_TIMEOUT)
-        .build()
+        .timeout(PAIR_ATTEMPT_TIMEOUT);
+    if let Some((host, ip)) = resolve_override {
+        builder = builder.resolve(host, SocketAddr::new(IpAddr::V4(ip), 443));
+    }
+    builder.build()
+}
+
+fn trycloudflare_host(http_base: &str) -> Option<String> {
+    let url = Url::parse(http_base).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?;
+    host.ends_with(".trycloudflare.com").then(|| host.to_owned())
+}
+
+async fn resolve_trycloudflare_doh(client: &reqwest::Client, host: &str) -> Option<Ipv4Addr> {
+    let mut url = Url::parse("https://cloudflare-dns.com/dns-query").ok()?;
+    url.query_pairs_mut()
+        .append_pair("name", host)
+        .append_pair("type", "A");
+    let resp = client
+        .get(url)
+        .header("accept", "application/dns-json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    if body.get("Status").and_then(Value::as_u64) != Some(0) {
+        return None;
+    }
+    body.get("Answer")?.as_array()?.iter().find_map(|entry| {
+        if entry.get("type").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        entry.get("data")?.as_str()?.parse::<Ipv4Addr>().ok()
+    })
 }
 
 fn is_retryable_pair_status(status: reqwest::StatusCode) -> bool {
@@ -735,12 +773,16 @@ async fn pair_with_retries(
     retry_delays: &[Duration],
 ) -> Result<PairResponse, String> {
     let urls = validate_endpoint_url(endpoint)?;
-    let client = pair_http_client().map_err(|_| "Could not initialize secure HTTP")?;
+    let default_client =
+        pair_http_client(None).map_err(|_| "Could not initialize secure HTTP")?;
+    let mut active_client = default_client.clone();
+    let cf_host = trycloudflare_host(&urls.http_base);
+    let mut doh_pinned = false;
     let pair_url = format!("{}/api/remote/pair", urls.http_base);
     let body = json!({ "code": invite_code, "device_name": device_name });
     let total_attempts = retry_delays.len() + 1;
     for attempt in 0..total_attempts {
-        match client.post(&pair_url).json(&body).send().await {
+        match active_client.post(&pair_url).json(&body).send().await {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
@@ -756,8 +798,16 @@ async fn pair_with_retries(
                 return Err(format!("Pairing rejected (HTTP {})", status.as_u16()));
             }
             Err(_) => {
-                // Newly published Cloudflare quick-tunnel subdomains can take a few
-                // seconds to propagate to mobile / VPN DNS resolvers.
+                // If mobile / VPN DNS cached a 60s NXDOMAIN for a brand-new quick tunnel,
+                // bypass stale local DNS via Cloudflare DoH while preserving full TLS verification.
+                if !doh_pinned
+                    && let Some(ref host) = cf_host
+                    && let Some(ip) = resolve_trycloudflare_doh(&default_client, host).await
+                    && let Ok(pinned) = pair_http_client(Some((host, ip)))
+                {
+                    active_client = pinned;
+                    doh_pinned = true;
+                }
                 if attempt < retry_delays.len() {
                     sleep(retry_delays[attempt]).await;
                     continue;
