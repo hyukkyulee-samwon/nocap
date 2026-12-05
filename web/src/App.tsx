@@ -544,23 +544,24 @@ export default function App() {
     const failure = ko ? 'Claude 앱을 열지 못했습니다.' : 'Could not open Claude.app.';
     try {
       const res = await api.openClaudeApp(acc.id);
+      const safeLabel = privacy ? (ko ? '전용 프로필' : 'Isolated profile') : res.label;
       if (!res.ok) {
         showToast(failure);
       } else if (res.already_running) {
         showToast(ko
-          ? `"${res.label}" 전용 Claude 앱 창을 앞으로 가져왔습니다.`
-          : `Focused dedicated Claude.app window for "${res.label}".`);
+          ? `"${safeLabel}" 전용 Claude 앱 창을 앞으로 가져왔습니다.`
+          : `Focused dedicated Claude.app window for "${safeLabel}".`);
       } else if (res.first_launch) {
         showToast(ko
-          ? `"${res.label}" 전용 Claude 앱을 새로 열었습니다. 최초 1회만 이 계정으로 로그인하면 다음부터 자동 유지됩니다.`
-          : `Opened dedicated Claude.app profile for "${res.label}". Sign in once and it stays logged in separately.`);
+          ? `"${safeLabel}" 전용 Claude 앱을 새로 열었습니다. 최초 1회만 이 계정으로 로그인하면 다음부터 자동 유지됩니다.`
+          : `Opened dedicated Claude.app profile for "${safeLabel}". Sign in once and it stays logged in separately.`);
       } else {
         showToast(ko
-          ? `"${res.label}" 전용 Claude 앱을 열었습니다.`
-          : `Opened dedicated Claude.app for "${res.label}".`);
+          ? `"${safeLabel}" 전용 Claude 앱을 열었습니다.`
+          : `Opened dedicated Claude.app for "${safeLabel}".`);
       }
     } catch (e) {
-      showToast(e instanceof Error ? e.message : failure);
+      showToast(privacy ? failure : (e instanceof Error ? e.message : failure));
     }
   };
 

@@ -699,6 +699,7 @@ mod tests {
             message_count: 3,
             model: Some("m".into()),
             native_app: "fixture".into(),
+            profile_label: None,
             is_background_worker: false,
             turn_completed: true,
         }

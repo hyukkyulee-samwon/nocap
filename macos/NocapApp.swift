@@ -1466,6 +1466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
     private var suppressReopenUntil = Date.distantPast
     private var pendingReopenWorkItem: DispatchWorkItem?
+    private var pendingFocusWorkItems: [DispatchWorkItem] = []
     private var isDrainingNotifications = false
 
     private var canUseUserNotifications: Bool {
@@ -1724,6 +1725,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         return nil
     }
 
+    private func cancelPendingFocusWorkItems() {
+        for item in pendingFocusWorkItems {
+            item.cancel()
+        }
+        pendingFocusWorkItems.removeAll()
+    }
+
     private func focusTargetBundleApp(_ bundleId: String) {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
             if #available(macOS 14.0, *) {
@@ -1741,17 +1749,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func schedulePostLaunchFocus(_ bundleId: String) {
+        cancelPendingFocusWorkItems()
         for delay in [0.15, 0.42] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            let item = DispatchWorkItem { [weak self] in
                 self?.focusTargetBundleApp(bundleId)
             }
+            pendingFocusWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
     /// Focuses exactly one process. Used when several `Claude.app` instances (default + isolated
     /// per-account profiles) share a bundle id, where `focusTargetBundleApp` would raise all of them.
-    private func focusTargetProcess(_ pid: pid_t) {
-        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+    private func focusRunningApp(_ app: NSRunningApplication, expectedBundleId: String? = nil) {
+        guard !app.isTerminated else { return }
+        if let expected = expectedBundleId, !expected.isEmpty, app.bundleIdentifier != expected {
+            return
+        }
         if #available(macOS 14.0, *) {
             NSApp.yieldActivation(to: app)
             app.activate(options: [.activateAllWindows])
@@ -1765,11 +1779,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
     }
 
-    private func schedulePostLaunchFocus(pid: pid_t) {
+    private func focusTargetProcess(_ pid: pid_t, expectedBundleId: String? = nil) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        focusRunningApp(app, expectedBundleId: expectedBundleId)
+    }
+
+    private func schedulePostLaunchFocus(pid: pid_t, expectedBundleId: String? = nil) {
+        cancelPendingFocusWorkItems()
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+        if let expected = expectedBundleId, !expected.isEmpty, app.bundleIdentifier != expected {
+            return
+        }
         for delay in [0.15, 0.42] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.focusTargetProcess(pid)
+            let item = DispatchWorkItem { [weak self] in
+                self?.focusRunningApp(app, expectedBundleId: expectedBundleId)
             }
+            pendingFocusWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
@@ -1797,18 +1823,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             }
         }
 
-        // Multi-window Claude (default + isolated per-account profiles share one bundle id): NSWorkspace
-        // would deliver the deep link to whichever instance macOS picks, possibly the wrong account.
-        // The backend resolves the owning profile and delivers `claude://` to that exact PID instead.
+        // Always route Claude notifications through the backend so it inspects whether running
+        // `Claude.app` instances are default or isolated `--user-data-dir` profiles and delivers
+        // `claude://` only to the exact owning PID (never hijacking a lone isolated window).
         if provider == "claude" {
-            let claudeProfileDir = (userInfo["claude_profile_dir"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let claudeInstances = NSRunningApplication.runningApplications(
-                withBundleIdentifier: "com.anthropic.claudefordesktop"
-            )
-            if claudeProfileDir != nil || claudeInstances.count > 1 {
-                fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
-                return
-            }
+            fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
+            return
         }
 
         // Fast & authoritative path: open directly from the active GUI app (`nocap.app`) via NSWorkspace
@@ -1891,28 +1911,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if let cwd = userInfo["cwd"] as? String, !cwd.isEmpty {
             payload["cwd"] = cwd
         }
-        if let profileDir = userInfo["claude_profile_dir"] as? String, !profileDir.isEmpty {
-            payload["claude_profile_dir"] = profileDir
-        }
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             completion()
             return
         }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            let httpOk = (response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
+            let json = httpOk
+                ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                : nil
+            let responseOk = (json?["ok"] as? Bool) ?? false
             // The backend reports the exact process it targeted when several windows share a bundle id.
-            let targetPid: pid_t? = data
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                .flatMap { ($0["target_pid"] as? NSNumber)?.int64Value }
-                .flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
+            let targetPid: pid_t? = responseOk
+                ? (json?["target_pid"] as? NSNumber)
+                    .map(\.int64Value)
+                    .flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
+                : nil
             DispatchQueue.main.async {
                 if let targetPid = targetPid {
-                    self?.focusTargetProcess(targetPid)
-                    self?.schedulePostLaunchFocus(pid: targetPid)
-                } else if !bundleId.isEmpty {
+                    let expected = bundleId.isEmpty ? nil : bundleId
+                    self?.focusTargetProcess(targetPid, expectedBundleId: expected)
+                    self?.schedulePostLaunchFocus(pid: targetPid, expectedBundleId: expected)
+                } else if !bundleId.isEmpty && provider != "claude" {
                     self?.focusTargetBundleApp(bundleId)
                     self?.schedulePostLaunchFocus(bundleId)
                 }

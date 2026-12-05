@@ -1251,6 +1251,14 @@ fn real_dir_entries(path: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
     entries.into_iter().flatten().filter_map(Result::ok)
 }
 
+fn is_safe_owner_display_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn claude_profile_owner(profile: &Path) -> Option<String> {
     let path = profile.join(".nocap-owner");
     let metadata = fs::symlink_metadata(&path).ok()?;
@@ -1263,7 +1271,11 @@ fn claude_profile_owner(profile: &Path) -> Option<String> {
         .take(257)
         .read_to_string(&mut owner)
         .ok()?;
-    (owner.len() <= 256 && !owner.trim().is_empty()).then(|| owner.trim().to_owned())
+    let trimmed = owner.trim();
+    (owner.len() <= 256
+        && !trimmed.is_empty()
+        && trimmed.chars().all(is_safe_owner_display_char))
+    .then(|| trimmed.to_owned())
 }
 
 fn scan_claude_desktop_profile(
@@ -1296,10 +1308,15 @@ fn scan_claude_desktop_profile(
         else {
             continue;
         };
-        let Some(cli_id) = obj["cliSessionId"].as_str() else {
-            continue;
-        };
-        let desktop_id = obj["sessionId"].as_str().unwrap_or(stem);
+        let desktop_id = obj["sessionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.starts_with("local_") && is_valid_session_id(s))
+            .unwrap_or(stem);
+        let cli_id = obj["cliSessionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let meta = ClaudeDesktopMeta {
             desktop_session_id: desktop_id.to_owned(),
             title: obj["title"]
@@ -1313,8 +1330,8 @@ fn scan_claude_desktop_profile(
             profile_owner: profile_owner.clone(),
         };
         // A local_ ID identifies a specific desktop thread even if another profile
-        // wins the CLI-ID conflict. Preserve both entry points for notification clicks.
-        for id in [cli_id, desktop_id] {
+        // wins the CLI-ID conflict or before a CLI session ID is recorded.
+        for id in cli_id.into_iter().chain(std::iter::once(desktop_id)) {
             if map
                 .get(id)
                 .is_none_or(|previous| meta.priority() > previous.priority())
@@ -1359,15 +1376,15 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
 }
 
 fn load_claude_desktop_index_inner(force_refresh: bool) -> HashMap<String, ClaudeDesktopMeta> {
-    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, ClaudeDesktopMeta>)>> =
+    static CACHE: OnceLock<Mutex<(Option<std::time::Instant>, HashMap<String, ClaudeDesktopMeta>)>> =
         OnceLock::new();
     let mut cache = CACHE
-        .get_or_init(|| Mutex::new((std::time::Instant::now(), HashMap::new())))
+        .get_or_init(|| Mutex::new((None, HashMap::new())))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if !force_refresh
-        && cache.0.elapsed() < std::time::Duration::from_secs(10)
-        && !cache.1.is_empty()
+        && let Some(refreshed_at) = cache.0
+        && refreshed_at.elapsed() < std::time::Duration::from_secs(10)
     {
         return cache.1.clone();
     }
@@ -1376,7 +1393,7 @@ fn load_claude_desktop_index_inner(force_refresh: bool) -> HashMap<String, Claud
     };
     let data = dirs::data_local_dir().unwrap_or_else(|| home.join("Library/Application Support"));
     let map = scan_claude_desktop_roots(&home, &data);
-    *cache = (std::time::Instant::now(), map.clone());
+    *cache = (Some(std::time::Instant::now()), map.clone());
     map
 }
 
@@ -2378,6 +2395,7 @@ fn extract_codex_thread_uuid(raw: &str) -> Option<String> {
 fn find_live_claude_host_session_id(cli_session_id: &str) -> Option<String> {
     let home = dirs::home_dir()?;
     let dir = home.join(".claude/sessions");
+    let mut candidates: Vec<(Option<u32>, String)> = Vec::new();
     for entry in real_dir_entries(&dir) {
         let p = entry.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json")
@@ -2398,10 +2416,34 @@ fn find_live_claude_host_session_id(cli_session_id: &str) -> Option<String> {
                 .map(str::trim)
                 .filter(|s| s.starts_with("local_") && is_valid_session_id(s))
         {
-            return Some(host_id.to_owned());
+            let pid = obj
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .or_else(|| p.file_stem().and_then(|s| s.to_str())?.parse::<u32>().ok());
+            candidates.push((pid, host_id.to_owned()));
         }
     }
-    None
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut alive_pids: HashSet<u32> = HashSet::new();
+    if let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-eo", "pid="])
+        .stdin(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                alive_pids.insert(pid);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|(pid, _)| pid.is_some_and(|p| alive_pids.contains(&p)))
+        .map(|(_, host_id)| host_id)
 }
 
 #[derive(Default)]
@@ -2425,23 +2467,34 @@ fn resolve_claude_desktop_target_with(
 ) -> ClaudeDesktopTarget {
     let direct = rid.starts_with("local_");
     let mut index = load(false);
-    let active = |meta: &ClaudeDesktopMeta| direct || !meta.is_archived;
-    // The live host is authoritative when the cached CLI mapping is absent or archived.
-    let mut host = None;
-    if !index.get(rid).is_some_and(active) {
-        host = if direct { None } else { live_host(rid) };
-        if host.as_ref().is_none_or(|id| !index.contains_key(id)) {
-            index = load(true);
-        }
+    // Consult an alive host session before accepting a cached CLI mapping so a live
+    // profile window beats a stale cached record from another profile.
+    let host = if direct { None } else { live_host(rid) };
+    let needs_refresh = if let Some(ref id) = host {
+        !index.contains_key(id)
+    } else {
+        let active = |meta: &ClaudeDesktopMeta| direct || !meta.is_archived;
+        !index.get(rid).is_some_and(active)
+    };
+    if needs_refresh {
+        index = load(true);
     }
-    let mut meta = index.remove(rid);
-    let local_id = if let Some(id) = host {
-        meta = index.remove(&id).or(meta);
-        Some(id)
-    } else if direct {
+    if let Some(id) = host {
+        // Bind ownership strictly to the live host's own desktop record; never inherit
+        // a different profile's stale or archived CLI metadata.
+        let meta = index.remove(&id);
+        return ClaudeDesktopTarget {
+            local_id: Some(id),
+            meta,
+        };
+    }
+    let meta = index.remove(rid);
+    let local_id = if direct {
         Some(rid.to_owned())
     } else {
-        meta.as_ref().filter(|m| !m.is_archived).map(|m| m.desktop_session_id.clone())
+        meta.as_ref()
+            .filter(|m| !m.is_archived)
+            .map(|m| m.desktop_session_id.clone())
     };
     ClaudeDesktopTarget { local_id, meta }
 }
@@ -2520,10 +2573,6 @@ pub fn resolve_notification_launch_info(
 
 /// Isolated Claude profile for a notification click. A known default profile takes
 /// precedence over a lower-priority identifier just as an isolated profile does.
-#[allow(
-    dead_code,
-    reason = "Public companion API for native notification clients"
-)]
 pub fn resolve_notification_claude_profile(
     provider: ProviderKind,
     session_id: &str,
@@ -2582,7 +2631,14 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
         copied_prompt = status.success();
     }
 
-    if req.provider == ProviderKind::Claude && req.app_override.is_none() {
+    let effective_override = req
+        .app_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let route_claude_desktop = req.provider == ProviderKind::Claude
+        && effective_override.is_none_or(|app| app.eq_ignore_ascii_case("Claude"));
+    if route_claude_desktop {
         let rid = req
             .resume_id
             .as_deref()
@@ -3519,6 +3575,9 @@ mod tests {
         for invalid in [
             vec![],
             b" \n".to_vec(),
+            b"a@b.com\nspoof".to_vec(),
+            b"a@b.com\x07".to_vec(),
+            "a@b.com\u{202E}evil".as_bytes().to_vec(),
             vec![0xff],
             vec![b'x'; 257],
         ] {
@@ -3633,6 +3692,46 @@ mod tests {
         assert_eq!(
             claude_deep_url("old", Some("/two words"), None),
             "claude://resume?session=old&cwd=%2Ftwo+words"
+        );
+
+        // Live host beats a stale cached mapping and never inherits another profile's metadata.
+        let unindexed_live = resolve_claude_desktop_target_with(
+            "old",
+            |force| if force { fresh.clone() } else { cached.clone() },
+            |_| Some("local_brand_new".into()),
+        );
+        assert_eq!(unindexed_live.local_id.as_deref(), Some("local_brand_new"));
+        assert!(unindexed_live.meta.is_none());
+
+        let live_overrides_cached = resolve_claude_desktop_target_with(
+            "default",
+            |force| if force { fresh.clone() } else { cached.clone() },
+            |_| Some("local_thread".into()),
+        );
+        assert_eq!(
+            live_overrides_cached.local_id.as_deref(),
+            Some("local_thread")
+        );
+        assert_eq!(
+            live_overrides_cached.meta.unwrap().profile_dir,
+            Some(f.root.join("nocap/claude-profiles/p"))
+        );
+
+        // Local-only desktop metadata without cliSessionId is still indexed by its local_ ID.
+        let local_only_dir = f
+            .root
+            .join("nocap/claude-profiles/p/claude-code-sessions/org/space");
+        fs::write(
+            local_only_dir.join("local_only.json"),
+            r#"{"sessionId":"local_only","title":"Local Only","isArchived":false,"lastActivityAt":5}"#,
+        )
+        .unwrap();
+        let rescanned = scan_claude_desktop_roots(&f.root, &f.root);
+        let local_only = rescanned.get("local_only").expect("local_only indexed");
+        assert_eq!(local_only.title.as_deref(), Some("Local Only"));
+        assert_eq!(
+            local_only.profile_dir,
+            Some(f.root.join("nocap/claude-profiles/p"))
         );
     }
 

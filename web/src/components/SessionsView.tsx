@@ -1983,8 +1983,22 @@ function LivePane({ threadId, stream, draft, setDraft, ko, privacy, sidebarOpen,
           {ko ? '턴 변경 사항' : 'Turn Diff'}<DiffStat diff={diff}/>
         </button>}
         <button type="button" className={iconButton} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
-          onClick={() => api.openNativeApp({ provider: thread.provider, cwd: thread.cwd, auto_paste: false, auto_send: false })
-            .catch(e => onToast(String(e)))}><ArrowUpRight size={15}/></button>
+          onClick={() => api.openNativeApp({
+            provider: thread.provider,
+            resume_id: thread.native_resume_id || undefined,
+            cwd: thread.cwd,
+            auto_paste: false,
+            auto_send: false,
+          }).then(res => {
+            const safeApp = thread.provider === 'claude' && privacy ? 'Claude' : res.app_opened;
+            if (!res.deep_linked && res.paste_hint) {
+              onToast(privacy
+                ? (ko ? '대상 Claude 창을 열었습니다. 앱에서 해당 대화를 선택해 주세요.' : 'Opened the target Claude window. Select the thread in Claude.')
+                : res.paste_hint);
+            } else if (res.deep_linked) {
+              onToast(ko ? `${safeApp}의 해당 대화로 이동했습니다.` : `Opened thread in ${safeApp}.`);
+            }
+          }).catch(e => onToast(privacy ? (ko ? '앱을 열지 못했습니다.' : 'Could not open app.') : String(e)))}><ArrowUpRight size={15}/></button>
       </div>}
     </header>
 
