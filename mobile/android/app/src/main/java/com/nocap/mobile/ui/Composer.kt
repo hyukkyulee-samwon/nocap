@@ -4,11 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -20,8 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -46,15 +43,17 @@ internal fun ReadOnlyBar(modifier: Modifier = Modifier) {
 }
 
 /**
- * One rounded container holding the draft, the provider controls and the
- * send/stop button. [settings] is what the chips show; [turnSettings] is sent
- * with the turn when the provider cannot change settings live.
+ * The provider's own composer: a floating pill for Codex, a warm card with a
+ * terracotta send button for Claude, a blue-bordered card for Antigravity. It
+ * holds the draft, the provider controls and the send/stop button. [settings]
+ * is what the chips show; [turnSettings] is sent with the turn when the
+ * provider cannot change settings live.
  */
 @Composable
 internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
-    onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel,
+    onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
 ) {
     if (!allowWrite) {
         ReadOnlyBar()
@@ -93,25 +92,24 @@ internal fun Composer(
     val suggestions = remember(value.text, capability?.slashCommands) {
         ComposerRules.slashSuggestions(value.text, capability?.slashCommands.orEmpty())
     }
-    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (suggestions.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (suggestion in suggestions) {
-                    Surface(onClick = { value = TextFieldValue("$suggestion ", TextRange(suggestion.length + 1)) }, shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                    Surface(onClick = { value = TextFieldValue("$suggestion ", TextRange(suggestion.length + 1)) }, shape = skin.chipShape,
+                        color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
                         Text(suggestion, Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
         }
-        Surface(shape = RoundedCornerShape(if (provider == Provider.Codex) 24.dp else 18.dp), color = provider.composerSurface(),
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = BorderStroke(1.dp, if (focused) provider.brand.copy(alpha = .7f) else MaterialTheme.colorScheme.outlineVariant)) {
+        Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink, shadowElevation = skin.composerElevation,
+            border = BorderStroke(1.dp, if (focused) skin.composerFocusedBorder else skin.composerBorder)) {
             Column {
-                val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+                val textStyle = skin.prose.copy(color = skin.ink)
                 BasicTextField(value, { value = it },
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 13.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
                         val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
                         if (enter && canSubmit() && ComposerRules.submitOnEnter(
                                 event.type == KeyEventType.KeyDown, event.nativeKeyEvent.repeatCount,
@@ -125,13 +123,13 @@ internal fun Composer(
                     },
                     textStyle = textStyle, maxLines = 6, interactionSource = interactions,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    cursorBrush = SolidColor(provider.accent()),
+                    cursorBrush = SolidColor(skin.accent),
                     decorationBox = { field ->
                         Box {
                             if (value.text.isEmpty()) {
                                 Text(if (canSteer) stringResource(R.string.composer_steer_hint)
                                     else stringResource(R.string.composer_hint, provider.label),
-                                    style = textStyle, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                    style = textStyle, color = skin.inkMuted, maxLines = 1)
                             }
                             field()
                         }
@@ -140,24 +138,22 @@ internal fun Composer(
                     Column(Modifier.weight(1f)) {
                         // Settings stay editable during a turn; they just take effect on the next one.
                         if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        SettingsRibbon(settings, capability, usable, rateLimit, appliesNextTurn = !idle, onChange = onSettings)
+                            style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
+                        SettingsRibbon(settings, capability, usable, rateLimit, appliesNextTurn = !idle, skin = skin, onChange = onSettings)
                     }
                     Spacer(Modifier.width(6.dp))
-                    Row(Modifier.padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // During a turn the send button gives way to Stop, and returns beside it once there is a steer to send.
+                        val sending = idle || (canSteer && value.text.isNotBlank())
                         if (!idle && turn != null) {
-                            FilledIconButton(onClick = { studio.interruptTurn(thread.threadId, turn) },
-                                enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping",
-                                modifier = Modifier.size(40.dp), colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.onSurface, contentColor = MaterialTheme.colorScheme.surface)) {
-                                Icon(Icons.Default.Stop, stringResource(R.string.stop), Modifier.size(20.dp))
+                            ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
+                                enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {
+                                studio.interruptTurn(thread.threadId, turn)
                             }
                         }
-                        if (idle || canSteer) {
-                            FilledIconButton(onClick = ::submit, enabled = canSubmit(), modifier = Modifier.size(40.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = provider.brand, contentColor = Color.White)) {
-                                Icon(Icons.Default.ArrowUpward, stringResource(if (canSteer) R.string.steer else R.string.send), Modifier.size(20.dp))
-                            }
+                        if (sending) {
+                            ComposerButton(skin, Icons.Default.ArrowUpward, stringResource(if (canSteer) R.string.steer else R.string.send),
+                                quiet = false, enabled = canSubmit(), onClick = ::submit)
                         }
                     }
                 }
@@ -166,9 +162,19 @@ internal fun Composer(
     }
 }
 
-// Claude Code's composer is a warm paper tone on the Mac; the others use the plain surface.
+/**
+ * The 40dp send or stop button in the skin's shape and colours: a black disc
+ * for Codex, a terracotta rounded square for Claude, a Google Blue disc for
+ * Antigravity. [quiet] is the secondary look Stop takes when Send sits beside it.
+ */
 @Composable
-private fun Provider.composerSurface(): Color = when (this) {
-    Provider.Claude -> if (isSystemInDarkTheme()) Color(0xFF292522) else Color(0xFFFCF8F4)
-    else -> MaterialTheme.colorScheme.surface
+private fun ComposerButton(
+    skin: ProviderChatSkin, icon: ImageVector, label: String, quiet: Boolean, enabled: Boolean, onClick: () -> Unit,
+) {
+    val container = if (quiet) skin.chip else skin.send
+    Surface(onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp), shape = skin.sendShape,
+        color = if (enabled) container else container.copy(alpha = .35f), contentColor = if (quiet) skin.ink else skin.onSend,
+        border = if (quiet) BorderStroke(1.dp, skin.chipBorder) else null) {
+        Box(contentAlignment = Alignment.Center) { Icon(icon, label, Modifier.size(20.dp)) }
+    }
 }

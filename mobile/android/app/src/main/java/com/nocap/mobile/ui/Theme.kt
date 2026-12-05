@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -95,9 +94,6 @@ internal fun Provider.accent(): Color = when (this) {
     Provider.Claude -> if (isSystemInDarkTheme()) Color(0xFFEBB899) else Color(0xFF915030)
     Provider.Antigravity -> if (isSystemInDarkTheme()) Color(0xFFA5B4FC) else Color(0xFF4338CA)
 }
-
-/** Accent of the provider whose transcript is on screen; drives link colour in Markdown. */
-internal val LocalAccent = compositionLocalOf { Color.Unspecified }
 
 @Composable
 internal fun amber() = if (isSystemInDarkTheme()) Color(0xFFFBBF24) else Color(0xFF92400E)
