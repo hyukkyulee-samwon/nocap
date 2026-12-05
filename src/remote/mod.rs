@@ -14,14 +14,16 @@ use serde::Deserialize;
 use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
-    process::Command,
+    process::{Child, Command},
     sync::{Mutex as AsyncMutex, broadcast, watch},
     task::JoinHandle,
     time::timeout,
@@ -90,8 +92,9 @@ pub struct TailscaleInfo {
 }
 
 pub async fn detect_tailscale() -> Option<TailscaleInfo> {
-    async fn output(args: &[&str]) -> Option<Vec<u8>> {
-        let output = Command::new("tailscale")
+    let binary = find_binary("tailscale")?;
+    async fn output(binary: &Path, args: &[&str]) -> Option<Vec<u8>> {
+        let output = Command::new(binary)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -103,8 +106,8 @@ pub async fn detect_tailscale() -> Option<TailscaleInfo> {
     }
     timeout(Duration::from_secs(2), async {
         let (ip, status) = tokio::join!(
-            output(&["ip", "-4"]),
-            output(&["status", "--json", "--peers=false"])
+            output(&binary, &["ip", "-4"]),
+            output(&binary, &["status", "--json", "--peers=false"])
         );
         parse_tailscale(&ip?, &status?)
     })
@@ -143,9 +146,316 @@ pub(super) fn parse_tailscale(ip: &[u8], status: &[u8]) -> Option<TailscaleInfo>
     Some(TailscaleInfo { ipv4, dns_name })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TunnelMode {
+    None,
+    Cloudflare,
+    TailscaleServe,
+}
+
+impl TunnelMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "none" => Ok(Self::None),
+            "cloudflare" => Ok(Self::Cloudflare),
+            "tailscale_serve" => Ok(Self::TailscaleServe),
+            _ => Err("unknown remote tunnel mode".into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Cloudflare => "cloudflare",
+            Self::TailscaleServe => "tailscale_serve",
+        }
+    }
+}
+
+fn find_binary(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]
+    .into_iter()
+    .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+    .map(|dir| dir.join(name))
+    .find(|p| {
+        let Ok(metadata) = p.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        metadata.is_file()
+    })
+}
+
+fn quick_tunnel_url(line: &str) -> Option<String> {
+    line.split_whitespace().find_map(|word| {
+        let slug = word
+            .strip_prefix("https://")?
+            .strip_suffix(".trycloudflare.com")?;
+        (!slug.is_empty()
+            && slug.len() <= 63
+            && !slug.starts_with('-')
+            && !slug.ends_with('-')
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        .then(|| word.to_owned())
+    })
+}
+
+async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), String> {
+    let mut child = Command::new(binary)
+        .args(["tunnel", "--url", origin, "--no-autoupdate"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "could not start cloudflared")?;
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let url = timeout(Duration::from_secs(15), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stderr
+                .read_line(&mut line)
+                .await
+                .map_err(|_| "could not read cloudflared output")?
+                == 0
+            {
+                return Err("cloudflared exited before publishing a URL");
+            }
+            if let Some(url) = quick_tunnel_url(&line) {
+                return Ok(url);
+            }
+        }
+    })
+    .await
+    .map_err(|_| "cloudflared did not publish a URL within 15 seconds")??;
+    // Continue draining the pipe so later logging cannot stall the tunnel.
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+    Ok((child, url))
+}
+
+struct ServeRoute {
+    binary: PathBuf,
+    host: String,
+    origin: String,
+    armed: bool,
+}
+
+impl ServeRoute {
+    async fn start(binary: PathBuf, dns: &str, origin: String) -> Result<Self, String> {
+        let route = ServeRoute {
+            binary,
+            host: format!("{dns}:443"),
+            origin,
+            armed: false,
+        };
+        let mut route = tokio::task::spawn_blocking(move || {
+            let config = route.config()?;
+            if !config["TCP"]["443"].is_null()
+                || !config["Web"][&route.host].is_null()
+                || config["AllowFunnel"][&route.host].as_bool() == Some(true)
+            {
+                return Err("Tailscale Serve port 443 is already in use".to_owned());
+            }
+            Ok(route)
+        })
+        .await
+        .map_err(|_| "Tailscale Serve status check failed")??;
+        let mut cmd = Command::new(&route.binary);
+        cmd.args(["serve", "--bg", &route.origin])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // Arm cleanup before awaiting the CLI, including on cancellation.
+        route.armed = true;
+
+        let result = timeout(Duration::from_secs(15), cmd.status()).await;
+        if !matches!(result, Ok(Ok(status)) if status.success()) {
+            return Err(
+                "Tailscale Serve failed. Check tailnet HTTPS and Serve permissions.".into(),
+            );
+        }
+        tokio::task::spawn_blocking(move || {
+            let config = route.config()?;
+            if !route.owns_proxy(&config)
+                || config["AllowFunnel"][&route.host].as_bool() == Some(true)
+            {
+                return Err("Tailscale did not publish the requested tailnet-only route".into());
+            }
+            Ok(route)
+        })
+        .await
+        .map_err(|_| "Tailscale Serve status check failed")?
+    }
+
+    fn stop(mut self) -> Result<(), String> {
+        self.remove()?;
+        self.armed = false;
+        Ok(())
+    }
+
+    fn config(&self) -> Result<serde_json::Value, String> {
+        let output = std::process::Command::new(&self.binary)
+            .args(["serve", "status", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "could not inspect Tailscale Serve configuration")?;
+        if !output.status.success() {
+            return Err("could not inspect Tailscale Serve configuration".into());
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| "invalid Tailscale Serve configuration".into())
+    }
+
+    fn owns_proxy(&self, config: &serde_json::Value) -> bool {
+        let proxy = &config["Web"][&self.host]["Handlers"]["/"]["Proxy"];
+        proxy.as_str().map(|s| s.trim_end_matches('/')) == Some(self.origin.as_str())
+    }
+
+    fn remove(&self) -> Result<(), String> {
+        if !self.owns_proxy(&self.config()?) {
+            return Ok(());
+        }
+        let result = std::process::Command::new(&self.binary)
+            .args(["serve", "--https=443", "--set-path=/", "off"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if result.is_ok_and(|s| s.success()) {
+            Ok(())
+        } else {
+            Err("could not stop Tailscale Serve".into())
+        }
+    }
+}
+
+#[derive(Default)]
+enum ManagedTunnel {
+    #[default]
+    None,
+    Cloudflare(Child),
+    Serve(ServeRoute),
+}
+
+impl Drop for ServeRoute {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.remove();
+        }
+    }
+}
+
+impl ManagedTunnel {
+    async fn start(
+        mode: TunnelMode,
+        port: u16,
+        ts: Option<&TailscaleInfo>,
+    ) -> Result<(Self, Option<String>), String> {
+        let origin = format!("http://127.0.0.1:{port}");
+        match mode {
+            TunnelMode::None => Ok((Self::None, None)),
+            TunnelMode::Cloudflare => {
+                let binary = find_binary("cloudflared").ok_or("cloudflared is not installed")?;
+                let (child, url) = cloudflare(&binary, &origin).await?;
+                Ok((Self::Cloudflare(child), Some(url)))
+            }
+            TunnelMode::TailscaleServe => {
+                let dns = ts
+                    .and_then(|ts| ts.dns_name.as_deref())
+                    .ok_or("Tailscale MagicDNS is unavailable")?;
+                let url = format!("https://{dns}");
+                let binary = find_binary("tailscale").ok_or("tailscale is not installed")?;
+                let tunnel = Self::Serve(ServeRoute::start(binary, dns, origin).await?);
+                Ok((tunnel, Some(url)))
+            }
+        }
+    }
+
+    async fn exited(&mut self) {
+        match self {
+            Self::Cloudflare(child) => {
+                let _ = child.wait().await;
+            }
+            _ => std::future::pending().await,
+        }
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        match std::mem::take(self) {
+            Self::None => Ok(()),
+            Self::Cloudflare(mut child) => {
+                if child.id().is_some() {
+                    child
+                        .kill()
+                        .await
+                        .map_err(|_| "could not stop cloudflared")?;
+                }
+                Ok(())
+            }
+            Self::Serve(route) => tokio::task::spawn_blocking(move || route.stop())
+                .await
+                .map_err(|_| "Tailscale Serve cleanup failed")?,
+        }
+    }
+}
+
 struct Running {
     shutdown: watch::Sender<bool>,
     server: JoinHandle<()>,
+}
+
+impl Running {
+    fn spawn(
+        server: impl Future<Output = std::io::Result<()>> + Send + 'static,
+        shutdown: watch::Sender<bool>,
+        mut tunnel: ManagedTunnel,
+        status: Arc<Mutex<RemoteStatus>>,
+        auth: RemoteAuthStore,
+    ) -> Self {
+        let signal = shutdown.clone();
+        let mut shutdown_requested = shutdown.subscribe();
+        let server = tokio::spawn(async move {
+            tokio::pin!(server);
+            let (finished, error) = tokio::select! {
+                result = &mut server => (true, result.err().map(|_| "remote listener stopped unexpectedly")),
+                () = tunnel.exited() => (false, Some("cloudflared stopped unexpectedly")),
+                _ = shutdown_requested.wait_for(|stop| *stop) => (false, None),
+            };
+            drop(shutdown_requested);
+            signal.send_replace(true);
+            auth.clear_invites();
+            let cleanup_error = tunnel.stop().await.err();
+            if !finished {
+                let _ = server.await;
+            }
+            // Upgraded sockets run outside the HTTP server task.
+            signal.closed().await;
+            let mut status = status.lock().unwrap();
+            status.enabled = false;
+            status.listening = false;
+            status.suggested_endpoint = None;
+            status.tunnel_mode = None;
+            status.tunnel_url = None;
+            status.last_error = cleanup_error.or_else(|| error.map(str::to_owned));
+        });
+        Self { shutdown, server }
+    }
 }
 
 pub struct RemoteGateway {
@@ -172,6 +482,9 @@ impl RemoteGateway {
                 tailscale_ip: None,
                 tailscale_dns: None,
                 suggested_endpoint: None,
+                tunnel_url: None,
+                tunnel_mode: None,
+                cloudflared_installed: false,
                 devices: Vec::new(),
                 last_error: None,
             })),
@@ -181,6 +494,7 @@ impl RemoteGateway {
 
     pub fn status(&self) -> RemoteStatus {
         let mut status = self.status.lock().unwrap().clone();
+        status.cloudflared_installed = find_binary("cloudflared").is_some();
         status.devices = self.auth.devices();
         status
     }
@@ -190,6 +504,17 @@ impl RemoteGateway {
         bind_addr: String,
         port: u16,
         bridge: Arc<dyn RemoteBridge>,
+    ) -> Result<RemoteStatus, String> {
+        self.start_with_tunnel(bind_addr, port, bridge, TunnelMode::None)
+            .await
+    }
+
+    pub async fn start_with_tunnel(
+        &self,
+        bind_addr: String,
+        port: u16,
+        bridge: Arc<dyn RemoteBridge>,
+        mode: TunnelMode,
     ) -> Result<RemoteStatus, String> {
         let mut running = self.running.lock().await;
         if running.as_ref().is_some_and(|r| !r.server.is_finished()) {
@@ -204,6 +529,9 @@ impl RemoteGateway {
             .map_err(|_| fail("expected a bind IP address"))?;
         if ip.is_unspecified() || port == 4747 {
             return Err(fail("unsupported remote listener address or port"));
+        }
+        if mode != TunnelMode::None && ip != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err(fail("managed tunnels require a 127.0.0.1 listener"));
         }
         let tailscale = detect_tailscale().await;
         // This server speaks HTTP. Off-tailnet TLS terminates at a trusted
@@ -221,6 +549,9 @@ impl RemoteGateway {
         let addr = listener
             .local_addr()
             .map_err(|_| fail("remote listener address unavailable"))?;
+        let (tunnel, tunnel_url) = ManagedTunnel::start(mode, addr.port(), tailscale.as_ref())
+            .await
+            .map_err(|err| fail(&err))?;
         let (shutdown, mut stopped) = watch::channel(false);
         let router =
             build_remote_router(self.auth.clone(), bridge).layer(Extension(stopped.clone()));
@@ -232,35 +563,36 @@ impl RemoteGateway {
             status.bind_address = ip.to_string();
             status.tailscale_ip = tailscale.as_ref().map(|t| t.ipv4.to_string());
             status.tailscale_dns = tailscale.and_then(|t| t.dns_name);
-            status.suggested_endpoint = if ip.is_loopback() {
-                status
-                    .tailscale_dns
-                    .as_ref()
-                    .map(|dns| format!("https://{dns}"))
-            } else {
-                Some(format!("http://{addr}"))
-            };
+            status.tunnel_url = tunnel_url.clone();
+            status.tunnel_mode = Some(mode.name().into());
+            status.suggested_endpoint = tunnel_url.or_else(|| {
+                if ip.is_loopback() {
+                    status
+                        .tailscale_dns
+                        .as_ref()
+                        .map(|dns| format!("https://{dns}"))
+                } else {
+                    Some(format!("http://{addr}"))
+                }
+            });
             status.last_error = None;
         }
-        let status = self.status.clone();
-        let server = tokio::spawn(async move {
-            let result = axum::serve(
+        let server = std::future::IntoFuture::into_future(
+            axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|v| *v).await;
-            })
-            .await;
-            let mut status = status.lock().unwrap();
-            status.enabled = false;
-            status.listening = false;
-            status.suggested_endpoint = None;
-            if result.is_err() {
-                status.last_error = Some("remote listener stopped unexpectedly".into());
-            }
-        });
-        *running = Some(Running { shutdown, server });
+            }),
+        );
+        *running = Some(Running::spawn(
+            server,
+            shutdown,
+            tunnel,
+            self.status.clone(),
+            self.auth.clone(),
+        ));
         Ok(self.status())
     }
 
@@ -273,7 +605,10 @@ impl RemoteGateway {
         approvals: bool,
     ) -> Result<chat_protocol::RemotePairingInvite, String> {
         let running = self.running.lock().await;
-        if !running.as_ref().is_some_and(|r| !r.server.is_finished()) {
+        if !running
+            .as_ref()
+            .is_some_and(|r| !r.server.is_finished() && !*r.shutdown.borrow())
+        {
             return Err("remote listener is disabled".into());
         }
         let url = url::Url::parse(endpoint).map_err(|_| "invalid pairing endpoint")?;
@@ -306,10 +641,156 @@ impl RemoteGateway {
         if let Some(active) = running.as_mut() {
             active.shutdown.send_replace(true);
             let _ = (&mut active.server).await;
-            // Upgraded sockets run outside the HTTP server task.
-            active.shutdown.closed().await;
         }
         *running = None;
         self.status()
+    }
+}
+
+impl Drop for RemoteGateway {
+    fn drop(&mut self) {
+        if let Some(active) = self.running.get_mut().take() {
+            active.shutdown.send_replace(true);
+            active.server.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_modes_and_quick_urls() {
+        for mode in ["none", "cloudflare", "tailscale_serve"] {
+            assert_eq!(TunnelMode::parse(mode).unwrap().name(), mode);
+        }
+        assert!(TunnelMode::parse("public").is_err());
+        let url = "https://a-1-test.trycloudflare.com";
+        assert_eq!(
+            quick_tunnel_url(&format!("INF | {url} |")).as_deref(),
+            Some(url)
+        );
+        for word in [
+            "http://abc.trycloudflare.com",
+            "https://.trycloudflare.com",
+            "https://-abc.trycloudflare.com",
+            "https://abc.trycloudflare.com.evil",
+            "https://user@abc.trycloudflare.com",
+            "https://x.y.trycloudflare.com",
+        ] {
+            assert!(quick_tunnel_url(word).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    mod lifecycle {
+        use super::*;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        struct FakeCli(PathBuf);
+
+        impl FakeCli {
+            fn new(script: &str) -> Self {
+                let dir =
+                    std::env::temp_dir().join(format!("nocap-tunnel-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&dir).unwrap();
+                let path = dir.join("cli");
+                fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for FakeCli {
+            fn drop(&mut self) {
+                fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn cloudflared_is_reaped_on_stop_and_drop() {
+            let cli = FakeCli::new(
+                r#"
+                test "$*" = 'tunnel --url http://127.0.0.1:54321 --no-autoupdate'
+                echo 'INF | https://unit-test.trycloudflare.com |' >&2
+                exec sleep 60
+            "#,
+            );
+            for explicit_stop in [true, false] {
+                let (child, url) = cloudflare(&cli.0, "http://127.0.0.1:54321").await.unwrap();
+                assert_eq!(url, "https://unit-test.trycloudflare.com");
+                let pid = child.id().unwrap().to_string();
+                let mut gateway = RemoteGateway::default();
+                let (shutdown, mut stopped) = watch::channel(false);
+                let server = async move {
+                    let _ = stopped.wait_for(|stop| *stop).await;
+                    Ok(())
+                };
+                *gateway.running.get_mut() = Some(Running::spawn(
+                    server,
+                    shutdown,
+                    ManagedTunnel::Cloudflare(child),
+                    gateway.status.clone(),
+                    gateway.auth.clone(),
+                ));
+                if explicit_stop {
+                    timeout(Duration::from_secs(3), gateway.stop())
+                        .await
+                        .expect("gateway stop hung");
+                }
+                drop(gateway);
+                timeout(Duration::from_secs(3), async {
+                    while Command::new("/bin/kill")
+                        .args(["-0", &pid])
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                    {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("cloudflared survived teardown");
+            }
+        }
+
+        #[tokio::test]
+        async fn serve_preserves_existing_routes_and_cleans_up_its_own() {
+            let cli = FakeCli::new(
+                r#"
+                cd "${0%/*}"
+                case "$*" in
+                  'serve status --json') if test -f config; then cat config; else echo '{}'; fi ;;
+                  'serve --bg http://127.0.0.1:54321')
+                    echo '{"TCP":{"443":{"HTTPS":true}},"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:54321"}}}}}' > config ;;
+                  'serve --https=443 --set-path=/ off') rm config ;;
+                  *) exit 2 ;;
+                esac
+            "#,
+            );
+            let config = cli.0.with_file_name("config");
+            let start =
+                || ServeRoute::start(cli.0.clone(), "host.test", "http://127.0.0.1:54321".into());
+            for explicit_stop in [true, false] {
+                let mut tunnel = ManagedTunnel::Serve(start().await.unwrap());
+                let saved = fs::read(&config).unwrap();
+                assert!(start().await.is_err());
+                assert_eq!(fs::read(&config).unwrap(), saved);
+                if explicit_stop {
+                    tunnel.stop().await.unwrap();
+                }
+                drop(tunnel);
+                assert!(!config.exists());
+            }
+            let route = start().await.unwrap();
+            let replacement =
+                r#"{"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:6000"}}}}}"#;
+            fs::write(&config, replacement).unwrap();
+            drop(route);
+            assert_eq!(fs::read_to_string(config).unwrap(), replacement);
+        }
     }
 }

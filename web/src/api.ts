@@ -76,7 +76,7 @@ export const api = {
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) =>
     request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
-  enableRemote: (body: { bind_addr?: string; port?: number }) => request<RemoteStatus>('/api/remote/enable', post(body)),
+  enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body)),
   disableRemote: () => request<RemoteStatus>('/api/remote/disable', post()),
   createRemotePairing: (body: { endpoint?: string; ttl_secs?: number; allow_write?: boolean; allow_approvals?: boolean }) =>
     request<RemotePairingInvite>('/api/remote/pairings', post(body)),

@@ -58,7 +58,7 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
 }
 
 struct AppRemoteBridge {
-    state: Arc<AppState>,
+    state: std::sync::Weak<AppState>,
     harness: harness::HarnessManager,
 }
 
@@ -68,7 +68,12 @@ impl RemoteBridge for AppRemoteBridge {
     }
 
     fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> {
-        Box::pin(async move { project_cook_order(&self.state).await })
+        Box::pin(async move {
+            match self.state.upgrade() {
+                Some(state) => project_cook_order(&state).await,
+                None => Vec::new(),
+            }
+        })
     }
 
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> {
@@ -158,7 +163,8 @@ impl RemoteBridge for AppRemoteBridge {
         account_id: String,
     ) -> BridgeFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            let (label, _, _) = activate_codex_internal(&self.state, &account_id).await?;
+            let state = self.state.upgrade().ok_or("gateway stopped")?;
+            let (label, _, _) = activate_codex_internal(&state, &account_id).await?;
             Ok(label)
         })
     }
@@ -170,7 +176,7 @@ impl RemoteBridge for AppRemoteBridge {
         revoke_rx: broadcast::Receiver<String>,
     ) -> BridgeFuture<'_, ()> {
         Box::pin(async move {
-            let cook = project_cook_order(&self.state).await;
+            let cook = self.cook_order().await;
             harness::ws::handle_harness_ws(
                 socket,
                 self.harness.clone(),
@@ -435,7 +441,8 @@ pub async fn post_harness_approval(
 
 async fn enriched_remote_status(state: &AppState) -> RemoteStatus {
     let mut status = state.remote.status();
-    if status.tailscale_ip.is_none()
+    if status.tunnel_url.is_none()
+        && status.tailscale_ip.is_none()
         && let Some(ts) = remote::detect_tailscale().await
     {
         status.tailscale_ip = Some(ts.ipv4.to_string());
@@ -466,6 +473,8 @@ pub struct EnableRemoteReq {
     pub bind_addr: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub tunnel: Option<String>,
 }
 
 pub async fn post_remote_enable(
@@ -480,9 +489,21 @@ pub async fn post_remote_enable(
     let port = req.port.unwrap_or(4748);
     let bridge: Arc<dyn RemoteBridge> = Arc::new(AppRemoteBridge {
         harness: state.harness.remote_only(),
-        state: Arc::clone(&state),
+        state: Arc::downgrade(&state),
     });
-    match state.remote.start(bind_addr, port, bridge).await {
+    let result = match req.tunnel {
+        None => state.remote.start(bind_addr, port, bridge).await,
+        Some(name) => match remote::TunnelMode::parse(&name) {
+            Ok(mode) => {
+                state
+                    .remote
+                    .start_with_tunnel(bind_addr, port, bridge, mode)
+                    .await
+            }
+            Err(err) => Err(err),
+        },
+    };
+    match result {
         Ok(status) => Json(status).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -519,6 +540,7 @@ pub async fn post_remote_pairing(
         .endpoint
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+        .or(status.tunnel_url)
         .or(status.suggested_endpoint)
         .unwrap_or_else(|| {
             let host = status.bind_address;
