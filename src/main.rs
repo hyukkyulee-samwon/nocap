@@ -284,6 +284,10 @@ async fn main() {
         web_dist: web_dist.clone(),
     });
 
+    // Restore a remote gateway that was enabled before this launch (retrying while
+    // Tailscale is still starting at login) and restart it if it ever dies by itself.
+    let remote_supervisor = chat_api::spawn_remote_supervisor(&state);
+
     // Background Telegram push dispatcher (mirrors macOS alerts + session completions to Telegram)
     {
         let mut rx = telegram::init_push_channel();
@@ -632,6 +636,7 @@ async fn main() {
         .route("/remote/status", get(chat_api::get_remote_status))
         .route("/remote/enable", post(chat_api::post_remote_enable))
         .route("/remote/disable", post(chat_api::post_remote_disable))
+        .route("/remote/ensure", post(chat_api::post_remote_ensure))
         .route("/remote/pairings", post(chat_api::post_remote_pairing))
         .route(
             "/remote/devices/{device_id}",
@@ -690,6 +695,12 @@ async fn main() {
             }
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
+            // Stop the supervisor first, or it would restart the gateway being shut down.
+            // The saved settings stay as they are: the next launch restores the gateway.
+            if let Some(supervisor) = remote_supervisor {
+                supervisor.abort();
+                let _ = supervisor.await;
+            }
             let _ = shutdown_state.remote.stop().await;
             shutdown_state.harness.shutdown().await;
         })

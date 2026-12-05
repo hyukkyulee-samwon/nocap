@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use chat_protocol::{ApprovalResolution, HarnessThreadSummary, Provider, ProviderSettings};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -44,6 +44,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/threads/{id}/turns", post(send_turn))
         .route("/api/remote/threads/{id}/steer", post(steer_turn))
         .route("/api/remote/threads/{id}/interrupt", post(interrupt_turn))
+        .route("/api/remote/threads/{id}", delete(close_thread))
         .route("/api/remote/accounts/activate-codex", post(activate))
         .route_layer(middleware::from_fn(require_write));
     let approvals = Router::new()
@@ -56,6 +57,10 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         )
         .route("/api/remote/bootstrap", get(bootstrap))
         .route("/api/remote/sessions", get(recent_sessions))
+        .route(
+            "/api/remote/sessions/{provider}/{id}",
+            get(session_transcript),
+        )
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/ws/chat", get(chat))
@@ -305,11 +310,12 @@ async fn bootstrap(
     State(s): State<GatewayState>,
     Extension(device): Extension<AuthenticatedDevice>,
 ) -> Json<Value> {
-    let (capabilities, cook_order, threads, recent_sessions) = tokio::join!(
+    let (capabilities, cook_order, threads, recent_sessions, recent_cwds) = tokio::join!(
         s.bridge.capabilities(),
         s.bridge.cook_order(),
         shared_threads(&s),
-        s.bridge.recent_sessions()
+        s.bridge.recent_sessions(),
+        s.bridge.recent_cwds()
     );
     // The scopes can change after pairing. This is where the device learns its current ones.
     let device = json!({
@@ -322,12 +328,29 @@ async fn bootstrap(
         "cook_order": cook_order,
         "threads": threads,
         "recent_sessions": recent_sessions,
+        "recent_cwds": recent_cwds,
         "device": device,
     }))
 }
 
 async fn recent_sessions(State(s): State<GatewayState>) -> Response {
     Json(s.bridge.recent_sessions().await).into_response()
+}
+
+/// A read-only transcript of one desktop session. An unknown provider, an unknown ID
+/// and a session the bridge keeps private are indistinguishable to the device.
+async fn session_transcript(
+    State(s): State<GatewayState>,
+    Path((provider, id)): Path<(String, String)>,
+) -> Response {
+    let not_found = || error(StatusCode::NOT_FOUND, "session not found");
+    let Ok(provider) = serde_json::from_value::<Provider>(Value::String(provider)) else {
+        return not_found();
+    };
+    match s.bridge.session_transcript(provider, &id).await {
+        Ok(transcript) if transcript.provider == provider => Json(transcript).into_response(),
+        _ => not_found(),
+    }
 }
 
 async fn list_threads(State(s): State<GatewayState>) -> Json<Vec<HarnessThreadSummary>> {
@@ -454,6 +477,14 @@ async fn interrupt_turn(
         .bridge
         .interrupt_turn(device, id, p.turn_id, p.command_id)
         .await)
+}
+
+async fn close_thread(
+    State(s): State<GatewayState>,
+    Extension(device): Extension<AuthenticatedDevice>,
+    Path(id): Path<String>,
+) -> Response {
+    ack(s.bridge.close_thread(device, &id).await)
 }
 
 async fn resolve_approval(
