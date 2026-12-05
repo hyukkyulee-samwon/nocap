@@ -16,6 +16,7 @@ sealed interface WsClientMsg {
         val cwd: String? = null,
         @SerialName("resume_id") val resumeId: String? = null,
         @SerialName("continue_from") val continueFrom: ContinueFrom? = null,
+        @SerialName("create_worktree") val createWorktree: Boolean = false,
         val settings: ProviderSettings? = null,
         @SerialName("initial_prompt") val initialPrompt: String? = null,
     ) : WsClientMsg

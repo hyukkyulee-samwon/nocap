@@ -1,6 +1,8 @@
 import type {
   ApprovalResolution,
   CreateHarnessThreadRequest,
+  GitStatusInfo,
+  GitWorktreeInfo,
   HarnessThreadSummary,
   ProviderCapabilities,
   ProviderSettings,
@@ -112,6 +114,12 @@ export const api = {
     request<HarnessThreadSummary>(`${threadPath(threadId)}/share`, { method: 'PATCH', body: JSON.stringify({ remote_shared: shared }) }),
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) =>
     request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
+  getGitStatus: (cwd: string) =>
+    request<GitStatusInfo>(`/api/harness/git-status?cwd=${encodeURIComponent(cwd)}`),
+  createWorktree: (cwd: string, name?: string) =>
+    request<GitWorktreeInfo>('/api/harness/worktrees', post({ cwd, name })),
+  removeWorktree: (path: string) =>
+    request<{ ok: boolean }>('/api/harness/worktrees', { method: 'DELETE', body: JSON.stringify({ path }) }),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
   enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body), slow),
   disableRemote: () => request<RemoteStatus>('/api/remote/disable', post()),

@@ -245,4 +245,22 @@
     <string name="unavailable_hint_default">Check the CLI on your Mac and try again.</string>
     <string name="diff_fold_more">Show %1$d more lines</string>
     <string name="diff_fold_less">Show fewer lines</string>
+    <string name="tab_inbox">Inbox</string>
+    <string name="tab_projects">Projects</string>
+    <string name="inbox_needs_you">Needs your approval</string>
+    <string name="inbox_working">Working</string>
+    <string name="inbox_done">Just finished</string>
+    <string name="inbox_recent">Recent on Mac</string>
+    <string name="inbox_empty_title">All quiet</string>
+    <string name="inbox_empty_body">Start an agent with + below, or pick a project to see its chats.</string>
+    <string name="inbox_approve_now">Review</string>
+    <string name="project_chats_count">%1$d chats</string>
+    <string name="project_other">General</string>
+    <string name="worktree_toggle">Isolate in Git worktree</string>
+    <string name="worktree_hint">Creates a separate branch &amp; folder so parallel agents never collide.</string>
+    <string name="back_to_inbox">Back to inbox</string>
+    <string name="status_needs_you">Needs you</string>
+    <string name="status_working">Working</string>
+    <string name="status_done_unread">Done</string>
+    <string name="status_idle">Idle</string>
 </resources>

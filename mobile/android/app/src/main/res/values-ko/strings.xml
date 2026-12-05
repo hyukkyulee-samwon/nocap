@@ -244,4 +244,22 @@
     <string name="unavailable_hint_default">Mac의 CLI 상태를 확인한 뒤 다시 시도해 주세요.</string>
     <string name="diff_fold_more">%1$d줄 더 보기</string>
     <string name="diff_fold_less">접기</string>
+    <string name="tab_inbox">인박스</string>
+    <string name="tab_projects">프로젝트</string>
+    <string name="inbox_needs_you">승인 필요</string>
+    <string name="inbox_working">작업 중</string>
+    <string name="inbox_done">방금 완료</string>
+    <string name="inbox_recent">Mac 최근 대화</string>
+    <string name="inbox_empty_title">조용합니다</string>
+    <string name="inbox_empty_body">아래 + 버튼으로 에이전트를 시작하거나 프로젝트 탭에서 대화를 골라 보세요.</string>
+    <string name="inbox_approve_now">승인 확인</string>
+    <string name="project_chats_count">대화 %1$d개</string>
+    <string name="project_other">일반</string>
+    <string name="worktree_toggle">Git Worktree로 격리 실행</string>
+    <string name="worktree_hint">별도 브랜치·폴더를 자동 생성해 병렬 에이전트 충돌을 막습니다.</string>
+    <string name="back_to_inbox">인박스로 돌아가기</string>
+    <string name="status_needs_you">승인 필요</string>
+    <string name="status_working">작업 중</string>
+    <string name="status_done_unread">완료</string>
+    <string name="status_idle">대기</string>
 </resources>
