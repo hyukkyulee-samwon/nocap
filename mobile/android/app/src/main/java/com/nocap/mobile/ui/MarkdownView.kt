@@ -44,14 +44,15 @@ import androidx.compose.ui.unit.sp
 import com.nocap.mobile.R
 import kotlinx.coroutines.delay
 
-private class InlineStyles(val code: SpanStyle, val link: SpanStyle)
+/** [latin] restyles Latin runs of prose only, so a serif skin leaves Hangul and CJK in the system sans. */
+private class InlineStyles(val code: SpanStyle, val link: SpanStyle, val latin: SpanStyle?)
 
 // Only these open from a transcript. Anything else (intent:, file:, javascript:) stays plain text.
 private val openableSchemes = listOf("https://", "http://", "mailto:")
 
 private fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: InlineStyles) {
     for (node in nodes) when (node) {
-        is MdInline.Text -> append(node.text)
+        is MdInline.Text -> appendProse(node.text, styles.latin)
         is MdInline.Code -> withStyle(styles.code) { append(node.text) }
         is MdInline.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendInline(node.children, styles) }
         is MdInline.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendInline(node.children, styles) }
@@ -63,14 +64,59 @@ private fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: 
     }
 }
 
+private fun AnnotatedString.Builder.appendProse(text: String, latin: SpanStyle?) {
+    if (latin == null) {
+        append(text)
+        return
+    }
+    for ((run, isLatin) in ProseRuns.split(text)) {
+        if (isLatin) withStyle(latin) { append(run) } else append(run)
+    }
+}
+
+/** Splits prose into Latin and non-Latin runs so each can take its own typeface. */
+internal object ProseRuns {
+    // Hangul, kana, CJK ideographs and their punctuation and full-width forms.
+    private fun wide(char: Char) = char.code in 0x1100..0x11FF || char.code in 0x2E80..0xD7FF || char.code in 0xF900..0xFAFF ||
+        char.code in 0xFE30..0xFE4F || char.code in 0xFF00..0xFFEF
+
+    /**
+     * Pairs of (text, isLatin) that join back to [text]. Spaces, digits and
+     * punctuation stay with the run they follow, so a Korean sentence is one
+     * run rather than one per word.
+     */
+    fun split(text: String): List<Pair<String, Boolean>> {
+        val runs = ArrayList<Pair<String, Boolean>>()
+        var start = 0
+        var latin: Boolean? = null
+        for ((index, char) in text.withIndex()) {
+            val kind = when {
+                wide(char) -> false
+                char.isLetter() -> true
+                else -> continue
+            }
+            if (latin != null && kind != latin) {
+                runs += text.substring(start, index) to latin
+                start = index
+            }
+            latin = kind
+        }
+        if (start < text.length) runs += text.substring(start) to (latin ?: true)
+        return runs
+    }
+}
+
 @Composable
-private fun inlineStyles(): InlineStyles {
-    val accent = LocalAccent.current.takeIf { it != Color.Unspecified } ?: MaterialTheme.colorScheme.primary
-    val wash = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f)
-    return remember(accent, wash) {
+private fun inlineStyles(skin: ProviderChatSkin?): InlineStyles {
+    val link = skin?.link ?: MaterialTheme.colorScheme.primary
+    val wash = skin?.inlineCode ?: MaterialTheme.colorScheme.onSurface.copy(alpha = .08f)
+    val codeInk = skin?.inlineCodeInk ?: Color.Unspecified
+    val latin = skin?.latinFont
+    return remember(link, wash, codeInk, latin) {
         InlineStyles(
-            code = SpanStyle(fontFamily = FontFamily.Monospace, fontSize = .9.em, background = wash),
-            link = SpanStyle(color = accent, textDecoration = TextDecoration.Underline),
+            code = SpanStyle(color = codeInk, fontFamily = FontFamily.Monospace, fontSize = .9.em, background = wash),
+            link = SpanStyle(color = link, textDecoration = TextDecoration.Underline),
+            latin = latin?.let { SpanStyle(fontFamily = it) },
         )
     }
 }
@@ -79,20 +125,27 @@ private fun inlineStyles(): InlineStyles {
 private fun rememberInline(nodes: List<MdInline>, styles: InlineStyles): AnnotatedString =
     remember(nodes, styles) { buildAnnotatedString { appendInline(nodes, styles) } }
 
-/** Renders agent output. The whole message is one selection so text can be copied across blocks. */
+/**
+ * Renders agent output. The whole message is one selection so text can be copied
+ * across blocks. Inline code, quotes, links and code blocks take their colours
+ * from [skin] when a provider chat is on screen.
+ */
 @Composable
-internal fun MarkdownText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
+internal fun MarkdownText(
+    text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge,
+    skin: ProviderChatSkin? = LocalChatSkin.current,
+) {
     val blocks = remember(text) { Markdown.parse(text) }
-    val styles = inlineStyles()
+    val styles = inlineStyles(skin)
     SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (block in blocks) MarkdownBlock(block, style, styles)
+        Column(verticalArrangement = Arrangement.spacedBy(if (skin == null) 8.dp else 10.dp)) {
+            for (block in blocks) MarkdownBlock(block, style, styles, skin)
         }
     }
 }
 
 @Composable
-private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles) {
+private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles, skin: ProviderChatSkin?) {
     when (block) {
         is MdBlock.Paragraph -> Text(rememberInline(block.content, styles), style = style)
         is MdBlock.Heading -> {
@@ -105,14 +158,14 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
             Text(rememberInline(block.content, styles), Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp),
                 style = style.copy(fontSize = size, lineHeight = size * 1.3f, fontWeight = FontWeight.SemiBold))
         }
-        is MdBlock.Code -> FencedCode(block.language, block.text)
+        is MdBlock.Code -> FencedCode(block.language, block.text, skin)
         is MdBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
         is MdBlock.Quote -> {
-            val bar = MaterialTheme.colorScheme.outline
-            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+            val bar = skin?.quoteBar ?: MaterialTheme.colorScheme.outline
+            CompositionLocalProvider(LocalContentColor provides (skin?.inkMuted ?: MaterialTheme.colorScheme.onSurfaceVariant)) {
                 Column(Modifier.drawBehind { drawRect(bar, size = Size(3.dp.toPx(), size.height)) }.padding(start = 13.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (inner in block.blocks) MarkdownBlock(inner, style, styles)
+                    for (inner in block.blocks) MarkdownBlock(inner, style, styles, skin)
                 }
             }
         }
@@ -210,7 +263,7 @@ internal fun CodeBlock(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
+internal fun CopyButton(text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
     // LocalClipboard needs a suspend call per copy; the manager is still the simplest fit for one tap.
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
@@ -224,7 +277,7 @@ internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
         clipboard.setText(AnnotatedString(text))
         copied = true
     }, modifier = modifier.heightIn(min = 36.dp), contentPadding = PaddingValues(horizontal = 10.dp),
-        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+        colors = ButtonDefaults.textButtonColors(contentColor = color)) {
         Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(14.dp))
         Spacer(Modifier.width(5.dp))
         Text(stringResource(if (copied) R.string.copied else R.string.copy), style = MaterialTheme.typography.labelMedium)
@@ -233,19 +286,20 @@ internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
 
 /** A fenced block: language badge, one-tap copy, then the code. */
 @Composable
-internal fun FencedCode(language: String, code: String) {
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerLow, contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+internal fun FencedCode(language: String, code: String, skin: ProviderChatSkin? = LocalChatSkin.current) {
+    val muted = skin?.codeMuted ?: MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(Modifier.fillMaxWidth(), shape = if (skin == null) MaterialTheme.shapes.small else MaterialTheme.shapes.medium,
+        color = skin?.code ?: MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = skin?.codeInk ?: MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, skin?.codeBorder ?: MaterialTheme.colorScheme.outlineVariant)) {
         Column {
             // The header is chrome, not content, so a drag-selection skips it.
             DisableSelection {
-                Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(start = 12.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().background(skin?.codeHeader ?: MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 12.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(language.ifEmpty { stringResource(R.string.code) }, Modifier.weight(1f), maxLines = 1,
-                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    CopyButton(code)
+                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium, color = muted)
+                    CopyButton(code, color = muted)
                 }
             }
             CodeBlock(code, Modifier.padding(horizontal = 12.dp, vertical = 10.dp))

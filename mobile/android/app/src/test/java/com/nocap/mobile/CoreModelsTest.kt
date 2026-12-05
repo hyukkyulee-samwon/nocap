@@ -1,5 +1,10 @@
 package com.nocap.mobile
 
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.DeviceNames
@@ -10,9 +15,15 @@ import com.nocap.mobile.ui.Markdown
 import com.nocap.mobile.ui.MdAlign
 import com.nocap.mobile.ui.MdBlock
 import com.nocap.mobile.ui.MdInline
+import com.nocap.mobile.ui.ProseRuns
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
+import com.nocap.mobile.ui.StepStyle
+import com.nocap.mobile.ui.ToolCallRules
+import com.nocap.mobile.ui.contrastRatio
 import com.nocap.mobile.ui.plainText
+import com.nocap.mobile.ui.providerChatSkin
+import com.nocap.mobile.ui.relativeLuminance
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -459,5 +470,117 @@ class CoreModelsTest {
         assertEquals("Android Emulator", DeviceNames.friendly("sdk_gphone64_arm64", "Google", "sdk_gphone64_arm64"))
         assertEquals("Android", DeviceNames.friendly(null, null, " "))
         assertEquals(40, DeviceNames.friendly("x".repeat(90), null, null).length)
+    }
+
+    @Test fun providerChatSkinsAreDistinctAndHighContrastInLightAndDark() {
+        val skins = Provider.entries.flatMap { provider -> listOf(false, true).map { providerChatSkin(provider, it) } }
+        // Six palettes, six canvases: no two chats can be mistaken for each other on either theme.
+        assertEquals(6, skins.map { it.canvas }.distinct().size)
+        assertEquals(6, skins.map { it.userBubble }.distinct().size)
+        assertEquals(6, skins.map { it.composerBorder }.distinct().size)
+        for (skin in skins) {
+            val name = "${skin.provider} dark=${skin.dark}"
+            assertEquals(name, skin.dark, relativeLuminance(skin.canvas) < .18)
+            assertEquals(name, skin.canvas, skin.topBar)
+            // Body text clears WCAG AAA on every surface it sits on.
+            for (surface in listOf(skin.canvas, skin.card, skin.composer, skin.sheet)) {
+                assertTrue(name, contrastRatio(skin.ink, surface) >= 7.0)
+            }
+            assertTrue(name, contrastRatio(skin.userInk, skin.userBubble) >= 7.0)
+            assertTrue(name, contrastRatio(skin.codeInk, skin.code) >= 7.0)
+            // Secondary text, links and tinted labels clear AA.
+            for (tone in listOf(skin.inkMuted, skin.accentInk, skin.link)) {
+                assertTrue(name, contrastRatio(tone, skin.canvas) >= 4.5)
+            }
+            assertTrue(name, contrastRatio(skin.codeMuted, skin.code) >= 4.5)
+            // The arrow on the send button is a graphic, which needs 3:1. Buttons with a label need AA.
+            assertTrue(name, contrastRatio(skin.onSend, skin.send) >= 3.0)
+            assertTrue(name, contrastRatio(skin.onAction, skin.action) >= 4.5)
+        }
+
+        // The signature colours and shapes of each app.
+        val codex = providerChatSkin(Provider.Codex, false)
+        val codexDark = providerChatSkin(Provider.Codex, true)
+        assertEquals(Color.White, codex.canvas)
+        assertEquals(Color(0xFF212121), codexDark.canvas)
+        assertEquals(Color(0xFFF4F4F4), codex.userBubble)
+        assertEquals(Color(0xFF2F2F2F), codexDark.userBubble)
+        assertNull(codex.userBubbleBorder)
+        assertTrue(codex.userAlignEnd)
+        assertEquals(300.dp, codex.userMaxWidth)
+        assertEquals(RoundedCornerShape(22.dp), codex.userShape)
+        assertEquals(RoundedCornerShape(26.dp), codex.composerShape)
+        assertEquals(Color(0xFF0D0D0D) to Color.White, codex.send to codex.onSend)
+        assertEquals(Color.White to Color(0xFF0D0D0D), codexDark.send to codexDark.onSend)
+        assertEquals(CircleShape, codex.sendShape)
+        assertEquals(Color(0xFF171717), codex.code)
+        assertEquals(StepStyle.Inline, codex.stepStyle)
+
+        val claude = providerChatSkin(Provider.Claude, false)
+        val claudeDark = providerChatSkin(Provider.Claude, true)
+        assertEquals(Color(0xFFFAF9F5), claude.canvas)
+        assertEquals(Color(0xFF262624), claudeDark.canvas)
+        assertEquals(Color(0xFFE8E4D9), claude.divider)
+        assertEquals(Color(0xFFF0EEE6), claude.userBubble)
+        assertEquals(Color(0xFF1E1E1C), claudeDark.userBubble)
+        assertFalse(claude.userAlignEnd)
+        assertTrue(claude.userPrompt)
+        assertEquals(Color(0xFFD97757), claude.send)
+        assertEquals(Color(0xFFD97757), claudeDark.accent)
+        assertEquals(RoundedCornerShape(12.dp), claude.sendShape)
+        assertEquals(RoundedCornerShape(20.dp), claude.composerShape)
+        assertEquals(FontFamily.Serif, claude.titleFont)
+        assertEquals(FontFamily.Serif, claude.latinFont)
+        assertEquals(StepStyle.Tree, claude.stepStyle)
+
+        val antigravity = providerChatSkin(Provider.Antigravity, false)
+        val antigravityDark = providerChatSkin(Provider.Antigravity, true)
+        assertEquals(Color(0xFFF8FAFD), antigravity.canvas)
+        assertEquals(Color(0xFF13161C), antigravityDark.canvas)
+        assertEquals(Color(0xFFE8F0FE), antigravity.userBubble)
+        assertEquals(Color(0xFF17305A), antigravity.userInk)
+        assertEquals(Color(0xFF1E2B45), antigravityDark.userBubble)
+        assertTrue(antigravity.userAlignEnd)
+        assertEquals(RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomEnd = 20.dp, bottomStart = 20.dp), antigravity.userShape)
+        assertEquals(Color(0xFF1A73E8), antigravity.send)
+        assertEquals(Color(0xFF4C8DF6), antigravityDark.send)
+        assertEquals(CircleShape, antigravity.sendShape)
+        assertEquals(RoundedCornerShape(22.dp), antigravity.composerShape)
+        assertEquals(StepStyle.Card, antigravity.stepStyle)
+        assertNull(antigravity.latinFont)
+    }
+
+    @Test fun contrastRatioMatchesWcagReferenceValues() {
+        assertEquals(21.0, contrastRatio(Color.Black, Color.White), 1e-6)
+        assertEquals(1.0, contrastRatio(Color(0xFFD97757), Color(0xFFD97757)), 1e-9)
+        assertEquals(contrastRatio(Color.White, Color(0xFF777777)), contrastRatio(Color(0xFF777777), Color.White), 1e-9)
+        // #777777 on white is the textbook near-miss of AA.
+        assertEquals(4.48, contrastRatio(Color(0xFF777777), Color.White), .01)
+    }
+
+    @Test fun serifSkinRestylesLatinRunsAndLeavesHangulAlone() {
+        assertEquals(listOf("Claude" to true, "는 좋아요. " to false, "OK?" to true), ProseRuns.split("Claude는 좋아요. OK?"))
+        assertEquals(listOf("안녕 " to false, "world" to true), ProseRuns.split("안녕 world"))
+        // Text with no letters takes the Latin face, and nothing is lost in the split.
+        assertEquals(listOf("12:30" to true), ProseRuns.split("12:30"))
+        assertTrue(ProseRuns.split("").isEmpty())
+        val mixed = "한글 English 日本語 かな 123 – end"
+        assertEquals(mixed, ProseRuns.split(mixed).joinToString("") { it.first })
+    }
+
+    @Test fun toolCallsCollapseToOneReadableArgumentAndResultLine() {
+        fun json(text: String) = kotlinx.serialization.json.Json.parseToJsonElement(text)
+        assertEquals("src/Main.kt", ToolCallRules.argument(null, json("""{"name":"Read","input":{"file_path":"/Users/me/app/src/Main.kt"}}""")))
+        // A command wins over metadata, and only its first line is shown.
+        assertEquals("cargo test", ToolCallRules.argument("\ncargo test\n--release", json("""{"input":{"description":"Run tests"}}""")))
+        assertEquals("TODO", ToolCallRules.argument(null, json("""{"input":{"path":"src","pattern":"TODO"}}""")))
+        assertEquals("nocap status", ToolCallRules.argument(null, json("""{"arguments":{"query":"nocap status"}}""")))
+        assertNull(ToolCallRules.argument(null, json("""{"input":{"limit":5,"file_path":"  "}}""")))
+        assertNull(ToolCallRules.argument(null, json("[1]")))
+        assertNull(ToolCallRules.argument(null, null))
+        assertEquals("Main.kt", ToolCallRules.shortPath("Main.kt"))
+        assertEquals("ui/Theme.kt", ToolCallRules.shortPath("/a/b/ui/Theme.kt"))
+        assertEquals("first" to 2, ToolCallRules.firstLine("\n  first  \n\nsecond\nthird\n"))
+        assertNull(ToolCallRules.firstLine(" \n "))
     }
 }
