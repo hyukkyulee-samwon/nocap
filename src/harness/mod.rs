@@ -2,6 +2,7 @@
 mod antigravity;
 mod claude;
 mod codex;
+pub mod commands;
 pub mod worktree;
 pub mod ws;
 
@@ -1037,6 +1038,10 @@ impl HarnessManager {
         self.remote_scope.is_some()
     }
 
+    pub fn live_commands(&self, provider: Provider) -> Vec<String> {
+        if provider == Provider::Claude { self.inner.claude.live_commands() } else { Vec::new() }
+    }
+
     fn require_write(&self) -> Result<()> {
         match self.remote_scope {
             Some(RemoteScope { write: false, .. }) => Err("permission_denied".into()),
@@ -1118,8 +1123,12 @@ impl HarnessManager {
     /// Whether this handle may resume a native session. One that is open here as a
     /// thread the desktop did not share stays out of reach.
     pub fn may_resume(&self, provider: Provider, native: &str) -> bool {
+        let threads = self.threads();
+        if let Some(thread) = threads.get(native) {
+            return thread.state.snapshot.thread.provider == provider && self.visible(thread);
+        }
         let native = if provider == Provider::Codex { codex_thread_id(native) } else { native };
-        !self.threads().values().any(|t| {
+        !threads.values().any(|t| {
             t.state.snapshot.thread.provider == provider
                 && t.state.snapshot.thread.native_resume_id.as_deref() == Some(native)
                 && !self.visible(t)
@@ -1161,8 +1170,8 @@ impl HarnessManager {
         let _guard = self.inner.codex.lifecycle.read().await;
         let (cx, cl, agy) = tokio::join!(
             self.inner.codex.probe(self),
-            self.inner.claude.probe(),
-            self.inner.antigravity.probe()
+            self.inner.claude.probe(self.inner.workspace_home.clone()),
+            self.inner.antigravity.probe(self.inner.workspace_home.clone())
         );
         let caps = vec![cx, cl, agy];
         *lock(&self.inner.capability_cache) = Some((Instant::now(), caps.clone()));
@@ -1591,7 +1600,7 @@ impl HarnessManager {
             }
         }
         if let Some(from) = &continue_from
-            && !self.may_resume(from.provider, codex_thread_id(&from.session_id))
+            && !self.may_resume(from.provider, &from.session_id)
         {
             return Err("thread_not_found".into());
         }
@@ -1658,6 +1667,32 @@ impl HarnessManager {
         let read = tokio::task::spawn_blocking(move || host::session(provider, &id));
         timeout(ARCHIVE_TIMEOUT, read).await.ok()?.ok()?
     }
+    async fn continuation_source(&self, from: &ContinueFrom) -> Result<host::PriorSession> {
+        if let Some(runtime) = self.threads().get(&from.session_id) {
+            let snapshot = &runtime.state.snapshot;
+            if !self.visible(runtime) || snapshot.thread.provider != from.provider {
+                return Err("thread_not_found".into());
+            }
+            let mut messages: Vec<_> = snapshot.items.iter().rev()
+                .filter(|i| i.kind == ChatItemKind::Message
+                    && matches!(i.role, ChatRole::User | ChatRole::Assistant)
+                    && !i.text.trim().is_empty())
+                .take(PREAMBLE_TURNS)
+                .map(|i| (i.role == ChatRole::User, clip(&i.text, PREAMBLE_TURN_CHARS)))
+                .collect();
+            messages.reverse();
+            return Ok(host::PriorSession {
+                title: snapshot.thread.title.clone(),
+                cwd: snapshot.thread.cwd.clone(),
+                messages,
+            });
+        }
+        let prior = Self::archived(from.provider, &from.session_id).await;
+        if !self.may_resume(from.provider, &from.session_id) {
+            return Err("thread_not_found".into());
+        }
+        prior.ok_or_else(|| "session_unavailable".into())
+    }
     /// Show what was said before this thread existed. `--resume` replays nothing.
     fn seed_history(&self, id: &str, prior: &host::PriorSession) {
         let said = prior.messages.iter().filter(|(_, text)| !text.trim().is_empty());
@@ -1688,9 +1723,7 @@ impl HarnessManager {
         let mut prior = None;
         let mut preamble = None;
         if let Some(from) = &continue_from {
-            let earlier = Self::archived(from.provider, &from.session_id)
-                .await
-                .ok_or("session_unavailable")?;
+            let earlier = self.continuation_source(from).await?;
             preamble = Some(continuation_preamble(from.provider, &earlier));
             prompt.get_or_insert_with(|| CONTINUE_PROMPT.into());
             prior = Some(earlier);

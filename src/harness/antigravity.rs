@@ -133,7 +133,8 @@ impl AntigravityManager {
             )),
         }
     }
-    pub(super) async fn probe(&self) -> ProviderCapabilities {
+    pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
+        let names = commands::command_names(Provider::Antigravity, home, Vec::new()).await;
         if let Some(bin) = cli_binary(&self.bin) {
             let mut cmd = cli_command(&bin);
             cmd.arg("models")
@@ -149,6 +150,7 @@ impl AntigravityManager {
                 }
             }
             let mut cap = capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
+            cap.slash_commands = names;
             cap.models = self.models.read().unwrap().clone();
             cap.permission_modes = MODES.map(String::from).into();
             cap.supports_live_settings = true;
@@ -158,6 +160,7 @@ impl AntigravityManager {
             capability(Provider::Antigravity, HarnessSurface::NativeFocusOnly),
             "cli_missing".into(),
         );
+        c.slash_commands = names;
         c.install_hint =
             Some("Install Antigravity CLI (`agy`) or use Focus Antigravity App.".into());
         c
@@ -236,14 +239,141 @@ fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value) {
     let Some(turn) = t.active_turn_id.as_deref() else {
         return;
     };
-    for payload in payloads(turn, v) {
+    let events = {
+        let threads = m.threads();
+        let Some(thread) = threads.get(id) else {
+            return;
+        };
+        payloads(turn, v, &thread.state.snapshot.items)
+    };
+    for payload in events {
         m.publish_event(id, Some(turn), payload);
     }
 }
 
+fn param<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| params[*key].as_str())
+}
+
+/// A zero-context hunk. For snippets without a line number, anchor at line one.
+fn edit_hunk(diff: &mut String, old: &str, new: &str, line: usize, new_line: usize) {
+    use std::fmt::Write;
+    let old_count = old.lines().count();
+    let new_count = new.lines().count();
+    let old_start = if old_count == 0 { line - 1 } else { line };
+    let new_start = if new_count == 0 {
+        new_line - 1
+    } else {
+        new_line
+    };
+    writeln!(
+        diff,
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+    )
+    .unwrap();
+    for (prefix, text) in [('-', old), ('+', new)] {
+        for row in text.split_inclusive('\n') {
+            diff.push(prefix);
+            diff.push_str(row);
+            if !row.ends_with('\n') {
+                diff.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+}
+
+fn file_diff(path: &str, params: &Value) -> Option<String> {
+    let path = path.trim_start_matches('/');
+    let mut diff = format!("--- a/{path}\n+++ b/{path}\n");
+    if let Some(content) = param(params, &["Content", "CodeContent"]) {
+        diff = format!("--- /dev/null\n+++ b/{path}\n");
+        edit_hunk(&mut diff, "", content, 1, 1);
+    } else {
+        let chunks = params["ReplacementChunks"]
+            .as_array()
+            .map_or(std::slice::from_ref(params), Vec::as_slice);
+        let mut edits: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                Some((
+                    chunk["StartLine"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok()),
+                    param(chunk, &["Target", "TargetContent"])?,
+                    param(chunk, &["Replacement", "ReplacementContent"])?,
+                ))
+            })
+            .collect::<Option<_>>()?;
+        if edits.is_empty() {
+            return None;
+        }
+        edits.sort_by_key(|(line, _, _)| *line);
+        let (mut old_end, mut new_end) = (1usize, 1usize);
+        for (line, old, new) in edits {
+            let line = line.unwrap_or(old_end).max(old_end);
+            let new_line = new_end.saturating_add(line - old_end);
+            edit_hunk(&mut diff, old, new, line, new_line);
+            old_end = line.saturating_add(old.lines().count());
+            new_end = new_line.saturating_add(new.lines().count());
+        }
+    }
+    Some(diff)
+}
+
+fn tool_details(i: &mut ChatItem, info: &Value) {
+    let params = &info["parameters"];
+    let output = info["output"].as_str().unwrap_or_default();
+    i.text = output[..output.floor_char_boundary(64 * 1024)].to_owned();
+    let path = param(
+        params,
+        &[
+            "Path",
+            "TargetFile",
+            "path",
+            "AbsolutePath",
+            "DirectoryPath",
+        ],
+    );
+    match i.tool_name.as_deref() {
+        Some("run_command") => {
+            i.kind = ChatItemKind::Command;
+            i.command = param(params, &["CommandLine", "command"]).map(str::to_owned);
+            i.title = string(params, "toolSummary");
+            i.cwd = string(params, "Cwd");
+        }
+        Some(
+            "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_file"
+            | "write_to_file",
+        ) => {
+            i.kind = ChatItemKind::FileChange;
+            i.title = path.map(str::to_owned);
+            i.diff = path.and_then(|path| file_diff(path, params));
+        }
+        _ => {
+            i.title = path
+                .map(
+                    |path| match (params["StartLine"].as_u64(), params["EndLine"].as_u64()) {
+                        (Some(start), Some(end)) => format!("{path}#L{start}-{end}"),
+                        (Some(start), None) => format!("{path}#L{start}"),
+                        _ => path.into(),
+                    },
+                )
+                .or_else(|| {
+                    param(
+                        params,
+                        &["query", "Query", "Pattern", "Url", "URL", "toolSummary"],
+                    )
+                    .map(str::to_owned)
+                });
+        }
+    }
+}
+
 /// What one stream-json frame adds to the turn it arrived in, in publication order.
-fn payloads(turn: &str, v: &Value) -> Vec<Payload> {
-    let answer = format!("{turn}:answer");
+fn payloads(turn: &str, v: &Value, items: &[ChatItem]) -> Vec<Payload> {
     let mut out = vec![];
     match v["event"].as_str() {
         Some("step_update") => {
@@ -269,7 +399,7 @@ fn payloads(turn: &str, v: &Value) -> Vec<Payload> {
                     }
                 } else {
                     Payload::TextDelta {
-                        item_id: answer,
+                        item_id: format!("{turn}:{}:message", step["step_index"]),
                         delta,
                     }
                 });
@@ -287,16 +417,38 @@ fn payloads(turn: &str, v: &Value) -> Vec<Payload> {
                     );
                     i.tool_name = string(&step[key], "name").or_else(|| string(step, "tool_name"));
                     i.status = string(step, "state");
+                    if key == "tool_info" {
+                        tool_details(&mut i, &step[key]);
+                    }
                     out.push(Payload::ItemUpserted { item: i });
                 }
+            }
+            if step["usage"].is_object() {
+                out.push(Payload::TokenUsageUpdated {
+                    usage: usage(&step["usage"]),
+                });
             }
         }
         Some("result") => {
             let result = &v["result"];
-            if let Some(text) = string(result, "response") {
-                let mut i = item(answer, Some(turn), ChatItemKind::Message, result.clone());
-                i.text = text;
-                i.status = string(result, "status");
+            if let Some(text) = result["response"].as_str().filter(|s| !s.trim().is_empty()) {
+                let streamed = items.iter().rev().find(|i| {
+                    i.turn_id.as_deref() == Some(turn)
+                        && i.kind == ChatItemKind::Message
+                        && i.role == ChatRole::Assistant
+                        && i.text.trim().ends_with(text.trim())
+                });
+                let mut i = streamed.cloned().unwrap_or_else(|| {
+                    let mut i = item(
+                        format!("{turn}:final:message"),
+                        Some(turn),
+                        ChatItemKind::Message,
+                        result.clone(),
+                    );
+                    i.text = text.to_owned();
+                    i
+                });
+                i.status = Some("completed".into());
                 out.push(Payload::ItemUpserted { item: i });
             }
             if result["usage"].is_object() {
@@ -394,20 +546,21 @@ mod tests {
         });
         let mut state =
             OrderedThreadState::from_snapshot(serde_json::from_value(snapshot).unwrap());
-        let payloads = frames.iter().flat_map(|frame| payloads("turn", frame));
-        for (seq, payload) in payloads.enumerate() {
-            let outcome = state.apply_event(HarnessEvent {
-                v: PROTOCOL_VERSION,
-                epoch: "e".into(),
-                seq: seq as u64 + 1,
-                thread_id: "t".into(),
-                provider: Provider::Antigravity,
-                turn_id: Some("turn".into()),
-                item_id: None,
-                timestamp: now(),
-                payload,
-            });
-            assert_eq!(outcome, ApplyOutcome::Applied(1));
+        for frame in frames {
+            for payload in payloads("turn", frame, &state.snapshot.items) {
+                let outcome = state.apply_event(HarnessEvent {
+                    v: PROTOCOL_VERSION,
+                    epoch: "e".into(),
+                    seq: state.snapshot.seq + 1,
+                    thread_id: "t".into(),
+                    provider: Provider::Antigravity,
+                    turn_id: Some("turn".into()),
+                    item_id: None,
+                    timestamp: now(),
+                    payload,
+                });
+                assert_eq!(outcome, ApplyOutcome::Applied(1));
+            }
         }
         state.snapshot
     }
@@ -415,7 +568,7 @@ mod tests {
     #[test]
     fn init_frame_publishes_no_item_and_a_turn_has_no_artifact() {
         let frames = turn_frames();
-        assert!(payloads("turn", &frames[0]).is_empty());
+        assert!(payloads("turn", &frames[0], &[]).is_empty());
         let items = replay(&frames).items;
         assert!(items.iter().all(|i| i.kind != ChatItemKind::Artifact));
         assert!(items.iter().all(|i| !i.id.starts_with("session:")));
@@ -443,13 +596,111 @@ mod tests {
                     "Weighing options"
                 ),
                 ("turn:2:thinking", ChatItemKind::Reasoning, "Plan first"),
-                ("turn:answer", ChatItemKind::Message, "Done"),
+                ("turn:3:message", ChatItemKind::Message, "Done"),
                 ("turn:4:tool_info", ChatItemKind::ToolCall, ""),
             ]
         );
         // An empty delta opens no card of its own.
         let empty = json!({"event": "step_update", "step_update": {"step_index": 9, "thinking_delta": "", "text_delta": ""}});
-        assert!(payloads("turn", &empty).is_empty());
+        assert!(payloads("turn", &empty, &[]).is_empty());
+    }
+
+    #[test]
+    fn rich_tools_and_final_response_keep_their_stream_order() {
+        let step = |value| json!({"event":"step_update", "step_update":value});
+        let tool = |index, state, name, params, output: Option<&str>| {
+            step(json!({
+                "step_index":index, "state":state, "step_type":"tool", "tool_name":name,
+                "duration_seconds":0.56, "tool_info":{"name":name,"parameters":params,"output":output}
+            }))
+        };
+        let command = json!({"CommandLine":"echo hi","Cwd":"/project","toolSummary":"Say hello"});
+        let mut frames = vec![
+            step(json!({"step_index":0,"step_type":"agent_response","text_delta":"Looking now"})),
+            tool(1, "ACTIVE", "run_command", command.clone(), None),
+            tool(1, "DONE", "run_command", command, Some("hi\n")),
+            tool(
+                2,
+                "DONE",
+                "read_file",
+                json!({"Path":"foo.rs","StartLine":1,"EndLine":80}),
+                Some("contents"),
+            ),
+            tool(
+                3,
+                "DONE",
+                "edit_file",
+                json!({"Path":"foo.rs","Target":"old\n","Replacement":"new\nmore\n"}),
+                Some("edited"),
+            ),
+            step(
+                json!({"step_index":4,"step_type":"agent_response","text_delta":"Summary: ","usage":{"input_tokens":42}}),
+            ),
+            step(json!({"step_index":4,"step_type":"agent_response","text_delta":"DONE_OK"})),
+        ];
+        assert_eq!(replay(&frames).token_usage.unwrap().input_tokens, 42);
+        frames.push(json!({"event":"result","result":{"status":"SUCCESS","response":"DONE_OK\n"}}));
+        let items = replay(&frames).items;
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [
+                "turn:0:message",
+                "turn:1:tool_info",
+                "turn:2:tool_info",
+                "turn:3:tool_info",
+                "turn:4:message"
+            ]
+        );
+        assert_eq!(items[0].text, "Looking now");
+        let cmd = &items[1];
+        assert_eq!(cmd.kind, ChatItemKind::Command);
+        assert_eq!(cmd.command.as_deref(), Some("echo hi"));
+        assert_eq!(cmd.cwd.as_deref(), Some("/project"));
+        assert_eq!(cmd.title.as_deref(), Some("Say hello"));
+        assert_eq!(cmd.text, "hi\n");
+        assert_eq!(cmd.metadata, frames[2]["step_update"]);
+        assert_eq!(items[2].kind, ChatItemKind::ToolCall);
+        assert_eq!(items[2].title.as_deref(), Some("foo.rs#L1-80"));
+        assert_eq!(items[2].text, "contents");
+        assert_eq!(items[3].kind, ChatItemKind::FileChange);
+        assert_eq!(items[3].title.as_deref(), Some("foo.rs"));
+        assert_eq!(
+            items[3].diff.as_deref(),
+            Some("--- a/foo.rs\n+++ b/foo.rs\n@@ -1,1 +1,2 @@\n-old\n+new\n+more\n")
+        );
+        assert_eq!(items[3].text, "edited");
+        assert_eq!(items[4].text, "Summary: DONE_OK");
+        assert_eq!(items[4].status.as_deref(), Some("completed"));
+
+        *frames.last_mut().unwrap() =
+            json!({"event":"result","result":{"status":"SUCCESS","response":"Revised answer\n"}});
+        let items = replay(&frames).items;
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0].text, "Looking now");
+        assert_eq!(items[4].text, "Summary: DONE_OK");
+        assert_eq!(items[5].id, "turn:final:message");
+        assert_eq!(items[5].text, "Revised answer\n");
+    }
+
+    #[test]
+    fn file_writes_multi_edits_and_large_tool_output() {
+        let diff = file_diff("/foo", &json!({"CodeContent":"hello\n"})).unwrap();
+        assert_eq!(diff, "--- /dev/null\n+++ b/foo\n@@ -0,0 +1,1 @@\n+hello\n");
+        let diff = file_diff(
+            "foo",
+            &json!({"ReplacementChunks":[
+                {"StartLine":8,"TargetContent":"after\n","ReplacementContent":""},
+                {"StartLine":3,"TargetContent":"old\n","ReplacementContent":"one\ntwo\n"}
+            ]}),
+        )
+        .unwrap();
+        assert!(diff.ends_with("@@ -3,1 +3,2 @@\n-old\n+one\n+two\n@@ -8,1 +8,0 @@\n-after\n"));
+        let output = format!("{}한글", "a".repeat(65535));
+        let items = replay(&[json!({"event":"step_update","step_update":{"step_index":5,
+            "tool_info":{"name":"grep_search","parameters":{"Pattern":"needle"},"output":output}}})]).items;
+        assert_eq!(items[0].title.as_deref(), Some("needle"));
+        assert_eq!(items[0].text, "a".repeat(65535));
+        assert_eq!(items[0].metadata["tool_info"]["output"], output);
     }
 
     #[test]

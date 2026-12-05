@@ -20,8 +20,9 @@ impl ClaudeManager {
             models: Mutex::default(),
         }
     }
-    pub(super) async fn probe(&self) -> ProviderCapabilities {
+    pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
+        cap.slash_commands = commands::command_names(Provider::Claude, home, self.live_commands()).await;
         let result = timeout(
             Duration::from_secs(5),
             cli_command(&self.bin)
@@ -60,8 +61,10 @@ impl ClaudeManager {
         if manual_supported(cap.cli_version.as_deref()) {
             cap.permission_modes.insert(1, "manual".into());
         }
-        cap.slash_commands = lock(&self.commands).clone();
         cap
+    }
+    pub(super) fn live_commands(&self) -> Vec<String> {
+        lock(&self.commands).clone()
     }
     /// Keep what an `initialize` reply says about the CLI: its models and its commands.
     fn learn(&self, m: &HarnessManager, response: &Value) {
@@ -382,8 +385,12 @@ impl Stream {
                         }
                     });
                 }
-                if let Ok(commands) = serde_json::from_value(v["slash_commands"].clone()) {
-                    *lock(&m.inner.claude.commands) = commands;
+                if let Ok(commands) = serde_json::from_value::<Vec<String>>(v["slash_commands"].clone()) {
+                    let mut known = lock(&m.inner.claude.commands);
+                    if *known != commands {
+                        *known = commands;
+                        *lock(&m.inner.capability_cache) = None;
+                    }
                 }
             }
             Some("stream_event") => self.partial(m, id, turn, v),
@@ -806,7 +813,7 @@ mod tests {
                 self.0.join("codex"),
                 self.0.join("claude"),
                 self.0.join("agy"),
-            )
+            ).with_workspace_home(self.0.clone())
         }
         async fn create(&self, m: &HarnessManager, prompt: Option<&str>) -> Result<String> {
             let cwd = Some(self.0.display().to_string());
@@ -1092,7 +1099,7 @@ mod tests {
             })),
             "read -r _\n".into(),
             emit(json!({"type":"system","subtype":"init","session_id":"native-1",
-                "model":"claude-opus-5-5","slash_commands":["help","clear"]})),
+                "model":"claude-opus-5-5","slash_commands":["help","fixture-init"]})),
             stream(json!({"type":"message_start","message":{"id":"m1"}})),
             stream(json!({"type":"content_block_start","index":0,
                 "content_block":{"type":"text","text":""}})),
@@ -1185,7 +1192,7 @@ mod tests {
             .map(|m| (m.id.as_str(), m.display_name.as_str(), m.is_default))
             .collect();
         assert_eq!(models, [("opus", "Opus 5.5", true), ("haiku", "Haiku 5.5", false)]);
-        assert_eq!(cap.slash_commands, ["help", "clear"]);
+        assert!(["btw", "help", "fixture-init"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
         assert_eq!(cap.permission_modes[..2], ["default", "manual"]);
         m.shutdown().await;
     }
@@ -1193,7 +1200,7 @@ mod tests {
     #[tokio::test]
     async fn initialize_fills_commands_and_keeps_an_explicit_mode() {
         let body = [
-            initialized(json!({"current_permission_mode":"auto","commands":[{"name":"help"},"clear"]})),
+            initialized(json!({"current_permission_mode":"auto","commands":[{"name":"help"},"fixture-command"]})),
             "cat > /dev/null\n".into(),
         ]
         .concat();
@@ -1210,7 +1217,7 @@ mod tests {
             .unwrap();
         assert_eq!(thread.settings, settings);
         let cap = &m.probe_capabilities().await[1];
-        assert_eq!(cap.slash_commands, ["help", "clear"]);
+        assert!(["btw", "help", "fixture-command"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
         assert_eq!(cap.models, fallback_models());
         assert!(!cap.permission_modes.iter().any(|mode| mode == "manual"));
         m.shutdown().await;

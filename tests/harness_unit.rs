@@ -379,7 +379,14 @@ async fn finder_path_and_home_workspace() {
         return;
     }
     let m = HarnessManager::new();
-    assert!(m.probe_capabilities().await.iter().all(|c| c.available));
+    let skills = dirs::home_dir().unwrap().join(".codex/skills/fixture");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(skills.join("SKILL.md"), "---\nname: fixture-from-home\n---").unwrap();
+    let caps = m.probe_capabilities().await;
+    assert!(caps.iter().all(|c| c.available));
+    assert!(caps[0].slash_commands.iter().any(|name| name == "fixture-from-home"));
+    let info = harness::commands::discover_commands(Provider::Codex, None, &[]);
+    assert!(info.iter().any(|cmd| cmd.name == "fixture-from-home" && cmd.trigger == "$"));
     let remote = m.with_remote_scope(true, false);
     let home = dirs::home_dir().unwrap();
     std::os::unix::fs::symlink(&home, home.join("home-link")).unwrap();
@@ -752,7 +759,9 @@ async fn claude_native_blocks_and_permissions() {
     let id = &t.thread_id;
     let a = next_approval(&m, id).await;
     let caps = m.probe_capabilities().await;
-    assert_eq!(caps[1].slash_commands, ["help"]);
+    assert!(caps[1].slash_commands.iter().any(|cmd| cmd == "help"));
+    assert!(caps.iter().all(|cap| cap.slash_commands.iter().any(|cmd| cmd == "btw")));
+    assert_eq!(m.live_commands(Provider::Claude), ["help"]);
     assert_eq!(caps[1].models.len(), 4);
     let snap = m.get_snapshot(id).unwrap();
     assert_eq!(snap.thread.model.as_deref(), Some("sonnet"));
@@ -873,8 +882,10 @@ async fn agy_official_pipe_and_missing_cli() {
             .iter()
             .filter(|i| i.role == ChatRole::Assistant && i.kind == ChatItemKind::Message)
             .collect();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].text, "안녕하세요!");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "안녕하세요");
+        assert_eq!(messages[1].text, "안녕하세요!");
+        assert_eq!(messages[1].id, format!("{}:final:message", turn.turn_id));
         assert!(items.iter().any(|i| i.kind == ChatItemKind::Subagent));
         assert!(items.iter().any(|i| i.kind == ChatItemKind::ToolCall));
         assert_eq!(snap.token_usage.unwrap().total_tokens, 12);
@@ -2430,6 +2441,107 @@ async fn continue_from_carries_a_bounded_preamble_into_a_fresh_chat() {
         assert_eq!(err, code);
     }
     assert_eq!(m.list_threads().len(), open);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_continuations_use_visible_message_history_across_providers() {
+    let f = Fixture::new();
+    f.install("agy", &AGY_LOOSE.replace(
+        "    if text == 'hold': continue",
+        "    emit(dict(event='step_update',step_update=dict(step_index=1,thinking_delta='internal reasoning')))\n    if text == 'hold': continue",
+    ));
+    f.install("claude", &claude_fixture());
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let source = create(&m, &f, Provider::Antigravity).await;
+    m.send_turn(&source, "Original question", None, "original")
+        .await
+        .unwrap();
+    until(&m, &source, |s| s.thread.status == ThreadRunStatus::Idle).await;
+    // If a live ID also names an archived session, its visibility and live content win.
+    sessions::archive(
+        Provider::Antigravity,
+        &source,
+        "outdated",
+        &[("user", "archived text")],
+    );
+    let from = || {
+        Some(ContinueFrom {
+            provider: Provider::Antigravity,
+            session_id: source.clone(),
+        })
+    };
+    let device = m.with_remote_scope(true, true);
+    m.set_remote_shared(&source, false).unwrap();
+    assert!(!device.may_resume(Provider::Antigravity, &source));
+    assert!(!device.may_resume(Provider::Antigravity, "agy-authoritative"));
+    assert_eq!(
+        device
+            .create_thread_ext(
+                Provider::Claude,
+                f.cwd(),
+                None,
+                from(),
+                None,
+                None,
+                "denied"
+            )
+            .await
+            .unwrap_err(),
+        "thread_not_found"
+    );
+    assert!(m.may_resume(Provider::Antigravity, &source));
+    let fork = m
+        .create_thread_ext(
+            Provider::Codex,
+            f.cwd(),
+            None,
+            from(),
+            None,
+            Some("Fork question".into()),
+            "fork",
+        )
+        .await
+        .unwrap();
+    next_approval(&m, &fork.thread_id).await;
+    let frames = log(&f, "codex");
+    let turn = frames.iter().find(|v| v["method"] == "turn/start").unwrap();
+    let prompt = turn["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("[User]\nOriginal question\n\n[Assistant]\nok"));
+    assert!(prompt.ends_with("\n\nFork question"));
+    assert!(!prompt.contains("internal reasoning") && !prompt.contains("archived text"));
+
+    m.set_remote_shared(&source, true).unwrap();
+    assert!(device.may_resume(Provider::Antigravity, &source));
+    let child = device
+        .create_thread_ext(
+            Provider::Claude,
+            f.cwd(),
+            None,
+            from(),
+            None,
+            Some("Side question".into()),
+            "btw",
+        )
+        .await
+        .unwrap();
+    next_approval(&m, &child.thread_id).await;
+    let frames = log(&f, "claude");
+    let turn = frames.iter().find(|v| v["type"] == "user").unwrap();
+    let prompt = turn["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(prompt.starts_with("This chat continues an earlier Google Antigravity conversation."));
+    assert!(prompt.contains("[User]\nOriginal question\n\n[Assistant]\nok"));
+    assert!(prompt.ends_with("\n\nSide question"));
+    assert_eq!(
+        m.get_snapshot(&source)
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.role == ChatRole::User)
+            .count(),
+        1
+    );
     m.shutdown().await;
 }
 
