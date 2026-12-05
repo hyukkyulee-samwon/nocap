@@ -32,7 +32,7 @@ internal fun valueLabel(value: String): String {
         "untrusted" -> R.string.value_untrusted
         "never" -> R.string.value_never
         "default" -> R.string.value_default
-        "acceptEdits" -> R.string.value_accept_edits
+        "acceptEdits", "accept-edits" -> R.string.value_accept_edits
         "plan" -> R.string.value_plan
         "auto" -> R.string.value_auto
         "dontAsk" -> R.string.value_dont_ask
@@ -47,7 +47,7 @@ internal fun valueLabel(value: String): String {
 internal fun dangerNote(value: String): String = stringResource(
     when (value) {
         "danger-full-access" -> R.string.danger_full_access
-        "never" -> R.string.danger_never
+        "never", "auto" -> R.string.danger_never
         "bypassPermissions" -> R.string.danger_bypass
         else -> R.string.danger_dont_ask
     }
