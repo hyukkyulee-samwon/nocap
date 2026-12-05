@@ -643,8 +643,11 @@ export interface UserInputQuestion {
   header: string;
   question: string;
   is_secret: boolean;
+  multi_select?: boolean;
   options: UserInputOption[];
 }
+
+export type ApprovalQuestion = UserInputQuestion;
 
 export interface ApprovalRequest {
   approval_id: string;
