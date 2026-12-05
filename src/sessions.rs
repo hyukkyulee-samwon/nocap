@@ -825,6 +825,12 @@ fn project_basename_in(cwd: Option<&str>, home: Option<&Path>) -> Option<String>
             .and_then(|n| n.to_str())
             .map(compose_hangul)
     };
+    // `<repo>/.nocap-worktrees/<name>[/sub/dir]` -> `<repo>`
+    if let Some((repo, _)) = c.split_once("/.nocap-worktrees/")
+        && let Some(name) = basename(repo)
+    {
+        return Some(name);
+    }
     // `<repo>/.claude/worktrees/<name>[/sub/dir]` -> `<repo>`
     if let Some((repo, _)) = c.split_once("/.claude/worktrees/")
         && let Some(name) = basename(repo)

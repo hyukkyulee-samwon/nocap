@@ -263,4 +263,7 @@
     <string name="status_working">Working</string>
     <string name="status_done_unread">Done</string>
     <string name="status_idle">Idle</string>
+    <string name="error_not_a_git_repo">This folder is not a Git repository. Turn off worktree isolation or pick a Git repo.</string>
+    <string name="error_git_repo_has_no_commits">This Git repository has no commits yet, so a worktree cannot be created.</string>
+    <string name="error_worktree_create_failed">Could not create the Git worktree on your Mac. Try again or turn off isolation.</string>
 </resources>

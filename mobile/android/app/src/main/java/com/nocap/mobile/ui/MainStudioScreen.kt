@@ -368,7 +368,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
                 // Sheets opened from a chat belong to it, so they wear its skin too.
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
-                if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null) {
+                if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null &&
+                    (approvals.isNotEmpty() || thread?.pendingApprovalCount == 0uL)) {
                     ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
                         reviewThread = null
                         studio.closeApproval()
@@ -459,8 +460,8 @@ private fun HomeScreen(
             Text("nocap", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp)
             Spacer(Modifier.weight(1f))
             state.cookOrder.minByOrNull { it.rank }?.let { first -> CookChip(first.provider, home.quota) { home.quota = !home.quota } }
-            // A dead address is not fixed by retrying, so the pill leads straight to the scanner.
-            ConnectionChip(state.connection, needsRepair) { if (needsRepair) studio.openPairing() else onConnection() }
+            // Always open ConnectionDialog so Unpair/Reconnect stay reachable; RepairBanner below offers 1-tap QR rescan.
+            ConnectionChip(state.connection, needsRepair, onConnection)
         }
         AnimatedVisibility(home.quota && state.cookOrder.isNotEmpty()) { QuotaStrip(state.cookOrder) }
         // The pairing stays in place: scanning a new QR replaces it, backing out keeps retrying.
@@ -592,7 +593,7 @@ private fun ConnectionChip(connection: ConnectionStatus, needsRepair: Boolean, o
         Row(Modifier.heightIn(min = 30.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Surface(Modifier.size(6.dp), shape = CircleShape, color = tone) {}
-            Text(if (needsRepair) stringResource(R.string.repair_banner_action) else connectionLabel(connection),
+            Text(connectionLabel(connection),
                 style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }

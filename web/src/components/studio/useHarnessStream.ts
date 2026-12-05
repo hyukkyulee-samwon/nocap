@@ -579,7 +579,7 @@ export function useHarnessStream(
   }, []);
 
   // A stale error belongs to the conversation it was raised in.
-  useEffect(() => { setConnectionError(''); }, [threadId]);
+  useEffect(() => { setConnectionError(''); }, [openKey]);
 
   // A turn that ends while its chat is in neither pane leaves the chat unread.
   const lastStatus = useRef(new Map<string, ThreadRunStatus>());

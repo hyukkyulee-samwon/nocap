@@ -218,7 +218,7 @@ export function DiffPanel({ diff, ko, onClose, onCommentLine }: {
   diff: string; ko: boolean; onClose: () => void; onCommentLine?: (p: { file: string; line: string; comment: string }) => void;
 }) {
   return <aside aria-labelledby="turn-diff-panel-title"
-    className="flex h-full min-h-0 w-[min(36rem,46%)] min-w-[20rem] shrink-0 flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
+    className="flex h-full min-h-0 w-[min(36rem,46%)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
     <DiffInspector diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
   </aside>;
 }

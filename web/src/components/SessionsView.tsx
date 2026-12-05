@@ -413,17 +413,18 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   const [splitOpen, setSplitOpen] = useStoredFlag('nocap-sessions-split-open', false);
   const [focusedPane, setFocusedPane] = useState<PaneId>('a');
   const [diffOpen, setDiffOpen] = useStoredFlag('nocap-sessions-diff-open', false);
+  const paneBKey = secondaryKey === primaryKey ? null : secondaryKey;
   const focus: PaneId = splitOpen ? focusedPane : 'a';
-  const focusKey = focus === 'a' ? primaryKey : secondaryKey;
-  const panes = useRef({ primaryKey, secondaryKey, splitOpen, focus });
-  useLayoutEffect(() => { panes.current = { primaryKey, secondaryKey, splitOpen, focus }; });
+  const focusKey = focus === 'a' ? primaryKey : paneBKey;
+  const panes = useRef({ primaryKey, secondaryKey: paneBKey, splitOpen, focus });
+  useLayoutEffect(() => { panes.current = { primaryKey, secondaryKey: paneBKey, splitOpen, focus }; });
 
   const [find, setFind] = useState<FindState>({ open: false, nonce: 0, pane: 'a' });
   const openFind = useCallback((pane: PaneId) => setFind(f => ({ open: true, nonce: f.nonce + 1, pane })), []);
   const closeFind = useCallback(() => setFind(f => f.open ? { ...f, open: false } : f), []);
 
   const liveA = liveIdOf(primaryKey);
-  const liveB = splitOpen ? liveIdOf(secondaryKey) : null;
+  const liveB = splitOpen ? liveIdOf(paneBKey) : null;
   const extraThreads = useMemo(() => liveB ? [liveB] : [], [liveB]);
   // A thread the daemon no longer has (it restarted) gives way to the archive it continued.
   const clearMissingThread = useCallback((id: string) => {
@@ -625,7 +626,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       } else setSecondaryKey(key);
       setSplitOpen(true);
     } else {
-      if (now.splitOpen && now.secondaryKey === key) setSecondaryKey(now.primaryKey);
+      if (now.secondaryKey === key) setSecondaryKey(now.primaryKey);
       setPrimaryKey(key);
     }
     setFocusedPane(pane);
@@ -786,19 +787,19 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
   };
 
   function renderPane(pane: PaneId) {
-    const key = pane === 'a' ? primaryKey : secondaryKey;
+    const key = pane === 'a' ? primaryKey : paneBKey;
     const focused = focus === pane;
     const chrome: PaneChrome = {
       pane, split: splitOpen, focused,
       onFocus: () => { if (splitOpen) setFocusedPane(pane); },
       onToggleSplit: () => {
         // Opening onto an empty pane B points the sidebar at it, so the next pick fills it.
-        setFocusedPane(splitOpen || secondaryKey ? 'a' : 'b');
+        setFocusedPane(splitOpen || paneBKey ? 'a' : 'b');
         setSplitOpen(!splitOpen);
       },
       onClose: pane === 'b' || splitOpen ? () => {
         // Closing pane A leaves pane B's conversation as the only one.
-        if (pane === 'a') setPrimaryKey(secondaryKey);
+        if (pane === 'a') setPrimaryKey(paneBKey);
         setSecondaryKey(null);
         setSplitOpen(false);
         setFocusedPane('a');
@@ -939,10 +940,16 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       </aside>
       {sidebarOpen && <SidebarResizeHandle resize={resize} ko={ko}/>}
 
-      {/* Zone 2 · Workspace: one pane, or two side by side, each a full chat of its own. */}
-      <main className={'grid h-full min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] ' + (splitOpen ? 'grid-cols-2 divide-x divide-[var(--border)]' : 'grid-cols-1')}>
-        {renderPane('a')}
-        {splitOpen && renderPane('b')}
+      {/* Zone 2 · Workspace: one pane, or two side by side (auto-collapses to focused pane below 640px). */}
+      <main className={'@container/ws grid h-full min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] ' + (splitOpen ? 'grid-cols-1 @[640px]/ws:grid-cols-2 @[640px]/ws:divide-x divide-[var(--border)]' : 'grid-cols-1')}>
+        <div className={'min-h-0 min-w-0 ' + (splitOpen && focus !== 'a' ? 'hidden @[640px]/ws:grid' : 'grid')}>
+          {renderPane('a')}
+        </div>
+        {splitOpen && (
+          <div className={'min-h-0 min-w-0 ' + (focus !== 'b' ? 'hidden @[640px]/ws:grid' : 'grid')}>
+            {renderPane('b')}
+          </div>
+        )}
       </main>
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
