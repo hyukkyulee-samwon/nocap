@@ -409,9 +409,10 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             thread_id,
             prompt,
             settings,
+            attachments,
             ..
         } => m
-            .send_turn(&thread_id, &prompt, settings, &command_id)
+            .send_turn_with_attachments(&thread_id, &prompt, settings, &attachments, &command_id)
             .await
             .map(|t| (Some(t.thread_id), Some(t.turn_id))),
         WsClientMsg::SteerTurn {

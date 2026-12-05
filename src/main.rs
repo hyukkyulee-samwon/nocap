@@ -637,6 +637,14 @@ async fn main() {
             post(chat_api::post_harness_interrupt),
         )
         .route(
+            "/harness/threads/{id}/command",
+            post(chat_api::post_harness_thread_command),
+        )
+        .route(
+            "/harness/threads/{id}/side-question",
+            post(chat_api::post_harness_side_question),
+        )
+        .route(
             "/harness/threads/{id}/settings",
             patch(chat_api::patch_harness_settings),
         )

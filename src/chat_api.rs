@@ -12,9 +12,10 @@ use axum::{
     response::IntoResponse,
 };
 use chat_protocol::{
-    ApprovalResolution, ChatItem, ChatItemKind, ChatRole, ContinueFrom, CookOrderProjection,
+    ApprovalResolution, AttachmentRef, ChatItem, ChatItemKind, ChatRole, ContinueFrom, CookOrderProjection,
     GitStatusInfo, GitWorktreeInfo, HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, RecentWorkspace,
-    RemoteRecentSession, RemoteSessionTranscript, RemoteStatus, ThreadSnapshot,
+    RemoteRecentSession, RemoteSessionTranscript, RemoteStatus, SideQuestionRequest, ThreadCommandRequest,
+    ThreadSnapshot,
 };
 use serde::Deserialize;
 use std::{
@@ -962,6 +963,9 @@ pub struct SendTurnReq {
     pub settings: Option<ProviderSettings>,
     #[serde(default)]
     pub command_id: Option<String>,
+    /// Images uploaded through `/harness/attachments`. The harness validates each path.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 pub async fn post_harness_turn(
@@ -975,7 +979,7 @@ pub async fn post_harness_turn(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     match state
         .harness
-        .send_turn(&id, &req.prompt, req.settings, &cmd_id)
+        .send_turn_with_attachments(&id, &req.prompt, req.settings, &req.attachments, &cmd_id)
         .await
     {
         Ok(receipt) => Json(serde_json::json!({
@@ -984,6 +988,46 @@ pub async fn post_harness_turn(
             "turn_id": receipt.turn_id,
         }))
         .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+/// Run a command the provider executes natively, such as Codex `/compact` or `/fork`.
+pub async fn post_harness_thread_command(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ThreadCommandRequest>,
+) -> impl IntoResponse {
+    match state
+        .harness
+        .run_thread_command(&id, &req.command, req.argument.as_deref())
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+/// Ask beside the conversation. The answer is returned here and never joins the thread.
+pub async fn post_harness_side_question(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SideQuestionRequest>,
+) -> impl IntoResponse {
+    match state
+        .harness
+        .ask_side_question(&id, &req.question, &req.history)
+        .await
+    {
+        Ok(answer) => Json(answer).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),
