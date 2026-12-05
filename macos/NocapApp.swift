@@ -12,6 +12,7 @@ struct TRNotificationSessionTarget: Decodable {
     let cwd: String?
     let bundle_id: String?
     let deep_link_url: String?
+    let claude_profile_dir: String?
 }
 
 struct TRPendingNotification: Decodable {
@@ -1641,6 +1642,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                     if let dl = target.deep_link_url, !dl.isEmpty {
                         userInfo["deep_link_url"] = dl
                     }
+                    if let profileDir = target.claude_profile_dir, !profileDir.isEmpty {
+                        userInfo["claude_profile_dir"] = profileDir
+                    }
                     content.categoryIdentifier = "NOCAP_SESSION"
                 } else if effectiveAction == "open_update" {
                     content.categoryIdentifier = "NOCAP_UPDATE"
@@ -1744,6 +1748,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
     }
 
+    /// Focuses exactly one process. Used when several `Claude.app` instances (default + isolated
+    /// per-account profiles) share a bundle id, where `focusTargetBundleApp` would raise all of them.
+    private func focusTargetProcess(_ pid: pid_t) {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: app)
+            app.activate(options: [.activateAllWindows])
+        } else {
+            app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        }
+        if mainWindow?.isVisible != true {
+            NSApp.hide(nil)
+        } else {
+            mainWindow?.orderBack(nil)
+        }
+    }
+
+    private func schedulePostLaunchFocus(pid: pid_t) {
+        for delay in [0.15, 0.42] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.focusTargetProcess(pid)
+            }
+        }
+    }
+
     private func openSessionChatInNativeApp(userInfo: [AnyHashable: Any], completion: @escaping () -> Void) {
         let provider = (userInfo["provider"] as? String ?? "").lowercased()
         guard !provider.isEmpty else {
@@ -1765,6 +1794,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             let rid = (userInfo["resume_id"] as? String) ?? (userInfo["session_id"] as? String) ?? ""
             if let uuid = Self.extractCodexUUID(rid) {
                 deepLinkStr = "codex://threads/\(uuid)"
+            }
+        }
+
+        // Multi-window Claude (default + isolated per-account profiles share one bundle id): NSWorkspace
+        // would deliver the deep link to whichever instance macOS picks, possibly the wrong account.
+        // The backend resolves the owning profile and delivers `claude://` to that exact PID instead.
+        if provider == "claude" {
+            let claudeProfileDir = (userInfo["claude_profile_dir"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let claudeInstances = NSRunningApplication.runningApplications(
+                withBundleIdentifier: "com.anthropic.claudefordesktop"
+            )
+            if claudeProfileDir != nil || claudeInstances.count > 1 {
+                fallbackOpenViaBackend(provider: provider, userInfo: userInfo, bundleId: bundleId, completion: completion)
+                return
             }
         }
 
@@ -1848,6 +1891,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if let cwd = userInfo["cwd"] as? String, !cwd.isEmpty {
             payload["cwd"] = cwd
         }
+        if let profileDir = userInfo["claude_profile_dir"] as? String, !profileDir.isEmpty {
+            payload["claude_profile_dir"] = profileDir
+        }
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             completion()
             return
@@ -1856,9 +1902,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            // The backend reports the exact process it targeted when several windows share a bundle id.
+            let targetPid: pid_t? = data
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .flatMap { ($0["target_pid"] as? NSNumber)?.int64Value }
+                .flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
             DispatchQueue.main.async {
-                if !bundleId.isEmpty {
+                if let targetPid = targetPid {
+                    self?.focusTargetProcess(targetPid)
+                    self?.schedulePostLaunchFocus(pid: targetPid)
+                } else if !bundleId.isEmpty {
                     self?.focusTargetBundleApp(bundleId)
                     self?.schedulePostLaunchFocus(bundleId)
                 }
