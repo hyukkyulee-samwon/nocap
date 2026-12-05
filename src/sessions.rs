@@ -759,15 +759,145 @@ fn strip_user_request_tags(raw: &str) -> String {
 }
 
 fn project_basename(cwd: Option<&str>) -> Option<String> {
-    cwd.and_then(|c| {
-        if c.contains("/scratch-workspaces/") {
-            return Some("Claude Scratch".to_owned());
+    project_basename_in(cwd, dirs::home_dir().as_deref())
+}
+
+/// Composes decomposed Hangul jamo into precomposed syllables (the Hangul part of Unicode NFC).
+/// macOS hands out the same Korean folder name in either form depending on the API a tool used,
+/// so without this one folder yields two project labels that look identical but compare unequal.
+fn compose_hangul(s: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let c = ch as u32;
+        let composed = out.chars().next_back().map(|p| p as u32).and_then(|prev| {
+            if (L_BASE..L_BASE + L_COUNT).contains(&prev) && (V_BASE..V_BASE + V_COUNT).contains(&c)
+            {
+                Some(S_BASE + ((prev - L_BASE) * V_COUNT + (c - V_BASE)) * T_COUNT)
+            } else if (S_BASE..S_BASE + L_COUNT * V_COUNT * T_COUNT).contains(&prev)
+                && (prev - S_BASE).is_multiple_of(T_COUNT)
+                && (T_BASE + 1..T_BASE + T_COUNT).contains(&c)
+            {
+                Some(prev + (c - T_BASE))
+            } else {
+                None
+            }
+        });
+        match composed.and_then(char::from_u32) {
+            Some(syllable) => {
+                out.pop();
+                out.push(syllable);
+            }
+            None => out.push(ch),
         }
-        Path::new(c)
+    }
+    out
+}
+
+/// Human-friendly project label for a working directory. Agent worktrees are named after
+/// throwaway branches (`<repo>/.claude/worktrees/busy-colden-231ae0`), so they are attributed to
+/// the repository they belong to instead of the worktree folder.
+fn project_basename_in(cwd: Option<&str>, home: Option<&Path>) -> Option<String> {
+    let raw = cwd?.trim();
+    let c = match raw.trim_end_matches('/') {
+        "" if raw.starts_with('/') => "/",
+        trimmed => trimmed,
+    };
+    if c.is_empty() {
+        return None;
+    }
+    if c.contains("/scratch-workspaces/") {
+        return Some("Claude Scratch".to_owned());
+    }
+    let basename = |p: &str| {
+        Path::new(p)
             .file_name()
             .and_then(|n| n.to_str())
-            .map(str::to_owned)
-    })
+            .map(compose_hangul)
+    };
+    // `<repo>/.claude/worktrees/<name>[/sub/dir]` -> `<repo>`
+    if let Some((repo, _)) = c.split_once("/.claude/worktrees/")
+        && let Some(name) = basename(repo)
+    {
+        return Some(name);
+    }
+    // `~/.codex/worktrees/<id>/<repo>[/sub/dir]` -> `<repo>`
+    if let Some((_, rest)) = c.split_once("/.codex/worktrees/")
+        && let Some(repo) = rest.split('/').filter(|part| !part.is_empty()).nth(1)
+    {
+        return Some(compose_hangul(repo));
+    }
+    if home.is_some_and(|h| Path::new(c) == h) {
+        return Some("Home".to_owned());
+    }
+    basename(c)
+}
+
+/// Decodes `%XX` escapes to raw bytes and reads the result as UTF-8 (lossy on invalid
+/// sequences). Malformed escapes are kept verbatim, and `+` stays a literal plus because this
+/// is used for `file://` URI paths, not form-encoded query strings.
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Inverse of [`percent_decode_path`]: escapes everything except unreserved characters and `/`.
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `file:///Users/me/My%20Repo/` -> `/Users/me/My Repo`. Non-local or non-file URIs yield `None`.
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let decoded = percent_decode_path(path);
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = decoded.trim_end_matches('/');
+    Some(if trimmed.is_empty() { "/" } else { trimmed }.to_owned())
+}
+
+/// First local folder of an Antigravity `workspace_uris` JSON array.
+fn antigravity_workspace_path(workspace_uris: &str) -> Option<String> {
+    serde_json::from_str::<Value>(workspace_uris.trim())
+        .ok()?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(file_uri_to_path)
 }
 
 fn extract_content_text(val: &Value, is_user: bool) -> Option<String> {
@@ -845,6 +975,7 @@ struct ParsedTranscript {
 struct CacheEntry {
     version: FileVersion,
     subagent: OnceLock<bool>,
+    background: OnceLock<bool>,
     summary: OnceLock<Option<(SummaryFacts, TurnFacts)>>,
     loading: Mutex<()>,
 }
@@ -854,7 +985,9 @@ struct CacheEntry {
 fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
     type Entries = HashMap<PathBuf, (std::time::Instant, Arc<CacheEntry>)>;
     static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
-    const CAPACITY: usize = 512;
+    // Foreground-only listings look past hundreds of headless worker transcripts per provider
+    // (see the *_SCAN_* caps), so every candidate must stay cached between polls.
+    const CAPACITY: usize = 2048;
     let mut entries = CACHE
         .get_or_init(Mutex::default)
         .lock()
@@ -878,6 +1011,7 @@ fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
     let entry = Arc::new(CacheEntry {
         version: file.version,
         subagent: OnceLock::new(),
+        background: OnceLock::new(),
         summary: OnceLock::new(),
         loading: Mutex::new(()),
     });
@@ -908,46 +1042,81 @@ impl CacheEntry {
 // 1. OpenAI Codex (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
 // ============================================================
 
-/// Fast 1-line peek to exclude Codex internal subagent worker rollouts (thread_source == "subagent")
-fn is_codex_subagent_file(path: &Path) -> io::Result<bool> {
+/// `session_meta` payload from the first line of a Codex rollout, if that is what the line holds.
+fn codex_session_meta_payload(path: &Path) -> io::Result<Option<Value>> {
     let mut reader = BufReader::new(open_transcript(path)?);
     let mut first_line = Vec::new();
     reader.read_until(b'\n', &mut first_line)?;
-    let Ok(obj) = serde_json::from_slice::<Value>(&first_line) else {
-        return Ok(false);
+    let Ok(mut obj) = serde_json::from_slice::<Value>(&first_line) else {
+        return Ok(None);
     };
     if obj.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(payload) = obj.get("payload") else {
-        return Ok(false);
-    };
-    if payload.get("thread_source").and_then(|v| v.as_str()) == Some("subagent") {
-        return Ok(true);
-    }
-    if payload
-        .get("source")
-        .and_then(|v| v.as_object())
-        .is_some_and(|m| m.contains_key("subagent"))
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(obj.get_mut("payload").map(Value::take))
 }
 
-fn collect_codex_files(home: &Path, limit: usize) -> Vec<TranscriptFile> {
+fn codex_payload_is_subagent(payload: &Value) -> bool {
+    payload.get("thread_source").and_then(|v| v.as_str()) == Some("subagent")
+        || payload
+            .get("source")
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("subagent"))
+}
+
+/// Headless `codex exec` runs and spawned subagents, as recorded in a `session_meta` payload.
+fn codex_payload_is_headless(payload: &Value) -> bool {
+    let is_subagent_label = |s: &str| s.to_ascii_lowercase().contains("subagent");
+    payload.get("source").is_some_and(|src| {
+        src.as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exec") || is_subagent_label(s))
+            || src.as_object().is_some_and(|m| m.contains_key("subagent"))
+    }) || payload
+        .get("originator")
+        .and_then(|v| v.as_str())
+        .is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || is_subagent_label(o))
+}
+
+/// Fast 1-line peek to exclude Codex internal subagent worker rollouts (thread_source == "subagent")
+fn is_codex_subagent_file(path: &Path) -> io::Result<bool> {
+    Ok(codex_session_meta_payload(path)?.is_some_and(|p| codex_payload_is_subagent(&p)))
+}
+
+/// Fast 1-line peek for any Codex background rollout: subagents plus headless `codex exec`
+/// swarm workers. Lets foreground-only listings skip them without parsing the transcript.
+fn is_codex_background_file(path: &Path) -> io::Result<bool> {
+    Ok(codex_session_meta_payload(path)?
+        .is_some_and(|p| codex_payload_is_subagent(&p) || codex_payload_is_headless(&p)))
+}
+
+/// Every Codex rollout, most recently modified first.
+fn sorted_codex_files(home: &Path) -> Vec<TranscriptFile> {
     let mut files = Vec::new();
     collect_jsonl_recursive(&home.join(".codex/sessions"), 4, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.version.modified));
     files
+}
+
+fn is_cached_codex_subagent(file: &TranscriptFile) -> bool {
+    let entry = cache_entry(file);
+    entry
+        .read(&entry.subagent, || is_codex_subagent_file(&file.path))
+        .copied()
+        .unwrap_or(false)
+}
+
+fn is_cached_codex_background(file: &TranscriptFile) -> bool {
+    let entry = cache_entry(file);
+    entry
+        .read(&entry.background, || is_codex_background_file(&file.path))
+        .copied()
+        .unwrap_or(false)
+}
+
+fn collect_codex_files(home: &Path, limit: usize) -> Vec<TranscriptFile> {
+    sorted_codex_files(home)
         .into_iter()
-        .filter(|file| {
-            let entry = cache_entry(file);
-            !entry
-                .read(&entry.subagent, || is_codex_subagent_file(&file.path))
-                .copied()
-                .unwrap_or(false)
-        })
+        .filter(|file| !is_cached_codex_subagent(file))
         .take(limit)
         .collect()
 }
@@ -981,56 +1150,237 @@ fn codex_session_id_from_path(path: &Path) -> String {
         .to_owned()
 }
 
-/// Fast read-only index of Codex Desktop's official thread titles (`threads.name`) from `~/.codex/state_5.sqlite`
-/// (cached for 15s so `/api/sessions` never spawns `sqlite3` repeatedly in a loop).
-fn load_codex_desktop_titles() -> HashMap<String, String> {
-    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, String>)>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        Mutex::new((
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
-            HashMap::new(),
-        ))
-    });
-    if let Ok(g) = lock.lock()
-        && g.0.elapsed() < std::time::Duration::from_secs(15)
-        && !g.1.is_empty()
-    {
-        return g.1.clone();
-    }
+type IndexCache<T> = OnceLock<Mutex<(Option<std::time::Instant>, Arc<HashMap<String, T>>)>>;
 
-    let mut map = HashMap::new();
-    let Some(home) = dirs::home_dir() else {
-        return map;
-    };
-    let db = home.join(".codex/state_5.sqlite");
-    if !db.is_file() {
-        return map;
-    }
-    let out = std::process::Command::new("/usr/bin/sqlite3")
-        .args([
-            "-readonly",
-            "-separator",
-            "\t",
-            &db.display().to_string(),
-            "SELECT id, name FROM threads WHERE name IS NOT NULL AND length(trim(name)) > 0;",
-        ])
-        .output();
-    if let Ok(out) = out
-        && out.status.success()
+/// Shared 15s cache for the read-only `sqlite3` indexes so `/api/sessions` polling never spawns
+/// `sqlite3` in a loop. A failed query keeps serving the previous snapshot and retries shortly,
+/// so a briefly locked database cannot make archived chats or subagents reappear.
+fn cached_sqlite_index<T>(
+    cache: &'static IndexCache<T>,
+    load: impl FnOnce() -> Option<HashMap<String, T>>,
+) -> Arc<HashMap<String, T>> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut cache = cache
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(valid_until) = cache.0
+        && std::time::Instant::now() < valid_until
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some((id, name)) = line.split_once('\t') {
-                let clean = clean_snippet(name, 72);
-                if !clean.is_empty() {
-                    map.insert(id.trim().to_owned(), clean);
-                }
-            }
-        }
+        return Arc::clone(&cache.1);
     }
-    if let Ok(mut g) = lock.lock() {
-        *g = (std::time::Instant::now(), map.clone());
+    let now = std::time::Instant::now();
+    match load() {
+        Some(map) => *cache = (Some(now + TTL), Arc::new(map)),
+        None => cache.0 = Some(now + RETRY),
+    }
+    Arc::clone(&cache.1)
+}
+
+/// Runs one read-only query through the system `sqlite3` and returns tab-separated rows.
+/// `Some(String::new())` when the database does not exist; `None` when the query failed.
+fn query_sqlite_readonly(db: &Path, sql: &str) -> Option<String> {
+    if !db.is_file() {
+        return Some(String::new());
+    }
+    let run = |target: &std::ffi::OsStr| {
+        let out = std::process::Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-separator", "\t"])
+            .arg(target)
+            .arg(sql)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // A WAL-mode database cannot be opened read-only once its owner has closed it and removed
+    // the `-wal`/`-shm` files (apps do this between writes, not only on quit). Reading the main
+    // file as immutable needs neither, and never creates files next to the app's data.
+    run(db.as_os_str()).or_else(|| {
+        let uri = format!("file:{}?immutable=1", percent_encode_path(db.to_str()?));
+        run(uri.as_ref())
+    })
+}
+
+/// SQL expression flattening a text column to one bounded line, so it survives the
+/// tab/newline-delimited `sqlite3` output.
+fn sql_one_line(column: &str) -> String {
+    format!(
+        "substr(replace(replace(replace(coalesce({column}, ''), char(13), ' '), char(10), ' '), char(9), ' '), 1, 400)"
+    )
+}
+
+/// Codex Desktop's own record of a thread (`threads` in `~/.codex/state_5.sqlite`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CodexDesktopMeta {
+    /// Official sidebar title: the user-visible `name`, else Codex's auto `title`.
+    title: Option<String>,
+    archived: bool,
+    cwd: Option<String>,
+}
+
+/// Rows of `id \t name \t title \t archived \t cwd`.
+fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
+    let mut map = HashMap::new();
+    for line in rows.lines() {
+        let mut cols = line.split('\t');
+        let (Some(id), Some(name), Some(title), Some(archived), Some(cwd)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let name = clean_snippet(name, 72);
+        // An unnamed thread's `title` is its raw first prompt, so it gets the same cleanup as
+        // prompts read from the transcript.
+        let title = Some(name).filter(|n| !n.is_empty()).or_else(|| {
+            let prompt = strip_user_request_tags(title);
+            (!is_boilerplate_user_text(&prompt))
+                .then(|| clean_snippet(&prompt, 72))
+                .filter(|t| !t.is_empty())
+        });
+        let cwd = cwd.trim();
+        map.insert(
+            id.to_owned(),
+            CodexDesktopMeta {
+                title,
+                archived: archived.trim().parse::<i64>().is_ok_and(|v| v != 0),
+                cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            },
+        );
     }
     map
+}
+
+fn read_codex_desktop_index(db: &Path) -> Option<HashMap<String, CodexDesktopMeta>> {
+    let query = |name: &str| {
+        format!(
+            "SELECT id, {}, {}, archived, {} FROM threads;",
+            sql_one_line(name),
+            sql_one_line("title"),
+            sql_one_line("cwd"),
+        )
+    };
+    // Older Codex builds have no `name` column; their `title` is still usable.
+    query_sqlite_readonly(db, &query("name"))
+        .or_else(|| query_sqlite_readonly(db, &query("NULL")))
+        .map(|rows| parse_codex_threads(&rows))
+}
+
+/// Fast read-only index of Codex Desktop threads (official title, archived flag, cwd).
+fn load_codex_desktop_index() -> Arc<HashMap<String, CodexDesktopMeta>> {
+    static CACHE: IndexCache<CodexDesktopMeta> = OnceLock::new();
+    cached_sqlite_index(&CACHE, || {
+        read_codex_desktop_index(&dirs::home_dir()?.join(".codex/state_5.sqlite"))
+    })
+}
+
+/// Antigravity's own record of a conversation (`conversation_summaries` in
+/// `~/.gemini/antigravity/conversation_summaries.db`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AntigravityMeta {
+    /// Official sidebar title, when Antigravity has generated one.
+    title: Option<String>,
+    /// First local workspace folder of the conversation.
+    cwd: Option<String>,
+    /// Spawned by another conversation, or an internal conversation Antigravity killed.
+    is_background: bool,
+}
+
+/// Rows of `conversation_id \t title \t workspace_uris \t parent_conversation_id \t nesting_depth \t killed`.
+fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
+    let mut map = HashMap::new();
+    for line in rows.lines() {
+        let mut cols = line.split('\t');
+        let (Some(id), Some(title), Some(uris), Some(parent), Some(depth), Some(killed)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let flag = |raw: &str| {
+            let raw = raw.trim();
+            raw.parse::<i64>().is_ok_and(|v| v != 0) || raw.eq_ignore_ascii_case("true")
+        };
+        let title = clean_snippet(title, 72);
+        map.insert(
+            id.to_owned(),
+            AntigravityMeta {
+                title: (!title.is_empty()).then_some(title),
+                cwd: antigravity_workspace_path(uris),
+                is_background: depth.trim().parse::<i64>().is_ok_and(|d| d > 0)
+                    || !parent.trim().is_empty()
+                    || flag(killed),
+            },
+        );
+    }
+    map
+}
+
+/// Rows of `conversation_id \t parent_id` from `conversation_parents`: spawned conversations
+/// that may have no `conversation_summaries` row of their own. They inherit the parent's folder.
+fn apply_antigravity_parents(map: &mut HashMap<String, AntigravityMeta>, rows: &str) {
+    for line in rows.lines() {
+        let Some((child, parent)) = line.split_once('\t') else {
+            continue;
+        };
+        let (child, parent) = (child.trim(), parent.trim());
+        if child.is_empty() || parent.is_empty() {
+            continue;
+        }
+        let parent_cwd = map.get(parent).and_then(|m| m.cwd.clone());
+        let meta = map.entry(child.to_owned()).or_default();
+        meta.is_background = true;
+        if meta.cwd.is_none() {
+            meta.cwd = parent_cwd;
+        }
+    }
+}
+
+fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>> {
+    let sql = format!(
+        "SELECT conversation_id, {}, {}, {}, nesting_depth, killed FROM conversation_summaries;",
+        sql_one_line("title"),
+        "replace(replace(replace(coalesce(workspace_uris, ''), char(13), ''), char(10), ''), char(9), '')",
+        sql_one_line("parent_conversation_id"),
+    );
+    let mut map = parse_antigravity_summaries(&query_sqlite_readonly(db, &sql)?);
+    // Optional table: absent in older Antigravity builds.
+    if let Some(rows) = query_sqlite_readonly(
+        db,
+        "SELECT conversation_id, parent_id FROM conversation_parents;",
+    ) {
+        apply_antigravity_parents(&mut map, &rows);
+    }
+    Some(map)
+}
+
+/// Fast read-only index of Antigravity conversations (official title, workspace, subagent flags).
+fn load_antigravity_index() -> Arc<HashMap<String, AntigravityMeta>> {
+    static CACHE: IndexCache<AntigravityMeta> = OnceLock::new();
+    cached_sqlite_index(&CACHE, || {
+        read_antigravity_index(
+            &dirs::home_dir()?.join(".gemini/antigravity/conversation_summaries.db"),
+        )
+    })
 }
 
 fn parse_codex_file(
@@ -1088,20 +1438,7 @@ fn parse_codex_file(
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
                 }
-                if let Some(src) = payload.get("source")
-                    && (src.as_str().is_some_and(|s| {
-                        s.eq_ignore_ascii_case("exec")
-                            || s.to_ascii_lowercase().contains("subagent")
-                    }) || src.as_object().is_some_and(|m| m.contains_key("subagent")))
-                {
-                    is_background_worker = true;
-                }
-                if originator.as_deref().is_some_and(|o| {
-                    o.eq_ignore_ascii_case("codex_exec")
-                        || o.to_ascii_lowercase().contains("subagent")
-                }) {
-                    is_background_worker = true;
-                }
+                is_background_worker |= codex_payload_is_headless(payload);
             } else if kind == "response_item"
                 && payload.get("type").and_then(|v| v.as_str()) == Some("message")
             {
@@ -2104,9 +2441,37 @@ fn parse_antigravity_file(
 
 #[derive(Default)]
 struct SessionIndexes {
-    codex_titles: HashMap<String, String>,
+    codex_desktop: Arc<HashMap<String, CodexDesktopMeta>>,
     claude_desktop: HashMap<String, ClaudeDesktopMeta>,
     claude_runtime: HashMap<String, String>,
+    antigravity: Arc<HashMap<String, AntigravityMeta>>,
+}
+
+impl SessionIndexes {
+    fn load() -> Self {
+        Self {
+            codex_desktop: load_codex_desktop_index(),
+            claude_desktop: load_claude_desktop_index(),
+            claude_runtime: load_claude_session_statuses(),
+            antigravity: load_antigravity_index(),
+        }
+    }
+
+    fn codex_meta(&self, summary: &SessionSummary) -> Option<&CodexDesktopMeta> {
+        self.codex_desktop.get(summary.resume_id.as_deref()?)
+    }
+
+    /// True when the provider's own desktop app has this conversation explicitly archived.
+    fn is_archived(&self, summary: &SessionSummary) -> bool {
+        match summary.provider {
+            ProviderKind::Codex => self.codex_meta(summary).is_some_and(|m| m.archived),
+            ProviderKind::Claude => self
+                .claude_desktop
+                .get(&summary.id)
+                .is_some_and(|m| m.is_archived),
+            ProviderKind::Antigravity => false,
+        }
+    }
 }
 
 impl TranscriptFile {
@@ -2185,10 +2550,16 @@ impl TranscriptFile {
         let state = turn.evaluate(&self.path, self.version.modified, now, active_run);
         let mut live = state.is_live;
         let title = match summary.provider {
-            ProviderKind::Codex => summary
-                .resume_id
-                .as_ref()
-                .and_then(|id| indexes.codex_titles.get(id)),
+            ProviderKind::Codex => {
+                let meta = indexes.codex_meta(&summary);
+                if summary.cwd.is_none()
+                    && let Some(cwd) = meta.and_then(|m| m.cwd.as_ref())
+                {
+                    summary.project = project_basename(Some(cwd));
+                    summary.cwd = Some(cwd.clone());
+                }
+                meta.and_then(|m| m.title.as_ref())
+            }
             ProviderKind::Claude => {
                 if let Some(status) = indexes.claude_runtime.get(&summary.id) {
                     live |= is_claude_runtime_status_live(status);
@@ -2198,7 +2569,17 @@ impl TranscriptFile {
                 summary.profile_label = desktop.and_then(|meta| meta.profile_owner.clone());
                 desktop.and_then(|meta| meta.title.as_ref())
             }
-            ProviderKind::Antigravity => None,
+            ProviderKind::Antigravity => {
+                let meta = indexes.antigravity.get(&summary.id);
+                if let Some(meta) = meta {
+                    summary.is_background_worker |= meta.is_background;
+                    if let Some(cwd) = &meta.cwd {
+                        summary.project = project_basename(Some(cwd));
+                        summary.cwd = Some(cwd.clone());
+                    }
+                }
+                meta.and_then(|m| m.title.as_ref())
+            }
         };
         if let Some(title) = title {
             summary.title.clone_from(title);
@@ -2213,24 +2594,53 @@ impl TranscriptFile {
     }
 }
 
+/// Every session kind, including headless workers and subagents (flagged with
+/// `is_background_worker`). Used by the session-done watcher, which must see a worker being
+/// reclassified to tell it apart from a finished interactive session.
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
+    list_unified_sessions_with_options(limit, true)
+}
+
+/// With `include_background == false` only real conversations are returned: headless workers,
+/// subagents and chats archived in the provider's own app are skipped, and the result is
+/// balanced across providers so one busy provider cannot crowd out the others.
+pub fn list_unified_sessions_with_options(
+    limit: usize,
+    include_background: bool,
+) -> Vec<SessionSummary> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let indexes = SessionIndexes {
-        codex_titles: load_codex_desktop_titles(),
-        claude_desktop: load_claude_desktop_index(),
-        claude_runtime: load_claude_session_statuses(),
-    };
-    list_sessions_in(&home, limit, &indexes, Utc::now())
+    list_sessions_in(
+        &home,
+        limit,
+        include_background,
+        &SessionIndexes::load(),
+        Utc::now(),
+    )
+}
+
+/// Float actively running ("Live") sessions to the top, then sort by most recently updated.
+fn sort_live_then_recent(sessions: &mut [SessionSummary]) {
+    sessions.sort_by(|a, b| {
+        let a_live = a.status == "active";
+        let b_live = b.status == "active";
+        b_live
+            .cmp(&a_live)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
 }
 
 fn list_sessions_in(
     home: &Path,
     limit: usize,
+    include_background: bool,
     indexes: &SessionIndexes,
     now: DateTime<Utc>,
 ) -> Vec<SessionSummary> {
+    if !include_background {
+        return list_foreground_sessions_in(home, limit, indexes, now);
+    }
     // Scan extra candidates before worker filtering so a burst of 12+ headless swarm workers
     // never evicts a still-running interactive parent session from the watcher or UI!
     let per_provider = (limit / 2).max(12);
@@ -2273,16 +2683,91 @@ fn list_sessions_in(
         }
     }
 
-    // Float actively running ("Live") sessions to the top, then sort by most recently updated.
-    all.sort_by(|a, b| {
-        let a_live = a.status == "active";
-        let b_live = b.status == "active";
-        b_live
-            .cmp(&a_live)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
+    sort_live_then_recent(&mut all);
     all.truncate(limit);
     all
+}
+
+// How many of a provider's most recent transcripts a foreground-only listing may look through.
+// Swarms routinely bury a real conversation under hundreds of headless worker transcripts.
+const CODEX_SCAN_FILES: usize = 600;
+const CLAUDE_SCAN_FILES: usize = 400;
+const ANTIGRAVITY_SCAN_DIRS: usize = 200;
+
+/// Real conversations only, balanced across providers.
+///
+/// Each provider is scanned newest-first until it has `limit` foreground sessions or its scan
+/// cap is reached. Every provider is then guaranteed an equal share of `limit`; slots a provider
+/// cannot fill go to the most relevant leftover sessions of the others.
+fn list_foreground_sessions_in(
+    home: &Path,
+    limit: usize,
+    indexes: &SessionIndexes,
+    now: DateTime<Utc>,
+) -> Vec<SessionSummary> {
+    let visible = |summary: &SessionSummary| {
+        !summary.is_background_worker && !indexes.is_archived(summary)
+    };
+
+    let mut antigravity = Vec::new();
+    for (id, file) in collect_antigravity_files(home, ANTIGRAVITY_SCAN_DIRS) {
+        if antigravity.len() >= limit {
+            break;
+        }
+        // Known subagents are skipped without ever opening their transcript.
+        if indexes.antigravity.get(&id).is_some_and(|m| m.is_background) {
+            continue;
+        }
+        if let Some(summary) = file.summary(ProviderKind::Antigravity, &id, indexes, now)
+            && visible(&summary)
+        {
+            antigravity.push(summary);
+        }
+    }
+
+    let mut claude = Vec::new();
+    for file in collect_claude_files(home, CLAUDE_SCAN_FILES) {
+        if claude.len() >= limit {
+            break;
+        }
+        if let Some(summary) = file.summary(ProviderKind::Claude, "", indexes, now)
+            && visible(&summary)
+        {
+            claude.push(summary);
+        }
+    }
+
+    let mut codex = Vec::new();
+    for file in sorted_codex_files(home).into_iter().take(CODEX_SCAN_FILES) {
+        if codex.len() >= limit {
+            break;
+        }
+        // `codex exec` workers and subagents are skipped on a cached first-line peek.
+        if is_cached_codex_background(&file) {
+            continue;
+        }
+        if let Some(summary) = file.summary(ProviderKind::Codex, "", indexes, now)
+            && visible(&summary)
+        {
+            codex.push(summary);
+        }
+    }
+
+    let mut providers = [antigravity, claude, codex];
+    let share = limit / providers.len();
+    let mut selected = Vec::with_capacity(limit);
+    let mut leftovers = Vec::new();
+    for sessions in &mut providers {
+        sort_live_then_recent(sessions);
+        let rest = sessions.split_off(share.min(sessions.len()));
+        selected.append(sessions);
+        leftovers.extend(rest);
+    }
+    sort_live_then_recent(&mut leftovers);
+    leftovers.truncate(limit.saturating_sub(selected.len()));
+    selected.append(&mut leftovers);
+    sort_live_then_recent(&mut selected);
+    selected
 }
 
 fn is_valid_session_id(s: &str) -> bool {
@@ -2308,17 +2793,21 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
     let home = dirs::home_dir()?;
     match provider {
         ProviderKind::Codex => {
-            let file = collect_codex_files(&home, 80)
+            // Not capped by recency: a foreground-only listing reaches far past the newest files.
+            let mut files = Vec::new();
+            collect_jsonl_recursive(&home.join(".codex/sessions"), 4, &mut files);
+            let file = files
                 .into_iter()
-                .find(|f| codex_session_id_from_path(&f.path) == id)?;
+                .find(|f| codex_session_id_from_path(&f.path) == id)
+                .filter(|f| !is_cached_codex_subagent(f))?;
             let indexes = SessionIndexes {
-                codex_titles: load_codex_desktop_titles(),
+                codex_desktop: load_codex_desktop_index(),
                 ..Default::default()
             };
             file.detail(provider, id, &indexes, true)
         }
         ProviderKind::Claude => {
-            let file = collect_claude_files(&home, 80)
+            let file = collect_claude_files(&home, usize::MAX)
                 .into_iter()
                 .find(|f| f.path.file_stem().and_then(|s| s.to_str()) == Some(id))?;
             let indexes = SessionIndexes {
@@ -2342,7 +2831,15 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
                 path: canon,
                 version,
             }
-            .detail(provider, id, &SessionIndexes::default(), true)
+            .detail(
+                provider,
+                id,
+                &SessionIndexes {
+                    antigravity: load_antigravity_index(),
+                    ..Default::default()
+                },
+                true,
+            )
         }
     }
 }
@@ -3764,7 +4261,7 @@ mod tests {
             );
         }
         let indexes = SessionIndexes::default();
-        let scan = || list_sessions_in(&f.root, 40, &indexes, f.now);
+        let scan = || list_sessions_in(&f.root, 40, true, &indexes, f.now);
         let start = Instant::now();
         let first = scan();
         let cold = start.elapsed();
@@ -3806,7 +4303,7 @@ mod tests {
         ];
         let path = f.write(".claude/projects/demo/chat.jsonl", &rows, 0);
         let scan = || {
-            list_sessions_in(&f.root, 40, &SessionIndexes::default(), f.now)
+            list_sessions_in(&f.root, 40, true, &SessionIndexes::default(), f.now)
                 .pop()
                 .unwrap()
         };
@@ -3840,6 +4337,7 @@ mod tests {
             list_sessions_in(
                 &f.root,
                 40,
+                true,
                 &SessionIndexes::default(),
                 f.now + chrono::Duration::seconds(elapsed),
             )
@@ -3877,7 +4375,7 @@ mod tests {
             2000,
         );
         let mut indexes = SessionIndexes::default();
-        let scan = |indexes: &SessionIndexes| list_sessions_in(&f.root, 40, indexes, f.now);
+        let scan = |indexes: &SessionIndexes| list_sessions_in(&f.root, 40, true, indexes, f.now);
         assert!(scan(&indexes).iter().all(|s| s.status == "idle"));
         let opens = TRANSCRIPT_OPENS.get();
         f.write(
@@ -4395,6 +4893,729 @@ mod tests {
         assert_eq!(
             cl_url.as_deref(),
             Some("claude://code/continue?session=local_b38a32db-0fa4-48a9-af86-3a77e2a4e7a8&source=desktop_action")
+        );
+    }
+
+    // "토큰 확인" as macOS stores it on disk (decomposed Hangul jamo).
+    const KOREAN_DIR: &str =
+        "\u{1110}\u{1169}\u{110F}\u{1173}\u{11AB} \u{1112}\u{116A}\u{11A8}\u{110B}\u{1175}\u{11AB}";
+    const KOREAN_DIR_ESCAPED: &str =
+        "%E1%84%90%E1%85%A9%E1%84%8F%E1%85%B3%E1%86%AB%20%E1%84%92%E1%85%AA%E1%86%A8%E1%84%8B%E1%85%B5%E1%86%AB";
+
+    #[test]
+    fn percent_decode_path_handles_utf8_spaces_and_malformed_escapes() {
+        assert_eq!(percent_decode_path("/plain/path"), "/plain/path");
+        assert_eq!(percent_decode_path("/My%20Repo/a%2Fb"), "/My Repo/a/b");
+        assert_eq!(
+            percent_decode_path(&format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}")),
+            format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}")
+        );
+        // Lower-case hex, and precomposed Hangul.
+        assert_eq!(percent_decode_path("%ed%86%a0%ED%81%B0"), "토큰");
+        // `+` is a literal plus in a file URI path.
+        assert_eq!(percent_decode_path("/c++/a+b"), "/c++/a+b");
+        // Malformed or truncated escapes are preserved instead of dropped.
+        assert_eq!(percent_decode_path("100%"), "100%");
+        assert_eq!(percent_decode_path("%2"), "%2");
+        assert_eq!(percent_decode_path("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode_path("%%41"), "%A");
+        // Invalid UTF-8 never panics.
+        assert_eq!(percent_decode_path("%FF%FE"), "\u{FFFD}\u{FFFD}");
+        assert_eq!(percent_decode_path(""), "");
+
+        for path in ["/Users/me/My Repo", "/a/100%/x?y#z", "/토큰 확인/~-._"] {
+            let encoded = percent_encode_path(path);
+            assert!(encoded.is_ascii() && !encoded.contains([' ', '?', '#']));
+            assert_eq!(percent_decode_path(&encoded), path);
+        }
+    }
+
+    #[test]
+    fn antigravity_workspace_uris_resolve_to_the_first_local_folder() {
+        let korean = format!(r#"["file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}"]"#);
+        assert_eq!(
+            antigravity_workspace_path(&korean),
+            Some(format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}"))
+        );
+        assert_eq!(
+            antigravity_workspace_path(r#"["file:///Users/me/My%20Repo/"]"#).as_deref(),
+            Some("/Users/me/My Repo")
+        );
+        // The first *local* folder wins; remote and malformed entries are skipped.
+        assert_eq!(
+            antigravity_workspace_path(
+                r#"["vscode-remote://ssh/x", 7, "file://server/share", "file://localhost/a/b", "file:///c"]"#
+            )
+            .as_deref(),
+            Some("/a/b")
+        );
+        assert_eq!(antigravity_workspace_path(r#"["file:///"]"#).as_deref(), Some("/"));
+        for none in ["", "[]", "not json", r#"{"a":1}"#, r#"["file:///a%0Ab"]"#, r#"["/no/scheme"]"#] {
+            assert_eq!(antigravity_workspace_path(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn project_basename_attributes_worktrees_to_their_repository() {
+        let home = Path::new("/Users/lee");
+        let project = |cwd: &str| project_basename_in(Some(cwd), Some(home));
+        for (cwd, expected) in [
+            ("/Users/lee/PycharmProjects/baeksani", Some("baeksani")),
+            ("/Users/lee/PycharmProjects/baeksani/", Some("baeksani")),
+            (
+                "/Users/lee/PycharmProjects/baeksani/.claude/worktrees/busy-colden-231ae0",
+                Some("baeksani"),
+            ),
+            (
+                "/Users/lee/PycharmProjects/baeksani/.claude/worktrees/busy-colden-231ae0/web/src",
+                Some("baeksani"),
+            ),
+            ("/Users/lee/.codex/worktrees/1a2b/shop", Some("shop")),
+            ("/Users/lee/.codex/worktrees/1a2b/shop/packages/api", Some("shop")),
+            // No repository folder under the worktree id: fall back to the plain basename.
+            ("/Users/lee/.codex/worktrees/1a2b", Some("1a2b")),
+            ("/Users/lee/x/scratch-workspaces/abc", Some("Claude Scratch")),
+            ("/Users/lee/Documents/My Repo", Some("My Repo")),
+            ("/Users/lee", Some("Home")),
+            ("/Users/lee/", Some("Home")),
+            ("/Users/other", Some("other")),
+            ("/", None),
+            ("", None),
+        ] {
+            assert_eq!(project(cwd).as_deref(), expected, "{cwd}");
+        }
+        assert_eq!(project_basename_in(None, Some(home)), None);
+        assert_eq!(
+            project_basename_in(Some("/Users/lee"), None).as_deref(),
+            Some("lee")
+        );
+        assert_eq!(
+            project_basename(Some("/srv/repo/.claude/worktrees/wt")).as_deref(),
+            Some("repo")
+        );
+
+        // The same Korean folder gets one label whether a tool reports it decomposed or not.
+        assert_ne!(KOREAN_DIR, "토큰 확인");
+        for cwd in [
+            format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}"),
+            "/Users/lee/Documents/ChatGPT/토큰 확인".to_owned(),
+            format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}/.claude/worktrees/wt"),
+            format!("/Users/lee/.codex/worktrees/1a2b/{KOREAN_DIR}"),
+        ] {
+            assert_eq!(project(&cwd).as_deref(), Some("토큰 확인"), "{cwd}");
+        }
+    }
+
+    #[test]
+    fn compose_hangul_matches_nfc_for_jamo_and_leaves_other_text_alone() {
+        assert_eq!(compose_hangul(KOREAN_DIR), "토큰 확인");
+        // Leading consonant + vowel, with and without a trailing consonant.
+        assert_eq!(compose_hangul("\u{1100}\u{1161}"), "가");
+        assert_eq!(compose_hangul("\u{1112}\u{1175}\u{11C2}"), "힣");
+        // A precomposed LV syllable still takes a trailing consonant; an LVT one does not.
+        assert_eq!(compose_hangul("가\u{11A8}"), "각");
+        assert_eq!(compose_hangul("각\u{11A8}"), "각\u{11A8}");
+        // Lone or out-of-order jamo are left untouched.
+        for same in ["\u{1100}", "\u{1161}\u{1100}", "\u{11A8}\u{1161}", "a\u{1161}", ""] {
+            assert_eq!(compose_hangul(same), same);
+        }
+        for same in ["plain-repo_1.2", "토큰 확인", "日本語 café", "e\u{301}"] {
+            assert_eq!(compose_hangul(same), same);
+        }
+    }
+
+    #[test]
+    fn codex_background_peek_adds_exec_workers_without_changing_the_subagent_peek() {
+        let f = Fixture::new();
+        for (name, payload, subagent, background) in [
+            ("desktop", json!({"source":"vscode","originator":"Codex Desktop","thread_source":"user"}), false, false),
+            ("tui", json!({"source":"cli","originator":"codex-tui"}), false, false),
+            ("exec", json!({"source":"exec","originator":"codex_exec","thread_source":"user"}), false, true),
+            ("exec-source", json!({"source":"EXEC"}), false, true),
+            ("exec-originator", json!({"originator":"codex_exec"}), false, true),
+            ("spawned", json!({"source":{"subagent":{"thread_spawn":{"depth":1}}},"originator":"Codex Desktop"}), true, true),
+            ("thread-source", json!({"thread_source":"subagent"}), true, true),
+            ("labelled", json!({"source":"subagent_review"}), false, true),
+        ] {
+            let path = f.write(
+                &format!("{name}.jsonl"),
+                &[json!({"type":"session_meta","payload":payload})],
+                0,
+            );
+            assert_eq!(is_codex_subagent_file(&path).unwrap(), subagent, "{name}");
+            assert_eq!(is_codex_background_file(&path).unwrap(), background, "{name}");
+        }
+        // Only a leading session_meta row is trusted.
+        let other = f.write(
+            "other.jsonl",
+            &[json!({"type":"event_msg","payload":{"source":"exec","thread_source":"subagent"}})],
+            0,
+        );
+        let garbage = f.root.join("garbage.jsonl");
+        fs::write(&garbage, "not json\n").unwrap();
+        for path in [&other, &garbage] {
+            assert!(!is_codex_subagent_file(path).unwrap());
+            assert!(!is_codex_background_file(path).unwrap());
+        }
+        assert!(is_codex_background_file(&f.root.join("missing.jsonl")).is_err());
+    }
+
+    #[test]
+    fn codex_thread_rows_prefer_the_official_name_and_keep_archive_and_cwd() {
+        let index = parse_codex_threads(concat!(
+            "named\t  Fix   checkout \tfirst prompt text\t0\t/work/shop\n",
+            "unnamed\t\tPlease review the diff\t0\t/work/api\n",
+            "archived\tOld chat\told\t1\t\n",
+            "boilerplate\t\t<environment_context>cwd</environment_context>\t0\t/work/x\n",
+            "wrapped\t\t<USER_REQUEST>Ship it</USER_REQUEST><ADDITIONAL_METADATA>x\t0\t/work/y\n",
+            "\tno id\tx\t0\t/work/z\n",
+            "short\trow\n",
+        ));
+        assert_eq!(index.len(), 5);
+        assert_eq!(
+            index["named"],
+            CodexDesktopMeta {
+                title: Some("Fix checkout".into()),
+                archived: false,
+                cwd: Some("/work/shop".into()),
+            }
+        );
+        assert_eq!(index["unnamed"].title.as_deref(), Some("Please review the diff"));
+        assert!(index["archived"].archived && index["archived"].cwd.is_none());
+        assert_eq!(index["boilerplate"].title, None);
+        assert_eq!(index["wrapped"].title.as_deref(), Some("Ship it"));
+        let long = format!("long\t{}\t\t0\t/w\n", "가".repeat(100));
+        let title = parse_codex_threads(&long)["long"].title.clone().unwrap();
+        assert_eq!(title.chars().count(), 73);
+        assert!(title.ends_with('…'));
+    }
+
+    fn antigravity_rows(korean_uri: &str) -> String {
+        [
+            format!("ag-real\tPlan  the migration\t[\"{korean_uri}\"]\t\t0\t0"),
+            "ag-untitled\t\t[\"file:///work/shop/.claude/worktrees/tidy-fox\"]\t\t0\t0".into(),
+            "ag-sub\tReview worker\t[\"file:///work/shop\"]\tag-real\t1\t0".into(),
+            "ag-parent-only\t\t[]\tag-real\t0\t0".into(),
+            "ag-killed\t\t[\"file:///work/shop\"]\t\t0\t1".into(),
+            "\tno id\t[]\t\t0\t0".into(),
+            "short\trow".into(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn antigravity_rows_carry_title_workspace_and_subagent_flags() {
+        let uri = format!("file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}");
+        let mut index = parse_antigravity_summaries(&antigravity_rows(&uri));
+        assert_eq!(index.len(), 5);
+        assert_eq!(
+            index["ag-real"],
+            AntigravityMeta {
+                title: Some("Plan the migration".into()),
+                cwd: Some(format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}")),
+                is_background: false,
+            }
+        );
+        assert_eq!(index["ag-untitled"].title, None);
+        assert!(!index["ag-untitled"].is_background);
+        for id in ["ag-sub", "ag-parent-only", "ag-killed"] {
+            assert!(index[id].is_background, "{id}");
+        }
+        assert_eq!(index["ag-parent-only"].cwd, None);
+
+        // Spawned conversations without a summary row of their own are still subagents.
+        apply_antigravity_parents(
+            &mut index,
+            "ag-orphan\tag-real\nag-untitled\t\n\tag-real\nmalformed\nag-parent-only\tag-untitled\n",
+        );
+        assert_eq!(index.len(), 6);
+        assert!(index["ag-orphan"].is_background);
+        assert_eq!(index["ag-orphan"].cwd, index["ag-real"].cwd);
+        assert!(!index["ag-untitled"].is_background);
+        assert_eq!(
+            index["ag-parent-only"].cwd.as_deref(),
+            Some("/work/shop/.claude/worktrees/tidy-fox")
+        );
+    }
+
+    #[test]
+    fn sqlite_indexes_read_real_databases_even_after_the_owner_closed_them() {
+        const SQLITE: &str = "/usr/bin/sqlite3";
+        if !Path::new(SQLITE).is_file() {
+            eprintln!("skipped: {SQLITE} is not installed");
+            return;
+        }
+        let f = Fixture::new();
+        // A folder name that must be escaped in the immutable `file:` URI fallback.
+        let dir = f.root.join("토큰 확인 #1?");
+        fs::create_dir_all(&dir).unwrap();
+        let create = |name: &str, sql: &str| {
+            let db = dir.join(name);
+            let out = std::process::Command::new(SQLITE)
+                .arg(&db)
+                .arg(format!("PRAGMA journal_mode=WAL; {sql} PRAGMA wal_checkpoint(TRUNCATE);"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            db
+        };
+        let sidecars = || {
+            let mut paths: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    let name = p.to_string_lossy();
+                    name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
+                })
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        let uri = format!("file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}");
+        let antigravity = create(
+            "conversation_summaries.db",
+            &format!(
+                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+                   workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                   nesting_depth integer NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT false);
+                 CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+                 INSERT INTO conversation_summaries VALUES
+                   ('real', 'Plan' || char(10) || 'the' || char(9) || 'migration', '[\"{uri}\"]', '', 0, 0),
+                   ('sub', '', '[\"file:///work/shop\"]', 'real', 1, 0),
+                   ('killed', '', '[]', '', 0, 1);
+                 INSERT INTO conversation_parents VALUES ('orphan', 'real');"
+            ),
+        );
+        // Older Antigravity builds have no conversation_parents table.
+        let legacy = create(
+            "legacy_summaries.db",
+            "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text,
+               parent_conversation_id text, nesting_depth integer, killed numeric);
+             INSERT INTO conversation_summaries VALUES ('only', NULL, NULL, NULL, 0, 0);",
+        );
+        let codex = create(
+            "state_5.sqlite",
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL,
+               archived INTEGER NOT NULL DEFAULT 0, name TEXT);
+             INSERT INTO threads VALUES
+               ('named', '/work/shop', 'first prompt', 0, ' Fix checkout '),
+               ('unnamed', '/work/api', 'Review' || char(10) || 'the diff', 0, NULL),
+               ('archived', '/work/old', 'old', 1, '');",
+        );
+        // Older Codex builds have no `name` column.
+        let old_codex = create(
+            "state_old.sqlite",
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL,
+               archived INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO threads VALUES ('t', '/work/shop', 'Auto title', 1);",
+        );
+
+        let check = || {
+            let index = read_antigravity_index(&antigravity).unwrap();
+            assert_eq!(index.len(), 4);
+            assert_eq!(index["real"].title.as_deref(), Some("Plan the migration"));
+            assert_eq!(
+                index["real"].cwd,
+                Some(format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}"))
+            );
+            assert!(!index["real"].is_background);
+            for id in ["sub", "killed", "orphan"] {
+                assert!(index[id].is_background, "{id}");
+            }
+            assert_eq!(index["orphan"].cwd, index["real"].cwd);
+
+            let index = read_antigravity_index(&legacy).unwrap();
+            assert_eq!(index["only"], AntigravityMeta::default());
+
+            let index = read_codex_desktop_index(&codex).unwrap();
+            assert_eq!(index.len(), 3);
+            assert_eq!(index["named"].title.as_deref(), Some("Fix checkout"));
+            assert_eq!(index["named"].cwd.as_deref(), Some("/work/shop"));
+            assert_eq!(index["unnamed"].title.as_deref(), Some("Review the diff"));
+            assert!(index["archived"].archived && !index["named"].archived);
+            assert_eq!(index["archived"].title.as_deref(), Some("old"));
+
+            let index = read_codex_desktop_index(&old_codex).unwrap();
+            assert_eq!(index["t"].title.as_deref(), Some("Auto title"));
+            assert!(index["t"].archived);
+        };
+
+        // While the owning app holds the database open (its WAL files exist) ...
+        check();
+        // ... and after it closed the database and removed them, which a plain read-only open
+        // of a WAL-mode database cannot handle.
+        for path in sidecars() {
+            fs::remove_file(path).unwrap();
+        }
+        check();
+        // Reading never creates files next to the app's data.
+        assert_eq!(sidecars(), Vec::<PathBuf>::new());
+
+        // A missing database is an empty index; an unreadable one is a failure to retry.
+        assert_eq!(read_antigravity_index(&dir.join("missing.db")), Some(HashMap::new()));
+        assert_eq!(read_codex_desktop_index(&dir.join("missing.db")), Some(HashMap::new()));
+        let corrupt = dir.join("corrupt.db");
+        fs::write(&corrupt, "this is not a database").unwrap();
+        assert_eq!(read_antigravity_index(&corrupt), None);
+        assert_eq!(read_codex_desktop_index(&corrupt), None);
+    }
+
+    #[test]
+    fn sqlite_index_cache_reuses_a_snapshot_and_survives_failed_reloads() {
+        static CACHE: IndexCache<u8> = OnceLock::new();
+        let loads = std::cell::Cell::new(0);
+        let load = |value: Option<u8>| {
+            cached_sqlite_index(&CACHE, || {
+                loads.set(loads.get() + 1);
+                value.map(|v| HashMap::from([("k".to_owned(), v)]))
+            })
+        };
+        assert_eq!(load(Some(1))["k"], 1);
+        assert_eq!(load(Some(2))["k"], 1);
+        assert_eq!(loads.get(), 1);
+        // Expire the snapshot: a failed reload keeps serving it and backs off briefly.
+        CACHE.get().unwrap().lock().unwrap().0 = Some(std::time::Instant::now());
+        assert_eq!(load(None)["k"], 1);
+        assert_eq!(load(Some(3))["k"], 1);
+        assert_eq!(loads.get(), 2);
+        CACHE.get().unwrap().lock().unwrap().0 = Some(std::time::Instant::now());
+        assert_eq!(load(Some(4))["k"], 4);
+        assert_eq!(loads.get(), 3);
+    }
+
+    fn codex_rollout(f: &Fixture, name: &str, payload: Value, prompt: &str, age_secs: i64) {
+        f.write(
+            &format!(".codex/sessions/2026/12/05/{name}.jsonl"),
+            &[
+                json!({"type":"session_meta","payload":payload}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}}),
+            ],
+            age_secs,
+        );
+    }
+
+    fn claude_chat(f: &Fixture, name: &str, entrypoint: &str, cwd: &str, prompt: &str, age_secs: i64) {
+        let origin = if entrypoint == "sdk-cli" { "sdk" } else { "human" };
+        f.write(
+            &format!(".claude/projects/demo/{name}.jsonl"),
+            &[
+                json!({"type":"attachment","entrypoint":entrypoint}),
+                json!({"type":"user","cwd":cwd,"turnOrigin":origin,"message":{"role":"user","content":prompt}}),
+                json!({"type":"assistant","message":{"role":"assistant","content":"OK","stop_reason":"end_turn"}}),
+            ],
+            age_secs,
+        );
+    }
+
+    fn antigravity_chat(f: &Fixture, id: &str, prompt: &str, age_secs: i64) {
+        f.write(
+            &format!(".gemini/antigravity/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            &[
+                json!({"type":"USER_INPUT","content":prompt}),
+                json!({"type":"PLANNER_RESPONSE","content":"Done"}),
+            ],
+            age_secs,
+        );
+    }
+
+    fn archived_claude_desktop(id: &str, is_archived: bool) -> (String, ClaudeDesktopMeta) {
+        (
+            id.to_owned(),
+            ClaudeDesktopMeta {
+                desktop_session_id: format!("local_{id}"),
+                title: Some(format!("Desktop {id}")),
+                is_archived,
+                last_activity_at: 1,
+                profile_dir: None,
+                profile_owner: None,
+            },
+        )
+    }
+
+    /// Real conversations buried under 45 newer headless workers per provider.
+    fn swarm_fixture() -> (Fixture, SessionIndexes) {
+        let f = Fixture::new();
+        let exec = json!({"id":"w","source":"exec","originator":"codex_exec","thread_source":"user","cwd":"/work/shop"});
+        let spawned = json!({"id":"s","source":{"subagent":{"thread_spawn":{"depth":1}}},"originator":"Codex Desktop","thread_source":"subagent","cwd":"/work/shop"});
+        for i in 0..45 {
+            codex_rollout(&f, &format!("exec-{i}"), exec.clone(), "Run the audit", 10_000 + i);
+            claude_chat(&f, &format!("worker-{i}"), "sdk-cli", "/work/shop", "Reply with just OK", 10_000 + i);
+        }
+        codex_rollout(&f, "spawned", spawned, "Review as a subagent", 10_050);
+        let desktop = |id: &str, cwd: Option<&str>| {
+            let mut payload = json!({"id":id,"source":"vscode","originator":"Codex Desktop","thread_source":"user"});
+            if let Some(cwd) = cwd {
+                payload["cwd"] = json!(cwd);
+            }
+            payload
+        };
+        codex_rollout(&f, "cx-real", desktop("thr-real", Some("/work/shop")), "please fix the checkout flow", 20_000);
+        codex_rollout(&f, "cx-nocwd", desktop("thr-nocwd", None), "tidy the api", 20_100);
+        codex_rollout(&f, "cx-archived", desktop("thr-archived", Some("/work/old")), "an old idea", 20_200);
+        codex_rollout(&f, "cx-unindexed", json!({"id":"thr-tui","source":"cli","originator":"codex-tui","cwd":"/work/cli"}), "terminal chat", 20_300);
+
+        claude_chat(&f, "cl-real", "claude-desktop", "/work/shop/.claude/worktrees/busy-colden-231ae0", "Refactor billing", 21_000);
+        claude_chat(&f, "cl-archived", "claude-desktop", "/work/shop", "Archived idea", 21_100);
+        claude_chat(&f, "cl-cli", "cli", "/work/cli", "Terminal session", 21_200);
+        claude_chat(&f, "cl-tmp", "cli", "/private/tmp", "Scratch run", 21_300);
+
+        antigravity_chat(&f, "ag-sub", "You are a review worker", 10_000);
+        antigravity_chat(&f, "ag-parent-only", "You are another worker", 10_001);
+        antigravity_chat(&f, "ag-killed", "Internal conversation", 10_002);
+        antigravity_chat(&f, "ag-orphan", "Spawned without a summary", 10_003);
+        antigravity_chat(&f, "ag-real", "first prompt that is not the title", 22_000);
+        antigravity_chat(&f, "ag-untitled", "Draw the architecture", 22_100);
+        antigravity_chat(&f, "ag-unindexed", "Not known to the index", 22_200);
+
+        let uri = format!("file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}");
+        let mut antigravity = parse_antigravity_summaries(&antigravity_rows(&uri));
+        apply_antigravity_parents(&mut antigravity, "ag-orphan\tag-real\n");
+        let indexes = SessionIndexes {
+            codex_desktop: Arc::new(parse_codex_threads(concat!(
+                "thr-real\tFix checkout flow\tplease fix the checkout flow\t0\t/work/shop\n",
+                "thr-nocwd\t\ttidy the api\t0\t/work/api/.claude/worktrees/tidy-fox\n",
+                "thr-archived\tOld idea\tan old idea\t1\t/work/old\n",
+            ))),
+            claude_desktop: HashMap::from([
+                archived_claude_desktop("cl-real", false),
+                archived_claude_desktop("cl-archived", true),
+            ]),
+            antigravity: Arc::new(antigravity),
+            ..Default::default()
+        };
+        (f, indexes)
+    }
+
+    fn ids(sessions: &[SessionSummary]) -> Vec<&str> {
+        let mut ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn foreground_listing_digs_past_workers_and_hides_archived_and_subagents() {
+        let (f, indexes) = swarm_fixture();
+        let sessions = list_sessions_in(&f.root, 120, false, &indexes, f.now);
+        assert_eq!(
+            ids(&sessions),
+            [
+                "ag-real", "ag-unindexed", "ag-untitled", "cl-cli", "cl-real", "cx-nocwd", "cx-real",
+                "cx-unindexed",
+            ]
+        );
+        assert!(sessions.iter().all(|s| !s.is_background_worker));
+        let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+
+        // Codex: official thread name, and the index fills in a cwd the transcript lacks.
+        assert_eq!(get("cx-real").title, "Fix checkout flow");
+        assert_eq!(get("cx-real").project.as_deref(), Some("shop"));
+        assert_eq!(get("cx-nocwd").title, "tidy the api");
+        assert_eq!(get("cx-nocwd").cwd.as_deref(), Some("/work/api/.claude/worktrees/tidy-fox"));
+        assert_eq!(get("cx-nocwd").project.as_deref(), Some("api"));
+        assert_eq!(get("cx-unindexed").title, "terminal chat");
+        assert_eq!(get("cx-unindexed").project.as_deref(), Some("cli"));
+
+        // Claude: a worktree session belongs to its repository.
+        assert_eq!(get("cl-real").title, "Desktop cl-real");
+        assert_eq!(get("cl-real").project.as_deref(), Some("shop"));
+
+        // Antigravity: official title, workspace folder and project from its own index.
+        let real = get("ag-real");
+        assert_eq!(real.title, "Plan the migration");
+        assert_eq!(real.cwd, Some(format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}")));
+        // ... labelled exactly like the same folder reported in precomposed form elsewhere.
+        assert_eq!(real.project.as_deref(), Some("토큰 확인"));
+        assert_eq!(get("ag-untitled").title, "Draw the architecture");
+        assert_eq!(get("ag-untitled").project.as_deref(), Some("shop"));
+        // Unknown to the index: still listed, with what the transcript alone provides.
+        let unindexed = get("ag-unindexed");
+        assert_eq!(unindexed.title, "Not known to the index");
+        assert!(unindexed.project.is_none() && unindexed.cwd.is_none());
+
+        // Even a small page reaches the buried conversations of every provider.
+        let small = list_sessions_in(&f.root, 6, false, &indexes, f.now);
+        assert_eq!(
+            ids(&small),
+            ["ag-real", "ag-untitled", "cl-cli", "cl-real", "cx-nocwd", "cx-real"]
+        );
+
+        // Polling again reuses every cached peek and summary.
+        let opens = TRANSCRIPT_OPENS.get();
+        let again = list_sessions_in(&f.root, 120, false, &indexes, f.now);
+        assert_eq!(ids(&again), ids(&sessions));
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
+    }
+
+    #[test]
+    fn session_detail_header_uses_the_provider_indexes() {
+        let (f, indexes) = swarm_fixture();
+        let detail = |provider, id: &str, relative: &str| {
+            let path = f.root.join(relative);
+            TranscriptFile {
+                version: FileVersion::from_metadata(fs::metadata(&path).unwrap()).unwrap(),
+                path,
+            }
+            .detail(provider, id, &indexes, true)
+            .unwrap()
+        };
+        let antigravity = detail(
+            ProviderKind::Antigravity,
+            "ag-real",
+            ".gemini/antigravity/brain/ag-real/.system_generated/logs/transcript.jsonl",
+        );
+        assert_eq!(antigravity.summary.title, "Plan the migration");
+        assert_eq!(antigravity.summary.project.as_deref(), Some("토큰 확인"));
+        assert!(!antigravity.summary.is_background_worker);
+        assert_eq!(antigravity.messages.len(), 2);
+        let subagent = detail(
+            ProviderKind::Antigravity,
+            "ag-sub",
+            ".gemini/antigravity/brain/ag-sub/.system_generated/logs/transcript.jsonl",
+        );
+        assert!(subagent.summary.is_background_worker);
+        assert_eq!(subagent.summary.project.as_deref(), Some("shop"));
+        let codex = detail(
+            ProviderKind::Codex,
+            "cx-nocwd",
+            ".codex/sessions/2026/12/05/cx-nocwd.jsonl",
+        );
+        assert_eq!(codex.summary.project.as_deref(), Some("api"));
+        assert_eq!(codex.summary.title, "tidy the api");
+    }
+
+    #[test]
+    fn foreground_listing_never_opens_indexed_antigravity_subagents() {
+        let (f, indexes) = swarm_fixture();
+        fs::remove_dir_all(f.root.join(".codex")).unwrap();
+        fs::remove_dir_all(f.root.join(".claude")).unwrap();
+        let before = TRANSCRIPT_OPENS.get();
+        let sessions = list_sessions_in(&f.root, 120, false, &indexes, f.now);
+        assert_eq!(ids(&sessions), ["ag-real", "ag-unindexed", "ag-untitled"]);
+        // Summary + turn tail for each of the three listed conversations, nothing for the
+        // four subagents.
+        assert_eq!(TRANSCRIPT_OPENS.get() - before, 6);
+    }
+
+    #[test]
+    fn background_listing_still_reports_workers_flagged_for_the_watcher() {
+        let (f, indexes) = swarm_fixture();
+        let sessions = list_sessions_in(&f.root, 200, true, &indexes, f.now);
+        let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+        let count = |provider, background| {
+            sessions
+                .iter()
+                .filter(|s| s.provider == provider && s.is_background_worker == background)
+                .count()
+        };
+        // `codex exec` and `claude -p` workers are listed but flagged; the Codex subagent
+        // rollout stays excluded as before.
+        assert_eq!(count(ProviderKind::Codex, true), 45);
+        assert_eq!(count(ProviderKind::Codex, false), 4);
+        assert!(sessions.iter().all(|s| s.id != "spawned"));
+        // 45 one-shot pings plus the /private/tmp run.
+        assert_eq!(count(ProviderKind::Claude, true), 46);
+        assert_eq!(count(ProviderKind::Claude, false), 3);
+        assert!(get("worker-0").is_background_worker && get("worker-0").message_count <= 2);
+        assert!(get("cl-tmp").is_background_worker);
+        // Antigravity subagents and killed conversations are now flagged too.
+        for id in ["ag-sub", "ag-parent-only", "ag-killed", "ag-orphan"] {
+            assert!(get(id).is_background_worker, "{id}");
+        }
+        for id in ["ag-real", "ag-untitled", "ag-unindexed"] {
+            assert!(!get(id).is_background_worker, "{id}");
+        }
+        assert_eq!(get("ag-orphan").project.as_deref(), Some("토큰 확인"));
+        // Archived chats are only hidden from the foreground listing.
+        assert!(!get("cx-archived").is_background_worker);
+        assert_eq!(get("cx-archived").title, "Old idea");
+        assert_eq!(get("cl-archived").title, "Desktop cl-archived");
+    }
+
+    #[test]
+    fn foreground_listing_balances_providers_and_reassigns_unused_slots() {
+        let f = Fixture::new();
+        let desktop = json!({"source":"vscode","originator":"Codex Desktop","cwd":"/work/shop"});
+        // Codex is the most recently used provider, Antigravity the least and the smallest.
+        for i in 0..30 {
+            codex_rollout(&f, &format!("cx-{i:02}"), desktop.clone(), "Codex chat", 10_000 + i);
+            claude_chat(&f, &format!("cl-{i:02}"), "cli", "/work/shop", "Claude chat", 20_000 + i);
+        }
+        for i in 0..4 {
+            antigravity_chat(&f, &format!("ag-{i:02}"), "Antigravity chat", 30_000 + i);
+        }
+        let indexes = SessionIndexes::default();
+        let list = |limit| list_sessions_in(&f.root, limit, false, &indexes, f.now);
+        let count = |sessions: &[SessionSummary], provider| {
+            sessions.iter().filter(|s| s.provider == provider).count()
+        };
+        let is_sorted = |sessions: &[SessionSummary]| {
+            sessions.windows(2).all(|w| w[0].updated_at >= w[1].updated_at)
+        };
+
+        // Recency alone would hand all nine slots to Codex.
+        let nine = list(9);
+        assert_eq!(nine.len(), 9);
+        assert!(nine.iter().all(|s| s.status != "active"));
+        for provider in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity] {
+            assert_eq!(count(&nine, provider), 3, "{provider:?}");
+        }
+        assert!(is_sorted(&nine));
+        // Each provider contributes its own most recent conversations.
+        assert_eq!(
+            ids(&nine),
+            ["ag-00", "ag-01", "ag-02", "cl-00", "cl-01", "cl-02", "cx-00", "cx-01", "cx-02"]
+        );
+
+        // Antigravity cannot fill its ten slots; the six spare ones go to the most recent rest.
+        let thirty = list(30);
+        assert_eq!(thirty.len(), 30);
+        assert_eq!(count(&thirty, ProviderKind::Antigravity), 4);
+        assert_eq!(count(&thirty, ProviderKind::Claude), 10);
+        assert_eq!(count(&thirty, ProviderKind::Codex), 16);
+        assert!(is_sorted(&thirty));
+
+        // A remainder slot and tiny limits go to the most recent conversation overall.
+        let ten = list(10);
+        assert_eq!(
+            (
+                count(&ten, ProviderKind::Codex),
+                count(&ten, ProviderKind::Claude),
+                count(&ten, ProviderKind::Antigravity),
+            ),
+            (4, 3, 3)
+        );
+        assert_eq!(ids(&list(1)), ["cx-00"]);
+        assert_eq!(ids(&list(2)), ["cx-00", "cx-01"]);
+        assert!(list(0).is_empty());
+
+        // Never more than exists, never duplicated.
+        let all = list(200);
+        assert_eq!(all.len(), 64);
+        assert_eq!(ids(&all).windows(2).filter(|w| w[0] == w[1]).count(), 0);
+        assert!(is_sorted(&all));
+    }
+
+    #[test]
+    fn live_sessions_lead_their_provider_share_and_the_merged_list() {
+        let f = Fixture::new();
+        let desktop = json!({"source":"vscode","originator":"Codex Desktop","cwd":"/work/shop"});
+        for i in 0..6 {
+            codex_rollout(&f, &format!("cx-{i}"), desktop.clone(), "Codex chat", 10_000 + i);
+        }
+        // The oldest Claude transcript is the only one still running.
+        for i in 0..6 {
+            claude_chat(&f, &format!("cl-{i}"), "cli", "/work/shop", "Claude chat", 20_000 + i);
+        }
+        let mut indexes = SessionIndexes::default();
+        indexes.claude_runtime.insert("cl-5".into(), "busy".into());
+        let sessions = list_sessions_in(&f.root, 6, false, &indexes, f.now);
+        assert_eq!(sessions.len(), 6);
+        assert_eq!(sessions[0].id, "cl-5");
+        assert_eq!(sessions[0].status, "active");
+        assert_eq!(
+            ids(&sessions),
+            ["cl-0", "cl-5", "cx-0", "cx-1", "cx-2", "cx-3"]
         );
     }
 }
