@@ -302,7 +302,7 @@ where
     let mut failures = 0u32;
     loop {
         let wanted = RemoteConfig::load(&config_path).filter(|config| config.enabled);
-        match wanted.filter(|_| !gateway.is_enabled()) {
+        match wanted.filter(|_| gateway.needs_attention()) {
             Some(config) => {
                 let Some(bridge) = bridge() else { return };
                 match gateway.ensure(&config, bridge).await {
@@ -463,10 +463,11 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
     }
 }
 
-const TUNNEL_NOT_READY: &str = "Cloudflare tunnel has not reached the remote listener";
-const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(15);
+pub const TUNNEL_NOT_READY: &str = "Cloudflare tunnel has not reached the remote listener";
+const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(25);
+const CLOUDFLARE_REPROBE_MAX_WAIT: Duration = Duration::from_secs(10);
 const CLOUDFLARE_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const CLOUDFLARE_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOUDFLARE_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const CLOUDFLARE_PROPAGATION_CUSHION: Duration = Duration::from_secs(2);
 
 /// Returns true once the local origin behind a quick tunnel answers (e.g. `401` on
@@ -475,37 +476,65 @@ fn is_tunnel_origin_ready(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED
 }
 
-fn parse_doh_ipv4(body: &serde_json::Value) -> Option<Ipv4Addr> {
+fn parse_doh_ipv4s(body: &serde_json::Value) -> Vec<Ipv4Addr> {
     if body.get("Status").and_then(|v| v.as_u64()) != Some(0) {
-        return None;
+        return Vec::new();
     }
-    body.get("Answer")?
-        .as_array()?
-        .iter()
-        .find_map(|entry| {
-            if entry.get("type").and_then(|v| v.as_u64()) != Some(1) {
-                return None;
-            }
-            entry.get("data")?.as_str()?.parse::<Ipv4Addr>().ok()
-        })
+    let Some(answers) = body.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for entry in answers {
+        if entry.get("type").and_then(|v| v.as_u64()) != Some(1) {
+            continue;
+        }
+        if let Some(ip) = entry
+            .get("data")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
-async fn resolve_doh_ipv4(client: &reqwest::Client, host: &str) -> Option<Ipv4Addr> {
-    let mut url = url::Url::parse("https://cloudflare-dns.com/dns-query").ok()?;
+#[cfg(test)]
+fn parse_doh_ipv4(body: &serde_json::Value) -> Option<Ipv4Addr> {
+    parse_doh_ipv4s(body).into_iter().next()
+}
+
+async fn query_doh_ipv4s(client: &reqwest::Client, endpoint: &str, host: &str) -> Vec<Ipv4Addr> {
+    let Ok(mut url) = url::Url::parse(endpoint) else {
+        return Vec::new();
+    };
     url.query_pairs_mut()
         .append_pair("name", host)
         .append_pair("type", "A");
-    let resp = client
+    let Ok(resp) = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/dns-json")
         .send()
         .await
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !resp.status().is_success() {
-        return None;
+        return Vec::new();
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    parse_doh_ipv4(&body)
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    parse_doh_ipv4s(&body)
+}
+
+async fn resolve_doh_ipv4s(client: &reqwest::Client, host: &str) -> Vec<Ipv4Addr> {
+    let ips = query_doh_ipv4s(client, "https://cloudflare-dns.com/dns-query", host).await;
+    if !ips.is_empty() {
+        return ips;
+    }
+    query_doh_ipv4s(client, "https://dns.google/resolve", host).await
 }
 
 async fn wait_for_tunnel_ready(
@@ -535,28 +564,34 @@ async fn wait_for_tunnel_ready(
     // For newly created trycloudflare.com subdomains, NEVER query OS DNS before
     // Cloudflare publishes the A record — trycloudflare.com's SOA minimum TTL is 60s,
     // so an early OS DNS lookup poisons macOS mDNSResponder / router negative caches!
-    let mut pinned_client: Option<reqwest::Client> = None;
+    let mut resolved_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut ip_cursor: usize = 0;
     loop {
         if is_trycloudflare {
-            if pinned_client.is_none()
-                && let Some(ref h) = host
-                && let Some(ip) = resolve_doh_ipv4(&base_client, h).await
-            {
-                pinned_client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(CLOUDFLARE_READY_PROBE_TIMEOUT)
-                    .resolve(h, SocketAddr::new(IpAddr::V4(ip), 443))
-                    .build()
-                    .ok();
-            }
-            if let Some(ref client) = pinned_client
-                && let Ok(resp) = client.get(&probe_url).send().await
-                && is_tunnel_origin_ready(resp.status())
-            {
-                // Give recursive ISP/VPN DNS resolvers a brief cushion after authoritative readiness.
-                tokio::time::sleep(CLOUDFLARE_PROPAGATION_CUSHION).await;
-                return true;
+            if let Some(ref h) = host {
+                if resolved_ips.is_empty() || ip_cursor >= resolved_ips.len() {
+                    let fresh = resolve_doh_ipv4s(&base_client, h).await;
+                    if !fresh.is_empty() {
+                        resolved_ips = fresh;
+                    }
+                    ip_cursor = 0;
+                }
+                if let Some(&ip) = resolved_ips.get(ip_cursor) {
+                    ip_cursor += 1;
+                    if let Ok(client) = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(CLOUDFLARE_READY_PROBE_TIMEOUT)
+                        .resolve(h, SocketAddr::new(IpAddr::V4(ip), 443))
+                        .build()
+                        && let Ok(resp) = client.get(&probe_url).send().await
+                        && is_tunnel_origin_ready(resp.status())
+                    {
+                        // Give recursive ISP/VPN DNS resolvers a brief cushion after authoritative readiness.
+                        tokio::time::sleep(CLOUDFLARE_PROPAGATION_CUSHION).await;
+                        return true;
+                    }
+                }
             }
         } else if let Ok(resp) = base_client.get(&probe_url).send().await
             && is_tunnel_origin_ready(resp.status())
@@ -1063,6 +1098,31 @@ impl RemoteGateway {
         self.status.lock().unwrap().enabled
     }
 
+    /// Whether the supervisor should reconcile the gateway: either it is down or a running
+    /// Cloudflare quick tunnel has not yet passed its readiness check and needs re-probing.
+    pub fn needs_attention(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        !status.enabled
+            || (status.tunnel_mode.as_deref() == Some("cloudflare") && status.tunnel_url.is_none())
+    }
+
+    /// Re-probe a running Cloudflare quick tunnel if its public URL is not yet marked ready.
+    /// Used by pairing creation so a tunnel that finished propagating after startup recovers
+    /// immediately instead of falling back to a loopback address.
+    pub async fn ensure_tunnel_ready(&self) -> Result<RemoteStatus, String> {
+        let running = self.running.lock().await;
+        let Some(active) = running.as_ref().filter(|r| !*r.shutdown.borrow()) else {
+            return Err("remote listener is disabled".into());
+        };
+        if let Some(url) = &active.cloudflare_url
+            && self.status.lock().unwrap().tunnel_url.is_none()
+        {
+            self.probe_cloudflare_bounded(url, CLOUDFLARE_REPROBE_MAX_WAIT)
+                .await?;
+        }
+        Ok(self.status())
+    }
+
     /// Bring the gateway up as the saved settings describe, unless they say it is off
     /// or it is up already. A live Tailscale Serve route is verified now instead of at
     /// its next poll, which is what a Mac waking from sleep needs.
@@ -1240,7 +1300,12 @@ impl RemoteGateway {
     }
 
     async fn probe_cloudflare(&self, url: &str) -> Result<(), String> {
-        let ready = wait_for_tunnel_ready(url, CLOUDFLARE_READY_MAX_WAIT, CLOUDFLARE_READY_POLL_INTERVAL).await;
+        self.probe_cloudflare_bounded(url, CLOUDFLARE_READY_MAX_WAIT)
+            .await
+    }
+
+    async fn probe_cloudflare_bounded(&self, url: &str, max_wait: Duration) -> Result<(), String> {
+        let ready = wait_for_tunnel_ready(url, max_wait, CLOUDFLARE_READY_POLL_INTERVAL).await;
         self.record_cloudflare_readiness(url, ready)
     }
 
@@ -1738,12 +1803,45 @@ mod tunnel_tests {
                 "Status": 0,
                 "Answer": [
                     {"type": 5, "data": "alias.example."},
+                    {"type": 1, "data": "104.16.230.132"},
+                    {"type": 1, "data": "104.16.231.132"},
                     {"type": 1, "data": "104.16.230.132"}
                 ]
             });
             assert_eq!(parse_doh_ipv4(&ok), Some(Ipv4Addr::new(104, 16, 230, 132)));
+            assert_eq!(
+                parse_doh_ipv4s(&ok),
+                vec![
+                    Ipv4Addr::new(104, 16, 230, 132),
+                    Ipv4Addr::new(104, 16, 231, 132),
+                ]
+            );
             let nxdomain = serde_json::json!({ "Status": 3, "Answer": [] });
             assert_eq!(parse_doh_ipv4(&nxdomain), None);
+            assert!(parse_doh_ipv4s(&nxdomain).is_empty());
+        }
+
+        #[test]
+        fn supervisor_attention_reprobes_unready_cloudflare_tunnel() {
+            let gateway = RemoteGateway::default();
+            assert!(gateway.needs_attention());
+            {
+                let mut status = gateway.status.lock().unwrap();
+                status.enabled = true;
+                status.tunnel_mode = Some("cloudflare".into());
+                status.tunnel_url = None;
+            }
+            assert!(gateway.needs_attention());
+            gateway
+                .record_cloudflare_readiness("https://ready-test.trycloudflare.com", true)
+                .unwrap();
+            assert!(!gateway.needs_attention());
+            {
+                let mut status = gateway.status.lock().unwrap();
+                status.tunnel_mode = Some("none".into());
+                status.tunnel_url = None;
+            }
+            assert!(!gateway.needs_attention());
         }
     }
 }

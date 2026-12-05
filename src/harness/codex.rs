@@ -117,8 +117,9 @@ impl CodexSupervisor {
     pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities {
         let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
         let home = m.inner.workspace_home.clone();
-        cap.slash_commands = commands::command_names(Provider::Codex, home, Vec::new()).await;
-        cap.slash_command_entries = command_entries(Provider::Codex, Vec::new()).await;
+        let (names, entries) = command_catalog(Provider::Codex, home, Vec::new()).await;
+        cap.slash_commands = names;
+        cap.slash_command_entries = entries;
         offer_side(&mut cap);
         match self.models(m).await {
             Err(e) => unavailable(cap, e),

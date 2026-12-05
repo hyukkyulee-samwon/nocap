@@ -233,9 +233,18 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     {!visible ? <button className={button} onClick={() => setReveal(true)}>{ko ? '이 창에서 페어링 정보 표시' : 'Show pairing details in this window'}</button>
     : status ? <fieldset disabled={busy} className="space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <div><strong>{ko ? '원격 게이트웨이' : 'Remote gateway'}</strong>
+        <div className="min-w-0"><strong>{ko ? '원격 게이트웨이' : 'Remote gateway'}</strong>
           <p className="text-[var(--ink-muted)]">{status.listening ? `${status.bind_address}:${status.port}`
-            : status.enabled ? (ko ? '연결 대기 중' : 'Waiting for listener') : (ko ? '꺼짐' : 'Off')}</p></div>
+            : status.enabled ? (ko ? '연결 대기 중' : 'Waiting for listener') : (ko ? '꺼짐' : 'Off')}</p>
+          {status.enabled && status.tunnel_url && (
+            <p className="truncate font-mono text-[11px] text-[var(--ok-ink)]">{status.tunnel_url}</p>
+          )}
+          {status.enabled && mode === 'cloudflare' && !status.tunnel_url && (
+            <p className="text-[11px] text-[var(--warn-ink)]">
+              {ko ? 'Cloudflare 터널 연결 확인 중…' : 'Verifying Cloudflare tunnel…'}
+            </p>
+          )}
+        </div>
         {status.enabled && <button type="button" className={button} onClick={() => act(async () => {
           setStatus(await api.disableRemote()); setEndpoint(''); setInvite(null);
         })}>{ko ? '원격 접속 끄기' : 'Disable remote access'}</button>}
@@ -295,7 +304,20 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         <select value={bindAddress} className={button + ' bg-[var(--surface)]'} onChange={e => setBind(e.target.value)}>
           <option>127.0.0.1</option>{status.tailscale_ip && <option>{status.tailscale_ip}</option>}
         </select></label>}
-      {status.last_error && status.last_error !== actionError && <Problem raw={status.last_error} ko={ko}/>}
+      {status.last_error && status.last_error !== actionError && (
+        <Problem raw={status.last_error} ko={ko}>
+          {status.enabled && mode === 'cloudflare' && !status.tunnel_url && (
+            <button type="button" className={button + ' shrink-0'} onClick={() => act(async () => {
+              setStage(ko ? 'Cloudflare 터널 연결 다시 확인 중…' : 'Re-checking Cloudflare tunnel…');
+              const refreshed = await api.ensureRemote();
+              setStatus(refreshed);
+              if (refreshed.tunnel_url) {
+                setFeedback(ko ? 'Cloudflare 터널이 연결되었습니다.' : 'Cloudflare tunnel is ready.');
+              }
+            })}><RefreshCw size={13}/>{ko ? '다시 확인' : 'Check again'}</button>
+          )}
+        </Problem>
+      )}
       <div className="space-y-2.5">
         {direct && <label className="block">{ko ? '휴대전화에서 접속할 주소' : 'Endpoint reachable from your phone'}
           <input value={endpoint} onChange={e => setEndpoint(e.target.value)} placeholder={suggested || 'https://…'}
@@ -336,13 +358,21 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           let remote = status;
           if (!status.enabled) {
             setStage(direct ? (ko ? '게이트웨이 시작 중…' : 'Starting the gateway…')
-              : (ko ? '터널 및 DNS 준비 중… 최대 20초' : 'Preparing the tunnel and DNS… up to 20 seconds'));
+              : (ko ? '터널 및 DNS 준비 중… 최대 25초' : 'Preparing the tunnel and DNS… up to 25 seconds'));
             remote = await api.enableRemote({ bind_addr: direct ? bindAddress : '127.0.0.1', port, tunnel: mode });
             setStatus(remote);
+          } else if (mode === 'cloudflare' && !status.tunnel_url) {
+            setStage(ko ? 'Cloudflare 터널 연결 확인 중…' : 'Verifying Cloudflare tunnel…');
+          } else {
+            setStage(ko ? '페어링 QR 생성 중…' : 'Generating the pairing QR…');
           }
-          setStage(ko ? '페어링 QR 생성 중…' : 'Generating the pairing QR…');
           const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined,
             allow_write: grant.allow_write, allow_approvals: grant.allow_approvals });
+          if (mode === 'cloudflare' && !remote.tunnel_url) {
+            const refreshed = await api.getRemoteStatus().catch(() => remote);
+            remote = refreshed;
+            setStatus(refreshed);
+          }
           setKnown(remote.devices.map(d => d.device_id));
           setNow(Date.now()); setInvite(value);
         })}><QrCode size={15}/>{status.enabled ? (ko ? '페어링 QR 생성' : 'Generate pairing QR')

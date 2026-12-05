@@ -134,12 +134,7 @@ impl AntigravityManager {
         }
     }
     pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
-        let names = commands::command_names(Provider::Antigravity, home, Vec::new()).await;
-        let entries = tokio::task::spawn_blocking(|| {
-            commands::discover_commands(Provider::Antigravity, None, &[])
-        })
-        .await
-        .unwrap_or_default();
+        let (names, entries) = command_catalog(Provider::Antigravity, home, Vec::new()).await;
         if let Some(bin) = cli_binary(&self.bin) {
             let mut cmd = cli_command(&bin);
             cmd.arg("models")
