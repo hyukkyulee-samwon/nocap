@@ -565,6 +565,7 @@ export interface ProviderCapabilities {
   approval_policies: string[];
   sandbox_modes: string[];
   slash_commands: string[];
+  slash_command_entries?: SlashCommandInfo[];
   observed_at: string;
 }
 
@@ -573,8 +574,34 @@ export type ThreadRunStatus = 'idle' | 'running' | 'stopping' | 'needs_approval'
 export interface SlashCommandInfo {
   name: string;
   description: string;
-  source: 'builtin' | 'skill' | 'project';
+  source: 'builtin' | 'skill' | 'project' | 'user' | 'synced';
   trigger: '/' | '$';
+  argument_hint?: string;
+  aliases?: string[];
+  execution?: 'local' | 'rpc' | 'passthrough' | 'side';
+}
+
+export interface AttachmentRef {
+  path: string;
+  mime?: string;
+}
+
+export interface SideExchange {
+  question: string;
+  response: string;
+}
+
+export interface SideQuestionResponse {
+  response: string;
+  synthetic?: boolean;
+  fallback_notice?: string;
+}
+
+export interface ThreadCommandResponse {
+  ok: boolean;
+  kind: string;
+  thread?: HarnessThreadSummary;
+  text?: string;
 }
 
 export interface WorkspaceFileEntry {
@@ -692,6 +719,7 @@ export interface ApprovalRequest {
   tool_input?: JsonValue;
   questions?: UserInputQuestion[];
   options: ApprovalOption[];
+  suppress_always_allow_rule?: boolean;
   revision: number;
   created_at: string;
 }

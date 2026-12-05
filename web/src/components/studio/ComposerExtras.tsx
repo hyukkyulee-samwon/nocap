@@ -75,7 +75,7 @@ function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | unde
     const skill = name.startsWith('$');
     add(name, skill ? '$' : '/', skill ? 'skill' : 'builtin', '');
   }
-  for (const c of commands ?? []) add(c.name, c.trigger, c.source, c.description);
+  for (const c of commands ?? []) add(c.name, c.trigger, c.source === 'builtin' || c.source === 'project' ? c.source : 'skill', c.description);
   return groupOrder.flatMap(group => [...options.values()].filter(o => o.group === group));
 }
 

@@ -132,6 +132,9 @@ impl Catalog {
             description: description.chars().take(140).collect(),
             source: source.into(),
             trigger: trigger.into(),
+            argument_hint: None,
+            aliases: Vec::new(),
+            execution: None,
         });
     }
 
