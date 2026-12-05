@@ -1,6 +1,6 @@
 [package]
 name = "nocap"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2024"
 description = "Local-first multi-account AI quota, Banked Reset expiry, and burn-priority advisor"
 
