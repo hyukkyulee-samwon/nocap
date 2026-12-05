@@ -143,12 +143,8 @@ internal object DrawerRules {
     fun matches(terms: List<String>, vararg fields: String?): Boolean =
         terms.all { term -> fields.any { it != null && it.lowercase().contains(term) } }
 
-    /** A dead tunnel address looks like any other outage to the core, so repeated failures offer a re-scan. */
-    fun needsRepair(connection: ConnectionStatus): Boolean = when (connection.status) {
-        "repair_required", "error" -> true
-        "reconnecting" -> (connection.attempt ?: 0u) >= 3u
-        else -> false
-    }
+    fun needsRepair(connection: ConnectionStatus): Boolean =
+        connection.status == "repair_required" || (connection.status == "error" && connection.message == "endpoint_gone")
 }
 
 private fun fold(text: String) = Normalizer.normalize(text, Normalizer.Form.NFC).trim().lowercase()
@@ -201,20 +197,19 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val skin = (previewProvider ?: thread?.provider)?.let { remember(it, dark) { providerChatSkin(it, dark) } }
     val neutral = MaterialTheme.colorScheme
     val chatColors = remember(skin, neutral) { skin?.colorScheme(neutral) ?: neutral }
-    var newChat by rememberSaveable { mutableStateOf(false) }
+    var newChat by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     // The project folder the new chat was asked for, or null to let the dialog pick the newest one.
     var newChatCwd by rememberSaveable { mutableStateOf<String?>(null) }
-    var preferences by rememberSaveable { mutableStateOf(false) }
-    var confirmUnpair by rememberSaveable { mutableStateOf(false) }
-    var showDiff by rememberSaveable(thread?.threadId) { mutableStateOf(false) }
-    var reviewThread by rememberSaveable { mutableStateOf<String?>(null) }
+    var preferences by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
+    var confirmUnpair by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
+    var showDiff by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
+    val review = studio.review
     // Held here, above the screen switch, so the inbox is as it was left on the way back.
     val home = rememberSaveable(saver = HomeState.Saver) { HomeState() }
     val inboxList = rememberLazyListState()
     val projectList = rememberLazyListState()
     val approvals = snapshot?.pendingApprovals.orEmpty()
     val goHome: () -> Unit = {
-        reviewThread = null
         studio.showHome()
     }
     BackHandler(enabled = detail, onBack = goHome)
@@ -244,10 +239,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                     newChatCwd = cwd
                     newChat = true
                 },
-                onApprove = { id ->
-                    reviewThread = id
-                    studio.selectThread(id)
-                })
+                onApprove = studio::reviewThread)
         } else if (skin == null) {
             // The chat has just closed and this side of the transition is fading out.
             Box(Modifier.fillMaxSize())
@@ -283,7 +275,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
                                     if (thread != null && approvals.isNotEmpty()) {
                                         val tone = amber()
-                                        Surface(onClick = { reviewThread = thread.threadId }, shape = CircleShape,
+                                        Surface(onClick = { studio.reviewThread(thread.threadId) }, shape = CircleShape,
                                             color = tone.copy(alpha = .14f), contentColor = tone) {
                                             Row(Modifier.heightIn(min = 30.dp).padding(horizontal = 11.dp), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -337,8 +329,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         val waiting = state.threads.firstOrNull { it.pendingApprovalCount > 0uL && it.threadId != thread?.threadId }
                         if (approvals.isEmpty() && waiting != null) {
                             Surface(onClick = {
-                                reviewThread = waiting.threadId
-                                studio.selectThread(waiting.threadId)
+                                studio.reviewThread(waiting.threadId)
                             }, modifier = Modifier.fillMaxWidth(), color = amber().copy(alpha = .16f), contentColor = amber()) {
                                 Text(stringResource(R.string.approval_waiting_elsewhere, displayTitle(waiting.title)), Modifier.padding(12.dp),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
@@ -368,13 +359,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
                 // Sheets opened from a chat belong to it, so they wear its skin too.
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
-                if (reviewThread != null && reviewThread == thread?.threadId && snapshot != null &&
-                    (approvals.isNotEmpty() || thread?.pendingApprovalCount == 0uL)) {
-                    ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
-                        reviewThread = null
-                        studio.closeApproval()
-                    }, submitted = studio.submittedApproval?.takeIf { it.threadId == reviewThread },
-                        ack = studio.commandFor("approval")?.ack, skin = skin, onResolve = studio::resolveApproval)
+                if (review != null && thread != null && review.threadId == thread.threadId && snapshot != null &&
+                    (approvals.isNotEmpty() || thread.pendingApprovalCount == 0uL || studio.submittedApproval?.threadId == review.threadId)) {
+                    key(review, studio.linkVersion) {
+                        ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = studio::closeApproval,
+                            submitted = studio.submittedApproval?.takeIf { it.threadId == review.threadId },
+                            ack = studio.commandFor("approval")?.ack, skin = skin, initialApprovalId = review.approvalId,
+                            onResolve = studio::resolveApproval)
+                    }
                 }
             }
         }
@@ -382,8 +374,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
     if (newChat) {
         // No preferred provider: the dialog opens on the cook order's #1 that the Mac can run.
-        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, null, canWrite, studio.createAck, { newChat = false },
-            studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd)
+        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, null, canWrite, studio.createAck, { studio.leaveCreate(); newChat = false },
+            studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError)
     }
     if (preferences) ConnectionDialog(state, session, onClose = { preferences = false }, studio, onUnpair = { confirmUnpair = true })
     if (confirmUnpair) {
@@ -728,6 +720,8 @@ private fun WorktreeBadge(slug: String) {
     }
 }
 
+internal val ColorScheme.recentChatPreviewColor get() = onSurfaceVariant
+
 /** A compact chat row: an idle live thread or an archived Mac session. */
 @Composable
 private fun ChatRow(
@@ -767,7 +761,7 @@ private fun ChatRow(
                     }
                     problem != null -> Text(errorText(problem), style = MaterialTheme.typography.labelSmall, color = colors.error)
                     snippet != null -> Text(snippet, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, color = muted.copy(alpha = .8f))
+                        overflow = TextOverflow.Ellipsis, color = colors.recentChatPreviewColor)
                 }
             }
             trailing?.invoke()
@@ -1021,7 +1015,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
             when (status) {
                 "auth_revoked" -> Text(stringResource(R.string.revoked_detail))
                 "update_required" -> Text(stringResource(R.string.update_required_detail))
-                "error" -> state.connection.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                "error" -> state.connection.message?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
             }
             if (needsRepair) Text(stringResource(R.string.repair_banner_title), color = amber(), style = MaterialTheme.typography.bodyMedium)
             when (status) {

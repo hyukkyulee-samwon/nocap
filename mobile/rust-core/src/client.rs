@@ -111,13 +111,11 @@ const BOOTSTRAP_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const DOH_URL: &str = "https://cloudflare-dns.com/dns-query";
 const DOH_TIMEOUT: Duration = Duration::from_secs(6);
-// A quick tunnel answering this many upgrades in a row with 530 or 404 has been rotated away.
+// A quick tunnel answering this many upgrades in a row with 404 has been rotated away.
 const GONE_ANSWERS: u32 = 2;
 // A brand-new tunnel can be missing from DNS for a moment, so its absence only counts
 // once this many dials in a row have failed.
 const GONE_DIALS: u32 = 3;
-const ENDPOINT_GONE: &str =
-    "This Mac address no longer works. Scan a new pairing code on your Mac to reconnect.";
 // The gateway drops the socket on a frame above 64 KiB.
 const MAX_COMMAND_BYTES: usize = 61_440;
 const COMMAND_TOO_LARGE: &str = "That message is too large to send. Shorten it and try again.";
@@ -138,6 +136,20 @@ fn rustls_error<E: std::error::Error + 'static>(
 fn certificate_rejected(error: &std::io::Error) -> bool {
     rustls_error(WsTlsError::Rustls, error)
         .is_some_and(|tls| format!("{tls:?}").starts_with("InvalidCertificate"))
+}
+
+fn http_certificate_rejected(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(err) = cause {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(certificate_rejected)
+        {
+            return true;
+        }
+        cause = err.source();
+    }
+    false
 }
 
 fn classify_error(error: WsError) -> DisconnectReason {
@@ -281,7 +293,7 @@ impl Tunnel {
         let host = url.host_str()?;
         host.ends_with(".trycloudflare.com").then(|| Self {
             host: host.to_owned(),
-            port: 443,
+            port: url.port_or_known_default().unwrap_or(443),
             doh_url: DOH_URL.into(),
         })
     }
@@ -362,6 +374,9 @@ impl Http {
             *self.pin() = None;
             return Err(failed);
         }
+        if http_certificate_rejected(&failed) {
+            return Err(failed);
+        }
         let Some(tunnel) = &self.tunnel else {
             return Err(failed);
         };
@@ -428,7 +443,7 @@ struct Route {
 #[derive(Debug, Default)]
 struct Outage {
     dials: u32,
-    // Upgrades in a row that the tunnel's edge answered with 530 or 404.
+    // Upgrades in a row that the tunnel's edge answered with 404.
     gone: u32,
     // The last dial reached something that spoke HTTP, so DNS is not the problem.
     answered: bool,
@@ -444,7 +459,7 @@ impl Outage {
         };
         self.answered = status.is_some();
         self.gone = match status {
-            Some(404 | 530) => self.gone + 1,
+            Some(404) => self.gone.saturating_add(1),
             _ => 0,
         };
     }
@@ -593,7 +608,7 @@ impl Shared {
             .pin
             .zip(route.tunnel.as_ref())
             .map(|(ip, tunnel)| tunnel.pinned(ip));
-        outage.dials += 1;
+        outage.dials = outage.dials.saturating_add(1);
         outage.answered = false;
         let socket = loop {
             tokio::select! {
@@ -853,20 +868,12 @@ impl Shared {
                 let backoff_ms = policy.next_delay_ms();
                 if woken || repinned { 0 } else { backoff_ms }
             });
-            let status = match (reason, delay) {
-                (_, Some(retry_in_ms)) => ConnectionStatus::Reconnecting {
+            let status = match delay {
+                Some(retry_in_ms) => ConnectionStatus::Reconnecting {
                     attempt: policy.attempt(),
                     retry_in_ms,
                 },
-                (DisconnectReason::AuthRevoked, _) => ConnectionStatus::AuthRevoked,
-                (DisconnectReason::UpdateRequired, _) => ConnectionStatus::UpdateRequired,
-                (DisconnectReason::EndpointGone, _) => ConnectionStatus::RepairRequired {
-                    message: ENDPOINT_GONE.into(),
-                },
-                (DisconnectReason::TlsError, _) => ConnectionStatus::Error {
-                    message: "TLS verification failed".into(),
-                },
-                _ => ConnectionStatus::Disconnected,
+                None => reason.terminal_status(),
             };
             if self
                 .current(generation, |control| {
@@ -1102,11 +1109,22 @@ async fn pair_with_retries(
                         .await
                         .map_err(|_| "Invalid pairing response".into());
                 }
-                if is_retryable_pair_status(status) && attempt < retry_delays.len() {
-                    sleep(retry_delays[attempt]).await;
-                    continue;
+                if is_retryable_pair_status(status) {
+                    if let Some(delay) = retry_delays.get(attempt) {
+                        sleep(*delay).await;
+                        continue;
+                    }
+                    return Err("Could not reach pairing endpoint".into());
                 }
-                return Err(format!("Pairing rejected (HTTP {})", status.as_u16()));
+                return Err(if status.is_client_error() {
+                    "pairing_rejected"
+                } else {
+                    "mac_unreachable"
+                }
+                .into());
+            }
+            Err(error) if http_certificate_rejected(&error) => {
+                return Err("tls_verification_failed".into());
             }
             Err(_) => {
                 // If mobile / VPN DNS cached a 60s NXDOMAIN for a brand-new quick tunnel,
@@ -1191,7 +1209,13 @@ async fn session_transcript(
     let http =
         Http::new(Tunnel::of(&urls.http_base)).map_err(|_| "Could not initialize secure HTTP")?;
     let response = http.get(url.as_str(), &auth).await;
-    let response = response.map_err(|_| "mac_unreachable")?;
+    let response = response.map_err(|error| {
+        if http_certificate_rejected(&error) {
+            "tls_verification_failed"
+        } else {
+            "mac_unreachable"
+        }
+    })?;
     match response.status().as_u16() {
         200..300 => {}
         401 | 403 => return Err("auth_revoked".into()),
@@ -1715,6 +1739,8 @@ mod tests {
             tunnel.pinned(Ipv4Addr::new(104, 16, 0, 1)).to_string(),
             "104.16.0.1:443"
         );
+        let custom = Tunnel::of("https://calm-river.trycloudflare.com:8443").unwrap();
+        assert_eq!(custom.pinned(Ipv4Addr::LOCALHOST).port(), 8443);
         assert_eq!(tunnel.doh_url, "https://cloudflare-dns.com/dns-query");
         for other in [
             "http://100.64.0.1:4747",
@@ -1773,34 +1799,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_tunnel_answering_530_twice_ends_in_repair_required() {
-        for status in ["530 Origin DNS Error", "404 Not Found"] {
-            let (edge, mut upgrades) = canned(http_reply(status, &json!({}))).await;
-            let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 0}))).await;
-            let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
-            engine.shared.state.report_error("device_offline");
-            let route = tunnel_route(&edge, &doh, 443);
-            timeout(REPAIR, engine.shared.reconnect(0, route))
-                .await
-                .expect("the dead tunnel was dialed forever");
-            let state = ui(&engine);
-            assert_eq!(state["connection"]["status"], "repair_required");
-            assert_eq!(state["connection"]["message"], ENDPOINT_GONE);
-            assert!(state["last_error"].is_null());
-            let upgrades = drain(&mut upgrades);
-            assert_eq!(upgrades.len(), 2, "{status}");
-            assert!(upgrades[0].starts_with("GET /ws/chat "));
-            // The edge answered, so the name plainly resolves and DoH is left alone.
-            assert!(drain(&mut lookups).is_empty());
-            assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
+    #[test]
+    fn repeated_530_responses_reset_the_missing_tunnel_evidence() {
+        let mut outage = Outage::default();
+        for code in [404, 530, 530, 530] {
+            let response = Response::builder().status(code).body(None).unwrap();
+            outage.dial_failed(&WsError::Http(response));
+            assert!(outage.answered);
+            assert_eq!(outage.gone, u32::from(code == 404));
         }
     }
 
     #[tokio::test]
+    async fn repeated_tunnel_404s_require_repair() {
+        let status = "404 Not Found";
+        let (edge, mut upgrades) = canned(http_reply(status, &json!({}))).await;
+        let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 0}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.shared.state.report_error("device_offline");
+        let route = tunnel_route(&edge, &doh, 443);
+        timeout(REPAIR, engine.shared.reconnect(0, route))
+            .await
+            .expect("the dead tunnel was dialed forever");
+        let state = ui(&engine);
+        assert_eq!(state["connection"]["status"], "repair_required");
+        assert_eq!(state["connection"]["message"], "endpoint_gone");
+        assert!(state["last_error"].is_null());
+        let upgrades = drain(&mut upgrades);
+        assert_eq!(upgrades.len(), 2, "{status}");
+        assert!(upgrades[0].starts_with("GET /ws/chat "));
+        // The edge answered, so the name plainly resolves and DoH is left alone.
+        assert!(drain(&mut lookups).is_empty());
+        assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
+    }
+
+    #[tokio::test]
     async fn other_gateway_answers_and_plain_hosts_keep_retrying() {
-        // A tunnel whose Mac is merely restarting answers 502 and is dialed again.
-        let (edge, mut upgrades) = canned(http_reply("502 Bad Gateway", &json!({}))).await;
+        // Repeated 530s can be a transient origin or tunnel outage.
+        let (edge, mut upgrades) = canned(http_reply("530 Origin DNS Error", &json!({}))).await;
         let (doh, _lookups) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         let route = tunnel_route(&edge, &doh, 443);
@@ -2353,7 +2389,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(err, "Pairing rejected (HTTP 401)");
+        assert_eq!(err, "pairing_rejected");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }

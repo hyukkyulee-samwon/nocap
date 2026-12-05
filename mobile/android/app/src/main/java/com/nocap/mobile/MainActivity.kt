@@ -23,6 +23,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocap.mobile.ui.*
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_THREAD_ID = "thread_id"
+        const val EXTRA_APPROVAL_ID = "approval_id"
+    }
+
     private val studio by lazy { ViewModelProvider(this)[NocapViewModel::class.java] }
 
     // A Wi-Fi/cellular switch leaves the old socket dead until a ping times out.
@@ -65,6 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         // Returning to the foreground: the socket may have died while the app was in the background.
+        studio.setForeground(true)
         studio.onNetworkChanged()
         val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
         try {
@@ -77,6 +83,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        studio.setForeground(false)
         if (watchingNetwork) {
             watchingNetwork = false
             try {
@@ -96,7 +103,12 @@ class MainActivity : ComponentActivity() {
     private fun consumeLink(intent: Intent) {
         // Reopening the app from Recents redelivers the original intent. A one-time invite must not be replayed.
         val replayed = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
-        if (intent.action == Intent.ACTION_VIEW && !replayed) intent.dataString?.let(studio::openInvite)
+        if (!replayed) {
+            val viewUri = intent.dataString.takeIf { intent.action == Intent.ACTION_VIEW }
+            val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri)
+            if (thread != null) studio.openThreadLink(thread)
+            else if (viewUri != null && intent.data?.host == "pair") studio.openInvite(viewUri)
+        }
         setIntent(Intent(this, MainActivity::class.java))
     }
 }

@@ -6,6 +6,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.ApprovalChoices
+import com.nocap.mobile.ui.CreateDialogState
+import com.nocap.mobile.ui.CreateNavigation
+import com.nocap.mobile.ui.Day
+import com.nocap.mobile.ui.DrawerRules
+import com.nocap.mobile.ui.ThreadLink
+import com.nocap.mobile.ui.WorkspaceRules
+import com.nocap.mobile.ui.recentChatPreviewColor
+import com.nocap.mobile.ui.wireAnswers
 import com.nocap.mobile.ui.AgentInboxStatus
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.DeviceNames
@@ -440,6 +449,8 @@ class CoreModelsTest {
         assertFalse(masked.contains("hyukkyu"))
         assertFalse(masked.contains("example"))
         assertEquals("a•••@b•••.io", IdentityMask.mask("a@b.io"))
+        assertEquals("Work al•••@e•••.invalid (backup bo•••@p•••.test)",
+            IdentityMask.mask("Work alice@example.invalid (backup bob+tag@personal.test)"))
         for (label in listOf("Work", "Codex #2", "", "@handle", "trailing@"))
             assertEquals(label, IdentityMask.mask(label))
     }
@@ -634,6 +645,8 @@ class CoreModelsTest {
             "Could not reach pairing endpoint" to R.string.pairing_error_unreachable,
             "agy exited during startup" to R.string.error_agy_login_required,
             "transport_closed" to R.string.error_mac_restarting,
+            "tls_verification_failed" to R.string.error_tls_verification_failed,
+            "pairing_rejected" to R.string.error_pairing_rejected,
         )
         for ((code, id) in expected) {
             assertEquals(code, id, ErrorRules.resId(code))
@@ -917,6 +930,157 @@ class CoreModelsTest {
         assertSame(marks, UnreadRules.advance(marks, finished, finished, null))
         assertEquals(setOf("b"), UnreadRules.advance(marks, finished, finished, openThreadId = "a"))
         assertEquals(setOf("a"), UnreadRules.advance(marks, finished, finished.take(1), null))
+    }
+
+    private fun approval(id: String) = ApprovalRequest(id, "thread", provider = Provider.Claude, kind = "user_input",
+        title = id, revision = 1uL, createdAt = time)
+
+    @Test fun approvalSuccessRequiresAnotherExplicitSelectionEvenWhenTheIndexIsLate() {
+        val first = approval("a")
+        val next = approval("b")
+        val ok = CommandAckState("cmd", true)
+        for (pending in listOf(listOf(first, next), listOf(next))) {
+            for (selected in listOf(null, first.approvalId)) {
+                val choices = ApprovalChoices(pending, selected, first, ok)
+                assertNull(choices.request)
+                assertEquals(listOf(next), choices.remaining)
+            }
+            assertEquals(next, ApprovalChoices(pending, next.approvalId, first, ok).request)
+        }
+    }
+
+    @Test fun expiredApprovalErrorsStayVisibleAlongsideTheLiveRequests() {
+        val stale = approval("stale")
+        val current = approval("valid")
+        val refused = CommandAckState("cmd", false, "approval_expired")
+        val choices = ApprovalChoices(listOf(current), stale.approvalId, stale, refused)
+        assertEquals(current, choices.request)
+        assertEquals(stale, choices.rejected)
+        assertEquals(listOf(current), choices.remaining)
+        val none = ApprovalChoices(emptyList(), null, stale, refused)
+        assertNull(none.request)
+        assertEquals(stale, none.rejected)
+        assertNull(ApprovalChoices(listOf(current), "missing-link-target", null, null).request)
+    }
+
+    @Test fun claudeChoiceLabelsReachTheWireVerbatimAndFreeTextIsTrimmed() {
+        val choice = UserInputQuestion("q", "", "", options = listOf(UserInputOption(" 가 "), UserInputOption("가")))
+        val labels = choice.options.map { it.label }
+        assertEquals(labels, choice.wireAnswers(labels))
+        val text = choice.copy(options = emptyList())
+        assertEquals(listOf("가"), text.wireAnswers(listOf(" 가 ", "   ")))
+        val sent = WsClientMsg.ResolveApproval("c", "a", ApprovalResolution("accept", mapOf("q" to choice.wireAnswers(labels))))
+        assertEquals(labels, (WireJson.decodeFromString<WsClientMsg>(sent.toWireJson()) as WsClientMsg.ResolveApproval).resolution.answers?.get("q"))
+    }
+
+    @Test fun newChatFormLocksDuringSubmissionAndShowsAnImmediateLocalRefusal() {
+        val refused = CommandAckState("attempt", false, "That message is too large to send.")
+        assertFalse(CreateDialogState("attempt", true, null).editable)
+        val local = CreateDialogState("attempt", false, refused)
+        assertTrue(local.editable)
+        assertEquals(refused, local.result)
+        val success = CommandAckState("other", true)
+        assertNull(CreateDialogState("attempt", false, success).result)
+        assertFalse(CreateDialogState("other", false, success).editable)
+    }
+
+    @Test fun workspacePickerMatchesBothHangulFormsAndKeepsTheMacPath() {
+        val nfc = "/work/프로젝트"
+        val raw = java.text.Normalizer.normalize(nfc, java.text.Normalizer.Form.NFD)
+        val mac = RecentWorkspace(raw, "Work", "claude")
+        val merged = WorkspaceRules.merge(listOf(mac), listOf(live("t", Provider.Claude, cwd = nfc)),
+            listOf(recent("r", "codex", nfc)))
+        assertEquals(2, merged.size)
+        assertEquals(raw, WorkspaceRules.forProvider(merged, Provider.Claude).single().path)
+        assertEquals(nfc, WorkspaceRules.forProvider(merged, Provider.Codex).single().path)
+        assertTrue(WorkspaceRules.matches(mac, "프로"))
+        assertTrue(WorkspaceRules.matches(RecentWorkspace("/other", "프로젝트", "codex"), raw.substringAfterLast('/')))
+    }
+
+    @Test fun identicallyNamedRepositoriesKeepSeparateLaunchPathsAndProviderScopedArchives() {
+        val first = "/client-a/app"
+        val second = "/client-b/app"
+        val live = live("id", Provider.Codex, cwd = "$first/.nocap-worktrees/branch", resume = "r-id")
+        val sharedArchive = recent("id", "claude", first)
+        val groups = ProjectGroupRules.build(listOf(live), listOf(sharedArchive, recent("id", "codex", first)),
+            listOf(RecentWorkspace(second, "app", "codex")), emptySet())
+        assertEquals(setOf(first, second), groups.map { it.cwd }.toSet())
+        assertEquals(2, groups.distinctBy { it.key }.size)
+        assertTrue(groups.single { it.cwd == first }.name.contains("client-a"))
+        assertTrue(groups.single { it.cwd == second }.name.contains("client-b"))
+        assertEquals(listOf(sharedArchive), groups.single { it.cwd == first }.recentSessions)
+        val composed = "/work/프로젝트"
+        val raw = java.text.Normalizer.normalize(composed, java.text.Normalizer.Form.NFD)
+        val project = ProjectGroupRules.build(listOf(live.copy(cwd = "$raw/.nocap-worktrees/branch")), emptyList(),
+            listOf(RecentWorkspace(composed, "Project", "codex")), emptySet()).single()
+        assertEquals(raw, project.cwd)
+        assertEquals("Project", project.name)
+    }
+
+    @Test fun threadLinksUseExtrasOrOneEncodedPathSegmentAndWaitForTheMatchingSnapshot() {
+        val target = ThreadLink("thread", "b")
+        assertEquals(target, ThreadLink.parse("thread", "b", null))
+        assertEquals(target, ThreadLink.parse(null, "b", "nocap://thread/thread"))
+        assertEquals(ThreadLink("a b"), ThreadLink.parse(null, null, "nocap://thread/a%20b"))
+        for (url in listOf("nocap://pair?code=x", "nocap://thread/", "nocap://thread/a/b", "https://thread/a")) {
+            assertNull(ThreadLink.parse(null, null, url))
+        }
+        val head = live("thread", Provider.Claude, approvals = 2uL)
+        val pending = listOf(approval("a"), approval("b"))
+        val snapshot = ThreadSnapshot(head, pendingApprovals = pending, epoch = head.epoch, seq = head.lastSeq)
+        val cold = MobileUiState(threads = listOf(head), selectedThreadId = "thread")
+        assertNull(target.readySnapshot(cold))
+        val warm = cold.copy(activeSnapshot = snapshot)
+        assertNull(target.readySnapshot(warm.copy(selectedThreadId = "other")))
+        assertNull(target.readySnapshot(warm.copy(activeSnapshot = snapshot.copy(seq = 0uL))))
+        assertNull(target.readySnapshot(warm.copy(activeSnapshot = snapshot.copy(pendingApprovals = pending.take(1)))))
+        assertSame(snapshot, target.readySnapshot(warm))
+        assertEquals("b", ApprovalChoices(snapshot.pendingApprovals, target.approvalId, null, null).request?.approvalId)
+        assertSame(snapshot, ThreadLink("thread").readySnapshot(warm))
+        assertNull(ThreadLink("thread").readySnapshot(warm.copy(activeSnapshot = snapshot.copy(pendingApprovals = emptyList()))))
+    }
+
+    @Test fun createAcknowledgementsCanNavigateOnlyFromTheCurrentRequest() {
+        val nav = CreateNavigation()
+        val old = CommandAckState("old", true, threadId = "created")
+        nav.commandId = "old"
+        nav.commandId = null // dismiss or choose another chat
+        assertFalse(nav.consume(old))
+        nav.commandId = "new"
+        assertFalse(nav.consume(old))
+        val resumed = CommandAckState("new", false, "thread_already_open")
+        assertTrue(nav.consume(resumed))
+        assertFalse(nav.consume(resumed))
+    }
+
+    @Test fun idleCompletionsSurviveProcessRecreationUntilReadAndRespectEpochAndPairing() {
+        val thread = live("t", Provider.Codex)
+        assertNotEquals(UnreadRules.preferencesName("https://one.invalid", "device"),
+            UnreadRules.preferencesName("https://two.invalid", "device"))
+        assertNotEquals(UnreadRules.preferencesName("https://one.invalid", "device"),
+            UnreadRules.preferencesName("https://one.invalid", "new-device"))
+        val first = thread.copy(lastCompletedSeq = 4uL)
+        val finished = first.copy(lastCompletedSeq = 9uL)
+        val saved = mutableMapOf<String, ULong>()
+        fun afterRestart(head: HarnessThreadSummary, positions: MutableMap<String, ULong>, open: String? = null) =
+            UnreadRules.advance(emptySet(), emptyList(), listOf(head), open, positions::get) { key, seq -> positions[key] = seq }
+        assertTrue(afterRestart(first, saved).isEmpty())
+        assertEquals(setOf("t"), afterRestart(finished, saved))
+        assertEquals(setOf("t"), afterRestart(finished, saved.toMutableMap()))
+        assertTrue(afterRestart(finished, mutableMapOf()).isEmpty()) // another pairing
+        assertTrue(afterRestart(finished, saved, "t").isEmpty())
+        assertTrue(afterRestart(finished, saved.toMutableMap()).isEmpty())
+        assertTrue(afterRestart(thread.copy(epoch = "b"), saved).isEmpty())
+        assertEquals(setOf("t"), afterRestart(thread.copy(epoch = "b", lastCompletedSeq = 1uL), saved))
+    }
+
+    @Test fun recentPreviewMeetsLightModeContrastAndRepairRequiresAnEndpointDiagnosis() {
+        assertEquals(1f, Day.recentChatPreviewColor.alpha, 0f)
+        assertTrue(contrastRatio(Day.recentChatPreviewColor, Day.surface) >= 4.5)
+        assertTrue(DrawerRules.needsRepair(ConnectionStatus("repair_required")))
+        assertTrue(DrawerRules.needsRepair(ConnectionStatus("error", message = "endpoint_gone")))
+        assertFalse(DrawerRules.needsRepair(ConnectionStatus("error", message = "tls_verification_failed")))
+        assertFalse(DrawerRules.needsRepair(ConnectionStatus("reconnecting", attempt = 100u)))
     }
 
     @Test fun theInboxIsTheFirstScreen() {

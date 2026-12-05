@@ -28,6 +28,8 @@ internal object WorkspaceRules {
     private fun key(provider: String) = provider.trim().lowercase().let { if (it == "agy") "antigravity" else it }
     private fun clean(path: String?) = path?.trim()?.let { if (it.length > 1) it.trimEnd('/') else it }.orEmpty()
 
+    fun pathKey(path: String) = GroupingText.nfc(clean(path))
+
     /** An app bundle or the filesystem root is never a folder someone means to chat in. */
     fun usable(path: String) = path.isNotBlank() && path != "/" && !path.contains(".app/Contents")
 
@@ -44,23 +46,27 @@ internal object WorkspaceRules {
      * first. One entry per folder and provider, so each provider can find its own newest folder.
      */
     fun merge(recent: List<RecentWorkspace>, threads: List<HarnessThreadSummary>, sessions: List<RemoteRecentSession>): List<RecentWorkspace> {
-        val all = recent.map { RecentWorkspace(clean(it.path), it.project, key(it.provider)) } +
-            threads.sortedByDescending { it.updatedAt }.map { RecentWorkspace(clean(it.cwd), "", key(it.provider.name)) } +
-            sessions.sortedByDescending { it.updatedAt.orEmpty() }.map { RecentWorkspace(clean(it.cwd), it.project.orEmpty(), key(it.provider)) }
-        return all.filter { usable(it.path) }.distinctBy { it.path to it.provider }
+        val all = recent.map { it.copy(provider = key(it.provider)) } +
+            threads.sortedByDescending { it.updatedAt }.map { RecentWorkspace(it.cwd.orEmpty(), "", key(it.provider.name)) } +
+            sessions.sortedByDescending { it.updatedAt.orEmpty() }.map { RecentWorkspace(it.cwd.orEmpty(), it.project.orEmpty(), key(it.provider)) }
+        return all.filter { usable(clean(it.path)) }.distinctBy { pathKey(it.path) to it.provider }
             .map { if (it.project.isBlank()) it.copy(project = name(it.path)) else it }
     }
 
     /** One row per folder, the chosen provider's folders ahead of the rest. */
     fun forProvider(workspaces: List<RecentWorkspace>, provider: Provider): List<RecentWorkspace> {
         val mine = key(provider.name)
-        return (workspaces.filter { it.provider == mine } + workspaces.filter { it.provider != mine }).distinctBy { it.path }
+        return (workspaces.filter { it.provider == mine } + workspaces.filter { it.provider != mine }).distinctBy { pathKey(it.path) }
     }
 
     fun matches(workspace: RecentWorkspace, query: String): Boolean {
-        val needle = query.trim()
-        return needle.isEmpty() || workspace.project.contains(needle, ignoreCase = true) || workspace.path.contains(needle, ignoreCase = true)
+        return GroupingText.matches(GroupingText.fold(query), workspace.project, workspace.path)
     }
+}
+
+internal class CreateDialogState(attemptId: String?, opening: Boolean, ack: CommandAckState?) {
+    val result = ack?.takeIf { it.commandId == attemptId }
+    val editable = !opening && result?.ok != true
 }
 
 private const val VISIBLE_WORKSPACES = 5
@@ -77,8 +83,8 @@ private const val VISIBLE_WORKSPACES = 5
 internal fun NewThreadDialog(
     capabilities: List<ProviderCapabilities>, cookOrder: List<CookOrderProjection>, workspaces: List<RecentWorkspace>,
     preferred: Provider?, enabled: Boolean, ack: CommandAckState?, onDismiss: () -> Unit,
-    onCreate: (Provider, String?, ProviderSettings, String?, Boolean) -> Boolean,
-    allowApprovals: Boolean = true, opening: Boolean = false, initialCwd: String? = null,
+    onCreate: (Provider, String?, ProviderSettings, String?, Boolean) -> String?,
+    allowApprovals: Boolean = true, opening: Boolean = false, initialCwd: String? = null, queueError: String? = null,
 ) {
     fun available(provider: Provider) = capabilities.find { it.provider == provider }?.available == true
     var provider by rememberSaveable {
@@ -93,11 +99,12 @@ internal fun NewThreadDialog(
     var cwdChosen by rememberSaveable { mutableStateOf(!initialCwd.isNullOrBlank()) }
     var cwd by rememberSaveable { mutableStateOf(initialCwd?.takeIf { it.isNotBlank() } ?: offered.firstOrNull()?.path.orEmpty()) }
     var worktree by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(offered) { if (!cwdChosen) cwd = offered.firstOrNull()?.path.orEmpty() }
     var query by rememberSaveable { mutableStateOf("") }
     var prompt by rememberSaveable { mutableStateOf("") }
-    var submitted by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(submitted, ack) { if (submitted && ack?.ok == true) onDismiss() }
+    var attemptId by rememberSaveable { mutableStateOf<String?>(null) }
+    val form = CreateDialogState(attemptId, opening, ack)
+    LaunchedEffect(form.result) { if (form.result?.ok == true) onDismiss() }
+    LaunchedEffect(offered, form.editable) { if (!cwdChosen && form.editable) cwd = offered.firstOrNull()?.path.orEmpty() }
     val capability = capabilities.find { it.provider == provider }
     val first = cookOrder.minByOrNull { it.rank }?.provider
     AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.new_chat)) }, text = {
@@ -106,7 +113,7 @@ internal fun NewThreadDialog(
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (option in Provider.entries) {
                     val chosen = option == provider
-                    Surface(onClick = { provider = option }, modifier = Modifier.weight(1f).fillMaxHeight(), shape = MaterialTheme.shapes.medium,
+                    Surface(onClick = { provider = option }, enabled = form.editable, modifier = Modifier.weight(1f).fillMaxHeight(), shape = MaterialTheme.shapes.medium,
                         color = if (chosen) option.brand.copy(alpha = .16f) else MaterialTheme.colorScheme.surface,
                         contentColor = if (chosen) option.accent() else MaterialTheme.colorScheme.onSurfaceVariant,
                         border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) option.brand else MaterialTheme.colorScheme.outlineVariant)) {
@@ -122,22 +129,22 @@ internal fun NewThreadDialog(
             }
             UnavailableBanner(capability)
             OutlinedTextField(cwd, { cwd = it; cwdChosen = true }, Modifier.fillMaxWidth(),
-                label = { Text(stringResource(R.string.workspace_path)) }, singleLine = true)
+                enabled = form.editable, label = { Text(stringResource(R.string.workspace_path)) }, singleLine = true)
             if (offered.isNotEmpty()) {
                 val searchable = offered.size > VISIBLE_WORKSPACES
                 if (searchable) {
-                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = form.editable,
                         textStyle = MaterialTheme.typography.bodyMedium,
                         placeholder = { Text(stringResource(R.string.search_chats), style = MaterialTheme.typography.bodyMedium) })
                 }
-                val current = cwd.trim().let { if (it.length > 1) it.trimEnd('/') else it }
+                val current = WorkspaceRules.pathKey(cwd)
                 val shown = remember(offered, query, searchable) {
                     if (searchable && query.isNotBlank()) offered.filter { WorkspaceRules.matches(it, query) } else offered.take(VISIBLE_WORKSPACES)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (workspace in shown) {
-                        val chosen = current == workspace.path
-                        Surface(onClick = { cwd = if (chosen) "" else workspace.path; cwdChosen = true },
+                        val chosen = current == WorkspaceRules.pathKey(workspace.path)
+                        Surface(onClick = { cwd = if (chosen) "" else workspace.path; cwdChosen = true }, enabled = form.editable,
                             modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
                             color = if (chosen) provider.brand.copy(alpha = .14f) else MaterialTheme.colorScheme.surface,
                             border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) provider.brand else MaterialTheme.colorScheme.outlineVariant)) {
@@ -153,7 +160,7 @@ internal fun NewThreadDialog(
             }
             // Isolation needs a folder to cut the worktree from, and a pairing that may start chats.
             if (cwd.isNotBlank() && (enabled || opening)) {
-                Surface(checked = worktree, onCheckedChange = { worktree = it }, enabled = !opening, modifier = Modifier.fillMaxWidth(),
+                Surface(checked = worktree, onCheckedChange = { worktree = it }, enabled = form.editable, modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                     Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -165,7 +172,7 @@ internal fun NewThreadDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         // The row is the toggle; the switch only shows its state.
-                        Switch(checked = worktree, onCheckedChange = null, enabled = !opening)
+                        Switch(checked = worktree, onCheckedChange = null, enabled = form.editable)
                     }
                 }
             }
@@ -177,21 +184,23 @@ internal fun NewThreadDialog(
                         style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
-            SettingsRibbon(settings, capability, capability?.available == true) { settings = it }
+            SettingsRibbon(settings, capability, form.editable && capability?.available == true) { settings = it }
             OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.initial_prompt)) },
-                minLines = 2, maxLines = 5)
-            if (submitted && opening) {
+                enabled = form.editable, minLines = 2, maxLines = 5)
+            if (attemptId != null && opening) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(stringResource(R.string.opening_chat), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (submitted && !opening && ack?.ok == false) {
-                Text(errorText(ack.error ?: stringResource(R.string.new_chat_declined)), color = MaterialTheme.colorScheme.error)
+            if (form.result?.ok == false) {
+                val message = form.result.error
+                val reason = if (message == stringResource(R.string.vm_not_queued)) queueError ?: message else message
+                Text(errorText(reason ?: stringResource(R.string.new_chat_declined)), color = MaterialTheme.colorScheme.error)
             }
         }
     }, confirmButton = {
-        Button(enabled = enabled && !opening && capability?.available == true, onClick = {
-            val folder = cwd.trim().takeIf { it.isNotEmpty() }
-            submitted = onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null)
+        Button(enabled = enabled && form.editable && capability?.available == true, onClick = {
+            val folder = cwd.takeIf { it.isNotBlank() }
+            onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null)?.let { attemptId = it }
         }) { Text(stringResource(R.string.create_chat)) }
     }, dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } })
 }
