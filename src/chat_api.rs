@@ -80,6 +80,8 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
 
 /// Recent native sessions offered to a paired device.
 const RECENT_SESSIONS: usize = 90;
+/// The archive scans at most 600 Codex, 400 Claude and 200 Antigravity candidates.
+const RECENT_CANDIDATES: usize = 1_200;
 /// How long one listing of the session files answers every device's polls.
 const RECENT_SESSIONS_TTL: Duration = Duration::from_secs(10);
 /// Workspace folders offered in the device's new-chat picker.
@@ -109,7 +111,7 @@ impl RecentCache {
         }
         let listed = tokio::task::spawn_blocking(list).await.unwrap_or_default();
         // What a device may see can change at any moment, so that is decided per read.
-        let sessions = Arc::new(project_recent_sessions(listed, |_, _| true));
+        let sessions = Arc::new(listed.into_iter().filter_map(project_recent_session).collect::<Vec<_>>());
         *cached = Some((Instant::now(), sessions.clone()));
         sessions
     }
@@ -144,67 +146,103 @@ impl AppRemoteBridge {
     async fn visible_recent_sessions(&self) -> Vec<RemoteRecentSession> {
         let sessions = self
             .recent
-            .get(|| crate::sessions::list_unified_sessions_with_options(RECENT_SESSIONS, false))
+            .get(|| crate::sessions::list_unified_sessions_with_options(RECENT_CANDIDATES, false))
             .await;
-        sessions
-            .iter()
-            .filter(|session| self.harness.may_resume(session.provider, &session.resume_id))
-            .cloned()
-            .collect()
+        balanced_recent_sessions(&sessions, |provider, id| self.harness.may_resume(provider, id))
     }
 }
 
 /// Project native sessions for a paired device: title, workspace, model, a short
 /// preview of the last message and the ID to resume with. Account details and
-/// background workers stay behind, and so does any session `may_resume` refuses (one
-/// open in a thread the desktop unshared). A conversation only the desktop app can
-/// continue is kept and marked `cli_resumable: false`.
-fn project_recent_sessions(
-    sessions: Vec<crate::sessions::SessionSummary>,
+/// background workers stay behind. The live sharing filter runs on every cache read.
+fn project_recent_session(session: crate::sessions::SessionSummary) -> Option<RemoteRecentSession> {
+    let provider = map_provider(session.provider);
+    let resume_id = session.resume_id?;
+    if session.is_background_worker || !harness::valid_resume_id(&resume_id) {
+        return None;
+    }
+    let preview = session
+        .last_assistant_message
+        .or(session.last_user_message)
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+        .map(|text| clip(&text, PREVIEW_CHARS));
+    Some(RemoteRecentSession {
+        id: session.id,
+        provider,
+        title: session.title,
+        cwd: session.cwd,
+        project: session.project,
+        model: session.model,
+        updated_at: Some(session.updated_at.to_rfc3339()),
+        resume_id,
+        cli_resumable: session.cli_resumable,
+        message_count: u32::try_from(session.message_count).unwrap_or(u32::MAX),
+        preview,
+    })
+}
+
+fn balanced_recent_sessions(
+    sessions: &[RemoteRecentSession],
     may_resume: impl Fn(Provider, &str) -> bool,
 ) -> Vec<RemoteRecentSession> {
-    sessions
-        .into_iter()
-        .filter(|session| !session.is_background_worker)
-        .filter_map(|session| {
-            let provider = map_provider(session.provider);
-            let resume_id = session.resume_id?;
-            if !harness::valid_resume_id(&resume_id) || !may_resume(provider, &resume_id) {
-                return None;
-            }
-            let preview = session
-                .last_assistant_message
-                .or(session.last_user_message)
-                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|text| !text.is_empty())
-                .map(|text| clip(&text, PREVIEW_CHARS));
-            Some(RemoteRecentSession {
-                id: session.id,
-                provider,
-                title: session.title,
-                cwd: session.cwd,
-                project: session.project,
-                model: session.model,
-                updated_at: Some(session.updated_at.to_rfc3339()),
-                resume_id,
-                cli_resumable: session.cli_resumable,
-                message_count: u32::try_from(session.message_count).unwrap_or(u32::MAX),
-                preview,
-            })
-        })
-        .take(RECENT_SESSIONS)
-        .collect()
+    let visible: Vec<_> = sessions.iter()
+        .filter(|s| may_resume(s.provider, &s.resume_id)).collect();
+    let mut counts = std::collections::HashMap::new();
+    for session in &visible {
+        *counts.entry(session.provider).or_insert(0usize) += 1;
+    }
+    // Reserve each provider's share first, then fill unused slots in listing order.
+    for count in counts.values_mut() {
+        *count = (*count).min(RECENT_SESSIONS / 3);
+    }
+    let mut spare = RECENT_SESSIONS - counts.values().sum::<usize>();
+    visible.into_iter().filter(|session| {
+        let reserved = counts.get_mut(&session.provider).expect("counted visible provider");
+        let slots = if *reserved > 0 { reserved } else { &mut spare };
+        if *slots == 0 { return false; }
+        *slots -= 1;
+        true
+    }).cloned().collect()
+}
+
+/// Normalize a batch with the system Perl's core Unicode tables. NUL separates paths
+/// and prevents composition across boundaries. The original spellings stay in the response.
+fn workspace_keys(paths: &[&str]) -> Vec<String> {
+    use std::{io::Write, process::{Command, Stdio}};
+    let normalized = || -> Option<Vec<String>> {
+        if paths.iter().all(|path| path.is_ascii()) {
+            return None;
+        }
+        let mut child = Command::new("/usr/bin/perl")
+            .args(["-T", "-CSDA", "-MUnicode::Normalize=NFC", "-0777", "-pe", "$_ = NFC($_)"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().ok()?;
+        let written = child.stdin.take()?.write_all(paths.join("\0").as_bytes());
+        let output = child.wait_with_output().ok()?;
+        written.ok()?;
+        if !output.status.success() { return None; }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let keys: Vec<_> = text.split('\0').map(str::to_owned).collect();
+        (keys.len() == paths.len()).then_some(keys)
+    };
+    normalized().unwrap_or_else(|| paths.iter().map(|path| (*path).to_owned()).collect())
 }
 
 /// The distinct workspace folders of the sessions a device may see, in their order
 /// (most recent first). Each carries the provider last used there.
 fn project_recent_cwds(sessions: &[RemoteRecentSession]) -> Vec<RecentWorkspace> {
     let mut seen = std::collections::HashSet::new();
-    sessions
-        .iter()
-        .filter_map(|session| {
-            let path = session.cwd.as_deref()?.trim_end_matches('/');
-            if path.is_empty() || !seen.insert(path) {
+    let mut folders = Vec::new();
+    for session in sessions {
+        if let Some(path) = session.cwd.as_deref().map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty() && !s.contains('\0')) {
+            folders.push((session, path));
+        }
+    }
+    let paths: Vec<_> = folders.iter().map(|(_, path)| *path).collect();
+    folders.into_iter().zip(workspace_keys(&paths))
+        .filter_map(|((session, path), key)| {
+            if !seen.insert(key) {
                 return None;
             }
             let project = session
@@ -348,7 +386,10 @@ impl RemoteBridge for AppRemoteBridge {
     }
 
     fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> {
-        Box::pin(async move { project_recent_cwds(&self.visible_recent_sessions().await) })
+        Box::pin(async move {
+            let sessions = self.visible_recent_sessions().await;
+            tokio::task::spawn_blocking(move || project_recent_cwds(&sessions)).await.unwrap_or_default()
+        })
     }
 
     fn session_transcript<'a>(
@@ -374,16 +415,7 @@ impl RemoteBridge for AppRemoteBridge {
         thread_id: &'a str,
     ) -> BridgeFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if !device.allow_write {
-                return Err("permission_denied".into());
-            }
-            // Only a thread this device can see may be closed by it.
-            if self.harness.get_snapshot(thread_id).is_none() {
-                return Err("thread_not_found".into());
-            }
-            // Closing is the desktop owner's operation, done here on the device's behalf.
-            let state = self.state.upgrade().ok_or("gateway stopped")?;
-            state.harness.close_thread(thread_id).await
+            self.acting_for(&device).close_thread(thread_id).await
         })
     }
 
@@ -408,6 +440,19 @@ impl RemoteBridge for AppRemoteBridge {
                     &command_id,
                 )
                 .await
+        })
+    }
+
+    fn create_thread_from_request(
+        &self,
+        device: AuthenticatedDevice,
+        request: remote::router::Create,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+        Box::pin(async move {
+            self.acting_for(&device).create_thread_with_worktree(
+                request.provider, request.cwd, request.resume_id, request.continue_from,
+                request.settings, request.initial_prompt, request.create_worktree, &request.command_id,
+            ).await
         })
     }
 
@@ -581,11 +626,7 @@ pub async fn post_harness_thread(
         .await
     {
         Ok(thread) => Json(thread).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
+        Err(err) => git_error(err),
     }
 }
 
@@ -847,7 +888,8 @@ pub async fn post_harness_approval(
 
 async fn enriched_remote_status(state: &AppState) -> RemoteStatus {
     let mut status = state.remote.status();
-    if status.tunnel_url.is_none()
+    if status.tunnel_mode.as_deref() != Some("cloudflare")
+        && status.tunnel_url.is_none()
         && status.tailscale_ip.is_none()
         && let Some(ts) = remote::detect_tailscale().await
     {
@@ -912,6 +954,7 @@ async fn ensure_remote(
 ) -> Result<RemoteStatus, String> {
     match config_path.and_then(RemoteConfig::load) {
         Some(config) if config.enabled => gateway.ensure(&config, bridge()).await,
+        _ if gateway.is_enabled() => gateway.ensure(&RemoteConfig { enabled: true, ..Default::default() }, bridge()).await,
         _ => Ok(gateway.status()),
     }
 }
@@ -941,6 +984,17 @@ pub struct EnableRemoteReq {
     pub port: Option<u16>,
     #[serde(default)]
     pub tunnel: Option<String>,
+}
+
+fn record_settings_result(status: &mut RemoteStatus, saved: Result<(), String>) {
+    if let Err(err) = saved {
+        tracing::warn!("remote gateway settings were not saved ({err})");
+        let warning = "Remote gateway settings were not saved";
+        status.last_error = Some(match status.last_error.take() {
+            Some(previous) => format!("{previous}. {warning}"),
+            None => warning.into(),
+        });
+    }
 }
 
 pub async fn post_remote_enable(
@@ -973,7 +1027,7 @@ pub async fn post_remote_enable(
         Err(err) => Err(err),
     };
     match result {
-        Ok((status, mode)) => {
+        Ok((mut status, mode)) => {
             // Saved as requested (not as bound), so a restart asks for the same thing.
             let config = RemoteConfig {
                 enabled: true,
@@ -981,12 +1035,9 @@ pub async fn post_remote_enable(
                 port,
                 tunnel: mode.name().to_owned(),
             };
-            let saved = remote_config_path(&state)
+            record_settings_result(&mut status, remote_config_path(&state)
                 .ok_or_else(|| "no settings directory".to_owned())
-                .and_then(|path| save_remote_config(&path, &config));
-            if let Err(err) = saved {
-                tracing::warn!("remote gateway settings were not saved ({err}); it will not come back after a restart");
-            }
+                .and_then(|path| save_remote_config(&path, &config)));
             Json(status).into_response()
         }
         Err(err) => (
@@ -1142,6 +1193,13 @@ mod tests {
         dir
     }
 
+    fn project_recent_sessions(
+        sessions: Vec<SessionSummary>, may_resume: impl Fn(Provider, &str) -> bool,
+    ) -> Vec<RemoteRecentSession> {
+        let candidates: Vec<_> = sessions.into_iter().filter_map(project_recent_session).collect();
+        balanced_recent_sessions(&candidates, may_resume)
+    }
+
     #[test]
     fn recent_sessions_expose_only_resumable_shared_metadata() {
         use models::ProviderKind::{Antigravity, Claude, Codex};
@@ -1202,6 +1260,30 @@ mod tests {
         assert_eq!(wire[1]["cli_resumable"], false);
         assert_eq!(wire[1]["project"], "project");
         assert_eq!(wire[0]["message_count"], 3);
+    }
+
+    #[test]
+    fn visibility_precedes_provider_shares_and_unused_slots_are_filled() {
+        use models::ProviderKind::{Antigravity, Claude, Codex};
+        let sessions = [Codex, Claude, Antigravity].into_iter().flat_map(|kind| {
+            (0..90).map(move |i| session(&i.to_string(), Some(if i < 40 { "hidden" } else { "visible" }), kind))
+        }).collect();
+        let visible = project_recent_sessions(sessions, |_, id| id == "visible");
+        for provider in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
+            assert_eq!(visible.iter().filter(|s| s.provider == provider).count(), 30);
+        }
+    }
+
+    #[test]
+    fn workspace_dedup_preserves_the_first_unicode_spelling() {
+        let paths = ["/work/e\u{301}/\u{1100}\u{1161}", "/work/é/가", "/work/É/가"];
+        let listed = paths.iter().map(|path| {
+            let mut s = session("id", Some("id"), models::ProviderKind::Claude);
+            s.cwd = Some((*path).to_owned());
+            s
+        }).collect();
+        let projected = project_recent_cwds(&project_recent_sessions(listed, |_, _| true));
+        assert_eq!(projected.iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), [paths[0], paths[2]]);
     }
 
     #[test]
@@ -1366,6 +1448,25 @@ mod tests {
             let prompt = continuation_prompt(&detail, empty);
             assert!(prompt.ends_with("then wait for my next message."));
         }
+    }
+
+    #[test]
+    fn failed_settings_save_is_visible_and_preserves_the_tunnel_warning() {
+        let mut status = remote::RemoteGateway::default().status();
+        status.last_error = Some("waiting for tunnel".into());
+        let dir = temp_dir();
+        let saved = save_remote_config(&dir, &RemoteConfig::default());
+        record_settings_result(&mut status, saved);
+        assert_eq!(status.last_error.as_deref(), Some("waiting for tunnel. Remote gateway settings were not saved"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_errors_distinguish_bad_input_from_checkout_failures() {
+        for code in ["not_a_git_repo", "git_repo_has_no_commits", "cwd_not_found"] {
+            assert_eq!(git_error(code.into()).status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(git_error("worktree_create_failed".into()).status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
