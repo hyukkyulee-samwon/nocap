@@ -14,8 +14,10 @@ import com.nocap.mobile.ui.DrawerRules
 import com.nocap.mobile.ui.ThreadLink
 import com.nocap.mobile.ui.WorkspaceRules
 import com.nocap.mobile.ui.recentChatPreviewColor
+import com.nocap.mobile.ui.submitPlan
 import com.nocap.mobile.ui.wireAnswers
 import com.nocap.mobile.ui.AgentInboxStatus
+import com.nocap.mobile.ui.isRunningStatus
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.ChatCommand
 import com.nocap.mobile.ui.SlashSuggestion
@@ -142,13 +144,14 @@ class CoreModelsTest {
         }
     }
 
-    @Test fun steerRequiresAnActiveRunningCodexTurnAndCapability() {
+    @Test fun steerRequiresAnActiveRunningTurnAndProviderCapability() {
         assertTrue(ComposerRules.canSteer(Provider.Codex, "running", "turn", true))
         for (status in listOf("idle", "needs_approval", "stopping", "error"))
             assertFalse(ComposerRules.canSteer(Provider.Codex, status, "turn", true))
         assertFalse(ComposerRules.canSteer(Provider.Codex, "running", null, true))
         assertFalse(ComposerRules.canSteer(Provider.Codex, "running", "turn", false))
-        assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
+        assertTrue(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
+        assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", false))
     }
 
     private fun palette(
@@ -158,7 +161,7 @@ class CoreModelsTest {
     @Test fun eachProviderOffersItsOwnCommandsAndNoneOfAnothers() {
         val codex = palette(Provider.Codex)
         assertEquals(listOf("/side", "/review", "/compact", "/fork", "/diff", "/new", "/clear", "/status", "/mcp",
-            "/skills", "/help"), codex)
+            "/skills", "/usage", "/help"), codex)
         assertFalse("/btw" in codex)
 
         val claude = palette(Provider.Claude)
@@ -183,9 +186,10 @@ class CoreModelsTest {
 
         val antigravity = palette(Provider.Antigravity)
         assertEquals(listOf("/btw", "/goal", "/compact", "/plan", "/browser", "/computer", "/grill-me", "/teamwork", "/learn",
-            "/boost", "/diff", "/fork", "/clear", "/usage", "/mcp", "/plugin", "/skills", "/swarm", "/automation", "/help"),
+            "/boost", "/diff", "/fork", "/clear", "/usage", "/skills", "/swarm", "/automation", "/help"),
             antigravity)
-        for (absent in listOf("/side", "/status")) assertFalse(absent, absent in antigravity)
+        for (absent in listOf("/side", "/status", "/mcp", "/plugin")) assertFalse(absent, absent in antigravity)
+        assertEquals(listOf("/usage"), palette(Provider.Antigravity, "/quota"))
 
         for (provider in Provider.entries) {
             val own = ComposerRules.localCommands(provider)
@@ -210,11 +214,31 @@ class CoreModelsTest {
         assertTrue(palette(Provider.Antigravity, "/new").isEmpty())
     }
 
+    @Test fun planWithAPromptUsesOneCommandAndBarePlanOnlyEditsSettings() {
+        val claude = ProviderSettings.Claude(model = "fixture", permissionMode = "default")
+        val agy = ProviderSettings.Antigravity(model = "fixture", mode = "auto")
+        for ((current, planned) in listOf(claude to claude.copy(permissionMode = "plan"), agy to agy.copy(mode = "plan"))) {
+            val edits = mutableListOf<ProviderSettings>()
+            val turns = mutableListOf<Pair<String, ProviderSettings>>()
+            fun send(prompt: String, settings: ProviderSettings) = turns.add(prompt to settings)
+
+            assertTrue(ChatCommand.Plan("check this").submitPlan(current, edits::add, ::send))
+            assertEquals(listOf("check this" to planned), turns)
+            assertTrue(edits.isEmpty())
+
+            assertTrue(ChatCommand.Plan(" ").submitPlan(current, edits::add, ::send))
+            assertEquals(listOf(planned), edits)
+            assertEquals(1, turns.size)
+            assertFalse(ChatCommand.Plan("retry").submitPlan(current, edits::add) { _, _ -> false })
+            assertEquals(1, edits.size)
+        }
+    }
+
     @Test fun aStaleCatalogueCannotBleedAnotherProvidersCommands() {
         // The Mac lists these as built-ins for every provider, whether or not the provider has them.
-        val names = listOf("btw", "side", "review", "status", "compact")
+        val names = listOf("btw", "side", "review", "status", "compact", "mcp", "plugin")
         val absent = mapOf(Provider.Codex to listOf("/btw"), Provider.Claude to listOf("/side", "/review"),
-            Provider.Antigravity to listOf("/side", "/status"))
+            Provider.Antigravity to listOf("/side", "/status", "/mcp", "/plugin"))
         for (provider in Provider.entries) {
             val palettes = listOf(palette(provider, entries = names.map { SlashCommandInfo(it) }), palette(provider, advertised = names),
                 palette(provider, advertised = names.map { "/" + it.uppercase() }))
@@ -297,7 +321,7 @@ class CoreModelsTest {
         val useSide = ChatCommand.Hint(R.string.wrong_side_cmd_codex)
         val useBtw = ChatCommand.Hint(R.string.wrong_side_cmd_btw)
         assertNotEquals(useSide, useBtw)
-        for (draft in listOf("/btw hi", "/btw", "/BTW\t질문", "/btw\n")) {
+        for (draft in listOf("/btw hi", " /btw hi", "/btw", "/BTW\t질문", "/btw\n")) {
             assertEquals(draft, useSide, ComposerRules.dispatch(draft, Provider.Codex))
         }
         for (provider in listOf(Provider.Claude, Provider.Antigravity)) for (draft in listOf("/side hi", "/side", "/SIDE\t질문", "/side\n")) {
@@ -306,6 +330,7 @@ class CoreModelsTest {
 
         for (provider in Provider.entries) {
             val side = ComposerRules.sideCommand(provider)
+            assertEquals(ChatCommand.SideChat("hi"), ComposerRules.dispatch(" \t$side hi", provider))
             assertEquals(ChatCommand.SideChat(""), ComposerRules.dispatch("$side ", provider))
             assertEquals(ChatCommand.SideChat("첫 줄\n둘째 줄"), ComposerRules.dispatch(side.uppercase() + "\t첫 줄\n둘째 줄 ", provider))
             // Neither side command is ever sent to a provider as a prompt.
@@ -313,7 +338,7 @@ class CoreModelsTest {
                 assertNotEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
             }
             // Only the whole command counts, and only at the start of the draft.
-            for (draft in listOf("/btween", "/sidebar", "\$btw", "\$side", "say /side", " /btw literal", "side", "btw hi")) {
+            for (draft in listOf("/btween", "/sidebar", "\$btw", "\$side", "say /side", "say /btw literal", "side", "btw hi")) {
                 assertEquals(draft, ChatCommand.Send, ComposerRules.dispatch(draft, provider))
             }
         }
@@ -321,7 +346,7 @@ class CoreModelsTest {
 
     @Test fun localCommandsRunInTheAppOnlyOnProvidersThatHaveThem() {
         for (provider in Provider.entries) {
-            assertEquals(ChatCommand.Diff, ComposerRules.dispatch("/Diff\n", provider))
+            assertEquals(ChatCommand.Diff, ComposerRules.dispatch(" /Diff\n", provider))
             assertEquals(ChatCommand.Fork, ComposerRules.dispatch("/fork", provider))
             assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/clear ", provider))
             // With arguments, or by any other name, a command is the provider's to run.
@@ -334,10 +359,10 @@ class CoreModelsTest {
         assertEquals(ChatCommand.Fork, ComposerRules.dispatch("/branch", Provider.Claude))
         assertEquals(ChatCommand.Send, ComposerRules.dispatch("/branch", Provider.Codex))
         assertEquals(ChatCommand.Send, ComposerRules.dispatch("/branch", Provider.Antigravity))
-        // /new starts over in Codex and, as an alias of /clear, in Claude. /reset is Claude's alone.
+        // /new starts over on every provider. /reset is Claude's alone.
         assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/new", Provider.Codex))
         assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/NEW ", Provider.Claude))
-        assertEquals(ChatCommand.Send, ComposerRules.dispatch("/new", Provider.Antigravity))
+        assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/new", Provider.Antigravity))
         assertEquals(ChatCommand.Clear, ComposerRules.dispatch("/reset", Provider.Claude))
         assertEquals(ChatCommand.Send, ComposerRules.dispatch("/reset", Provider.Codex))
         assertEquals(ChatCommand.Send, ComposerRules.dispatch("/reset", Provider.Antigravity))
@@ -942,7 +967,8 @@ class CoreModelsTest {
         assertFalse(TranscriptRules.visible(chatItem("session:x", "system", "artifact", metadata = """{"type":"system","subtype":"init"}""")))
         assertFalse(TranscriptRules.visible(chatItem("result:t1", "system", "artifact", metadata = """{"type":"result"}""")))
         assertFalse(TranscriptRules.visible(chatItem("init", "system", "artifact")))
-        // A system item is bookkeeping whatever it carries, and an artifact with nothing to read is an empty card.
+        // System errors remain readable alongside ordinary messages.
+        assertTrue(TranscriptRules.visible(chatItem("error", "system", "error", text = "Turn failed")))
         assertFalse(TranscriptRules.visible(chatItem("s1", "system", "message", text = "internal note")))
         assertFalse(TranscriptRules.visible(chatItem("a0", "assistant", "artifact", text = "  \n", title = " ", metadata = """{"type":"new_block"}""")))
 
@@ -954,6 +980,34 @@ class CoreModelsTest {
         assertTrue(TranscriptRules.visible(chatItem("t1", "assistant", "tool_call", toolName = "Read")))
         assertTrue(TranscriptRules.visible(chatItem("e1", "assistant", "error")))
         assertTrue(TranscriptRules.visible(chatItem("r1", "assistant", "reasoning")))
+    }
+
+    @Test fun focusBelongsOnlyToTheActiveTurn() {
+        val old = chatItem("f1", "assistant", "artifact", "Old focus", "focus").copy(turnId = "one")
+        val first = old.copy(id = "f2", turnId = "two", text = "First focus")
+        val last = first.copy(id = "f3", text = " Latest focus\nFurther detail ")
+        val items = listOf(old, first, last)
+        assertFalse(items.any(TranscriptRules::visible))
+        assertEquals("Latest focus", TranscriptRules.activeFocus(items, "two"))
+        assertNull(TranscriptRules.activeFocus(items, null))
+        assertNull(TranscriptRules.activeFocus(items, "three"))
+    }
+
+    @Test fun antigravityItemStatusesIgnoreCase() {
+        for (status in listOf("ACTIVE", "running", "inProgress", "IN_PROGRESS")) assertTrue(isRunningStatus(status))
+        assertFalse(isRunningStatus("DONE"))
+        assertFalse(isRunningStatus(null))
+    }
+
+    @Test fun writeOnlyPairingsUsePlanForNewAndExistingAntigravitySettings() {
+        val defaults = ProviderSettings.Antigravity()
+        val existing = defaults.copy(mode = "auto", model = "fixture", effort = "high")
+        for (settings in listOf(defaults, existing)) {
+            assertEquals(settings.copy(mode = "plan"), SettingsRules.forApprovalScope(settings, false))
+            assertEquals(settings, SettingsRules.forApprovalScope(settings, true))
+        }
+        val claude = ProviderSettings.Claude()
+        assertEquals(claude, SettingsRules.forApprovalScope(claude, false))
     }
 
     @Test fun everyWireErrorCodeHasASentence() {
@@ -1265,6 +1319,16 @@ class CoreModelsTest {
 
     private fun approval(id: String) = ApprovalRequest(id, "thread", provider = Provider.Claude, kind = "user_input",
         title = id, revision = 1uL, createdAt = time)
+
+    @Test fun onlyDecliningAClaudePlanSendsOptionalFeedback() {
+        val request = approval("plan").copy(toolName = "ExitPlanMode")
+        assertEquals(mapOf("feedback" to listOf("Keep the tests")), request.wireAnswers("decline", emptyMap(), " Keep the tests "))
+        assertNull(request.wireAnswers("decline", emptyMap(), "  "))
+        assertNull(request.wireAnswers("accept", emptyMap(), "Keep the tests"))
+        assertNull(request.wireAnswers("cancel", emptyMap(), "Keep the tests"))
+        assertNull(request.copy(toolName = "Edit").wireAnswers("decline", emptyMap(), "Keep the tests"))
+        assertNull(request.copy(provider = Provider.Codex).wireAnswers("decline", emptyMap(), "Keep the tests"))
+    }
 
     @Test fun approvalSuccessRequiresAnotherExplicitSelectionEvenWhenTheIndexIsLate() {
         val first = approval("a")

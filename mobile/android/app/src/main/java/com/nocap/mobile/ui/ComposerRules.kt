@@ -31,8 +31,9 @@ internal data class SlashSuggestion(
 )
 
 internal object ComposerRules {
+    @Suppress("UNUSED_PARAMETER") // The provider capability is authoritative.
     fun canSteer(provider: Provider, status: String, activeTurnId: String?, supportsSteer: Boolean): Boolean =
-        provider == Provider.Codex && supportsSteer && status == "running" && activeTurnId != null
+        supportsSteer && status == "running" && activeTurnId != null
 
     // Tap-to-send deliberately ignores IME composition: the last Hangul syllable
     // (and Gboard's current word) stays in composition until a space is typed,
@@ -63,7 +64,7 @@ internal object ComposerRules {
         own("/compact", R.string.slash_compact), own("/fork", R.string.slash_fork),
         own("/diff", R.string.slash_diff), own("/new", R.string.slash_new), own("/clear", R.string.slash_clear),
         own("/status", R.string.slash_status), own("/mcp", R.string.slash_mcp), own("/skills", R.string.slash_skills),
-        own("/help", R.string.slash_help),
+        own("/usage", R.string.slash_usage), own("/help", R.string.slash_help),
     )
     private val claude = listOf(
         own("/btw", R.string.slash_btw, QUESTION), own("/compact", R.string.slash_compact),
@@ -80,8 +81,8 @@ internal object ComposerRules {
         own("/plan", R.string.slash_plan), own("/browser", R.string.slash_browser), own("/computer", R.string.slash_computer),
         own("/grill-me", R.string.slash_grill_me), own("/teamwork", R.string.slash_teamwork), own("/learn", R.string.slash_learn),
         own("/boost", R.string.slash_boost), own("/diff", R.string.slash_diff), own("/fork", R.string.slash_fork),
-        own("/clear", R.string.slash_clear), own("/usage", R.string.slash_usage), own("/mcp", R.string.slash_mcp),
-        own("/plugin", R.string.slash_plugin), own("/skills", R.string.slash_skills), own("/swarm", R.string.slash_swarm),
+        own("/clear", R.string.slash_clear), own("/usage", R.string.slash_usage, null, "quota"),
+        own("/skills", R.string.slash_skills), own("/swarm", R.string.slash_swarm),
         own("/automation", R.string.slash_automation), own("/help", R.string.slash_help),
     )
 
@@ -96,7 +97,7 @@ internal object ComposerRules {
     private fun retired(provider: Provider): Set<String> = when (provider) {
         Provider.Codex -> emptySet()
         Provider.Claude -> setOf("/review")
-        Provider.Antigravity -> setOf("/status")
+        Provider.Antigravity -> setOf("/status", "/mcp", "/plugin")
     }
 
     private fun otherSideCommand(provider: Provider) = if (provider == Provider.Codex) "/btw" else "/side"
@@ -173,9 +174,10 @@ internal object ComposerRules {
      * has it; typed on another provider it gets a hint and is never sent as a prompt.
      */
     fun dispatch(draft: String, provider: Provider): ChatCommand {
-        if (!draft.startsWith('/')) return ChatCommand.Send
-        val token = draft.takeWhile { !it.isWhitespace() }
-        val args = draft.drop(token.length).trim()
+        val trimmed = draft.trimStart()
+        if (!trimmed.startsWith('/')) return ChatCommand.Send
+        val token = trimmed.takeWhile { !it.isWhitespace() }
+        val args = trimmed.drop(token.length).trim()
         val name = token.lowercase()
         if (name == sideCommand(provider)) return ChatCommand.SideChat(args)
         if (name == "/btw") return ChatCommand.Hint(R.string.wrong_side_cmd_codex)
@@ -190,8 +192,7 @@ internal object ComposerRules {
             "/diff" -> ChatCommand.Diff
             "/fork" -> ChatCommand.Fork
             "/branch" -> if (provider == Provider.Claude) ChatCommand.Fork else ChatCommand.Send
-            "/clear" -> ChatCommand.Clear
-            "/new" -> if (provider == Provider.Antigravity) ChatCommand.Send else ChatCommand.Clear
+            "/clear", "/new" -> ChatCommand.Clear
             // Claude's other name for /clear.
             "/reset" -> if (provider == Provider.Claude) ChatCommand.Clear else ChatCommand.Send
             else -> ChatCommand.Send

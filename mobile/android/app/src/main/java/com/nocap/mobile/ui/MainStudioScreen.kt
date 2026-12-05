@@ -177,6 +177,17 @@ private class HomeState(tab: Int = 0, query: String = "", filter: String? = null
     }
 }
 
+internal fun ChatCommand.Plan.submitPlan(
+    current: ProviderSettings, editSettings: (ProviderSettings) -> Boolean, sendTurn: (String, ProviderSettings) -> Boolean,
+): Boolean {
+    val planned = when (current) {
+        is ProviderSettings.Claude -> current.copy(permissionMode = "plan")
+        is ProviderSettings.Antigravity -> current.copy(mode = "plan")
+        is ProviderSettings.Codex -> return false
+    }
+    return if (prompt.isBlank()) editSettings(planned) else sendTurn(prompt, planned)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapViewModel) {
@@ -361,25 +372,29 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             drafts.SaveableStateProvider(thread.threadId) {
                                 val draft = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
                                 var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
-                                Composer(thread, capability, effectiveAllowWrite, canWrite,
-                                    settings = if (liveSettings) thread.settings else nextTurnSettings,
-                                    turnSettings = if (liveSettings) null else nextTurnSettings, rateLimit = snapshot?.rateLimit,
-                                    onSettings = { if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it },
+                                var settingsEdited by key(thread.settings) {
+                                    rememberSaveable(thread.threadId) { mutableStateOf(false) }
+                                }
+                                val current = if (!liveSettings && settingsEdited) nextTurnSettings else thread.settings
+                                val settings = SettingsRules.forApprovalScope(current, effectiveAllowApprovals)
+                                fun editSettings(updated: ProviderSettings): Boolean {
+                                    if (liveSettings) return studio.updateSettings(thread.threadId, updated)
+                                    nextTurnSettings = updated
+                                    settingsEdited = true
+                                    return true
+                                }
+                                fun sendTurn(prompt: String, turnSettings: ProviderSettings?): Boolean {
+                                    val queued = studio.sendTurn(thread.threadId, prompt, turnSettings)
+                                    if (queued) settingsEdited = false
+                                    return queued
+                                }
+                                Composer(thread, capability, effectiveAllowWrite, canWrite, allowApprovals = effectiveAllowApprovals,
+                                    settings = settings, turnSettings = if (!liveSettings && settingsEdited) settings else null,
+                                    rateLimit = snapshot?.rateLimit, onSendTurn = ::sendTurn, onSettings = { editSettings(it) },
                                     studio = studio, skin = skin, draftState = draft, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
-                                            is ChatCommand.Plan -> {
-                                                val current = if (liveSettings) thread.settings else nextTurnSettings
-                                                val planned = when (current) {
-                                                    is ProviderSettings.Claude -> current.copy(permissionMode = "plan")
-                                                    is ProviderSettings.Antigravity -> current.copy(mode = "plan")
-                                                    is ProviderSettings.Codex -> current
-                                                }
-                                                if (liveSettings) studio.updateSettings(thread.threadId, planned) else nextTurnSettings = planned
-                                                if (action.prompt.isNotBlank()) {
-                                                    studio.sendTurn(thread.threadId, action.prompt, if (liveSettings) null else planned)
-                                                } else true
-                                            }
+                                            is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings, ::sendTurn)
                                             ChatCommand.Fork -> studio.forkThread(thread)
                                             ChatCommand.Diff -> {
                                                 showDiff = true
@@ -490,8 +505,7 @@ private fun HomeScreen(
     val refused = studio.createAck?.takeUnless { it.ok }
     val readOnly = { Toast.makeText(context, R.string.read_only_hint, Toast.LENGTH_SHORT).show() }
     val openRecent: (RemoteRecentSession) -> Unit = { row ->
-        // Resuming starts a thread on the Mac, which a read-only pairing may not do. Say so.
-        if (row.cliResumable && !allowWrite) readOnly() else studio.resumeSession(row)
+        if (allowWrite) studio.resumeSession(row) else studio.openSessionPreview(row)
     }
     val closeLive: (HarnessThreadSummary) -> Unit = { row ->
         // A chat that is still working is not closed on a stray tap.
@@ -561,7 +575,7 @@ private fun HomeScreen(
                         onOpen = { studio.selectThread(row.threadId) })
                 }
                 items(recents, key = { "recent:" + it.rowKey }) { row ->
-                    RecentChatRow(row, studio, refused, Modifier.animateItem()) { openRecent(row) }
+                    RecentChatRow(row, studio, refused, allowWrite, Modifier.animateItem()) { openRecent(row) }
                 }
             } else LazyColumn(Modifier.fillMaxSize(), projectList, listPadding) {
                 if (groups.isEmpty()) item(key = "empty") { EmptyHome(online) }
@@ -581,7 +595,7 @@ private fun HomeScreen(
                             onOpen = { studio.selectThread(row.threadId) })
                     }
                     items(group.recentSessions, key = { "project:${group.key}:recent:${it.rowKey}" }) { row ->
-                        RecentChatRow(row, studio, refused, Modifier.padding(start = 12.dp).animateItem(), showProject = false) { openRecent(row) }
+                        RecentChatRow(row, studio, refused, allowWrite, Modifier.padding(start = 12.dp).animateItem(), showProject = false) { openRecent(row) }
                     }
                 }
             }
@@ -824,7 +838,7 @@ private fun ChatRow(
 /** An archived Mac session. Its row carries the progress, or the refusal, of the resume it was tapped for. */
 @Composable
 private fun RecentChatRow(
-    row: RemoteRecentSession, studio: NocapViewModel, refused: CommandAckState?, modifier: Modifier = Modifier,
+    row: RemoteRecentSession, studio: NocapViewModel, refused: CommandAckState?, allowWrite: Boolean, modifier: Modifier = Modifier,
     showProject: Boolean = true, onOpen: () -> Unit,
 ) {
     val target = studio.resumeTarget == row.rowKey
@@ -832,7 +846,7 @@ private fun RecentChatRow(
     ChatRow(row.providerKind, row.title, DrawerRules.projectLabel(row).takeIf { showProject }, row.updatedAt, modifier,
         snippet = remember(row.preview) { row.preview?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() },
         desktopOnly = !row.cliResumable, worktree = InboxRules.worktreeBadge(row.cwd),
-        enabled = row.providerKind != null && (!row.cliResumable || !studio.commandPending), opening = target && studio.opening,
+        enabled = row.providerKind != null && (!allowWrite || !row.cliResumable || !studio.commandPending), opening = target && studio.opening,
         problem = refused?.takeIf { target }?.let { it.error ?: stringResource(R.string.command_declined) }, onOpen = onOpen)
 }
 
@@ -1026,11 +1040,11 @@ internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSk
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 12.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(thread.provider.label, color = tone, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-        if (thread.status == "running") {
+        if (isRunningStatus(thread.status)) {
             CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = tone)
         }
         threadStatusLabel(thread.status)?.let {
-            Text(it, style = MaterialTheme.typography.labelSmall, color = when (thread.status) {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = when (thread.status.lowercase()) {
                 "needs_approval" -> amber()
                 "error" -> MaterialTheme.colorScheme.error
                 else -> skin.inkMuted

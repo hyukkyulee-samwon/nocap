@@ -62,7 +62,7 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
         if (session.paired) replacing = invite else studio.pairAndConnect(invite.endpoint, invite.code, device)
     }
 
-    fun applyPairingLink(value: String, connect: Boolean) {
+    fun applyPairingLink(value: String) {
         val parsed = try {
             PairingUriParser.parse(value)
         } catch (failure: IllegalArgumentException) {
@@ -73,13 +73,13 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
         code = parsed.code
         link = ""
         error = null
-        if (connect) pair(parsed) else studio.clearError()
+        pair(parsed)
     }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         val scanned = result.contents
         when {
-            scanned != null -> applyPairingLink(scanned, connect = true)
+            scanned != null -> applyPairingLink(scanned)
             // The scanner closes without a result both when the user backs out and when camera access is refused.
             result.originalIntent?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true -> {
                 error = cameraDenied
@@ -141,16 +141,12 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
                     AnimatedVisibility(manual) {
                         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             // Shown as typed: a masked link cannot be checked, and its code works only once.
-                            OutlinedTextField(link, { typed ->
-                                link = typed
-                                // A complete link (usually a paste) connects straight away.
-                                if (runCatching { PairingUriParser.parse(typed) }.isSuccess) applyPairingLink(typed, connect = true)
-                            }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.pairing_link)) },
+                            OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.pairing_link)) },
                                 placeholder = { Text("nocap://pair?…") }, singleLine = true, enabled = editable,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                                 trailingIcon = {
                                     TextButton(enabled = link.isNotBlank() && editable, onClick = {
-                                        applyPairingLink(link, connect = true)
+                                        applyPairingLink(link)
                                     }) { Text(stringResource(R.string.use_link)) }
                                 })
                             HorizontalDivider(Modifier.padding(vertical = 2.dp))

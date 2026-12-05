@@ -93,7 +93,8 @@ internal fun NewThreadDialog(
             ?: capabilities.firstOrNull { it.available }?.provider
             ?: Provider.Codex)
     }
-    var settings by rememberSaveable(provider, stateSaver = providerSettingsSaver) { mutableStateOf(provider.defaultSettings()) }
+    var selectedSettings by rememberSaveable(provider, stateSaver = providerSettingsSaver) { mutableStateOf(provider.defaultSettings()) }
+    val settings = SettingsRules.forApprovalScope(selectedSettings, allowApprovals)
     val offered = remember(workspaces, provider) { WorkspaceRules.forProvider(workspaces, provider) }
     // The folder follows the provider (and a late-arriving list) until the user picks or types one.
     var cwdChosen by rememberSaveable { mutableStateOf(!initialCwd.isNullOrBlank()) }
@@ -184,7 +185,7 @@ internal fun NewThreadDialog(
                         style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
-            SettingsRibbon(settings, capability, form.editable && capability?.available == true) { settings = it }
+            SettingsRibbon(settings, capability, form.editable && capability?.available == true, allowApprovals) { selectedSettings = it }
             OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.initial_prompt)) },
                 enabled = form.editable, minLines = 2, maxLines = 5)
             if (attemptId != null && opening) {
