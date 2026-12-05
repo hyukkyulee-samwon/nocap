@@ -1,0 +1,82 @@
+package com.nocap.mobile.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import com.nocap.mobile.R
+import com.nocap.mobile.core.MobileUiState
+import com.nocap.mobile.core.WsClientMsg
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SideChatBottomSheet(
+    side: SideChatSession, state: MobileUiState, studio: NocapViewModel, skin: ProviderChatSkin,
+    canWrite: Boolean, onInsert: (String) -> Unit,
+) {
+    val id = side.threadId
+    val snapshot = state.activeSnapshot?.takeIf { id != null && it.thread.threadId == id && state.selectedThreadId == id }
+    val thread = state.threads.find { it.threadId == id } ?: snapshot?.thread
+    val capability = state.capabilities.find { it.provider == side.parent.provider }
+    val reply = remember(snapshot?.items) {
+        snapshot?.items?.lastOrNull { it.kind == "message" && it.role == "assistant" && it.text.isNotBlank() }?.text
+    }
+    var question by rememberSaveable(side.parent.threadId, id) { mutableStateOf(if (id == null) side.initialQuestion else "") }
+    val command = studio.sideCommand
+    val ack = command?.ack
+    LaunchedEffect(id, ack) {
+        val message = command?.message as? WsClientMsg.SendTurn
+        if (ack?.ok == true && id != null && message != null && message.threadId == id) {
+            if (question == message.prompt) question = ""
+            studio.consumeCommand("composer:$id", ack.commandId)
+        }
+    }
+    val idle = id == null || (snapshot != null && thread != null && thread.activeTurnId == null && thread.status in setOf("idle", "error"))
+    val usable = canWrite && capability?.available == true
+    ModalBottomSheet(onDismissRequest = studio::dismissSideChat,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = skin.sheet, contentColor = skin.ink) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.88f).imePadding().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.side_chat), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = { id?.let(studio::selectThread) }, enabled = id != null && state.selectedThreadId == id) {
+                    Text(stringResource(R.string.side_full_screen))
+                }
+            }
+            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage?.totalTokens)
+            HorizontalDivider(color = skin.divider)
+            if (id != null) ChatCanvas(snapshot, skin, Modifier.weight(1f)) else {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    if (command != null && ack == null) CircularProgressIndicator(color = skin.accentInk)
+                    else Text(stringResource(R.string.side_context), color = skin.inkMuted)
+                }
+            }
+            if (reply != null) TextButton(onClick = { onInsert(reply) }) { Text(stringResource(R.string.side_insert)) }
+            val error = if (ack != null && !ack.ok) ack.error ?: stringResource(R.string.command_declined) else thread?.lastError
+            if (error != null) Text(errorText(error), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(question, { question = it }, Modifier.weight(1f), maxLines = 4,
+                    readOnly = command != null && ack == null,
+                    placeholder = { Text(stringResource(R.string.side_question)) })
+                val turn = thread?.activeTurnId
+                val canStop = canWrite && capability?.supportsInterrupt == true && thread?.status != "stopping"
+                if (id != null && turn != null) {
+                    IconButton(onClick = { studio.interruptTurn(id, turn) }, enabled = canStop) {
+                        Icon(Icons.Default.Stop, stringResource(R.string.stop))
+                    }
+                } else {
+                    FilledIconButton(onClick = { studio.sendSideQuestion(question) }, enabled = usable && idle && question.isNotBlank()) {
+                        Icon(Icons.Default.ArrowUpward, stringResource(R.string.send))
+                    }
+                }
+            }
+        }
+    }
+}

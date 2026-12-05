@@ -9,7 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -32,6 +32,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
@@ -56,7 +59,7 @@ private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
 @Composable
 internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
-    val rows = snapshot?.items.orEmpty().filter(TranscriptRules::visible)
+    val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
     if (rows.isEmpty()) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
@@ -69,6 +72,8 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
     }
 
     val list = rememberLazyListState()
+    var expandedGroups by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 }
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
     var following by rememberSaveable { mutableStateOf(true) }
@@ -84,7 +89,7 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
         }
     }
     // What the reader just sent belongs on screen, wherever they had scrolled to.
-    val lastSent = rows.lastOrNull { it.isFromUser }?.id
+    val lastSent = rows.lastOrNull { it.first().isFromUser }?.first()?.id
     var seenSent by rememberSaveable { mutableStateOf(lastSent) }
     LaunchedEffect(lastSent) {
         if (lastSent != seenSent) {
@@ -98,7 +103,7 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
-        if (following && !list.isScrollInProgress) list.requestScrollToItem(rows.size)
+        if (following && !list.isScrollInProgress) list.requestScrollToItem(footer)
     }
     val awayFromEnd by remember { derivedStateOf { list.canScrollForward } }
     Box(modifier.fillMaxWidth()) {
@@ -106,9 +111,18 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
             LazyColumn(Modifier.fillMaxSize(), state = list,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                itemsIndexed(rows, key = { _, item -> item.id }) { index, item ->
-                    // The provider's mark opens each reply, not every row of it.
-                    ChatRow(item, skin, opensReply = index == 0 || rows[index - 1].isFromUser)
+                rows.forEachIndexed { index, steps ->
+                    val id = steps.first().id
+                    val expanded = steps.size > 1 && id in expandedGroups
+                    item(key = "row:$id") {
+                        ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser, expanded = expanded) {
+                            if (!expanded) following = false
+                            expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
+                        }
+                    }
+                    if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
+                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin) }
+                    }
                 }
                 item(key = 0) { Spacer(Modifier.height(1.dp)) }
             }
@@ -118,7 +132,7 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
             enter = fadeIn(), exit = fadeOut()) {
             Surface(onClick = {
                 following = true
-                scope.launch { list.animateScrollToItem(rows.size) }
+                scope.launch { list.animateScrollToItem(footer) }
             }, modifier = Modifier.size(38.dp), shape = CircleShape, color = skin.composer, contentColor = skin.ink,
                 border = BorderStroke(1.dp, skin.composerBorder), shadowElevation = 3.dp) {
                 Box(contentAlignment = Alignment.Center) {
@@ -132,7 +146,8 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
 private val ChatItem.isFromUser get() = kind == "message" && role == "user"
 
 @Composable
-private fun ChatRow(item: ChatItem, skin: ProviderChatSkin, opensReply: Boolean) {
+private fun ChatRow(steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean, onToggle: () -> Unit) {
+    val item = steps.first()
     if (item.isFromUser) {
         UserMessage(item.text, skin)
         return
@@ -143,31 +158,63 @@ private fun ChatRow(item: ChatItem, skin: ProviderChatSkin, opensReply: Boolean)
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        when (item.kind) {
-            "message" -> {
-                if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
-                    style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                MarkdownText(item.text, style = skin.prose, skin = skin)
+        if (steps.size == 1) ChatItemBody(item, skin) else StepGroup(steps, skin, expanded, onToggle)
+    }
+}
+
+@Composable
+private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, onToggle: () -> Unit) {
+    val counts = remember(steps) { ToolCallRules.countSteps(steps) }
+    val active = steps.lastOrNull { isRunningStatus(it.status) }
+    val parts = listOfNotNull(
+        pluralStringResource(if (steps.all { it.status in completedStatuses }) R.plurals.chat_steps_done else R.plurals.chat_steps,
+            steps.size, steps.size),
+        if (counts.commands > 0) pluralStringResource(R.plurals.chat_commands, counts.commands, counts.commands) else null,
+        if (counts.files > 0) pluralStringResource(R.plurals.chat_files, counts.files, counts.files) else null,
+    )
+    val stateLabel = stringResource(if (expanded) R.string.steps_expanded else R.string.steps_collapsed)
+    Surface(onClick = onToggle, modifier = Modifier.semantics { stateDescription = stateLabel },
+        shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PulseDot(if (steps.any { it.status in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse, active != null)
+            Column(Modifier.weight(1f)) {
+                Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelLarge)
+                if (active != null) Text(active.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(active)
+                    ?: ToolCallRules.argument(active.command, active.metadata) ?: statusLabel(active.status).orEmpty(),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
             }
-            "reasoning" -> ReasoningStep(item, skin)
-            "tool_call", "subagent" -> ToolStep(item, skin)
-            "command" -> CommandStep(item, skin)
-            "diff", "file_change" -> ChangeStep(item, skin)
-            "plan" -> ChatCard(skin) {
-                Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
-                if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
-                item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin) }
-            }
-            else -> ChatCard(skin) {
-                val error = item.kind == "error"
-                Text(item.title ?: when (item.kind) {
-                    "error" -> stringResource(R.string.error)
-                    "artifact" -> stringResource(R.string.artifact)
-                    else -> SettingsRules.prettify(item.kind)
-                }, color = if (error) MaterialTheme.colorScheme.error else skin.accentInk, style = MaterialTheme.typography.titleSmall)
-                if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
-                item.metadata?.let { RawDetails(it) }
-            }
+            Chevron(expanded, skin.inkMuted)
+        }
+    }
+}
+
+@Composable
+private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin) {
+    when (item.kind) {
+        "message" -> {
+            if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
+                style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            MarkdownText(item.text, style = skin.prose, skin = skin)
+        }
+        "reasoning" -> ReasoningStep(item, skin)
+        "tool_call", "subagent" -> ToolStep(item, skin)
+        "command" -> CommandStep(item, skin)
+        "diff", "file_change" -> ChangeStep(item, skin)
+        "plan" -> ChatCard(skin) {
+            Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
+            if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+            item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin) }
+        }
+        else -> ChatCard(skin) {
+            val error = item.kind == "error"
+            Text(item.title ?: when (item.kind) {
+                "error" -> stringResource(R.string.error)
+                "artifact" -> stringResource(R.string.artifact)
+                else -> SettingsRules.prettify(item.kind)
+            }, color = if (error) MaterialTheme.colorScheme.error else skin.accentInk, style = MaterialTheme.typography.titleSmall)
+            if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+            item.metadata?.let { RawDetails(it) }
         }
     }
 }
@@ -196,12 +243,25 @@ private fun thoughtLabel(provider: Provider) =
 
 /** What a step shows once opened. Empty steps cannot be opened. */
 @Composable
-private fun StepBody(item: ChatItem, heading: String?, showCommand: Boolean = true) {
+private fun StepBody(item: ChatItem, heading: String?, detail: ToolDetails = remember(item) { ToolCallRules.details(item) }) {
     item.toolName?.takeIf { it != heading }?.let { Text(it, fontWeight = FontWeight.SemiBold) }
-    if (showCommand) item.command?.let { CodeBlock(it) }
+    detail.summary?.takeIf { it != heading }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    detail.command?.let { CodeBlock(it) }
+    ToolOperands(detail)
     item.cwd?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-    if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+    if (item.text.isNotBlank() && item.text != detail.output && item.text != detail.summary)
+        MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+    if (detail.output.isNotBlank()) {
+        if (item.kind == "reasoning") MarkdownText(detail.output, style = MaterialTheme.typography.bodyMedium)
+        else CodeBlock(detail.output)
+    }
+    detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
     item.metadata?.let { RawDetails(it) }
+}
+
+@Composable
+private fun ToolOperands(detail: ToolDetails) {
+    listOfNotNull(detail.location, detail.query, detail.pattern, detail.url).distinct().forEach { CodeBlock(it) }
 }
 
 private val ChatItem.hasStepBody get() = text.isNotEmpty() || command != null || cwd != null || metadata != null
@@ -223,6 +283,7 @@ private fun StepStatus(status: String?, skin: ProviderChatSkin, spinner: Boolean
 }
 
 private val failedStatuses = setOf("failed", "error")
+private val completedStatuses = setOf("completed", "done", "success")
 
 /** Body of an opened inline step: indented behind a hairline, as ChatGPT sets a thought. */
 @Composable
@@ -352,17 +413,22 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
 
 @Composable
 private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
-    val name = item.title ?: item.toolName ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
+    val name = item.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(item)
+        ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
     // Claude reports an edit as a tool call. It reads as the change it made, like any other provider's diff.
-    val patch = remember(item.kind, item.toolName, item.status, item.metadata) { ToolCallRules.itemDiff(item) }
-    if (patch != null) {
+    val patch = remember(item) { ToolCallRules.itemDiff(item) }
+    val details = remember(item) { ToolCallRules.details(item) }
+    if (patch != null && details.output.isBlank() && details.durationSeconds == null) {
         ChangeBlock(patch, name, item.status, skin, treeVerb = if (item.toolName == "Write") "Write" else "Update")
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    val argument = remember(item.command, item.metadata) { ToolCallRules.argument(item.command, item.metadata) }
+    val argument = remember(item) { ToolCallRules.argument(details.command, item.metadata) }
     val expanded = open.takeIf { item.hasStepBody }
-    val body: @Composable ColumnScope.() -> Unit = { StepBody(item, name) }
+    val body: @Composable ColumnScope.() -> Unit = {
+        patch?.let { ChangeBlock(it, name, item.status, skin) }
+        StepBody(item, name, details)
+    }
     when (skin.stepStyle) {
         StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }
@@ -378,31 +444,45 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
             }
             if (expanded == true) InlineBody(skin, body)
         }
-        StepStyle.Tree -> TreeStep(skin, name, argument, item.status, treeResult(item.status, item.text), expanded, { open = !open }, body)
+        StepStyle.Tree -> TreeStep(skin, name, argument, item.status, treeResult(item.status, details.output), expanded, { open = !open }, body)
         StepStyle.Card -> StepCard(skin, name, argument, item.status, expanded, { open = !open }, body = body)
     }
 }
 
 @Composable
 private fun CommandStep(item: ChatItem, skin: ProviderChatSkin) {
-    val command = item.command ?: item.title ?: stringResource(R.string.command)
+    val details = remember(item) { ToolCallRules.details(item) }
+    val command = details.command ?: item.title ?: stringResource(R.string.command)
+    val body: @Composable ColumnScope.() -> Unit = {
+        Terminal(command, item.cwd, details.output, skin)
+        details.summary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        ToolOperands(details)
+        details.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
+    }
     // Codex shows what it ran in place; the others fold it into a step that opens to the same block.
     if (skin.stepStyle == StepStyle.Inline) {
-        Terminal(command, item.cwd, item.text, skin)
+        Column(content = body)
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val line = remember(command) { command.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: command }
-    val body: @Composable ColumnScope.() -> Unit = { Terminal(command, item.cwd, item.text, skin) }
     if (skin.stepStyle == StepStyle.Tree) {
-        TreeStep(skin, "Bash", line, item.status, treeResult(item.status, item.text), open, { open = !open }, body)
+        TreeStep(skin, "Bash", line, item.status, treeResult(item.status, details.output), open, { open = !open }, body)
     } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, monoDetail = true, body = body)
 }
 
 @Composable
 private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
-    ChangeBlock(item.diff ?: item.text, item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff),
-        item.status, skin)
+    val detail = remember(item) { ToolCallRules.details(item) }
+    val diff = remember(item) { ToolCallRules.itemDiff(item) }
+    val title = item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        detail.summary?.takeIf { it != title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        ToolOperands(detail)
+        if (diff != null) ChangeBlock(diff, title, item.status, skin) else Text(title, style = MaterialTheme.typography.labelLarge)
+        detail.output.takeIf { it.isNotBlank() && it != diff }?.let { CodeBlock(it) }
+        detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
+    }
 }
 
 /** A change in the active skin's form. [treeVerb] is Claude Code's word for it: "Update" for an edit, "Write" for a new file. */

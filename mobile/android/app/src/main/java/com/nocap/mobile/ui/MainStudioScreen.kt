@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
@@ -51,6 +52,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,12 +84,12 @@ internal object ChangeRules {
 
     /** Codex and Antigravity report a change as its own item; Claude as an Edit or Write tool call. */
     fun isChange(item: ChatItem): Boolean = item.kind == "diff" || item.kind == "file_change" ||
-        (item.kind == "tool_call" && item.toolName in editTools && item.status !in failed)
+        (item.kind == "tool_call" && (item.toolName in editTools || !item.diff.isNullOrBlank()) && item.status !in failed)
 
     /** The unified diff [item] contributes, or "" when it carries none. */
     fun diff(item: ChatItem): String = when (item.kind) {
-        "diff", "file_change" -> item.diff ?: item.text
-        "tool_call" -> if (isChange(item)) claudePatch(item) else ""
+        "diff", "file_change" -> ToolCallRules.itemDiff(item).orEmpty()
+        "tool_call" -> if (isChange(item)) item.diff?.takeIf(String::isNotBlank) ?: claudePatch(item) else ""
         else -> ""
     }
 
@@ -187,9 +190,12 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     // The inbox is home. A chat, or a read-only transcript of a Mac session, opens over it and Back returns to it.
     val preview = session.previewSource?.takeUnless { session.homeVisible }
     val previewProvider = preview?.providerKind
-    val snapshot = state.activeSnapshot?.takeIf { !session.homeVisible && preview == null && it.thread.threadId == state.selectedThreadId }
+    val side = studio.sideChat
+    val mainId = side?.parent?.threadId ?: state.selectedThreadId
+    val snapshot = if (session.homeVisible || preview != null) null else
+        state.activeSnapshot?.takeIf { it.thread.threadId == mainId } ?: side?.parentSnapshot
     val thread = if (session.homeVisible || preview != null) null
-    else state.threads.find { it.threadId == state.selectedThreadId } ?: snapshot?.thread
+    else state.threads.find { it.threadId == mainId } ?: side?.parent ?: snapshot?.thread
     // Until the Mac confirms a selection, and once an open chat is closed, the inbox stays on screen.
     val detail = previewProvider != null || thread != null
     val capability = state.capabilities.find { it.provider == thread?.provider }
@@ -200,6 +206,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     var newChat by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     // The project folder the new chat was asked for, or null to let the dialog pick the newest one.
     var newChatCwd by rememberSaveable { mutableStateOf<String?>(null) }
+    var newChatProvider by rememberSaveable { mutableStateOf<Provider?>(null) }
     var preferences by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var confirmUnpair by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var showDiff by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
@@ -218,9 +225,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     // Codex reports one diff per turn. Claude and Antigravity report edits as items (Claude as
     // Edit/Write tool calls), so the latest turn's items stand in when there is no turn diff.
     val items = snapshot?.items.orEmpty()
-    val diffs = remember(snapshot?.latestDiff, items.filter(ChangeRules::isChange).map { Triple(it.id, it.status, (it.diff ?: it.text).length) }) {
+    val changes = remember(items) { items.filter(ChangeRules::isChange) }
+    val diffs = remember(snapshot?.latestDiff, changes) {
         val turnDiff = snapshot?.latestDiff?.takeIf { it.isNotBlank() }
-        if (turnDiff != null) listOf<Pair<String?, String>>(null to turnDiff) else ChangeRules.latestTurn(items)
+        if (turnDiff != null) listOf<Pair<String?, String>>(null to turnDiff) else ChangeRules.latestTurn(changes)
     }
     val changedLines = remember(diffs) { diffs.sumOf { DiffRules.summarize(it.second).changed } }
     val workspaces = remember(state.recentCwds, state.threads, state.recentSessions) {
@@ -236,6 +244,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             HomeScreen(state, session, studio, home, inboxList, projectList, allowWrite = effectiveAllowWrite, canWrite = canWrite,
                 problem = problem, onConnection = { preferences = true },
                 onNewChat = { cwd ->
+                    newChatProvider = null
                     newChatCwd = cwd
                     newChat = true
                 },
@@ -260,7 +269,6 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                             Text(displayTitle(preview?.title ?: thread?.title.orEmpty()), maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium,
                                                 fontFamily = skin.titleFont, fontWeight = FontWeight.SemiBold)
-                                            if (thread != null) ThreadStatusLine(thread, skin)
                                             if (preview != null) PreviewStatusLine(preview, skin)
                                         }
                                     }
@@ -271,6 +279,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     }
                                 },
                                 actions = {
+                                    if (thread != null && effectiveAllowWrite) IconButton(
+                                        onClick = { studio.openSideChat(thread) }, enabled = canWrite && capability?.available == true) {
+                                        Icon(Icons.Outlined.Forum, stringResource(R.string.side_chat))
+                                    }
                                     // Read-only pairings are explained where the composer would be; this one still needs saying.
                                     if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
                                     if (thread != null && approvals.isNotEmpty()) {
@@ -300,6 +312,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     titleContentColor = MaterialTheme.colorScheme.onBackground,
                                     actionIconContentColor = MaterialTheme.colorScheme.onBackground),
                             )
+                            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage?.totalTokens)
                             HorizontalDivider()
                         }
                     }) { bars ->
@@ -346,12 +359,40 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             UnavailableBanner(capability)
                             val liveSettings = capability?.supportsLiveSettings == true
                             drafts.SaveableStateProvider(thread.threadId) {
+                                val draft = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
                                 var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
                                 Composer(thread, capability, effectiveAllowWrite, canWrite,
                                     settings = if (liveSettings) thread.settings else nextTurnSettings,
                                     turnSettings = if (liveSettings) null else nextTurnSettings, rateLimit = snapshot?.rateLimit,
                                     onSettings = { if (liveSettings) studio.updateSettings(thread.threadId, it) else nextTurnSettings = it },
-                                    studio = studio, skin = skin)
+                                    studio = studio, skin = skin, draftState = draft, onLocalCommand = { action ->
+                                        when (action) {
+                                            is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
+                                            ChatCommand.Fork -> studio.forkThread(thread)
+                                            ChatCommand.Diff -> {
+                                                showDiff = true
+                                                true
+                                            }
+                                            ChatCommand.Clear -> {
+                                                newChatProvider = thread.provider
+                                                newChatCwd = thread.cwd
+                                                newChat = true
+                                                true
+                                            }
+                                            ChatCommand.Send -> false
+                                        }
+                                    })
+                                if (side != null && !side.returning) {
+                                    SideChatBottomSheet(side, state, studio, skin, canWrite) { reply ->
+                                        val old = draft.value
+                                        val start = old.selection.min
+                                        val prefix = if (start == old.text.length && old.text.lastOrNull()?.isWhitespace() == false) "\n" else ""
+                                        val inserted = prefix + reply
+                                        draft.value = TextFieldValue(old.text.replaceRange(start, old.selection.max, inserted),
+                                            TextRange(start + inserted.length))
+                                        studio.dismissSideChat()
+                                    }
+                                }
                             }
                         }
                     }
@@ -373,8 +414,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     }
 
     if (newChat) {
-        // No preferred provider: the dialog opens on the cook order's #1 that the Mac can run.
-        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, null, canWrite, studio.createAck, { studio.leaveCreate(); newChat = false },
+        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, newChatProvider, canWrite, studio.createAck, { studio.leaveCreate(); newChat = false },
             studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError)
     }
     if (preferences) ConnectionDialog(state, session, onClose = { preferences = false }, studio, onUnpair = { confirmUnpair = true })
@@ -969,9 +1009,10 @@ private fun Notice(text: String, color: Color) {
  * is set in the skin's readable accent (plain grey for monochrome Codex).
  */
 @Composable
-private fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin) {
+internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin, totalTokens: ULong?) {
     val tone = if (skin.accentInk == skin.ink) skin.inkMuted else skin.accentInk
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 12.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(thread.provider.label, color = tone, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
         if (thread.status == "running") {
             CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = tone)
@@ -982,6 +1023,15 @@ private fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSki
                 "error" -> MaterialTheme.colorScheme.error
                 else -> skin.inkMuted
             })
+        }
+        if (totalTokens != null && totalTokens > 0uL) {
+            val label = when {
+                totalTokens >= 1_000_000_000uL -> stringResource(R.string.tokens_billions, totalTokens.toDouble() / 1e9)
+                totalTokens >= 1_000_000uL -> stringResource(R.string.tokens_millions, totalTokens.toDouble() / 1e6)
+                totalTokens >= 1_000uL -> stringResource(R.string.tokens_thousands, totalTokens.toDouble() / 1e3)
+                else -> stringResource(R.string.tokens_units, totalTokens.toInt())
+            }
+            Pill(label, tone)
         }
         InboxRules.worktreeBadge(thread.cwd)?.let { WorktreeBadge(it) }
     }
