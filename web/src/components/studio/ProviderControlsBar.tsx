@@ -74,7 +74,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
       {desktopOnly && cap.available && onStartNewCli && (
         <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--ink)] hover:underline cursor-pointer"
           onClick={onStartNewCli}>
-          {ko ? '새 CLI 대화 시작' : 'New CLI chat'}
+          {ko ? 'CLI에서 이어가기 (맥락 포함)' : 'Continue in CLI (with context)'}
         </button>
       )}
       {agy && <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline cursor-pointer"
@@ -100,21 +100,41 @@ const agyLabels: Record<string, [string, string]> = {
 };
 const agyModes = ['default', 'plan', 'accept-edits', 'auto'];
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-const claudeModels: Record<string, string> = {
-  'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-5': 'Opus 5.5', fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet',
-};
+// One row per Claude family, in menu order. The CLI advertises `fable` and `opus` both as
+// a bare alias and as the full id, so the alias folds into the id it resolves to.
+const claudeModels = new Map([
+  ['claude-fable-5-2', 'Fable 5.2'], ['claude-opus-5-5', 'Opus 5.5'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'],
+]);
+const claudeAliases = new Map([['fable', 'claude-fable-5-2'], ['opus', 'claude-opus-5-5']]);
+/** The id a model is listed, stored and sent under. */
+const canonicalModel = (provider: ProviderKind, id: string) => (provider === 'claude' && claudeAliases.get(id)) || id;
+
+/** The CLI's own display name when it has one, otherwise a readable form of the bare id. */
+function claudeModelName(id: string, advertised: string) {
+  if (advertised && advertised !== id) return advertised;
+  const known = claudeModels.get(id);
+  if (known) return known;
+  const versioned = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(id);
+  if (!versioned) return id;
+  const [, family, major, minor] = versioned;
+  return family[0].toUpperCase() + family.slice(1) + ' ' + major + (minor ? '.' + minor : '');
+}
 
 export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, cap?: ProviderCapabilities): ProviderSettings {
   const name = raw?.trim().toLowerCase();
   if (!name) return { provider };
   const advertised = cap?.models.find(m => [m.id, m.display_name].some(s => s.toLowerCase() === name));
-  if (advertised) return { provider, model: advertised.id };
+  if (advertised) return { provider, model: canonicalModel(provider, advertised.id) };
+  if (provider === 'claude') {
+    // A session may record the menu name ("Fable 5.2") rather than an id.
+    for (const [id, label] of claudeModels) if (label.toLowerCase() === name) return { provider, model: id };
+  }
   const patterns = {
     codex: /^(?:gpt-[a-z0-9]+|codex-[a-z0-9]+|o[1-9]\d*)(?:[.-][a-z0-9]+)*$/,
     claude: /^(?:claude-(?:[a-z0-9]+-)*[a-z0-9]+|fable|opus|sonnet|haiku)$/,
     antigravity: /^(?:gemini|claude|gpt|agy)-[a-z0-9]+(?:[.-][a-z0-9]+)*$/,
   };
-  return patterns[provider].test(name) ? { provider, model: name } : { provider };
+  return patterns[provider].test(name) ? { provider, model: canonicalModel(provider, name) } : { provider };
 }
 
 // Modes that let the agent act without a sandbox or without asking first.
@@ -189,17 +209,22 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   const resolved = (text: string) => text + (ko ? ' (기본)' : ' (default)');
   const codexHint = ko ? '미지정 시 Codex 설정(config.toml)을 따릅니다' : 'Unset follows your Codex config.toml';
   const models = cap?.models ?? [];
+  const canonical = (id: string) => canonicalModel(settings.provider, id);
+  // Settings saved before the alias was folded may still hold `fable` or `opus`.
+  const model = settings.model ? canonical(settings.model) : undefined;
+  // The CLI may advertise a model under either spelling.
+  const advertised = (id?: string) => id ? models.find(m => m.id === id) ?? models.find(m => canonical(m.id) === id) : undefined;
   const defaultModel = models.find(m => m.is_default);
-  const selected = settings.model ? models.find(m => m.id === settings.model) : defaultModel;
+  const selected = model ? advertised(model) : defaultModel;
   const agy = settings.provider === 'antigravity';
   const risky = agy ? agyDangerous : dangerous;
   const label = (id: string, fallback = id) => ((agy && agyLabels[id]) || labels[id])?.[ko ? 1 : 0] ?? fallback;
   const choices = (ids: string[]) => ids.map(id => ({ id, label: label(id) }));
-  const modelsById = new Map(models.map(m => [m.id, m.display_name]));
-  if (settings.provider === 'claude') {
-    for (const [id, name] of Object.entries(claudeModels)) {
-      if (!modelsById.has(id) || modelsById.get(id) === id) modelsById.set(id, name);
-    }
+  const modelsById = new Map<string, string>(settings.provider === 'claude' ? claudeModels : undefined);
+  for (const m of models) {
+    if (settings.provider !== 'claude') modelsById.set(m.id, m.display_name);
+    // An alias row folds into the full id it resolves to, which is already listed.
+    else if (canonical(m.id) === m.id) modelsById.set(m.id, claudeModelName(m.id, m.display_name));
   }
   if (settings.provider === 'antigravity' && !models.length) {
     for (const id of observedModels) modelsById.set(id, id);
@@ -212,7 +237,7 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
   };
   function changeModel(model?: string) {
     const next = { ...settings, model };
-    const option = model ? models.find(m => m.id === model) : defaultModel;
+    const option = model ? advertised(model) : defaultModel;
     if (next.effort && !effortsFor(option).includes(next.effort)) delete next.effort;
     if (next.provider === 'codex' && !option?.service_tiers.some(t => t.id === next.service_tier)) delete next.service_tier;
     onChange(next);
@@ -242,7 +267,8 @@ export default function ProviderControlsBar({ settings, cap, onChange, disabled,
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
         <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>
       </label>
-      : <Select variant={variant} accent={agy} icon={glyph(Cpu)} name={ko ? '모델' : 'Model'} value={settings.model} fallback={defaultModel?.display_name ?? (ko ? '기본 모델' : 'Default model')}
+      : <Select variant={variant} accent={agy} icon={glyph(Cpu)} name={ko ? '모델' : 'Model'} value={model}
+        fallback={(defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? (ko ? '기본 모델' : 'Default model')}
         choices={Array.from(modelsById, ([id, label]) => ({ id, label }))} onChange={changeModel}/>}
     <Select variant={variant} icon={glyph(Brain)} name={ko ? '추론 강도' : 'Reasoning effort'} choices={choices(effortsFor(selected))}
       fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : (ko ? '자동 강도' : 'Auto effort')}
