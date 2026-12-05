@@ -244,6 +244,11 @@ export const api = {
       `/api/accounts/${encodeURIComponent(id)}/activate-claude?lang=${lang}`,
       { method: 'POST' },
     ),
+  activateAntigravityAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
+    request<ActivateAccountResponse>(
+      `/api/accounts/${encodeURIComponent(id)}/activate-antigravity?lang=${lang}`,
+      { method: 'POST' },
+    ),
   useBankedReset: (accountId: string, creditId: string, lang: 'en' | 'ko' = 'en') =>
     request<{ ok: boolean; outcome: string; dashboard: DashboardResponse }>(
       `/api/accounts/${encodeURIComponent(accountId)}/banked-resets/${encodeURIComponent(creditId)}/use?lang=${lang}`,

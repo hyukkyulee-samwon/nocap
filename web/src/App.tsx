@@ -448,6 +448,7 @@ export default function App() {
         const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.activateCodexAccount(acc.id, lang);
+          if (!res.ok) throw new Error(res.daemon_note || (lang === 'ko' ? 'Codex CLI 계정 전환 실패' : 'Failed to switch Codex CLI account'));
           if (seq === dashboardSeqRef.current) setData(res.dashboard);
           const suffix = res.daemon_restarted
             ? lang === 'ko'
@@ -500,6 +501,36 @@ export default function App() {
     });
   };
 
+  const handleActivateAntigravity = (acc: PublicAccount) => {
+    const ko = lang === 'ko';
+    setConfirmDialog({
+      title: ko ? 'Antigravity 계정 전환' : 'Switch Antigravity Account',
+      body: ko
+        ? `Antigravity 인증(macOS Keychain)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아갈 수 있습니다.\n• Antigravity 앱/CLI를 재시작하면 새 계정이 즉시 적용됩니다.`
+        : `Switch Antigravity authentication in macOS Keychain to "${acc.label}"?\n• nocap securely backs up the current account’s latest token so you can switch back anytime.\n• Restart the Antigravity app or CLI to use the new account.`,
+      confirmLabel: ko ? '지금 전환' : 'Switch Now',
+      onConfirm: async () => {
+        setActivatingId(acc.id);
+        const seq = ++dashboardSeqRef.current;
+        const failure = ko ? 'Antigravity 계정 전환 실패' : 'Failed to switch Antigravity account';
+        try {
+          const res = await api.activateAntigravityAccount(acc.id, lang);
+          if (!res.ok) throw new Error(res.daemon_note || failure);
+          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          showToast(
+            ko
+              ? `Antigravity 계정을 "${res.activated_label}"으로 전환했습니다. 앱/CLI를 재시작해 주세요.`
+              : `Antigravity switched to "${res.activated_label}". Restart the app or CLI to apply.`,
+          );
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : failure);
+        } finally {
+          setActivatingId(null);
+        }
+      },
+    });
+  };
+
   const handleOpenUsage = async (acc: PublicAccount) => {
     try {
       const res = await api.openAccountUsage(acc.id);
@@ -523,13 +554,13 @@ export default function App() {
       const top = data.recommendations[0];
       const topAcc = data.accounts.find((a) => a.id === top.account_id);
       if (!topAcc || topAcc.is_active_local || !topAcc.has_credentials) return;
-      if (topAcc.provider === 'codex') {
-        e.preventDefault();
-        handleActivateCodex(topAcc);
-      } else if (topAcc.provider === 'claude') {
-        e.preventDefault();
-        handleActivateClaude(topAcc);
-      }
+      const activate = {
+        codex: handleActivateCodex,
+        claude: handleActivateClaude,
+        antigravity: handleActivateAntigravity,
+      }[topAcc.provider];
+      e.preventDefault();
+      activate(topAcc);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -1120,6 +1151,7 @@ export default function App() {
                   onSelectAccount={selectAccount}
                   onActivateCodex={handleActivateCodex}
                   onActivateClaude={handleActivateClaude}
+                  onActivateAntigravity={handleActivateAntigravity}
                   onOpenUsage={handleOpenUsage}
                   onJumpToValue={analytics ? jumpToAnalytics : undefined}
                 />
@@ -1350,6 +1382,7 @@ export default function App() {
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
                               onActivateClaude={() => handleActivateClaude(acc)}
+                              onActivateAntigravity={() => handleActivateAntigravity(acc)}
                               onProbeReset={() => handleProbeReset(acc)}
                               onOpenUsage={() => handleOpenUsage(acc)}
                               onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
@@ -1382,6 +1415,7 @@ export default function App() {
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
                         onActivateClaude={() => handleActivateClaude(acc)}
+                        onActivateAntigravity={() => handleActivateAntigravity(acc)}
                         onProbeReset={() => handleProbeReset(acc)}
                         onOpenUsage={() => handleOpenUsage(acc)}
                         onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
