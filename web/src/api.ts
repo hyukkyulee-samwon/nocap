@@ -1,4 +1,7 @@
 import type {
+  AttachmentUploadResponse,
+  SlashCommandInfo,
+  WorkspaceFileEntry,
   ApprovalResolution,
   CreateHarnessThreadRequest,
   GitStatusInfo,
@@ -97,6 +100,15 @@ const post = (body?: unknown): RequestInit => ({ method: 'POST', body: JSON.stri
 
 export const api = {
   getHarnessCapabilities: () => request<ProviderCapabilities[]>('/api/harness/capabilities'),
+  getHarnessCommands: (provider: ProviderKind, cwd?: string) => {
+    const query = new URLSearchParams({ provider });
+    if (cwd) query.set('cwd', cwd);
+    return request<SlashCommandInfo[]>('/api/harness/commands?' + query);
+  },
+  getHarnessFiles: (cwd: string, q: string) =>
+    request<WorkspaceFileEntry[]>('/api/harness/files?' + new URLSearchParams({ cwd, q })),
+  uploadAttachment: (body: { name: string; mime: string; data_base64: string }) =>
+    request<AttachmentUploadResponse>('/api/harness/attachments', post(body)),
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   // `continue_from` starts a fresh CLI thread seeded with a desktop session's context.
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) =>
