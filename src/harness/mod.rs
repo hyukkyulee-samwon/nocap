@@ -550,6 +550,7 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         approval_policies: vec![],
         sandbox_modes: vec![],
         slash_commands: vec![],
+        slash_command_entries: vec![],
         observed_at: now(),
     }
 }
@@ -2654,6 +2655,7 @@ fn request(
                 .into(),
             })
             .collect(),
+        suppress_always_allow_rule: false,
         revision: 1,
         created_at: now(),
     }

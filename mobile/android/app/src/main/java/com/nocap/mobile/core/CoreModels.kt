@@ -72,6 +72,17 @@ data class ModelOption(
 )
 
 @Serializable
+data class SlashCommandInfo(
+    val name: String,
+    val description: String = "",
+    val source: String = "builtin",
+    val trigger: String = "/",
+    @SerialName("argument_hint") val argumentHint: String? = null,
+    val aliases: List<String> = emptyList(),
+    val execution: String? = null,
+)
+
+@Serializable
 data class ProviderCapabilities(
     val provider: Provider,
     val available: Boolean,
@@ -89,6 +100,7 @@ data class ProviderCapabilities(
     @SerialName("approval_policies") val approvalPolicies: List<String> = emptyList(),
     @SerialName("sandbox_modes") val sandboxModes: List<String> = emptyList(),
     @SerialName("slash_commands") val slashCommands: List<String> = emptyList(),
+    @SerialName("slash_command_entries") val slashCommandEntries: List<SlashCommandInfo> = emptyList(),
     @SerialName("observed_at") val observedAt: String,
 )
 

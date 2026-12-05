@@ -42,10 +42,62 @@ pub struct SlashCommandInfo {
     pub source: String,
     #[serde(default = "default_slash_trigger")]
     pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<String>,
 }
 
 fn default_slash_trigger() -> String {
     "/".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideExchange {
+    pub question: String,
+    pub response: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideQuestionRequest {
+    pub question: String,
+    #[serde(default)]
+    pub history: Vec<SideExchange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideQuestionResponse {
+    pub response: String,
+    #[serde(default)]
+    pub synthetic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCommandRequest {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCommandResponse {
+    pub ok: bool,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<HarnessThreadSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +244,8 @@ pub struct ProviderCapabilities {
     pub sandbox_modes: Vec<String>,
     #[serde(default)]
     pub slash_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slash_command_entries: Vec<SlashCommandInfo>,
     pub observed_at: String,
 }
 
@@ -384,6 +438,8 @@ pub struct ApprovalRequest {
     pub questions: Vec<UserInputQuestion>,
     #[serde(default)]
     pub options: Vec<ApprovalOption>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suppress_always_allow_rule: bool,
     pub revision: u64,
     pub created_at: String,
 }
@@ -691,6 +747,8 @@ pub enum WsClientMsg {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings: Option<ProviderSettings>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
     },
     SteerTurn {
         command_id: String,
