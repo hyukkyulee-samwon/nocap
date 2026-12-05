@@ -2,10 +2,13 @@ package com.nocap.mobile.core
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.serialization.Serializable
@@ -16,6 +19,13 @@ internal class PairingRecord(
     val endpoint: String, val bearerToken: String, val deviceId: String,
     val allowWrite: Boolean = false, val allowApprovals: Boolean = false,
 )
+
+/**
+ * The stored pairing exists but the Keystore could not open it right now (a busy
+ * or restarting Keystore service, a locked provider). The record is kept, so a
+ * later attempt can still succeed.
+ */
+internal class VaultUnavailableException(cause: Throwable) : Exception("Paired device is temporarily unreadable", cause)
 
 internal class KeystoreVault(context: Context) {
     private val preferences = context.getSharedPreferences("paired_device", Context.MODE_PRIVATE)
@@ -36,15 +46,19 @@ internal class KeystoreVault(context: Context) {
     }
 
     /**
-     * Returns the stored pairing, or null when there is none. A record that can
-     * no longer be opened is removed and reported as "not paired": the prefs can
-     * outlive the Keystore key (device-to-device transfer, key invalidation), and
-     * re-pairing is the only way forward from there.
+     * Returns the stored pairing, or null when there is none. Only a record that
+     * can never be opened again is removed and reported as "not paired": the prefs
+     * can outlive the Keystore key (device-to-device transfer, key invalidation),
+     * and re-pairing is the only way forward from there. Any other Keystore
+     * failure may pass, so the record stays and [VaultUnavailableException] is thrown.
      */
     fun load(): PairingRecord? = synchronized(lock) {
         val encoded = preferences.getString("frame", null) ?: return null
         try {
-            val key = store().getKey(alias, null) as? SecretKey ?: run {
+            val keys = store()
+            val key = keys.getKey(alias, null) as? SecretKey ?: run {
+                // A null key with the alias still present is a provider hiccup, not a lost key.
+                if (keys.containsAlias(alias)) throw VaultUnavailableException(IllegalStateException("Keystore returned no key"))
                 discard()
                 return null
             }
@@ -55,8 +69,14 @@ internal class KeystoreVault(context: Context) {
                     require(it.deviceId.isNotBlank() && it.bearerToken.isNotBlank())
                 }
             } finally { bytes.fill(0) }
-        } catch (_: GeneralSecurityException) {
-            // Bad tag, invalidated or unrecoverable key.
+        } catch (failure: GeneralSecurityException) {
+            if (!failure.isPermanent()) throw VaultUnavailableException(failure)
+            // Bad tag or a key the system invalidated for good.
+            discard()
+            null
+        } catch (failure: ProviderException) {
+            // AndroidKeyStore reports a busy or restarting service this way.
+            if (!failure.isPermanent()) throw VaultUnavailableException(failure)
             discard()
             null
         } catch (_: SerializationException) {
@@ -69,6 +89,11 @@ internal class KeystoreVault(context: Context) {
         }
     }
 
+    // The ciphertext was written under another key, or the system retired this key.
+    private fun Throwable.isPermanent(): Boolean =
+        generateSequence(this) { it.cause.takeUnless { cause -> cause === it } }.take(8)
+            .any { it is AEADBadTagException || it is KeyPermanentlyInvalidatedException }
+
     // The record is already unusable here, so a failed removal must not turn
     // "pair again" into an error on every launch.
     private fun discard() {
@@ -78,8 +103,7 @@ internal class KeystoreVault(context: Context) {
     fun save(device: PairingRecord) = synchronized(lock) {
         val bytes = WireJson.encodeToString(device).encodeToByteArray()
         try {
-            val key = store().getKey(alias, null) as? SecretKey ?: newKey()
-            val encoded = Base64.getEncoder().encodeToString(CipherFrame.encrypt(key, bytes))
+            val encoded = Base64.getEncoder().encodeToString(seal(bytes))
             val previous = preferences.getString("frame", null)
             if (!preferences.edit().putString("frame", encoded).commit()) {
                 // SharedPreferences updates its in-memory map before writing to disk.
@@ -87,6 +111,16 @@ internal class KeystoreVault(context: Context) {
                 error("Could not save paired device")
             }
         } finally { bytes.fill(0) }
+    }
+
+    // A key the system retired can never encrypt again, so a new pairing gets a new key.
+    private fun seal(bytes: ByteArray): ByteArray {
+        try {
+            (store().getKey(alias, null) as? SecretKey)?.let { return CipherFrame.encrypt(it, bytes) }
+        } catch (failure: GeneralSecurityException) {
+            if (!failure.isPermanent()) throw failure
+        }
+        return CipherFrame.encrypt(newKey(), bytes)
     }
 
     fun clear() = synchronized(lock) {
