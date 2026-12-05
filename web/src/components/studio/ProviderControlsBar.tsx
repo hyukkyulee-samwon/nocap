@@ -50,20 +50,38 @@ export function ProviderMark({ provider, size = 20, streaming, className = '' }:
   </svg>;
 }
 
-export function AvailabilityBanner({ cap, ko, onError, safeCopy }: {
+export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, onStartNewCli }: {
   cap?: ProviderCapabilities; ko: boolean; onError: (message: string) => void; safeCopy?: boolean;
+  desktopOnly?: boolean; onStartNewCli?: () => void;
 }) {
-  if (!cap || cap.available) return null;
+  if (!cap) return null;
+  if (cap.available && !desktopOnly) return null;
   const agy = cap.provider === 'antigravity';
   return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-    <span title={cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
-      ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
-      {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
-    </span>
-    {agy && <button type="button" className="ml-auto inline-flex items-center gap-1 font-medium text-[var(--chat-accent-ink)]"
-      onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
-      {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
-    </button>}
+    {desktopOnly && cap.available ? (
+      <span>
+        {ko
+          ? 'Antigravity 앱 대화 (CLI 직접 이어쓰기 미지원) · 전송 시 프롬프트 복사 후 앱으로 이동'
+          : 'Antigravity Desktop chat (CLI resume unsupported) · Copies prompt & opens app'}
+      </span>
+    ) : (
+      <span title={cap.install_hint || cap.unavailable_reason}>{agy && cap.unavailable_reason === 'cli_missing'
+        ? (ko ? 'agy CLI 미설치' : 'agy CLI not installed') : (ko ? '라이브 CLI 사용 불가' : 'Live CLI unavailable')}
+        {safeCopy && (ko ? ' · 안전 복사 모드' : ' · Safe copy mode')}
+      </span>
+    )}
+    <div className="ml-auto flex items-center gap-2.5">
+      {desktopOnly && cap.available && onStartNewCli && (
+        <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--ink)] hover:underline cursor-pointer"
+          onClick={onStartNewCli}>
+          {ko ? '새 CLI 대화 시작' : 'New CLI chat'}
+        </button>
+      )}
+      {agy && <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline cursor-pointer"
+        onClick={() => api.openNativeApp({ provider: 'antigravity', auto_paste: false, auto_send: false }).catch(e => onError(String(e)))}>
+        {ko ? 'Antigravity 앱 열기' : 'Open Antigravity App'} <ArrowUpRight size={12}/>
+      </button>}
+    </div>
   </div>;
 }
 

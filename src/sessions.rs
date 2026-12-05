@@ -51,6 +51,10 @@ pub struct SessionSummary {
     /// pending background subagents/tasks and NOT a timeout, abort, or recurring cron wakeup.
     #[serde(default)]
     pub turn_completed: bool,
+    /// True when the provider's CLI can resume this conversation directly (false for
+    /// Antigravity Desktop-only conversations whose trajectory does not exist in `agy` CLI).
+    #[serde(default = "default_true")]
+    pub cli_resumable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1213,6 +1217,20 @@ fn sql_one_line(column: &str) -> String {
     )
 }
 
+/// Normalize a filesystem path for exact map lookups across NFD/NFC Hangul and trailing slashes.
+fn normalize_lookup_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        if raw.trim().starts_with('/') {
+            "/".to_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        compose_hangul(trimmed)
+    }
+}
+
 /// Codex Desktop's own record of a thread (`threads` in `~/.codex/state_5.sqlite`).
 #[derive(Debug, Clone, Default, PartialEq)]
 struct CodexDesktopMeta {
@@ -1220,9 +1238,11 @@ struct CodexDesktopMeta {
     title: Option<String>,
     archived: bool,
     cwd: Option<String>,
+    /// Official renamed project label from `projects.name` (when configured in Codex Desktop).
+    project_name: Option<String>,
 }
 
-/// Rows of `id \t name \t title \t archived \t cwd`.
+/// Rows of `id \t name \t title \t archived \t cwd [\t project_name]`.
 fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
     let mut map = HashMap::new();
     for line in rows.lines() {
@@ -1236,6 +1256,11 @@ fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
         ) else {
             continue;
         };
+        let project_name = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(compose_hangul);
         let id = id.trim();
         if id.is_empty() {
             continue;
@@ -1256,14 +1281,50 @@ fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
                 title,
                 archived: archived.trim().parse::<i64>().is_ok_and(|v| v != 0),
                 cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+                project_name,
             },
         );
     }
     map
 }
 
+fn parse_codex_project_roots(rows: &str) -> HashMap<String, String> {
+    let mut roots = HashMap::new();
+    for line in rows.lines() {
+        let Some((path, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let key = normalize_lookup_path(path);
+        let label = compose_hangul(name.trim());
+        if !key.is_empty() && !label.is_empty() {
+            roots.insert(key, label);
+        }
+    }
+    roots
+}
+
+fn read_codex_project_roots(db: &Path) -> Option<HashMap<String, String>> {
+    let sql = format!(
+        "SELECT {}, {} FROM project_roots r JOIN projects p ON p.id = r.project_id WHERE length(trim(p.name)) > 0;",
+        sql_one_line("r.path"),
+        sql_one_line("p.name"),
+    );
+    Some(
+        query_sqlite_readonly(db, &sql)
+            .map(|rows| parse_codex_project_roots(&rows))
+            .unwrap_or_default(),
+    )
+}
+
 fn read_codex_desktop_index(db: &Path) -> Option<HashMap<String, CodexDesktopMeta>> {
-    let query = |name: &str| {
+    let query_with_projects = format!(
+        "SELECT t.id, {}, {}, t.archived, {}, {} FROM threads t LEFT JOIN projects p ON p.id = t.project_id;",
+        sql_one_line("t.name"),
+        sql_one_line("t.title"),
+        sql_one_line("t.cwd"),
+        sql_one_line("p.name"),
+    );
+    let legacy_query = |name: &str| {
         format!(
             "SELECT id, {}, {}, archived, {} FROM threads;",
             sql_one_line(name),
@@ -1271,17 +1332,40 @@ fn read_codex_desktop_index(db: &Path) -> Option<HashMap<String, CodexDesktopMet
             sql_one_line("cwd"),
         )
     };
-    // Older Codex builds have no `name` column; their `title` is still usable.
-    query_sqlite_readonly(db, &query("name"))
-        .or_else(|| query_sqlite_readonly(db, &query("NULL")))
-        .map(|rows| parse_codex_threads(&rows))
+    // Older Codex builds have no `projects`/`project_id` or `name` column; fall back gracefully.
+    let mut map = query_sqlite_readonly(db, &query_with_projects)
+        .or_else(|| query_sqlite_readonly(db, &legacy_query("name")))
+        .or_else(|| query_sqlite_readonly(db, &legacy_query("NULL")))
+        .map(|rows| parse_codex_threads(&rows))?;
+    // Fill renamed project labels for threads whose project_id was null by matching cwd against project_roots.
+    if let Some(roots) = read_codex_project_roots(db)
+        && !roots.is_empty()
+    {
+        for meta in map.values_mut() {
+            if meta.project_name.is_none()
+                && let Some(cwd) = meta.cwd.as_deref()
+                && let Some(name) = roots.get(&normalize_lookup_path(cwd))
+            {
+                meta.project_name = Some(name.clone());
+            }
+        }
+    }
+    Some(map)
 }
 
-/// Fast read-only index of Codex Desktop threads (official title, archived flag, cwd).
+/// Fast read-only index of Codex Desktop threads (official title, archived flag, cwd, renamed project).
 fn load_codex_desktop_index() -> Arc<HashMap<String, CodexDesktopMeta>> {
     static CACHE: IndexCache<CodexDesktopMeta> = OnceLock::new();
     cached_sqlite_index(&CACHE, || {
         read_codex_desktop_index(&dirs::home_dir()?.join(".codex/state_5.sqlite"))
+    })
+}
+
+/// Fast read-only index of Codex Desktop renamed project roots (`normalized_cwd -> project_name`).
+fn load_codex_project_roots() -> Arc<HashMap<String, String>> {
+    static CACHE: IndexCache<String> = OnceLock::new();
+    cached_sqlite_index(&CACHE, || {
+        read_codex_project_roots(&dirs::home_dir()?.join(".codex/state_5.sqlite"))
     })
 }
 
@@ -1293,12 +1377,79 @@ struct AntigravityMeta {
     title: Option<String>,
     /// First local workspace folder of the conversation.
     cwd: Option<String>,
+    /// Official renamed project name from `~/.gemini/config/projects/*.json` or `conversations_fts`.
+    project_name: Option<String>,
     /// Spawned by another conversation, or an internal conversation Antigravity killed.
     is_background: bool,
 }
 
-/// Rows of `conversation_id \t title \t workspace_uris \t parent_conversation_id \t nesting_depth \t killed`.
-fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
+/// Read Antigravity's authoritative project definitions (`~/.gemini/config/projects/*.json`)
+/// into `(project_id -> display_name, normalized_folder_path -> display_name)`.
+fn read_antigravity_project_names(
+    projects_dir: &Path,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut by_id = HashMap::new();
+    let mut by_path = HashMap::new();
+    let Ok(entries) = fs::read_dir(projects_dir) else {
+        return (by_id, by_path);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(compose_hangul)
+        else {
+            continue;
+        };
+        if let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_id.insert(id.to_owned(), name.clone());
+        }
+        if let Some(resources) = obj
+            .pointer("/projectResources/resources")
+            .and_then(Value::as_array)
+        {
+            for res in resources {
+                let uri = res
+                    .get("folderUri")
+                    .or_else(|| res.pointer("/gitFolder/folderUri"))
+                    .and_then(Value::as_str);
+                if let Some(uri) = uri
+                    && let Some(local) = file_uri_to_path(uri)
+                {
+                    let key = normalize_lookup_path(&local);
+                    if !key.is_empty() {
+                        by_path.insert(key, name.clone());
+                    }
+                }
+            }
+        }
+    }
+    (by_id, by_path)
+}
+
+/// Rows of `conversation_id \t title \t workspace_uris \t parent_conversation_id \t nesting_depth \t killed [\t project_id]`.
+fn parse_antigravity_summaries_with_projects(
+    rows: &str,
+    by_id: &HashMap<String, String>,
+    by_path: &HashMap<String, String>,
+) -> HashMap<String, AntigravityMeta> {
     let mut map = HashMap::new();
     for line in rows.lines() {
         let mut cols = line.split('\t');
@@ -1312,6 +1463,7 @@ fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
         ) else {
             continue;
         };
+        let project_id = cols.next().map(str::trim).filter(|s| !s.is_empty());
         let id = id.trim();
         if id.is_empty() {
             continue;
@@ -1321,11 +1473,19 @@ fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
             raw.parse::<i64>().is_ok_and(|v| v != 0) || raw.eq_ignore_ascii_case("true")
         };
         let title = clean_snippet(title, 72);
+        let cwd = antigravity_workspace_path(uris);
+        let project_name = project_id
+            .and_then(|pid| by_id.get(pid).cloned())
+            .or_else(|| {
+                cwd.as_deref()
+                    .and_then(|c| by_path.get(&normalize_lookup_path(c)).cloned())
+            });
         map.insert(
             id.to_owned(),
             AntigravityMeta {
                 title: (!title.is_empty()).then_some(title),
-                cwd: antigravity_workspace_path(uris),
+                cwd,
+                project_name,
                 is_background: depth.trim().parse::<i64>().is_ok_and(|d| d > 0)
                     || !parent.trim().is_empty()
                     || flag(killed),
@@ -1333,6 +1493,12 @@ fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
         );
     }
     map
+}
+
+/// Rows of `conversation_id \t title \t workspace_uris \t parent_conversation_id \t nesting_depth \t killed`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
+    parse_antigravity_summaries_with_projects(rows, &HashMap::new(), &HashMap::new())
 }
 
 /// Rows of `conversation_id \t parent_id` from `conversation_parents`: spawned conversations
@@ -1347,22 +1513,62 @@ fn apply_antigravity_parents(map: &mut HashMap<String, AntigravityMeta>, rows: &
             continue;
         }
         let parent_cwd = map.get(parent).and_then(|m| m.cwd.clone());
+        let parent_project = map.get(parent).and_then(|m| m.project_name.clone());
         let meta = map.entry(child.to_owned()).or_default();
         meta.is_background = true;
         if meta.cwd.is_none() {
             meta.cwd = parent_cwd;
         }
+        if meta.project_name.is_none() {
+            meta.project_name = parent_project;
+        }
     }
 }
 
-fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>> {
-    let sql = format!(
+fn read_antigravity_index_with_projects(
+    db: &Path,
+    projects_dir: Option<&Path>,
+) -> Option<HashMap<String, AntigravityMeta>> {
+    let (by_id, by_path) = projects_dir
+        .map(read_antigravity_project_names)
+        .unwrap_or_default();
+    let sql_with_project = format!(
+        "SELECT conversation_id, {}, {}, {}, nesting_depth, killed, {} FROM conversation_summaries;",
+        sql_one_line("title"),
+        "replace(replace(replace(coalesce(workspace_uris, ''), char(13), ''), char(10), ''), char(9), '')",
+        sql_one_line("parent_conversation_id"),
+        sql_one_line("project_id"),
+    );
+    let legacy_sql = format!(
         "SELECT conversation_id, {}, {}, {}, nesting_depth, killed FROM conversation_summaries;",
         sql_one_line("title"),
         "replace(replace(replace(coalesce(workspace_uris, ''), char(13), ''), char(10), ''), char(9), '')",
         sql_one_line("parent_conversation_id"),
     );
-    let mut map = parse_antigravity_summaries(&query_sqlite_readonly(db, &sql)?);
+    let rows = query_sqlite_readonly(db, &sql_with_project)
+        .or_else(|| query_sqlite_readonly(db, &legacy_sql))?;
+    let mut map = parse_antigravity_summaries_with_projects(&rows, &by_id, &by_path);
+    // Secondary fallback: `conversations_fts` also stores Antigravity's resolved project display name.
+    if let Some(fts_rows) = query_sqlite_readonly(
+        db,
+        &format!(
+            "SELECT DISTINCT conversation_id, {} FROM conversations_fts WHERE project IS NOT NULL AND length(trim(project)) > 0;",
+            sql_one_line("project"),
+        ),
+    ) {
+        for line in fts_rows.lines() {
+            let Some((cid, proj)) = line.split_once('\t') else {
+                continue;
+            };
+            let proj = compose_hangul(proj.trim());
+            if !proj.is_empty()
+                && let Some(meta) = map.get_mut(cid.trim())
+                && meta.project_name.is_none()
+            {
+                meta.project_name = Some(proj);
+            }
+        }
+    }
     // Optional table: absent in older Antigravity builds.
     if let Some(rows) = query_sqlite_readonly(
         db,
@@ -1373,14 +1579,33 @@ fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>>
     Some(map)
 }
 
-/// Fast read-only index of Antigravity conversations (official title, workspace, subagent flags).
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>> {
+    read_antigravity_index_with_projects(db, None)
+}
+
+/// Fast read-only index of Antigravity conversations (official title, workspace, renamed project, subagent flags).
 fn load_antigravity_index() -> Arc<HashMap<String, AntigravityMeta>> {
     static CACHE: IndexCache<AntigravityMeta> = OnceLock::new();
     cached_sqlite_index(&CACHE, || {
-        read_antigravity_index(
-            &dirs::home_dir()?.join(".gemini/antigravity/conversation_summaries.db"),
+        let home = dirs::home_dir()?;
+        read_antigravity_index_with_projects(
+            &home.join(".gemini/antigravity/conversation_summaries.db"),
+            Some(&home.join(".gemini/config/projects")),
         )
     })
+}
+
+fn antigravity_cli_conversation_exists(id: &str) -> bool {
+    if !is_valid_session_id(id) {
+        return false;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    home.join(".gemini/antigravity-cli/conversations")
+        .join(format!("{id}.db"))
+        .is_file()
 }
 
 fn parse_codex_file(
@@ -1545,6 +1770,7 @@ fn parse_codex_file(
                 profile_label: None,
                 is_background_worker,
                 turn_completed: false,
+                cli_resumable: true,
             },
         },
         messages,
@@ -2010,6 +2236,7 @@ fn parse_claude_file(
                 profile_label: None,
                 is_background_worker: claude_is_bg,
                 turn_completed: false,
+                cli_resumable: true,
             },
         },
         messages,
@@ -2429,6 +2656,7 @@ fn parse_antigravity_file(
                 profile_label: None,
                 is_background_worker: false,
                 turn_completed: false,
+                cli_resumable: false,
             },
         },
         messages,
@@ -2442,6 +2670,7 @@ fn parse_antigravity_file(
 #[derive(Default)]
 struct SessionIndexes {
     codex_desktop: Arc<HashMap<String, CodexDesktopMeta>>,
+    codex_project_roots: Arc<HashMap<String, String>>,
     claude_desktop: HashMap<String, ClaudeDesktopMeta>,
     claude_runtime: HashMap<String, String>,
     antigravity: Arc<HashMap<String, AntigravityMeta>>,
@@ -2451,6 +2680,7 @@ impl SessionIndexes {
     fn load() -> Self {
         Self {
             codex_desktop: load_codex_desktop_index(),
+            codex_project_roots: load_codex_project_roots(),
             claude_desktop: load_claude_desktop_index(),
             claude_runtime: load_claude_session_statuses(),
             antigravity: load_antigravity_index(),
@@ -2558,6 +2788,17 @@ impl TranscriptFile {
                     summary.project = project_basename(Some(cwd));
                     summary.cwd = Some(cwd.clone());
                 }
+                if let Some(renamed) = meta
+                    .and_then(|m| m.project_name.as_ref())
+                    .or_else(|| {
+                        summary
+                            .cwd
+                            .as_deref()
+                            .and_then(|c| indexes.codex_project_roots.get(&normalize_lookup_path(c)))
+                    })
+                {
+                    summary.project = Some(renamed.clone());
+                }
                 meta.and_then(|m| m.title.as_ref())
             }
             ProviderKind::Claude => {
@@ -2574,10 +2815,14 @@ impl TranscriptFile {
                 if let Some(meta) = meta {
                     summary.is_background_worker |= meta.is_background;
                     if let Some(cwd) = &meta.cwd {
-                        summary.project = project_basename(Some(cwd));
                         summary.cwd = Some(cwd.clone());
                     }
+                    summary.project = meta
+                        .project_name
+                        .clone()
+                        .or_else(|| meta.cwd.as_deref().and_then(|c| project_basename(Some(c))));
                 }
+                summary.cli_resumable = antigravity_cli_conversation_exists(&summary.id);
                 meta.and_then(|m| m.title.as_ref())
             }
         };
@@ -2802,6 +3047,7 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
                 .filter(|f| !is_cached_codex_subagent(f))?;
             let indexes = SessionIndexes {
                 codex_desktop: load_codex_desktop_index(),
+                codex_project_roots: load_codex_project_roots(),
                 ..Default::default()
             };
             file.detail(provider, id, &indexes, true)
@@ -5078,6 +5324,7 @@ mod tests {
                 title: Some("Fix checkout".into()),
                 archived: false,
                 cwd: Some("/work/shop".into()),
+                project_name: None,
             }
         );
         assert_eq!(index["unnamed"].title.as_deref(), Some("Please review the diff"));
@@ -5113,6 +5360,7 @@ mod tests {
             AntigravityMeta {
                 title: Some("Plan the migration".into()),
                 cwd: Some(format!("/Users/lee/Documents/ChatGPT/{KOREAN_DIR}")),
+                project_name: None,
                 is_background: false,
             }
         );
@@ -5616,6 +5864,73 @@ mod tests {
         assert_eq!(
             ids(&sessions),
             ["cl-0", "cl-5", "cx-0", "cx-1", "cx-2", "cx-3"]
+        );
+    }
+
+    #[test]
+    fn renamed_projects_from_antigravity_and_codex_override_raw_folder_names() {
+        let dir = Fixture::new().root.clone();
+        let projects_dir = dir.join("ag-projects");
+        fs::create_dir_all(&projects_dir).unwrap();
+        fs::write(
+            projects_dir.join("proj-nocap.json"),
+            format!(
+                r#"{{"id":"proj-nocap","name":"nocap","projectResources":{{"resources":[{{"gitFolder":{{"folderUri":"file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}"}}}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            projects_dir.join("proj-p2.json"),
+            r#"{"id":"proj-p2","name":"Proxmox2","projectResources":{"resources":[{"folderUri":"file:///Users/lee/Documents/ChatGPT/Proxmox"}]}}"#,
+        )
+        .unwrap();
+
+        let ag_db = dir.join("ag.db");
+        let ag_sql = format!(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                project_id TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversation_summaries VALUES
+               ('c-nocap', 'Sidebar polish', '[\"file:///Users/lee/Documents/ChatGPT/{KOREAN_DIR_ESCAPED}\"]', 'proj-nocap', '', 0, 0),
+               ('c-p2', 'Cluster check', '[\"file:///Users/lee/Documents/ChatGPT/Proxmox\"]', '', '', 0, 0);"
+        );
+        let st = std::process::Command::new("/usr/bin/sqlite3")
+            .arg(&ag_db)
+            .arg(&ag_sql)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let ag_idx = read_antigravity_index_with_projects(&ag_db, Some(&projects_dir)).unwrap();
+        assert_eq!(ag_idx["c-nocap"].project_name.as_deref(), Some("nocap"));
+        assert_eq!(ag_idx["c-p2"].project_name.as_deref(), Some("Proxmox2"));
+
+        let cx_db = dir.join("cx.db");
+        let cx_sql = "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);
+             CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', project_id TEXT);
+             INSERT INTO projects VALUES ('p1', 'RTX5090'), ('p2', '박민균 사원, 3호기 노트북');
+             INSERT INTO project_roots VALUES ('p1', 0, '/Users/lee/Documents/ChatGPT/RXT5090'), ('p2', 0, '/Users/lee/Documents/ChatGPT/박민균 사원 노트북');
+             INSERT INTO threads VALUES ('t1', 'GPU build', '', 0, '/Users/lee/Documents/ChatGPT/RXT5090', 'p1'),
+                                        ('t2', 'Laptop setup', '', 0, '/Users/lee/Documents/ChatGPT/박민균 사원 노트북', NULL);";
+        let st = std::process::Command::new("/usr/bin/sqlite3")
+            .arg(&cx_db)
+            .arg(cx_sql)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let cx_idx = read_codex_desktop_index(&cx_db).unwrap();
+        assert_eq!(cx_idx["t1"].project_name.as_deref(), Some("RTX5090"));
+        assert_eq!(
+            cx_idx["t2"].project_name.as_deref(),
+            Some("박민균 사원, 3호기 노트북")
         );
     }
 }
