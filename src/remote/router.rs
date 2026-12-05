@@ -424,6 +424,7 @@ async fn create_thread(
 
 #[derive(Deserialize)]
 struct Turn {
+    attachments: Option<Vec<serde::de::IgnoredAny>>,
     prompt: String,
     settings: Option<ProviderSettings>,
     command_id: String,
@@ -435,6 +436,9 @@ async fn send_turn(
     Path(id): Path<String>,
     Payload(p): Payload<Turn>,
 ) -> Response {
+    if p.attachments.is_some_and(|items| !items.is_empty()) {
+        return error(StatusCode::BAD_REQUEST, "attachments_unsupported");
+    }
     match s
         .bridge
         .send_turn(device, id, p.prompt, p.settings, p.command_id)

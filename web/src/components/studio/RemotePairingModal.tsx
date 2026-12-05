@@ -99,29 +99,36 @@ function validEndpoint(value: string) {
   try {
     const url = new URL(value);
     if (url.username || url.password || url.search || url.hash) return false;
+    const host = url.hostname.replace(/\.+$/, '');
+    if (host === 'localhost' || host === '[::1]' || host.startsWith('127.') ||
+      /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]+\]$/.test(host)) return false;
     if (url.protocol === 'https:') return true;
     if (url.protocol !== 'http:') return false;
-    if (['localhost', '[::1]', '10.0.2.2'].includes(url.hostname)) return true;
+    if (host === '10.0.2.2') return true;
     const octets = url.hostname.split('.').map(Number);
     return octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255) &&
-      (octets[0] === 127 || (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127));
+      octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
   } catch { return false; }
 }
 
 function PairingQR({ uri, ko }: { uri: string; ko: boolean }) {
   const matrix = useMemo(() => {
-    const qr = qrcode(0, 'M');
-    qr.addData(uri);
-    qr.make();
-    const size = qr.getModuleCount();
-    const modules: string[] = [];
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        if (qr.isDark(y, x)) modules.push(`M${x + 4} ${y + 4}h1v1h-1z`);
+    try {
+      const qr = qrcode(0, 'M');
+      qr.addData(uri);
+      qr.make();
+      const size = qr.getModuleCount();
+      const modules: string[] = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (qr.isDark(y, x)) modules.push(`M${x + 4} ${y + 4}h1v1h-1z`);
+        }
       }
-    }
-    return { size: size + 8, path: modules.join('') };
+      return { size: size + 8, path: modules.join('') };
+    } catch { return null; }
   }, [uri]);
+  if (!matrix) return <p role="status">{ko ? 'URL이 너무 길어 QR을 만들 수 없습니다. 아래 링크를 복사하세요.'
+    : 'URL too long for a QR code. Copy the link below.'}</p>;
   return <svg viewBox={`0 0 ${matrix.size} ${matrix.size}`} role="img" aria-label={ko ? '페어링 QR 코드' : 'Pairing QR code'}
     shapeRendering="crispEdges" className="mx-auto h-60 w-60 max-w-full rounded-lg">
     <rect width="100%" height="100%" fill="white"/><path d={matrix.path} fill="black"/>
@@ -150,10 +157,12 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const [stage, setStage] = useState('');
   const generation = useRef(0);
   const locked = useRef(false);
+  const pollingRef = useRef<number | null>(null);
   const visible = !privacy || reveal;
   const load = useCallback(async () => {
-    if (locked.current) return;
+    if (locked.current || pollingRef.current !== null) return;
     const ticket = ++generation.current;
+    pollingRef.current = ticket;
     try {
       const remote = await api.getRemoteStatus();
       if (ticket !== generation.current) return;
@@ -161,12 +170,13 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
       setLoadError('');
       if (!remote.enabled) setInvite(null);
     } catch (e) { if (ticket === generation.current) setLoadError(String(e)); }
+    finally { if (pollingRef.current === ticket) pollingRef.current = null; }
   }, []);
   useEffect(() => {
     dialog.current?.showModal();
     void load();
     const timer = window.setInterval(load, 5000);
-    return () => { window.clearInterval(timer); ++generation.current; };
+    return () => { window.clearInterval(timer); ++generation.current; pollingRef.current = null; };
   }, [load]);
   useEffect(() => {
     // The countdown needs half seconds; the "last seen" labels only need the poll cadence.
@@ -197,8 +207,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const needsInstall = mode === 'cloudflare' && !status?.enabled && !cloudflareReady;
   const port = status?.port || 4748;
   const listenAddress = status?.enabled ? status.bind_address : bindAddress;
-  const suggested = listenAddress === status?.tailscale_ip ? `http://${listenAddress}:${port}`
-    : status?.tailscale_dns ? `https://${status.tailscale_dns}` : '';
+  const suggested = listenAddress && listenAddress === status?.tailscale_ip ? `http://${listenAddress}:${port}` : '';
   const phoneEndpoint = endpoint.trim() || suggested;
   const grant = { allow_write: write, allow_approvals: write && approvals };
   const level = !write ? 'view' : approvals ? 'approve' : 'chat';

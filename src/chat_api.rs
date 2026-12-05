@@ -1163,7 +1163,7 @@ async fn enriched_remote_status(state: &AppState) -> RemoteStatus {
     {
         status.tailscale_ip = Some(ts.ipv4.to_string());
         status.tailscale_dns = ts.dns_name;
-        if status.suggested_endpoint.is_none() {
+        if !status.enabled && status.suggested_endpoint.is_none() {
             status.suggested_endpoint = status
                 .tailscale_dns
                 .as_ref()
@@ -1265,6 +1265,24 @@ fn record_settings_result(status: &mut RemoteStatus, saved: Result<(), String>) 
     }
 }
 
+async fn save_enabled_remote(
+    gateway: &remote::RemoteGateway,
+    generation: u64,
+    mut status: RemoteStatus,
+    path: Option<PathBuf>,
+    config: &RemoteConfig,
+) -> RemoteStatus {
+    let current_generation = gateway.disable_generation.lock().await;
+    if *current_generation != generation || !status.enabled {
+        return gateway.status();
+    }
+    let saved = path
+        .ok_or_else(|| "no settings directory".to_owned())
+        .and_then(|path| save_remote_config(&path, config));
+    record_settings_result(&mut status, saved);
+    status
+}
+
 pub async fn post_remote_enable(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EnableRemoteReq>,
@@ -1279,6 +1297,7 @@ pub async fn post_remote_enable(
         None => Ok(remote::TunnelMode::None),
         Some(mode) => mode,
     };
+    let generation = *state.remote.disable_generation.lock().await;
     let result = match mode {
         Ok(mode) => {
             let (gateway, bridge) = (&state.remote, remote_bridge(&state));
@@ -1295,7 +1314,7 @@ pub async fn post_remote_enable(
         Err(err) => Err(err),
     };
     match result {
-        Ok((mut status, mode)) => {
+        Ok((status, mode)) => {
             // Saved as requested (not as bound), so a restart asks for the same thing.
             let config = RemoteConfig {
                 enabled: true,
@@ -1303,10 +1322,17 @@ pub async fn post_remote_enable(
                 port,
                 tunnel: mode.name().to_owned(),
             };
-            record_settings_result(&mut status, remote_config_path(&state)
-                .ok_or_else(|| "no settings directory".to_owned())
-                .and_then(|path| save_remote_config(&path, &config)));
-            Json(status).into_response()
+            Json(
+                save_enabled_remote(
+                    &state.remote,
+                    generation,
+                    status,
+                    remote_config_path(&state),
+                    &config,
+                )
+                .await,
+            )
+            .into_response()
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1317,11 +1343,17 @@ pub async fn post_remote_enable(
 }
 
 pub async fn post_remote_disable(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Saved before stopping, so the supervisor never mistakes this for a crash.
-    if let Some(path) = remote_config_path(&state) {
-        save_remote_disabled(&path);
-    }
-    Json(state.remote.stop().await)
+    Json(
+        state
+            .remote
+            .stop_after(|| {
+                // Save before stopping, so the supervisor never mistakes this for a crash.
+                if let Some(path) = remote_config_path(&state) {
+                    save_remote_disabled(&path);
+                }
+            })
+            .await,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -1741,6 +1773,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelled_enable_preserves_disabled_settings() {
+        let dir = temp_dir();
+        let path = dir.join(remote::REMOTE_CONFIG_FILE);
+        let gateway = remote::RemoteGateway::default();
+        let generation = *gateway.disable_generation.lock().await;
+        let config = RemoteConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut status = gateway.status();
+        save_enabled_remote(
+            &gateway,
+            generation,
+            status.clone(),
+            Some(path.clone()),
+            &config,
+        )
+        .await;
+        assert!(!path.exists());
+
+        status.enabled = true;
+        save_enabled_remote(
+            &gateway,
+            generation,
+            status.clone(),
+            Some(path.clone()),
+            &config,
+        )
+        .await;
+        assert!(RemoteConfig::load(&path).unwrap().enabled);
+        gateway.stop_after(|| save_remote_disabled(&path)).await;
+        // A probe could have taken its status snapshot before stop finished.
+        save_enabled_remote(&gateway, generation, status, Some(path.clone()), &config).await;
+        assert!(!RemoteConfig::load(&path).unwrap().enabled);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn failed_settings_save_is_visible_and_preserves_the_tunnel_warning() {
         let mut status = remote::RemoteGateway::default().status();
@@ -1877,6 +1947,53 @@ mod tests {
             _: broadcast::Receiver<String>,
         ) -> BridgeFuture<'_, ()> {
             Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_http_turn_rejects_nonempty_attachments_before_dispatch() {
+        use axum::{
+            body::{Body, to_bytes},
+            extract::Request,
+        };
+        async fn dispatch<S: axum::ServiceExt<Request>>(mut router: S, req: Request) -> S::Response
+        where
+            S::Error: std::fmt::Debug,
+        {
+            router.call(req).await.unwrap()
+        }
+
+        let auth = remote::RemoteAuthStore::new();
+        let invite = auth.create_invite("https://fixture.invalid", 60, true, false);
+        let phone = auth.redeem_invite(&invite.code, "Phone").unwrap();
+        let router = remote::build_remote_router(auth, Arc::new(NoBridge));
+        for (attachments, expected) in [
+            (None, StatusCode::CONFLICT),
+            (Some(serde_json::json!(null)), StatusCode::CONFLICT),
+            (Some(serde_json::json!([])), StatusCode::CONFLICT),
+            (
+                Some(serde_json::json!([{"id": "fixture"}])),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut body = serde_json::json!({"prompt": "hello", "command_id": "fixture"});
+            if let Some(items) = attachments {
+                body["attachments"] = items;
+            }
+            let req = Request::post("/api/remote/threads/fixture/turns")
+                .header("authorization", format!("Bearer {}", phone.bearer_token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let reply = dispatch(router.clone(), req).await;
+            assert_eq!(reply.status(), expected);
+            if expected == StatusCode::BAD_REQUEST {
+                let bytes = to_bytes(reply.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({"error": "attachments_unsupported"})
+                );
+            }
         }
     }
 
