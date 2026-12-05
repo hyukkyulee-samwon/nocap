@@ -304,6 +304,18 @@
 /* ── Status dots ──────────────────────────────────────────────────────────
    The four inbox states. Use `.status-dot` with `data-status="needs-you |
    working | done | idle"` (or the matching `.status-dot-*` class). */
+.status-dot, .status-badge {
+  --status-needs-you: #a65d00;
+  --status-working: #2563c7;
+  --status-done: #087953;
+  --status-idle: #626773;
+}
+.dark :is(.status-dot, .status-badge) {
+  --status-needs-you: #f59e0b;
+  --status-working: #60a5fa;
+  --status-done: #34d399;
+  --status-idle: #9097a6;
+}
 .status-dot {
   --status-color: var(--status-idle);
   position: relative;
@@ -321,7 +333,7 @@
 .status-dot[data-status="idle"], .status-dot-idle {
   --status-color: var(--status-idle);
   background-color: transparent;
-  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--status-color) 70%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--status-color);
 }
 /* Needs-you holds a steady halo so it outranks everything else in a list. */
 .status-dot[data-status="needs-you"], .status-dot-needs-you {
@@ -337,6 +349,8 @@
   background-color: var(--status-color);
   animation: status-dot-ring 1.8s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
 }
+.status-dot[data-still] { animation: none; }
+.status-dot[data-still]::after { display: none; }
 @keyframes status-dot-ring {
   0% { opacity: 0.55; transform: scale(1); }
   80%, 100% { opacity: 0; transform: scale(2.6); }
