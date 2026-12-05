@@ -1,6 +1,8 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sun } from 'lucide-react';
 import { api } from './api';
+import { maskIdentity } from './utils';
+import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, type Lang } from './i18n';
 import type { AnalyticsRange, AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
@@ -56,8 +58,8 @@ declare global {
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions') => void;
     __nocapOpenThread?: (threadId: string) => void;
-    __nocapFocusThread?: (threadId: string) => void;
-    __nocapPendingThreadId?: string;
+    __nocapNewChat?: () => void;
+    __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: {
       status?: string;
       account_id?: string;
@@ -128,6 +130,12 @@ export default function App() {
     () => localStorage.getItem('nocap-quotas-group') === '1',
   );
   const [pairingOpen, setPairingOpen] = useState(false);
+  const [sessionsNavigation, setSessionsNavigation] = useState<SessionsNavigation | null>(null);
+  const onSessionsNavigated = useCallback((request: SessionsNavigation) =>
+    setSessionsNavigation(current => current === request ? null : current), []);
+  const nativeNavigation = useRef(false);
+  const privacyRef = useRef(privacy);
+  useLayoutEffect(() => { privacyRef.current = privacy; }, [privacy]);
   // Drives the dot on the mobile button; null until the gateway has answered.
   const [remoteBadge, setRemoteBadge] = useState<'online' | 'waiting' | 'off' | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -372,7 +380,7 @@ export default function App() {
         setSetupStatus(s);
         if (s.accounts_count > 0) {
           localStorage.setItem('nocap-onboarding-done', '1');
-        } else if (!localStorage.getItem('nocap-onboarding-done')) {
+        } else if (!nativeNavigation.current && !localStorage.getItem('nocap-onboarding-done')) {
           setSettingsTab('setup');
           setSetupOpen(true);
         }
@@ -395,14 +403,20 @@ export default function App() {
     window.__nocapOpenView = (v: 'quotas' | 'sessions') => {
       setView(v);
     };
-    window.__nocapOpenThread = (threadId: string) => {
-      if (!threadId) return;
-      setView('sessions');
-      if (window.__nocapFocusThread) {
-        window.__nocapFocusThread(threadId);
-      } else {
-        window.__nocapPendingThreadId = threadId;
-      }
+    const navigate = (request: SessionsNavigation) => {
+      nativeNavigation.current = true;
+      setSetupOpen(open => open === null ? null : false);
+      setAddOpen(false);
+      setEditing(null);
+      setConfirmDialog(null);
+      setPairingOpen(request.kind === 'pairing');
+      if (request.kind !== 'pairing') setView('sessions');
+      setSessionsNavigation(request);
+    };
+    window.__nocapNewChat = () => navigate({ kind: 'new' });
+    window.__nocapOpenPairing = () => navigate({ kind: 'pairing' });
+    window.__nocapOpenThread = threadId => {
+      if (threadId) navigate({ kind: 'thread', threadId });
     };
     window.__nocapOnGoogleBillingSynced = (payload) => {
       window.dispatchEvent(new CustomEvent('nocap-google-billing-synced', { detail: payload }));
@@ -420,6 +434,9 @@ export default function App() {
     return () => {
       delete window.__nocapOpenSettings;
       delete window.__nocapOpenView;
+      delete window.__nocapOpenThread;
+      delete window.__nocapNewChat;
+      delete window.__nocapOpenPairing;
       delete window.__nocapOnGoogleBillingSynced;
       window.removeEventListener('keydown', onKeyDown);
     };
@@ -490,12 +507,13 @@ export default function App() {
   };
 
   const handleActivateCodex = (acc: PublicAccount) => {
+    const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
       title: lang === 'ko' ? 'Codex CLI 계정 전환' : 'Switch Codex CLI Account',
       body:
         lang === 'ko'
-          ? `Codex CLI 인증(~/.codex/auth.json)을 "${acc.label}"으로 전환할까요?\n• 로컬 Codex 백그라운드 서버(daemon)도 함께 재시작되어 새 CLI 세션에 즉시 반영됩니다.\n• Codex 데스크톱 앱은 앱 재시작 시 반영됩니다.`
-          : `Switch Codex CLI auth (~/.codex/auth.json) to "${acc.label}"?\n• Also restarts the local Codex background daemon so new CLI sessions pick up the account immediately.\n• Restart Codex Desktop App separately if open.`,
+          ? `Codex CLI 인증(~/.codex/auth.json)을 "${label}"으로 전환할까요?\n• 로컬 Codex 백그라운드 서버(daemon)도 함께 재시작되어 새 CLI 세션에 즉시 반영됩니다.\n• Codex 데스크톱 앱은 앱 재시작 시 반영됩니다.`
+          : `Switch Codex CLI auth (~/.codex/auth.json) to "${label}"?\n• Also restarts the local Codex background daemon so new CLI sessions pick up the account immediately.\n• Restart Codex Desktop App separately if open.`,
       confirmLabel: lang === 'ko' ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
@@ -504,20 +522,21 @@ export default function App() {
           if (!res.ok) throw new Error(res.daemon_note || (lang === 'ko' ? 'Codex CLI 계정 전환 실패' : 'Failed to switch Codex CLI account'));
           ++dashboardSeqRef.current;
           setData(res.dashboard);
+          const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           const suffix = res.daemon_restarted
             ? lang === 'ko'
               ? ' (백그라운드 서버 재시작 완료 · 새 CLI 세션 즉시 적용)'
               : ' (local daemon restarted · applies immediately)'
-            : res.daemon_note
+            : res.daemon_note && !privacyRef.current
               ? ` (${res.daemon_note})`
               : '';
           showToast(
             lang === 'ko'
-              ? `Codex CLI 계정이 "${res.activated_label}"으로 전환되었습니다${suffix}.`
-              : `Codex CLI switched to "${res.activated_label}"${suffix}.`,
+              ? `Codex CLI 계정이 "${activatedLabel}"으로 전환되었습니다${suffix}.`
+              : `Codex CLI switched to "${activatedLabel}"${suffix}.`,
           );
         } catch (e) {
-          showToast(e instanceof Error ? e.message : 'Switch failed');
+          showToast(!privacyRef.current && e instanceof Error ? e.message : 'Switch failed');
         } finally {
           setActivatingId(null);
         }
@@ -527,11 +546,12 @@ export default function App() {
 
   const handleActivateClaude = (acc: PublicAccount) => {
     const ko = lang === 'ko';
+    const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
       title: ko ? 'Claude Code CLI 계정 전환' : 'Switch Claude Code CLI Account',
       body: ko
-        ? `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code CLI 세션에 즉시 적용됩니다.\n• Claude 데스크톱 앱(Claude.app)은 별도 웹 쿠키 세션이라 CLI에만 적용됩니다. 앱은 카드의 "앱 열기" 버튼으로 계정별 독립 창을 열 수 있습니다.`
-        : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${acc.label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code CLI sessions use this account immediately.\n• This switch applies only to the CLI. Claude Desktop (Claude.app) uses separate web cookies. Use "Open App" on the account card to open its dedicated window.`,
+        ? `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code CLI 세션에 즉시 적용됩니다.\n• Claude 데스크톱 앱(Claude.app)은 별도 웹 쿠키 세션이라 CLI에만 적용됩니다. 앱은 카드의 "앱 열기" 버튼으로 계정별 독립 창을 열 수 있습니다.`
+        : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code CLI sessions use this account immediately.\n• This switch applies only to the CLI. Claude Desktop (Claude.app) uses separate web cookies. Use "Open App" on the account card to open its dedicated window.`,
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
@@ -541,13 +561,14 @@ export default function App() {
           if (!res.ok) throw new Error(res.daemon_note || failure);
           ++dashboardSeqRef.current;
           setData(res.dashboard);
+          const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           showToast(
             ko
-              ? `Claude CLI 계정이 "${res.activated_label}"으로 전환되었습니다.`
-              : `Claude CLI switched to "${res.activated_label}".`,
+              ? `Claude CLI 계정이 "${activatedLabel}"으로 전환되었습니다.`
+              : `Claude CLI switched to "${activatedLabel}".`,
           );
         } catch (e) {
-          showToast(e instanceof Error ? e.message : failure);
+          showToast(!privacyRef.current && e instanceof Error ? e.message : failure);
         } finally {
           setActivatingId(null);
         }
@@ -557,11 +578,12 @@ export default function App() {
 
   const handleActivateAntigravity = (acc: PublicAccount) => {
     const ko = lang === 'ko';
+    const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
       title: ko ? 'Antigravity 계정 전환' : 'Switch Antigravity Account',
       body: ko
-        ? `Antigravity 인증(macOS Keychain)을 "${acc.label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아갈 수 있습니다.\n• Antigravity 앱/CLI를 재시작하면 새 계정이 즉시 적용됩니다.`
-        : `Switch Antigravity authentication in macOS Keychain to "${acc.label}"?\n• nocap securely backs up the current account’s latest token so you can switch back anytime.\n• Restart the Antigravity app or CLI to use the new account.`,
+        ? `Antigravity 인증(macOS Keychain)을 "${label}"으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아갈 수 있습니다.\n• Antigravity 앱/CLI를 재시작하면 새 계정이 즉시 적용됩니다.`
+        : `Switch Antigravity authentication in macOS Keychain to "${label}"?\n• nocap securely backs up the current account’s latest token so you can switch back anytime.\n• Restart the Antigravity app or CLI to use the new account.`,
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
         setActivatingId(acc.id);
@@ -571,13 +593,14 @@ export default function App() {
           if (!res.ok) throw new Error(res.daemon_note || failure);
           ++dashboardSeqRef.current;
           setData(res.dashboard);
+          const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           showToast(
             ko
-              ? `Antigravity 계정을 "${res.activated_label}"으로 전환했습니다. 앱/CLI를 재시작해 주세요.`
-              : `Antigravity switched to "${res.activated_label}". Restart the app or CLI to apply.`,
+              ? `Antigravity 계정을 "${activatedLabel}"으로 전환했습니다. 앱/CLI를 재시작해 주세요.`
+              : `Antigravity switched to "${activatedLabel}". Restart the app or CLI to apply.`,
           );
         } catch (e) {
-          showToast(e instanceof Error ? e.message : failure);
+          showToast(!privacyRef.current && e instanceof Error ? e.message : failure);
         } finally {
           setActivatingId(null);
         }
@@ -1193,6 +1216,11 @@ export default function App() {
               accounts={data?.accounts ?? []}
               recommendations={data?.recommendations ?? []}
               onActivateCodex={handleActivateCodex}
+              onActivateClaude={handleActivateClaude}
+              onActivateAntigravity={handleActivateAntigravity}
+              navigation={sessionsNavigation}
+              onNavigated={onSessionsNavigated}
+              privacyRef={privacyRef}
               onOpenPairing={() => setPairingOpen(true)}
               onToast={showToast}
             />
