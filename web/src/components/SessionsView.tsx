@@ -331,7 +331,8 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
     : null;
   const linkedActive = !!linkedThread && isActiveThread(linkedThread);
   const archiveCanSteer = linkedThread?.status === 'running' && !!linkedThread.active_turn_id && !!selectedCap?.supports_steer;
-  const safeCopy = selectedCap?.provider === 'antigravity' && !selectedCap.available;
+  const antigravityDesktopOnly = selectedSummary?.provider === 'antigravity' && selectedSummary.cli_resumable === false;
+  const safeCopy = selectedSummary?.provider === 'antigravity' && (!selectedCap?.available || antigravityDesktopOnly);
   const observedModels = useMemo(() => Array.from(new Set(sessions.flatMap(s => {
     const model = s.provider === 'antigravity' && defaultSettingsFor('antigravity', s.model).model;
     return model ? [model] : [];
@@ -600,7 +601,7 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
       !appOverride &&
       sessionCtx != null &&
       sessionCtx.provider === provider;
-    const direct = provider !== 'antigravity' || selectedCap?.available === true;
+    const direct = provider !== 'antigravity' || (selectedCap?.available === true && sessionCtx?.cli_resumable !== false);
     if (launching) return;
 
     setLaunching(true);
@@ -1511,8 +1512,10 @@ export default function SessionsView({ lang, privacy, accounts, recommendations,
         </div>
         {selectedSummary && selectedKey && archivedSettings && <StudioComposer key={selectedKey}
           settings={linkedThread?.settings ?? archivedSettings} cap={selectedCap} allowModelInput={!linkedThread} observedModels={observedModels}
-          cwd={selectedSummary.cwd} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt} wide={wide}
-          safeCopy={safeCopy} onError={onToast} steering={archiveCanSteer}
+          cwd={selectedSummary.cwd} projectLabel={selectedSummary.project} ko={ko} privacy={privacy} draft={draftPrompt} setDraft={setDraftPrompt} wide={wide}
+          safeCopy={safeCopy} desktopOnly={antigravityDesktopOnly}
+          onStartNewCli={antigravityDesktopOnly ? () => openNewChat('antigravity', selectedSummary.cwd) : undefined}
+          onError={onToast} steering={archiveCanSteer}
           settingsDisabled={launching || (linkedActive && !selectedCap?.supports_live_settings)}
           // A live thread owns its settings: a send no longer carries any, so a change is saved at once.
           onSettingsChange={settings => linkedThread
@@ -1997,13 +2000,13 @@ const slashHelp: Record<string, [string, string]> = {
   help: ['List the available commands', '사용 가능한 명령 보기'],
 };
 
-function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, ko, privacy, safeCopy, wide,
+function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onStartNewCli, wide,
   settingsDisabled, onSettingsChange, canSend, steering, onSend, onStop, stopDisabled, onError }: {
   settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
-  draft: string; setDraft: (value: string) => void; cwd?: string | null; ko: boolean; privacy: boolean;
+  draft: string; setDraft: (value: string) => void; cwd?: string | null; projectLabel?: string | null; ko: boolean; privacy: boolean;
   /** Matches the transcript's reading width. */
   wide: boolean;
-  safeCopy?: boolean; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
+  safeCopy?: boolean; desktopOnly?: boolean; onStartNewCli?: () => void; settingsDisabled: boolean; onSettingsChange: (settings: ProviderSettings) => void;
   canSend: boolean; steering: boolean; onSend: () => void; onStop?: () => void; stopDisabled?: boolean;
   onError: (message: string) => void;
 }) {
@@ -2028,7 +2031,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     : provider === 'claude' ? (ko ? 'Claude에게 답장하기...' : 'Reply to Claude...')
     : provider === 'antigravity' ? (ko ? 'Antigravity에게 물어보기...' : 'Ask Antigravity...')
     : (ko ? 'Codex에게 무엇이든 물어보세요' : 'Ask Codex anything');
-  const folder = privacy ? (ko ? '작업공간' : 'Workspace') : cwd?.split('/').filter(Boolean).pop() || cwd;
+  const folder = privacy ? (ko ? '작업공간' : 'Workspace') : projectLabel?.trim() || cwd?.split('/').filter(Boolean).pop() || cwd;
   // The send button is each app's signature: a solid circle for Codex and
   // Antigravity, a terracotta rounded square for Claude.
   const button = 'inline-flex size-9 shrink-0 items-center justify-center transition-colors disabled:opacity-35 ' + brand.send;
@@ -2050,7 +2053,7 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => { if (canSend) onSend(); })}
       style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
-      <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy}/></div>
+      <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly} onStartNewCli={onStartNewCli}/></div>
       <textarea ref={field} rows={1} value={draft} aria-label={ko ? '메시지' : 'Message'}
         aria-autocomplete={commands.length ? 'list' : undefined} aria-controls={slash.length ? 'studio-slash-commands' : undefined}
         aria-activedescendant={slash[highlight] ? 'studio-command-' + highlight : undefined}

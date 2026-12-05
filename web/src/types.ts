@@ -426,6 +426,8 @@ export interface SessionSummary {
   native_app: string;
   /** A background agent run rather than a conversation the user held. */
   is_background_worker?: boolean;
+  /** False for Antigravity Desktop-only conversations that cannot be resumed directly by agy CLI. */
+  cli_resumable?: boolean;
 }
 
 export interface SessionMessage {

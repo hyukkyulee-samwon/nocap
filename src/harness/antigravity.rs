@@ -96,8 +96,21 @@ impl AntigravityManager {
             "--output-format",
             "stream-json",
         ]);
-        if resume.is_some_and(|id| !valid_resume_id(id)) {
-            return Err("invalid_resume_id".into());
+        if let Some(resume) = resume {
+            if !valid_resume_id(resume) {
+                return Err("invalid_resume_id".into());
+            }
+            if let Some(home) = dirs::home_dir() {
+                let cli_db = home
+                    .join(".gemini/antigravity-cli/conversations")
+                    .join(format!("{resume}.db"));
+                let desktop_db = home
+                    .join(".gemini/antigravity/conversations")
+                    .join(format!("{resume}.db"));
+                if !cli_db.is_file() && desktop_db.is_file() {
+                    return Err("antigravity_desktop_only".into());
+                }
+            }
         }
         let settings = ProviderSettings::Antigravity(s.clone());
         validate_settings(&settings)?;

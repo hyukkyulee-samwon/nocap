@@ -702,6 +702,7 @@ mod tests {
             profile_label: None,
             is_background_worker: false,
             turn_completed: true,
+            cli_resumable: true,
         }
     }
 

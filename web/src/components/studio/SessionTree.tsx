@@ -78,25 +78,33 @@ function threadState(thread: HarnessThreadSummary): { state: RowState; approvals
 
 /** One row per conversation: archived sessions (carrying their live thread, if any), then unlinked live threads. */
 export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessThreadSummary>, threads: HarnessThreadSummary[]): ChatRow[] {
+  const cwdProjectByProvider = new Map<string, string>();
   const rows: ChatRow[] = sessions.map(session => {
     const key = `${session.provider}:${session.id}`;
     const thread = linked.get(key);
     const live = thread ? threadState(thread) : undefined;
     const own = Date.parse(session.updated_at) || 0;
     const threadTime = thread ? Date.parse(thread.updated_at) || 0 : 0;
+    const resolvedProject = projectName(session.project) || (isScratch(session.cwd) ? '' : projectName(baseName(session.cwd)));
+    if (session.cwd && resolvedProject) {
+      const normCwd = session.cwd.normalize('NFC').replace(/\/+$/, '');
+      if (normCwd) cwdProjectByProvider.set(`${session.provider}:${normCwd}`, resolvedProject);
+    }
     return {
       key, provider: session.provider, session, thread,
       updatedAt: thread && threadTime > own ? thread.updated_at : session.updated_at, time: Math.max(own, threadTime),
       title: stripMarkdownPreview(session.title),
-      project: projectName(session.project) || (isScratch(session.cwd) ? '' : projectName(baseName(session.cwd))),
+      project: resolvedProject,
       cwd: session.cwd,
       state: live && live.state !== 'live' ? live.state : session.status === 'active' ? 'running' : live ? 'live' : 'idle',
       approvals: live?.approvals ?? 0,
     };
   });
   for (const thread of threads) {
-    // The backend files scratch directories under this name for Claude; others have no project.
-    const project = isScratch(thread.cwd) ? (thread.provider === 'claude' ? 'Claude Scratch' : '') : projectName(baseName(thread.cwd));
+    // Inherit renamed project labels from sessions sharing the same provider + workspace folder.
+    const normCwd = thread.cwd ? thread.cwd.normalize('NFC').replace(/\/+$/, '') : '';
+    const project = (normCwd && cwdProjectByProvider.get(`${thread.provider}:${normCwd}`))
+      || (isScratch(thread.cwd) ? (thread.provider === 'claude' ? 'Claude Scratch' : '') : projectName(baseName(thread.cwd)));
     rows.push({
       key: 'live:' + thread.thread_id, provider: thread.provider, thread, project, cwd: thread.cwd ?? null,
       title: thread.title, updatedAt: thread.updated_at, time: Date.parse(thread.updated_at) || 0, ...threadState(thread),
