@@ -102,6 +102,8 @@ internal object TranscriptRules {
 
 internal object ErrorRules {
     private val codes = mapOf(
+        "tls_verification_failed" to R.string.error_tls_verification_failed,
+        "pairing_rejected" to R.string.error_pairing_rejected,
         "thread_not_found" to R.string.error_thread_not_found,
         "turn_active" to R.string.error_turn_active,
         "turn_mismatch" to R.string.error_turn_mismatch,
@@ -145,6 +147,7 @@ internal object ErrorRules {
         "git_repo_has_no_commits" to R.string.error_git_repo_has_no_commits,
         "worktree_create_failed" to R.string.error_worktree_create_failed,
         "repair_required" to R.string.connection_repair_required,
+        "endpoint_gone" to R.string.connection_repair_required,
         "device_offline" to R.string.connection_disconnected,
         "mac_unreachable" to R.string.pairing_error_unreachable,
         "invalid_response" to R.string.vm_state_unreadable,
@@ -283,16 +286,13 @@ internal object ToolCallRules {
 }
 
 internal object IdentityMask {
-    /** Hides most of an e-mail address. Labels that are not addresses are returned unchanged. */
-    fun mask(label: String): String {
-        val at = label.lastIndexOf('@')
-        if (at <= 0 || at == label.lastIndex || label.any { it.isWhitespace() }) return label
-        val local = label.substring(0, at)
-        val domain = label.substring(at + 1)
-        val dot = domain.lastIndexOf('.')
-        val host = if (dot > 0) domain.substring(0, dot) else domain
-        val suffix = if (dot > 0) domain.substring(dot) else ""
-        return local.take(2) + "•••@" + host.take(1) + "•••" + suffix
+    private val email = Regex("""[\p{L}\p{N}_+%.'!-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*""")
+
+    fun mask(label: String): String = email.replace(label) { match ->
+        val local = match.value.substringBefore('@')
+        val domain = match.value.substringAfter('@')
+        val suffix = domain.lastIndexOf('.').takeIf { it >= 0 }?.let(domain::substring).orEmpty()
+        local.take(2) + "•••@" + domain.take(1) + "•••" + suffix
     }
 }
 
@@ -419,7 +419,7 @@ internal data class InboxSections(
 }
 
 /** Text and time helpers shared by the inbox and the project list. */
-private object GroupingText {
+internal object GroupingText {
     /** macOS hands out decomposed Hangul in paths; composed, "프로젝트" equals itself wherever it came from. */
     fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
 
@@ -482,7 +482,7 @@ internal object InboxRules {
 
     /** The repository a worktree was cut from; any other folder is its own root. */
     fun projectRoot(cwd: String): String {
-        val path = cwd.trim()
+        val path = cwd
         val cut = worktree.find(path)?.range?.first ?: return path.trimEnd('/').ifEmpty { path }
         return path.substring(0, cut).trimEnd('/').ifEmpty { "/" }
     }
@@ -521,8 +521,8 @@ internal object ProjectGroupRules {
     }
 
     /**
-     * Groups live threads, archived sessions and known workspaces by the project
-     * name the Mac shows, so one project lists Codex, Claude and Antigravity
+     * Groups live threads, archived sessions and known workspaces by repository
+     * root, so one project lists Codex, Claude and Antigravity
      * together. The name is the one the Mac reports for the folder, else the
      * folder's own; a worktree counts as the repository it was cut from. An
      * archived session already open as a live thread is listed once, live.
@@ -552,21 +552,24 @@ internal object ProjectGroupRules {
             val explicit = project.takeUnless { InboxRules.worktreeBadge(cwd) != null }
             val name = root?.let { named[GroupingText.nfc(it)] }
                 ?: GroupingText.nfc(explicit.orEmpty()).trim().ifEmpty { root?.let(InboxRules::folderName).orEmpty() }
-            val group = buckets.getOrPut(name.lowercase()) { Bucket(name) }
+            val key = root?.let { "path:" + GroupingText.nfc(it) } ?: "name:" + name.lowercase()
+            val group = buckets.getOrPut(key) { Bucket(name) }
             if (group.cwd == null) group.cwd = root
             return group
         }
 
         val shown = threads.filter { providerFilter == null || it.provider == providerFilter }
         // Every live thread hides its archived twin, whether or not the thread itself passes the filters.
-        val live = threads.flatMap { listOfNotNull(it.nativeResumeId, it.threadId) }.toHashSet()
+        val live = threads.flatMap { thread ->
+            listOfNotNull(thread.nativeResumeId, thread.threadId).map { id -> thread.provider to id }
+        }.toHashSet()
         for (thread in shown) bucket(thread.cwd, null).apply {
             this.threads += thread
             providers += thread.provider
         }
         for (recent in recents) {
             val kind = recent.providerKind
-            if (recent.resumeId in live || recent.id in live) continue
+            if (kind != null && ((kind to recent.resumeId) in live || (kind to recent.id) in live)) continue
             if (providerFilter != null && kind != providerFilter) continue
             bucket(recent.cwd, recent.project).apply {
                 this.recents += recent
@@ -581,6 +584,13 @@ internal object ProjectGroupRules {
             bucket(workspace.path, workspace.project)
         }
 
+        for (duplicates in buckets.values.groupBy { it.name.lowercase() }.values) {
+            if (duplicates.size < 2) continue
+            for (group in duplicates) {
+                val parent = group.cwd?.substringBeforeLast('/', "") ?: continue
+                group.name += " (" + GroupingText.nfc(parent.ifEmpty { "/" }) + ")"
+            }
+        }
         val needle = GroupingText.fold(query)
         return buckets.entries.mapNotNull { (key, group) ->
             // A query that names the project keeps all of it; otherwise only the chats that match.
