@@ -2,9 +2,11 @@ package com.nocap.mobile.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -16,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -24,6 +27,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -262,8 +266,11 @@ internal fun CodeBlock(text: String, modifier: Modifier = Modifier) {
     }
 }
 
+/** One-tap copy. [compact] is the icon alone, for a row that is already full: a command line or a diff header. */
 @Composable
-internal fun CopyButton(text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+internal fun CopyButton(
+    text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurfaceVariant, compact: Boolean = false,
+) {
     // LocalClipboard needs a suspend call per copy; the manager is still the simplest fit for one tap.
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
@@ -273,14 +280,23 @@ internal fun CopyButton(text: String, modifier: Modifier = Modifier, color: Colo
             copied = false
         }
     }
-    TextButton(onClick = {
+    val copy = {
         clipboard.setText(AnnotatedString(text))
         copied = true
-    }, modifier = modifier.heightIn(min = 36.dp), contentPadding = PaddingValues(horizontal = 10.dp),
+    }
+    val icon = if (copied) Icons.Default.Check else Icons.Default.ContentCopy
+    val label = stringResource(if (copied) R.string.copied else R.string.copy)
+    if (compact) {
+        Box(modifier.size(28.dp).clip(CircleShape).clickable(role = Role.Button, onClick = copy), contentAlignment = Alignment.Center) {
+            Icon(icon, label, Modifier.size(15.dp), tint = color)
+        }
+        return
+    }
+    TextButton(onClick = copy, modifier = modifier.heightIn(min = 36.dp), contentPadding = PaddingValues(horizontal = 10.dp),
         colors = ButtonDefaults.textButtonColors(contentColor = color)) {
-        Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+        Icon(icon, null, Modifier.size(14.dp))
         Spacer(Modifier.width(5.dp))
-        Text(stringResource(if (copied) R.string.copied else R.string.copy), style = MaterialTheme.typography.labelMedium)
+        Text(label, style = MaterialTheme.typography.labelMedium)
     }
 }
 

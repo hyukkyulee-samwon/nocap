@@ -21,6 +21,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -67,23 +69,46 @@ internal fun Composer(
     fun canSubmit() = usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
     val owner = "composer:${thread.threadId}"
     val command = studio.commandFor(owner)
+    // The text on its way to the Mac. The field is cleared as it leaves, and gets it back if the send does not go through.
+    var pendingDraft by rememberSaveable(thread.threadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(command) {
-        if (command?.ack?.ok == true) {
+        val draft = pendingDraft
+        fun restore() {
+            if (draft == null) return
+            // Anything typed while waiting is kept, below what failed to send.
+            val text = if (value.text.isBlank()) draft else draft + "\n" + value.text
+            value = TextFieldValue(text, TextRange(text.length))
+        }
+        if (command == null) {
+            // Forgotten before any answer came, by a disconnect or an app restart.
+            pendingDraft = null
+            restore()
+            return@LaunchedEffect
+        }
+        val ack = command.ack ?: return@LaunchedEffect
+        pendingDraft = null
+        if (!ack.ok) restore() else {
             val sent = when (val message = command.message) {
                 is WsClientMsg.SendTurn -> message.prompt
                 is WsClientMsg.SteerTurn -> message.prompt
                 else -> null
             }
-            // Clears even mid-composition: the composing syllable was part of what was sent.
-            if (value.text == sent) value = TextFieldValue()
+            // A send that timed out had its text put back; a late ack means it was delivered after all.
+            if (draft == null && value.text == sent) value = TextFieldValue()
             studio.consumeCommand(owner, command.id)
         }
     }
 
     fun submit() {
         if (!canSubmit()) return
-        if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, value.text)
-        else studio.sendTurn(thread.threadId, value.text, turnSettings)
+        val text = value.text
+        val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
+            else studio.sendTurn(thread.threadId, text, turnSettings)
+        if (queued) {
+            // Clears even mid-composition: the composing syllable was part of what was sent.
+            pendingDraft = text
+            value = TextFieldValue()
+        }
     }
 
     val provider = thread.provider
@@ -139,12 +164,14 @@ internal fun Composer(
                         // Settings stay editable during a turn; they just take effect on the next one.
                         if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
                             style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
-                        SettingsRibbon(settings, capability, usable, rateLimit, appliesNextTurn = !idle, skin = skin, onChange = onSettings)
+                        SettingsRibbon(settings, capability, usable, rateLimit, appliesNextTurn = !idle, skin = skin,
+                            runningModel = thread.model, onChange = onSettings)
                     }
                     Spacer(Modifier.width(6.dp))
                     Row(Modifier.padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         // During a turn the send button gives way to Stop, and returns beside it once there is a steer to send.
-                        val sending = idle || (canSteer && value.text.isNotBlank())
+                        // A steer on its way keeps the button, and its spinner, though the field is already empty.
+                        val sending = idle || (canSteer && (value.text.isNotBlank() || pendingDraft != null))
                         if (!idle && turn != null) {
                             ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
                                 enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {
@@ -153,7 +180,7 @@ internal fun Composer(
                         }
                         if (sending) {
                             ComposerButton(skin, Icons.Default.ArrowUpward, stringResource(if (canSteer) R.string.steer else R.string.send),
-                                quiet = false, enabled = canSubmit(), onClick = ::submit)
+                                quiet = false, enabled = canSubmit(), busy = studio.commandPending && pendingDraft != null, onClick = ::submit)
                         }
                     }
                 }
@@ -169,12 +196,18 @@ internal fun Composer(
  */
 @Composable
 private fun ComposerButton(
-    skin: ProviderChatSkin, icon: ImageVector, label: String, quiet: Boolean, enabled: Boolean, onClick: () -> Unit,
+    skin: ProviderChatSkin, icon: ImageVector, label: String, quiet: Boolean, enabled: Boolean, busy: Boolean = false,
+    onClick: () -> Unit,
 ) {
     val container = if (quiet) skin.chip else skin.send
     Surface(onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp), shape = skin.sendShape,
-        color = if (enabled) container else container.copy(alpha = .35f), contentColor = if (quiet) skin.ink else skin.onSend,
+        color = if (enabled || busy) container else container.copy(alpha = .35f), contentColor = if (quiet) skin.ink else skin.onSend,
         border = if (quiet) BorderStroke(1.dp, skin.chipBorder) else null) {
-        Box(contentAlignment = Alignment.Center) { Icon(icon, label, Modifier.size(20.dp)) }
+        Box(contentAlignment = Alignment.Center) {
+            // The field is already empty, so the spinner is what says the message is on its way.
+            if (busy) CircularProgressIndicator(Modifier.size(18.dp).semantics { contentDescription = label }, strokeWidth = 2.dp,
+                color = LocalContentColor.current)
+            else Icon(icon, label, Modifier.size(20.dp))
+        }
     }
 }
