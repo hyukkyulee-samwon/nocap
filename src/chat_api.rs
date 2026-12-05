@@ -1,6 +1,6 @@
 use crate::{
     AppState, activate_codex_internal, build_dashboard_full, harness, is_allowed_origin, models,
-    remote::{self, AuthenticatedDevice, BridgeFuture, RemoteBridge},
+    remote::{self, AuthenticatedDevice, BridgeFuture, RemoteBridge, RemoteConfig},
 };
 use axum::{
     Json,
@@ -12,11 +12,16 @@ use axum::{
     response::IntoResponse,
 };
 use chat_protocol::{
-    ApprovalResolution, CookOrderProjection, HarnessThreadSummary, Provider, ProviderCapabilities,
-    ProviderSettings, RemoteRecentSession, RemoteStatus, ThreadSnapshot,
+    ApprovalResolution, ChatItem, ChatItemKind, ChatRole, ContinueFrom, CookOrderProjection,
+    HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, RecentWorkspace,
+    RemoteRecentSession, RemoteSessionTranscript, RemoteStatus, ThreadSnapshot,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -25,6 +30,22 @@ fn map_provider(kind: models::ProviderKind) -> Provider {
         models::ProviderKind::Codex => Provider::Codex,
         models::ProviderKind::Claude => Provider::Claude,
         models::ProviderKind::Antigravity => Provider::Antigravity,
+    }
+}
+
+fn provider_kind(provider: Provider) -> models::ProviderKind {
+    match provider {
+        Provider::Codex => models::ProviderKind::Codex,
+        Provider::Claude => models::ProviderKind::Claude,
+        Provider::Antigravity => models::ProviderKind::Antigravity,
+    }
+}
+
+/// At most `max_chars` characters of `text`, marked when something was cut.
+fn clip(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -58,13 +79,58 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
 }
 
 /// Recent native sessions offered to a paired device.
-const RECENT_SESSIONS: usize = 40;
+const RECENT_SESSIONS: usize = 90;
+/// How long one listing of the session files answers every device's polls.
+const RECENT_SESSIONS_TTL: Duration = Duration::from_secs(10);
+/// Workspace folders offered in the device's new-chat picker.
+const RECENT_WORKSPACES: usize = 24;
+/// Characters of the last message shown under a session's title.
+const PREVIEW_CHARS: usize = 160;
+/// The newest messages of a transcript a device may read, and the size of each.
+const TRANSCRIPT_MESSAGES: usize = 200;
+const TRANSCRIPT_MESSAGE_CHARS: usize = 16_000;
+
+/// One listing of the native session files, shared by every poll within the TTL.
+/// The lock is held while listing, so concurrent polls wait for one disk scan
+/// instead of each starting their own.
+#[derive(Default)]
+struct RecentCache(tokio::sync::Mutex<Option<(Instant, Arc<Vec<RemoteRecentSession>>)>>);
+
+impl RecentCache {
+    async fn get(
+        &self,
+        list: impl FnOnce() -> Vec<crate::sessions::SessionSummary> + Send + 'static,
+    ) -> Arc<Vec<RemoteRecentSession>> {
+        let mut cached = self.0.lock().await;
+        if let Some((at, sessions)) = cached.as_ref()
+            && at.elapsed() < RECENT_SESSIONS_TTL
+        {
+            return sessions.clone();
+        }
+        let listed = tokio::task::spawn_blocking(list).await.unwrap_or_default();
+        // What a device may see can change at any moment, so that is decided per read.
+        let sessions = Arc::new(project_recent_sessions(listed, |_, _| true));
+        *cached = Some((Instant::now(), sessions.clone()));
+        sessions
+    }
+}
 
 struct AppRemoteBridge {
     state: std::sync::Weak<AppState>,
     /// The read-only remote view. Mutations go through `acting_for`.
     harness: harness::HarnessManager,
     auth: remote::RemoteAuthStore,
+    recent: RecentCache,
+}
+
+/// The bridge a remote listener serves paired devices through.
+pub fn remote_bridge(state: &Arc<AppState>) -> Arc<dyn RemoteBridge> {
+    Arc::new(AppRemoteBridge {
+        harness: state.harness.remote_only(),
+        auth: state.remote.auth.clone(),
+        state: Arc::downgrade(state),
+        recent: RecentCache::default(),
+    })
 }
 
 impl AppRemoteBridge {
@@ -73,11 +139,26 @@ impl AppRemoteBridge {
         self.harness
             .with_remote_scope(device.allow_write, device.allow_approvals)
     }
+
+    /// The cached listing, minus any session open in a thread the desktop unshared.
+    async fn visible_recent_sessions(&self) -> Vec<RemoteRecentSession> {
+        let sessions = self
+            .recent
+            .get(|| crate::sessions::list_unified_sessions_with_options(RECENT_SESSIONS, false))
+            .await;
+        sessions
+            .iter()
+            .filter(|session| self.harness.may_resume(session.provider, &session.resume_id))
+            .cloned()
+            .collect()
+    }
 }
 
-/// Project native sessions for a paired device: title, workspace, model and the ID to
-/// resume with. Message text, account details and background workers stay behind, and
-/// so does any session `may_resume` refuses (one open in a thread the desktop unshared).
+/// Project native sessions for a paired device: title, workspace, model, a short
+/// preview of the last message and the ID to resume with. Account details and
+/// background workers stay behind, and so does any session `may_resume` refuses (one
+/// open in a thread the desktop unshared). A conversation only the desktop app can
+/// continue is kept and marked `cli_resumable: false`.
 fn project_recent_sessions(
     sessions: Vec<crate::sessions::SessionSummary>,
     may_resume: impl Fn(Provider, &str) -> bool,
@@ -91,6 +172,12 @@ fn project_recent_sessions(
             if !harness::valid_resume_id(&resume_id) || !may_resume(provider, &resume_id) {
                 return None;
             }
+            let preview = session
+                .last_assistant_message
+                .or(session.last_user_message)
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|text| !text.is_empty())
+                .map(|text| clip(&text, PREVIEW_CHARS));
             Some(RemoteRecentSession {
                 id: session.id,
                 provider,
@@ -101,12 +188,134 @@ fn project_recent_sessions(
                 updated_at: Some(session.updated_at.to_rfc3339()),
                 resume_id,
                 cli_resumable: session.cli_resumable,
-                message_count: session.message_count as u32,
-                preview: session.last_assistant_message.or(session.last_user_message).map(|s| s.chars().take(160).collect()),
+                message_count: u32::try_from(session.message_count).unwrap_or(u32::MAX),
+                preview,
             })
         })
         .take(RECENT_SESSIONS)
         .collect()
+}
+
+/// The distinct workspace folders of the sessions a device may see, in their order
+/// (most recent first). Each carries the provider last used there.
+fn project_recent_cwds(sessions: &[RemoteRecentSession]) -> Vec<RecentWorkspace> {
+    let mut seen = std::collections::HashSet::new();
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let path = session.cwd.as_deref()?.trim_end_matches('/');
+            if path.is_empty() || !seen.insert(path) {
+                return None;
+            }
+            let project = session
+                .project
+                .clone()
+                .filter(|project| !project.trim().is_empty())
+                .or_else(|| path.rsplit('/').next().map(str::to_owned))
+                .unwrap_or_default();
+            Some(RecentWorkspace {
+                path: path.to_owned(),
+                project,
+                provider: session.provider,
+            })
+        })
+        .take(RECENT_WORKSPACES)
+        .collect()
+}
+
+/// Project one native session into a read-only transcript for a paired device. A
+/// background worker, or a session `may_resume` refuses, answers like an unknown ID.
+fn project_transcript(
+    detail: crate::sessions::SessionDetail,
+    may_resume: impl Fn(Provider, &str) -> bool,
+) -> Result<RemoteSessionTranscript, String> {
+    let summary = detail.summary;
+    let provider = map_provider(summary.provider);
+    let hidden = summary.is_background_worker
+        || summary
+            .resume_id
+            .as_deref()
+            .is_some_and(|id| !may_resume(provider, id));
+    if hidden {
+        return Err("not_found".into());
+    }
+    let fallback_time = summary.updated_at.to_rfc3339();
+    let skipped = detail.messages.len().saturating_sub(TRANSCRIPT_MESSAGES);
+    let items = detail
+        .messages
+        .into_iter()
+        .enumerate()
+        .skip(skipped)
+        .filter(|(_, message)| !message.text.trim().is_empty())
+        .map(|(index, message)| ChatItem {
+            id: format!("{}-{index}", summary.id),
+            turn_id: None,
+            role: if message.role == "user" {
+                ChatRole::User
+            } else {
+                ChatRole::Assistant
+            },
+            kind: ChatItemKind::Message,
+            text: clip(&message.text, TRANSCRIPT_MESSAGE_CHARS),
+            title: None,
+            status: None,
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: Vec::new(),
+            metadata: serde_json::Value::Null,
+            timestamp: message.timestamp.unwrap_or_else(|| fallback_time.clone()),
+        })
+        .collect();
+    Ok(RemoteSessionTranscript {
+        id: summary.id,
+        provider,
+        title: summary.title,
+        cwd: summary.cwd,
+        project: summary.project,
+        cli_resumable: summary.cli_resumable,
+        items,
+    })
+}
+
+/// Size of the earlier-conversation context that seeds a continued thread.
+const CONTINUE_PREAMBLE_BYTES: usize = 6 * 1024;
+/// One earlier message may take this much of it.
+const CONTINUE_MESSAGE_CHARS: usize = 1_200;
+
+/// The first prompt of a fresh thread that picks up where `detail` left off: as many
+/// of its newest messages as fit the budget, oldest first, then the user's own prompt.
+fn continuation_prompt(detail: &crate::sessions::SessionDetail, prompt: Option<&str>) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for message in detail.messages.iter().rev() {
+        let text = message.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = if message.role == "user" { "User" } else { "Assistant" };
+        let entry = format!("{speaker}: {}\n\n", clip(text, CONTINUE_MESSAGE_CHARS));
+        if used + entry.len() > CONTINUE_PREAMBLE_BYTES {
+            break;
+        }
+        used += entry.len();
+        kept.push(entry);
+    }
+    let title = clip(detail.summary.title.trim(), 120);
+    let mut out = format!(
+        "[Context: this chat continues an earlier {} conversation titled \"{title}\". \
+         Its most recent messages follow, oldest first.]\n\n",
+        detail.summary.provider_name
+    );
+    out.extend(kept.into_iter().rev());
+    out.push_str("[End of the earlier conversation.]\n\n");
+    out.push_str(match prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) {
+        Some(prompt) => prompt,
+        None => "Briefly confirm you have this context, then wait for my next message.",
+    });
+    out
 }
 
 impl RemoteBridge for AppRemoteBridge {
@@ -132,14 +341,46 @@ impl RemoteBridge for AppRemoteBridge {
     }
 
     fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> {
+        Box::pin(self.visible_recent_sessions())
+    }
+
+    fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> {
+        Box::pin(async move { project_recent_cwds(&self.visible_recent_sessions().await) })
+    }
+
+    fn session_transcript<'a>(
+        &'a self,
+        provider: Provider,
+        id: &'a str,
+    ) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> {
         Box::pin(async move {
-            let listed = tokio::task::spawn_blocking(|| {
-                crate::sessions::list_unified_sessions(RECENT_SESSIONS)
-            });
-            let sessions = listed.await.unwrap_or_default();
-            project_recent_sessions(sessions, |provider, id| {
-                self.harness.may_resume(provider, id)
-            })
+            let (kind, id) = (provider_kind(provider), id.to_owned());
+            let detail =
+                tokio::task::spawn_blocking(move || crate::sessions::get_session_detail(kind, &id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or("not_found")?;
+            project_transcript(detail, |provider, id| self.harness.may_resume(provider, id))
+        })
+    }
+
+    fn close_thread<'a>(
+        &'a self,
+        device: AuthenticatedDevice,
+        thread_id: &'a str,
+    ) -> BridgeFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !device.allow_write {
+                return Err("permission_denied".into());
+            }
+            // Only a thread this device can see may be closed by it.
+            if self.harness.get_snapshot(thread_id).is_none() {
+                return Err("thread_not_found".into());
+            }
+            // Closing is the desktop owner's operation, done here on the device's behalf.
+            let state = self.state.upgrade().ok_or("gateway stopped")?;
+            state.harness.close_thread(thread_id).await
         })
     }
 
@@ -300,6 +541,9 @@ pub struct CreateThreadReq {
     pub cwd: Option<String>,
     #[serde(default)]
     pub resume_id: Option<String>,
+    /// Start fresh, seeded with the recent turns of a desktop session.
+    #[serde(default)]
+    pub continue_from: Option<ContinueFrom>,
     #[serde(default)]
     pub settings: Option<ProviderSettings>,
     #[serde(default)]
@@ -316,14 +560,34 @@ pub async fn post_harness_thread(
         .command_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let (mut cwd, mut resume_id, mut initial_prompt) = (req.cwd, req.resume_id, req.initial_prompt);
+    if let Some(from) = req.continue_from {
+        let kind = provider_kind(from.provider);
+        let lookup = tokio::task::spawn_blocking(move || {
+            crate::sessions::get_session_detail(kind, &from.session_id)
+        });
+        let Some(detail) = lookup.await.ok().flatten() else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "session_not_found" })),
+            )
+                .into_response();
+        };
+        // The earlier turns travel in the prompt, so the provider's CLI need not know the session.
+        initial_prompt = Some(continuation_prompt(&detail, initial_prompt.as_deref()));
+        resume_id = None;
+        if cwd.as_deref().is_none_or(|cwd| cwd.trim().is_empty()) {
+            cwd = detail.summary.cwd.filter(|cwd| FsPath::new(cwd).is_dir());
+        }
+    }
     match state
         .harness
         .create_thread(
             req.provider,
-            req.cwd,
-            req.resume_id,
+            cwd,
+            resume_id,
             req.settings,
-            req.initial_prompt,
+            initial_prompt,
             &cmd_id,
         )
         .await
@@ -545,6 +809,66 @@ async fn enriched_remote_status(state: &AppState) -> RemoteStatus {
     status
 }
 
+/// Where the gateway settings are saved: beside the paired-devices file.
+fn remote_config_path(state: &AppState) -> Option<PathBuf> {
+    let dir = state.store.store_path().parent()?;
+    Some(dir.join(remote::REMOTE_CONFIG_FILE))
+}
+
+fn save_remote_config(path: &FsPath, config: &RemoteConfig) -> Result<(), String> {
+    crate::store::write_json_atomic_0600(path, config)
+}
+
+/// Record that the user turned the gateway off, keeping the address it last used.
+/// If that cannot be written the file is removed instead: a stale `enabled: true`
+/// would bring the gateway back against the user's wish.
+fn save_remote_disabled(path: &FsPath) {
+    let Some(mut config) = RemoteConfig::load(path) else {
+        return;
+    };
+    config.enabled = false;
+    if save_remote_config(path, &config).is_err() && std::fs::remove_file(path).is_err() {
+        tracing::error!("could not save that the remote gateway is disabled");
+    }
+}
+
+/// Keep the gateway matching its saved settings for the life of the process: restore
+/// it after a restart and bring it back when its listener or tunnel dies. Holding only
+/// a weak reference, it ends by itself once the app state is gone.
+pub fn spawn_remote_supervisor(state: &Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
+    let path = remote_config_path(state)?;
+    let gateway = state.remote.clone();
+    let weak = Arc::downgrade(state);
+    let bridge = move || weak.upgrade().map(|state| remote_bridge(&state));
+    Some(tokio::spawn(remote::supervise(gateway, path, bridge)))
+}
+
+/// Bring the gateway back at once if the saved settings want it and it is down, and
+/// have a live Tailscale route verified now. Does nothing for a disabled gateway.
+async fn ensure_remote(
+    gateway: &remote::RemoteGateway,
+    config_path: Option<&FsPath>,
+    bridge: impl FnOnce() -> Arc<dyn RemoteBridge>,
+) -> Result<RemoteStatus, String> {
+    match config_path.and_then(RemoteConfig::load) {
+        Some(config) if config.enabled => gateway.ensure(&config, bridge()).await,
+        _ => Ok(gateway.status()),
+    }
+}
+
+/// `POST /api/remote/ensure`: called by the Mac app when it wakes from sleep.
+pub async fn post_remote_ensure(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = remote_config_path(&state);
+    match ensure_remote(&state.remote, path.as_deref(), || remote_bridge(&state)).await {
+        Ok(_) => Json(enriched_remote_status(&state).await).into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn get_remote_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(enriched_remote_status(&state).await)
 }
@@ -569,25 +893,42 @@ pub async fn post_remote_enable(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = req.port.unwrap_or(4748);
-    let bridge: Arc<dyn RemoteBridge> = Arc::new(AppRemoteBridge {
-        harness: state.harness.remote_only(),
-        auth: state.remote.auth.clone(),
-        state: Arc::downgrade(&state),
-    });
-    let result = match req.tunnel {
-        None => state.remote.start(bind_addr, port, bridge).await,
-        Some(name) => match remote::TunnelMode::parse(&name) {
-            Ok(mode) => {
-                state
-                    .remote
-                    .start_with_tunnel(bind_addr, port, bridge, mode)
-                    .await
-            }
-            Err(err) => Err(err),
-        },
+    let mode = match req.tunnel.as_deref().map(remote::TunnelMode::parse) {
+        None => Ok(remote::TunnelMode::None),
+        Some(mode) => mode,
+    };
+    let result = match mode {
+        Ok(mode) => {
+            let (gateway, bridge) = (&state.remote, remote_bridge(&state));
+            let started = match mode {
+                remote::TunnelMode::None => gateway.start(bind_addr.clone(), port, bridge).await,
+                _ => {
+                    gateway
+                        .start_with_tunnel(bind_addr.clone(), port, bridge, mode)
+                        .await
+                }
+            };
+            started.map(|status| (status, mode))
+        }
+        Err(err) => Err(err),
     };
     match result {
-        Ok(status) => Json(status).into_response(),
+        Ok((status, mode)) => {
+            // Saved as requested (not as bound), so a restart asks for the same thing.
+            let config = RemoteConfig {
+                enabled: true,
+                bind_addr,
+                port,
+                tunnel: mode.name().to_owned(),
+            };
+            let saved = remote_config_path(&state)
+                .ok_or_else(|| "no settings directory".to_owned())
+                .and_then(|path| save_remote_config(&path, &config));
+            if let Err(err) = saved {
+                tracing::warn!("remote gateway settings were not saved ({err}); it will not come back after a restart");
+            }
+            Json(status).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),
@@ -597,6 +938,10 @@ pub async fn post_remote_enable(
 }
 
 pub async fn post_remote_disable(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Saved before stopping, so the supervisor never mistakes this for a crash.
+    if let Some(path) = remote_config_path(&state) {
+        save_remote_disabled(&path);
+    }
     Json(state.remote.stop().await)
 }
 
@@ -710,27 +1055,66 @@ mod tests {
         }
     }
 
+    fn message(role: &str, text: &str) -> crate::sessions::SessionMessage {
+        crate::sessions::SessionMessage {
+            role: role.into(),
+            text: text.into(),
+            timestamp: None,
+            model: None,
+        }
+    }
+
+    fn detail(
+        summary: SessionSummary,
+        messages: Vec<crate::sessions::SessionMessage>,
+    ) -> crate::sessions::SessionDetail {
+        crate::sessions::SessionDetail {
+            summary,
+            messages,
+            active_run: false,
+            last_run_error: None,
+        }
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nocap-chat-api-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn recent_sessions_expose_only_resumable_shared_metadata() {
         use models::ProviderKind::{Antigravity, Claude, Codex};
         let mut worker = session("worker", Some("worker-1"), Claude);
         worker.is_background_worker = true;
+        // A conversation only the Antigravity desktop app holds: listed, flagged.
+        let mut desktop_only = session("e", Some("conv_1"), Antigravity);
+        desktop_only.cli_resumable = false;
+        desktop_only.last_assistant_message = None;
+        desktop_only.last_user_message = Some(format!("line one\n\n  {}", "가".repeat(400)));
         let mut sessions = vec![
             session("a", Some("0199-abc"), Codex),
             session("b", Some("--dangerously-skip-permissions"), Claude),
             session("c", None, Claude),
             worker,
             session("d", Some("unshared"), Claude),
-            session("e", Some("conv_1"), Antigravity),
+            desktop_only,
+            session("f", Some("claude-1"), Claude),
         ];
-        sessions.extend((0..60).map(|i| session(&format!("n{i}"), Some("many"), Codex)));
-        let projected =
-            project_recent_sessions(sessions, |provider, id| {
-                !(provider == Provider::Claude && id == "unshared")
-            });
+        sessions.extend((0..120).map(|i| session(&format!("n{i}"), Some("many"), Codex)));
+        let projected = project_recent_sessions(sessions, |provider, id| {
+            !(provider == Provider::Claude && id == "unshared")
+        });
         assert_eq!(projected.len(), RECENT_SESSIONS);
-        let ids: Vec<_> = projected.iter().take(3).map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["a", "e", "n0"]);
+        assert_eq!(RECENT_SESSIONS, 90);
+        let ids: Vec<_> = projected.iter().take(4).map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "e", "f", "n0"]);
+        // Every provider the lister balanced in survives the projection.
+        let providers: Vec<_> = projected.iter().take(3).map(|s| s.provider).collect();
+        assert_eq!(
+            providers,
+            [Provider::Codex, Provider::Antigravity, Provider::Claude]
+        );
         assert_eq!(
             projected[0],
             RemoteRecentSession {
@@ -743,12 +1127,354 @@ mod tests {
                 updated_at: Some("2023-11-14T22:13:20+00:00".into()),
                 resume_id: "0199-abc".into(),
                 cli_resumable: true,
-                message_count: 1,
-                preview: Some("private user".into()),
+                message_count: 3,
+                preview: Some("private assistant text".into()),
             }
         );
-        assert_eq!(projected[1].provider, Provider::Antigravity);
-        let wire = serde_json::to_string(&projected).unwrap();
-        assert!(wire.contains("\"cli_resumable\":true"));
+        let desktop_only = &projected[1];
+        assert!(!desktop_only.cli_resumable);
+        assert_eq!(desktop_only.project.as_deref(), Some("project"));
+        let preview = desktop_only.preview.as_deref().unwrap();
+        assert!(preview.starts_with("line one 가"));
+        assert_eq!(preview.chars().count(), PREVIEW_CHARS + 1);
+        let wire = serde_json::to_value(&projected).unwrap();
+        assert_eq!(wire[0]["cli_resumable"], true);
+        assert_eq!(wire[1]["cli_resumable"], false);
+        assert_eq!(wire[1]["project"], "project");
+        assert_eq!(wire[0]["message_count"], 3);
+    }
+
+    #[test]
+    fn recent_cwds_are_distinct_folders_in_recency_order() {
+        use models::ProviderKind::{Antigravity, Claude, Codex};
+        let mut app = session("a", Some("a-1"), Claude);
+        app.cwd = Some("/work/app/".into());
+        app.project = None;
+        let mut again = session("b", Some("b-1"), Codex);
+        again.cwd = Some("/work/app".into());
+        let mut nowhere = session("c", Some("c-1"), Antigravity);
+        nowhere.cwd = None;
+        let mut hidden = session("d", Some("unshared"), Codex);
+        hidden.cwd = Some("/secret".into());
+        let mut site = session("e", Some("e-1"), Codex);
+        site.cwd = Some("/work/site".into());
+        site.project = Some("Site".into());
+        let visible = project_recent_sessions(vec![app, again, nowhere, hidden, site], |_, id| {
+            id != "unshared"
+        });
+        assert_eq!(
+            project_recent_cwds(&visible),
+            [
+                RecentWorkspace {
+                    path: "/work/app".into(),
+                    project: "app".into(),
+                    provider: Provider::Claude,
+                },
+                RecentWorkspace {
+                    path: "/work/site".into(),
+                    project: "Site".into(),
+                    provider: Provider::Codex,
+                },
+            ]
+        );
+        let many: Vec<_> = (0..60)
+            .map(|i| {
+                let mut s = session(&format!("s{i}"), Some("id"), Codex);
+                s.cwd = Some(format!("/work/{i}"));
+                s
+            })
+            .collect();
+        let many = project_recent_sessions(many, |_, _| true);
+        assert_eq!(project_recent_cwds(&many).len(), RECENT_WORKSPACES);
+    }
+
+    #[tokio::test]
+    async fn recent_sessions_are_listed_from_disk_once_per_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = RecentCache::default();
+        let listings = Arc::new(AtomicUsize::new(0));
+        let list = || {
+            let listings = listings.clone();
+            move || {
+                listings.fetch_add(1, Ordering::SeqCst);
+                vec![session("a", Some("a-1"), models::ProviderKind::Codex)]
+            }
+        };
+        // A bootstrap asks for sessions and folders together: still one listing.
+        let (first, second) = tokio::join!(cache.get(list()), cache.get(list()));
+        assert_eq!((first.len(), second.len()), (1, 1));
+        for _ in 0..5 {
+            assert_eq!(cache.get(list()).await[0].id, "a");
+        }
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+        // Once the entry is older than the TTL the files are read again.
+        let stale = Instant::now().checked_sub(RECENT_SESSIONS_TTL).unwrap();
+        cache.0.lock().await.as_mut().unwrap().0 = stale;
+        cache.get(list()).await;
+        assert_eq!(listings.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn transcripts_are_read_only_bounded_and_hide_private_sessions() {
+        use models::ProviderKind::{Antigravity, Claude};
+        let mut summary = session("conv", Some("conv"), Antigravity);
+        summary.cli_resumable = false;
+        let mut messages = vec![
+            message("user", "first question"),
+            message("assistant", "   "),
+            message("assistant", &"x".repeat(TRANSCRIPT_MESSAGE_CHARS + 50)),
+        ];
+        messages[0].timestamp = Some("2026-12-05T01:02:03Z".into());
+        let transcript = project_transcript(detail(summary, messages), |_, _| true).unwrap();
+        assert_eq!(
+            (transcript.id.as_str(), transcript.provider),
+            ("conv", Provider::Antigravity)
+        );
+        assert!(!transcript.cli_resumable);
+        assert_eq!(transcript.project.as_deref(), Some("project"));
+        assert_eq!(transcript.items.len(), 2);
+        let (question, answer) = (&transcript.items[0], &transcript.items[1]);
+        assert_eq!((question.role, question.kind), (ChatRole::User, ChatItemKind::Message));
+        assert_eq!(question.text, "first question");
+        assert_eq!(question.timestamp, "2026-12-05T01:02:03Z");
+        assert_eq!(answer.role, ChatRole::Assistant);
+        assert_eq!(answer.id, "conv-2");
+        assert_eq!(answer.text.chars().count(), TRANSCRIPT_MESSAGE_CHARS + 1);
+        assert_eq!(answer.timestamp, "2023-11-14T22:13:20+00:00");
+
+        // Only the newest messages of a long session are sent.
+        let long = (0..TRANSCRIPT_MESSAGES + 30)
+            .map(|i| message("user", &format!("m{i}")))
+            .collect();
+        let long = project_transcript(detail(session("l", Some("l"), Claude), long), |_, _| true)
+            .unwrap();
+        assert_eq!(long.items.len(), TRANSCRIPT_MESSAGES);
+        assert_eq!(long.items[0].text, "m30");
+
+        // A background worker and an unshared session answer like an unknown ID.
+        let mut worker = session("w", Some("w"), Claude);
+        worker.is_background_worker = true;
+        let worker = detail(worker, vec![message("user", "secret")]);
+        assert_eq!(project_transcript(worker, |_, _| true), Err("not_found".into()));
+        let unshared = detail(session("u", Some("u"), Claude), vec![message("user", "secret")]);
+        assert_eq!(project_transcript(unshared, |_, _| false), Err("not_found".into()));
+    }
+
+    #[test]
+    fn continue_from_seeds_a_fresh_thread_within_its_budget() {
+        let request: CreateThreadReq = serde_json::from_value(serde_json::json!({
+            "provider": "antigravity",
+            "continue_from": {"provider": "antigravity", "session_id": "conv_1"},
+            "initial_prompt": "keep going"
+        }))
+        .unwrap();
+        assert_eq!(
+            request.continue_from,
+            Some(ContinueFrom {
+                provider: Provider::Antigravity,
+                session_id: "conv_1".into(),
+            })
+        );
+        let plain: CreateThreadReq =
+            serde_json::from_value(serde_json::json!({"provider": "codex"})).unwrap();
+        assert_eq!(plain.continue_from, None);
+
+        let summary = session("conv_1", Some("conv_1"), models::ProviderKind::Antigravity);
+        let mut messages = vec![message("user", "OLDEST"), message("assistant", "  ")];
+        messages.extend((0..40).map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            message(role, &format!("turn {i} {}", "한".repeat(900)))
+        }));
+        messages.push(message("user", "what next?"));
+        messages.push(message("assistant", "NEWEST reply"));
+        let detail = detail(summary, messages);
+
+        let prompt = continuation_prompt(&detail, Some("  keep going  "));
+        assert!(prompt.len() <= CONTINUE_PREAMBLE_BYTES + 512, "{}", prompt.len());
+        assert!(prompt.starts_with("[Context: this chat continues an earlier fixture conversation"));
+        assert!(prompt.contains("\"title conv_1\""));
+        assert!(prompt.ends_with("[End of the earlier conversation.]\n\nkeep going"));
+        // The newest turns are kept, oldest first, and the oldest fall off.
+        let (question, answer) = (
+            prompt.find("User: what next?").unwrap(),
+            prompt.find("Assistant: NEWEST reply").unwrap(),
+        );
+        assert!(question < answer);
+        assert!(!prompt.contains("OLDEST"));
+        // Without a prompt of the user's own, the model is only asked to stand by.
+        for empty in [None, Some("  ")] {
+            let prompt = continuation_prompt(&detail, empty);
+            assert!(prompt.ends_with("then wait for my next message."));
+        }
+    }
+
+    #[test]
+    fn remote_config_round_trips_atomically_with_owner_only_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join(remote::REMOTE_CONFIG_FILE);
+        assert_eq!(RemoteConfig::load(&path), None);
+        // Disabling a gateway that was never enabled writes nothing.
+        save_remote_disabled(&path);
+        assert!(!path.exists());
+
+        let config = RemoteConfig {
+            enabled: true,
+            bind_addr: "127.0.0.1".into(),
+            port: 4748,
+            tunnel: remote::TunnelMode::TailscaleServe.name().into(),
+        };
+        save_remote_config(&path, &config).unwrap();
+        assert_eq!(RemoteConfig::load(&path), Some(config.clone()));
+        assert!(config.tunnel_mode().is_ok());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Nothing but the settings file is left behind.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [remote::REMOTE_CONFIG_FILE]);
+
+        // An explicit disable keeps the address and tunnel for the next enable.
+        save_remote_disabled(&path);
+        let disabled = RemoteConfig::load(&path).unwrap();
+        assert_eq!(
+            disabled,
+            RemoteConfig {
+                enabled: false,
+                ..config
+            }
+        );
+        // A damaged file restores nothing rather than guessing.
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(RemoteConfig::load(&path), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct NoBridge;
+    impl RemoteBridge for NoBridge {
+        fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn get_snapshot(&self, _: String) -> BridgeFuture<'_, Option<ThreadSnapshot>> {
+            Box::pin(async { None })
+        }
+        fn create_thread(
+            &self,
+            _: AuthenticatedDevice,
+            _: Provider,
+            _: Option<String>,
+            _: Option<String>,
+            _: Option<ProviderSettings>,
+            _: Option<String>,
+            _: String,
+        ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn send_turn(
+            &self,
+            _: AuthenticatedDevice,
+            _: String,
+            _: String,
+            _: Option<ProviderSettings>,
+            _: String,
+        ) -> BridgeFuture<'_, Result<Option<String>, String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn steer_turn(
+            &self,
+            _: AuthenticatedDevice,
+            _: String,
+            _: String,
+            _: String,
+            _: String,
+        ) -> BridgeFuture<'_, Result<(), String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn interrupt_turn(
+            &self,
+            _: AuthenticatedDevice,
+            _: String,
+            _: Option<String>,
+            _: String,
+        ) -> BridgeFuture<'_, Result<(), String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn resolve_approval(
+            &self,
+            _: AuthenticatedDevice,
+            _: String,
+            _: ApprovalResolution,
+        ) -> BridgeFuture<'_, Result<(), String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn activate_codex_account(&self, _: String) -> BridgeFuture<'_, Result<String, String>> {
+            Box::pin(async { Err("unsupported".into()) })
+        }
+        fn handle_ws(
+            &self,
+            _: WebSocket,
+            _: AuthenticatedDevice,
+            _: broadcast::Receiver<String>,
+        ) -> BridgeFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_restarts_a_gateway_that_is_enabled_but_down() {
+        let dir = temp_dir();
+        let path = dir.join(remote::REMOTE_CONFIG_FILE);
+        let gateway = remote::RemoteGateway::new(remote::RemoteAuthStore::new());
+        let bridge = || -> Arc<dyn RemoteBridge> { Arc::new(NoBridge) };
+        let ensure = || ensure_remote(&gateway, Some(&path), bridge);
+
+        // Never enabled, or explicitly disabled: nothing is started.
+        assert!(!ensure().await.unwrap().enabled);
+        assert!(!ensure_remote(&gateway, None, bridge).await.unwrap().enabled);
+        let mut config = RemoteConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1".into(),
+            port: 0,
+            tunnel: remote::TunnelMode::None.name().into(),
+        };
+        save_remote_config(&path, &config).unwrap();
+        assert!(!ensure().await.unwrap().enabled);
+
+        // Enabled but down, as after the listener died during sleep: started at once.
+        config.enabled = true;
+        save_remote_config(&path, &config).unwrap();
+        let status = ensure().await.unwrap();
+        assert!(status.enabled && status.listening);
+        // Already up: the same listener keeps serving.
+        assert_eq!(ensure().await.unwrap().port, status.port);
+
+        // A process shutdown stops the listener and leaves the saved settings alone.
+        gateway.stop().await;
+        assert!(!gateway.is_enabled());
+        assert_eq!(RemoteConfig::load(&path), Some(config));
+        assert!(ensure().await.unwrap().enabled);
+        gateway.stop().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_desktop_router_serves_the_remote_persistence_routes() {
+        let main = include_str!("main.rs");
+        for wiring in [
+            r#".route("/remote/enable", post(chat_api::post_remote_enable))"#,
+            r#".route("/remote/disable", post(chat_api::post_remote_disable))"#,
+            r#".route("/remote/ensure", post(chat_api::post_remote_ensure))"#,
+            "chat_api::spawn_remote_supervisor(&state)",
+        ] {
+            assert!(main.contains(wiring), "main.rs is missing {wiring}");
+        }
     }
 }

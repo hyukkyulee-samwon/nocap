@@ -9,7 +9,8 @@ use axum::{
 use chat_protocol::*;
 use futures_util::StreamExt;
 use remote::{
-    AuthenticatedDevice, BridgeFuture, RemoteAuthStore, RemoteBridge, RemoteGateway,
+    AuthenticatedDevice, BridgeFuture, REMOTE_CONFIG_FILE, RemoteAuthStore, RemoteBridge,
+    RemoteConfig, RemoteGateway,
     auth::{AuthError, MAX_ENTRIES, PairedCredentials, RateLimiter},
     build_remote_router,
     router::{DeviceScopes, ProxiedBy, patch_device_scopes},
@@ -138,6 +139,68 @@ impl RemoteBridge for Spy {
                 message_count: 4,
                 preview: None,
             }]
+        })
+    }
+    fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> {
+        self.called();
+        Box::pin(async {
+            vec![RecentWorkspace {
+                path: "/work/app".into(),
+                project: "app".into(),
+                provider: Provider::Claude,
+            }]
+        })
+    }
+    fn session_transcript<'a>(
+        &'a self,
+        provider: Provider,
+        id: &'a str,
+    ) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> {
+        self.called();
+        Box::pin(async move {
+            // "worker" stands in for a session the desktop keeps private.
+            if provider != Provider::Claude || id != "native-1" {
+                return Err(if id == "worker" { PRIVATE } else { "not_found" }.into());
+            }
+            Ok(RemoteSessionTranscript {
+                id: id.into(),
+                provider,
+                title: "Fix the flaky test".into(),
+                cwd: Some("/work/app".into()),
+                project: Some("app".into()),
+                cli_resumable: false,
+                items: vec![ChatItem {
+                    id: "native-1-0".into(),
+                    turn_id: None,
+                    role: ChatRole::User,
+                    kind: ChatItemKind::Message,
+                    text: "why does it flake?".into(),
+                    title: None,
+                    status: None,
+                    tool_name: None,
+                    command: None,
+                    cwd: None,
+                    diff: None,
+                    parent_tool_use_id: None,
+                    plan_steps: vec![],
+                    metadata: Value::Null,
+                    timestamp: "2026-12-05T00:00:00+00:00".into(),
+                }],
+            })
+        })
+    }
+    fn close_thread<'a>(
+        &'a self,
+        device: AuthenticatedDevice,
+        thread_id: &'a str,
+    ) -> BridgeFuture<'a, Result<(), String>> {
+        self.acting(device);
+        Box::pin(async move {
+            if thread_id == "shared" {
+                Ok(())
+            } else {
+                Err("thread_not_found".into())
+            }
         })
     }
     fn create_thread(
@@ -423,9 +486,11 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/remote/health"),
     ("GET", "/api/remote/bootstrap"),
     ("GET", "/api/remote/sessions"),
+    ("GET", "/api/remote/sessions/claude/native-1"),
     ("GET", "/api/remote/threads"),
     ("POST", "/api/remote/threads"),
     ("GET", "/api/remote/threads/shared"),
+    ("DELETE", "/api/remote/threads/shared"),
     ("POST", "/api/remote/threads/shared/turns"),
     ("POST", "/api/remote/threads/shared/steer"),
     ("POST", "/api/remote/threads/shared/interrupt"),
@@ -495,7 +560,10 @@ async fn scopes_apply_before_body_decoding_and_approval_is_independent() {
     let readonly = format!("Bearer {}", app.pair(false, false).bearer_token);
     let write = format!("Bearer {}", app.pair(true, false).bearer_token);
     let approve = format!("Bearer {}", app.pair(false, true).bearer_token);
-    for &(method, path) in ROUTES.iter().filter(|(method, _)| *method == "POST") {
+    for &(method, path) in ROUTES
+        .iter()
+        .filter(|(method, _)| matches!(*method, "POST" | "DELETE"))
+    {
         let response = app
             .request(method, path, &[("Authorization", &readonly)], "{")
             .await;
@@ -968,6 +1036,11 @@ async fn bootstrap_and_sessions_list_recent_desktop_sessions_for_any_paired_devi
     assert_eq!(bootstrap.status, 200);
     let body = bootstrap.json();
     assert_eq!(body["recent_sessions"], expected);
+    // The folders for the new-chat picker arrive with the same poll.
+    assert_eq!(
+        body["recent_cwds"],
+        json!([{"path": "/work/app", "project": "app", "provider": "claude"}])
+    );
     // The device also learns the scopes it holds right now.
     assert_eq!(
         body["device"],
@@ -1276,4 +1349,236 @@ fn an_unloadable_grants_file_is_reported_until_fixed() {
         gateway.status().last_error.as_deref(),
         Some("Paired devices could not be loaded")
     );
+}
+
+#[tokio::test]
+async fn a_paired_device_reads_a_session_transcript_and_nothing_else_can() {
+    let app = App::new();
+    let bearer = format!("Bearer {}", app.pair(false, false).bearer_token);
+    let headers = [("Authorization", bearer.as_str())];
+    let path = "/api/remote/sessions/claude/native-1";
+
+    // A read-only device may read it: no write scope is involved.
+    let transcript = app.request("GET", path, &headers, "").await;
+    assert_eq!(transcript.status, 200);
+    assert!(transcript.headers.contains("cache-control: no-store"));
+    assert_eq!(
+        transcript.json(),
+        json!({
+            "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
+            "cwd": "/work/app", "project": "app", "cli_resumable": false,
+            "items": [{
+                "id": "native-1-0", "role": "user", "kind": "message",
+                "text": "why does it flake?", "timestamp": "2026-12-05T00:00:00+00:00"
+            }]
+        })
+    );
+    let calls = app.spy.count();
+
+    // Without a grant, or from a browser page, the bridge is never asked.
+    assert_eq!(app.request("GET", path, &[], "").await.status, 401);
+    let wrong = format!("Bearer ncp_{}.{}", "B".repeat(22), "A".repeat(43));
+    let denied = app
+        .request("GET", path, &[("Authorization", &wrong)], "")
+        .await;
+    assert_eq!(denied.status, 401);
+    assert_eq!(denied.json(), json!({"error": "unauthorized"}));
+    let cross_site = [headers[0], ("Origin", "https://evil.invalid")];
+    assert_eq!(app.request("GET", path, &cross_site, "").await.status, 403);
+    // A provider that does not exist is not a bridge question either.
+    let unknown_provider = app
+        .request("GET", "/api/remote/sessions/gemini/native-1", &headers, "")
+        .await;
+    assert_eq!(unknown_provider.status, 404);
+    assert_eq!(app.spy.count(), calls);
+
+    // An unknown session and a private one look the same, and neither echoes the bridge.
+    for missing in [
+        "/api/remote/sessions/claude/nope",
+        "/api/remote/sessions/claude/worker",
+        "/api/remote/sessions/codex/native-1",
+    ] {
+        let reply = app.request("GET", missing, &headers, "").await;
+        assert_eq!(reply.status, 404, "{missing}");
+        assert_eq!(reply.json(), json!({"error": "session not found"}));
+        assert!(!reply.body.contains(PRIVATE));
+    }
+    // A transcript is read-only.
+    for method in ["POST", "DELETE", "PUT"] {
+        assert_eq!(app.request(method, path, &headers, "{}").await.status, 405);
+    }
+}
+
+#[tokio::test]
+async fn closing_a_thread_needs_the_write_scope_and_names_the_device() {
+    let app = App::new();
+    let readonly = format!("Bearer {}", app.pair(false, true).bearer_token);
+    let writer = app.pair(true, false);
+    let write = format!("Bearer {}", writer.bearer_token);
+    let path = "/api/remote/threads/shared";
+
+    let refused = app
+        .request("DELETE", path, &[("Authorization", &readonly)], "")
+        .await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json(), json!({"error": "write access required"}));
+    assert_eq!(app.request("DELETE", path, &[], "").await.status, 401);
+    assert_eq!(app.spy.count(), 0);
+
+    let closed = app
+        .request("DELETE", path, &[("Authorization", &write)], "")
+        .await;
+    assert_eq!(closed.status, 200);
+    assert_eq!(closed.json(), json!({"ok": true}));
+    let device = app.spy.acted_for();
+    assert_eq!(device.device_id, writer.device_id);
+    assert!(device.allow_write && !device.allow_approvals);
+
+    // A thread the device cannot see is simply not there.
+    let hidden = format!("/api/remote/threads/{PRIVATE}");
+    let missing = app
+        .request("DELETE", &hidden, &[("Authorization", &write)], "")
+        .await;
+    assert_eq!(missing.status, 404);
+    assert!(!missing.body.contains(PRIVATE));
+    // Reading the same path still works beside the new method.
+    let snapshot = app
+        .request("GET", path, &[("Authorization", &readonly)], "")
+        .await;
+    assert_eq!(snapshot.status, 200);
+}
+
+fn config_fixture(enabled: bool) -> (std::path::PathBuf, RemoteConfig) {
+    let directory = std::env::temp_dir().join(format!("nocap-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = RemoteConfig {
+        enabled,
+        bind_addr: "127.0.0.1".into(),
+        // Any free port: the fixture must not collide with a real gateway.
+        port: 0,
+        tunnel: "none".into(),
+    };
+    let path = directory.join(REMOTE_CONFIG_FILE);
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    (path, config)
+}
+
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let waited = timeout(Duration::from_secs(5), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    waited.await.unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+#[test]
+fn remote_config_loads_saved_settings_and_restores_nothing_from_a_bad_file() {
+    let (path, config) = config_fixture(true);
+    assert_eq!(REMOTE_CONFIG_FILE, "remote_config.json");
+    assert_eq!(RemoteConfig::load(&path), Some(config));
+    assert!(RemoteConfig::load(&path).unwrap().tunnel_mode().is_ok());
+
+    // Only `enabled` is required: the rest falls back to the standard listener.
+    std::fs::write(&path, r#"{"enabled":true}"#).unwrap();
+    let minimal = RemoteConfig::load(&path).unwrap();
+    assert_eq!(minimal, RemoteConfig { enabled: true, ..RemoteConfig::default() });
+    assert_eq!(
+        (minimal.bind_addr.as_str(), minimal.port, minimal.tunnel.as_str()),
+        ("127.0.0.1", 4748, "none")
+    );
+    assert!(!RemoteConfig::default().enabled);
+
+    std::fs::write(&path, r#"{"enabled":true,"tunnel":"public"}"#).unwrap();
+    assert!(RemoteConfig::load(&path).unwrap().tunnel_mode().is_err());
+    for damaged in ["", "{", "[]", r#"{"enabled":"yes"}"#] {
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(RemoteConfig::load(&path), None, "{damaged}");
+    }
+    let directory = path.parent().unwrap();
+    assert_eq!(RemoteConfig::load(&directory.join("missing.json")), None);
+    std::fs::remove_dir_all(directory).unwrap();
+
+    // 2s, 4s, 8s, 15s, then slower, and never rarer than every two minutes.
+    let delays: Vec<_> = (0..=9).map(|n| remote::restore_backoff(n).as_secs()).collect();
+    assert_eq!(delays, [2, 2, 4, 8, 15, 30, 60, 120, 120, 120]);
+    assert_eq!(remote::restore_backoff(u32::MAX).as_secs(), 120);
+}
+
+#[tokio::test]
+async fn a_saved_gateway_is_restored_at_boot_and_restarted_until_the_user_disables_it() {
+    let (path, mut config) = config_fixture(true);
+    let gateway = Arc::new(RemoteGateway::new(RemoteAuthStore::new()));
+    assert!(!gateway.is_enabled());
+    let bridge = || Some(Arc::new(Spy::default()) as Arc<dyn RemoteBridge>);
+    let supervisor = tokio::spawn(remote::supervise(gateway.clone(), path.clone(), bridge));
+
+    // Boot: nobody called enable, the saved settings alone bring the listener back.
+    eventually("the gateway is restored", || gateway.is_enabled()).await;
+    let restored = gateway.status();
+    assert!(restored.listening && restored.last_error.is_none());
+    assert_eq!(restored.bind_address, "127.0.0.1");
+    assert_eq!(restored.tunnel_mode.as_deref(), Some("none"));
+
+    // The listener goes down while the settings still say enabled (a crash, or the
+    // process's own shutdown path, which never rewrites the file): it comes back.
+    gateway.stop().await;
+    assert_eq!(RemoteConfig::load(&path), Some(config.clone()));
+    eventually("the gateway is restarted", || gateway.is_enabled()).await;
+
+    // The user disables it: saved first, then stopped. It stays down.
+    config.enabled = false;
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    gateway.stop().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!gateway.is_enabled());
+    assert!(!supervisor.is_finished());
+    supervisor.abort();
+
+    // Ensuring a disabled gateway starts nothing; an enabled one that is down starts now.
+    let spy = || Arc::new(Spy::default()) as Arc<dyn RemoteBridge>;
+    assert!(!gateway.ensure(&config, spy()).await.unwrap().enabled);
+    config.enabled = true;
+    let ensured = gateway.ensure(&config, spy()).await.unwrap();
+    assert!(ensured.enabled && ensured.listening);
+    // Asking again leaves the running listener in place.
+    assert_eq!(gateway.ensure(&config, spy()).await.unwrap().port, ensured.port);
+    gateway.stop().await;
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_supervisor_leaves_a_disabled_gateway_alone_and_ends_with_the_app() {
+    // Never enabled: nothing is started at boot.
+    let (path, _) = config_fixture(false);
+    let gateway = Arc::new(RemoteGateway::new(RemoteAuthStore::new()));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counting = asked.clone();
+    let bridge = move || {
+        counting.fetch_add(1, Ordering::SeqCst);
+        None
+    };
+    let supervisor = tokio::spawn(remote::supervise(gateway.clone(), path.clone(), bridge));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!gateway.is_enabled() && !supervisor.is_finished());
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    supervisor.abort();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+    // Enabled, but the app is already shutting down (no bridge): the supervisor ends.
+    let (path, _) = config_fixture(true);
+    let counting = asked.clone();
+    let bridge = move || {
+        counting.fetch_add(1, Ordering::SeqCst);
+        None
+    };
+    timeout(
+        Duration::from_secs(3),
+        remote::supervise(gateway.clone(), path.clone(), bridge),
+    )
+    .await
+    .expect("the supervisor outlived the app");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(!gateway.is_enabled());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
