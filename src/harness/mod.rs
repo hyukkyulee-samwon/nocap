@@ -12,9 +12,9 @@ use claude::ClaudeManager;
 use codex::CodexSupervisor;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -160,22 +160,19 @@ mod host {
     }
 }
 
-fn home() -> Result<PathBuf> {
-    dirs::home_dir().ok_or_else(|| "cwd_not_found".into())
-}
-
-/// `<repo>` for a path inside `<repo>/.claude/worktrees/<name>`. Those folders are
-/// removed once their branch is merged, long before anyone stops resuming the chat.
+/// The original repo for a deleted Claude or nocap worktree.
 fn worktree_repo(path: &Path) -> Option<PathBuf> {
     let text = path.to_str()?;
-    let repo = &text[..text.find("/.claude/worktrees/")?];
+    let end = ["/.claude/worktrees/", "/.nocap-worktrees/"]
+        .iter().filter_map(|marker| text.find(marker)).min()?;
+    let repo = &text[..end];
     (!repo.is_empty()).then(|| PathBuf::from(repo))
 }
 
 /// The folder a paired device's chat runs in when it names none. Never the daemon's
 /// own working directory: the app launcher sets that to `nocap.app/Contents/Resources`.
-fn remote_workspace() -> Result<PathBuf> {
-    let dir = home()?.join(REMOTE_WORKSPACE);
+fn remote_workspace(home: &Path) -> Result<PathBuf> {
+    let dir = home.join(REMOTE_WORKSPACE);
     std::fs::create_dir_all(&dir).map_err(|_| "cwd_not_found")?;
     Ok(dir)
 }
@@ -184,15 +181,18 @@ fn remote_workspace() -> Result<PathBuf> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn resolve_cwd(cwd: Option<String>, remote: bool) -> Result<Option<String>> {
-    locate_cwd(cwd, remote, false).map(|(cwd, _)| cwd)
+    locate_cwd(cwd, remote, false, dirs::home_dir().as_deref()).map(|(cwd, _)| cwd)
 }
 
 /// `resuming` lets a past chat outlive its folder. The flag in the result says the
 /// chat was moved to another one.
-fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Option<String>, bool)> {
+fn locate_cwd(
+    cwd: Option<String>, remote: bool, resuming: bool, home: Option<&Path>,
+) -> Result<(Option<String>, bool)> {
+    let home = || home.ok_or("cwd_not_found");
     let mut moved = false;
     let path = match cwd.filter(|s| !s.trim().is_empty()) {
-        None if remote => remote_workspace()?,
+        None if remote => remote_workspace(home()?)?,
         None => return Ok((None, false)),
         Some(cwd) => {
             let path = match Path::new(&cwd).strip_prefix("~") {
@@ -207,8 +207,8 @@ fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Opti
                 moved = true;
                 match worktree_repo(&path).filter(|repo| repo.is_dir()) {
                     Some(repo) => repo,
-                    None if remote => remote_workspace()?,
-                    None => home()?,
+                    None if remote => remote_workspace(home()?)?,
+                    None => home()?.to_owned(),
                 }
             }
         }
@@ -216,11 +216,20 @@ fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Opti
     if remote {
         let path = path.canonicalize().map_err(|_| "cwd_not_found")?;
         let home = home()?.canonicalize().map_err(|_| "cwd_not_found")?;
-        // Directory identity also covers case-insensitive names and macOS volume aliases.
-        let directory = path.metadata().map_err(|_| "cwd_not_found")?;
-        for ancestor in home.ancestors() {
-            let parent = ancestor.metadata().map_err(|_| "remote_cwd_not_allowed")?;
-            if (directory.dev(), directory.ino()) == (parent.dev(), parent.ino()) {
+        let relative = path.strip_prefix(&home).map_err(|_| "remote_cwd_not_allowed")?;
+        let mut parts = relative.iter().peekable();
+        let first = parts.next().ok_or("remote_cwd_not_allowed")?.as_encoded_bytes();
+        if first.starts_with(b".") || first.eq_ignore_ascii_case(b"Library") {
+            return Err("remote_cwd_not_allowed".into());
+        }
+        while let Some(part) = parts.next() {
+            if part == ".nocap-worktrees" {
+                continue;
+            }
+            if part == ".claude" && parts.next_if(|name| *name == "worktrees").is_some() {
+                continue;
+            }
+            if part.as_encoded_bytes().starts_with(b".") {
                 return Err("remote_cwd_not_allowed".into());
             }
         }
@@ -235,12 +244,14 @@ fn locate_cwd(cwd: Option<String>, remote: bool, resuming: bool) -> Result<(Opti
 }
 
 /// A fresh worktree of the repository `cwd` is in, named after what the chat is about.
-async fn isolated_cwd(cwd: Option<String>, prompt: Option<String>) -> Result<String> {
+async fn isolated_cwd(cwd: Option<String>, prompt: Option<String>) -> Result<(String, String)> {
     let cwd = cwd.ok_or("not_a_git_repo")?;
     let made = tokio::task::spawn_blocking(move || {
         worktree::create_worktree(&cwd, prompt.as_deref())
     });
-    Ok(made.await.map_err(|_| "worktree_create_failed")??.path)
+    let info = made.await.map_err(|_| "worktree_create_failed")??;
+    let root = info.worktree_root.unwrap_or_else(|| info.path.clone());
+    Ok((info.path, root))
 }
 
 /// The thread ID inside a `rollout-<timestamp>-<uuid>` file stem, which is how the
@@ -305,19 +316,15 @@ fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> Stri
     out
 }
 
-/// What accepting a Claude tool call for the session covers: the tool, and for a shell
-/// command its program. A command line that chains, substitutes or redirects is never
-/// covered, so it has no such option.
-fn session_grant(a: &ApprovalRequest) -> Option<String> {
-    let tool = a.tool_name.as_deref()?;
-    let command = a.tool_input.as_ref().and_then(|input| input["command"].as_str());
-    let Some(command) = command else {
-        return Some(tool.into());
-    };
-    if command.contains(|c: char| ";&|`$<>(){}\\\n\r".contains(c)) {
-        return None;
-    }
-    Some(format!("{tool}:{}", command.split_whitespace().next()?))
+fn completion_title(provider: Provider) -> String {
+    format!("✅ {} 응답 완료", provider.display_name())
+}
+
+/// Both kinds of harness notification navigate to the same thread.
+#[allow(dead_code)]
+pub fn is_completion_notice(title: &str) -> bool {
+    [Provider::Claude, Provider::Codex, Provider::Antigravity].into_iter()
+        .any(|provider| title == completion_title(provider))
 }
 
 /// A short line for a notification. Notifications are mirrored off this Mac, so a
@@ -336,7 +343,12 @@ fn approval_summary(a: &ApprovalRequest) -> String {
             w.len() <= 24 && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         };
         if plain(&program) && !program.is_empty() {
-            return match words.next().filter(plain) {
+            return match words.next().filter(|sub| matches!((program, *sub),
+                ("git", "status" | "diff" | "commit" | "push" | "pull" | "checkout" | "branch" | "log")
+                | ("cargo", "test" | "build" | "check" | "clippy")
+                | ("npm" | "bun" | "pnpm", "run" | "test" | "build" | "install")
+                | ("docker", "ps" | "build" | "compose")
+            )) {
                 Some(sub) => format!("{program} {sub}"),
                 None => program.into(),
             };
@@ -741,22 +753,18 @@ impl Pipe {
         Ok(pipe)
     }
     async fn send(&self, msg: Value) -> Result<()> {
+        timeout(self.patience(), self.write_frame(msg)).await.map_err(|_| {
+            self.stop.send_replace(true);
+            "write_timeout"
+        })?
+    }
+    async fn write_frame(&self, msg: Value) -> Result<()> {
         if !self.alive() {
             return Err("transport_closed".into());
         }
         let (tx, rx) = oneshot::channel();
-        timeout(self.patience(), async {
-            self.writer
-                .send((msg, tx))
-                .await
-                .map_err(|_| "transport_closed")?;
-            rx.await.map_err(|_| "transport_closed")?
-        })
-        .await
-        .map_err(|_| {
-            self.stop.send_replace(true);
-            "write_timeout"
-        })?
+        self.writer.send((msg, tx)).await.map_err(|_| "transport_closed")?;
+        rx.await.map_err(|_| "transport_closed")?
     }
     async fn rpc(&self, key: String, msg: Value) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
@@ -771,13 +779,13 @@ impl Pipe {
             },
         );
         let result = timeout(self.patience(), async {
-            self.send(msg).await?;
+            self.write_frame(msg).await?;
             rx.await.map_err(|_| "transport_closed")?
         })
         .await
         .unwrap_or_else(|_| Err("rpc_timeout".into()));
         // A slow reply fails this call only. Other threads may share the pipe, and a
-        // handshake caller closes the pipe itself. A stalled write already stopped it.
+        // handshake caller closes the pipe itself. The writer reports actual disconnects.
         lock(&self.pending).remove(&key);
         result
     }
@@ -894,8 +902,6 @@ struct ThreadRuntime {
     sent_preamble: Option<String>,
     /// The running turn and when it started.
     turn_clock: Option<(String, Instant)>,
-    /// Claude tool calls the user accepted for the rest of this thread.
-    session_grants: HashSet<String>,
 }
 /// What `create` needs to open a thread.
 struct NewThread {
@@ -925,6 +931,7 @@ struct ApprovalRegistry {
 }
 
 struct Inner {
+    workspace_home: Option<PathBuf>,
     epoch: String,
     codex: CodexSupervisor,
     codex_create: tokio::sync::Mutex<()>,
@@ -979,6 +986,7 @@ impl HarnessManager {
         agy_bin: impl Into<PathBuf>,
     ) -> Self {
         Self::local(Arc::new(Inner {
+            workspace_home: dirs::home_dir(),
             epoch: uid(),
             codex_create: Default::default(),
             codex: CodexSupervisor::new(codex_bin.into()),
@@ -996,6 +1004,13 @@ impl HarnessManager {
             patience: Arc::new(AtomicU64::new(RPC_TIMEOUT.as_millis() as u64)),
         }))
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn with_workspace_home(mut self, home: PathBuf) -> Self {
+        Arc::get_mut(&mut self.inner).expect("new manager").workspace_home = Some(home);
+        self
+    }
+
     fn threads(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, ThreadRuntime>> {
         self.inner.threads.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -1103,6 +1118,7 @@ impl HarnessManager {
     /// Whether this handle may resume a native session. One that is open here as a
     /// thread the desktop did not share stays out of reach.
     pub fn may_resume(&self, provider: Provider, native: &str) -> bool {
+        let native = if provider == Provider::Codex { codex_thread_id(native) } else { native };
         !self.threads().values().any(|t| {
             t.state.snapshot.thread.provider == provider
                 && t.state.snapshot.thread.native_resume_id.as_deref() == Some(native)
@@ -1264,12 +1280,12 @@ impl HarnessManager {
             return ReplayResult::NotFound;
         };
         let earliest = r.history.front().map_or(1, |e| e.seq);
-        if epoch.is_some_and(|ep| ep != self.inner.epoch)
+        if epoch.is_some_and(|ep| ep != r.state.snapshot.epoch)
             || after_seq.saturating_add(1) < earliest
             || after_seq > r.state.last_seq()
         {
             return ReplayResult::HistoryExpired {
-                epoch: self.inner.epoch.clone(),
+                epoch: r.state.snapshot.epoch.clone(),
                 earliest_seq: earliest,
             };
         }
@@ -1354,7 +1370,7 @@ impl HarnessManager {
             }
             let event = HarnessEvent {
                 v: PROTOCOL_VERSION,
-                epoch: self.inner.epoch.clone(),
+                epoch: r.state.snapshot.epoch.clone(),
                 seq: r.state.last_seq() + 1,
                 thread_id: id.into(),
                 provider: r.state.snapshot.thread.provider,
@@ -1375,7 +1391,7 @@ impl HarnessManager {
         drop(_order);
         if let Some((provider, title)) = finished {
             host::notify(
-                &format!("✅ {} 응답 완료", provider.display_name()),
+                &completion_title(provider),
                 &clip(&title, 120),
                 &format!("open_thread:{id}"),
             );
@@ -1417,8 +1433,8 @@ impl HarnessManager {
                 ready: false,
                 closing: false,
                 state: OrderedThreadState::from_snapshot(ThreadSnapshot {
+                    epoch: thread.epoch.clone(),
                     thread,
-                    epoch: self.inner.epoch.clone(),
                     seq: 0,
                     items: vec![],
                     pending_approvals: vec![],
@@ -1438,7 +1454,6 @@ impl HarnessManager {
                 preamble: None,
                 sent_preamble: None,
                 turn_clock: None,
-                session_grants: HashSet::new(),
             },
         );
         drop(threads);
@@ -1462,9 +1477,11 @@ impl HarnessManager {
             if let Some(tx) = tx {
                 let manager = self.clone();
                 let id = id.to_owned();
+                let epoch = r.state.snapshot.epoch.clone();
                 let queued = r.jobs.try_send(Box::pin(async move {
-                    let result = match manager.ensure_visible(&id) {
-                        Ok(()) => job.await,
+                    let result = match manager.summary(&id) {
+                        Ok(thread) if thread.epoch == epoch => job.await,
+                        Ok(_) => Err("thread_not_found".into()),
                         Err(e) => Err(e),
                     };
                     tx.send_replace(Some(result));
@@ -1563,7 +1580,7 @@ impl HarnessManager {
         validate_settings(&settings)?;
         self.authorize_settings(None, &settings)?;
         let past = resume_id.is_some() || continue_from.is_some();
-        let (cwd, moved) = locate_cwd(cwd, self.is_remote(), past)?;
+        let (cwd, moved) = locate_cwd(cwd, self.is_remote(), past, self.inner.workspace_home.as_deref())?;
         if let Some(native) = &resume_id {
             if !self.may_resume(provider, native) {
                 return Err("thread_not_found".into());
@@ -1605,19 +1622,18 @@ impl HarnessManager {
             // Past the reservation, so a retried command never makes a second worktree.
             tokio::spawn(async move {
                 let mut made = None;
-                if isolate {
-                    match isolated_cwd(new.cwd.take(), new.prompt.clone()).await {
-                        Ok(path) => {
-                            made = Some(path.clone());
-                            new.cwd = Some(path);
-                        }
-                        Err(err) => {
-                            tx.send_replace(Some(Err(err)));
-                            return;
-                        }
+                let res = async {
+                    if isolate {
+                        let (path, root) = isolated_cwd(new.cwd.take(), new.prompt.clone()).await?;
+                        made = Some(root);
+                        new.cwd = if m.is_remote() {
+                            locate_cwd(Some(path), true, false, m.inner.workspace_home.as_deref())?.0
+                        } else {
+                            Some(path)
+                        };
                     }
-                }
-                let res = m.create(new).await;
+                    m.create(new).await
+                }.await;
                 // A chat that never started leaves no worktree behind.
                 if let (Err(_), Some(path)) = (&res, made) {
                     let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(&path))
@@ -1628,7 +1644,9 @@ impl HarnessManager {
         }
         match receipt(rx).await? {
             Receipt::Created(t) => {
-                self.ensure_visible(&t.thread_id)?;
+                if self.summary(&t.thread_id)?.epoch != t.epoch {
+                    return Err("thread_not_found".into());
+                }
                 Ok(*t)
             }
             _ => Err("command_id_conflict".into()),
@@ -1725,7 +1743,7 @@ impl HarnessManager {
             active_turn_id: None,
             settings: settings.clone(),
             pending_approval_count: 0,
-            epoch: self.inner.epoch.clone(),
+            epoch: uid(),
             last_seq: 0,
             last_completed_seq: None,
             updated_at: now(),
@@ -1733,6 +1751,7 @@ impl HarnessManager {
             last_error: None,
             remote_shared: true,
         };
+        let epoch = thread.epoch.clone();
         self.insert(thread.clone(), generation)?;
         drop(create_guard);
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
@@ -1779,7 +1798,7 @@ impl HarnessManager {
             }
         };
         if let Err(e) = launched {
-            self.discard(&id).await;
+            let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
             return Err(e);
         }
         if let Some(prior) = &prior {
@@ -1799,20 +1818,20 @@ impl HarnessManager {
             && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await
         {
             // The caller gets no thread ID with this error and could never reach the thread.
-            self.discard(&id).await;
+            let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
             return Err(e);
         }
         self.summary(&id)
     }
 
     /// Remove a thread, withdraw its approvals and stop the process only it uses.
-    async fn discard(&self, id: &str) {
+    async fn discard(&self, id: &str, epoch: &str) -> Result<()> {
         // Keep the native conversation reserved until its dedicated child has exited.
         let pipe = {
             let mut threads = self.threads_mut();
-            let Some(thread) = threads.get_mut(id).filter(|r| !r.closing) else {
-                return;
-            };
+            let thread = threads.get_mut(id)
+                .filter(|r| self.visible(r) && r.state.snapshot.epoch == epoch)
+                .ok_or("thread_not_found")?;
             thread.closing = true;
             if thread.state.snapshot.thread.provider == Provider::Codex {
                 None // The app-server is shared.
@@ -1837,28 +1856,59 @@ impl HarnessManager {
         } else {
             self.threads_mut().remove(id);
         }
+        Ok(())
     }
 
     /// Close a thread for good and release its CLI process, history and snapshot.
     /// A running turn is stopped first. A paired device needs the write scope and
     /// reaches only the threads shared with it.
     pub async fn close_thread(&self, id: &str) -> Result<()> {
+        self.close_command(id, &uid()).await
+    }
+
+    async fn close_command(&self, id: &str, cmd: &str) -> Result<()> {
         self.require_write()?;
+        // Close receipts must outlive the thread and its command queue.
+        let rx = {
+            let mut commands = lock(&self.inner.global_commands);
+            let (rx, tx) = commands.reserve(cmd, json!(["close", self.is_remote(), id]).to_string())?;
+            if let Some(tx) = tx {
+                let threads = self.threads();
+                let Some(thread) = threads.get(id).filter(|r| self.visible(r)) else {
+                    commands.release(cmd);
+                    return Err("thread_not_found".into());
+                };
+                if !thread.ready {
+                    commands.release(cmd);
+                    return Err("thread_initializing".into());
+                }
+                let m = self.clone();
+                let id = id.to_owned();
+                let epoch = thread.state.snapshot.epoch.clone();
+                let queued = thread.jobs.try_send(Box::pin(async move {
+                    let result = m.close_runtime(&id, &epoch).await;
+                    tx.send_replace(Some(result.map(|()| Receipt::Done)));
+                }));
+                if queued.is_err() {
+                    commands.release(cmd);
+                    return Err("command_queue_full".into());
+                }
+            }
+            rx
+        };
+        receipt(rx).await.map(|_| ())
+    }
+
+    async fn close_runtime(&self, id: &str, epoch: &str) -> Result<()> {
         let thread = self.summary(id)?;
-        if thread.provider == Provider::Codex
-            && let Some(turn) = &thread.active_turn_id
-            && let Ok(pipe) = self.pipe(id)
-        {
-            // Unanswered approvals would otherwise hold the turn open inside the app-server.
-            let _ = codex::call(
-                &pipe,
-                "turn/interrupt",
-                json!({"threadId":id,"turnId":turn}),
-            )
-            .await;
+        if thread.epoch != epoch {
+            return Err("thread_not_found".into());
         }
-        self.discard(id).await;
-        Ok(())
+        if thread.provider == Provider::Codex && let Some(turn) = thread.active_turn_id {
+            let pipe = self.pipe(id)?;
+            codex::call(&pipe, "turn/interrupt", json!({"threadId":id,"turnId":turn})).await?;
+        }
+        self.discard(id, epoch).await
     }
 
     fn start_reaper(&self) {
@@ -2171,15 +2221,7 @@ impl HarnessManager {
             let stopped = match t.provider {
                 Provider::Codex => {
                     let params = json!({"threadId":tid,"turnId":active});
-                    match codex::call(&p, "turn/interrupt", params).await {
-                        // An app-server that no longer answers would hold the turn open
-                        // for good. Ending it ends the turn, and the next one reconnects.
-                        Err(e) if e == "rpc_timeout" || e == "transport_closed" => {
-                            p.stop.send_replace(true);
-                            Ok(())
-                        }
-                        other => other.map(|_| ()),
-                    }
+                    codex::call(&p, "turn/interrupt", params).await.map(|_| ())
                 }
                 Provider::Claude => {
                     match claude::control(&p, json!({"subtype":"interrupt"})).await {
@@ -2410,14 +2452,10 @@ impl HarnessManager {
                             error: None,
                         });
                     }
-                    let error = match p.stderr_tail() {
-                        Some(tail) => format!("transport_closed: {tail}"),
-                        None => "transport_closed".into(),
-                    };
                     Some(Payload::TurnCompleted {
                         turn_id: turn.clone(),
                         status: "failed".into(),
-                        error: Some(error),
+                        error: Some("transport_closed".into()),
                     })
                 });
             }
@@ -2432,37 +2470,9 @@ impl HarnessManager {
         reply: impl FnOnce(Option<ApprovalResolution>) -> Value + Send + 'static,
     ) {
         self.cancel_native(p, &native, Some(&a.thread_id));
-        let grant = if a.provider == Provider::Claude && a.kind == ApprovalKind::ToolUse {
-            let grant = session_grant(&a);
-            if grant.is_none() {
-                a.options.retain(|o| o.id != "accept_session");
-            }
-            grant
-        } else {
-            None
-        };
-        if let Some(grant) = &grant
-            && self.threads().get(&a.thread_id).is_some_and(|r| {
-                r.generation == p.generation && r.session_grants.contains(grant)
-            })
-        {
-            // The user already accepted this for the rest of the thread.
-            let accepted = ApprovalResolution {
-                decision: "accept".into(),
-                answers: None,
-                updated_input: None,
-                revision: None,
-            };
-            let p = p.clone();
-            tokio::spawn(async move {
-                let _ = p.send(reply(Some(accepted))).await;
-            });
-            return;
-        }
         a.revision = p.revision.fetch_add(1, Ordering::Relaxed);
         let id = a.approval_id.clone();
         let thread = a.thread_id.clone();
-        let granted = thread.clone();
         let notice = (lifetime >= NOTIFY_APPROVAL_MIN).then(|| {
             let title = format!("🔐 {} 승인 필요", a.provider.display_name());
             (title, approval_summary(&a), format!("open_thread:{thread}"))
@@ -2523,21 +2533,7 @@ impl HarnessManager {
                     }
                 };
                 match received {
-                    Some(Ok(d)) => {
-                        if d.decision == "accept_session"
-                            && let Some(grant) = grant
-                        {
-                            // Remember in-process AND forward "accept_session" so Claude also
-                            // receives updatedPermissions from permission_suggestions.
-                            if let Some(inner) = owner.upgrade()
-                                && let Some(r) =
-                                    HarnessManager::local(inner).threads_mut().get_mut(&granted)
-                            {
-                                r.session_grants.insert(grant);
-                            }
-                        }
-                        Some(d)
-                    }
+                    Some(Ok(d)) => Some(d),
                     Some(Err(_)) if cancelled.load(Ordering::Acquire) => return,
                     _ => None,
                 }
@@ -2592,8 +2588,7 @@ fn request(
             kind,
             ApprovalKind::CommandExecution | ApprovalKind::FileChange | ApprovalKind::Permissions
         ),
-        Provider::Claude => kind == ApprovalKind::ToolUse,
-        Provider::Antigravity => false,
+        Provider::Claude | Provider::Antigravity => false,
     };
     if for_session {
         decisions.insert(1, "accept_session");

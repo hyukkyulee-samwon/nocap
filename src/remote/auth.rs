@@ -77,6 +77,7 @@ struct Grant {
 }
 
 struct Invite {
+    redeemed_device: Option<String>,
     created: Instant,
     ttl: Duration,
     allow_write: bool,
@@ -223,6 +224,7 @@ impl RemoteAuthStore {
         records.invites.insert(
             digest(&code),
             Invite {
+                redeemed_device: None,
                 created: now,
                 ttl,
                 allow_write,
@@ -243,11 +245,26 @@ impl RemoteAuthStore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn redeem_invite(
         &self,
         code: &str,
         device_name: &str,
     ) -> Result<PairedCredentials, AuthError> {
+        self.redeem_invite_with_nonce(code, device_name, None)
+    }
+
+    /// A client keeps its random nonce until it receives the pairing response.
+    /// Legacy clients without one can redeem only once.
+    pub fn redeem_invite_with_nonce(
+        &self,
+        code: &str,
+        device_name: &str,
+        client_nonce: Option<&str>,
+    ) -> Result<PairedCredentials, AuthError> {
+        if client_nonce.is_some_and(|n| !(16..=128).contains(&n.len()) || !n.is_ascii()) {
+            return Err(AuthError::Unauthorized);
+        }
         let name = device_name.trim();
         if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
             return Err(AuthError::InvalidDeviceName);
@@ -259,9 +276,35 @@ impl RemoteAuthStore {
             records.invites.remove(&key);
             return Err(AuthError::Unauthorized);
         }
+        // Reconstruct the bearer only with the original code and client nonce.
+        // The stored grant digest verifies the proof without caching a plaintext bearer.
+        let bearer = |id: &str, nonce: &str| {
+            let mut hash = Sha256::new();
+            hash.update(b"nocap pairing retry v1");
+            hash.update(key);
+            hash.update(id.as_bytes());
+            hash.update(nonce.as_bytes());
+            format!("ncp_{id}.{}", URL_SAFE_NO_PAD.encode(hash.finalize()))
+        };
+        if let Some(id) = &invite.redeemed_device {
+            let grant = records.devices.get(id).ok_or(AuthError::Unauthorized)?;
+            let token = bearer(id, client_nonce.ok_or(AuthError::Unauthorized)?);
+            if grant.info.name != name || !bool::from(grant.digest.ct_eq(&digest(&token))) {
+                return Err(AuthError::Unauthorized);
+            }
+            return Ok(PairedCredentials {
+                device_id: id.clone(),
+                bearer_token: token,
+                allow_write: grant.info.allow_write,
+                allow_approvals: grant.info.allow_approvals,
+            });
+        }
         let device_id = random_id::<16>();
         let credentials = PairedCredentials {
-            bearer_token: format!("ncp_{device_id}.{}", random_id::<32>()),
+            bearer_token: match client_nonce {
+                Some(nonce) => bearer(&device_id, nonce),
+                None => format!("ncp_{device_id}.{}", random_id::<32>()),
+            },
             allow_write: invite.allow_write,
             allow_approvals: invite.allow_approvals,
             device_id: device_id.clone(),
@@ -285,7 +328,14 @@ impl RemoteAuthStore {
             return Err(AuthError::StorageUnavailable);
         }
         records.unflushed_revocations.clear();
-        records.invites.remove(&key);
+        if client_nonce.is_some() {
+            let invite = records.invites.get_mut(&key).expect("invite locked during redemption");
+            invite.redeemed_device = Some(device_id);
+            invite.ttl = invite.ttl.saturating_sub(invite.created.elapsed()).min(Duration::from_secs(60));
+            invite.created = Instant::now();
+        } else {
+            records.invites.remove(&key);
+        }
         Ok(credentials)
     }
 

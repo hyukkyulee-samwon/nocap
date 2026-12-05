@@ -60,6 +60,7 @@ fn thread(id: &str) -> HarnessThreadSummary {
 #[derive(Default)]
 struct Spy {
     calls: AtomicUsize,
+    create_options: Mutex<Option<(Option<ContinueFrom>, bool)>>,
     /// The device the gateway named for the last mutation.
     acted_for: Mutex<Option<AuthenticatedDevice>>,
     /// Close a revoked socket the way the real bridge does, instead of ignoring it.
@@ -224,6 +225,13 @@ impl RemoteBridge for Spy {
                 Ok(thread("shared"))
             }
         })
+    }
+    fn create_thread_from_request(
+        &self, device: AuthenticatedDevice, request: remote::router::Create,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+        *self.create_options.lock().unwrap() = Some((request.continue_from, request.create_worktree));
+        self.create_thread(device, request.provider, request.cwd, request.resume_id,
+            request.settings, request.initial_prompt, request.command_id)
     }
     fn send_turn(
         &self,
@@ -472,6 +480,27 @@ fn new_pairing_invalidates_the_previous_unredeemed_invite() {
 }
 
 #[tokio::test]
+async fn same_client_can_retry_a_lost_pairing_response() {
+    let app = App::new();
+    let invite = app.auth.create_invite("https://fixture.invalid", 300, true, false);
+    let pair = async |name: &str, nonce: &str| {
+        let body = json!({"device_name":name, "code":invite.code, "client_nonce":nonce}).to_string();
+        app.request("POST", "/api/remote/pair", &[], &body).await
+    };
+    let nonce = "synthetic-nonce-1";
+    let first = pair("phone", nonce).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(pair("phone", "synthetic-nonce-2").await.status, 401);
+    assert_eq!(pair("other", nonce).await.status, 401);
+    let retry = pair("phone", nonce).await;
+    assert_eq!(retry.status, 200);
+    assert_eq!(first.json(), retry.json());
+    assert_eq!(app.auth.devices().len(), 1);
+    assert!(app.auth.revoke_device(first.json()["device_id"].as_str().unwrap()));
+    assert_eq!(pair("phone", nonce).await.status, 401);
+}
+
+#[tokio::test]
 async fn expired_invite_is_rejected() {
     let auth = RemoteAuthStore::new();
     let invite = auth.create_invite("https://fixture.invalid", 1, true, true);
@@ -663,6 +692,15 @@ async fn public_projection_and_command_responses_are_scoped() {
         assert_eq!(reply.status, status, "{path}");
         assert!(!reply.body.contains(PRIVATE));
     }
+
+    let request = json!({"provider":"codex","command_id":"isolate","create_worktree":true,
+        "continue_from":{"provider":"claude","session_id":"past"}});
+    let reply = app.request("POST", "/api/remote/threads", &headers, &request.to_string()).await;
+    assert_eq!(reply.status, 200);
+    let (from, isolate) = app.spy.create_options.lock().unwrap().clone().unwrap();
+    assert!(isolate);
+    let from = from.unwrap();
+    assert_eq!((from.provider, from.session_id.as_str()), (Provider::Claude, "past"));
 
     let invalid = json!({"provider": PRIVATE, "command_id":"c5"}).to_string();
     let reply = app
