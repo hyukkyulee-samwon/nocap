@@ -747,7 +747,7 @@ async fn claude_native_blocks_and_permissions() {
     let a = next_approval(&m, id).await;
     let caps = m.probe_capabilities().await;
     assert_eq!(caps[1].slash_commands, ["help"]);
-    assert_eq!(caps[1].models.len(), 5);
+    assert_eq!(caps[1].models.len(), 4);
     let snap = m.get_snapshot(id).unwrap();
     assert_eq!(snap.thread.model.as_deref(), Some("sonnet"));
     assert_eq!(snap.rate_limit.unwrap().status, "allowed_warning");
@@ -2017,13 +2017,10 @@ async fn agy_startup_failure_fresh_relaunch_interrupt_and_crash_reason() {
         m.create_thread(Provider::Antigravity, f.cwd(), None, None, None, cmd)
     };
 
-    // A CLI that exits at once fails the create, with what it printed.
+    // A CLI that exits at once with a missing-login stderr maps cleanly to agy_login_required.
     fs::write(f.0.join("agy.fail"), []).unwrap();
     let err = new("fail").await.unwrap_err();
-    assert!(
-        err.contains("exited during startup") && err.contains("not logged in"),
-        "{err}"
-    );
+    assert_eq!(err, "agy_login_required", "{err}");
     assert!(m.list_threads().is_empty());
     fs::remove_file(f.0.join("agy.fail")).unwrap();
 

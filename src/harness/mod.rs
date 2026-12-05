@@ -2464,18 +2464,18 @@ impl HarnessManager {
                     }
                 };
                 match received {
-                    Some(Ok(mut d)) => {
+                    Some(Ok(d)) => {
                         if d.decision == "accept_session"
                             && let Some(grant) = grant
                         {
-                            // Claude has no such answer. The harness remembers it instead.
+                            // Remember in-process AND forward "accept_session" so Claude also
+                            // receives updatedPermissions from permission_suggestions.
                             if let Some(inner) = owner.upgrade()
                                 && let Some(r) =
                                     HarnessManager::local(inner).threads_mut().get_mut(&granted)
                             {
                                 r.session_grants.insert(grant);
                             }
-                            d.decision = "accept".into();
                         }
                         Some(d)
                     }

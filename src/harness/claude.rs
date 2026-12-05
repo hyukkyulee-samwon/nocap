@@ -749,7 +749,7 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
             Some(d) if d.decision == "accept" || d.decision == "accept_session" => {
                 let mut input = input;
                 let mut allow = json!({"behavior":"allow"});
-                if d.decision == "accept_session" {
+                if d.decision == "accept_session" && !suggestions.is_empty() {
                     allow["updatedPermissions"] = json!(suggestions);
                 }
                 if is_question && let Some(answers) = d.answers {

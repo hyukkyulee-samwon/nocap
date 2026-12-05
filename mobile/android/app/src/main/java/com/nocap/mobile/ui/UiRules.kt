@@ -136,6 +136,9 @@ internal object ErrorRules {
         "cli_missing" to R.string.error_cli_missing,
         "agy_login_required" to R.string.error_agy_login_required,
         "repair_required" to R.string.connection_repair_required,
+        "device_offline" to R.string.connection_disconnected,
+        "mac_unreachable" to R.string.pairing_error_unreachable,
+        "invalid_response" to R.string.vm_state_unreadable,
         "Could not reach pairing endpoint" to R.string.pairing_error_unreachable,
         // The Mac's harness names a missing login first among the reasons agy quits at launch.
         "agy exited during startup" to R.string.error_agy_login_required,
