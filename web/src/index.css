@@ -71,6 +71,361 @@
   --ok-ink: #4ade80;
 }
 
+/* ── Provider skins ───────────────────────────────────────────────────────
+   The chat pane wears the look of the app its provider ships: Codex/ChatGPT,
+   Claude Desktop, or Antigravity. A skin sets the `--chat-*` palette and remaps
+   the app tokens, so every descendant (Markdown, diffs, the docked approval
+   card, the Turn Diff drawer) follows without knowing which skin it is in.
+   Outside a skin the `--chat-*` names fall back to the neutral nocap tokens. */
+:root {
+  --chat-canvas: var(--surface);
+  --chat-header-bg: var(--surface);
+  --chat-header-border: var(--border);
+  --chat-raised: var(--surface);
+  --chat-user-bg: var(--surface-subtle);
+  --chat-user-border: transparent;
+  --chat-user-ink: var(--ink);
+  --chat-composer-bg: var(--surface);
+  --chat-composer-border: var(--border-strong);
+  --chat-composer-focus: var(--ink-muted);
+  --chat-composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+  --chat-card-bg: var(--surface-subtle);
+  --chat-card-border: var(--border);
+  --chat-code-bg: var(--surface);
+  --chat-code-head: var(--surface-subtle);
+  --chat-term-bg: #18181b;
+  --chat-term-ink: #f4f4f5;
+  --chat-term-muted: #a1a1aa;
+  --chat-term-border: rgba(255, 255, 255, 0.14);
+  --chat-accent: var(--ink);
+  --chat-accent-2: var(--ink);
+  --chat-accent-ink: var(--ink);
+  --chat-accent-soft: var(--surface-subtle);
+  --chat-send-bg: var(--btn-primary-bg);
+  --chat-send-ink: var(--btn-primary-ink);
+  --chat-send-hover: var(--btn-primary-hover);
+  --chat-pill-bg: var(--surface-subtle);
+  --chat-pill-border: var(--border);
+  --chat-font: inherit;
+  --chat-prose-font: inherit;
+}
+
+[data-provider-skin] {
+  background-color: var(--chat-canvas);
+  color: var(--ink);
+  font-family: var(--chat-font);
+  --bg: var(--chat-canvas);
+  --surface: var(--chat-raised);
+}
+
+/* 1 · OpenAI Codex Desktop / ChatGPT */
+[data-provider-skin="codex"] {
+  --chat-canvas: #ffffff;
+  --chat-header-bg: #ffffff;
+  --chat-header-border: #ebebeb;
+  --chat-raised: #ffffff;
+  --chat-user-bg: #f4f4f4;
+  --chat-user-border: transparent;
+  --chat-user-ink: #0d0d0d;
+  --chat-composer-bg: #ffffff;
+  --chat-composer-border: #dfdfdf;
+  --chat-composer-focus: #767676;
+  --chat-composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+  --chat-card-bg: #f9f9f9;
+  --chat-card-border: #ebebeb;
+  --chat-code-bg: #f9f9f9;
+  --chat-code-head: #f1f1f1;
+  --chat-term-bg: #171717;
+  --chat-term-ink: #ececec;
+  --chat-term-muted: #a3a3a3;
+  --chat-term-border: rgba(255, 255, 255, 0.1);
+  --chat-accent: #0d0d0d;
+  --chat-accent-2: #0d0d0d;
+  --chat-accent-ink: #0d0d0d;
+  --chat-accent-soft: #f4f4f4;
+  --chat-send-bg: #0d0d0d;
+  --chat-send-ink: #ffffff;
+  --chat-send-hover: #2f2f2f;
+  --chat-pill-bg: #f4f4f4;
+  --chat-pill-border: #ebebeb;
+  --chat-font: "Söhne", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  --chat-prose-font: inherit;
+  --surface-subtle: #f4f4f4;
+  --surface-hover: #ececec;
+  --border: #ebebeb;
+  --border-strong: #dfdfdf;
+  --ink: #0d0d0d;
+  --ink-secondary: #5d5d5d;
+  --ink-muted: #636363;
+  --danger-ink: #b42318;
+  --warn-ink: #92400e;
+  --ok-ink: #166534;
+  --btn-primary-bg: #0d0d0d;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #2f2f2f;
+}
+.dark [data-provider-skin="codex"] {
+  --chat-canvas: #212121;
+  --chat-header-bg: #212121;
+  --chat-header-border: #303030;
+  --chat-raised: #2f2f2f;
+  --chat-user-bg: #2f2f2f;
+  --chat-user-ink: #ececec;
+  --chat-composer-bg: #303030;
+  --chat-composer-border: #424242;
+  --chat-composer-focus: #989898;
+  --chat-composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --chat-card-bg: #2a2a2a;
+  --chat-card-border: #383838;
+  --chat-code-bg: #171717;
+  --chat-code-head: #2a2a2a;
+  --chat-term-bg: #171717;
+  --chat-term-border: #303030;
+  --chat-accent: #ececec;
+  --chat-accent-2: #ececec;
+  --chat-accent-ink: #ececec;
+  --chat-accent-soft: #2f2f2f;
+  --chat-send-bg: #ffffff;
+  --chat-send-ink: #0d0d0d;
+  --chat-send-hover: #d9d9d9;
+  --chat-pill-bg: #2a2a2a;
+  --chat-pill-border: #383838;
+  --surface-subtle: #2a2a2a;
+  --surface-hover: #3a3a3a;
+  --border: #303030;
+  --border-strong: #424242;
+  --ink: #ececec;
+  --ink-secondary: #b4b4b4;
+  --ink-muted: #ababab;
+  --danger-ink: #ff9696;
+  --warn-ink: #fbbf24;
+  --ok-ink: #4ade80;
+  --btn-primary-bg: #ffffff;
+  --btn-primary-ink: #0d0d0d;
+  --btn-primary-hover: #d9d9d9;
+}
+
+/* 2 · Anthropic Claude Desktop / Claude Code */
+[data-provider-skin="claude"] {
+  --chat-canvas: #faf9f5;
+  --chat-header-bg: #faf9f5;
+  --chat-header-border: #e8e4d9;
+  --chat-raised: #ffffff;
+  --chat-user-bg: #f0eee6;
+  --chat-user-border: #e4e0d4;
+  --chat-user-ink: #1f1e1d;
+  --chat-composer-bg: #fffefa;
+  --chat-composer-border: #ddd8ca;
+  --chat-composer-focus: #98644f;
+  --chat-composer-shadow: 0 2px 14px rgba(105, 82, 58, 0.07);
+  --chat-card-bg: #f5f3ec;
+  --chat-card-border: #e8e4d9;
+  --chat-code-bg: #f5f3ec;
+  --chat-code-head: #eeebe1;
+  --chat-term-bg: #1f1e1d;
+  --chat-term-ink: #f0eee6;
+  --chat-term-muted: #a6a49b;
+  --chat-term-border: rgba(255, 255, 255, 0.1);
+  --chat-accent: #d97757;
+  --chat-accent-2: #d97757;
+  --chat-accent-ink: #984425;
+  --chat-accent-soft: rgba(217, 119, 87, 0.12);
+  --chat-send-bg: #d97757;
+  --chat-send-ink: #221610;
+  --chat-send-hover: #e3896b;
+  --chat-pill-bg: #f0eee6;
+  --chat-pill-border: #e4e0d4;
+  --chat-font: "Styrene B", ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  --chat-prose-font: "Nocap Hangul", "Anthropic Serif", "Tiempos Text", ui-serif, Georgia, Cambria, "Times New Roman", Times, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", serif;
+  --surface-subtle: #f0eee6;
+  --surface-hover: #e8e5da;
+  --border: #e8e4d9;
+  --border-strong: #ddd8ca;
+  --ink: #1f1e1d;
+  --ink-secondary: #5e5d59;
+  --ink-muted: #6b6a64;
+  /* Text-bearing buttons take the deeper terracotta, which carries white at AA. */
+  --btn-primary-bg: #b0502f;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #9a4426;
+  --danger-ink: #b42318;
+  --warn-ink: #92400e;
+  --ok-ink: #166534;
+}
+.dark [data-provider-skin="claude"] {
+  --chat-canvas: #262624;
+  --chat-header-bg: #262624;
+  --chat-header-border: #393834;
+  --chat-raised: #30302e;
+  --chat-user-bg: #1e1e1c;
+  --chat-user-border: #383733;
+  --chat-user-ink: #f0eee6;
+  --chat-composer-bg: #30302e;
+  --chat-composer-border: #45443e;
+  --chat-composer-focus: #cd967e;
+  --chat-composer-shadow: 0 2px 14px rgba(0, 0, 0, 0.3);
+  --chat-card-bg: #2d2d2a;
+  --chat-card-border: #3d3c37;
+  --chat-code-bg: #1e1e1c;
+  --chat-code-head: #2a2a27;
+  --chat-term-bg: #1a1a18;
+  --chat-term-border: #383733;
+  --chat-accent-ink: #e38b6c;
+  --chat-accent-soft: rgba(217, 119, 87, 0.16);
+  --chat-pill-bg: #1e1e1c;
+  --chat-pill-border: #383733;
+  --surface-subtle: #1e1e1c;
+  --surface-hover: #3a3936;
+  --border: #393834;
+  --border-strong: #45443e;
+  --ink: #f0eee6;
+  --ink-secondary: #c2c0b6;
+  --ink-muted: #aba99f;
+  --danger-ink: #ff9696;
+  --warn-ink: #fbbf24;
+  --ok-ink: #4ade80;
+}
+
+/* 3 · Google Antigravity 2.0 */
+[data-provider-skin="antigravity"] {
+  --chat-canvas: #f8fafd;
+  --chat-header-bg: #f8fafd;
+  --chat-header-border: #e1e8f4;
+  --chat-raised: #ffffff;
+  --chat-user-bg: #e8f0fe;
+  --chat-user-border: #d2e3fc;
+  --chat-user-ink: #17305a;
+  --chat-composer-bg: #ffffff;
+  --chat-composer-border: #cfddf2;
+  --chat-composer-focus: #1a73e8;
+  --chat-composer-shadow: 0 4px 18px rgba(26, 115, 232, 0.08);
+  --chat-card-bg: #ffffff;
+  --chat-card-border: #dce6f5;
+  --chat-code-bg: #f1f5fb;
+  --chat-code-head: #e7eef9;
+  --chat-term-bg: #131722;
+  --chat-term-ink: #e3e8f0;
+  --chat-term-muted: #9aa6b8;
+  --chat-term-border: rgba(255, 255, 255, 0.1);
+  --chat-accent: #1a73e8;
+  --chat-accent-2: #7b61ff;
+  --chat-accent-ink: #0b57d0;
+  --chat-accent-soft: #e8f0fe;
+  --chat-send-bg: #1a73e8;
+  --chat-send-ink: #ffffff;
+  --chat-send-hover: #1765cc;
+  --chat-pill-bg: #eef3fb;
+  --chat-pill-border: #d7e2f3;
+  --chat-font: "Google Sans Text", "Google Sans", "Product Sans", Roboto, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  --chat-prose-font: inherit;
+  --surface-subtle: #eef3fb;
+  --surface-hover: #e3ebf8;
+  --border: #e1e8f4;
+  --border-strong: #cfddf2;
+  --ink: #1b1c1f;
+  --ink-secondary: #444a54;
+  --ink-muted: #5f6368;
+  --btn-primary-bg: #0b57d0;
+  --btn-primary-ink: #ffffff;
+  --btn-primary-hover: #0842a0;
+  --danger-ink: #b42318;
+  --warn-ink: #92400e;
+  --ok-ink: #166534;
+}
+.dark [data-provider-skin="antigravity"] {
+  --chat-canvas: #13161c;
+  --chat-header-bg: #13161c;
+  --chat-header-border: #252d3d;
+  --chat-raised: #1c222e;
+  --chat-user-bg: #1e2b45;
+  --chat-user-border: #2d4066;
+  --chat-user-ink: #e2ecff;
+  --chat-composer-bg: #1c222e;
+  --chat-composer-border: #2e3a50;
+  --chat-composer-focus: #669df6;
+  --chat-composer-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+  --chat-card-bg: #181c25;
+  --chat-card-border: #283143;
+  --chat-code-bg: #0e1116;
+  --chat-code-head: #1a1f29;
+  --chat-term-bg: #0e1116;
+  --chat-term-muted: #8e98a8;
+  --chat-term-border: #252d3d;
+  --chat-accent: #669df6;
+  --chat-accent-2: #9d8bff;
+  --chat-accent-ink: #8ab4f8;
+  --chat-accent-soft: rgba(102, 157, 246, 0.14);
+  --chat-send-bg: #1a73e8;
+  --chat-send-hover: #1765cc;
+  --chat-pill-bg: #1a1f29;
+  --chat-pill-border: #2a3447;
+  --surface-subtle: #1a1f29;
+  --surface-hover: #252d3d;
+  --border: #252d3d;
+  --border-strong: #2e3a50;
+  --ink: #e3e8f0;
+  --ink-secondary: #b4bdcc;
+  --ink-muted: #8e98a8;
+  --btn-primary-bg: #a8c7fa;
+  --btn-primary-ink: #062e6f;
+  --btn-primary-hover: #c2d8fc;
+  --danger-ink: #f87171;
+  --warn-ink: #fbbf24;
+  --ok-ink: #4ade80;
+}
+
+/* Fenced code, inline code and table heads read these two tokens. */
+[data-provider-skin] .md-prose {
+  --surface: var(--chat-code-bg);
+  --surface-subtle: var(--chat-code-head);
+}
+/* The drawer is a top-layer dialog: it inherits the palette, not the canvas. */
+[data-provider-skin] dialog {
+  font-family: var(--chat-font);
+}
+
+/* Assistant prose, at the measure each app sets its replies in. */
+.chat-prose .md-prose {
+  font-size: 15px;
+  line-height: 1.72;
+}
+[data-provider-skin="antigravity"] .chat-prose .md-prose {
+  line-height: 1.7;
+}
+.claude-prose .md-prose {
+  font-family: var(--chat-prose-font);
+  font-size: 15.5px;
+  line-height: 1.75;
+}
+.claude-prose .md-prose h1,
+.claude-prose .md-prose h2,
+.claude-prose .md-prose h3,
+.claude-prose .md-prose h4 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+/* Tables use the interface face. Code keeps its monospace face. */
+.claude-prose .md-prose table {
+  font-family: var(--chat-font);
+}
+.chat-prose .md-prose.md-prose-compact {
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* The mark breathes while its reply is still streaming. */
+@keyframes chat-mark-pulse {
+  0%, 100% { opacity: 1; transform: scale(1) rotate(0deg); }
+  50% { opacity: 0.55; transform: scale(0.86) rotate(22deg); }
+}
+.chat-mark-streaming {
+  animation: chat-mark-pulse 1.8s ease-in-out infinite;
+  transform-origin: center;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-mark-streaming { animation: none; }
+}
+
 @layer base {
   html,
   body {
