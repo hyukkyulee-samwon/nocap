@@ -166,9 +166,12 @@ private fun ChatRow(steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: B
 private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, onToggle: () -> Unit) {
     val counts = remember(steps) { ToolCallRules.countSteps(steps) }
     val active = steps.lastOrNull { isRunningStatus(it.status) }
+    val finished = steps.all { it.status in completedStatuses }
     val parts = listOfNotNull(
-        pluralStringResource(if (steps.all { it.status in completedStatuses }) R.plurals.chat_steps_done else R.plurals.chat_steps,
-            steps.size, steps.size),
+        pluralStringResource(if (finished) R.plurals.chat_steps_done else R.plurals.chat_steps, steps.size, steps.size),
+        // Antigravity sums a finished run up by its tool calls.
+        if (finished && skin.provider == Provider.Antigravity && counts.tools > 0)
+            pluralStringResource(R.plurals.chat_tools_called, counts.tools, counts.tools) else null,
         if (counts.commands > 0) pluralStringResource(R.plurals.chat_commands, counts.commands, counts.commands) else null,
         if (counts.files > 0) pluralStringResource(R.plurals.chat_files, counts.files, counts.files) else null,
     )

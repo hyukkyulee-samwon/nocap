@@ -13,6 +13,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.MobileUiState
+import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.WsClientMsg
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -44,13 +45,17 @@ internal fun SideChatBottomSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = skin.sheet, contentColor = skin.ink) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.88f).imePadding().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val provider = side.parent.provider
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.side_chat), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                Column(Modifier.weight(1f)) {
+                    Text(sideChatTitle(provider), style = MaterialTheme.typography.titleLarge)
+                    Text(sideChatHint(provider), color = skin.inkMuted, style = MaterialTheme.typography.labelMedium)
+                }
                 TextButton(onClick = { id?.let(studio::selectThread) }, enabled = id != null && state.selectedThreadId == id) {
                     Text(stringResource(R.string.side_full_screen))
                 }
             }
-            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage?.totalTokens)
+            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage)
             HorizontalDivider(color = skin.divider)
             if (id != null) ChatCanvas(snapshot, skin, Modifier.weight(1f)) else {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -64,7 +69,9 @@ internal fun SideChatBottomSheet(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(question, { question = it }, Modifier.weight(1f), maxLines = 4,
                     readOnly = command != null && ack == null,
-                    placeholder = { Text(stringResource(R.string.side_question)) })
+                    placeholder = {
+                        Text(stringResource(if (provider == Provider.Codex) R.string.side_question_codex else R.string.side_question))
+                    })
                 val turn = thread?.activeTurnId
                 val canStop = canWrite && capability?.supportsInterrupt == true && thread?.status != "stopping"
                 if (id != null && turn != null) {
