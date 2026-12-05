@@ -149,6 +149,7 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
     let lastReceived = Date.now();
     let reconnectTimer: number;
     let gapTimer: number | undefined;
+    let lagTimer: number | undefined;
     const gaps = new Map<number, HarnessEvent>();
     setSnapshot(null);
     setConnected(false);
@@ -257,8 +258,21 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
         }
         if (current) {
           const head = list.find(t => t.thread_id === threadId);
-          if (head && (head.epoch !== current.epoch || head.last_seq > current.seq)) {
+          if (head && head.epoch !== current.epoch) {
             void sync();
+          } else if (head && head.last_seq > current.seq) {
+            // While a turn streams, the index is always a few events ahead of
+            // the socket. Refetch only if the socket fails to catch up.
+            const streaming = synced && socket?.readyState === WebSocket.OPEN &&
+              (head.status === 'running' || current.thread.status === 'running');
+            if (!streaming) void sync();
+            else if (lagTimer === undefined) {
+              const { epoch, last_seq } = head;
+              lagTimer = window.setTimeout(() => {
+                lagTimer = undefined;
+                if (!disposed && current?.epoch === epoch && current.seq < last_seq) void sync();
+              }, 2500);
+            }
           } else remember(current.thread);
         }
       } catch { /* The next poll or hello supplies the index. */ }
@@ -338,11 +352,13 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
       };
       ws.onerror = () => ws.close();
       ws.onclose = () => {
-        if (disposed) return;
+        // A socket that was already replaced must not tear down its successor.
+        if (disposed || ws !== socket) return;
         generation++;
         fetching = undefined;
         setSynchronized(false);
         setConnected(false);
+        window.clearTimeout(reconnectTimer);
         reconnectTimer = window.setTimeout(connect, Math.min(15000, 500 * 2 ** retry++));
       };
     }
@@ -358,6 +374,7 @@ export function useHarnessStream(threadId: string | null, onMissing: (id: string
       window.clearInterval(heartbeat);
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(gapTimer);
+      window.clearTimeout(lagTimer);
       socket?.close();
       refreshRef.current = async () => {};
     };
