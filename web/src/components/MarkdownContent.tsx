@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
@@ -6,14 +6,38 @@ import { Check, Copy } from 'lucide-react';
 interface Props {
   text: string;
   compact?: boolean;
+  /** Korean labels. Left unset, this follows the document language. */
+  ko?: boolean;
 }
+
+// The app writes its language to <html lang> after it renders, so the attribute is
+// watched, not read once. Every block shares one observer.
+const langListeners = new Set<() => void>();
+let langObserver: MutationObserver | null = null;
+function subscribeLang(listener: () => void) {
+  langListeners.add(listener);
+  if (!langObserver) {
+    langObserver = new MutationObserver(() => langListeners.forEach(notify => notify()));
+    langObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+  }
+  return () => {
+    langListeners.delete(listener);
+    if (!langListeners.size) {
+      langObserver?.disconnect();
+      langObserver = null;
+    }
+  };
+}
+const documentIsKorean = () => document.documentElement.lang.toLowerCase().startsWith('ko');
 
 function CodeBlock({
   className,
   children,
+  ko,
 }: {
   className?: string;
   children?: React.ReactNode;
+  ko: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -59,17 +83,21 @@ function CodeBlock({
           style={{ color: 'var(--ink-secondary)' }}
         >
           {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          <span>{copied ? (ko ? '복사됨' : 'Copied') : (ko ? '복사' : 'Copy')}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 text-[11.5px] leading-relaxed font-mono-num">
+      <pre className="overflow-x-auto p-3 text-[length:max(11.5px,0.88em)] leading-relaxed font-mono-num">
         <code>{codeText}</code>
       </pre>
     </div>
   );
 }
 
-export default function MarkdownContent({ text, compact = false }: Props) {
+// Code and tables scale with the prose around them (0.88em), and never drop below
+// the fixed sizes they had in compact 12px prose.
+export default function MarkdownContent({ text, compact = false, ko }: Props) {
+  const documentKo = useSyncExternalStore(subscribeLang, documentIsKorean);
+  const korean = ko ?? documentKo;
   return (
     <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
       <ReactMarkdown
@@ -89,12 +117,12 @@ export default function MarkdownContent({ text, compact = false }: Props) {
           code: ({ className, children, ...props }) => {
             const isBlock = Boolean(className) || String(children ?? '').includes('\n');
             if (isBlock) {
-              return <CodeBlock className={className}>{children}</CodeBlock>;
+              return <CodeBlock className={className} ko={korean}>{children}</CodeBlock>;
             }
             return (
               <code
                 {...props}
-                className="rounded px-1.5 py-0.5 font-mono-num text-[11px]"
+                className="rounded px-1.5 py-0.5 font-mono-num text-[length:max(11px,0.88em)]"
                 style={{
                   backgroundColor: 'var(--surface)',
                   border: '1px solid var(--border)',
@@ -110,7 +138,7 @@ export default function MarkdownContent({ text, compact = false }: Props) {
               className="my-2.5 overflow-x-auto rounded-lg border"
               style={{ borderColor: 'var(--border)' }}
             >
-              <table className="w-full border-collapse text-left text-[11.5px]">
+              <table className="w-full border-collapse text-left text-[length:max(11.5px,0.88em)] [&_code]:text-[length:1em]">
                 {children}
               </table>
             </div>
