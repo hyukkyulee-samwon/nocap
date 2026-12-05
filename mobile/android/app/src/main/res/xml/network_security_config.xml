@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Platform traffic requires TLS. The native Rust transport enforces its own
+     HTTP exception for literal tailnet addresses, loopback and emulator host. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

@@ -1,0 +1,581 @@
+package com.nocap.mobile.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import com.nocap.mobile.R
+import com.nocap.mobile.core.*
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+private val PrettyJson = Json { prettyPrint = true }
+
+// Titles every harness gives a reasoning item. Only a real summary is worth showing beside the label.
+private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
+
+/** Pure rules for the one-line form of a tool call, kept apart so they can be unit tested. */
+internal object ToolCallRules {
+    // In the order a reader wants them: what was run, then which file, then what was searched for.
+    private val argumentKeys = listOf("command", "file_path", "notebook_path", "pattern", "query", "url", "description", "path", "prompt", "skill")
+    private val inputKeys = listOf("input", "arguments", "args")
+
+    /** The one argument worth showing inline, such as the path in `Read(src/main.rs)`. */
+    fun argument(command: String?, metadata: JsonElement?): String? {
+        command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { return it.trim() }
+        val root = metadata as? JsonObject ?: return null
+        val input = inputKeys.firstNotNullOfOrNull { root[it] as? JsonObject } ?: return null
+        for (key in argumentKeys) {
+            val value = (input[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val line = value.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: continue
+            return if (key.endsWith("path")) shortPath(line) else line
+        }
+        return null
+    }
+
+    /** The file name and its folder: enough to recognise a path without filling the row. */
+    fun shortPath(path: String): String = path.trimEnd('/').split('/').takeLast(2).joinToString("/").ifEmpty { path }
+
+    /** The first non-blank line of [output] and how many non-blank lines follow it, or null when there is nothing to show. */
+    fun firstLine(output: String): Pair<String, Int>? {
+        val lines = output.lineSequence().filter { it.isNotBlank() }.toList()
+        return lines.firstOrNull()?.let { it.trim() to lines.size - 1 }
+    }
+}
+
+@Composable
+internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier) {
+    val rows = snapshot?.items.orEmpty()
+    if (rows.isEmpty()) {
+        // Each app greets an empty chat with its own mark.
+        Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            ProviderEmblem(skin.provider, size = 44.dp, dark = skin.dark)
+            Text(stringResource(if (snapshot == null) R.string.transcript_waiting else R.string.transcript_empty),
+                color = skin.inkMuted, style = skin.prose, fontFamily = skin.titleFont, textAlign = TextAlign.Center)
+        }
+        return
+    }
+
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
+    var following by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(list, threshold) {
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            val nearEnd = last != null && last.index >= layout.totalItemsCount - 2 &&
+                last.offset + last.size <= layout.viewportEndOffset + threshold
+            list.isScrollInProgress to nearEnd
+        }.collect { (scrolling, nearEnd) ->
+            if (scrolling) following = nearEnd
+        }
+    }
+    LaunchedEffect(rows.size, rows.last(), following) {
+        // Anchor the small footer so even a single, screen-tall streaming
+        // message follows to its final line. A forward list leaves history
+        // stationary as text is appended below the reader.
+        if (following && !list.isScrollInProgress) list.requestScrollToItem(rows.size)
+    }
+    val awayFromEnd by remember { derivedStateOf { list.canScrollForward } }
+    Box(modifier.fillMaxWidth()) {
+        CompositionLocalProvider(LocalChatSkin provides skin, LocalContentColor provides skin.ink) {
+            LazyColumn(Modifier.fillMaxSize(), state = list,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                itemsIndexed(rows, key = { _, item -> item.id }) { index, item ->
+                    // The provider's mark opens each reply, not every row of it.
+                    ChatRow(item, skin, opensReply = index == 0 || rows[index - 1].isFromUser)
+                }
+                item(key = 0) { Spacer(Modifier.height(1.dp)) }
+            }
+        }
+        // Floats over the transcript so it never shifts the composer.
+        AnimatedVisibility(!following && awayFromEnd, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+            enter = fadeIn(), exit = fadeOut()) {
+            Surface(onClick = {
+                following = true
+                scope.launch { list.animateScrollToItem(rows.size) }
+            }, modifier = Modifier.size(38.dp), shape = CircleShape, color = skin.composer, contentColor = skin.ink,
+                border = BorderStroke(1.dp, skin.composerBorder), shadowElevation = 3.dp) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.scroll_to_latest), Modifier.size(22.dp))
+                }
+            }
+        }
+    }
+}
+
+private val ChatItem.isFromUser get() = kind == "message" && role == "user"
+
+@Composable
+private fun ChatRow(item: ChatItem, skin: ProviderChatSkin, opensReply: Boolean) {
+    if (item.isFromUser) {
+        UserMessage(item.text, skin)
+        return
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (opensReply) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ProviderEmblem(skin.provider, size = 20.dp, dark = skin.dark)
+            Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
+                fontWeight = FontWeight.SemiBold)
+        }
+        when (item.kind) {
+            "message" -> {
+                if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
+                    style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                MarkdownText(item.text, style = skin.prose, skin = skin)
+            }
+            "reasoning" -> ReasoningStep(item, skin)
+            "tool_call", "subagent" -> ToolStep(item, skin)
+            "command" -> CommandStep(item, skin)
+            "diff", "file_change" -> ChangeStep(item, skin)
+            "plan" -> ChatCard(skin) {
+                Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
+                if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+                item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin) }
+            }
+            else -> ChatCard(skin) {
+                val error = item.kind == "error"
+                Text(item.title ?: when (item.kind) {
+                    "error" -> stringResource(R.string.error)
+                    "artifact" -> stringResource(R.string.artifact)
+                    else -> SettingsRules.prettify(item.kind)
+                }, color = if (error) MaterialTheme.colorScheme.error else skin.accentInk, style = MaterialTheme.typography.titleSmall)
+                if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+                item.metadata?.let { RawDetails(it) }
+            }
+        }
+    }
+}
+
+/** What the user typed, shown verbatim: a glob or a snake_case name is not emphasis. */
+@Composable
+private fun UserMessage(text: String, skin: ProviderChatSkin) {
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (skin.userAlignEnd) Alignment.CenterEnd else Alignment.CenterStart) {
+        Surface(Modifier.padding(start = if (skin.userAlignEnd) 40.dp else 0.dp, end = if (skin.userAlignEnd) 0.dp else 20.dp)
+            .widthIn(max = skin.userMaxWidth), shape = skin.userShape, color = skin.userBubble, contentColor = skin.userInk,
+            border = skin.userBubbleBorder?.let { BorderStroke(1.dp, it) }) {
+            Row(Modifier.padding(horizontal = if (skin.userPrompt) 13.dp else 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Sits on the first line of text, however many lines follow.
+                if (skin.userPrompt) PromptChevron(skin.accent, Modifier.padding(top = 5.dp))
+                SelectionContainer { Text(text, style = skin.prose) }
+            }
+        }
+    }
+}
+
+// ChatGPT and Antigravity both call a reasoning step a "Thought"; Claude calls it "Thinking".
+@Composable
+private fun thoughtLabel(provider: Provider) =
+    if (provider == Provider.Codex) stringResource(R.string.reasoning_antigravity) else reasoningLabel(provider)
+
+/** What a step shows once opened. Empty steps cannot be opened. */
+@Composable
+private fun StepBody(item: ChatItem, heading: String?, showCommand: Boolean = true) {
+    item.toolName?.takeIf { it != heading }?.let { Text(it, fontWeight = FontWeight.SemiBold) }
+    if (showCommand) item.command?.let { CodeBlock(it) }
+    item.cwd?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+    item.metadata?.let { RawDetails(it) }
+}
+
+private val ChatItem.hasStepBody get() = text.isNotEmpty() || command != null || cwd != null || metadata != null
+
+@Composable
+private fun Chevron(expanded: Boolean, tint: Color) {
+    Icon(if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = tint)
+}
+
+/** A spinner while the step runs, otherwise a status word. Failures are tinted. */
+@Composable
+private fun StepStatus(status: String?, skin: ProviderChatSkin, spinner: Boolean = true) {
+    if (isRunningStatus(status)) {
+        if (spinner) CircularProgressIndicator(Modifier.padding(horizontal = 2.dp).size(12.dp), strokeWidth = 1.5.dp, color = skin.inkMuted)
+    } else statusLabel(status)?.let {
+        Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 1,
+            color = if (status in failedStatuses) MaterialTheme.colorScheme.error else skin.inkMuted)
+    }
+}
+
+private val failedStatuses = setOf("failed", "error")
+
+/** Body of an opened inline step: indented behind a hairline, as ChatGPT sets a thought. */
+@Composable
+private fun InlineBody(skin: ProviderChatSkin, content: @Composable ColumnScope.() -> Unit) {
+    val rule = skin.divider
+    CompositionLocalProvider(LocalContentColor provides skin.inkMuted) {
+        Column(Modifier.fillMaxWidth().drawBehind { drawRect(rule, size = Size(2.dp.toPx(), size.height)) }.padding(start = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
+    }
+}
+
+/** An outlined Antigravity step: pulse dot, title, detail, status, and the body below a rule once opened. */
+@Composable
+private fun StepCard(
+    skin: ProviderChatSkin, title: String, detail: String?, status: String?, expanded: Boolean?, onToggle: () -> Unit,
+    monoDetail: Boolean = false, body: @Composable ColumnScope.() -> Unit,
+) {
+    Surface(onClick = onToggle, enabled = expanded != null, modifier = Modifier.fillMaxWidth(), shape = skin.cardShape, color = skin.card,
+        contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
+        Column {
+            Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PulseDot(when (status) {
+                    in failedStatuses -> MaterialTheme.colorScheme.error
+                    else -> skin.pulse
+                }, active = isRunningStatus(status))
+                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(detail.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium, fontFamily = if (monoDetail) FontFamily.Monospace else null)
+                StepStatus(status, skin, spinner = false)
+                if (expanded != null) Chevron(expanded, skin.inkMuted)
+            }
+            if (expanded == true) {
+                HorizontalDivider(color = skin.cardBorder)
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = body)
+            }
+        }
+    }
+}
+
+/**
+ * A Claude Code step: a dot, `Tool(argument)`, and the result hung beneath on an
+ * elbow. The dot is terracotta until the tool returns, then green or red.
+ */
+@Composable
+private fun TreeStep(
+    skin: ProviderChatSkin, tool: String, argument: String?, status: String?, result: String?, expanded: Boolean?,
+    onToggle: () -> Unit, body: @Composable ColumnScope.() -> Unit,
+) {
+    val failed = status in failedStatuses
+    val dot = when {
+        failed -> MaterialTheme.colorScheme.error
+        status in setOf("completed", "done", "success") -> skin.success
+        else -> skin.accent
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null, onClick = onToggle)
+            .padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PulseDot(dot, active = isRunningStatus(status), Modifier.padding(top = 3.dp))
+                Text(buildAnnotatedString {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(tool) }
+                    if (!argument.isNullOrEmpty()) withStyle(SpanStyle(color = skin.inkMuted)) { append("($argument)") }
+                }, Modifier.weight(1f), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = if (expanded == true) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (!result.isNullOrEmpty()) Row(Modifier.padding(start = 5.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TreeElbow(skin.inkMuted)
+                Text(result, Modifier.weight(1f), color = if (failed) MaterialTheme.colorScheme.error else skin.inkMuted,
+                    fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (expanded == true) Column(Modifier.fillMaxWidth().padding(start = 25.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = body)
+    }
+}
+
+/** The line under a Claude Code tool call: its state while running, else the first line of what came back. */
+@Composable
+private fun treeResult(status: String?, output: String): String? {
+    if (isRunningStatus(status)) return statusLabel(status)
+    val (line, more) = remember(output) { ToolCallRules.firstLine(output) } ?: return statusLabel(status)
+    return if (more > 0) "$line  … +$more" else line
+}
+
+@Composable
+private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
+    val label = thoughtLabel(skin.provider)
+    val detail = item.title?.takeIf { it !in genericReasoningTitles }
+    val expanded = open.takeIf { item.text.isNotEmpty() || item.metadata != null }
+    val body: @Composable ColumnScope.() -> Unit = { StepBody(item, label) }
+    when (skin.stepStyle) {
+        StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }.padding(vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(label, color = skin.inkMuted, style = MaterialTheme.typography.bodyMedium)
+                detail?.let {
+                    Text(it, Modifier.weight(1f, fill = false), color = skin.inkMuted.copy(alpha = .75f), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                }
+                StepStatus(item.status.takeIf { isRunningStatus(it) }, skin)
+                if (expanded != null) Chevron(expanded, skin.inkMuted)
+            }
+            if (expanded == true) InlineBody(skin, body)
+        }
+        // Claude: a warm card with a terracotta bar down its left edge.
+        StepStyle.Tree -> Surface(onClick = { open = !open }, enabled = expanded != null, modifier = Modifier.fillMaxWidth(),
+            shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
+            val bar = skin.accent
+            Column(Modifier.drawBehind { drawRect(bar, size = Size(2.dp.toPx(), size.height)) }
+                .padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    ProviderEmblem(skin.provider, size = 13.dp, dark = skin.dark)
+                    Text(label, color = skin.accentInk, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont)
+                    Text(detail.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium)
+                    StepStatus(item.status.takeIf { isRunningStatus(it) }, skin)
+                    if (expanded != null) Chevron(expanded, skin.inkMuted)
+                }
+                if (expanded == true) CompositionLocalProvider(LocalContentColor provides skin.inkMuted) { body() }
+            }
+        }
+        StepStyle.Card -> StepCard(skin, label, detail, item.status.takeIf { isRunningStatus(it) }, expanded, { open = !open }, body = body)
+    }
+}
+
+@Composable
+private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
+    val name = item.title ?: item.toolName ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
+    val argument = remember(item.command, item.metadata) { ToolCallRules.argument(item.command, item.metadata) }
+    val expanded = open.takeIf { item.hasStepBody }
+    val body: @Composable ColumnScope.() -> Unit = { StepBody(item, name) }
+    when (skin.stepStyle) {
+        StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }
+                .padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                // Codex's own word for a tool call, as "Ran" is for a command.
+                Text("Called", color = skin.inkMuted, style = MaterialTheme.typography.bodyMedium)
+                Text(name, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(argument.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                StepStatus(item.status, skin)
+                if (expanded != null) Chevron(expanded, skin.inkMuted)
+            }
+            if (expanded == true) InlineBody(skin, body)
+        }
+        StepStyle.Tree -> TreeStep(skin, name, argument, item.status, treeResult(item.status, item.text), expanded, { open = !open }, body)
+        StepStyle.Card -> StepCard(skin, name, argument, item.status, expanded, { open = !open }, body = body)
+    }
+}
+
+@Composable
+private fun CommandStep(item: ChatItem, skin: ProviderChatSkin) {
+    val command = item.command ?: item.title ?: stringResource(R.string.command)
+    // Codex shows what it ran in place; the others fold it into a step that opens to the same block.
+    if (skin.stepStyle == StepStyle.Inline) {
+        Terminal(command, item.cwd, item.text, skin)
+        return
+    }
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
+    val line = remember(command) { command.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: command }
+    val body: @Composable ColumnScope.() -> Unit = { Terminal(command, item.cwd, item.text, skin) }
+    if (skin.stepStyle == StepStyle.Tree) {
+        TreeStep(skin, "Bash", line, item.status, treeResult(item.status, item.text), open, { open = !open }, body)
+    } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, monoDetail = true, body = body)
+}
+
+@Composable
+private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
+    val diff = item.diff ?: item.text
+    val title = item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff)
+    when (skin.stepStyle) {
+        StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = "Edited") }
+        StepStyle.Tree -> {
+            val summary = remember(diff) { DiffRules.summarize(diff) }
+            val file = when (summary.files.size) {
+                0 -> title
+                1 -> ToolCallRules.shortPath(summary.files[0])
+                else -> stringResource(R.string.diff_files, summary.files.size)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                TreeStep(skin, "Update", file, item.status ?: "completed", "+${summary.added} −${summary.removed}", null, {}) {}
+                Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffText(diff, summary) } }
+            }
+        }
+        StepStyle.Card -> ChatCard(skin) { DiffView(diff, title) }
+    }
+}
+
+/** Harness metadata is for debugging, so it stays behind a "Raw" toggle. */
+@Composable
+private fun RawDetails(metadata: JsonElement) {
+    var shown by rememberSaveable { mutableStateOf(false) }
+    TextButton(onClick = { shown = !shown }, contentPadding = PaddingValues(horizontal = 8.dp),
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+        Text(stringResource(if (shown) R.string.raw_hide else R.string.raw_show), style = MaterialTheme.typography.labelMedium)
+    }
+    if (shown) FencedCode("json", remember(metadata) { PrettyJson.encodeToString(JsonElement.serializer(), metadata) })
+}
+
+@Composable
+private fun PlanRow(number: Int, step: PlanStep, skin: ProviderChatSkin) {
+    val done = step.status == "completed"
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Marker and number sit in fixed-width slots so every step text starts on the same column.
+        Box(Modifier.padding(top = 2.dp).size(18.dp), contentAlignment = Alignment.Center) {
+            when {
+                done -> Icon(Icons.Default.Check, stringResource(R.string.status_done), Modifier.size(16.dp), tint = skin.accentInk)
+                isRunningStatus(step.status) -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = skin.accentInk)
+                else -> Box(Modifier.size(9.dp).border(1.5.dp, skin.inkMuted, CircleShape))
+            }
+        }
+        Text("$number.", Modifier.width(26.dp), textAlign = TextAlign.End, style = MaterialTheme.typography.bodyMedium, color = skin.inkMuted)
+        Text(step.step, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            color = if (done) skin.inkMuted else LocalContentColor.current,
+            textDecoration = if (done) TextDecoration.LineThrough else null)
+    }
+}
+
+@Composable
+private fun ChatCard(skin: ProviderChatSkin, content: @Composable ColumnScope.() -> Unit) {
+    Surface(Modifier.fillMaxWidth(), shape = skin.cardShape, color = skin.card, contentColor = skin.ink,
+        border = BorderStroke(1.dp, skin.cardBorder)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
+    }
+}
+
+// Output longer than this folds to its first lines until tapped.
+private const val TERMINAL_PREVIEW_LINES = 10
+
+/**
+ * A command and its output in the active skin's code block. Codex labels the
+ * command "Ran", as its own transcript does. Without a skin it is the neutral
+ * dark terminal.
+ */
+@Composable
+internal fun Terminal(command: String, cwd: String?, output: String, skin: ProviderChatSkin? = LocalChatSkin.current) {
+    val muted = skin?.codeMuted ?: Color(0xFFA1A1AA)
+    val rule = skin?.let { active -> active.codeBorder.takeIf { it != active.code } ?: active.codeHeader } ?: Color(0xFF3F3F46)
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = skin?.code ?: Color(0xFF18181B),
+        contentColor = skin?.codeInk ?: Color(0xFFF4F4F5), border = BorderStroke(1.dp, skin?.codeBorder ?: Color(0xFF3F3F46))) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            cwd?.let { Text(it, color = muted, style = MaterialTheme.typography.labelSmall) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (skin?.stepStyle == StepStyle.Inline) Text("Ran", color = muted, fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                CodeBlock(command, Modifier.weight(1f))
+            }
+            if (output.isNotEmpty()) {
+                HorizontalDivider(color = rule)
+                val lines = remember(output) { output.trimEnd('\n').split('\n') }
+                var all by rememberSaveable { mutableStateOf(false) }
+                val hidden = lines.size - TERMINAL_PREVIEW_LINES
+                CodeBlock(if (all || hidden <= 0) output else lines.take(TERMINAL_PREVIEW_LINES).joinToString("\n"))
+                if (hidden > 0) TextButton(onClick = { all = !all }, modifier = Modifier.heightIn(min = 32.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp), colors = ButtonDefaults.textButtonColors(contentColor = muted)) {
+                    Text(if (all) "−$hidden" else "… +$hidden", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
+                    Icon(if (all) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+/** A unified diff with a "file  +N −M" header above it. [verb] leads the header, as in Codex's "Edited file". */
+@Composable
+internal fun DiffView(diff: String, title: String? = null, verb: String? = null) {
+    val summary = remember(diff) { DiffRules.summarize(diff) }
+    val name = when (summary.files.size) {
+        0 -> title ?: stringResource(R.string.diff)
+        1 -> summary.files[0].substringAfterLast('/')
+        else -> stringResource(R.string.diff_files, summary.files.size)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            verb?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge) }
+            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            DiffCount(summary)
+        }
+        DiffText(diff, summary)
+    }
+}
+
+@Composable
+internal fun DiffCount(summary: DiffSummary) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("+${summary.added}", color = Provider.Codex.accent(), fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        Text("−${summary.removed}", color = MaterialTheme.colorScheme.error, fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+internal fun DiffText(diff: String, summary: DiffSummary = remember(diff) { DiffRules.summarize(diff) }) {
+    val plus = Provider.Codex.accent()
+    val minus = MaterialTheme.colorScheme.error
+    val meta = MaterialTheme.colorScheme.secondary
+    val plusWash = Provider.Codex.brand.copy(alpha = .12f)
+    val minusWash = minus.copy(alpha = .12f)
+    val rendered = remember(diff, plus, minus, meta) {
+        buildAnnotatedString {
+            diff.split('\n').forEachIndexed { index, line ->
+                if (index > 0) append('\n')
+                when (summary.kinds.getOrNull(index)) {
+                    // File headers and hunk markers are structure, not changes.
+                    DiffLine.Header, DiffLine.Hunk -> withStyle(SpanStyle(color = meta, fontWeight = FontWeight.SemiBold)) { append(line) }
+                    DiffLine.Added -> withStyle(SpanStyle(color = plus)) { append(line) }
+                    DiffLine.Removed -> withStyle(SpanStyle(color = minus)) { append(line) }
+                    else -> append(line)
+                }
+            }
+        }
+    }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    SelectionContainer {
+        // fillMaxWidth before the scroll gives the text a minimum width, so the
+        // line tints reach the edge even when every line is short.
+        Text(rendered, Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).drawBehind {
+            val result = layout ?: return@drawBehind
+            for (line in 0 until minOf(result.lineCount, summary.kinds.size)) {
+                val wash = when (summary.kinds[line]) {
+                    DiffLine.Added -> plusWash
+                    DiffLine.Removed -> minusWash
+                    else -> continue
+                }
+                val top = result.getLineTop(line)
+                drawRect(wash, Offset(0f, top), Size(size.width, result.getLineBottom(line) - top))
+            }
+        }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = false,
+            onTextLayout = { layout = it })
+    }
+}

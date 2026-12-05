@@ -1,0 +1,456 @@
+use super::*;
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use std::task::Poll;
+use tokio::{
+    sync::Semaphore,
+    task::{AbortHandle, JoinSet},
+    time::MissedTickBehavior,
+};
+
+/// Idle tunnels drop quiet connections, so the server pings well inside their timeout.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A peer that sent nothing for this long, not even a pong, is gone.
+const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SUBSCRIPTIONS: usize = 64;
+const MAX_THREAD_ID: usize = 128;
+/// Commands one connection may have waiting for their acknowledgement.
+const MAX_COMMANDS: usize = 32;
+/// Tells the client its grant is gone and it has to pair again.
+const CLOSE_AUTH_REVOKED: u16 = 4401;
+const THREAD_GONE: &str = "Thread not found or no longer shared";
+
+/// The paired device behind a remote socket. Desktop sockets pass `None`.
+pub struct WsDevice {
+    pub id: String,
+    pub revocations: broadcast::Receiver<String>,
+    /// Read again for every command, so a scope edit applies without a reconnect.
+    /// `None` means the grant no longer exists.
+    pub scope: Box<dyn Fn() -> Option<RemoteScope> + Send + Sync>,
+}
+
+fn thread_gone(id: String) -> WsServerMsg {
+    WsServerMsg::Error {
+        thread_id: Some(id),
+        code: "thread_not_found".into(),
+        message: THREAD_GONE.into(),
+    }
+}
+
+pub async fn handle_harness_ws(
+    socket: WebSocket,
+    manager: HarnessManager,
+    cook_order: Vec<CookOrderProjection>,
+    device: Option<WsDevice>,
+) {
+    let (device_id, mut revocations, scope) = match device {
+        Some(device) => (Some(device.id), Some(device.revocations), Some(device.scope)),
+        None => (None, None, None),
+    };
+    // Reads never need a scope. Each command acts with the scopes the device holds then.
+    let view = if scope.is_some() {
+        manager.remote_only()
+    } else {
+        manager.clone()
+    };
+    let acting = || match &scope {
+        Some(scope) => {
+            let held = scope().unwrap_or(RemoteScope {
+                write: false,
+                approvals: false,
+            });
+            manager.with_remote_scope(held.write, held.approvals)
+        }
+        None => manager.clone(),
+    };
+    let (mut sink, mut source) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<WsServerMsg>(256);
+    let heard = Mutex::new(Instant::now());
+    // Resolves to whether this device's grant was withdrawn.
+    let revoked = async {
+        let (Some(revocations), Some(device)) = (revocations.as_mut(), &device_id) else {
+            return std::future::pending::<bool>().await;
+        };
+        loop {
+            match revocations.recv().await {
+                Ok(id) if id == *device => return true,
+                Ok(_) => continue,
+                // A lost notice may have been this device's.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if scope.as_ref().is_some_and(|scope| scope().is_none()) {
+                        return true;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    };
+    let read = async {
+        let mut tasks = JoinSet::new();
+        let hello = |capabilities| WsServerMsg::Hello {
+            v: PROTOCOL_VERSION,
+            epoch: view.inner.epoch.clone(),
+            capabilities,
+            cook_order: cook_order.clone(),
+            threads: view.list_threads(),
+        };
+        // Keep the handshake progressing even while a command waits for the same CLI.
+        let (complete, mut probe) = oneshot::channel();
+        let probe_manager = view.clone();
+        tasks.spawn(async move {
+            let _ = complete.send(probe_manager.probe_capabilities().await);
+        });
+        let fast = timeout(Duration::from_millis(750), &mut probe).await;
+        let mut probing = fast.is_err();
+        let capabilities = fast
+            .ok()
+            .and_then(|result| result.ok())
+            .or_else(|| view.cached_capabilities(false))
+            .unwrap_or_default();
+        if tx.send(hello(capabilities)).await.is_err() {
+            return;
+        }
+        let mut subscriptions = HashMap::<String, AbortHandle>::new();
+        let slots = Arc::new(Semaphore::new(MAX_COMMANDS));
+        'socket: loop {
+            let frame = tokio::select! {
+                caps = &mut probe, if probing => {
+                    probing = false;
+                    if let Ok(caps) = caps && tx.send(hello(caps)).await.is_err() { break; }
+                    continue;
+                }
+                frame = source.next() => match frame { Some(Ok(frame)) => frame, _ => break },
+            };
+            while tasks.try_join_next().is_some() {}
+            // Any frame proves the peer is there, including the pong to our ping.
+            *lock(&heard) = Instant::now();
+            let data = match frame {
+                Message::Text(data) => data,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let mut replies = Vec::new();
+            match serde_json::from_str::<WsClientMsg>(&data) {
+                Ok(WsClientMsg::Ping { ts }) => replies.push(WsServerMsg::Pong { ts }),
+                Ok(WsClientMsg::Unsubscribe { thread_ids }) => {
+                    for id in thread_ids {
+                        if let Some(task) = subscriptions.remove(&id) {
+                            task.abort();
+                        }
+                    }
+                }
+                Ok(WsClientMsg::Subscribe { targets }) => {
+                    for target in targets {
+                        let id = target.thread_id.clone();
+                        if let Some(task) = subscriptions.remove(&id) {
+                            task.abort();
+                        }
+                        subscriptions.retain(|_, task| !task.is_finished());
+                        if id.len() > MAX_THREAD_ID {
+                            replies.push(thread_gone(id));
+                        } else if subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                            replies.push(WsServerMsg::Error {
+                                thread_id: None,
+                                code: "subscription_limit".into(),
+                                message: "Too many thread subscriptions on this connection".into(),
+                            });
+                        } else {
+                            let task = tasks.spawn(stream(view.clone(), tx.clone(), target));
+                            subscriptions.insert(id, task);
+                        }
+                    }
+                }
+                Ok(cmd) => match slots.clone().try_acquire_owned() {
+                    Ok(slot) => {
+                        // Run the command up to its first wait right here. That is where
+                        // it takes its place in the thread's queue, so commands keep the
+                        // order they arrived in. Waiting for the result must not hold up
+                        // pings, subscriptions, interrupts or approvals behind it.
+                        let mut pending = Box::pin(command(acting(), cmd));
+                        let first =
+                            std::future::poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx)));
+                        match first.await {
+                            Poll::Ready(ack) => replies.push(ack),
+                            Poll::Pending => {
+                                let tx = tx.clone();
+                                tasks.spawn(async move {
+                                    let _slot = slot;
+                                    let ack = pending.await;
+                                    let _ = tx.send(ack).await;
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => replies.push(match target(&cmd) {
+                        Some((command_id, thread_id)) => WsServerMsg::CommandAck {
+                            command_id,
+                            ok: false,
+                            error: Some("command_queue_full".into()),
+                            thread_id,
+                            turn_id: None,
+                        },
+                        None => invalid_command(),
+                    }),
+                },
+                Err(_) => replies.push(WsServerMsg::Error {
+                    thread_id: None,
+                    code: "invalid_message".into(),
+                    message: "Invalid client message".into(),
+                }),
+            }
+            for msg in replies {
+                if tx.send(msg).await.is_err() {
+                    break 'socket;
+                }
+            }
+        }
+    };
+    let write = async {
+        let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let frame = tokio::select! {
+                msg = rx.recv() => {
+                    let Some(mut msg) = msg else { break };
+                    // Recheck queued frames at the socket boundary after a desktop unshare.
+                    if view.is_remote() {
+                        let id = match &mut msg {
+                            WsServerMsg::Hello { threads, .. } => {
+                                *threads = view.list_threads();
+                                None
+                            }
+                            WsServerMsg::Snapshot { snapshot } => Some(&snapshot.thread.thread_id),
+                            WsServerMsg::HistoryExpired { thread_id, .. } => Some(&*thread_id),
+                            WsServerMsg::Event { event } => Some(&event.thread_id),
+                            _ => None,
+                        };
+                        if id.is_some_and(|id| view.ensure_visible(id).is_err()) {
+                            continue;
+                        }
+                    }
+                    let Ok(data) = serde_json::to_string(&msg) else {
+                        break;
+                    };
+                    Message::Text(data.into())
+                }
+                _ = ping.tick() => {
+                    if lock(&heard).elapsed() >= PONG_TIMEOUT {
+                        break;
+                    }
+                    Message::Ping(Default::default())
+                }
+            };
+            if !matches!(
+                timeout(RPC_TIMEOUT, sink.send(frame)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    };
+    let revoked = tokio::select! {
+        biased;
+        revoked = revoked => revoked,
+        _ = write => false,
+        _ = read => false,
+    };
+    let _ = timeout(Duration::from_millis(200), async {
+        if revoked {
+            let frame = CloseFrame {
+                code: CLOSE_AUTH_REVOKED,
+                reason: "auth_revoked".into(),
+            };
+            let _ = sink.send(Message::Close(Some(frame))).await;
+        }
+        let _ = sink.close().await;
+    })
+    .await;
+}
+async fn stream(m: HarnessManager, tx: mpsc::Sender<WsServerMsg>, target: SubscribeTarget) {
+    let id = target.thread_id;
+    let Some(mut live) = m.subscribe_thread(&id) else {
+        let _ = tx.send(thread_gone(id)).await;
+        return;
+    };
+    let mut cursor = target.after_seq;
+    let mut epoch = target.epoch;
+    'subscription: loop {
+        match m.replay_since(&id, epoch.as_deref(), cursor) {
+            ReplayResult::NotFound => break,
+            ReplayResult::Events(events) if epoch.is_some() || cursor > 0 => {
+                for event in events {
+                    cursor = event.seq;
+                    if tx.send(WsServerMsg::Event { event }).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            other => {
+                if let ReplayResult::HistoryExpired {
+                    epoch,
+                    earliest_seq,
+                } = other
+                    && tx
+                        .send(WsServerMsg::HistoryExpired {
+                            thread_id: id.clone(),
+                            epoch,
+                            earliest_seq,
+                        })
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let Some(snapshot) = m.get_snapshot(&id) else {
+                    break;
+                };
+                cursor = snapshot.seq;
+                if tx.send(WsServerMsg::Snapshot { snapshot }).await.is_err() {
+                    return;
+                }
+            }
+        }
+        epoch = Some(m.inner.epoch.clone());
+        loop {
+            match live.recv().await {
+                Ok(ref event)
+                    if m.is_remote()
+                        && (m.ensure_visible(&id).is_err()
+                            || matches!(&event.payload, Payload::ThreadUpdated { thread } if !thread.remote_shared)) =>
+                {
+                    break 'subscription;
+                }
+                Ok(event) if event.seq <= cursor => continue,
+                Ok(event) if event.seq == cursor + 1 => {
+                    cursor = event.seq;
+                    if tx.send(WsServerMsg::Event { event }).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Closed) => break 'subscription,
+            }
+        }
+    }
+    // The thread was unshared or closed under the subscription. Without this the client
+    // keeps a dead subscription and shows a thread that will never update again.
+    let _ = tx.send(thread_gone(id)).await;
+}
+fn invalid_command() -> WsServerMsg {
+    WsServerMsg::Error {
+        thread_id: None,
+        code: "invalid_command".into(),
+        message: "Expected a mutation".into(),
+    }
+}
+/// The command ID and thread a mutation names.
+fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
+    match cmd {
+        WsClientMsg::CreateThread { command_id, .. }
+        | WsClientMsg::ResolveApproval { command_id, .. } => Some((command_id.clone(), None)),
+        WsClientMsg::SendTurn {
+            command_id,
+            thread_id,
+            ..
+        }
+        | WsClientMsg::SteerTurn {
+            command_id,
+            thread_id,
+            ..
+        }
+        | WsClientMsg::InterruptTurn {
+            command_id,
+            thread_id,
+            ..
+        }
+        | WsClientMsg::UpdateSettings {
+            command_id,
+            thread_id,
+            ..
+        } => Some((command_id.clone(), Some(thread_id.clone()))),
+        _ => None,
+    }
+}
+/// The manager refuses what the device's scopes do not cover.
+async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
+    let Some((command_id, tid)) = target(&cmd) else {
+        return invalid_command();
+    };
+    let result = match cmd {
+        WsClientMsg::CreateThread {
+            provider,
+            cwd,
+            resume_id,
+            settings,
+            initial_prompt,
+            ..
+        } => m
+            .create_thread(
+                provider,
+                cwd,
+                resume_id,
+                settings,
+                initial_prompt,
+                &command_id,
+            )
+            .await
+            .map(|t| (Some(t.thread_id), t.active_turn_id)),
+        WsClientMsg::SendTurn {
+            thread_id,
+            prompt,
+            settings,
+            ..
+        } => m
+            .send_turn(&thread_id, &prompt, settings, &command_id)
+            .await
+            .map(|t| (Some(t.thread_id), Some(t.turn_id))),
+        WsClientMsg::SteerTurn {
+            thread_id,
+            expected_turn_id,
+            prompt,
+            ..
+        } => m
+            .steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id)
+            .await
+            .map(|()| (tid.clone(), Some(expected_turn_id))),
+        WsClientMsg::InterruptTurn {
+            thread_id, turn_id, ..
+        } => m
+            .interrupt_turn(&thread_id, turn_id.as_deref(), &command_id)
+            .await
+            .map(|()| (tid.clone(), turn_id)),
+        WsClientMsg::UpdateSettings {
+            thread_id,
+            settings,
+            ..
+        } => m
+            .settings_command(&thread_id, settings, &command_id)
+            .await
+            .map(|t| (tid.clone(), t.active_turn_id)),
+        WsClientMsg::ResolveApproval {
+            approval_id,
+            resolution,
+            ..
+        } => m
+            .approval_command(&approval_id, resolution, &command_id)
+            .await
+            .map(|()| (None, None)),
+        _ => Err("invalid_command".into()),
+    };
+    match result {
+        Ok((thread_id, turn_id)) => WsServerMsg::CommandAck {
+            command_id,
+            ok: true,
+            error: None,
+            thread_id,
+            turn_id,
+        },
+        Err(error) => WsServerMsg::CommandAck {
+            command_id,
+            ok: false,
+            error: Some(error),
+            thread_id: tid,
+            turn_id: None,
+        },
+    }
+}

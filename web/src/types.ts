@@ -492,3 +492,300 @@ export interface UpdateStatus {
   last_error: string | null;
   checked_at: string | null;
 }
+
+
+// Wire format of crates/chat-protocol (serde omits absent optional fields).
+
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+export type HarnessSurface = 'codex_app_server' | 'claude_stream_json' | 'agy_stream_json' | 'agy_acp' | 'native_focus_only';
+
+export interface CodexSettings {
+  model?: string;
+  effort?: string;
+  service_tier?: string;
+  approval_policy?: string;
+  sandbox_mode?: string;
+}
+
+export interface ClaudeSettings {
+  model?: string;
+  effort?: string;
+  permission_mode?: string;
+  allowed_tools?: string[];
+}
+
+export interface AntigravitySettings {
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
+export type ProviderSettings =
+  | ({ provider: 'codex' } & CodexSettings)
+  | ({ provider: 'claude' } & ClaudeSettings)
+  | ({ provider: 'antigravity' } & AntigravitySettings);
+
+export interface ServiceTierOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ModelOption {
+  id: string;
+  display_name: string;
+  description?: string;
+  default_effort?: string;
+  supported_efforts: string[];
+  service_tiers: ServiceTierOption[];
+  is_default: boolean;
+}
+
+export interface ProviderCapabilities {
+  provider: ProviderKind;
+  available: boolean;
+  surface: HarnessSurface;
+  cli_version?: string;
+  unavailable_reason?: string;
+  install_hint?: string;
+  supports_streaming: boolean;
+  supports_steer: boolean;
+  supports_interrupt: boolean;
+  supports_approvals: boolean;
+  supports_live_settings: boolean;
+  models: ModelOption[];
+  permission_modes: string[];
+  approval_policies: string[];
+  sandbox_modes: string[];
+  slash_commands: string[];
+  observed_at: string;
+}
+
+export type ThreadRunStatus = 'idle' | 'running' | 'stopping' | 'needs_approval' | 'error';
+
+export interface HarnessThreadSummary {
+  thread_id: string;
+  /** The provider's own conversation ID, where it differs from the daemon's `thread_id`. */
+  native_resume_id?: string;
+  provider: ProviderKind;
+  title: string;
+  cwd?: string;
+  status: ThreadRunStatus;
+  active_turn_id?: string;
+  settings: ProviderSettings;
+  pending_approval_count: number;
+  epoch: string;
+  last_seq: number;
+  updated_at: string;
+  model?: string;
+  last_error?: string;
+  remote_shared: boolean;
+}
+
+export type ChatRole = 'user' | 'assistant' | 'system' | 'tool';
+
+export type ChatItemKind = 'message' | 'reasoning' | 'command' | 'file_change' | 'tool_call' | 'plan' | 'subagent' | 'diff' | 'artifact' | 'error';
+
+export interface PlanStep {
+  step: string;
+  status: string;
+}
+
+export interface ChatItem {
+  id: string;
+  turn_id?: string;
+  role: ChatRole;
+  kind: ChatItemKind;
+  text: string;
+  title?: string;
+  status?: string;
+  tool_name?: string;
+  command?: string;
+  cwd?: string;
+  diff?: string;
+  parent_tool_use_id?: string;
+  plan_steps?: PlanStep[];
+  metadata?: JsonValue;
+  timestamp: string;
+}
+
+export interface TurnTokenUsage {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  model_context_window?: number;
+  total_cost_usd?: number;
+}
+
+export interface LiveRateLimit {
+  status: string;
+  window_label?: string;
+  utilization?: number;
+  resets_at?: string;
+}
+
+export type ApprovalKind = 'command_execution' | 'file_change' | 'permissions' | 'tool_use' | 'user_input' | 'mcp_elicitation';
+
+export interface ApprovalOption {
+  id: string;
+  label: string;
+  style: string;
+}
+
+export interface UserInputOption {
+  label: string;
+  description?: string;
+}
+
+export interface UserInputQuestion {
+  id: string;
+  header: string;
+  question: string;
+  is_secret: boolean;
+  multi_select?: boolean;
+  options: UserInputOption[];
+}
+
+export type ApprovalQuestion = UserInputQuestion;
+
+export interface ApprovalRequest {
+  approval_id: string;
+  thread_id: string;
+  turn_id?: string;
+  item_id?: string;
+  provider: ProviderKind;
+  kind: ApprovalKind;
+  title: string;
+  description?: string;
+  command?: string;
+  cwd?: string;
+  diff?: string;
+  tool_name?: string;
+  tool_input?: JsonValue;
+  questions?: UserInputQuestion[];
+  options: ApprovalOption[];
+  revision: number;
+  created_at: string;
+}
+
+export interface ApprovalResolution {
+  decision: string;
+  answers?: Record<string, string[]>;
+  updated_input?: JsonValue;
+  revision?: number;
+}
+
+export type HarnessEventPayload =
+  | { kind: 'thread_updated'; thread: HarnessThreadSummary; }
+  | { kind: 'turn_started'; turn_id: string; model?: string; }
+  | { kind: 'turn_completed'; turn_id: string; status: string; error?: string; }
+  | { kind: 'item_upserted'; item: ChatItem; }
+  | { kind: 'text_delta'; item_id: string; delta: string; }
+  | { kind: 'reasoning_delta'; item_id: string; delta: string; }
+  | { kind: 'command_output_delta'; item_id: string; delta: string; }
+  | { kind: 'plan_updated'; explanation?: string; steps: PlanStep[]; }
+  | { kind: 'diff_updated'; diff: string; }
+  | { kind: 'token_usage_updated'; usage: TurnTokenUsage; }
+  | { kind: 'rate_limit_updated'; rate_limit: LiveRateLimit; }
+  | { kind: 'approval_opened'; approval: ApprovalRequest; }
+  | { kind: 'approval_resolved'; approval_id: string; decision: string; }
+  | { kind: 'error'; code: string; message: string; };
+
+export interface HarnessEvent {
+  v: number;
+  epoch: string;
+  seq: number;
+  thread_id: string;
+  provider: ProviderKind;
+  turn_id?: string;
+  item_id?: string;
+  timestamp: string;
+  payload: HarnessEventPayload;
+}
+
+export interface ThreadSnapshot {
+  thread: HarnessThreadSummary;
+  items: ChatItem[];
+  pending_approvals: ApprovalRequest[];
+  latest_diff?: string;
+  latest_plan: PlanStep[];
+  token_usage?: TurnTokenUsage;
+  rate_limit?: LiveRateLimit;
+  epoch: string;
+  seq: number;
+}
+
+export interface CookOrderProjection {
+  rank: number;
+  account_id: string;
+  provider: ProviderKind;
+  label: string;
+  tier_label: string;
+  urgency: string;
+  session_remaining?: number;
+  weekly_remaining?: number;
+  headline: string;
+  is_active_local: boolean;
+}
+
+export interface RemoteDeviceInfo {
+  device_id: string;
+  name: string;
+  created_at: string;
+  last_seen_at?: string;
+  allow_write: boolean;
+  allow_approvals: boolean;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  port: number;
+  bind_address: string;
+  listening: boolean;
+  tailscale_ip?: string;
+  tailscale_dns?: string;
+  suggested_endpoint?: string;
+  tunnel_mode?: 'none' | 'cloudflare' | 'tailscale_serve';
+  tunnel_url?: string;
+  cloudflared_installed?: boolean;
+  devices: RemoteDeviceInfo[];
+  last_error?: string;
+}
+
+export interface RemotePairingInvite {
+  invite_id: string;
+  endpoint: string;
+  code: string;
+  pair_uri: string;
+  expires_at: string;
+}
+
+export interface SubscribeTarget {
+  thread_id: string;
+  epoch?: string;
+  after_seq: number;
+}
+
+export type WsClientMsg =
+  | { op: 'subscribe'; targets: SubscribeTarget[]; }
+  | { op: 'unsubscribe'; thread_ids: string[]; }
+  | { op: 'create_thread'; command_id: string; provider: ProviderKind; cwd?: string; resume_id?: string; settings?: ProviderSettings; initial_prompt?: string; }
+  | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; }
+  | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string; }
+  | { op: 'interrupt_turn'; command_id: string; thread_id: string; turn_id?: string; }
+  | { op: 'resolve_approval'; command_id: string; approval_id: string; resolution: ApprovalResolution; }
+  | { op: 'update_settings'; command_id: string; thread_id: string; settings: ProviderSettings; }
+  | { op: 'ping'; ts: number; };
+
+export type WsServerMsg =
+  | { op: 'hello'; v: number; epoch: string; capabilities: ProviderCapabilities[]; cook_order: CookOrderProjection[]; threads: HarnessThreadSummary[]; }
+  | { op: 'snapshot'; snapshot: ThreadSnapshot; }
+  | { op: 'event'; event: HarnessEvent; }
+  | { op: 'history_expired'; thread_id: string; epoch: string; earliest_seq: number; }
+  | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string; }
+  | { op: 'cook_order_updated'; cook_order: CookOrderProjection[]; }
+  | { op: 'pong'; ts: number; }
+  | { op: 'error'; code: string; message: string; thread_id?: string; };
