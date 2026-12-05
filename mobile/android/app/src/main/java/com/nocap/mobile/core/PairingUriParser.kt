@@ -6,39 +6,51 @@ import java.net.URLDecoder
 
 class PairingInvite(val endpoint: String, val code: String)
 
+/** Why a link or endpoint was rejected, so the UI can explain it in the user's language. */
+enum class PairingProblem {
+    MalformedLink, NotPairingLink, MissingParameters, DuplicateParameter, UnsupportedVersion,
+    MissingCode, InvalidEndpoint, EndpointShape, InsecureEndpoint, EndpointScheme,
+}
+
+class PairingFormatException(val problem: PairingProblem, message: String) : IllegalArgumentException(message)
+
+private inline fun demand(condition: Boolean, problem: PairingProblem, message: () -> String) {
+    if (!condition) throw PairingFormatException(problem, message())
+}
+
 object PairingUriParser {
     fun parse(value: String): PairingInvite {
-        val uri = parseUri(value, "Malformed pairing link")
-        require(uri.scheme.equals("nocap", true) && uri.rawAuthority.equals("pair", true) &&
-            uri.rawPath.orEmpty() in setOf("", "/") && uri.rawFragment == null
+        val uri = parseUri(value, PairingProblem.MalformedLink, "Malformed pairing link")
+        demand(uri.scheme.equals("nocap", true) && uri.rawAuthority.equals("pair", true) &&
+            uri.rawPath.orEmpty() in setOf("", "/") && uri.rawFragment == null, PairingProblem.NotPairingLink
         ) { "Expected a nocap://pair link" }
         val fields = mutableMapOf<String, String>()
         for (pair in uri.rawQuery.orEmpty().split('&')) {
             val parts = pair.split('=', limit = 2)
-            require(parts.size == 2) { "Pairing link is missing parameters" }
+            demand(parts.size == 2, PairingProblem.MissingParameters) { "Pairing link is missing parameters" }
             val key = decode(parts[0])
-            require(fields.put(key, decode(parts[1])) == null) { "Duplicate pairing parameter" }
+            demand(fields.put(key, decode(parts[1])) == null, PairingProblem.DuplicateParameter) { "Duplicate pairing parameter" }
         }
-        require(fields["v"] == "1") { "Unsupported pairing link version" }
+        demand(fields["v"] == "1", PairingProblem.UnsupportedVersion) { "Unsupported pairing link version" }
         val endpoint = validateEndpoint(fields["endpoint"].orEmpty())
         val code = fields["code"].orEmpty()
-        require(code.isNotBlank()) { "Pairing link is missing its code" }
+        demand(code.isNotBlank(), PairingProblem.MissingCode) { "Pairing link is missing its code" }
         return PairingInvite(endpoint, code)
     }
 
     fun validateEndpoint(value: String): String {
         val clean = value.trim()
-        val uri = parseUri(clean, "Invalid Mac endpoint")
+        val uri = parseUri(clean, PairingProblem.InvalidEndpoint, "Invalid Mac endpoint")
         val host = uri.host?.lowercase()
-        require(!host.isNullOrBlank() && uri.rawUserInfo == null && uri.rawQuery == null &&
-            uri.rawFragment == null && uri.port <= 65535
+        demand(!host.isNullOrBlank() && uri.rawUserInfo == null && uri.rawQuery == null &&
+            uri.rawFragment == null && uri.port <= 65535, PairingProblem.EndpointShape
         ) { "Enter an endpoint with a host and no account information, query or fragment" }
         when (uri.scheme?.lowercase()) {
             "https" -> Unit
-            "http" -> require(isPrivateTransportHost(host)) {
+            "http" -> demand(isPrivateTransportHost(host!!), PairingProblem.InsecureEndpoint) {
                 "HTTP requires a Tailscale IP, loopback or the Android emulator host"
             }
-            else -> throw IllegalArgumentException("The endpoint must start with https:// or http://")
+            else -> throw PairingFormatException(PairingProblem.EndpointScheme, "The endpoint must start with https:// or http://")
         }
         return clean.trimEnd('/')
     }
@@ -57,10 +69,14 @@ object PairingUriParser {
         return octets.size == 4 && (octets[0] == 127 || (octets[0] == 100 && octets[1] in 64..127))
     }
 
-    private fun decode(value: String) = URLDecoder.decode(value, Charsets.UTF_8.name())
+    private fun decode(value: String) = try {
+        URLDecoder.decode(value, Charsets.UTF_8.name())
+    } catch (_: IllegalArgumentException) {
+        throw PairingFormatException(PairingProblem.MalformedLink, "Malformed pairing link")
+    }
 
-    private fun parseUri(value: String, error: String): URI =
+    private fun parseUri(value: String, problem: PairingProblem, error: String): URI =
         try { URI(value.trim()) } catch (_: java.net.URISyntaxException) {
-            throw IllegalArgumentException(error)
+            throw PairingFormatException(problem, error)
         }
 }
