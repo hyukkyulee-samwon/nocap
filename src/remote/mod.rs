@@ -292,6 +292,45 @@ async fn cloudflare(binary: &Path, origin: &str) -> Result<(Child, String), Stri
     }
 }
 
+const CLOUDFLARE_READY_MAX_WAIT: Duration = Duration::from_secs(12);
+const CLOUDFLARE_READY_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const CLOUDFLARE_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Returns true once the local origin behind a quick tunnel answers (e.g. `401` on
+/// `/api/remote/bootstrap`), confirming both DNS propagation and Cloudflare edge routing.
+fn is_tunnel_origin_ready(status: reqwest::StatusCode) -> bool {
+    status.as_u16() < 500
+}
+
+async fn wait_for_tunnel_ready(
+    base_url: &str,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CLOUDFLARE_READY_PROBE_TIMEOUT)
+        .build()
+    else {
+        return false;
+    };
+    let probe_url = format!("{}/api/remote/bootstrap", base_url.trim_end_matches('/'));
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if let Ok(resp) = client.get(&probe_url).send().await
+            && is_tunnel_origin_ready(resp.status())
+        {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll_interval.min(deadline - now)).await;
+    }
+}
+
 /// The local `tailscaled` answers these in milliseconds. A hung CLI must not hold the
 /// gateway lock or process shutdown for longer than this.
 const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -676,6 +715,9 @@ impl RemoteGateway {
         let router = build_remote_router(self.auth.clone(), bridge)
             .layer(Extension(stopped.clone()))
             .layer(Extension(proxied));
+        let cloudflare_probe_url = (mode == TunnelMode::Cloudflare)
+            .then(|| tunnel_url.clone())
+            .flatten();
         {
             let mut status = self.status.lock().unwrap();
             status.enabled = true;
@@ -714,6 +756,12 @@ impl RemoteGateway {
             self.status.clone(),
             self.auth.clone(),
         ));
+        if let Some(url) = cloudflare_probe_url {
+            // Best-effort wait until DNS and Cloudflare edge routing reach our live listener,
+            // so scanning the QR immediately does not hit an unpropagated subdomain.
+            wait_for_tunnel_ready(&url, CLOUDFLARE_READY_MAX_WAIT, CLOUDFLARE_READY_POLL_INTERVAL)
+                .await;
+        }
         Ok(self.status())
     }
 
@@ -985,6 +1033,56 @@ mod tunnel_tests {
                 run_bounded(&cli.0, &[], TAILSCALE_TIMEOUT).as_deref(),
                 Some(b"{}\n".as_slice())
             );
+        }
+
+        #[tokio::test]
+        async fn wait_for_tunnel_ready_polls_until_origin_answers_non_5xx() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for status in ["530 Origin DNS Error", "502 Bad Gateway", "401 Unauthorized"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            let ready = wait_for_tunnel_ready(
+                &format!("http://{addr}"),
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert!(ready);
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn wait_for_tunnel_ready_times_out_when_origin_stays_530() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 530 Origin DNS Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+            let ready = wait_for_tunnel_ready(
+                &format!("http://{addr}"),
+                Duration::from_millis(120),
+                Duration::from_millis(25),
+            )
+            .await;
+            assert!(!ready);
+            server.abort();
         }
     }
 }

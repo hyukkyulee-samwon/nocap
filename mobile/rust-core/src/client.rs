@@ -705,29 +705,76 @@ struct PairResponse {
     allow_approvals: bool,
 }
 
+const PAIR_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+const PAIR_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(1_000),
+    Duration::from_millis(1_500),
+    Duration::from_millis(2_000),
+    Duration::from_millis(2_000),
+    Duration::from_millis(2_500),
+];
+
+fn pair_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PAIR_ATTEMPT_TIMEOUT)
+        .build()
+}
+
+fn is_retryable_pair_status(status: reqwest::StatusCode) -> bool {
+    let code = status.as_u16();
+    matches!(code, 502..=504 | 520..=530)
+}
+
+async fn pair_with_retries(
+    endpoint: &str,
+    invite_code: &str,
+    device_name: &str,
+    retry_delays: &[Duration],
+) -> Result<PairResponse, String> {
+    let urls = validate_endpoint_url(endpoint)?;
+    let client = pair_http_client().map_err(|_| "Could not initialize secure HTTP")?;
+    let pair_url = format!("{}/api/remote/pair", urls.http_base);
+    let body = json!({ "code": invite_code, "device_name": device_name });
+    let total_attempts = retry_delays.len() + 1;
+    for attempt in 0..total_attempts {
+        match client.post(&pair_url).json(&body).send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return response
+                        .json()
+                        .await
+                        .map_err(|_| "Invalid pairing response".into());
+                }
+                if is_retryable_pair_status(status) && attempt < retry_delays.len() {
+                    sleep(retry_delays[attempt]).await;
+                    continue;
+                }
+                return Err(format!("Pairing rejected (HTTP {})", status.as_u16()));
+            }
+            Err(_) => {
+                // Newly published Cloudflare quick-tunnel subdomains can take a few
+                // seconds to propagate to mobile / VPN DNS resolvers.
+                if attempt < retry_delays.len() {
+                    sleep(retry_delays[attempt]).await;
+                    continue;
+                }
+                return Err("Could not reach pairing endpoint".into());
+            }
+        }
+    }
+    Err("Could not reach pairing endpoint".into())
+}
+
 async fn pair(
     endpoint: &str,
     invite_code: &str,
     device_name: &str,
 ) -> Result<PairResponse, String> {
-    let urls = validate_endpoint_url(endpoint)?;
-    let client = http_client().map_err(|_| "Could not initialize secure HTTP")?;
-    let response = client
-        .post(format!("{}/api/remote/pair", urls.http_base))
-        .json(&json!({ "code": invite_code, "device_name": device_name }))
-        .send()
-        .await
-        .map_err(|_| "Could not reach pairing endpoint")?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Pairing rejected (HTTP {})",
-            response.status().as_u16()
-        ));
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| "Invalid pairing response".into())
+    pair_with_retries(endpoint, invite_code, device_name, &PAIR_RETRY_DELAYS).await
 }
 
 pub fn pair_device(endpoint: &str, invite_code: &str, device_name: &str) -> String {
@@ -1350,5 +1397,96 @@ mod tests {
             serde_json::from_str(&pair_device("http://example.com", "unused", "Phone")).unwrap();
         assert_eq!(reply["ok"], false);
         assert!(reply["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn pair_retries_transient_530_then_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 530 Origin DNS Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                {
+                    let body = r#"{"device_id":"dev-1","bearer_token":"tok-1","allow_write":true,"allow_approvals":false}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                },
+            ];
+            for resp in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let delays = [
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        ];
+        let paired = pair_with_retries(&format!("http://{addr}"), "abc123", "Phone", &delays)
+            .await
+            .unwrap();
+        assert_eq!(paired.device_id, "dev-1");
+        assert_eq!(paired.bearer_token, "tok-1");
+        assert!(paired.allow_write);
+        assert!(!paired.allow_approvals);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pair_does_not_retry_unauthorized_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_server = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let delays = [Duration::from_millis(10), Duration::from_millis(10)];
+        let err = pair_with_retries(&format!("http://{addr}"), "bad-code", "Phone", &delays)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "Pairing rejected (HTTP 401)");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pair_retries_transport_error_then_exhausts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_server = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let delays = [Duration::from_millis(10), Duration::from_millis(10)];
+        let err = pair_with_retries(&format!("http://{addr}"), "abc123", "Phone", &delays)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "Could not reach pairing endpoint");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 }

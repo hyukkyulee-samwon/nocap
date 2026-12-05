@@ -123,7 +123,7 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
                 Text(stringResource(if (session.busy) R.string.pairing_connecting else R.string.scan_qr),
                     style = MaterialTheme.typography.titleMedium)
             }
-            (error ?: session.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            (error ?: session.error)?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
 
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
