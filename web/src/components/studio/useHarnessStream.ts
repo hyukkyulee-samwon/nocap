@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api, HttpError } from '../../api';
 import type {
   ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary,
-  ProviderCapabilities, ThreadRunStatus, ThreadSnapshot, WsClientMsg, WsServerMsg,
+  ProviderCapabilities, ThreadSnapshot, WsClientMsg, WsServerMsg,
 } from '../../types';
 
 function upsert(items: ChatItem[], item: ChatItem) {
@@ -31,15 +31,20 @@ export function applyHarnessEvent(previous: StudioSnapshot, event: HarnessEvent)
       Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined });
       if (p.model) thread.model = p.model;
       break;
-    case 'turn_completed':
+    case 'turn_completed': {
+      const terminal = p.status === 'failed' || p.status === 'interrupted' ? p.status : 'completed';
+      next.items = next.items.map(item => item.turn_id === p.turn_id && /^(in_?progress|running|active)$/i.test(item.status ?? '')
+        ? { ...item, status: terminal } : item);
       next.pending_approvals = next.pending_approvals.filter(a => a.turn_id !== p.turn_id);
       thread.pending_approval_count = next.pending_approvals.length;
       if (!thread.active_turn_id || thread.active_turn_id === p.turn_id) {
         delete thread.active_turn_id;
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
+        if (terminal === 'completed') thread.last_completed_seq = event.seq;
         thread.last_error = p.error;
       }
       break;
+    }
     case 'item_upserted':
       next.items = upsert(next.items, p.item);
       break;
@@ -135,7 +140,7 @@ interface ThreadSinks {
   snapshot(value: StudioSnapshot | null): void;
   synchronized(value: boolean): void;
   error(value: string): void;
-  remember(thread: HarnessThreadSummary): void;
+  remember(thread: HarnessThreadSummary, reset?: boolean): void;
   missing(threadId: string): void;
 }
 
@@ -152,6 +157,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   let generation = 0;
   let gapTimer: number | undefined;
   let lagTimer: number | undefined;
+  let resetPending = false;
   const gaps = new Map<number, HarnessEvent>();
 
   function subscribe() {
@@ -163,7 +169,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     synced = false;
     sinks.synchronized(false);
   }
-  function publish() {
+  function publish(reset = false) {
     if (!current) return;
     let event;
     while ((event = gaps.get(current.seq + 1))) {
@@ -176,34 +182,50 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     }
     sinks.synchronized(synced && current.seq >= cursorTarget && !gaps.size);
     sinks.snapshot(current);
-    sinks.remember(current.thread);
+    sinks.remember(current.thread, reset);
   }
-  function install(value: ThreadSnapshot, authoritative = false) {
-    if (disposed || value.thread.thread_id !== threadId || retired.has(value.epoch)) return;
-    if (threadEpoch && value.epoch !== threadEpoch) {
-      if (!authoritative) { void sync(); return; }
-      retired.add(threadEpoch);
-      cursorTarget = 0;
+  function resetCursor(epoch?: string) {
+    generation++;
+    fetching = undefined;
+    if (threadEpoch && epoch !== threadEpoch) retired.add(threadEpoch);
+    if (epoch) retired.delete(epoch);
+    threadEpoch = epoch;
+    current = null;
+    cursorTarget = 0;
+    resetPending = true;
+    gaps.clear();
+    window.clearTimeout(gapTimer);
+    window.clearTimeout(lagTimer);
+    gapTimer = lagTimer = undefined;
+    unsynced();
+    sinks.snapshot(null);
+  }
+  function install(value: ThreadSnapshot) {
+    if (disposed || value.thread.thread_id !== threadId) return;
+    if ((threadEpoch && value.epoch !== threadEpoch) || (current && value.seq < current.seq)) {
+      resetCursor(value.epoch);
     }
-    if (current?.epoch === value.epoch && current.seq > value.seq) {
-      if (authoritative) { synced = true; publish(); }
-      return;
-    }
+    retired.delete(value.epoch);
+    if (resetPending) gaps.clear();
     threadEpoch = value.epoch;
     current = value;
+    cursorTarget = value.seq;
     synced = true;
     for (const [seq, ev] of gaps) if (seq <= value.seq || ev.epoch !== value.epoch) gaps.delete(seq);
-    publish();
+    sinks.error('');
+    publish(resetPending);
+    resetPending = false;
   }
   function sync(): Promise<void> {
     if (disposed) return Promise.resolve();
     if (fetching) return fetching;
     const version = generation;
+    const atRequest = current;
     fetching = api.getHarnessThread(threadId).then(value => {
       if (disposed || generation !== version) return;
-      install(value, true);
+      // The socket may have advanced while HTTP was in flight.
+      if (current === atRequest || current?.epoch !== value.epoch || current.seq <= value.seq) install(value);
       subscribe();
-      sinks.error('');
     }).catch(e => {
       if (!disposed && version === generation) {
         unsynced();
@@ -211,7 +233,6 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
           sinks.missing(threadId);
         } else {
           sinks.error(e instanceof Error ? e.message : String(e));
-          link.current.close();
         }
       }
     }).finally(() => { if (version === generation) fetching = undefined; });
@@ -242,17 +263,8 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   function hello(threads: HarnessThreadSummary[], serverChanged: boolean) {
     if (disposed) return;
     const advertised = threads.find(t => t.thread_id === threadId);
-    if (serverChanged || !advertised || current?.epoch !== advertised.epoch) {
-      generation++;
-      fetching = undefined;
-      if (threadEpoch && threadEpoch !== advertised?.epoch) retired.add(threadEpoch);
-      current = null;
-      synced = false;
-      window.clearTimeout(gapTimer);
-      gapTimer = undefined;
-      gaps.clear();
-      sinks.snapshot(null);
-      sinks.synchronized(false);
+    if (serverChanged || !advertised || current?.epoch !== advertised.epoch || current.seq > advertised.last_seq) {
+      resetCursor(advertised?.epoch);
     }
     cursorTarget = advertised?.last_seq ?? 0;
     threadEpoch = advertised?.epoch ?? current?.epoch;
@@ -266,8 +278,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     if (disposed) return;
     const head = list.find(t => t.thread_id === threadId);
     if (!head) { sinks.missing(threadId); return; }
-    if (!current) return;
-    if (head.epoch !== current.epoch) {
+    if (!current || !synced || head.epoch !== current.epoch || head.last_seq < current.seq) {
       void sync();
     } else if (head.last_seq > current.seq) {
       // While a turn streams, the index is always a few events ahead of
@@ -285,10 +296,23 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     } else sinks.remember(current.thread);
   }
   return {
-    threadId, install, receive, hello, index, sync,
+    threadId, receive, hello, index, sync,
+    snapshot(value: ThreadSnapshot) {
+      // A queued HTTP response from before this WS snapshot cannot supersede it.
+      generation++;
+      fetching = undefined;
+      const resubscribe = resetPending || current?.epoch !== value.epoch || current.seq > value.seq;
+      install(value);
+      if (resubscribe) subscribe();
+    },
+    error(code: string | undefined, message: string, subscriptionFailed = false) {
+      if (subscriptionFailed) unsynced();
+      if (code === 'thread_not_found') sinks.missing(threadId);
+      else sinks.error(message);
+    },
     expired(epoch: string) {
-      if (disposed || retired.has(epoch)) return;
-      unsynced();
+      if (disposed) return;
+      resetCursor(epoch);
       void sync();
     },
     // The socket dropped: what is on screen stays, and the next hello resumes from it.
@@ -318,8 +342,6 @@ const without = <T,>(record: Record<string, T>, ids: string[]) => {
 };
 /** The key a live thread goes by in the sidebar and in `unreadDoneIds`. */
 const liveKey = (threadId: string) => 'live:' + threadId;
-const isTurning = (status: ThreadRunStatus | undefined) =>
-  status === 'running' || status === 'stopping' || status === 'needs_approval';
 
 /**
  * One socket, any number of open threads. `threadId` is the primary pane's
@@ -333,6 +355,7 @@ export function useHarnessStream(
   threadId: string | null,
   extraThreadIds?: string[] | ((id: string) => void),
   onMissing?: (id: string) => void,
+  isVisible?: (thread: HarnessThreadSummary) => boolean,
 ) {
   const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds;
   const missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
@@ -344,7 +367,7 @@ export function useHarnessStream(
   const [errorsById, setErrors] = useState<Record<string, string>>({});
   const [connected, setConnected] = useState(false);
   const [connectionError, setConnectionError] = useState('');
-  const [unreadDoneIds, setUnreadDone] = useState<Set<string>>(() => new Set());
+  const [indexLoaded, setIndexLoaded] = useState(false);
   const refreshRef = useRef<() => Promise<void>>(async () => {});
   const refresh = useCallback(() => refreshRef.current(), []);
   const linkRef = useRef<Link>(offline);
@@ -353,13 +376,18 @@ export function useHarnessStream(
   useLayoutEffect(() => { missingRef.current = missingHandler; }, [missingHandler]);
   // Bumped whenever something newer than an in-flight index request is learned.
   const listVersion = useRef(0);
-  const noteThread = useCallback((thread: HarnessThreadSummary) => {
-    setThreads(list => {
-      const old = list.find(t => t.thread_id === thread.thread_id);
-      if (old && old.epoch === thread.epoch && old.last_seq > thread.last_seq) return list;
-      return [thread, ...list.filter(t => t.thread_id !== thread.thread_id)];
-    });
+  const indexRef = useRef(new Map<string, HarnessThreadSummary>());
+  const replaceIndex = useCallback((list: HarnessThreadSummary[]) => {
+    indexRef.current = new Map(list.map(t => [t.thread_id, t]));
+    setThreads(list);
   }, []);
+  const noteThread = useCallback((thread: HarnessThreadSummary, reset = false) => {
+    const index = indexRef.current;
+    const old = index.get(thread.thread_id);
+    if (reset && old && (old.epoch !== thread.epoch || old.last_seq > thread.last_seq)) listVersion.current++;
+    if (!reset && old?.epoch === thread.epoch && old.last_seq > thread.last_seq) return;
+    if (old !== thread) replaceIndex([thread, ...Array.from(index.values()).filter(t => t.thread_id !== thread.thread_id)]);
+  }, [replaceIndex]);
   // A summary handed in by a caller (a thread it just created or changed) must
   // not be undone by an index request that left before it existed.
   const remember = useCallback((thread: HarnessThreadSummary) => {
@@ -371,7 +399,6 @@ export function useHarnessStream(
   // when the set does, so a re-render with a fresh array is not a resubscribe.
   const openKey = Array.from(new Set(threadId ? [threadId, ...extras] : extras)).join('\n');
   const openIds = useMemo(() => openKey ? openKey.split('\n') : noIds, [openKey]);
-  const openRef = useRef<ReadonlySet<string>>(new Set());
 
   // The connection: one socket for as long as the view is mounted. It keeps
   // `connected`, capabilities, the cook order and the thread index current.
@@ -390,16 +417,28 @@ export function useHarnessStream(
     function send(message: WsClientMsg) {
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
     }
-    async function loadIndex() {
-      const version = ++listVersion.current;
+    let indexRequest: Promise<void> | undefined;
+    function loadIndex() {
+      if (indexRequest) return indexRequest;
+      const version = listVersion.current;
+      const before = indexRef.current;
       const asked = Array.from(sessions.values());
-      try {
-        const list = await api.getHarnessThreads();
+      indexRequest = api.getHarnessThreads().then(list => {
         if (disposed || version !== listVersion.current) return;
-        setThreads(list);
-        // An answer that predates a chat switch says nothing about the new thread.
-        for (const session of asked) if (sessions.get(session.threadId) === session) session.index(list);
-      } catch { /* The next poll or hello supplies the index. */ }
+        const merged = new Map(list.map(t => [t.thread_id, t]));
+        for (const [id, newer] of indexRef.current) {
+          // Preserve a thread that changed via the socket after this poll left.
+          const polled = merged.get(id);
+          if (before.get(id) !== newer && (!polled || newer.epoch !== polled.epoch || newer.last_seq >= polled.last_seq))
+            merged.set(id, newer);
+        }
+        const latest = Array.from(merged.values());
+        replaceIndex(latest);
+        setIndexLoaded(true);
+        for (const session of asked) if (sessions.get(session.threadId) === session) session.index(latest);
+      }).catch(() => { /* The next poll or hello supplies the index. */ })
+        .finally(() => { indexRequest = undefined; });
+      return indexRequest;
     }
     async function loadCapabilities() {
       const version = ++capsVersion;
@@ -437,13 +476,14 @@ export function useHarnessStream(
             greeted = true;
             setCapabilities(msg.capabilities);
             setCookOrder(msg.cook_order);
-            setThreads(msg.threads);
+            replaceIndex(msg.threads);
+            setIndexLoaded(true);
             setConnected(true);
             setConnectionError('');
             for (const session of Array.from(sessions.values())) session.hello(msg.threads, serverChanged);
             break;
           }
-          case 'snapshot': sessions.get(msg.snapshot.thread.thread_id)?.install(msg.snapshot); break;
+          case 'snapshot': sessions.get(msg.snapshot.thread.thread_id)?.snapshot(msg.snapshot); break;
           case 'event': {
             const session = sessions.get(msg.event.thread_id);
             if (session) session.receive(msg.event);
@@ -452,8 +492,17 @@ export function useHarnessStream(
           }
           case 'history_expired': sessions.get(msg.thread_id)?.expired(msg.epoch); break;
           case 'cook_order_updated': setCookOrder(msg.cook_order); break;
-          case 'command_ack': if (!msg.ok) setConnectionError(msg.error ?? msg.command_id); break;
-          case 'error': setConnectionError(msg.message); break;
+          case 'command_ack':
+            if (!msg.ok) {
+              const message = msg.error ?? msg.command_id;
+              if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.error, message);
+              else setConnectionError(message);
+            }
+            break;
+          case 'error':
+            if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.code, msg.message, true);
+            else setConnectionError(msg.message);
+            break;
           case 'pong': break;
         }
       };
@@ -517,7 +566,7 @@ export function useHarnessStream(
       refreshRef.current = async () => {};
       if (window.__nocapReconnect === reconnectHook) delete window.__nocapReconnect;
     };
-  }, [noteThread]);
+  }, [noteThread, replaceIndex]);
 
   // The open threads: subscriptions on the socket that is already there. Only
   // the difference is applied, so a thread that stays on screen (or moves from
@@ -525,7 +574,6 @@ export function useHarnessStream(
   useEffect(() => {
     const sessions = sessionsRef.current;
     const wanted = new Set(openIds);
-    openRef.current = wanted;
     const closed: string[] = [];
     for (const [id, session] of sessions) {
       if (wanted.has(id)) continue;
@@ -539,16 +587,13 @@ export function useHarnessStream(
       setSynced(prev => without(prev, closed));
       setErrors(prev => without(prev, closed));
     }
-    const opened: string[] = [];
     for (const id of openIds) {
       if (sessions.has(id)) continue;
-      opened.push(id);
       const session = openThread(id, linkRef, {
         snapshot: value => setSnapshots(prev => value ? { ...prev, [id]: value } : without(prev, [id])),
         synchronized: value => setSynced(prev => !!prev[id] === value ? prev : { ...prev, [id]: value }),
         error: value => {
           setErrors(prev => (prev[id] ?? '') === value ? prev : { ...prev, [id]: value });
-          if (!value) setConnectionError('');
         },
         remember: noteThread,
         missing: missing => missingRef.current?.(missing),
@@ -557,14 +602,6 @@ export function useHarnessStream(
       // Before the first hello there is nothing to ask yet; the hello starts the sync.
       if (linkRef.current.ready()) void session.sync();
     }
-    // A chat on screen has been read.
-    if (opened.length) setUnreadDone(prev => {
-      const keys = opened.map(liveKey).filter(key => prev.has(key));
-      if (!keys.length) return prev;
-      const next = new Set(prev);
-      for (const key of keys) next.delete(key);
-      return next;
-    });
   }, [openIds, noteThread]);
 
   // Leaving the view closes every thread. Runs before a remount reopens them.
@@ -581,36 +618,39 @@ export function useHarnessStream(
   // A stale error belongs to the conversation it was raised in.
   useEffect(() => { setConnectionError(''); }, [openKey]);
 
-  // A turn that ends while its chat is in neither pane leaves the chat unread.
-  const lastStatus = useRef(new Map<string, ThreadRunStatus>());
-  useEffect(() => {
-    const before = lastStatus.current;
-    const now = new Map<string, ThreadRunStatus>();
-    const finished: string[] = [];
+  // A collapsed split keeps both subscriptions but only its visible chat is read.
+  const lastSeenCompletedSeq = useRef(new Map<string, { epoch: string; seq: number }>());
+  const [unreadDoneIds, setUnread] = useState<Set<string>>(() => new Set());
+  useLayoutEffect(() => {
+    const seen = lastSeenCompletedSeq.current;
+    const nextSeen = new Map<string, { epoch: string; seq: number }>();
+    const finished = new Set<string>();
+    const clear = new Set<string>();
     for (const thread of threads) {
-      now.set(thread.thread_id, thread.status);
-      if (thread.status === 'idle' && isTurning(before.get(thread.thread_id)) && !openRef.current.has(thread.thread_id))
-        finished.push(liveKey(thread.thread_id));
+      const { thread_id: id, epoch, status } = thread;
+      const seq = thread.last_completed_seq ?? 0;
+      const prior = seen.get(id);
+      const sameHistory = prior?.epoch === epoch && prior.seq <= thread.last_seq;
+      nextSeen.set(id, { epoch, seq: sameHistory ? Math.max(prior.seq, seq) : seq });
+      const visible = isVisible ? isVisible(thread) : openIds.includes(id);
+      if (visible || status !== 'idle' || !sameHistory) clear.add(liveKey(id));
+      else if (seq > prior.seq) finished.add(liveKey(id));
     }
-    lastStatus.current = now;
-    setUnreadDone(prev => {
-      // A thread that is gone, or working again, is no longer "just done".
-      const stale = Array.from(prev).filter(key => now.get(key.slice(5)) !== 'idle');
-      if (!finished.length && !stale.length) return prev;
-      const next = new Set(prev);
-      for (const key of stale) next.delete(key);
+    lastSeenCompletedSeq.current = nextSeen;
+    setUnread(previous => {
+      const next = new Set(previous);
+      for (const key of previous) if (!nextSeen.has(key.slice(5)) || clear.has(key)) next.delete(key);
       for (const key of finished) next.add(key);
-      return next;
+      return next.size === previous.size && [...next].every(key => previous.has(key)) ? previous : next;
     });
-  }, [threads]);
+  }, [threads, openIds, isVisible]);
 
-  /** Clears a chat's unread mark. Takes its `live:` key; a bare thread id works too. */
-  const markRead = useCallback((key: string) => {
-    const wanted = key.startsWith('live:') ? key : liveKey(key);
-    setUnreadDone(prev => {
-      if (!prev.has(wanted)) return prev;
-      const next = new Set(prev);
-      next.delete(wanted);
+  const markRead = useCallback((id: string) => {
+    const key = id.startsWith('live:') ? id : liveKey(id);
+    setUnread(previous => {
+      if (!previous.has(key)) return previous;
+      const next = new Set(previous);
+      next.delete(key);
       return next;
     });
   }, []);
@@ -624,6 +664,6 @@ export function useHarnessStream(
     snapshot: own,
     /** Every open thread's view, by thread id. */
     snapshotsById, synchronizedById: syncedById, errorsById, connectionError,
-    unreadDoneIds, markRead,
+    indexLoaded, unreadDoneIds, markRead,
   };
 }
