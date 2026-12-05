@@ -55,9 +55,19 @@ pub struct RemoteRecentSession {
     pub resume_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteBootstrapDevice {
+    #[serde(default)]
+    pub allow_write: bool,
+    #[serde(default)]
+    pub allow_approvals: bool,
+}
+
 /// Body of `GET /api/remote/bootstrap`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteBootstrap {
+    #[serde(default)]
+    pub device: Option<RemoteBootstrapDevice>,
     pub capabilities: Vec<ProviderCapabilities>,
     pub cook_order: Vec<CookOrderProjection>,
     pub threads: Vec<HarnessThreadSummary>,
@@ -71,6 +81,10 @@ pub struct MobileUiState {
     pub version: u64,
     pub connection: ConnectionStatus,
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_approvals: Option<bool>,
     pub epoch: Option<String>,
     pub capabilities: Vec<ProviderCapabilities>,
     pub cook_order: Vec<CookOrderProjection>,
@@ -236,6 +250,9 @@ impl MobileStateStore {
             inner.ui.version = version;
         }
         inner.ui.endpoint = Some(endpoint);
+        // A new connection may use a different paired device on the same endpoint.
+        inner.ui.allow_write = None;
+        inner.ui.allow_approvals = None;
         inner.ui.connection = ConnectionStatus::Connecting;
         inner.ui.last_error = None;
         inner.ui.version += 1;
@@ -243,20 +260,28 @@ impl MobileStateStore {
 
     pub fn set_connection(&self, status: ConnectionStatus) {
         let mut inner = self.lock();
-        if inner.ui.connection != status {
+        let ui = &mut inner.ui;
+        let clear_permissions = status != ConnectionStatus::Connected
+            && (ui.allow_write.is_some() || ui.allow_approvals.is_some());
+        let status_changed = ui.connection != status;
+        if clear_permissions {
+            ui.allow_write = None;
+            ui.allow_approvals = None;
+        }
+        if status_changed {
             match &status {
-                ConnectionStatus::Error { message } => inner.ui.last_error = Some(message.clone()),
+                ConnectionStatus::Error { message } => ui.last_error = Some(message.clone()),
                 ConnectionStatus::AuthRevoked => {
-                    inner.ui.last_error = Some("Device authorization revoked".into())
+                    ui.last_error = Some("Device authorization revoked".into())
                 }
-                ConnectionStatus::UpdateRequired => {
-                    inner.ui.last_error = Some(UPDATE_REQUIRED.into())
-                }
-                ConnectionStatus::Connected => inner.ui.last_error = None,
+                ConnectionStatus::UpdateRequired => ui.last_error = Some(UPDATE_REQUIRED.into()),
+                ConnectionStatus::Connected => ui.last_error = None,
                 _ => {}
             }
-            inner.ui.connection = status;
-            inner.ui.version += 1;
+            ui.connection = status;
+        }
+        if status_changed || clear_permissions {
+            ui.version += 1;
         }
     }
 
@@ -369,7 +394,7 @@ impl MobileStateStore {
                 });
             }
             WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
-            // This gateway names the missing thread in `message`.
+            // The client normalizes the missing thread ID to `message`.
             WsServerMsg::Error { code, message, .. } if code == "thread_not_found" => {
                 inner.forget(&message);
                 inner.ui.last_error = Some(THREAD_GONE.into());
@@ -381,8 +406,8 @@ impl MobileStateStore {
         Vec::new()
     }
 
-    /// Folds a polled thread index into the live state. The index is authoritative for
-    /// which threads exist; a thread the socket is streaming keeps its newer head.
+    /// Folds a polled device and thread index into the live state. The index is authoritative
+    /// for which threads exist; a thread the socket is streaming keeps its newer head.
     pub fn apply_bootstrap(&self, bootstrap: RemoteBootstrap) {
         let mut inner = self.lock();
         let discovered = std::mem::take(&mut inner.discovered);
@@ -409,17 +434,25 @@ impl MobileStateStore {
         for id in &gone {
             inner.forget(id);
         }
+        let (allow_write, allow_approvals) = bootstrap
+            .device
+            .map(|device| (device.allow_write, device.allow_approvals))
+            .unzip();
         let ui = &mut inner.ui;
         if !gone.is_empty()
             || ui.threads != threads
             || ui.capabilities != bootstrap.capabilities
             || ui.cook_order != bootstrap.cook_order
             || ui.recent_sessions != bootstrap.recent_sessions
+            || ui.allow_write != allow_write
+            || ui.allow_approvals != allow_approvals
         {
             ui.threads = threads;
             ui.capabilities = bootstrap.capabilities;
             ui.cook_order = bootstrap.cook_order;
             ui.recent_sessions = bootstrap.recent_sessions;
+            ui.allow_write = allow_write;
+            ui.allow_approvals = allow_approvals;
             ui.version += 1;
         }
     }
@@ -529,6 +562,68 @@ mod tests {
             thread_id: None,
             turn_id: None,
         }
+    }
+
+    #[test]
+    fn bootstrap_updates_device_permissions_in_the_live_ui() {
+        let store = MobileStateStore::default();
+        store.apply_server_msg(hello(vec![]));
+        let assert_permissions = |expected: Option<(bool, bool)>| {
+            let ui = view(&store);
+            let (write, approvals) = expected.map(|(w, a)| (json!(w), json!(a))).unzip();
+            assert_eq!(ui.get("allow_write"), write.as_ref());
+            assert_eq!(ui.get("allow_approvals"), approvals.as_ref());
+        };
+        assert_permissions(None);
+
+        // Only the permission fields change between polls, so each toggle must bump
+        // the UI version on its own. An empty device object defaults both to false.
+        for (device, write, approvals) in [
+            (json!({}), false, false),
+            (json!({"allow_write": true}), true, false),
+            (
+                json!({"allow_write": true, "allow_approvals": true}),
+                true,
+                true,
+            ),
+            (json!({"allow_approvals": true}), false, true),
+            (
+                json!({"allow_write": false, "allow_approvals": false}),
+                false,
+                false,
+            ),
+        ] {
+            let poll: RemoteBootstrap = serde_json::from_value(json!({
+                "device": device, "capabilities": [], "cook_order": [], "threads": [],
+            }))
+            .unwrap();
+            let version = store.version();
+            store.apply_bootstrap(poll.clone());
+            assert_permissions(Some((write, approvals)));
+            assert_eq!(store.version(), version + 1);
+            store.apply_bootstrap(poll);
+            assert_eq!(store.version(), version + 1);
+        }
+
+        let last_poll = store.version();
+        store.apply_bootstrap(bootstrap(&[]));
+        assert_permissions(None);
+        assert_eq!(store.version(), last_poll + 1);
+
+        let mut poll = bootstrap(&[]);
+        poll.device = Some(RemoteBootstrapDevice {
+            allow_write: true,
+            allow_approvals: true,
+        });
+        store.apply_bootstrap(poll.clone());
+        store.set_connection(ConnectionStatus::Disconnected);
+        assert_permissions(None);
+
+        store.begin_connection("http://localhost".into());
+        store.apply_server_msg(hello(vec![]));
+        store.apply_bootstrap(poll);
+        store.begin_connection("http://localhost".into());
+        assert_permissions(None);
     }
 
     #[test]
