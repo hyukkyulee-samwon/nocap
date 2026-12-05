@@ -596,6 +596,14 @@ async fn main() {
             "/harness/capabilities",
             get(chat_api::get_harness_capabilities),
         )
+        .route("/harness/commands", get(chat_api::desktop_harness::commands))
+        .route("/harness/files", get(chat_api::desktop_harness::files))
+        .route(
+            "/harness/attachments",
+            post(chat_api::desktop_harness::attachments).layer(axum::extract::DefaultBodyLimit::max(
+                chat_api::desktop_harness::REQUEST_LIMIT,
+            )),
+        )
         .route(
             "/harness/threads",
             get(chat_api::get_harness_threads).post(chat_api::post_harness_thread),
