@@ -243,6 +243,15 @@
   margin: 0.15rem 0;
 }
 
+/* Held on <html> for one frame around a theme switch. Without it, elements that
+   transition their colours fade through a half-light, half-dark frame. */
+.no-theme-transition,
+.no-theme-transition *,
+.no-theme-transition *::before,
+.no-theme-transition *::after {
+  transition: none !important;
+}
+
 /* In the base layer so that a utility such as `outline-none` can replace the
    default indicator where a wrapper draws its own focus ring. */
 @layer base {

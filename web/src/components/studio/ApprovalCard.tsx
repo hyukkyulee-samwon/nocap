@@ -21,6 +21,9 @@ const styles: Record<Rank, string> = {
 };
 const code = 'overflow-hidden rounded-lg bg-zinc-900 font-mono text-[11px] text-zinc-100';
 const key = 'rounded border border-current/25 px-1 font-mono text-[10px] font-normal opacity-75';
+// App modals are plain `role="dialog"` overlays as well as native <dialog>s.
+const modal = '[role="dialog"], [aria-modal="true"], dialog[open]';
+const shown = (selector: string) => Array.from(document.querySelectorAll(selector)).some(el => el.getClientRects().length > 0);
 
 export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys }: {
   approval: ApprovalRequest; ko: boolean; disabled?: boolean; hotkeys?: boolean;
@@ -68,8 +71,10 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   latest.current = { decide, allow, decline, answering };
   useEffect(() => {
     if (!hotkeys) return;
-    // A modal owns Esc and Enter while it is open; IME keystrokes are never shortcuts.
-    const usable = (e: KeyboardEvent) => !e.repeat && !e.isComposing && e.keyCode !== 229 && !document.querySelector('dialog[open]');
+    // A modal or the slash-command popup owns Esc and Enter while it is open, a
+    // handler that already consumed the key keeps it, and IME keystrokes are never shortcuts.
+    const usable = (e: KeyboardEvent) => !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 &&
+      !document.querySelector(modal) && !shown('[role="listbox"]');
     // Capture ⌘↵ so the composer does not also submit its draft.
     const onEnter = (e: KeyboardEvent) => {
       const { decide, allow, answering } = latest.current;
@@ -81,7 +86,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     // Esc is read last, after a menu or popup had its chance to consume it.
     const onEscape = (e: KeyboardEvent) => {
       const { decide, decline } = latest.current;
-      if (e.key !== 'Escape' || e.defaultPrevented || !decline || !usable(e)) return;
+      if (e.key !== 'Escape' || !decline || !usable(e)) return;
       e.preventDefault();
       void decide(decline.id, false);
     };
