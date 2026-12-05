@@ -1,6 +1,6 @@
 import { memo, useMemo, type ReactNode } from 'react';
 import { Check, Circle, CircleDot, FileText, GitBranch, TriangleAlert } from 'lucide-react';
-import type { ChatItem, PlanStep, ProviderKind } from '../../types';
+import type { ChatItem, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { UnifiedDiff } from './DiffDrawer';
 import { providerStyle } from './ProviderControlsBar';
@@ -23,25 +23,87 @@ export function PlanCard({ steps, text, ko }: { steps: PlanStep[]; text?: string
   </section>;
 }
 
+export function userMessageStyle(provider: ProviderKind) {
+  if (provider === 'claude') return 'border-l-2 border-[#c77750]/60 bg-[#c77750]/5 px-4 py-2.5';
+  return 'ml-auto w-fit max-w-[85%] rounded-2xl px-4 py-2.5 ' +
+    (provider === 'antigravity' ? 'bg-indigo-500/10' : 'bg-[var(--surface-subtle)]');
+}
+
+function MessageBlock({ role, text, provider }: { role: ChatItem['role']; text: string; provider: ProviderKind }) {
+  return <article className={role === 'user' ? userMessageStyle(provider) : 'space-y-2'}>
+    {role !== 'user' && <header className="text-[11px] font-semibold text-[var(--ink-muted)]">
+      {role === 'assistant' ? providerStyle[provider].name : role}</header>}
+    <LazyMarkdownContent text={text}/>
+  </article>;
+}
+
+export interface HistoryBoundary {
+  firstNewTurn?: string;
+  initialPrompt?: string;
+  capturedAt?: string;
+}
+
+// An archive may be a trailing window, and a snapshot may replay only part
+// of it. Match ordered messages, keeping tools and all subsequent turns intact.
+export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], boundary?: HistoryBoundary) {
+  if (!prior.length || !items.length) return { prior, items };
+  const cutoff = boundary?.capturedAt ? Date.parse(boundary.capturedAt) : Infinity;
+  let endOfReplay = boundary?.firstNewTurn ? items.findIndex(item => item.turn_id === boundary.firstNewTurn) : -1;
+  // A fast initial turn can finish before create returns its summary. Its user
+  // message still marks the end of replay, even when the prompt was used before.
+  if (endOfReplay < 0 && boundary?.initialPrompt) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.kind === 'message' && item.role === 'user' && item.text.trim() === boundary.initialPrompt && Date.parse(item.timestamp) <= cutoff) {
+        endOfReplay = i;
+        break;
+      }
+    }
+  }
+  const matched = new Map<number, string>();
+  let end = prior.length;
+  for (let i = (endOfReplay < 0 ? items.length : endOfReplay) - 1; i >= 0 && end; i--) {
+    const item = items[i];
+    if (item.kind !== 'message' || (endOfReplay < 0 && Date.parse(item.timestamp) > cutoff)) continue;
+    const text = item.text.trim();
+    for (let j = end - 1; j >= 0; j--) {
+      if (prior[j].role !== item.role || prior[j].text.trim() !== text) continue;
+      matched.set(j, item.id);
+      end = j;
+      break;
+    }
+  }
+  // Leave a hydrated suffix in its native timeline. If replay has a gap,
+  // show the intact archive through that gap and omit its duplicate bubbles.
+  let count = prior.length;
+  while (matched.has(count - 1)) count--;
+  const duplicates = new Set(Array.from(matched).filter(([index]) => index < count).map(([, id]) => id));
+  return {
+    prior: count === prior.length ? prior : prior.slice(0, count),
+    items: duplicates.size ? items.filter(item => !duplicates.has(item.id)) : items,
+  };
+}
+
+export const PriorConversation = memo(function PriorConversation({ messages, provider, ko }: {
+  messages: SessionMessage[]; provider: ProviderKind; ko: boolean;
+}) {
+  if (!messages.length) return null;
+  return <div className="space-y-4">
+    {messages.map((m, i) => <MessageBlock key={i} role={m.role} text={m.text} provider={provider}/>)}
+    <div className="flex items-center gap-3 text-[10px] font-medium text-[var(--ink-muted)]">
+      <span className="h-px flex-1 bg-[var(--border)]"/>
+      {ko ? 'Live session continued · 공식 하네스 연결됨' : 'Live session continued · Official harness connected'}
+      <span className="h-px flex-1 bg-[var(--border)]"/>
+    </div>
+  </div>;
+});
+
 const Block = memo(function Block({ item, provider, ko, children }: {
   item: ChatItem; provider: ProviderKind; ko: boolean; children?: ReactNode;
 }) {
   const { kind, text, title } = item;
-  const brand = providerStyle[provider];
   switch (kind) {
-    case 'message': {
-      const userStyle = provider === 'claude'
-        ? 'border-l-2 border-amber-600/60 bg-amber-500/5 px-4 py-2.5'
-        : provider === 'antigravity' ? 'ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-500/10 px-4 py-2.5'
-        : 'ml-auto w-fit max-w-[85%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-2.5';
-      return <article className={item.role === 'user'
-        ? userStyle
-        : 'space-y-2'}>
-        {item.role !== 'user' && <header className="text-[11px] font-semibold text-[var(--ink-muted)]">
-          {item.role === 'assistant' ? brand.name : item.role}</header>}
-        <LazyMarkdownContent text={text}/>
-      </article>;
-    }
+    case 'message': return <MessageBlock role={item.role} text={text} provider={provider}/>;
     case 'reasoning':
       return <details className={panel}><summary className="cursor-pointer font-medium">
         {provider === 'claude' ? (ko ? '사고 과정' : 'Thinking') : provider === 'antigravity'
