@@ -93,6 +93,17 @@ internal object RateLimitRules {
     }
 }
 
+internal object TokenRules {
+    /**
+     * How full the model's context is, as a whole percentage, or null when the provider reports no window.
+     * A long thread's running total can pass the window, so the share stops at 100.
+     */
+    fun contextPercent(totalTokens: ULong, contextWindow: ULong?): Int? {
+        if (contextWindow == null || contextWindow == 0uL) return null
+        return Math.round(100.0 * totalTokens.toDouble() / contextWindow.toDouble()).coerceAtMost(100L).toInt()
+    }
+}
+
 internal object TranscriptRules {
     /**
      * Whether an item belongs in the transcript. The Mac publishes bookkeeping
@@ -284,7 +295,8 @@ internal object ToolCallRules {
         )
     }
 
-    private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning")
+    // A subagent is a step like any other tool: left out, each one would split the run around it in two.
+    private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning", "subagent")
 
     /** One display row per message, single step, or contiguous run of steps from the same turn. */
     fun groupSteps(items: List<ChatItem>): List<List<ChatItem>> = buildList {
@@ -300,13 +312,16 @@ internal object ToolCallRules {
         }
     }
 
-    data class StepCounts(val commands: Int, val files: Int)
+    /** [tools] is every step that did something: all but the reasoning. */
+    data class StepCounts(val commands: Int, val files: Int, val tools: Int)
 
     fun countSteps(steps: List<ChatItem>): StepCounts {
         var commands = 0
         var unnamedFiles = 0
+        var tools = 0
         val paths = mutableSetOf<String>()
         for (item in steps) {
+            if (item.kind != "reasoning") tools++
             val args = input(item.metadata)
             if (item.kind == "command" || !item.command.isNullOrBlank() || args.field("CommandLine", "command", "cmd") != null ||
                 toolName(item)?.lowercase() in shellTools) commands++
@@ -318,7 +333,7 @@ internal object ToolCallRules {
                 item.kind == "file_change" -> unnamedFiles++
             }
         }
-        return StepCounts(commands, paths.size + unnamedFiles)
+        return StepCounts(commands, paths.size + unnamedFiles, tools)
     }
 
     /** The file name and its folder: enough to recognise a path without filling the row. */

@@ -136,6 +136,21 @@ internal fun reasoningLabel(provider: Provider): String = stringResource(
     }
 )
 
+/** The side chat under the command that opens it: a /side conversation in Codex, a /btw question in Claude and Antigravity. */
+@Composable
+internal fun sideChatTitle(provider: Provider): String =
+    stringResource(if (provider == Provider.Codex) R.string.side_chat_codex else R.string.side_chat_btw)
+
+/** What each provider's side chat is, in the terms its own app uses. */
+@Composable
+internal fun sideChatHint(provider: Provider): String = stringResource(
+    when (provider) {
+        Provider.Codex -> R.string.side_hint_codex
+        Provider.Claude -> R.string.side_hint_claude
+        Provider.Antigravity -> R.string.side_hint_agy
+    }
+)
+
 /** Short chip label; the full product name is [Provider.label]. */
 internal fun Provider.shortLabel(): String = when (this) {
     Provider.Codex -> "Codex"

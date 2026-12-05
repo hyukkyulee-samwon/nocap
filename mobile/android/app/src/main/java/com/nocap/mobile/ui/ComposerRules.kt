@@ -1,7 +1,32 @@
 package com.nocap.mobile.ui
 
+import androidx.annotation.StringRes
 import com.nocap.mobile.R
 import com.nocap.mobile.core.Provider
+import com.nocap.mobile.core.SlashCommandInfo
+
+internal sealed interface ChatCommand {
+    data class SideChat(val question: String) : ChatCommand
+    /** The draft is another provider's side command. [message] is a string resource naming the right one, given the provider's label. */
+    data class Hint(val message: Int) : ChatCommand
+    data object Diff : ChatCommand
+    data object Fork : ChatCommand
+    data object Clear : ChatCommand
+    data object Send : ChatCommand
+}
+
+/**
+ * One row of the command palette. [command] is typed as shown, trigger included.
+ * [description] is what the Mac says about it; [descriptionRes] is this app's own
+ * wording for a command it knows, used when the Mac sends none.
+ */
+internal data class SlashSuggestion(
+    val command: String,
+    val description: String? = null,
+    val descriptionRes: Int? = null,
+    val argumentHint: String? = null,
+    val aliases: List<String> = emptyList(),
+)
 
 internal object ComposerRules {
     fun canSteer(provider: Provider, status: String, activeTurnId: String?, supportsSteer: Boolean): Boolean =
@@ -22,61 +47,143 @@ internal object ComposerRules {
         softKeyboard: Boolean,
     ): Boolean = isKeyDown && repeatCount == 0 && !hasModifier && !composing && !softKeyboard
 
-    fun slashSuggestions(text: String, commands: List<String>, limit: Int = 12): List<String> =
-        SlashCommandRules.matching(text, Provider.Claude, commands).take(limit)
-            .takeUnless { it.singleOrNull()?.equals(text, ignoreCase = true) == true }.orEmpty()
-}
+    /** Codex opens a side conversation with /side. Claude and Antigravity ask a side question with /btw. */
+    fun sideCommand(provider: Provider): String = if (provider == Provider.Codex) "/side" else "/btw"
 
-internal sealed interface ChatCommand {
-    data class SideChat(val question: String) : ChatCommand
-    data object Diff : ChatCommand
-    data object Fork : ChatCommand
-    data object Clear : ChatCommand
-    data object Send : ChatCommand
-}
+    private fun own(command: String, @StringRes description: Int, hint: String? = null, vararg aliases: String) =
+        SlashSuggestion(command, descriptionRes = description, argumentHint = hint, aliases = aliases.toList())
 
-internal object SlashCommandRules {
-    private val descriptions = mapOf(
-        "/btw" to R.string.slash_btw, "/compact" to R.string.slash_compact, "/plan" to R.string.slash_plan,
-        "/review" to R.string.slash_review, "/diff" to R.string.slash_diff, "/fork" to R.string.slash_fork,
-        "/clear" to R.string.slash_clear,
+    private const val QUESTION = "[question]"
+
+    // Each provider's commands, in the order its palette opens with. Nothing is shared between the lists.
+    private val codex = listOf(
+        own("/side", R.string.slash_side, QUESTION), own("/review", R.string.slash_review),
+        own("/compact", R.string.slash_compact), own("/fork", R.string.slash_fork), own("/plan", R.string.slash_plan),
+        own("/diff", R.string.slash_diff), own("/new", R.string.slash_new), own("/clear", R.string.slash_clear),
+        own("/status", R.string.slash_status), own("/mcp", R.string.slash_mcp), own("/skills", R.string.slash_skills),
+        own("/init", R.string.slash_init),
+    )
+    private val claude = listOf(
+        own("/btw", R.string.slash_btw, QUESTION), own("/compact", R.string.slash_compact),
+        own("/clear", R.string.slash_clear, null, "reset", "new"), own("/plan", R.string.slash_plan),
+        own("/security-review", R.string.slash_security_review), own("/code-review", R.string.slash_code_review),
+        own("/context", R.string.slash_context), own("/usage", R.string.slash_usage, null, "cost", "stats"),
+        own("/effort", R.string.slash_effort), own("/fast", R.string.slash_fast), own("/diff", R.string.slash_diff),
+        own("/fork", R.string.slash_fork), own("/branch", R.string.slash_branch), own("/rewind", R.string.slash_rewind),
+        own("/mcp", R.string.slash_mcp), own("/init", R.string.slash_init), own("/help", R.string.slash_help),
+    )
+    private val antigravity = listOf(
+        own("/btw", R.string.slash_btw, QUESTION), own("/goal", R.string.slash_goal), own("/compact", R.string.slash_compact),
+        own("/plan", R.string.slash_plan), own("/browser", R.string.slash_browser), own("/computer", R.string.slash_computer),
+        own("/grill-me", R.string.slash_grill_me), own("/teamwork", R.string.slash_teamwork), own("/learn", R.string.slash_learn),
+        own("/boost", R.string.slash_boost), own("/diff", R.string.slash_diff), own("/fork", R.string.slash_fork),
+        own("/clear", R.string.slash_clear), own("/usage", R.string.slash_usage), own("/mcp", R.string.slash_mcp),
+        own("/plugin", R.string.slash_plugin), own("/skills", R.string.slash_skills), own("/swarm", R.string.slash_swarm),
+        own("/automation", R.string.slash_automation), own("/help", R.string.slash_help),
     )
 
-    fun description(command: String) = descriptions[command.lowercase()]
+    fun localCommands(provider: Provider): List<SlashSuggestion> = when (provider) {
+        Provider.Codex -> codex
+        Provider.Claude -> claude
+        Provider.Antigravity -> antigravity
+    }
 
-    fun suggestions(text: String, provider: Provider, advertised: List<String>): List<String> =
-        matching(text, provider, descriptions.keys + advertised)
+    // Built-ins the provider does not have. The Mac's catalogue can still list them, so they are dropped here;
+    // a project command or skill that happens to share the name is the user's own and stays.
+    private fun retired(provider: Provider): Set<String> = when (provider) {
+        Provider.Codex -> emptySet()
+        Provider.Claude -> setOf("/review")
+        Provider.Antigravity -> setOf("/status")
+    }
 
-    fun matching(text: String, provider: Provider, commands: Collection<String>): List<String> {
+    private fun otherSideCommand(provider: Provider) = if (provider == Provider.Codex) "/btw" else "/side"
+
+    /** A name from the older list as it is typed: `/name`, or `$name` for a Codex skill. */
+    private fun typed(raw: String): String {
+        val token = raw.trim()
+        return if (token.startsWith('/') || token.startsWith('$')) token else "/$token"
+    }
+
+    private fun usable(command: String, provider: Provider): Boolean =
+        command.length > 1 && command.none(Char::isWhitespace) && (!command.startsWith('$') || provider == Provider.Codex)
+
+    /**
+     * Every command [provider] takes, each once. Its own commands lead in their fixed order. [entries] is
+     * read first and keeps each command's trigger, description, argument hint and aliases as the Mac sent
+     * them; [advertised] is the older list of bare names.
+     */
+    fun catalog(provider: Provider, entries: List<SlashCommandInfo>, advertised: List<String>): List<SlashSuggestion> {
+        val retired = retired(provider)
+        val otherSide = otherSideCommand(provider)
+        val described = entries.filter { it.trigger == "/" || it.trigger == "$" }.map { entry ->
+            val command = SlashSuggestion(entry.trigger + entry.name.trim().trimStart('/', '$'),
+                description = entry.description.trim().ifEmpty { null },
+                argumentHint = entry.argumentHint?.trim()?.ifEmpty { null }, aliases = entry.aliases)
+            command to (entry.source == "builtin")
+        }
+        val named = advertised.map { SlashSuggestion(typed(it)) to true }
+        val merged = LinkedHashMap<String, SlashSuggestion>()
+        for (local in localCommands(provider)) merged[local.command] = local
+        val seen = mutableSetOf<String>()
+        for ((remote, builtin) in described + named) {
+            val key = remote.command.lowercase()
+            // The other provider's side command is never offered: dispatch answers it with a hint instead of sending it.
+            if (!usable(key, provider) || key == otherSide || (builtin && key in retired) || !seen.add(key)) continue
+            val local = merged[key]
+            merged[key] = if (local == null) remote else local.copy(description = remote.description,
+                argumentHint = remote.argumentHint ?: local.argumentHint, aliases = remote.aliases.ifEmpty { local.aliases })
+        }
+        return merged.values.toList()
+    }
+
+    /** What the palette offers for [text], which is one token starting with `/`, or `$` for a Codex skill. */
+    fun suggestions(
+        text: String, provider: Provider, entries: List<SlashCommandInfo> = emptyList(), advertised: List<String> = emptyList(),
+    ): List<SlashSuggestion> = matching(text, provider, catalog(provider, entries, advertised))
+
+    private fun matching(text: String, provider: Provider, commands: List<SlashSuggestion>): List<SlashSuggestion> {
         val prefix = text.firstOrNull() ?: return emptyList()
         if (prefix != '/' && !(prefix == '$' && provider == Provider.Codex)) return emptyList()
         if (text.any(Char::isWhitespace)) return emptyList()
-        val known = commands.mapNotNull { raw ->
-            val token = raw.trim()
-            when {
-                token.isEmpty() || token.any(Char::isWhitespace) || token == "/" || token == "$" -> null
-                token.startsWith('$') -> token.takeIf { provider == Provider.Codex && (prefix == '$' || text == "/") }
-                token.startsWith('/') -> token
-                else -> "/$token"
-            }
-        }.distinctBy { it.lowercase() }
         val query = text.drop(1)
-        // Codex can invoke skills with '$'. Keep each suggestion's actual invocation when selected.
-        val ordered = if (prefix == '$') known.sortedByDescending { it.startsWith('$') } else known
-        val (starts, rest) = ordered.partition { it.substring(1).startsWith(query, ignoreCase = true) }
-        return starts + rest.filter { it.contains(query, ignoreCase = true) }
+        // Skills join the list once '$' is typed, and in the full palette. Each keeps its own trigger when chosen.
+        val known = commands.filter { !it.command.startsWith('$') || prefix == '$' || text == "/" }
+        val ordered = if (prefix == '$') known.sortedByDescending { it.command.startsWith('$') } else known
+        val (starts, rest) = ordered.partition { item ->
+            item.command.drop(1).startsWith(query, ignoreCase = true) ||
+                item.aliases.any { it.trimStart('/', '$').startsWith(query, ignoreCase = true) }
+        }
+        return starts + rest.filter { it.command.contains(query, ignoreCase = true) }
     }
 
-    fun dispatch(draft: String): ChatCommand {
+    /** The commands in [commands] alone that complete [text], until it is one of them in full. */
+    fun slashSuggestions(text: String, provider: Provider, commands: List<String>, limit: Int = 12): List<String> {
+        val known = commands.map(::typed).filter { usable(it, provider) }.distinctBy { it.lowercase() }.map { SlashSuggestion(it) }
+        return matching(text, provider, known).map { it.command }.take(limit)
+            .takeUnless { it.singleOrNull()?.equals(text, ignoreCase = true) == true }.orEmpty()
+    }
+
+    /**
+     * What the app does with [draft] itself. A side command only opens the side chat on the provider that
+     * has it; typed on another provider it gets a hint and is never sent as a prompt.
+     */
+    fun dispatch(draft: String, provider: Provider): ChatCommand {
         if (!draft.startsWith('/')) return ChatCommand.Send
-        val name = draft.takeWhile { !it.isWhitespace() }
-        val args = draft.drop(name.length).trim()
-        if (name.equals("/btw", ignoreCase = true)) return ChatCommand.SideChat(args)
+        val token = draft.takeWhile { !it.isWhitespace() }
+        val args = draft.drop(token.length).trim()
+        val name = token.lowercase()
+        if (name == sideCommand(provider)) return ChatCommand.SideChat(args)
+        if (name == "/btw") return ChatCommand.Hint(R.string.wrong_side_cmd_codex)
+        if (name == "/side") return ChatCommand.Hint(R.string.wrong_side_cmd_btw)
         if (args.isNotEmpty()) return ChatCommand.Send
-        return when (name.lowercase()) {
+        return when (name) {
             "/diff" -> ChatCommand.Diff
             "/fork" -> ChatCommand.Fork
+            "/branch" -> if (provider == Provider.Claude) ChatCommand.Fork else ChatCommand.Send
             "/clear" -> ChatCommand.Clear
+            "/new" -> if (provider == Provider.Antigravity) ChatCommand.Send else ChatCommand.Clear
+            // Claude's other name for /clear.
+            "/reset" -> if (provider == Provider.Claude) ChatCommand.Clear else ChatCommand.Send
             else -> ChatCommand.Send
         }
     }

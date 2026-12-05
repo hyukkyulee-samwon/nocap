@@ -29,6 +29,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
@@ -66,13 +67,18 @@ internal fun Composer(
     }
     var value by draftState
     var manualPalette by rememberSaveable(thread.threadId) { mutableStateOf<Boolean?>(null) }
+    // What a palette opened from a button lists: every command for "/", skills first for "$".
+    var manualTrigger by rememberSaveable(thread.threadId) { mutableStateOf("/") }
     val focus = remember { FocusRequester() }
     val turn = thread.activeTurnId
     val canSteer = ComposerRules.canSteer(thread.provider, thread.status, turn, capability?.supportsSteer == true)
     val idle = turn == null && thread.status in setOf("idle", "error")
     val usable = canWrite && capability?.available == true
-    val action = remember(value.text) { SlashCommandRules.dispatch(value.text) }
+    val provider = thread.provider
+    val action = remember(value.text, provider) { ComposerRules.dispatch(value.text, provider) }
     fun canSubmit(current: ChatCommand = action) = when (current) {
+        // Another provider's side command is explained above the field, never sent.
+        is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
@@ -104,14 +110,14 @@ internal fun Composer(
                 else -> null
             }
             // A send that timed out had its text put back; a late ack means it was delivered after all.
-            if (draft == null && SlashCommandRules.promptForSend(value.text) == sent) value = TextFieldValue()
+            if (draft == null && ComposerRules.promptForSend(value.text) == sent) value = TextFieldValue()
             studio.consumeCommand(owner, command.id)
         }
     }
 
     fun submit() {
         val draft = value.text
-        val current = SlashCommandRules.dispatch(draft)
+        val current = ComposerRules.dispatch(draft, provider)
         if (!canSubmit(current)) return
         if (current != ChatCommand.Send) {
             if (onLocalCommand(current)) {
@@ -120,7 +126,7 @@ internal fun Composer(
             }
             return
         }
-        val text = SlashCommandRules.promptForSend(draft)
+        val text = ComposerRules.promptForSend(draft)
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
             else studio.sendTurn(thread.threadId, text, turnSettings)
         if (queued) {
@@ -130,35 +136,62 @@ internal fun Composer(
         }
     }
 
-    val provider = thread.provider
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val typedPrefix = (value.text.startsWith('/') || (provider == Provider.Codex && value.text.startsWith('$'))) &&
         value.text.none(Char::isWhitespace)
     val palette = manualPalette ?: typedPrefix
-    val filter = if (typedPrefix) value.text else "/"
-    val suggestions = remember(filter, provider, capability?.slashCommands) {
-        SlashCommandRules.suggestions(filter, provider, capability?.slashCommands.orEmpty())
+    val filter = when {
+        manualPalette == true -> manualTrigger
+        typedPrefix -> value.text
+        else -> "/"
+    }
+    val suggestions = remember(filter, provider, capability?.slashCommandEntries, capability?.slashCommands) {
+        ComposerRules.suggestions(filter, provider, capability?.slashCommandEntries.orEmpty(), capability?.slashCommands.orEmpty())
+    }
+    // The '/' and '$' buttons: each opens the palette on its own trigger, and closes it when it is already showing that list.
+    fun togglePalette(trigger: String) {
+        val open = palette && filter.startsWith(trigger)
+        if (!open && (value.text.isEmpty() || value.text == "/" || value.text == "$")) {
+            value = TextFieldValue(trigger, TextRange(1))
+            focus.requestFocus()
+        }
+        // A command already half typed keeps filtering the list it belongs to.
+        manualTrigger = if (typedPrefix && value.text.startsWith(trigger)) value.text else trigger
+        manualPalette = !open
     }
     Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (palette && suggestions.isEmpty()) {
+        if (action is ChatCommand.Hint) {
+            Text(stringResource(action.message, provider.label), Modifier.padding(horizontal = 8.dp), color = skin.accentInk,
+                style = MaterialTheme.typography.labelMedium)
+        } else if (palette && suggestions.isEmpty()) {
             Text(stringResource(R.string.slash_empty), Modifier.padding(horizontal = 8.dp), color = skin.inkMuted,
                 style = MaterialTheme.typography.labelSmall)
         } else if (palette) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (suggestion in suggestions) {
+                    val command = suggestion.command
                     Surface(onClick = {
                         val tail = if (typedPrefix) "" else value.text
-                        value = TextFieldValue("$suggestion $tail", TextRange(suggestion.length + 1))
+                        value = TextFieldValue("$command $tail", TextRange(command.length + 1))
                         manualPalette = null
                         focus.requestFocus()
                     }, shape = skin.chipShape,
                         color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            Text(suggestion, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelLarge)
-                            val description = SlashCommandRules.description(suggestion)
-                            Text(if (description != null) stringResource(description) else stringResource(R.string.slash_provider, provider.label),
-                                color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
+                        // A skill's description can run to a sentence or two; the chip shows where it starts.
+                        Column(Modifier.widthIn(max = 260.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                suggestion.argumentHint?.let {
+                                    Text(it, color = skin.inkMuted, fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            val ownWording = suggestion.descriptionRes
+                            Text(suggestion.description ?: if (ownWording != null) stringResource(ownWording)
+                                else stringResource(R.string.slash_provider, provider.label),
+                                color = skin.inkMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -196,14 +229,17 @@ internal fun Composer(
                     })
                 Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                     val paletteLabel = stringResource(R.string.slash_palette)
-                    IconButton(onClick = {
-                        if (!palette && value.text.isEmpty()) {
-                            value = TextFieldValue("/", TextRange(1))
-                            focus.requestFocus()
-                        }
-                        manualPalette = !palette
-                    }, modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
+                    IconButton(onClick = { togglePalette("/") },
+                        modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
                         Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                    }
+                    // Only Codex invokes skills with '$'.
+                    if (provider == Provider.Codex) {
+                        val skillsLabel = stringResource(R.string.skill_palette)
+                        IconButton(onClick = { togglePalette("$") },
+                            modifier = Modifier.size(40.dp).semantics { contentDescription = skillsLabel }) {
+                            Text(stringResource(R.string.skill_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                        }
                     }
                     Column(Modifier.weight(1f)) {
                         // Settings stay editable during a turn; they just take effect on the next one.
