@@ -45,6 +45,7 @@ struct AppState {
     account_locks: AccountLocks,
     codex_switch_lock: tokio::sync::Mutex<()>,
     claude_switch_lock: Arc<Mutex<()>>,
+    antigravity_switch_lock: Arc<Mutex<()>>,
     auto_start_pass_lock: tokio::sync::Mutex<()>,
     auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
@@ -186,7 +187,7 @@ async fn main() {
                        nocap status [--ko]\n  \
                        nocap refresh [--ko]\n  \
                        nocap run [--task T] [--dry-run] [prompt]\n  \
-                       nocap switch [email|label|id]   List or switch CLI accounts\n  \
+                       nocap switch [email|label|id]   List or switch local accounts\n  \
                        nocap open                  Open dashboard in browser\n  \
                        nocap update [--check]      Check or install latest update\n  \
                        nocap --mcp                 Run stdio MCP server\n  \
@@ -232,6 +233,7 @@ async fn main() {
         account_locks: AccountLocks::default(),
         codex_switch_lock: tokio::sync::Mutex::new(()),
         claude_switch_lock: Arc::new(Mutex::new(())),
+        antigravity_switch_lock: Arc::new(Mutex::new(())),
         auto_start_pass_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
         last_codex_failover: tokio::sync::Mutex::new(None),
@@ -420,6 +422,14 @@ async fn main() {
         });
     }
 
+    {
+        let lock = Arc::clone(&state.antigravity_switch_lock);
+        tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            providers::antigravity::refresh_active_local_email_cache().await;
+        });
+    }
+
     // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
         let st = Arc::clone(&state);
@@ -501,6 +511,7 @@ async fn main() {
         .route("/accounts/{id}/refresh", post(post_refresh_one))
         .route("/accounts/{id}/activate-codex", post(post_activate_codex))
         .route("/accounts/{id}/activate-claude", post(post_activate_claude))
+        .route("/accounts/{id}/activate-antigravity", post(post_activate_antigravity))
         .route("/accounts/{id}/start-5h", post(post_start_5h_window))
         .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
         .route("/accounts/{id}/open-usage", post(post_open_account_usage))
@@ -924,6 +935,7 @@ async fn discover_accounts(
 ) -> Result<(usize, usize), String> {
     // The local-default ID changes owners on switch. Keep the identity read and import together.
     let _switch_guard = state.claude_switch_lock.lock().await;
+    let _antigravity_guard = state.antigravity_switch_lock.lock().await;
     let existing = state.store.snapshot().await;
     let known_claude = existing
         .accounts
@@ -1019,7 +1031,7 @@ async fn discover_accounts(
                     && let Some(live) = acc.credentials.take()
                 {
                     acc.credentials = prev.credentials.clone();
-                    merge_live_claude_credentials(&mut acc, live);
+                    merge_live_credentials(&mut acc, live);
                 }
             }
             providers::sync_account(&state.http, &mut acc).await;
@@ -2296,9 +2308,30 @@ async fn post_activate_claude(
     // Complete credential rotation and native activation even if the client times out.
     let worker = Arc::clone(&state);
     let result = tokio::spawn(async move { activate_claude_internal(&worker, &id).await }).await;
-    match result.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into())) {
+    let result = result.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into()));
+    local_activation_response(&state, q, result, CLAUDE_ACCOUNT_NOT_FOUND).await
+}
+
+async fn post_activate_antigravity(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let worker = Arc::clone(&state);
+    let result = tokio::spawn(async move { activate_antigravity_internal(&worker, &id).await }).await;
+    let result = result.unwrap_or_else(|_| Err("Antigravity 계정 전환 작업이 중단되었습니다".into()));
+    local_activation_response(&state, q, result, ANTIGRAVITY_ACCOUNT_NOT_FOUND).await
+}
+
+async fn local_activation_response(
+    state: &Arc<AppState>,
+    q: LangQuery,
+    result: Result<(String, bool, Option<String>), String>,
+    not_found: &str,
+) -> axum::response::Response {
+    match result {
         Ok((activated_label, _, note)) => {
-            let dash = build_dashboard_full(&state, q.lang.as_deref().unwrap_or("en")).await;
+            let dash = build_dashboard_full(state, q.lang.as_deref().unwrap_or("en")).await;
             Json(serde_json::json!({
                 "ok": true,
                 "activated_label": activated_label,
@@ -2309,7 +2342,7 @@ async fn post_activate_claude(
             .into_response()
         }
         Err(e) => {
-            let status = if e == CLAUDE_ACCOUNT_NOT_FOUND {
+            let status = if e == not_found {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
@@ -2645,6 +2678,7 @@ async fn patch_auto_start_5h(
 }
 
 const CLAUDE_ACCOUNT_NOT_FOUND: &str = "Claude 계정을 찾을 수 없습니다";
+const ANTIGRAVITY_ACCOUNT_NOT_FOUND: &str = "Antigravity 계정을 찾을 수 없습니다";
 
 async fn activate_claude_internal(
     state: &Arc<AppState>,
@@ -2654,17 +2688,18 @@ async fn activate_claude_internal(
     switch_claude_account(&state.store, &state.http, &state.account_locks, target_id).await
 }
 
-fn merge_live_claude_credentials(account: &mut AccountRecord, live: AccountCredentials) {
+fn merge_live_credentials(account: &mut AccountRecord, live: AccountCredentials) {
     let Some(saved) = account.credentials.as_mut() else {
         account.credentials = Some(live);
         return;
     };
     // Background sync can have a newer refresh-token pair than the native client.
-    if live
-        .expires_at
-        .zip(saved.expires_at)
-        .is_some_and(|(local, vault)| local < vault)
-    {
+    let keep_saved = match (live.expires_at, saved.expires_at) {
+        (Some(local), Some(vault)) => local < vault,
+        (None, Some(_)) => account.provider == ProviderKind::Antigravity,
+        _ => false,
+    };
+    if keep_saved {
         return;
     }
     if let Some(token) = live.access_token.filter(|s| !s.trim().is_empty()) {
@@ -2686,9 +2721,9 @@ fn is_auth_error(error: &str) -> bool {
         .any(|s| lower.contains(s))
 }
 
-fn validate_claude_target(target: &AccountRecord) -> Result<(), String> {
-    if target.provider != ProviderKind::Claude || !target.enabled || target.credentials.is_none() {
-        return Err("전환 가능한 Claude 계정이 아닙니다".into());
+fn validate_switch_target(target: &AccountRecord, provider: ProviderKind) -> Result<(), String> {
+    if target.provider != provider || !target.enabled || target.credentials.is_none() {
+        return Err(format!("전환 가능한 {} 계정이 아닙니다", provider.display_name()));
     }
     Ok(())
 }
@@ -2705,7 +2740,7 @@ async fn switch_claude_account(
         .iter()
         .find(|acc| acc.id == target_id)
         .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
-    validate_claude_target(target)?;
+    validate_switch_target(target, ProviderKind::Claude)?;
     let active = providers::claude::read_active_local_full_identity();
     if let Some(outgoing) = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active) {
         let lock = locks.lock_for_account(&outgoing).await;
@@ -2729,7 +2764,7 @@ async fn switch_claude_account(
             store
                 .update_account(&outgoing, |acc| {
                     if providers::claude::matches_active_local_identity(acc, &observed) {
-                        merge_live_claude_credentials(acc, live);
+                        merge_live_credentials(acc, live);
                     }
                 })
                 .await?
@@ -2739,26 +2774,105 @@ async fn switch_claude_account(
 
     let lock = locks.lock_for_account(target_id).await;
     let _guard = lock.lock().await;
-    let mut target = store
+    let merged = sync_switch_target(
+        store, http, target_id, ProviderKind::Claude, CLAUDE_ACCOUNT_NOT_FOUND,
+    )
+    .await?;
+    let profile = providers::claude::fetch_profile_for_account(http, &merged).await;
+    let note = providers::claude::activate_local_account(&merged, profile.as_ref()).await?;
+    Ok((merged.label, false, note))
+}
+
+async fn activate_antigravity_internal(
+    state: &Arc<AppState>,
+    target_id: &str,
+) -> Result<(String, bool, Option<String>), String> {
+    let _switch_guard = state.antigravity_switch_lock.lock().await;
+    switch_antigravity_account(&state.store, &state.http, &state.account_locks, target_id).await
+}
+
+async fn switch_antigravity_account(
+    store: &Store,
+    http: &Client,
+    locks: &AccountLocks,
+    target_id: &str,
+) -> Result<(String, bool, Option<String>), String> {
+    let target = store
         .account_by_id(target_id)
         .await
-        .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
-    validate_claude_target(&target)?;
+        .ok_or(ANTIGRAVITY_ACCOUNT_NOT_FOUND)?;
+    validate_switch_target(&target, ProviderKind::Antigravity)?;
+
+    preserve_outgoing_antigravity_credentials(store, locks).await?;
+
+    let lock = locks.lock_for_account(target_id).await;
+    let _guard = lock.lock().await;
+    let merged = sync_switch_target(
+        store, http, target_id, ProviderKind::Antigravity, ANTIGRAVITY_ACCOUNT_NOT_FOUND,
+    )
+    .await?;
+    let note = providers::antigravity::activate_local_account(&merged).await?;
+    Ok((merged.label, false, note))
+}
+
+async fn preserve_outgoing_antigravity_credentials(store: &Store, locks: &AccountLocks) -> Result<(), String> {
+    // The native login can change after the dashboard identity was cached.
+    let Some((live, Some(email))) = providers::antigravity::read_local_auth_credentials().await else {
+        return Ok(());
+    };
+    let resolve_owner = |accounts: &[AccountRecord]| {
+        advisor::resolve_active_antigravity_account_id(accounts, Some(&email))
+    };
+    let Some(outgoing) = resolve_owner(&store.snapshot().await.accounts) else {
+        return Ok(());
+    };
+    let lock = locks.lock_for_account(&outgoing).await;
+    let _guard = lock.lock().await;
+    let changed = "기존 Antigravity 계정이 변경되었습니다. 다시 시도하세요";
+    if resolve_owner(&store.snapshot().await.accounts).as_ref() != Some(&outgoing) {
+        return Err(changed.into());
+    }
+    let mut same_owner = false;
+    store
+        .update_account(&outgoing, |acc| {
+            same_owner = resolve_owner(std::slice::from_ref(acc)).is_some();
+            if same_owner {
+                merge_live_credentials(acc, live);
+            }
+        })
+        .await?
+        .ok_or(changed)?;
+    if !same_owner {
+        return Err(changed.into());
+    }
+    Ok(())
+}
+
+// The caller holds the target account lock through sync, guarded merge and native activation.
+async fn sync_switch_target(
+    store: &Store,
+    http: &Client,
+    target_id: &str,
+    provider: ProviderKind,
+    not_found: &str,
+) -> Result<AccountRecord, String> {
+    let mut target = store.account_by_id(target_id).await.ok_or(not_found)?;
+    validate_switch_target(&target, provider)?;
     let previous = target.credentials.clone();
     providers::sync_account(http, &mut target).await;
     let merged = store
         .merge_sync_result_guarded(&target, previous.as_ref(), true)
         .await?
-        .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
-    if merged.credentials != target.credentials || !merged.enabled {
-        return Err("Claude 계정이 변경되었습니다. 다시 시도하세요".into());
+        .ok_or(not_found)?;
+    validate_switch_target(&merged, provider)?;
+    let name = provider.display_name();
+    if merged.credentials != target.credentials {
+        return Err(format!("{name} 계정이 변경되었습니다. 다시 시도하세요"));
     }
     if let Some(error) = merged.last_error.as_deref().filter(|e| is_auth_error(e)) {
-        return Err(format!("대상 Claude 계정 인증에 실패했습니다 ({error})"));
+        return Err(format!("대상 {name} 계정 인증에 실패했습니다 ({error})"));
     }
-    let profile = providers::claude::fetch_profile_for_account(http, &merged).await;
-    let note = providers::claude::activate_local_account(&merged, profile.as_ref()).await?;
-    Ok((merged.label, false, note))
+    Ok(merged)
 }
 
 /// Shared internal helper for switching `~/.codex/auth.json` + restarting the Codex local daemon.
@@ -3254,17 +3368,15 @@ fn resolve_telegram_switch<'a>(
     key: &str,
     prefix_only: bool,
 ) -> Result<&'a AccountRecord, &'static str> {
-    let supported = accounts
-        .iter()
-        .filter(|a| matches!(a.provider, ProviderKind::Claude | ProviderKind::Codex));
-    if !prefix_only && let Some(exact) = supported.clone().find(|a| a.id == key) {
+    if !prefix_only && let Some(exact) = accounts.iter().find(|a| a.id == key) {
         return (exact.enabled && exact.credentials.is_some())
             .then_some(exact)
             .ok_or("전환할 수 없는 계정입니다");
     }
     unique_switch_match(
-        supported
-            .filter(|a| a.enabled && a.credentials.is_some() && !key.is_empty() && a.id.starts_with(key)),
+        accounts.iter().filter(|a| {
+            a.enabled && a.credentials.is_some() && !key.is_empty() && a.id.starts_with(key)
+        }),
     )
 }
 
@@ -3294,7 +3406,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
                     let result = match acc.provider {
                         ProviderKind::Codex => activate_codex_internal(state, &acc.id).await,
                         ProviderKind::Claude => activate_claude_internal(state, &acc.id).await,
-                        ProviderKind::Antigravity => unreachable!(),
+                        ProviderKind::Antigravity => activate_antigravity_internal(state, &acc.id).await,
                     };
                     result.map(|switched| (acc.provider.display_name(), switched))
                 }
@@ -3304,7 +3416,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
                 Ok((provider, (label, restarted, note))) => {
                     let d_note = if restarted { " · 백그라운드 서버 재시작 완료" } else { "" };
                     let mut msg = format!(
-                        "⚡ <b>{provider} CLI 전환 완료</b>\n대상: <code>{}</code>{}",
+                        "⚡ <b>{provider} 계정 전환 완료</b>\n대상: <code>{}</code>{}",
                         telegram::escape_html(&label),
                         d_note
                     );
@@ -3546,14 +3658,14 @@ async fn handle_telegram_command(
             let accounts: Vec<&PublicAccount> = dash
                 .accounts
                 .iter()
-                .filter(|a| matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude) && a.enabled && a.has_credentials)
+                .filter(|a| a.enabled && a.has_credentials)
                 .collect();
             if accounts.is_empty() {
                 let _ = telegram::send_message(
                     &state.http,
                     token,
                     chat_id,
-                    "전환 가능한 Codex 또는 Claude 계정이 없습니다.",
+                    "전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.",
                     None,
                 )
                 .await;
@@ -3562,7 +3674,11 @@ async fn handle_telegram_command(
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for acc in accounts {
                 let rem = advisor::switch_weekly_percent(acc.provider, &acc.windows);
-                let badge = if acc.provider == ProviderKind::Claude { "CLD" } else { "CDX" };
+                let badge = match acc.provider {
+                    ProviderKind::Codex => "CDX",
+                    ProviderKind::Claude => "CLD",
+                    ProviderKind::Antigravity => "AGY",
+                };
                 let mark = if acc.is_active_local { "✅ " } else { "⚡ " };
                 rows.push(serde_json::json!([
                     {
@@ -3575,7 +3691,7 @@ async fn handle_telegram_command(
                 &state.http,
                 token,
                 chat_id,
-                "⚡ <b>전환할 Codex 또는 Claude CLI 계정을 선택하세요</b>",
+                "⚡ <b>전환할 Codex · Claude · Antigravity 계정을 선택하세요</b>",
                 Some(serde_json::json!({ "inline_keyboard": rows })),
             )
             .await
@@ -3632,7 +3748,7 @@ async fn handle_telegram_command(
 /cook — 🔥 지금 먼저 태울 1순위 & 잔여량\n\
 /status — 📊 전체 계정 상세 현황\n\
 /start5h — ⏱️ 유휴 5시간 타이머 즉시 시동\n\
-/switch — ⚡ Codex / Claude CLI 계정 원격 전환\n\
+/switch — ⚡ Codex · Claude · Antigravity 계정 원격 전환\n\
 /sessions — 💻 실행 중/최근 코딩 세션\n\
 /refresh — 🔄 전체 쿼터·리셋 뉴스 강제 새로고침";
             let _ = telegram::send_message(
@@ -3854,26 +3970,32 @@ mod account_switch_tests {
     }
 
     #[test]
-    fn telegram_resolves_exact_ids_before_unique_prefixes_across_both_providers() {
+    fn telegram_resolves_exact_ids_before_unique_prefixes_across_all_three_providers() {
         let mut disabled = account("key-disabled", ProviderKind::Codex);
         disabled.enabled = false;
+        let mut unsaved = account("key-local", ProviderKind::Antigravity);
+        unsaved.credentials = None;
         let accounts = [
             account("key-long", ProviderKind::Claude),
             account("key", ProviderKind::Codex),
             disabled,
             account("key-longer", ProviderKind::Antigravity),
+            unsaved,
         ];
         assert_eq!(resolve_telegram_switch(&accounts, "key", false).unwrap().id, "key");
         assert_eq!(
-            resolve_telegram_switch(&accounts, "key-l", false).unwrap().id,
+            resolve_telegram_switch(&accounts, "key-long", false).unwrap().id,
             "key-long"
         );
+        for key in ["key-longe", "key-longer"] {
+            assert_eq!(resolve_telegram_switch(&accounts, key, false).unwrap().id, "key-longer");
+        }
         assert!(
             resolve_telegram_switch(&accounts, "ke", false)
                 .unwrap_err()
                 .contains("여러")
         );
-        for key in ["key-d", "key-longer", ""] {
+        for key in ["key-l", "key-d", "key-local", ""] {
             assert!(resolve_telegram_switch(&accounts, key, false).is_err());
         }
     }
@@ -3926,17 +4048,17 @@ mod account_switch_tests {
         live.refresh_token = Some(" ".into());
         live.external_account_id = None;
         live.expires_at = Some(300);
-        merge_live_claude_credentials(&mut acc, live);
+        merge_live_credentials(&mut acc, live);
         let merged = acc.credentials.clone().unwrap();
         assert_eq!(merged.access_token.as_deref(), Some("rotated-access"));
         assert_eq!(merged.refresh_token, saved.refresh_token);
         assert_eq!(merged.external_account_id, saved.external_account_id);
         assert_eq!(merged.expires_at, Some(300));
-        merge_live_claude_credentials(&mut acc, saved);
+        merge_live_credentials(&mut acc, saved);
         assert_eq!(acc.credentials.as_ref(), Some(&merged));
         let mut next = merged;
         next.refresh_token = Some("rotated-refresh".into());
-        merge_live_claude_credentials(&mut acc, next.clone());
+        merge_live_credentials(&mut acc, next.clone());
         assert_eq!(acc.credentials, Some(next));
     }
 
@@ -3952,5 +4074,39 @@ mod account_switch_tests {
             assert!(is_auth_error(error));
         }
         assert!(!is_auth_error("HTTP 429"));
+    }
+
+    #[test]
+    fn antigravity_outgoing_tokens_require_at_least_the_saved_expiry() {
+        let mut acc = account("outgoing", ProviderKind::Antigravity);
+        let saved = acc.credentials.clone().unwrap();
+        let mut live = saved.clone();
+        live.refresh_token = Some("rotated".into());
+        live.access_token = Some("rotated-access".into());
+        live.external_account_id = None;
+        for expiry in [None, Some(199)] {
+            live.expires_at = expiry;
+            merge_live_credentials(&mut acc, live.clone());
+            assert_eq!(acc.credentials.as_ref(), Some(&saved));
+        }
+        live.expires_at = Some(200);
+        merge_live_credentials(&mut acc, live);
+        let merged = acc.credentials.unwrap();
+        assert_eq!(merged.refresh_token.as_deref(), Some("rotated"));
+        assert_eq!(merged.access_token.as_deref(), Some("rotated-access"));
+        assert_eq!(merged.external_account_id, saved.external_account_id);
+    }
+
+    #[test]
+    fn antigravity_target_requires_an_enabled_antigravity_account_with_credentials() {
+        let provider = ProviderKind::Antigravity;
+        let mut acc = account("target", provider);
+        assert!(validate_switch_target(&acc, provider).is_ok());
+        assert!(validate_switch_target(&account("other", ProviderKind::Codex), provider).is_err());
+        acc.enabled = false;
+        assert!(validate_switch_target(&acc, provider).is_err());
+        acc.enabled = true;
+        acc.credentials = None;
+        assert!(validate_switch_target(&acc, provider).is_err());
     }
 }

@@ -522,6 +522,23 @@ pub(crate) fn resolve_active_claude_account_id(
     best.cloned()
 }
 
+pub fn resolve_active_antigravity_account_id(
+    accounts: &[AccountRecord],
+    active_email: Option<&str>,
+) -> Option<String> {
+    let email = active_email.map(str::trim).filter(|email| !email.is_empty())?;
+    let mut matches = accounts.iter().filter(|acc| {
+        acc.enabled && acc.provider == ProviderKind::Antigravity
+            && acc.email.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(email))
+    });
+    let mut saved = matches.clone().filter(|acc| acc.credentials.is_some());
+    if let Some(first) = saved.next() {
+        return saved.next().is_none().then(|| first.id.clone());
+    }
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.id.clone())
+}
+
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
     let ko = lang.eq_ignore_ascii_case("ko");
     let now = Utc::now();
@@ -533,6 +550,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
     #[cfg(test)]
     let (active_codex_account_id, active_claude_identity) = (None::<String>, ActiveLocalIdentity::default());
     let active_claude_account_id = resolve_active_claude_account_id(&store.accounts, &active_claude_identity);
+    let active_antigravity_email = crate::providers::antigravity::cached_active_local_email();
+    let active_antigravity_account_id =
+        resolve_active_antigravity_account_id(&store.accounts, active_antigravity_email.as_deref());
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
@@ -1617,7 +1637,8 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                     .is_some_and(|ext| ext == aid)
             });
         let is_active_local = is_active_codex
-            || (acc.provider == ProviderKind::Claude && active_claude_account_id.as_ref() == Some(&acc.id));
+            || (acc.provider == ProviderKind::Claude && active_claude_account_id.as_ref() == Some(&acc.id))
+            || (acc.provider == ProviderKind::Antigravity && active_antigravity_account_id.as_ref() == Some(&acc.id));
 
         public_accounts.push(PublicAccount {
             id: acc.id.clone(),
@@ -1848,6 +1869,43 @@ mod tests {
             email: Some("USER@example.test".into()),
             ..Default::default()
         }
+    }
+
+    fn antigravity_login(id: &str) -> AccountRecord {
+        let mut acc = make_account(id, ProviderKind::Antigravity, "Ultra", 75.0, 48, &[]);
+        acc.email = Some("  User@example.test ".into());
+        acc
+    }
+
+    #[test]
+    fn active_antigravity_matches_a_single_enabled_email_case_insensitively() {
+        let mut disabled = antigravity_login("disabled");
+        disabled.enabled = false;
+        let accounts = [disabled, claude_login("claude"), antigravity_login("local")];
+        assert_eq!(
+            resolve_active_antigravity_account_id(&accounts, Some(" user@EXAMPLE.test ")).as_deref(),
+            Some("local")
+        );
+        for email in [None, Some(" "), Some("other@example.test")] {
+            assert_eq!(resolve_active_antigravity_account_id(&accounts, email), None);
+        }
+    }
+
+    #[test]
+    fn active_antigravity_prefers_one_credentialed_row_and_vetoes_ties() {
+        let email = Some("user@example.test");
+        let mut local = antigravity_login("local");
+        local.source = AccountSource::LocalAuto;
+        let mut accounts = [local, antigravity_login("oauth")];
+        assert_eq!(resolve_active_antigravity_account_id(&accounts, email), None);
+        let credentials = serde_json::from_value(serde_json::json!({"access_token": "example"})).unwrap();
+        accounts[1].credentials = Some(credentials);
+        for _ in 0..accounts.len() {
+            assert_eq!(resolve_active_antigravity_account_id(&accounts, email).as_deref(), Some("oauth"));
+            accounts.reverse();
+        }
+        accounts[0].credentials = accounts[1].credentials.clone();
+        assert_eq!(resolve_active_antigravity_account_id(&accounts, email), None);
     }
 
     #[test]
