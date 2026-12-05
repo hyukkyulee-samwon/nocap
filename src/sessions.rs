@@ -825,14 +825,7 @@ fn project_basename_in(cwd: Option<&str>, home: Option<&Path>) -> Option<String>
             .and_then(|n| n.to_str())
             .map(compose_hangul)
     };
-    // `<repo>/.nocap-worktrees/<name>[/sub/dir]` -> `<repo>`
-    if let Some((repo, _)) = c.split_once("/.nocap-worktrees/")
-        && let Some(name) = basename(repo)
-    {
-        return Some(name);
-    }
-    // `<repo>/.claude/worktrees/<name>[/sub/dir]` -> `<repo>`
-    if let Some((repo, _)) = c.split_once("/.claude/worktrees/")
+    if let Some((repo, _)) = agent_worktree(c)
         && let Some(name) = basename(repo)
     {
         return Some(name);
@@ -849,13 +842,26 @@ fn project_basename_in(cwd: Option<&str>, home: Option<&Path>) -> Option<String>
     basename(c)
 }
 
-/// `<repo>` for a `<repo>/.claude/worktrees/<name>[/sub/dir]` path whose worktree has been removed
-/// while the repository is still there. Agent worktrees are deleted once their branch lands, and
-/// a session left pointing at one can no longer be resumed or continued in place.
+/// The owning repository and checkout root of a path inside an agent worktree.
+fn agent_worktree(cwd: &str) -> Option<(&str, &Path)> {
+    let path = Path::new(cwd.trim());
+    for root in path.ancestors() {
+        let parent = root.parent()?;
+        let repo = if parent.ends_with(".nocap-worktrees") {
+            parent.parent()?
+        } else if parent.ends_with(".claude/worktrees") {
+            parent.parent()?.parent()?
+        } else {
+            continue;
+        };
+        return Some((repo.to_str()?, root));
+    }
+    None
+}
+
+/// Recover the owning repository only after the checkout itself has disappeared.
 fn deleted_worktree_repo(cwd: &str) -> Option<String> {
-    let (repo, rest) = cwd.trim().split_once("/.claude/worktrees/")?;
-    let name = rest.split('/').find(|part| !part.is_empty())?;
-    let worktree = Path::new(repo).join(".claude/worktrees").join(name);
+    let (repo, worktree) = agent_worktree(cwd)?;
     (matches!(worktree.try_exists(), Ok(false)) && Path::new(repo).is_dir())
         .then(|| repo.to_owned())
 }
@@ -1248,6 +1254,15 @@ fn normalize_lookup_path(raw: &str) -> String {
     }
 }
 
+fn project_name_for_cwd<'a>(roots: &'a HashMap<String, String>, cwd: &str) -> Option<&'a String> {
+    if let Some((repo, _)) = agent_worktree(cwd)
+        && let Some(name) = roots.get(&normalize_lookup_path(repo))
+    {
+        return Some(name);
+    }
+    roots.get(&normalize_lookup_path(cwd))
+}
+
 /// Codex Desktop's own record of a thread (`threads` in `~/.codex/state_5.sqlite`).
 #[derive(Debug, Clone, Default, PartialEq)]
 struct CodexDesktopMeta {
@@ -1361,7 +1376,7 @@ fn read_codex_desktop_index(db: &Path) -> Option<HashMap<String, CodexDesktopMet
         for meta in map.values_mut() {
             if meta.project_name.is_none()
                 && let Some(cwd) = meta.cwd.as_deref()
-                && let Some(name) = roots.get(&normalize_lookup_path(cwd))
+                && let Some(name) = project_name_for_cwd(&roots, cwd)
             {
                 meta.project_name = Some(name.clone());
             }
@@ -1495,7 +1510,7 @@ fn parse_antigravity_summaries_with_projects(
             .and_then(|pid| by_id.get(pid).cloned())
             .or_else(|| {
                 cwd.as_deref()
-                    .and_then(|c| by_path.get(&normalize_lookup_path(c)).cloned())
+                    .and_then(|c| project_name_for_cwd(by_path, c).cloned())
             });
         map.insert(
             id.to_owned(),
@@ -2909,7 +2924,7 @@ impl TranscriptFile {
                         summary
                             .cwd
                             .as_deref()
-                            .and_then(|c| indexes.codex_project_roots.get(&normalize_lookup_path(c)))
+                            .and_then(|c| project_name_for_cwd(&indexes.codex_project_roots, c))
                     })
                 {
                     summary.project = Some(renamed.clone());
@@ -3312,10 +3327,7 @@ fn workspace_folder(cwd: &str) -> Option<String> {
     {
         return None;
     }
-    let path = match path.split_once("/.claude/worktrees/") {
-        Some((repo, _)) => repo,
-        None => path,
-    };
+    let path = agent_worktree(path).map_or(path, |(repo, _)| repo);
     (Path::new(path).is_absolute() && Path::new(path).is_dir()).then(|| compose_hangul(path))
 }
 
@@ -6489,6 +6501,39 @@ mod tests {
         let sessions = list();
         let moved = sessions.iter().find(|s| s.id == "cl-alive").unwrap();
         assert_eq!(moved.cwd.as_deref(), Some(repo));
+    }
+
+    #[test]
+    fn nocap_worktree_sessions_retain_the_renamed_project_after_deletion() {
+        let f = Fixture::new();
+        let repo = f.root.join(KOREAN_DIR);
+        let checkout = repo.join(".nocap-worktrees/topic");
+        let nested = checkout.join("src");
+        fs::create_dir_all(&nested).unwrap();
+        let mut indexes = SessionIndexes::default();
+        let owner_key = compose_hangul(repo.to_str().unwrap());
+        indexes.codex_project_roots = Arc::new(parse_codex_project_roots(&format!("{owner_key}\tRenamed project")));
+        for (id, cwd) in [("checkout", &checkout), ("nested", &nested)] {
+            codex_rollout(&f, id, json!({"id":id,"cwd":cwd}), "Work on topic", 100);
+            assert_eq!(deleted_worktree_repo(cwd.to_str().unwrap()), None);
+            assert_eq!(workspace_folder(cwd.to_str().unwrap()).as_deref(), Some(owner_key.as_str()));
+        }
+        let list = || list_sessions_in(&f.root, 10, false, &indexes, f.now);
+        let sessions = list();
+        assert_eq!(sessions.len(), 2);
+        for s in &sessions {
+            assert_eq!(s.project.as_deref(), Some("Renamed project"));
+            assert!(Path::new(s.cwd.as_deref().unwrap()).starts_with(&checkout));
+        }
+        fs::remove_dir(&nested).unwrap();
+        assert_eq!(deleted_worktree_repo(nested.to_str().unwrap()), None);
+        fs::remove_dir(&checkout).unwrap();
+        let recovered = list();
+        assert_eq!(recovered.len(), 2);
+        for s in recovered {
+            assert_eq!(s.cwd.as_deref(), repo.to_str());
+            assert_eq!(s.project.as_deref(), Some("Renamed project"));
+        }
     }
 
     fn summary_at(
