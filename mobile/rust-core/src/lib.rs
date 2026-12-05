@@ -4,7 +4,9 @@ pub mod reconnect;
 pub mod state;
 
 pub use client::{MobileCoreEngine, NormalizedEndpoints, pair_device, validate_endpoint_url};
-pub use state::{ConnectionStatus, MobileStateStore, MobileUiState};
+pub use state::{
+    ConnectionStatus, MobileStateStore, MobileUiState, RemoteBootstrap, RemoteRecentSession,
+};
 
 pub fn mobile_core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -99,7 +101,7 @@ mod tests {
         assert!(one.next_delay_ms() <= 1000);
         assert_eq!(one.attempt(), 1);
         assert!(should_retry(ServerClose) && should_retry(TransientNetwork));
-        for reason in [AuthRevoked, ManualDisconnect, TlsError] {
+        for reason in [AuthRevoked, ManualDisconnect, TlsError, UpdateRequired] {
             assert!(!should_retry(reason));
         }
     }
