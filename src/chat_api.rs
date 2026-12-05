@@ -566,6 +566,246 @@ pub async fn get_harness_threads(State(state): State<Arc<AppState>>) -> impl Int
     Json(state.harness.list_threads())
 }
 
+pub mod desktop_harness {
+    use super::*;
+    use axum::response::Response;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use chat_protocol::{AttachmentUploadResponse, SlashCommandInfo};
+    use std::{
+        fs,
+        io::{self, Write},
+    };
+
+    const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+    const MAX_ENCODED_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+    pub const REQUEST_LIMIT: usize = MAX_ENCODED_BYTES + 4096;
+
+    #[derive(Deserialize)]
+    pub struct CommandsQuery {
+        provider: Provider,
+        cwd: Option<String>,
+    }
+
+    fn error(status: StatusCode, code: &'static str) -> Response {
+        (status, Json(serde_json::json!({ "error": code }))).into_response()
+    }
+
+    pub async fn commands(
+        State(state): State<Arc<AppState>>,
+        Query(query): Query<CommandsQuery>,
+    ) -> Result<Json<Vec<SlashCommandInfo>>, Response> {
+        let live = state.harness.live_commands(query.provider);
+        tokio::task::spawn_blocking(move || {
+            harness::commands::discover_commands(query.provider, query.cwd.as_deref(), &live)
+        })
+        .await
+        .map(Json)
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "discovery_failed"))
+    }
+
+    #[derive(Deserialize)]
+    pub struct FilesQuery {
+        cwd: String,
+        #[serde(default)]
+        q: String,
+    }
+
+    pub async fn files(Query(query): Query<FilesQuery>) -> Response {
+        match tokio::task::spawn_blocking(move || {
+            harness::commands::workspace_files(&query.cwd, &query.q)
+        })
+        .await
+        {
+            Ok(Ok(files)) => Json(files).into_response(),
+            Ok(Err(_)) => error(StatusCode::BAD_REQUEST, "invalid_workspace"),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "discovery_failed"),
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct Upload {
+        name: String,
+        mime: String,
+        data_base64: String,
+    }
+
+    fn filename(name: &str, ext: &str) -> String {
+        let basename = name.rsplit(['/', '\\']).next().unwrap_or("");
+        let stem = basename.rsplit_once('.').map_or(basename, |(stem, _)| stem);
+        let safe: String = stem
+            .chars()
+            .take(100)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = safe.trim_matches(['.', '_', '-']);
+        format!("{}.{ext}", if stem.is_empty() { "image" } else { stem })
+    }
+
+    fn save_private(dir: &FsPath, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let directory = dir.symlink_metadata()?;
+        if !directory.is_dir() || directory.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe attachment directory",
+            ));
+        }
+        let path = dir.join(format!("{}-{name}", Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let write = (|| {
+            // A shared temp root can contain a private directory owned by another user.
+            if file.metadata()?.uid() != directory.uid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "foreign attachment directory",
+                ));
+            }
+            file.write_all(bytes)
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    type UploadError = (StatusCode, &'static str);
+
+    fn store_upload(dir: &FsPath, upload: Upload) -> Result<AttachmentUploadResponse, UploadError> {
+        let ext = match upload.mime.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type")),
+        };
+        let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large");
+        if upload.data_base64.len() > MAX_ENCODED_BYTES {
+            return Err(too_large);
+        }
+        let bytes = STANDARD
+            .decode(upload.data_base64)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_base64"))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(too_large);
+        }
+        if bytes.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "empty_attachment"));
+        }
+        let name = filename(&upload.name, ext);
+        let path = save_private(dir, &name, &bytes)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"))?;
+        Ok(AttachmentUploadResponse {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            size: bytes.len() as u64,
+        })
+    }
+
+    pub async fn attachments(Json(upload): Json<Upload>) -> Response {
+        let dir = std::env::temp_dir().join("nocap-attachments");
+        match tokio::task::spawn_blocking(move || store_upload(&dir, upload)).await {
+            Ok(Ok(file)) => Json(file).into_response(),
+            Ok(Err((status, code))) => error(status, code),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        fn upload(mime: &str, data: String) -> Upload {
+            Upload {
+                name: "../../folder\\my screen.exe".into(),
+                mime: mime.into(),
+                data_base64: data,
+            }
+        }
+
+        #[test]
+        fn images_have_unique_private_paths_and_mime_extensions() {
+            let dir = std::env::temp_dir().join(format!("nocap-upload-test-{}", Uuid::new_v4()));
+            for (mime, ext) in [
+                ("image/png", "png"),
+                ("image/jpeg", "jpg"),
+                ("image/webp", "webp"),
+                ("image/gif", "gif"),
+            ] {
+                let write =
+                    || store_upload(&dir, upload(mime, STANDARD.encode(b"fixture"))).unwrap();
+                let first = write();
+                let second = write();
+                assert_ne!(first.path, second.path);
+                assert_eq!(first.name, format!("my_screen.{ext}"));
+                assert_eq!(first.size, 7);
+                let path = FsPath::new(&first.path);
+                assert_eq!(path.parent(), Some(dir.as_path()));
+                assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+                assert_eq!(fs::read(path).unwrap(), b"fixture");
+            }
+            let alias = dir.with_extension("link");
+            symlink(&dir, &alias).unwrap();
+            assert!(store_upload(&alias, upload("image/png", STANDARD.encode(b"x"))).is_err());
+            fs::remove_file(alias).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn validates_encoded_and_decoded_size_before_writing() {
+            let dir = std::env::temp_dir().join(format!("nocap-upload-test-{}", Uuid::new_v4()));
+            for (mime, data, status) in [
+                (
+                    "image/svg+xml",
+                    "AAAA".into(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ),
+                ("image/png", "%%%".into(), StatusCode::BAD_REQUEST),
+                ("image/png", String::new(), StatusCode::BAD_REQUEST),
+                (
+                    "image/png",
+                    "A".repeat(MAX_ENCODED_BYTES + 1),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ),
+                (
+                    "image/png",
+                    STANDARD.encode(vec![0; MAX_IMAGE_BYTES + 1]),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ),
+            ] {
+                assert_eq!(
+                    store_upload(&dir, upload(mime, data)).unwrap_err().0,
+                    status
+                );
+                assert!(!dir.exists());
+            }
+            let saved = store_upload(
+                &dir,
+                upload("image/png", STANDARD.encode(vec![0; MAX_IMAGE_BYTES])),
+            )
+            .unwrap();
+            assert_eq!(saved.size, MAX_IMAGE_BYTES as u64);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct CreateThreadReq {
     pub provider: Provider,
