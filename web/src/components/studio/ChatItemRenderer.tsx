@@ -1,4 +1,4 @@
-import { Children, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Children, memo, useId, useMemo, useState, type ReactNode } from 'react';
 import {
   Bot, Brain, Check, ChevronRight, Circle, CircleDot, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal,
   TriangleAlert, Wrench, type LucideIcon,
@@ -204,37 +204,129 @@ function claudePatch(item: ChatItem) {
 // The unified diff an item contributes to its turn, whichever provider made it.
 export function itemDiff(item: ChatItem) {
   if (item.kind === 'file_change' || item.kind === 'diff') return item.diff ?? item.text;
-  return item.kind === 'tool_call' ? claudePatch(item) : '';
+  return item.kind === 'tool_call' ? item.diff || claudePatch(item) : '';
 }
 
 const toolIcons: Record<string, LucideIcon> = {
   Bash: Terminal, BashOutput: Terminal, Read: FileText, Write: Pencil, Edit: Pencil, MultiEdit: Pencil, NotebookEdit: Pencil,
   Grep: Search, Glob: Search, WebSearch: Globe, WebFetch: Globe, TodoWrite: ListChecks, Task: Bot, Agent: Bot,
+  run_command: Terminal, send_command_input: Terminal, command_status: Terminal, exec_command: Terminal, write_stdin: Terminal,
+  read_file: FileText, view_file: FileText,
+  edit_file: Pencil, write_file: Pencil, write_to_file: Pencil, replace_file_content: Pencil,
+  multi_replace_file_content: Pencil, sed_file: Pencil, notebook_edit: Pencil, apply_patch: Pencil,
+  grep_search: Search, find_by_name: Search, list_dir: Search,
+  search_web: Globe, read_url_content: Globe, open_browser_url: Globe, read_browser_page: Globe, browser_subagent: Globe,
+  invoke_subagent: Bot, define_subagent: Bot, manage_subagents: Bot, update_steps: ListChecks, update_focus: ListChecks,
 };
 const claudeArguments = ['file_path', 'notebook_path', 'path', 'command', 'pattern', 'query', 'url', 'description', 'skill', 'prompt'];
 
-// How each CLI itself names a tool call: Claude prints `Read(path)`, Codex a
-// past-tense verb, Antigravity the step name.
-function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean) {
+type StepSummary = {
+  icon: LucideIcon; name: string; detail?: string; call?: boolean;
+  runsCommand?: boolean; command?: string; output?: string;
+};
+
+function shortPath(path?: string) {
+  const parts = path?.split(/[/\\]/).filter(Boolean);
+  return parts && parts.length > 2 ? '…/' + parts.slice(-2).join('/') : path;
+}
+
+function lineNumber(value: JsonValue | undefined) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return typeof value === 'string' && /^\d+$/.test(value) ? value : undefined;
+}
+
+function durationOf(item: ChatItem) {
+  const value = record(item.metadata)?.duration_seconds;
+  const seconds = typeof value === 'number' ? value : Number(string(value));
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+}
+
+const durationLabel = (seconds: number) => `${Number(seconds.toFixed(1))}s`;
+
+function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean): StepSummary {
   const meta = record(item.metadata);
   const subagent = item.kind === 'subagent';
   const generic = item.title || item.tool_name || (subagent ? (ko ? '하위 에이전트' : 'Subagent') : (ko ? '도구 호출' : 'Tool call'));
+  if (item.kind === 'reasoning') {
+    const active = phaseOf(item.status) === 'active';
+    return { icon: Brain, name: active ? (ko ? '생각하는 중' : 'Thinking') : (ko ? '생각함' : 'Thought') };
+  }
+  if (provider === 'antigravity') {
+    const info = record(meta?.tool_info) ?? record(meta?.subagent_info);
+    const params = record(info?.parameters);
+    const tool = string(info?.name) ?? string(item.tool_name) ?? (item.kind === 'command' ? 'run_command' : item.title);
+    const base = { icon: toolIcons[tool ?? ''] ?? (subagent ? Bot : Wrench), output: string(info?.output) };
+    const hint = string(params?.toolSummary) ?? string(info?.description) ?? string(info?.summary);
+    switch (tool) {
+      case 'run_command': {
+        const commandLine = string(params?.CommandLine);
+        return { ...base, name: ko ? '명령 실행' : 'Ran command', detail: item.command ?? string(params?.toolSummary) ?? commandLine,
+          runsCommand: true, command: item.command ?? commandLine };
+      }
+      case 'read_file':
+      case 'view_file': {
+        const path = shortPath(string(params?.Path) ?? item.title);
+        const start = lineNumber(params?.StartLine);
+        const end = lineNumber(params?.EndLine);
+        const range = start && end ? `${start}-${end}` : start ?? end;
+        return { ...base, name: ko ? '파일 읽기' : 'Read file', detail: (path ?? '') + (range ? '#L' + range : '') };
+      }
+      case 'edit_file':
+      case 'replace_file_content':
+      case 'multi_replace_file_content':
+      case 'sed_file':
+      case 'notebook_edit':
+        return { ...base, name: ko ? '파일 수정' : 'Edited file', detail: shortPath(string(params?.Path ?? params?.TargetFile) ?? item.title) };
+      case 'write_file':
+      case 'write_to_file':
+        return { ...base, name: ko ? '파일 작성' : 'Wrote file', detail: shortPath(string(params?.Path ?? params?.TargetFile) ?? item.title) };
+      case 'grep_search':
+      case 'find_by_name':
+      case 'list_dir':
+        return { ...base, name: ko ? '검색' : 'Searched', detail: string(params?.Query ?? params?.Pattern ?? params?.Path ?? item.title) };
+      case 'search_web':
+      case 'read_url_content':
+        return { ...base, name: ko ? '웹 검색' : 'Web search', detail: string(params?.query ?? params?.Url ?? item.title) };
+      case 'send_command_input': return { ...base, name: ko ? '터미널 입력' : 'Sent terminal input', detail: hint };
+      case 'command_status': return { ...base, name: ko ? '명령 상태 확인' : 'Checked command status', detail: hint };
+      case 'open_browser_url': return { ...base, name: ko ? '페이지 열기' : 'Opened page', detail: string(params?.Url) ?? hint };
+      case 'read_browser_page': return { ...base, name: ko ? '페이지 읽기' : 'Read page', detail: string(params?.Url) ?? hint };
+      case 'browser_subagent': return { ...base, name: ko ? '브라우저 작업' : 'Browser task', detail: hint };
+      case 'invoke_subagent': return { ...base, name: ko ? '에이전트 실행' : 'Ran agent', detail: hint };
+      case 'define_subagent': return { ...base, name: ko ? '에이전트 정의' : 'Defined agent', detail: hint };
+      case 'manage_subagents': return { ...base, name: ko ? '에이전트 관리' : 'Managed agents', detail: hint };
+      case 'update_steps': return { ...base, name: ko ? '계획 업데이트' : 'Updated plan', detail: hint };
+      case 'update_focus': return { ...base, name: ko ? '작업 초점 변경' : 'Updated focus', detail: hint };
+    }
+    if (item.kind === 'tool_call' || subagent) return { ...base, name: item.title || tool || generic, detail: hint };
+  }
+  const claude = provider === 'claude';
+  if (item.kind === 'command') {
+    const active = phaseOf(item.status) === 'active';
+    return { icon: Terminal, name: claude ? 'Bash' : active ? (ko ? '실행 중' : 'Running') : (ko ? '실행함' : 'Ran'),
+      call: claude, detail: item.command ?? item.title ?? (ko ? '터미널' : 'Terminal'), runsCommand: true, command: item.command };
+  }
+  if (item.kind === 'file_change' || item.kind === 'diff') {
+    const changes = meta?.changes;
+    const paths = Array.isArray(changes) ? changes.flatMap(change => string(record(change)?.path) ?? []) : [];
+    const files = paths.map(path => path.split('/').pop()).join(', ');
+    const verb = claude ? 'Update' : (ko ? '수정함' : 'Edited');
+    return { icon: Pencil, name: item.title || (files ? verb : (ko ? '파일 변경' : 'File changes')),
+      call: claude && !item.title && !!files, detail: item.title ? undefined : files || undefined };
+  }
   const icon = subagent ? Bot : toolIcons[item.tool_name ?? ''] ?? Wrench;
   if (provider === 'claude' && item.tool_name) {
     const input = record(record(meta?.block)?.input);
     const key = claudeArguments.find(name => string(input?.[name]));
-    return { icon, name: item.tool_name, detail: key && string(input?.[key]), call: true };
+    return { icon, name: item.tool_name, detail: key && string(input?.[key]), call: true, runsCommand: item.tool_name === 'Bash' };
   }
   if (provider === 'codex') {
     const type = string(meta?.type);
     if (type === 'webSearch') return { icon: Globe, name: ko ? '검색함' : 'Searched', detail: string(meta?.query) };
     if (subagent) return { icon, name: ko ? '에이전트 실행함' : 'Ran agent', detail: string(meta?.prompt) ?? item.tool_name };
     const tool = [string(meta?.server), item.tool_name].filter(Boolean).join('.');
-    if (tool) return { icon, name: ko ? '호출함' : 'Called', detail: tool };
-  }
-  if (provider === 'antigravity') {
-    const info = record(meta?.tool_info) ?? record(meta?.subagent_info);
-    return { icon, name: generic, detail: string(info?.description) ?? string(info?.summary) };
+    if (tool) return { icon, name: ko ? '호출함' : 'Called', detail: tool,
+      runsCommand: item.tool_name === 'exec_command' || item.tool_name === 'run_command' };
   }
   return { icon, name: generic };
 }
@@ -243,7 +335,7 @@ type Phase = 'active' | 'done' | 'failed' | 'stopped' | 'other';
 function phaseOf(status?: string): Phase | undefined {
   if (!status) return undefined;
   const state = status.toLowerCase().replace(/[\s_-]/g, '');
-  if (['inprogress', 'running', 'pending', 'started', 'active'].includes(state)) return 'active';
+  if (['inprogress', 'running', 'pending', 'started', 'active', 'streaming'].includes(state)) return 'active';
   if (['completed', 'complete', 'success', 'succeeded', 'done'].includes(state)) return 'done';
   if (['failed', 'error', 'errored'].includes(state)) return 'failed';
   if (['declined', 'denied', 'cancelled', 'canceled', 'interrupted'].includes(state)) return 'stopped';
@@ -264,23 +356,24 @@ function StatusNote({ status, ko }: { status?: string; ko: boolean }) {
 
 // One step of the assistant's work: a quiet row — status dot, icon, name, the
 // argument as a code chip, `+N −M` — that unfolds its body under a hairline rule.
-function Step({ ko, icon: Icon, name, detail, call, status, stat, open, onToggle, preview, children }: {
+function Step({ ko, icon: Icon, name, detail, call, status, duration, stat, open, onToggle, preview, children }: {
   ko: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string;
-  stat?: ReactNode; open: boolean; onToggle: () => void; preview?: ReactNode; children?: ReactNode;
+  duration?: number; stat?: ReactNode; open: boolean; onToggle: () => void; preview?: ReactNode; children?: ReactNode;
 }) {
   const phase = phaseOf(status);
   const state = phase && phase !== 'other' ? phaseLabels[phase][ko ? 1 : 0] : undefined;
-  const brief = detail?.trim().split('\n')[0].slice(0, 160);
-  const body = Children.count(children) > 0 ? children : null;
+  const brief = detail?.trim().slice(0, 160).split('\n', 1)[0];
+  const body = Children.toArray(children).length > 0 ? children : null;
   const below = open ? body : preview;
   const dot = phase === 'active' ? 'animate-pulse motion-reduce:animate-none bg-[var(--chat-accent)]' : phase === 'failed' ? 'bg-[var(--danger-ink)]'
     : phase === 'done' ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]';
   const row = <>
     <span role={state ? 'img' : undefined} aria-label={state} aria-hidden={state ? undefined : true} className={'size-1.5 shrink-0 rounded-full ' + dot}/>
     <Icon size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-    <span className={'shrink-0 font-medium text-[var(--ink)] ' + (call ? 'font-mono text-[12px]' : '')}>{name}</span>
+    <span className={'min-w-0 truncate font-medium text-[var(--ink)] ' + (call ? 'font-mono text-[12px]' : '')}>{name}</span>
     {brief && <code title={detail} className="min-w-0 truncate rounded bg-[var(--surface-subtle)] px-1.5 py-px font-mono text-[11.5px] text-[var(--ink-secondary)]">{brief}</code>}
     {stat}
+    {duration !== undefined && <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">{durationLabel(duration)}</span>}
     <StatusNote status={status} ko={ko}/>
   </>;
   const rowClass = 'flex max-w-full min-w-0 items-center gap-2 rounded-md py-0.5 text-left text-[13px] text-[var(--ink-secondary)]';
@@ -317,71 +410,42 @@ function resultPreview(text: string, ko: boolean) {
   </>;
 }
 
-function ToolGroup({ item, provider, ko, children }: {
+function WorkStep({ item, provider, ko, children }: {
   item: ChatItem; provider: ProviderKind; ko: boolean; children?: ReactNode;
 }) {
-  const hasChildren = Children.count(children) > 0;
-  // Owned here so a streaming re-render cannot reopen a group the user closed.
-  const [open, setOpen] = useState(Boolean(hasChildren));
+  const [choice, setChoice] = useState<boolean>();
   const [raw, setRaw] = useState(false);
-  const chosen = useRef(false);
-  useEffect(() => {
-    // Reveal the first child of a group once, unless the user already chose.
-    if (hasChildren && !chosen.current) setOpen(true);
-  }, [hasChildren]);
-  const { icon, name, detail, call } = toolSummary(item, provider, ko);
+  const hasChildren = Children.count(children) > 0;
+  const { icon, name, detail, call, command, output: legacyOutput } = toolSummary(item, provider, ko);
+  const text = item.text || legacyOutput || '';
+  const phase = phaseOf(item.status);
+  const tool = item.kind === 'tool_call' || item.kind === 'subagent';
+  const file = item.kind === 'file_change' || item.kind === 'diff';
   const patch = itemDiff(item);
-  const subagent = item.kind === 'subagent';
+  const open = choice ?? (hasChildren || file || (item.kind === 'command' && (phase === 'active' || phase === 'failed')));
+  const preview = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command')
+    ? resultPreview(text, ko) : undefined;
+
+  let content: ReactNode;
+  if (patch) content = <UnifiedDiff diff={patch} ko={ko}/>;
+  else if (item.kind === 'command' || command) {
+    if (command || item.cwd || text) content = <TerminalBlock command={command} cwd={item.cwd} text={text}/>;
+  } else if (text) {
+    content = item.kind === 'subagent' || item.kind === 'reasoning'
+      ? <LazyMarkdownContent compact text={text}/>
+      : <pre className={output + ' max-h-60'}>{text}</pre>;
+  }
+
   return <Step ko={ko} icon={icon} name={name} detail={detail} call={call} status={item.status}
-    stat={patch ? <DiffStat diff={patch}/> : undefined} open={open} onToggle={() => { chosen.current = true; setOpen(value => !value); }}
-    preview={provider === 'claude' && !patch && !subagent && item.text ? resultPreview(item.text, ko) : undefined}>
-    {patch ? <UnifiedDiff diff={patch} ko={ko}/> : item.text && (subagent
-      ? <LazyMarkdownContent compact text={item.text}/>
-      : <pre className={output + ' max-h-60'}>{item.text}</pre>)}
+    duration={durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : undefined}
+    open={open} onToggle={() => setChoice(!open)} preview={preview}>
+    {content}
     {hasChildren && <div className="space-y-2">{children}</div>}
-    {item.metadata != null && <div>
+    {tool && item.metadata != null && <div>
       <button type="button" aria-expanded={raw} onClick={() => setRaw(value => !value)}
         className="rounded px-1 text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]">Raw</button>
       {raw && <pre className="mt-1 max-h-60 overflow-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] p-2 font-mono text-[10.5px] text-[var(--ink-secondary)]">{JSON.stringify(item.metadata, null, 2)}</pre>}
     </div>}
-  </Step>;
-}
-
-// Reasoning stays folded until asked for.
-function Reasoning({ item, ko }: { item: ChatItem; ko: boolean }) {
-  const [open, setOpen] = useState(false);
-  if (!item.text?.trim()) return null;
-  const active = phaseOf(item.status) === 'active';
-  return <Step ko={ko} icon={Brain} status={active ? item.status : undefined} open={open} onToggle={() => setOpen(value => !value)}
-    name={active ? (ko ? '생각하는 중' : 'Thinking') : (ko ? '생각함' : 'Thought')}>
-    <LazyMarkdownContent compact text={item.text}/>
-  </Step>;
-}
-
-function Command({ item, provider, ko }: { item: ChatItem; provider: ProviderKind; ko: boolean }) {
-  const phase = phaseOf(item.status);
-  // A finished command folds to its row; a live or failed one shows its output.
-  const [open, setOpen] = useState(phase === 'active' || phase === 'failed');
-  const label = item.command ?? item.title ?? (ko ? '터미널' : 'Terminal');
-  const claude = provider === 'claude';
-  const name = claude ? 'Bash' : phase === 'active' ? (ko ? '실행 중' : 'Running') : (ko ? '실행함' : 'Ran');
-  return <Step ko={ko} icon={Terminal} name={name} detail={label} call={claude} status={item.status} open={open}
-    onToggle={() => setOpen(value => !value)} preview={claude ? resultPreview(item.text, ko) : undefined}>
-    {(item.command || item.cwd || item.text) && <TerminalBlock command={item.command} cwd={item.cwd} text={item.text}/>}
-  </Step>;
-}
-
-function FileChange({ item, provider, ko }: { item: ChatItem; provider: ProviderKind; ko: boolean }) {
-  const [open, setOpen] = useState(true);
-  const diff = itemDiff(item);
-  const changes = record(item.metadata)?.changes;
-  const paths = Array.isArray(changes) ? changes.flatMap(change => string(record(change)?.path) ?? []) : [];
-  const files = paths.map(path => path.split('/').pop()).join(', ');
-  const verb = provider === 'claude' ? 'Update' : (ko ? '수정함' : 'Edited');
-  return <Step ko={ko} icon={Pencil} call={provider === 'claude' && !item.title && !!files}
-    name={item.title || (files ? verb : (ko ? '파일 변경' : 'File changes'))} detail={item.title ? undefined : files || undefined}
-    status={item.status} stat={<DiffStat diff={diff}/>} open={open} onToggle={() => setOpen(value => !value)}>
-    {diff && <UnifiedDiff diff={diff} ko={ko}/>}
   </Step>;
 }
 
@@ -393,13 +457,13 @@ const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, c
     case 'message':
       return <ChatMessage role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko}
         bare={bare} lead={lead} streaming={streaming}/>;
-    case 'reasoning': return <Reasoning item={item} ko={ko}/>;
-    case 'command': return <Command item={item} provider={provider} ko={ko}/>;
+    case 'reasoning':
+    case 'command':
     case 'file_change':
-    case 'diff': return <FileChange item={item} provider={provider} ko={ko}/>;
+    case 'diff':
     case 'tool_call':
     case 'subagent':
-      return <ToolGroup item={item} provider={provider} ko={ko}>{children}</ToolGroup>;
+      return <WorkStep item={item} provider={provider} ko={ko}>{children}</WorkStep>;
     case 'plan':
       return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko}/> : null;
     case 'artifact':
@@ -426,6 +490,94 @@ const isHiddenArtifact = (item: ChatItem) =>
   || (item.kind === 'plan' && !item.plan_steps?.length && !item.text?.trim());
 const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_change', 'diff', 'tool_call', 'subagent']);
 
+// Parent correlation has already been resolved. Only consecutive siblings
+// share a disclosure, so messages and plans retain their timeline positions.
+function activityRuns(items: ChatItem[]) {
+  const rows: ChatItem[][] = [];
+  let run: ChatItem[] | undefined;
+  for (const item of items) {
+    if (stepKinds.has(item.kind)) {
+      if (!run) {
+        run = [];
+        rows.push(run);
+      }
+      run.push(item);
+    } else {
+      run = undefined;
+      rows.push([item]);
+    }
+  }
+  return rows;
+}
+
+function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, ko: boolean) {
+  let count = 0, commands = 0, reads = 0, edits = 0, failed = 0, stopped = 0;
+  let duration: number | undefined;
+  let active: { position: number; summary: StepSummary } | undefined;
+  const patches: string[] = [];
+  function visit(item: ChatItem) {
+    if (!stepKinds.has(item.kind)) return;
+    count++;
+    const summary = toolSummary(item, provider, ko);
+    if (summary.runsCommand) commands++;
+    if (summary.icon === FileText) reads++;
+    if (summary.icon === Pencil) edits++;
+    const phase = phaseOf(item.status);
+    if (phase === 'active') active = { position: count, summary };
+    if (phase === 'failed') failed++;
+    if (phase === 'stopped') stopped++;
+    const seconds = durationOf(item);
+    if (seconds !== undefined) duration = (duration ?? 0) + seconds;
+    const patch = itemDiff(item);
+    if (patch) patches.push(patch);
+    descendants.get(item.id)?.forEach(visit);
+  }
+  items.forEach(visit);
+  const breakdown: string[] = [];
+  if (commands) breakdown.push(ko ? `명령 ${commands}회` : `${commands} command${commands === 1 ? '' : 's'}`);
+  if (reads) breakdown.push(ko ? `파일 읽기 ${reads}개` : `${reads} file${reads === 1 ? '' : 's'} read`);
+  if (edits) breakdown.push(ko ? `수정 ${edits}개` : `${edits} edit${edits === 1 ? '' : 's'}`);
+  if (failed) breakdown.push(ko ? `실패 ${failed}개` : `${failed} failed`);
+  if (stopped) breakdown.push(ko ? `중단 ${stopped}개` : `${stopped} stopped`);
+  return { count, active, failed, stopped, breakdown, duration, diff: patches.join('\n') };
+}
+
+function ActivityGroup({ items, descendants, provider, ko, children }: {
+  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; children: ReactNode;
+}) {
+  // Defer mounting the timeline until first opened. Keep individual step
+  // disclosures and the user's group choice across streaming updates.
+  const [open, setOpen] = useState<boolean>();
+  const panel = useId();
+  const { count, active, failed, stopped, breakdown, duration, diff } = useMemo(
+    () => summarizeActivity(items, descendants, provider, ko), [items, descendants, provider, ko]);
+  const outcome = ko ? `${count}개 단계${failed || stopped ? '' : ' 완료'}` : `${count} steps`;
+  const OutcomeIcon = failed || stopped ? TriangleAlert : Check;
+  return <section className={card}>
+    <button type="button" aria-expanded={!!open} aria-controls={panel} onClick={() => setOpen(value => !value)}
+      className="flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
+      {active ? <span aria-label={ko ? '진행 중' : 'In progress'} role="img" className="mx-1 size-1.5 shrink-0 animate-pulse rounded-full bg-[var(--chat-accent)] motion-reduce:animate-none"/>
+        : <OutcomeIcon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : stopped ? 'text-[var(--ink-muted)]' : 'text-[var(--ok-ink)]')}/>}
+      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+        <span className="max-w-full truncate font-medium text-[var(--ink)]">{active ? active.summary.name : outcome}</span>
+        {active ? <>
+          {active.summary.detail && <code className="max-w-full truncate rounded bg-[var(--surface-subtle)] px-1 font-mono text-[11px]">{active.summary.detail}</code>}
+          <span className="text-[var(--ink-muted)]">{ko ? `· ${active.position}/${count}단계 진행 중` : `· Step ${active.position}/${count} in progress`}</span>
+        </> : breakdown.map(label => <span key={label} className="whitespace-nowrap text-[var(--ink-muted)]">· {label}</span>)}
+        {duration !== undefined && <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">({durationLabel(duration)})</span>}
+        {diff && <DiffStat diff={diff}/>}
+      </span>
+      <ChevronRight size={14} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (open ? 'rotate-90' : '')}/>
+    </button>
+    <div id={panel} aria-hidden={!open} className={'grid transition-[grid-template-rows,visibility] duration-200 motion-reduce:transition-none ' +
+      (open ? 'visible grid-rows-[1fr]' : 'invisible grid-rows-[0fr]')}>
+      <div className="min-h-0 overflow-hidden">{open !== undefined && <ol className="mx-3 mb-2.5 space-y-2 border-l border-[var(--chat-card-border)] pl-3 pt-1">
+        {Children.map(children, child => <li className="min-w-0">{child}</li>)}
+      </ol>}</div>
+    </div>
+  </section>;
+}
+
 export default function ChatItemRenderer({ items, provider, ko, streaming }: {
   items: ChatItem[]; provider: ProviderKind; ko: boolean;
   /** A turn is in flight, so the mark on the latest reply breathes. */
@@ -433,7 +585,7 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
 }) {
   // Native tool ids can differ from timeline item ids. Group by explicit
   // correlation, including children delivered before their parent.
-  const { roots, children } = useMemo(() => {
+  const { rows, children } = useMemo(() => {
     const parents = new Map<string, ChatItem>();
     for (const item of items) {
       if (item.kind !== 'tool_call' && item.kind !== 'subagent') continue;
@@ -454,21 +606,29 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
         children.set(parent.id, group);
       }
     }
-    return { roots, children };
+    return { rows: activityRuns(roots), children };
   }, [items]);
-  function nested(item: ChatItem): ReactNode {
-    return <Block key={item.id} item={item} provider={provider} ko={ko} bare>{children.get(item.id)?.map(nested)}</Block>;
+  function renderItem(item: ChatItem, bare: boolean, lead?: boolean, live?: boolean): ReactNode {
+    const nested = children.get(item.id);
+    return <Block key={item.id} item={item} provider={provider} ko={ko} bare={bare} lead={lead} streaming={live}>
+      {nested && activityRuns(nested).map(run => renderRun(run, true))}
+    </Block>;
+  }
+  function renderRun(run: ChatItem[], bare: boolean, lead?: boolean, live?: boolean): ReactNode {
+    if (run.length === 1) return renderItem(run[0], bare, lead, live);
+    return <ActivityGroup key={run[0].id} items={run} descendants={children} provider={provider} ko={ko}>
+      {run.map(item => renderItem(item, true))}
+    </ActivityGroup>;
   }
   // The reply still being written is the one after the last prompt.
   let latest = -1;
-  if (streaming) for (let i = roots.length - 1; i >= 0 && !isPrompt(roots[i]); i--) latest = i;
-  return <div>{roots.map((item, i) => {
-    const before = roots[i - 1];
+  if (streaming) for (let i = rows.length - 1; i >= 0 && !isPrompt(rows[i][0]); i--) latest = i;
+  return <div>{rows.map((run, i) => {
+    const item = run[0];
+    const before = rows[i - 1]?.[0];
     const lead = !isPrompt(item) && (!before || isPrompt(before));
-    // A run of steps stacks tightly; a new turn or a reply gets room to breathe.
-    const steps = !!before && stepKinds.has(item.kind) && stepKinds.has(before.kind);
-    const gap = !before ? '' : steps ? 'mt-1.5' : isPrompt(item) || isPrompt(before) ? 'mt-6' : 'mt-3.5';
-    const block = <Block item={item} provider={provider} ko={ko} lead={lead} streaming={i === latest}>{children.get(item.id)?.map(nested)}</Block>;
+    const gap = !before ? '' : isPrompt(item) || isPrompt(before) ? 'mt-6' : 'mt-3.5';
+    const block = renderRun(run, false, lead, i === latest);
     return <div key={item.id} className={gap}>
       {item.kind === 'message' ? block : <AssistantRow provider={provider} lead={lead} streaming={i === latest}>{block}</AssistantRow>}
     </div>;
