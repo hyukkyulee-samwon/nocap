@@ -196,7 +196,11 @@ pub(super) async fn start(
     let mut v = params(cwd, s);
     v["threadId"] = json!(id);
     v["input"] = json!([{"type":"text","text":prompt}]);
-    if let Some(mode) = sandbox(s)? {
+    // A bare policy replaces the writable roots and network access the user configured,
+    // so send one only when the mode differs from what the thread already runs with.
+    if let Some(mode) = sandbox(s)?
+        && s.sandbox_mode != previous.sandbox_mode
+    {
         v["sandboxPolicy"] = json!({"type":mode});
     }
     if let Some(e) = &s.effort {
@@ -477,15 +481,16 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
         .collect();
     let permissions = v["permissions"].clone();
     let id = rpc_id.clone();
-    let lifetime = v["autoResolutionMs"]
-        .as_u64()
-        .map(Duration::from_millis)
-        .unwrap_or(APPROVAL_TIMEOUT);
+    let auto_resolution = v["autoResolutionMs"].as_u64().map(Duration::from_millis);
+    let lifetime = auto_resolution.unwrap_or(APPROVAL_TIMEOUT);
     m.approval(p, id.clone(), a, lifetime, move |d| {
         let decision = match d.as_ref().map(|r| r.decision.as_str()) {
             Some("accept") => "accept",
             Some("accept_session") => "acceptForSession",
             Some("cancel") => "cancel",
+            // Nobody refused, so end the turn instead of letting the agent work around
+            // a "no". A request Codex resolves on its own schedule keeps its default.
+            Some(TIMEOUT_DECISION) if auto_resolution.is_none() => "cancel",
             _ => "decline",
         };
         let accept = matches!(decision, "accept" | "acceptForSession");

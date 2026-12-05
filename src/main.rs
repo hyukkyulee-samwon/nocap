@@ -220,12 +220,29 @@ async fn main() {
         .store_path()
         .parent()
         .map(|dir| dir.join("remote_devices.json"));
-    let remote_auth = remote_devices_path
+    // A grants file that cannot be read must not be replaced in silence: the fallback
+    // store is empty and forgets every new pairing when the app restarts.
+    let (remote_auth, grants_error) = match remote_devices_path
         .as_deref()
-        .and_then(|p| remote::RemoteAuthStore::with_persistence(p).ok())
-        .unwrap_or_else(remote::RemoteAuthStore::new);
+        .map(remote::RemoteAuthStore::with_persistence)
+    {
+        Some(Ok(auth)) => (auth, None),
+        Some(Err(err)) => {
+            tracing::error!(
+                "could not load paired devices ({err}); new pairings will not survive a restart"
+            );
+            let message = format!(
+                "Paired devices could not be loaded ({err}). New pairings will not survive a restart."
+            );
+            (remote::RemoteAuthStore::new(), Some(message))
+        }
+        None => (remote::RemoteAuthStore::new(), None),
+    };
     let harness_mgr = harness::HarnessManager::new();
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
+    if let Some(message) = grants_error {
+        remote_gw.set_storage_error(message);
+    }
 
     // Bind port 4747 IMMEDIATELY (0ms) so cold reboots / slow Wi-Fi never block the UI or menu bar!
     let state = Arc::new(AppState {
@@ -561,7 +578,7 @@ async fn main() {
         )
         .route(
             "/harness/threads/{id}",
-            get(chat_api::get_harness_thread_snapshot),
+            get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread),
         )
         .route(
             "/harness/threads/{id}/share",
@@ -593,7 +610,7 @@ async fn main() {
         .route("/remote/pairings", post(chat_api::post_remote_pairing))
         .route(
             "/remote/devices/{device_id}",
-            delete(chat_api::delete_remote_device),
+            delete(chat_api::delete_remote_device).patch(chat_api::patch_remote_device),
         )
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))

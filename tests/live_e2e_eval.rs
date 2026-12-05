@@ -57,6 +57,14 @@ impl Drop for TempFixture {
 
 struct LiveBridge {
     harness: HarnessManager,
+    auth: RemoteAuthStore,
+}
+
+impl LiveBridge {
+    fn acting_for(&self, device: &AuthenticatedDevice) -> HarnessManager {
+        self.harness
+            .with_remote_scope(device.allow_write, device.allow_approvals)
+    }
 }
 
 impl RemoteBridge for LiveBridge {
@@ -87,6 +95,7 @@ impl RemoteBridge for LiveBridge {
     }
     fn create_thread(
         &self,
+        device: AuthenticatedDevice,
         provider: Provider,
         cwd: Option<String>,
         resume_id: Option<String>,
@@ -95,7 +104,7 @@ impl RemoteBridge for LiveBridge {
         command_id: String,
     ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .create_thread(
                     provider,
                     cwd,
@@ -109,6 +118,7 @@ impl RemoteBridge for LiveBridge {
     }
     fn send_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         prompt: String,
         settings: Option<ProviderSettings>,
@@ -116,7 +126,7 @@ impl RemoteBridge for LiveBridge {
     ) -> BridgeFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let r = self
-                .harness
+                .acting_for(&device)
                 .send_turn(&thread_id, &prompt, settings, &command_id)
                 .await?;
             Ok(Some(r.turn_id))
@@ -124,35 +134,41 @@ impl RemoteBridge for LiveBridge {
     }
     fn steer_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         expected_turn_id: String,
         prompt: String,
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id)
                 .await
         })
     }
     fn interrupt_turn(
         &self,
+        device: AuthenticatedDevice,
         thread_id: String,
         turn_id: Option<String>,
         command_id: String,
     ) -> BridgeFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.harness
+            self.acting_for(&device)
                 .interrupt_turn(&thread_id, turn_id.as_deref(), &command_id)
                 .await
         })
     }
     fn resolve_approval(
         &self,
+        device: AuthenticatedDevice,
         approval_id: String,
         resolution: ApprovalResolution,
     ) -> BridgeFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.harness.resolve_approval(&approval_id, resolution) })
+        Box::pin(async move {
+            self.acting_for(&device)
+                .resolve_approval(&approval_id, resolution)
+        })
     }
     fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>> {
         Box::pin(async move { Ok(format!("activated:{account_id}")) })
@@ -165,14 +181,22 @@ impl RemoteBridge for LiveBridge {
     ) -> BridgeFuture<'_, ()> {
         Box::pin(async move {
             let cook = self.cook_order().await;
+            let (auth, id) = (self.auth.clone(), device.device_id.clone());
+            let scope = move || {
+                auth.device(&id).map(|device| harness::RemoteScope {
+                    write: device.allow_write,
+                    approvals: device.allow_approvals,
+                })
+            };
             harness::ws::handle_harness_ws(
                 socket,
                 self.harness.clone(),
                 cook,
-                device.allow_write,
-                device.allow_approvals,
-                Some(revoke_rx),
-                Some(device.device_id),
+                Some(harness::ws::WsDevice {
+                    id: device.device_id,
+                    revocations: revoke_rx,
+                    scope: Box::new(scope),
+                }),
             )
             .await;
         })
@@ -296,6 +320,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     let gateway = RemoteGateway::new(auth.clone());
     let bridge: Arc<dyn RemoteBridge> = Arc::new(LiveBridge {
         harness: manager.remote_only(),
+        auth: auth.clone(),
     });
 
     let status = gateway
@@ -575,20 +600,24 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     assert!(saw_second_half, "reconnected client must receive exact post-approval Korean delta");
     assert!(saw_completed, "reconnected client must receive TurnCompleted");
 
-    // 6. Revoke device -> live open ws2 MUST close immediately AND reconnect MUST return 401!
+    // 6. Revoke device -> live open ws2 MUST close immediately, saying why (close code
+    //    4401 "auth_revoked", which the phone reads as "pair again"), AND reconnect MUST return 401!
     assert!(auth.revoke_device(&device_id));
-    let closed = timeout(Duration::from_secs(3), async {
+    let close = timeout(Duration::from_secs(3), async {
         while let Some(msg) = ws2.next().await {
             match msg {
-                Ok(WsMsg::Close(_)) | Err(_) => return true,
+                Ok(WsMsg::Close(frame)) => return frame,
+                Err(_) => return None,
                 _ => continue,
             }
         }
-        true
+        None
     })
     .await
-    .expect("revocation must close live WebSocket");
-    assert!(closed);
+    .expect("revocation must close live WebSocket")
+    .expect("revocation must close with a frame that names the reason");
+    assert_eq!(u16::from(close.code), 4401);
+    assert_eq!(close.reason.as_str(), "auth_revoked");
 
     let mut ws_req3 = base_ws.into_client_request().expect("ws req3");
     ws_req3.headers_mut().insert(

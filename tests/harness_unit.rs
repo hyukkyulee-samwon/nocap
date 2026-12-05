@@ -8,6 +8,10 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::time::timeout;
@@ -163,18 +167,20 @@ if sys.argv[1:]==['--version']:
     print('fixture 1.0')
     sys.exit(0)
 args=sys.argv[1:]
+STRICT = True
 for f,v in [('--input-format','stream-json'),('--output-format','stream-json'),('--permission-prompt-tool','stdio')]:
     assert args[args.index(f)+1]==v
 assert '-p' in args and '--verbose' in args and '--include-partial-messages' in args
 assert Path.cwd()==root
 assert os.environ['LANG'] == os.environ['LC_ALL'] == 'en_US.UTF-8'
 assert str(Path.home()/'.npm-global/bin') in os.environ['PATH'].split(':')
-if args[args.index('--effort')+1]=='high':
-    assert args[args.index('--resume')+1]=='session-authoritative'
-    assert args[args.index('--model')+1]=='fable'
-else:
-    for flag,val in [('--model','opus'),('--effort','low'),('--permission-mode','plan'),('--allowedTools','Read'),('--resume','resume')]:
-        assert args[args.index(flag)+1]==val
+# Every optional value arrives as one `--flag=value` token.
+assert not {'--model','--effort','--permission-mode','--allowedTools','--resume'} & set(args)
+if '--effort=high' in args:
+    assert '--resume=session-authoritative' in args and '--model=fable' in args
+elif STRICT:
+    for token in ['--model=opus','--effort=low','--permission-mode=plan','--allowedTools=Read','--resume=resume']:
+        assert token in args
 def stream(kind,**fields): emit(dict(type='stream_event',event=dict(type=kind,**fields),parent_tool_use_id=None))
 def ask(n):
     emit(dict(type='control_request',request_id=n,request=dict(subtype='can_use_tool',tool_name='Read',tool_use_id='tool',input={'path':'fixture'})))
@@ -227,7 +233,7 @@ for r in frames():
     else: raise AssertionError(r)
 "#;
 const AGY: &str = r#"
-assert sys.argv[1:]==['--input-format','stream-json','--output-format','stream-json','--model','fixture','--conversation','resume']
+assert sys.argv[1:]==['--input-format','stream-json','--output-format','stream-json','--model=fixture','--conversation=resume']
 assert Path.cwd()==root
 emit(dict(event='init',conversation_id='agy-authoritative',init=dict(model='fixture')))
 for r in frames():
@@ -314,7 +320,7 @@ async fn finder_path_and_home_workspace() {
     }
     let m = HarnessManager::new();
     assert!(m.probe_capabilities().await.iter().all(|c| c.available));
-    let remote = m.remote_only();
+    let remote = m.with_remote_scope(true, false);
     let err = remote
         .create_thread(
             Provider::Codex,
@@ -412,7 +418,7 @@ async fn codex_stream_controls_approval_and_wire_settings() {
             .any(|i| i.kind == ChatItemKind::FileChange && i.diff.as_deref() == Some("+edit"))
     );
     assert_eq!(m.stderr_bytes(id).unwrap(), 65536);
-    let remote = m.remote_only();
+    let remote = m.with_remote_scope(true, true);
     assert!(m.set_remote_shared(id, false).is_ok());
     assert!(remote.list_threads().is_empty());
     assert!(remote.get_snapshot(id).is_none());
@@ -518,7 +524,7 @@ async fn codex_stream_controls_approval_and_wire_settings() {
     );
     assert_eq!(
         params("turn/start"),
-        json!({"cwd":f.cwd(),"threadId":id,"sandboxPolicy":{"type":"workspaceWrite"},"approvalsReviewer":"user","model":"m","effort":"high","serviceTier":"fast","approvalPolicy":"on-request","input":[{"type":"text","text":"hello"}]})
+        json!({"cwd":f.cwd(),"threadId":id,"approvalsReviewer":"user","model":"m","effort":"high","serviceTier":"fast","approvalPolicy":"on-request","input":[{"type":"text","text":"hello"}]})
     );
     m.update_settings(id, ProviderSettings::default_for(Provider::Codex))
         .await
@@ -880,23 +886,51 @@ impl axum::serve::Listener for MemoryListener {
         Ok(())
     }
 }
+type Client = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+async fn ws_send(ws: &mut Client, v: Value) {
+    use futures_util::SinkExt;
+    let frame = tokio_tungstenite::tungstenite::Message::Text(v.to_string().into());
+    ws.send(frame).await.unwrap();
+}
+async fn ws_recv(ws: &mut Client) -> Value {
+    use futures_util::StreamExt;
+    let msg = timeout(Duration::from_secs(4), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+/// Serve one socket through the real upgrade. `device` is `None` for the desktop.
+async fn ws_connect(
+    m: &HarnessManager,
+    device: impl Fn() -> Option<harness::ws::WsDevice> + Clone + Send + Sync + 'static,
+) -> (Client, tokio::task::JoinHandle<()>) {
+    use axum::{Router, extract::WebSocketUpgrade, routing::get};
+    let manager = m.clone();
+    let route = get(move |upgrade: WebSocketUpgrade| {
+        let (m, device) = (manager.clone(), device());
+        async move {
+            upgrade.on_upgrade(move |ws| harness::ws::handle_harness_ws(ws, m, vec![], device))
+        }
+    });
+    let (c, s) = tokio::io::duplex(8192);
+    let server = tokio::spawn(async move {
+        axum::serve(MemoryListener(Some(s)), Router::new().route("/", route))
+            .await
+            .unwrap();
+    });
+    let (ws, _) = tokio_tungstenite::client_async("ws://fixture/", c)
+        .await
+        .unwrap();
+    (ws, server)
+}
+
 #[tokio::test]
 async fn websocket_cursor_permissions_and_revocation() {
-    use axum::{Router, extract::WebSocketUpgrade, routing::get};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
-    type Client = WebSocketStream<tokio::io::DuplexStream>;
-    async fn send(ws: &mut Client, v: Value) {
-        ws.send(Message::Text(v.to_string().into())).await.unwrap();
-    }
-    async fn recv(ws: &mut Client) -> Value {
-        let msg = timeout(Duration::from_secs(4), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(msg.to_text().unwrap()).unwrap()
-    }
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use {ws_recv as recv, ws_send as send};
     let f = Fixture::new();
     f.install(
         "codex",
@@ -911,35 +945,25 @@ async fn websocket_cursor_permissions_and_revocation() {
     let id = create(&m, &f, Provider::Codex).await;
     let turn = m.send_turn(&id, "hold", None, "s").await.unwrap();
     m.set_remote_shared(&id, false).unwrap();
-    let manager = m.clone();
     let (revoke, _) = tokio::sync::broadcast::channel(4);
     let tx = revoke.clone();
-    let route = get(move |upgrade: WebSocketUpgrade| {
-        let m = manager.clone();
-        let rx = tx.subscribe();
-        async move {
-            upgrade.on_upgrade(move |ws| {
-                harness::ws::handle_harness_ws(
-                    ws,
-                    m,
-                    vec![],
-                    false,
-                    false,
-                    Some(rx),
-                    Some("device".into()),
-                )
-            })
-        }
-    });
-    let (c, s) = tokio::io::duplex(8192);
-    let server = tokio::spawn(async move {
-        axum::serve(MemoryListener(Some(s)), Router::new().route("/", route))
-            .await
-            .unwrap();
-    });
-    let (mut ws, _) = tokio_tungstenite::client_async("ws://fixture/", c)
-        .await
-        .unwrap();
+    // The desktop can edit a device's scopes while its socket is open.
+    let write = Arc::new(AtomicBool::new(false));
+    let granted = write.clone();
+    let (mut ws, server) = ws_connect(&m, move || {
+        let granted = granted.clone();
+        Some(harness::ws::WsDevice {
+            id: "device".into(),
+            revocations: tx.subscribe(),
+            scope: Box::new(move || {
+                Some(harness::RemoteScope {
+                    write: granted.load(Ordering::SeqCst),
+                    approvals: false,
+                })
+            }),
+        })
+    })
+    .await;
     let hello = recv(&mut ws).await;
     assert_eq!(hello["op"], "hello");
     assert_eq!(hello["threads"], json!([]));
@@ -984,6 +1008,22 @@ async fn websocket_cursor_permissions_and_revocation() {
     assert_eq!(recv(&mut ws).await["error"], "permission_denied");
     send(&mut ws,json!({"op":"resolve_approval","command_id":"deny2","approval_id":"fixture","resolution":{"decision":"accept"}})).await;
     assert_eq!(recv(&mut ws).await["error"], "permission_denied");
+    // Granting the write scope reaches the open socket with its very next command...
+    write.store(true, Ordering::SeqCst);
+    let steer = |command: &str| json!({"op":"steer_turn","command_id":command,"thread_id":id,"expected_turn_id":"stale","prompt":"x"});
+    send(&mut ws, steer("granted")).await;
+    assert_eq!(recv(&mut ws).await["error"], "turn_mismatch");
+    // ...but write alone does not buy an agent that nobody has to approve.
+    send(&mut ws, json!({"op":"create_thread","command_id":"escalate","provider":"claude","initial_prompt":"run it",
+        "settings":{"provider":"claude","permission_mode":"bypassPermissions"}})).await;
+    assert_eq!(recv(&mut ws).await["error"], "approval_scope_required");
+    send(&mut ws, json!({"op":"update_settings","command_id":"loosen","thread_id":id,
+        "settings":{"provider":"codex","approval_policy":"never","sandbox_mode":"danger-full-access"}})).await;
+    assert_eq!(recv(&mut ws).await["error"], "approval_scope_required");
+    // Withdrawing the scope is just as immediate.
+    write.store(false, Ordering::SeqCst);
+    send(&mut ws, steer("withdrawn")).await;
+    assert_eq!(recv(&mut ws).await["error"], "permission_denied");
     send(&mut ws,json!({"op":"subscribe","targets":[{"thread_id":id,"epoch":hello["epoch"],"after_seq":snap["snapshot"]["seq"]}]})).await;
     assert_eq!(recv(&mut ws).await["event"]["payload"]["diff"], "live");
     m.set_remote_shared(&id, false).unwrap();
@@ -994,20 +1034,33 @@ async fn websocket_cursor_permissions_and_revocation() {
             diff: "private".into(),
         },
     );
+    // The live subscription is told that its thread went away, in words a person can read.
+    let gone = json!({"op":"error","code":"thread_not_found","message":"Thread not found or no longer shared"});
+    assert_eq!(recv(&mut ws).await, gone);
     send(
         &mut ws,
         json!({"op":"subscribe","targets":[{"thread_id":id,"after_seq":0}]}),
     )
     .await;
-    assert_eq!(recv(&mut ws).await["code"], "thread_not_found");
+    assert_eq!(recv(&mut ws).await, gone);
+    send(
+        &mut ws,
+        json!({"op":"subscribe","targets":[{"thread_id":"x".repeat(129),"after_seq":0}]}),
+    )
+    .await;
+    assert_eq!(recv(&mut ws).await, gone);
     revoke.send("another".into()).unwrap();
     send(&mut ws, json!({"op":"ping","ts":42})).await;
     assert_eq!(recv(&mut ws).await, json!({"op":"pong","ts":42}));
     revoke.send("device".into()).unwrap();
-    assert!(matches!(
-        timeout(Duration::from_secs(1), ws.next()).await.unwrap(),
-        None | Some(Ok(Message::Close(_)))
-    ));
+    // The client tells "pair again" from "reconnect" by this close code.
+    let Some(Ok(Message::Close(Some(close)))) =
+        timeout(Duration::from_secs(1), ws.next()).await.unwrap()
+    else {
+        panic!("expected a close frame that names the revocation");
+    };
+    assert_eq!(u16::from(close.code), 4401);
+    assert_eq!(close.reason.as_str(), "auth_revoked");
     assert_eq!(
         m.get_snapshot(&id).unwrap().thread.active_turn_id,
         Some(turn.turn_id)
@@ -1047,4 +1100,686 @@ sys.exit(1)
         .await
         .unwrap();
     assert!(status.success());
+}
+
+/// The Claude fixture without the argv expectations of the first scenario. It records
+/// its argv and PID, fails a turn on `boom`, and ends an interrupted turn the awkward
+/// way: an error result that arrives before the interrupt is acknowledged.
+fn claude_fixture() -> String {
+    CLAUDE
+        .replace(
+            "STRICT = True",
+            "STRICT = False\n(root/'claude.argv').write_text(json.dumps(args))\n(root/'claude.pid').write_text(str(os.getpid()))",
+        )
+        .replace(
+            "        emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))\n        if req['subtype']=='interrupt': result()",
+            "        if req['subtype']=='interrupt':\n            emit(dict(type='result',subtype='error_during_execution',is_error=True,usage=dict(input_tokens=1,output_tokens=1)))\n        emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))",
+        )
+        .replace(
+            "        if r['message']['content'][0]['text']=='hold': continue",
+            "        if r['message']['content'][0]['text']=='hold': continue\n        if r['message']['content'][0]['text']=='boom':\n            emit(dict(type='result',subtype='error_during_execution',is_error=True,errors=['boom happened'],usage=dict(input_tokens=1,output_tokens=1)))\n            continue",
+        )
+}
+const AGY_LOOSE: &str = r#"
+import time
+with (root/'agy.argv').open('a') as launches:
+    launches.write(json.dumps(sys.argv[1:]) + '\n')
+if (root/'agy.fail').exists():
+    sys.stderr.write('agy: not logged in, run `agy login`\n')
+    sys.exit(3)
+if (root/'agy.late').exists():
+    emit(dict(event='init',init=dict(model='fixture')))
+    time.sleep(0.2)
+    sys.exit(0)
+emit(dict(event='init',conversation_id='agy-authoritative',init=dict(model='fixture')))
+for r in frames():
+    text = r['message']['content']
+    if text == 'hold': continue
+    if text == 'crash':
+        sys.stderr.write('fatal: quota exhausted\n')
+        sys.stderr.flush()
+        os._exit(2)
+    emit(dict(event='result',result=dict(status='success',response='ok')))
+"#;
+async fn exited(pid: &str) {
+    timeout(Duration::from_secs(3), async {
+        while std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the CLI process is still running");
+}
+fn completion(m: &HarnessManager, id: &str, turn: &str) -> (String, Option<String>) {
+    let ReplayResult::Events(events) = m.replay_since(id, None, 0) else {
+        panic!()
+    };
+    events
+        .into_iter()
+        .find_map(|e| match e.payload {
+            HarnessEventPayload::TurnCompleted {
+                turn_id,
+                status,
+                error,
+            } if turn_id == turn => Some((status, error)),
+            _ => None,
+        })
+        .expect("the turn never completed")
+}
+fn claude(mode: Option<&str>, tools: &[&str]) -> ProviderSettings {
+    ProviderSettings::Claude(ClaudeSettings {
+        permission_mode: mode.map(String::from),
+        allowed_tools: tools.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    })
+}
+fn codex(policy: Option<&str>, sandbox: Option<&str>) -> ProviderSettings {
+    ProviderSettings::Codex(CodexSettings {
+        approval_policy: policy.map(String::from),
+        sandbox_mode: sandbox.map(String::from),
+        ..Default::default()
+    })
+}
+
+// P0-1: the write scope must not be a way around the approvals scope.
+#[tokio::test]
+async fn write_scope_alone_cannot_arrange_unattended_execution() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let writer = m.with_remote_scope(true, false);
+    let unattended = [
+        claude(Some("bypassPermissions"), &[]),
+        claude(Some("acceptEdits"), &[]),
+        claude(Some("auto"), &[]),
+        claude(Some("dontAsk"), &[]),
+        claude(Some("a-mode-added-later"), &[]),
+        claude(None, &["Bash"]),
+        claude(Some("plan"), &["Bash(rm:*)"]),
+        codex(Some("never"), None),
+        codex(None, Some("danger-full-access")),
+        codex(Some("never"), Some("danger-full-access")),
+        codex(Some("on-request"), Some("danger-full-access")),
+        codex(Some("a-policy-added-later"), None),
+    ];
+    for (i, settings) in unattended.iter().enumerate() {
+        let refused = writer
+            .create_thread(
+                settings.provider(),
+                f.cwd(),
+                None,
+                Some(settings.clone()),
+                Some("run it".into()),
+                &format!("create-{i}"),
+            )
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "approval_scope_required",
+            "{settings:?}"
+        );
+    }
+    // Refused before any CLI was started.
+    assert!(m.list_threads().is_empty());
+    assert!(!f.0.join("claude.argv").exists() && !f.0.join("codex.log").exists());
+    // A device without the write scope changes nothing, whatever else it holds.
+    for handle in [m.remote_only(), m.with_remote_scope(false, true)] {
+        let refused = handle
+            .create_thread(Provider::Claude, f.cwd(), None, None, None, "read-only")
+            .await;
+        assert_eq!(refused.unwrap_err(), "permission_denied");
+    }
+
+    // Attended settings stay available to a write-only device.
+    let own = writer
+        .create_thread(
+            Provider::Claude,
+            f.cwd(),
+            None,
+            Some(claude(Some("plan"), &[])),
+            None,
+            "plan",
+        )
+        .await
+        .unwrap();
+    let id = &own.thread_id;
+    for (i, settings) in [
+        claude(Some("bypassPermissions"), &[]),
+        claude(Some("default"), &[]),
+        claude(None, &[]),
+        claude(Some("plan"), &["Read"]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let refused = writer.update_settings(id, settings.clone()).await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "approval_scope_required",
+            "{settings:?}"
+        );
+        let refused = writer
+            .send_turn(id, "hold", Some(settings.clone()), &format!("turn-{i}"))
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "approval_scope_required",
+            "{settings:?}"
+        );
+    }
+    let snap = m.get_snapshot(id).unwrap();
+    assert_eq!(snap.thread.settings, claude(Some("plan"), &[]));
+    assert!(snap.thread.active_turn_id.is_none());
+    assert!(
+        !log(&f, "claude")
+            .iter()
+            .any(|r| r["request"]["subtype"] == "set_permission_mode")
+    );
+
+    // The same holds on a thread the desktop created and shared.
+    let shared = m
+        .create_thread(Provider::Claude, f.cwd(), None, None, None, "desktop")
+        .await
+        .unwrap();
+    let id = &shared.thread_id;
+    let bypass = claude(Some("bypassPermissions"), &[]);
+    assert_eq!(
+        writer.update_settings(id, bypass.clone()).await.unwrap_err(),
+        "approval_scope_required"
+    );
+    // Tightening is always allowed, and an unset model keeps the one the CLI reported.
+    let tightened = writer
+        .update_settings(id, claude(Some("plan"), &[]))
+        .await
+        .unwrap();
+    assert_eq!(tightened.model.as_deref(), Some("sonnet"));
+    // A device holding the approvals scope and the desktop owner are not restricted.
+    m.with_remote_scope(true, true)
+        .update_settings(id, claude(Some("acceptEdits"), &[]))
+        .await
+        .unwrap();
+    m.update_settings(id, bypass.clone()).await.unwrap();
+    // What the owner chose stays usable: keeping it while changing the model is no
+    // escalation, and neither is stepping down. There is no way back up.
+    let ProviderSettings::Claude(mut other_model) = bypass.clone() else {
+        unreachable!()
+    };
+    other_model.model = Some("opus".into());
+    writer
+        .update_settings(id, ProviderSettings::Claude(other_model))
+        .await
+        .unwrap();
+    writer
+        .update_settings(id, claude(Some("default"), &[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.update_settings(id, bypass).await.unwrap_err(),
+        "approval_scope_required"
+    );
+
+    let cx = writer
+        .create_thread(
+            Provider::Codex,
+            f.cwd(),
+            None,
+            Some(codex(Some("on-request"), Some("workspace-write"))),
+            None,
+            "codex",
+        )
+        .await
+        .unwrap();
+    for (i, settings) in [
+        codex(Some("never"), Some("workspace-write")),
+        codex(Some("on-request"), Some("danger-full-access")),
+        codex(Some("on-failure"), Some("workspace-write")),
+        // Back to a configured default this code cannot see.
+        codex(None, None),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let refused = writer
+            .send_turn(&cx.thread_id, "hold", Some(settings.clone()), &format!("cx-{i}"))
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "approval_scope_required",
+            "{settings:?}"
+        );
+    }
+    assert!(!log(&f, "codex").iter().any(|r| r["method"] == "turn/start"));
+    writer
+        .update_settings(&cx.thread_id, codex(Some("untrusted"), Some("read-only")))
+        .await
+        .unwrap();
+    // Answering an approval is the approvals scope itself.
+    let accept = ApprovalResolution {
+        decision: "accept".into(),
+        answers: None,
+        updated_input: None,
+        revision: Some(1),
+    };
+    assert_eq!(
+        writer.resolve_approval("any", accept).unwrap_err(),
+        "permission_denied"
+    );
+    m.shutdown().await;
+}
+
+// P0-2: a session ID or a setting must never reach a CLI as a flag of its own.
+#[tokio::test]
+async fn resume_ids_and_settings_cannot_become_cli_flags() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    let m = f.manager();
+    let long = "x".repeat(129);
+    let hostile = [
+        "--dangerously-skip-permissions",
+        "--continue",
+        "-c",
+        "",
+        " id",
+        "a b",
+        "a\nb",
+        "a/b",
+        "a=b",
+        "세션",
+        long.as_str(),
+    ];
+    for provider in [Provider::Claude, Provider::Antigravity, Provider::Codex] {
+        for (i, id) in hostile.iter().enumerate() {
+            let refused = m
+                .create_thread(
+                    provider,
+                    f.cwd(),
+                    Some(id.to_string()),
+                    None,
+                    None,
+                    &format!("{provider:?}-{i}"),
+                )
+                .await;
+            assert_eq!(refused.unwrap_err(), "invalid_resume_id", "{id:?}");
+        }
+    }
+    let flag = Some("--dangerously-skip-permissions".to_string());
+    let hostile = [
+        ClaudeSettings {
+            model: flag.clone(),
+            ..Default::default()
+        },
+        ClaudeSettings {
+            model: Some("opus --dangerously-skip-permissions".into()),
+            ..Default::default()
+        },
+        ClaudeSettings {
+            model: Some(String::new()),
+            ..Default::default()
+        },
+        ClaudeSettings {
+            effort: flag.clone(),
+            ..Default::default()
+        },
+        ClaudeSettings {
+            permission_mode: Some("plan\n--dangerously-skip-permissions".into()),
+            ..Default::default()
+        },
+        ClaudeSettings {
+            allowed_tools: vec!["--add-dir=/".into()],
+            ..Default::default()
+        },
+    ];
+    for (i, settings) in hostile.iter().enumerate() {
+        let refused = m
+            .create_thread(
+                Provider::Claude,
+                f.cwd(),
+                None,
+                Some(ProviderSettings::Claude(settings.clone())),
+                None,
+                &format!("settings-{i}"),
+            )
+            .await;
+        assert_eq!(refused.unwrap_err(), "invalid_settings", "{settings:?}");
+    }
+    let agy = ProviderSettings::Antigravity(AntigravitySettings {
+        model: flag.clone(),
+        ..Default::default()
+    });
+    let refused = m
+        .create_thread(Provider::Antigravity, f.cwd(), None, Some(agy), None, "agy")
+        .await;
+    assert_eq!(refused.unwrap_err(), "invalid_settings");
+    // Nothing above started a CLI.
+    assert!(!f.0.join("claude.argv").exists());
+    assert!(m.list_threads().is_empty());
+
+    let settings = ClaudeSettings {
+        model: Some("claude-fable-5-2[1m]".into()),
+        effort: Some("low".into()),
+        permission_mode: Some("plan".into()),
+        allowed_tools: vec!["Bash(git diff:*)".into(), "Read".into()],
+    };
+    let t = m
+        .create_thread(
+            Provider::Claude,
+            f.cwd(),
+            Some("0199a2b4-7c1e:rollout_1.v2".into()),
+            Some(ProviderSettings::Claude(settings)),
+            None,
+            "valid",
+        )
+        .await
+        .unwrap();
+    let argv: Vec<String> =
+        serde_json::from_str(&fs::read_to_string(f.0.join("claude.argv")).unwrap()).unwrap();
+    for token in [
+        "--resume=0199a2b4-7c1e:rollout_1.v2",
+        "--model=claude-fable-5-2[1m]",
+        "--effort=low",
+        "--permission-mode=plan",
+        "--allowedTools=Bash(git diff:*),Read",
+    ] {
+        assert!(argv.iter().any(|arg| arg == token), "{token} in {argv:?}");
+    }
+    // Every value is glued to its flag. None is an argument on its own.
+    for flag in [
+        "--resume",
+        "--model",
+        "--effort",
+        "--permission-mode",
+        "--allowedTools",
+    ] {
+        assert!(!argv.iter().any(|arg| arg == flag), "{flag} in {argv:?}");
+    }
+    // A later settings change is held to the same rule.
+    let hostile = ProviderSettings::Claude(ClaudeSettings {
+        model: flag,
+        ..Default::default()
+    });
+    assert_eq!(
+        m.update_settings(&t.thread_id, hostile).await.unwrap_err(),
+        "invalid_settings"
+    );
+    m.shutdown().await;
+}
+
+// P1-4: the result of an interrupted turn can overtake the interrupt's acknowledgement
+// and can carry an error subtype. Neither may turn "stopped" into "failed".
+#[tokio::test]
+async fn claude_interrupt_is_recorded_as_interrupted_not_failed() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Claude).await;
+    let turn = m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    m.interrupt_turn(&id, Some(&turn.turn_id), "stop")
+        .await
+        .unwrap();
+    let snap = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+    assert_eq!(snap.thread.last_error, None);
+    assert_eq!(
+        completion(&m, &id, &turn.turn_id),
+        ("interrupted".into(), None)
+    );
+    // The stop was announced before the request went out, so the reader could not miss it.
+    let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else {
+        panic!()
+    };
+    let position = |wanted: fn(&HarnessEventPayload) -> bool| {
+        events.iter().position(|e| wanted(&e.payload)).unwrap()
+    };
+    let stopping = position(|p| {
+        matches!(p, HarnessEventPayload::ThreadUpdated { thread }
+            if thread.status == ThreadRunStatus::Stopping)
+    });
+    let completed = position(|p| matches!(p, HarnessEventPayload::TurnCompleted { .. }));
+    assert!(stopping < completed);
+
+    // A turn that fails by itself still fails, and says why instead of "null".
+    let failed = m.send_turn(&id, "boom", None, "boom").await.unwrap();
+    let snap = until(&m, &id, |s| s.thread.status == ThreadRunStatus::Error).await;
+    assert_eq!(snap.thread.last_error.as_deref(), Some("boom happened"));
+    assert_eq!(
+        completion(&m, &id, &failed.turn_id),
+        ("failed".into(), Some("boom happened".into()))
+    );
+    m.shutdown().await;
+}
+
+// P1-5: an idle CLI process is released, and a thread can be closed for good.
+#[tokio::test]
+async fn idle_cli_processes_are_reaped_and_threads_can_be_closed() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Claude).await;
+    let pid = || fs::read_to_string(f.0.join("claude.pid")).unwrap();
+    let first = pid();
+    assert_eq!(m.reap_idle(Duration::from_secs(3600)), 0);
+    assert_eq!(m.reap_idle(Duration::ZERO), 1);
+    exited(&first).await;
+    // The thread and its transcript stay, and the next turn brings the CLI back on
+    // the session the old process reported.
+    assert_eq!(m.list_threads().len(), 1);
+    let session = format!("session:{id}");
+    assert!(
+        m.get_snapshot(&id)
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.id == session)
+    );
+    m.send_turn(&id, "hold", None, "after-reap").await.unwrap();
+    let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
+    assert!(argv.contains(r#""--resume=session-authoritative""#), "{argv}");
+    let second = pid();
+    assert_ne!(first, second);
+    // A thread with a running turn is never reaped.
+    assert_eq!(m.reap_idle(Duration::ZERO), 0);
+
+    assert_eq!(
+        m.with_remote_scope(true, true)
+            .close_thread(&id)
+            .await
+            .unwrap_err(),
+        "forbidden"
+    );
+    let mut rx = m.subscribe_thread(&id).unwrap();
+    m.close_thread(&id).await.unwrap();
+    exited(&second).await;
+    assert!(m.list_threads().is_empty() && m.get_snapshot(&id).is_none());
+    timeout(Duration::from_secs(2), async {
+        use tokio::sync::broadcast::error::RecvError;
+        while !matches!(rx.recv().await, Err(RecvError::Closed)) {}
+    })
+    .await
+    .expect("subscribers were not told the thread is gone");
+    assert_eq!(m.close_thread(&id).await.unwrap_err(), "thread_not_found");
+    assert_eq!(
+        m.send_turn(&id, "hold", None, "closed").await.unwrap_err(),
+        "thread_not_found"
+    );
+    m.shutdown().await;
+}
+
+// P1-7: agy has no handshake and no interrupt request.
+#[tokio::test]
+async fn agy_startup_failure_fresh_relaunch_interrupt_and_crash_reason() {
+    let f = Fixture::new();
+    f.install("agy", AGY_LOOSE);
+    let m = f.manager();
+    assert!(m.probe_capabilities_fresh().await[2].supports_interrupt);
+    let launches = || -> Vec<Vec<String>> {
+        fs::read_to_string(f.0.join("agy.argv"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let new = |cmd: &'static str| {
+        m.create_thread(Provider::Antigravity, f.cwd(), None, None, None, cmd)
+    };
+
+    // A CLI that exits at once fails the create, with what it printed.
+    fs::write(f.0.join("agy.fail"), []).unwrap();
+    let err = new("fail").await.unwrap_err();
+    assert!(
+        err.contains("exited during startup") && err.contains("not logged in"),
+        "{err}"
+    );
+    assert!(m.list_threads().is_empty());
+    fs::remove_file(f.0.join("agy.fail")).unwrap();
+
+    // One that dies before it ever named a conversation left nothing to resume. The
+    // thread is not dead for good: its first turn starts a fresh process.
+    fs::write(f.0.join("agy.late"), []).unwrap();
+    let id = new("late").await.unwrap().thread_id;
+    timeout(Duration::from_secs(3), async {
+        while m.stderr_bytes(&id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(f.0.join("agy.late")).unwrap();
+    let turn = m.send_turn(&id, "hello", None, "fresh").await.unwrap();
+    until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
+    assert_eq!(completion(&m, &id, &turn.turn_id).0, "completed");
+    let fresh = launches().pop().unwrap();
+    assert!(!fresh.iter().any(|arg| arg.starts_with("--conversation")));
+
+    // Stop ends the process, and the turn ends as interrupted rather than failed.
+    let turn = m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    m.interrupt_turn(&id, Some(&turn.turn_id), "stop")
+        .await
+        .unwrap();
+    let snap = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+    assert_eq!(
+        completion(&m, &id, &turn.turn_id),
+        ("interrupted".into(), None)
+    );
+    // The next turn resumes the conversation in a new process.
+    let turn = m.send_turn(&id, "hello", None, "resumed").await.unwrap();
+    until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
+    assert_eq!(completion(&m, &id, &turn.turn_id).0, "completed");
+    let resumed = launches().pop().unwrap();
+    assert!(resumed.contains(&"--conversation=agy-authoritative".to_string()));
+
+    // A crash mid-turn reports what the CLI wrote to stderr.
+    m.send_turn(&id, "crash", None, "crash").await.unwrap();
+    let snap = until(&m, &id, |s| s.thread.status == ThreadRunStatus::Error).await;
+    let error = snap.thread.last_error.unwrap();
+    assert!(
+        error.starts_with("transport_closed") && error.contains("quota exhausted"),
+        "{error}"
+    );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn stray_stdout_lines_do_not_take_down_the_shared_transport() {
+    let f = Fixture::new();
+    f.install(
+        "codex",
+        &CODEX.replace(
+            "    elif method in ('thread/start','thread/resume'):",
+            "    elif method in ('thread/start','thread/resume'):\n        print('', flush=True)\n        print('WARN: not a protocol frame', flush=True)\n        print('{\"cut\":', flush=True)",
+        ),
+    );
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    m.interrupt_turn(&id, None, "stop").await.unwrap();
+    until(&m, &id, |s| s.thread.status == ThreadRunStatus::Idle).await;
+    assert_eq!(
+        log(&f, "codex")
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_first_prompt_leaves_no_orphan_thread() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let m = f.manager();
+    // The first prompt kills the app-server. The caller gets an error and no thread
+    // ID, so a thread left behind could never be reached or closed.
+    let failed = m
+        .create_thread(
+            Provider::Codex,
+            f.cwd(),
+            None,
+            None,
+            Some("crash".into()),
+            "orphan",
+        )
+        .await;
+    assert!(failed.is_err());
+    assert!(m.list_threads().is_empty());
+    assert!(m.get_snapshot("thread-x").is_none());
+    // The same native thread can be opened again.
+    assert_eq!(create(&m, &f, Provider::Codex).await, "thread-x");
+    m.shutdown().await;
+}
+
+// P1-3: a slow command must not stall pings, subscriptions or other commands.
+#[tokio::test]
+async fn websocket_commands_do_not_hold_up_the_socket() {
+    let f = Fixture::new();
+    f.install(
+        "codex",
+        &CODEX.replace(
+            "    elif method in ('thread/start','thread/resume'):",
+            "    elif method in ('thread/start','thread/resume'):\n        import time\n        while not (root/'continue-create').exists(): time.sleep(.01)",
+        ),
+    );
+    let m = f.manager();
+    let (mut ws, server) = ws_connect(&m, || None).await;
+    assert_eq!(ws_recv(&mut ws).await["op"], "hello");
+    ws_send(
+        &mut ws,
+        json!({"op":"create_thread","command_id":"slow","provider":"codex","cwd":f.cwd()}),
+    )
+    .await;
+    // The create is now waiting on the CLI. Everything else still gets through.
+    ws_send(&mut ws, json!({"op":"ping","ts":7})).await;
+    assert_eq!(ws_recv(&mut ws).await, json!({"op":"pong","ts":7}));
+    ws_send(
+        &mut ws,
+        json!({"op":"subscribe","targets":[{"thread_id":"unknown","after_seq":0}]}),
+    )
+    .await;
+    assert_eq!(ws_recv(&mut ws).await["code"], "thread_not_found");
+    ws_send(
+        &mut ws,
+        json!({"op":"interrupt_turn","command_id":"other","thread_id":"unknown"}),
+    )
+    .await;
+    let other = ws_recv(&mut ws).await;
+    assert_eq!(
+        (&other["command_id"], &other["error"]),
+        (&json!("other"), &json!("thread_not_found"))
+    );
+    fs::write(f.0.join("continue-create"), []).unwrap();
+    let ack = ws_recv(&mut ws).await;
+    assert_eq!(
+        ack,
+        json!({"op":"command_ack","command_id":"slow","ok":true,"thread_id":"thread-x"})
+    );
+    server.abort();
+    m.shutdown().await;
 }
