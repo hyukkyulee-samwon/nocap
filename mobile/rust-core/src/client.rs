@@ -1084,6 +1084,39 @@ fn is_retryable_pair_status(status: reqwest::StatusCode) -> bool {
     matches!(code, 502..=504 | 520..=530)
 }
 
+// An absent result means the request can be replayed with its original nonce.
+async fn read_pair_response(response: reqwest::Response) -> Result<Option<PairResponse>, String> {
+    let status = response.status();
+    if status.is_success() {
+        let Ok(bytes) = response.bytes().await else {
+            return Ok(None);
+        };
+        return match serde_json::from_slice(&bytes) {
+            Ok(credentials) => Ok(Some(credentials)),
+            Err(e) if e.is_eof() => Ok(None),
+            Err(_) => Err("Invalid pairing response".into()),
+        };
+    }
+    if is_retryable_pair_status(status) {
+        return Ok(None);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err("Too many pairing attempts. Wait a minute and try again.".into());
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let detail = response.text().await.unwrap_or_default();
+        if detail.contains("device_name") || detail.contains("device name") {
+            return Err("Invalid device name. Choose another name and try again.".into());
+        }
+    }
+    Err(if status.is_client_error() {
+        "pairing_rejected"
+    } else {
+        "mac_unreachable"
+    }
+    .into())
+}
+
 async fn pair_with_retries(
     endpoint: &str,
     invite_code: &str,
@@ -1097,31 +1130,15 @@ async fn pair_with_retries(
     let tunnel = Tunnel::of(&urls.http_base);
     let mut doh_pinned = false;
     let pair_url = format!("{}/api/remote/pair", urls.http_base);
-    let body = json!({ "code": invite_code, "device_name": device_name });
+    let nonce = format!("{:032x}", rand::random::<u128>());
+    let body = json!({ "code": invite_code, "device_name": device_name, "client_nonce": nonce });
     let total_attempts = retry_delays.len() + 1;
     for attempt in 0..total_attempts {
         match active_client.post(&pair_url).json(&body).send().await {
             Ok(response) => {
-                let status = response.status();
-                if status.is_success() {
-                    return response
-                        .json()
-                        .await
-                        .map_err(|_| "Invalid pairing response".into());
+                if let Some(credentials) = read_pair_response(response).await? {
+                    return Ok(credentials);
                 }
-                if is_retryable_pair_status(status) {
-                    if let Some(delay) = retry_delays.get(attempt) {
-                        sleep(*delay).await;
-                        continue;
-                    }
-                    return Err("Could not reach pairing endpoint".into());
-                }
-                return Err(if status.is_client_error() {
-                    "pairing_rejected"
-                } else {
-                    "mac_unreachable"
-                }
-                .into());
             }
             Err(error) if http_certificate_rejected(&error) => {
                 return Err("tls_verification_failed".into());
@@ -1141,12 +1158,10 @@ async fn pair_with_retries(
                     active_client = pinned;
                     doh_pinned = true;
                 }
-                if attempt < retry_delays.len() {
-                    sleep(retry_delays[attempt]).await;
-                    continue;
-                }
-                return Err("Could not reach pairing endpoint".into());
             }
+        }
+        if let Some(delay) = retry_delays.get(attempt) {
+            sleep(*delay).await;
         }
     }
     Err("Could not reach pairing endpoint".into())
@@ -2326,6 +2341,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pair_response_distinguishes_retryable_and_terminal_errors() {
+        let reply = |status, body: &'static str| {
+            Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into()
+        };
+        for (status, body, expected) in [
+            (
+                429,
+                "",
+                "Too many pairing attempts. Wait a minute and try again.",
+            ),
+            (
+                400,
+                r#"{"error":"invalid device name"}"#,
+                "Invalid device name. Choose another name and try again.",
+            ),
+            (
+                400,
+                r#"{"error":"invalid_device_name"}"#,
+                "Invalid device name. Choose another name and try again.",
+            ),
+            (401, "", "pairing_rejected"),
+            (200, "{}", "Invalid pairing response"),
+        ] {
+            assert_eq!(
+                read_pair_response(reply(status, body))
+                    .await
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        for (status, body) in [(530, ""), (200, r#"{"device_id":"truncated"#)] {
+            assert!(
+                read_pair_response(reply(status, body))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pair_retries_transient_530_then_succeeds() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2334,6 +2395,8 @@ mod tests {
                 "HTTP/1.1 530 Origin DNS Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_owned(),
                 "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{"
                     .to_owned(),
                 {
                     let body = r#"{"device_id":"dev-1","bearer_token":"tok-1","allow_write":true,"allow_approvals":false}"#;
@@ -2344,10 +2407,30 @@ mod tests {
                     )
                 },
             ];
+            let mut first_nonce = None;
             for resp in responses {
+                use tokio::io::{AsyncBufReadExt, BufReader};
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let nonce = body["client_nonce"].as_str().unwrap();
+                assert_eq!(nonce.len(), 32);
+                assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert_eq!(first_nonce.get_or_insert_with(|| nonce.to_owned()), nonce);
                 let _ = stream.write_all(resp.as_bytes()).await;
             }
         });
