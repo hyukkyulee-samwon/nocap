@@ -1,11 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/chat-protocol",
+    "mobile/rust-core",
+]
+default-members = ["."]
+
 [package]
 name = "nocap"
-version = "1.6.2"
+version = "1.7.0"
 edition = "2024"
 description = "Local-first multi-account AI quota, Banked Reset expiry, and burn-priority advisor"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -15,11 +24,18 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 sha2 = "0.10"
+subtle = "2"
 rand = "0.8"
 url = "2"
 dirs = "6"
+futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chat-protocol = { path = "crates/chat-protocol" }
+
+[dev-dependencies]
+proptest = "1"
+tokio-tungstenite = "0.26"
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- allowBackup="false" does not stop device-to-device transfer on Android 12+.
+     The pairing record is encrypted with a Keystore key that never leaves this
+     device, so a transferred copy could not be opened. Keep it out of both paths. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="paired_device.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="paired_device.xml" />
+    </device-transfer>
+</data-extraction-rules>

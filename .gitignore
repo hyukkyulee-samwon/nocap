@@ -10,6 +10,12 @@ web/dist/
 # macOS app bundle build output
 nocap.app/
 
+# Android Gradle build artifacts
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/android/.idea/
+
 # Local secrets & OS artifacts
 .DS_Store
 *.env

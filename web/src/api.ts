@@ -1,4 +1,13 @@
 import type {
+  ApprovalResolution,
+  HarnessThreadSummary,
+  ProviderCapabilities,
+  ProviderSettings,
+  RemoteDeviceInfo,
+  RemotePairingInvite,
+  RemoteStatus,
+  ThreadSnapshot,
+  WsClientMsg,
   AutoStart5hSettings,
   BankedResetCredit,
   BillingInfo,
@@ -30,6 +39,10 @@ interface ActivateAccountResponse {
   dashboard: DashboardResponse;
 }
 
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -43,13 +56,45 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new HttpError(res.status, msg);
   }
   const text = await res.text();
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
+type CommandBody<Op extends WsClientMsg['op']> =
+  Omit<Extract<WsClientMsg, { op: Op }>, 'op' | 'thread_id' | 'command_id'> & { command_id?: string };
+
+const threadPath = (id: string) => `/api/harness/threads/${encodeURIComponent(id)}`;
+const post = (body?: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
+
 export const api = {
+  getHarnessCapabilities: () => request<ProviderCapabilities[]>('/api/harness/capabilities'),
+  getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
+  createHarnessThread: (body: CommandBody<'create_thread'>) =>
+    request<HarnessThreadSummary>('/api/harness/threads', post(body)),
+  getHarnessThread: (id: string) => request<ThreadSnapshot>(threadPath(id)),
+  sendHarnessTurn: (id: string, body: CommandBody<'send_turn'>) =>
+    request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${threadPath(id)}/turns`, post(body)),
+  steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'>) =>
+    request<{ ok: boolean }>(`${threadPath(id)}/steer`, post(body)),
+  interruptHarnessTurn: (id: string, body: CommandBody<'interrupt_turn'>) =>
+    request<{ ok: boolean }>(`${threadPath(id)}/interrupt`, post(body)),
+  updateHarnessSettings: (id: string, settings: ProviderSettings) =>
+    request<HarnessThreadSummary>(`${threadPath(id)}/settings`, { method: 'PATCH', body: JSON.stringify({ settings }) }),
+  setThreadRemoteShared: (threadId: string, shared: boolean) =>
+    request<HarnessThreadSummary>(`${threadPath(threadId)}/share`, { method: 'PATCH', body: JSON.stringify({ remote_shared: shared }) }),
+  resolveHarnessApproval: (id: string, resolution: ApprovalResolution) =>
+    request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
+  getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
+  enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body)),
+  disableRemote: () => request<RemoteStatus>('/api/remote/disable', post()),
+  createRemotePairing: (body: { endpoint?: string; ttl_secs?: number; allow_write?: boolean; allow_approvals?: boolean }) =>
+    request<RemotePairingInvite>('/api/remote/pairings', post(body)),
+  revokeRemoteDevice: (id: string) =>
+    request<{ ok: boolean; status: RemoteStatus }>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  updateRemoteDevicePermissions: (deviceId: string, body: { allow_write?: boolean; allow_approvals?: boolean }) =>
+    request<RemoteDeviceInfo>(`/api/remote/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getDashboard: (lang: 'en' | 'ko' = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
   refreshAll: (lang: 'en' | 'ko' = 'en') =>
     request<DashboardResponse>(`/api/refresh?lang=${lang}`, { method: 'POST' }),

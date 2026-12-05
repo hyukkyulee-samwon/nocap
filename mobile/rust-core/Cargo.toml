@@ -1,0 +1,24 @@
+[package]
+name = "nocap-mobile-core"
+version = "0.1.0"
+edition = "2024"
+description = "Rust networking, WebSocket reconnect, seq-replay reducer, and JNI bridge for nocap Android"
+
+[lib]
+name = "nocap_mobile_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chat-protocol = { path = "../../crates/chat-protocol" }
+jni = "=0.21.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+url = "2"
+
+[dev-dependencies]
+proptest = "1"
