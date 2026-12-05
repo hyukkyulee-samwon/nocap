@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ApprovalRequest, ApprovalResolution, ProviderKind } from '../../types';
+import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { UnifiedDiff } from './DiffDrawer';
 import { ProviderMark } from './ProviderControlsBar';
 
@@ -38,32 +39,46 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   resolve: (resolution: ApprovalResolution) => Promise<void>;
 }) {
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
+  const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
   const [resolved, setResolved] = useState(false);
   const [error, setError] = useState('');
   const questions = approval.questions ?? [];
   const asking = questions.length > 0;
+  // Claude leaves plan mode by asking to: its plan is the request, and a refusal says what to change.
+  const planning = approval.provider === 'claude' && approval.tool_name === 'ExitPlanMode';
   const labels: Record<Rank, string> = {
-    allow: asking ? (ko ? '응답' : 'Answer') : (ko ? '허용' : 'Allow'),
+    allow: planning ? (ko ? '플랜대로 진행' : 'Approve & code') : asking ? (ko ? '응답' : 'Answer') : (ko ? '허용' : 'Allow'),
     allow_session: ko ? '이 세션에서 허용' : 'Allow for session',
-    decline: ko ? '거절' : 'Decline', cancel: ko ? '턴 중단' : 'Stop turn', other: '',
+    decline: planning ? (ko ? '아니요, 플랜 수정' : 'No, keep planning') : (ko ? '거절' : 'Decline'),
+    cancel: ko ? '턴 중단' : 'Stop turn', other: '',
   };
   const choices = (approval.options.length ? approval.options.map(o => ({ id: o.id, label: o.label }))
     : (asking ? ['accept', 'cancel'] : ['accept', 'accept_session', 'decline', 'cancel']).map(id => ({ id, label: id })))
     .map(o => ({ ...o, rank: ranks[o.id] ?? 'other' }))
+    // The provider has ruled out a standing rule for this request, however an option words it.
+    .filter(o => !approval.suppress_always_allow_rule || (o.rank !== 'allow_session' && !/always/i.test(o.id)))
     .sort((a, b) => order.indexOf(a.rank) - order.indexOf(b.rank));
   const complete = questions.every(q => answers[q.id]?.some(value => value.trim()));
   const locked = disabled || busy || resolved;
   const answering = (rank: Rank) => asking && rank !== 'decline' && rank !== 'cancel';
+  const allow = choices.find(o => o.rank === 'allow');
+  const decline = choices.find(o => o.rank === 'decline');
 
   async function decide(decision: string, withAnswers: boolean) {
     if (locked || (withAnswers && !complete)) return;
+    const note = planning && decision === decline?.id ? feedback.trim() : '';
     setBusy(true);
     setError('');
     try {
-      await resolve({ decision, revision: approval.revision, ...(withAnswers && {
-        answers: Object.fromEntries(questions.map(q => [q.id, (answers[q.id] ?? []).filter(value => value.trim())])),
-      }) });
+      await resolve({
+        decision, revision: approval.revision,
+        ...(withAnswers && {
+          answers: Object.fromEntries(questions.map(q => [q.id, (answers[q.id] ?? []).filter(value => value.trim())])),
+        }),
+        // A resolution has no field for a reason, so it travels under `feedback` both ways a harness may read it.
+        ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }),
+      });
       setResolved(true);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
@@ -73,9 +88,10 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   // question's input is the questions themselves, which are rendered below.
   const heading = approval.command ? '$ ' + approval.command : approval.tool_name !== approval.title ? approval.tool_name : undefined;
   const input = asking ? undefined : approval.tool_input;
-  const allow = choices.find(o => o.rank === 'allow');
-  const decline = choices.find(o => o.rank === 'decline');
+  const proposed = input && typeof input === 'object' && !Array.isArray(input) ? input.plan : undefined;
+  const plan = typeof proposed === 'string' && proposed.trim() ? proposed : approval.description;
   const card = useRef<HTMLElement>(null);
+  const feedbackBox = useRef<HTMLInputElement>(null);
   const latest = useRef({ decide, allow, decline, answering });
   latest.current = { decide, allow, decline, answering };
   useEffect(() => {
@@ -87,11 +103,13 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
       !document.querySelector(modal) && !shown('[role="listbox"]');
     // Capture ⌘↵ so the composer does not also submit its draft.
     const onEnter = (e: KeyboardEvent) => {
-      const { decide, allow, answering } = latest.current;
+      const { decide, allow, decline, answering } = latest.current;
       if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || !allow || !usable(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      void decide(allow.id, answering(allow.rank));
+      // From the feedback box ⌘↵ sends the feedback; it never approves the plan being argued with.
+      if (decline && e.target === feedbackBox.current) void decide(decline.id, false);
+      else void decide(allow.id, answering(allow.rank));
     };
     // Esc is read last, after a menu or popup had its chance to consume it.
     const onEscape = (e: KeyboardEvent) => {
@@ -122,16 +140,24 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     <div className="min-h-0 space-y-3 overflow-y-auto p-4 pb-3">
       <header className="space-y-1.5">
         <p className="flex items-center gap-2 text-[12px] font-semibold text-[var(--chat-accent-ink)]">
-          <ProviderMark provider={approval.provider} size={16}/>{(asking ? skin.input : skin.ask)[ko ? 1 : 0]}
+          <ProviderMark provider={approval.provider} size={16}/>
+          {planning ? (ko ? 'Claude의 플랜' : 'Claude’s plan') : (asking ? skin.input : skin.ask)[ko ? 1 : 0]}
         </p>
-        <h3 className={'text-[15px] font-semibold ' + (approval.provider === 'claude' ? 'font-serif' : '')}>{approval.title}</h3>
+        <h3 className={'text-[15px] font-semibold ' + (approval.provider === 'claude' ? 'font-serif' : '')}>
+          {planning ? (ko ? '코드 작성을 시작할까요?' : 'Ready to code?') : approval.title}
+        </h3>
       </header>
-      {approval.description && <p className="whitespace-pre-wrap text-[var(--ink-secondary)]">{approval.description}</p>}
-      {approval.cwd && <p className="break-all font-mono text-[11.5px] text-[var(--ink-muted)]">{approval.cwd}</p>}
-      {(heading || input != null) && <div className={code}>
-        {heading && <p className="whitespace-pre-wrap break-all border-b border-[var(--chat-term-border)] px-3 py-2 last:border-b-0">{heading}</p>}
-        {input != null && <pre className="max-h-64 overflow-auto p-3">{JSON.stringify(input, null, 2)}</pre>}
-      </div>}
+      {/* The plan is the whole request, so it is read as written rather than as raw tool input. */}
+      {planning ? plan && <div className="chat-prose rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)] px-3.5 py-2.5 text-[13px]">
+        <LazyMarkdownContent compact text={plan} ko={ko}/>
+      </div> : <>
+        {approval.description && <p className="whitespace-pre-wrap text-[var(--ink-secondary)]">{approval.description}</p>}
+        {approval.cwd && <p className="break-all font-mono text-[11.5px] text-[var(--ink-muted)]">{approval.cwd}</p>}
+        {(heading || input != null) && <div className={code}>
+          {heading && <p className="whitespace-pre-wrap break-all border-b border-[var(--chat-term-border)] px-3 py-2 last:border-b-0">{heading}</p>}
+          {input != null && <pre className="max-h-64 overflow-auto p-3">{JSON.stringify(input, null, 2)}</pre>}
+        </div>}
+      </>}
       {approval.diff && <UnifiedDiff diff={approval.diff}/>}
       {questions.map(q => {
         const many = !!q.multi_select;
@@ -155,6 +181,8 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     </div>
     <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] px-4 py-2.5">
       {choices.map(o => {
+        // A plan is declined from the feedback row below.
+        if (planning && o === decline) return null;
         const withAnswers = answering(o.rank);
         return <button key={o.id} type="button" className={styles[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.button)}
           disabled={locked || (withAnswers && !complete)} onClick={() => void decide(o.id, withAnswers)}>
@@ -163,6 +191,17 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
           {hotkeys && o === decline && <kbd className={key}>Esc</kbd>}
         </button>;
       })}
+      {planning && decline && <form className="flex w-full min-w-0 items-center gap-2"
+        onSubmit={e => { e.preventDefault(); void decide(decline.id, false); }}>
+        <input ref={feedbackBox} type="text" autoComplete="off" value={feedback} disabled={locked} onChange={e => setFeedback(e.target.value)}
+          aria-label={ko ? '플랜에서 수정할 내용' : 'What to change in the plan'}
+          placeholder={ko ? '수정할 내용을 입력하세요...' : 'Tell Claude what to change...'}
+          className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 text-[var(--ink)] placeholder:text-[var(--ink-muted)]"/>
+        <button type="submit" disabled={locked} className={styles.decline + ' shrink-0 ' + skin.button}>
+          {labels.decline}
+          {hotkeys && <kbd className={key}>Esc</kbd>}
+        </button>
+      </form>}
     </footer>
   </section>;
 }
