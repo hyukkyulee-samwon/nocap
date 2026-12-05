@@ -22,7 +22,9 @@ impl ClaudeManager {
     }
     pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
-        cap.slash_commands = commands::command_names(Provider::Claude, home, self.live_commands()).await;
+        let live = self.live_commands();
+        cap.slash_commands = commands::command_names(Provider::Claude, home, live.clone()).await;
+        cap.slash_command_entries = command_entries(Provider::Claude, live).await;
         let result = timeout(
             Duration::from_secs(5),
             cli_command(&self.bin)
@@ -114,11 +116,16 @@ impl ClaudeManager {
             return Err("invalid_resume_id".into());
         }
         validate_settings(&ProviderSettings::Claude(s.clone()))?;
+        // `default` is not passed as a flag. It is set once the CLI is up, below.
+        let default_mode = s.permission_mode.as_deref() == Some("default");
         // One `--flag=value` token each: a value can never be parsed as a flag of its own.
         for (flag, value) in [
             ("--model", s.model.as_deref()),
             ("--effort", s.effort.as_deref()),
-            ("--permission-mode", s.permission_mode.as_deref()),
+            (
+                "--permission-mode",
+                s.permission_mode.as_deref().filter(|_| !default_mode),
+            ),
             ("--resume", resume),
         ] {
             if let Some(value) = value {
@@ -145,6 +152,16 @@ impl ClaudeManager {
             }
         };
         self.learn(m, &response);
+        // Without the flag the CLI starts in the mode it is configured for, which may
+        // never ask. A thread that asked for `default` must not run a turn in that.
+        if default_mode
+            && string(&response, "current_permission_mode").as_deref() != Some("default")
+            && let Err(e) =
+                control(&pipe, json!({"subtype":"set_permission_mode","mode":"default"})).await
+        {
+            pipe.close().await;
+            return Err(e);
+        }
         // An unset mode is whatever the CLI is configured for, which may never ask.
         if s.permission_mode.is_none()
             && let Some(mode) =
@@ -247,41 +264,102 @@ fn launch_error(error: String, stderr: Option<String>) -> String {
     }
 }
 pub(super) async fn control(p: &Pipe, request: Value) -> Result<Value> {
+    control_within(p, request, p.patience()).await
+}
+async fn control_within(p: &Pipe, request: Value, patience: Duration) -> Result<Value> {
     let id = format!("c{}", p.next.fetch_add(1, Ordering::Relaxed));
-    p.rpc(
+    p.rpc_within(
         id.clone(),
         json!({"type":"control_request","request_id":id,"request":request}),
+        patience,
     )
     .await
 }
+/// What a caller is told when the CLI cannot answer beside its conversation.
+pub(super) const SIDE_QUESTION_UNSUPPORTED: &str = "side_question_unsupported";
+/// The answer is a whole model reply, so it gets longer than a control request does.
+const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether a refused control request says the CLI does not take it, rather than
+/// that it tried and failed.
+fn unsupported(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["unsupported", "not supported", "unknown", "unrecognized", "not available"]
+        .iter()
+        .any(|sign| error.contains(sign))
+}
+/// The reply to a `side_question` request as the wire answer.
+fn side_answer(reply: &Value) -> Result<SideQuestionResponse> {
+    let response = string(reply, "response")
+        .filter(|text| !text.trim().is_empty())
+        .ok_or("side_question_failed")?;
+    let fallback = &reply["refusal_fallback"];
+    // The CLI flags an answer another model gave after the first one refused.
+    let fallback_notice = match fallback {
+        Value::String(notice) if !notice.trim().is_empty() => Some(notice.clone()),
+        Value::Bool(true) => Some("Answered by a fallback model after a refusal.".into()),
+        Value::Object(_) => ["message", "notice", "text"]
+            .iter()
+            .find_map(|key| string(fallback, key))
+            .or_else(|| Some(fallback.to_string())),
+        _ => None,
+    };
+    Ok(SideQuestionResponse {
+        response,
+        synthetic: reply["synthetic"].as_bool().unwrap_or(false),
+        fallback_notice,
+    })
+}
+/// Ask the CLI's `/btw`. It answers from the conversation without adding to it, and
+/// does so while a turn runs.
+pub(super) async fn side_question(
+    p: &Pipe,
+    question: &str,
+    history: &[SideExchange],
+) -> Result<SideQuestionResponse> {
+    let request = json!({"subtype":"side_question","question":question,"history":history});
+    match control_within(p, request, SIDE_QUESTION_TIMEOUT).await {
+        Ok(reply) => side_answer(&reply),
+        Err(e) if unsupported(&e) => Err(SIDE_QUESTION_UNSUPPORTED.into()),
+        Err(e) => Err(e),
+    }
+}
+/// Apply what can change on a running CLI. Returns the model the CLI says it now
+/// runs, when a model change told it.
 pub(super) async fn live_settings(
     m: &HarnessManager,
     id: &str,
     old: &ClaudeSettings,
     new: &ClaudeSettings,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if old.allowed_tools != new.allowed_tools {
         return Err("restart_required".into());
     }
     let idle = m.summary(id)?.active_turn_id.is_none();
-    if old.effort != new.effort {
-        if !idle {
-            return Err("restart_required".into());
-        }
-        if let Ok(p) = m.pipe(id) {
-            p.close().await;
-        }
-        return Ok(());
-    }
     let p = match m.pipe(id) {
         Ok(p) => p,
-        Err(_) if idle => return Ok(()), // All settings will be applied on launch.
+        Err(_) if idle => return Ok(None), // All settings will be applied on launch.
         Err(e) => return Err(e),
     };
+    if old.effort != new.effort {
+        let flags =
+            json!({"subtype":"apply_flag_settings","settings":{"effortLevel":new.effort}});
+        if control(&p, flags).await.is_err() {
+            // A CLI that cannot change effort in place takes it as a flag of its next launch.
+            if !idle {
+                return Err("restart_required".into());
+            }
+            p.close().await;
+            return Ok(None);
+        }
+    }
+    let mut resolved = None;
     if old.model != new.model {
-        control(&p, json!({"subtype":"set_model","model":new.model})).await?;
+        let reply = control(&p, json!({"subtype":"set_model","model":new.model})).await?;
+        resolved = string(&reply, "model").filter(|model| !model.trim().is_empty());
+        let running = resolved.clone().or_else(|| new.model.clone());
         m.modify_summary(id, |thread| {
-            thread.model = new.model.clone();
+            thread.model = running;
             if let ProviderSettings::Claude(settings) = &mut thread.settings {
                 settings.model = new.model.clone();
             }
@@ -292,7 +370,7 @@ pub(super) async fn live_settings(
         let mode = new.permission_mode.as_deref().unwrap_or("default");
         control(&p, json!({"subtype":"set_permission_mode","mode":mode})).await?;
     }
-    Ok(())
+    Ok(resolved)
 }
 
 #[derive(Default)]
@@ -385,13 +463,42 @@ impl Stream {
                         }
                     });
                 }
-                if let Ok(commands) = serde_json::from_value::<Vec<String>>(v["slash_commands"].clone()) {
+                if let Ok(mut commands) =
+                    serde_json::from_value::<Vec<String>>(v["slash_commands"].clone())
+                {
+                    // A command that needs the interactive terminal cannot run in a chat.
+                    let bare = |name: &str| name.trim_start_matches('/').to_lowercase();
+                    let terminal: Vec<String> = array(&v["terminal_slash_commands"])
+                        .filter_map(Value::as_str)
+                        .map(bare)
+                        .collect();
+                    commands.retain(|name| !terminal.contains(&bare(name)));
                     let mut known = lock(&m.inner.claude.commands);
                     if *known != commands {
                         *known = commands;
                         *lock(&m.inner.capability_cache) = None;
                     }
                 }
+            }
+            // What `/usage`, `/cost`, `/context` and the like print instead of a reply.
+            Some("system") if v["subtype"] == "local_command_output" => {
+                let Some(text) = tool_result_text(&v["content"]).filter(|t| !t.trim().is_empty())
+                else {
+                    return;
+                };
+                let id_of = string(v, "uuid").unwrap_or_else(uid);
+                let mut i = item(id_of, turn, ChatItemKind::Message, v.clone());
+                i.text = text;
+                i.status = Some("completed".into());
+                m.publish_event(id, turn, Payload::ItemUpserted { item: i });
+            }
+            Some("system") if v["subtype"] == "compact_boundary" => {
+                let id_of = string(v, "uuid").unwrap_or_else(uid);
+                let mut i = item(id_of, turn, ChatItemKind::Artifact, v.clone());
+                i.title = Some("compact_boundary".into());
+                i.text = "Conversation compacted".into();
+                i.status = Some("completed".into());
+                m.publish_event(id, turn, Payload::ItemUpserted { item: i });
             }
             Some("stream_event") => self.partial(m, id, turn, v),
             Some("assistant") => self.assistant(m, id, turn, v),
@@ -723,7 +830,11 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
         a.questions = questions(&input);
     } else {
         describe_tool(&mut a, name, &input);
-        suggestions = session_permissions(&r["permission_suggestions"]);
+        a.suppress_always_allow_rule = r["suppress_always_allow_rule"].as_bool().unwrap_or(false);
+        // The CLI rules out a standing grant for this request, so none is offered.
+        if !a.suppress_always_allow_rule {
+            suggestions = session_permissions(&r["permission_suggestions"]);
+        }
         // Only offered when the CLI named what it would stop asking about.
         if !suggestions.is_empty() {
             let option = ApprovalOption {
@@ -1051,6 +1162,46 @@ mod tests {
         assert!(kept.iter().all(|rule| rule["destination"] == "session"));
         assert_eq!(kept[0]["rules"][0]["ruleContent"], "ls:*");
         assert!(session_permissions(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn side_answers_are_read_and_an_unknown_request_is_told_apart() {
+        let plain = side_answer(&json!({"response":"Because.","synthetic":false,"refusal_fallback":null}));
+        let expected = SideQuestionResponse {
+            response: "Because.".into(),
+            synthetic: false,
+            fallback_notice: None,
+        };
+        assert_eq!(plain, Ok(expected));
+        let made_up = side_answer(&json!({"response":"n/a","synthetic":true})).unwrap();
+        assert!(made_up.synthetic && made_up.fallback_notice.is_none());
+        for (fallback, notice) in [
+            (json!("Answered by Sonnet"), "Answered by Sonnet"),
+            (json!(true), "Answered by a fallback model after a refusal."),
+            (json!({"message":"Fell back"}), "Fell back"),
+            (json!({"model":"sonnet"}), r#"{"model":"sonnet"}"#),
+        ] {
+            let answer = side_answer(&json!({"response":"ok","refusal_fallback":fallback})).unwrap();
+            assert_eq!(answer.fallback_notice.as_deref(), Some(notice));
+        }
+        for quiet in [json!(false), json!(""), json!(null)] {
+            let answer = side_answer(&json!({"response":"ok","refusal_fallback":quiet})).unwrap();
+            assert_eq!(answer.fallback_notice, None);
+        }
+        for empty in [json!({}), json!({"response":"  "}), json!({"response":7})] {
+            assert_eq!(side_answer(&empty), Err("side_question_failed".into()));
+        }
+
+        for refusal in [
+            "Unsupported control request subtype: side_question",
+            "side_question is not supported in this context",
+            "Unknown request",
+        ] {
+            assert!(unsupported(refusal), "{refusal}");
+        }
+        for failure in ["rpc_timeout", "transport_closed", "control_error", "model overloaded"] {
+            assert!(!unsupported(failure), "{failure}");
+        }
     }
 
     #[test]
