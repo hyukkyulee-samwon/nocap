@@ -289,6 +289,14 @@ export const api = {
       `/api/accounts/${encodeURIComponent(id)}/activate-claude?lang=${lang}`,
       { method: 'POST' },
     ),
+  openClaudeApp: (id: string) =>
+    request<{
+      ok: boolean;
+      label: string;
+      already_running: boolean;
+      first_launch: boolean;
+      profile_dir: string;
+    }>(`/api/accounts/${encodeURIComponent(id)}/open-claude-app`, post()),
   activateAntigravityAccount: (id: string, lang: 'en' | 'ko' = 'en') =>
     request<ActivateAccountResponse>(
       `/api/accounts/${encodeURIComponent(id)}/activate-antigravity?lang=${lang}`,

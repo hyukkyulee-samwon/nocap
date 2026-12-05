@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  AppWindow,
   ArrowLeftRight,
   ChevronDown,
   ChevronUp,
@@ -47,6 +48,7 @@ interface Props {
   onDelete: () => void;
   onActivateCodex?: () => void;
   onActivateClaude?: () => void;
+  onOpenClaudeApp?: () => void;
   onActivateAntigravity?: () => void;
   onProbeReset?: () => void;
   onOpenUsage?: () => void;
@@ -96,6 +98,7 @@ export function AccountCard({
   onDelete,
   onActivateCodex,
   onActivateClaude,
+  onOpenClaudeApp,
   onActivateAntigravity,
   onProbeReset,
   onOpenUsage,
@@ -159,6 +162,7 @@ export function AccountCard({
     account.has_credentials &&
     Boolean(onActivateCodex);
   const isClaude = account.provider === 'claude';
+  const canOpenClaudeApp = isClaude && onOpenClaudeApp;
   const canSwitchClaude =
     isClaude && account.enabled && !account.is_active_local && account.has_credentials && Boolean(onActivateClaude);
   const isAgy = account.provider === 'antigravity';
@@ -251,6 +255,25 @@ export function AccountCard({
               </button>
             )}
 
+            {canOpenClaudeApp && (
+              <button
+                type="button"
+                onClick={onOpenClaudeApp}
+                title={ko
+                  ? '이 계정 전용 독립 프로필로 Claude 데스크톱 앱 열기 (기존 앱 로그아웃 없음)'
+                  : 'Open Claude Desktop in a dedicated profile for this account and keep other accounts signed in'}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <AppWindow className="h-3 w-3" />
+                {ko ? '앱 열기' : 'App'}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onRefresh}
@@ -281,6 +304,20 @@ export function AccountCard({
                     borderColor: 'var(--border-strong)',
                   }}
                 >
+                  {canOpenClaudeApp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenClaudeApp();
+                      }}
+                      className="flex w-full items-center justify-between gap-1 px-3 py-2 text-left font-medium transition hover:opacity-80 cursor-pointer"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      <span>{ko ? '전용 Claude 앱 열기 (독립 프로필)' : 'Open Dedicated Claude App'}</span>
+                      <AppWindow className="h-3 w-3 shrink-0 opacity-60" />
+                    </button>
+                  )}
                   {onOpenUsage && (
                     <button
                       type="button"
