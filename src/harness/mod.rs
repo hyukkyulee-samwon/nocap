@@ -2512,6 +2512,12 @@ impl HarnessManager {
         let (name, args) = slash.split_once(char::is_whitespace).unwrap_or((slash, ""));
         let cmd = name.to_ascii_lowercase();
         let provider = thread.provider;
+        if commands::is_blocked_cloud_slash(provider, &cmd) {
+            let reply = format!(
+                "`/{cmd}` is blocked by nocap's **Local-Only Privacy Guard** so your local sessions on this Mac are never bridged to a shared provider cloud account. Use **nocap Mobile** (paired directly to this Mac) instead."
+            );
+            return Ok(Some(self.publish_local_slash_turn(id, trimmed, reply)));
+        }
         if !commands::reserved_slash(provider, &cmd) {
             return Ok(None);
         }

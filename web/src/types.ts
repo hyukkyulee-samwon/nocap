@@ -808,6 +808,27 @@ export interface RemoteStatus {
   last_error?: string;
 }
 
+export interface LocalIsolationReport {
+  claude: {
+    cli_locked: boolean;
+    desktop_configs_locked: boolean;
+    unlocked_config_count: number;
+    bridged_session_count: number;
+    active_remote_pids: number[];
+    desktop_app_running: boolean;
+    needs_desktop_restart: boolean;
+  };
+  codex: {
+    active_remote_pids: number[];
+    remote_projects_count: number;
+    cloud_env_registered: boolean;
+  };
+  antigravity: {
+    active_remote_pids: number[];
+  };
+  any_cloud_bridge_active: boolean;
+}
+
 export interface RemotePairingInvite {
   invite_id: string;
   endpoint: string;

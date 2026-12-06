@@ -2,6 +2,7 @@ mod advisor;
 mod analytics;
 mod chat_api;
 mod harness;
+mod local_isolation;
 mod mcp;
 mod models;
 mod news;
@@ -474,6 +475,13 @@ async fn main() {
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
+            let lock_outcome = local_isolation::enforce_claude_local_only_lockdown();
+            if !lock_outcome.errors.is_empty() {
+                tracing::warn!(
+                    "Claude local-only lockdown warnings: {}",
+                    lock_outcome.errors.join("; ")
+                );
+            }
             let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
 
@@ -514,6 +522,14 @@ async fn main() {
                 });
                 let mins = if near_overage { base_mins.min(2) } else { base_mins };
                 tokio::time::sleep(std::time::Duration::from_secs(u64::from(mins) * 60)).await;
+                let lock_outcome = local_isolation::enforce_claude_local_only_lockdown();
+                if lock_outcome.desktop_config_flipped {
+                    notifier::enqueue_notification(
+                        "🔒 Claude Remote Control 자동 재차단",
+                        "Claude.app 설정에서 원격 제어가 다시 켜져 있어 자동으로 껐습니다. Claude.app을 재시작하면 반영됩니다.",
+                        "open_dashboard",
+                    );
+                }
                 let (_, latest_news, latest_status) = tokio::join!(
                     refresh_all_accounts(&st),
                     news::fetch_news(&st.http),
@@ -653,6 +669,8 @@ async fn main() {
             post(chat_api::post_harness_approval),
         )
         .route("/remote/status", get(chat_api::get_remote_status))
+        .route("/remote/isolation", get(get_local_isolation))
+        .route("/remote/isolation/action", post(post_local_isolation_action))
         .route("/remote/enable", post(chat_api::post_remote_enable))
         .route("/remote/disable", post(chat_api::post_remote_disable))
         .route("/remote/ensure", post(chat_api::post_remote_ensure))
@@ -953,6 +971,28 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "commit": updater::CURRENT_COMMIT,
         "pid": std::process::id(),
     }))
+}
+
+#[derive(Deserialize)]
+struct IsolationActionReq {
+    provider: String,
+}
+
+async fn get_local_isolation() -> impl IntoResponse {
+    Json(local_isolation::inspect_local_isolation().await)
+}
+
+async fn post_local_isolation_action(
+    Json(req): Json<IsolationActionReq>,
+) -> impl IntoResponse {
+    match local_isolation::stop_provider_remote(req.provider.trim()).await {
+        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]
