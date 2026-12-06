@@ -74,6 +74,7 @@ impl ClaudeManager {
         let models = parse_models(&response["models"]);
         let commands: Vec<String> = array(&response["commands"])
             .filter_map(|c| c.as_str().map(str::to_owned).or_else(|| string(c, "name")))
+            .filter(|name| !commands::is_blocked_cloud_slash(Provider::Claude, name))
             .collect();
         let mut changed = false;
         if !models.is_empty() {
@@ -112,6 +113,7 @@ impl ClaudeManager {
             "--include-partial-messages",
             "--permission-prompt-tool",
             "stdio",
+            r#"--settings={"disableRemoteControl":true,"remoteControlAtStartup":false}"#,
         ]);
         if resume.is_some_and(|id| !valid_resume_id(id)) {
             return Err("invalid_resume_id".into());

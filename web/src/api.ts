@@ -16,6 +16,7 @@ import type {
   RemoteDeviceInfo,
   RemotePairingInvite,
   RemoteStatus,
+  LocalIsolationReport,
   ThreadSnapshot,
   WsClientMsg,
   AutoStart5hSettings,
@@ -144,6 +145,9 @@ export const api = {
   removeWorktree: (path: string) =>
     request<{ ok: boolean }>('/api/harness/worktrees', { method: 'DELETE', body: JSON.stringify({ path }) }),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
+  getLocalIsolation: () => request<LocalIsolationReport>('/api/remote/isolation'),
+  runLocalIsolationAction: (provider: 'claude' | 'codex' | 'antigravity') =>
+    request<LocalIsolationReport>('/api/remote/isolation/action', post({ provider }), slow),
   ensureRemote: () => request<RemoteStatus>('/api/remote/ensure', post(), slow),
   enableRemote: (body: { bind_addr?: string; port?: number; tunnel?: RemoteStatus['tunnel_mode'] }) => request<RemoteStatus>('/api/remote/enable', post(body), slow),
   disableRemote: () => request<RemoteStatus>('/api/remote/disable', post(), slow),

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CircleCheck, Copy, LoaderCircle, QrCode, RefreshCw, Smartphone, X } from 'lucide-react';
+import { CircleCheck, Copy, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, X } from 'lucide-react';
 import qrcode from 'qrcode-generator';
 import { api } from '../../api';
-import type { RemoteDeviceInfo, RemotePairingInvite, RemoteStatus } from '../../types';
+import type { LocalIsolationReport, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus } from '../../types';
 import type { Lang } from '../../i18n';
 
 qrcode.stringToBytes = value => Array.from(new TextEncoder().encode(value));
@@ -139,6 +139,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const ko = lang === 'ko';
   const dialog = useRef<HTMLDialogElement>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
   const [invite, setInvite] = useState<RemotePairingInvite | null>(null);
   const [now, setNow] = useState(Date.now);
   const [choice, setChoice] = useState<RemoteStatus['tunnel_mode']>();
@@ -164,9 +165,13 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     const ticket = ++generation.current;
     pollingRef.current = ticket;
     try {
-      const remote = await api.getRemoteStatus();
+      const [remote, iso] = await Promise.all([
+        api.getRemoteStatus(),
+        api.getLocalIsolation().catch(() => null),
+      ]);
       if (ticket !== generation.current) return;
       setStatus(remote);
+      if (iso) setIsolation(iso);
       setLoadError('');
       if (!remote.enabled) setInvite(null);
     } catch (e) { if (ticket === generation.current) setLoadError(String(e)); }
@@ -458,6 +463,93 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
             </li>;
           })}</ul>}
       </section>
+      {isolation && <section className="space-y-2 border-t border-[var(--border)] pt-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex items-center gap-1.5 font-semibold">
+            <ShieldCheck size={14} aria-hidden="true"/>
+            {ko ? '계정 공유 안전 보호 (로컬 전용)' : 'Shared-account privacy guard (local only)'}
+          </h3>
+          <span className={tag.base + ' ' + (isolation.any_cloud_bridge_active ? tag.warn : tag.ok)}>
+            {isolation.any_cloud_bridge_active ? (ko ? '외부 원격 감지' : 'Cloud bridge active') : (ko ? '안전' : 'Protected')}
+          </span>
+        </div>
+        <p className="text-[11px] text-[var(--ink-muted)]">
+          {ko ? 'nocap 모바일은 이 Mac 전용 게이트웨이로만 직접 연결되어 공유 계정의 다른 사용자에게 보이지 않습니다. 아래는 각 사 자체 클라우드 원격 제어 상태입니다.'
+            : 'nocap Mobile connects directly to this Mac only and never shares sessions through a shared vendor cloud. Vendor remote-control status:'}
+        </p>
+        <ul className="space-y-1.5">
+          <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-2.5 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1.5 font-medium">
+                <span>Claude</span>
+                <span className={tag.base + ' ' + (isolation.claude.cli_locked && isolation.claude.desktop_configs_locked && isolation.claude.active_remote_pids.length === 0 && !isolation.claude.needs_desktop_restart ? tag.ok : tag.warn)}>
+                  {!isolation.claude.cli_locked || !isolation.claude.desktop_configs_locked
+                    ? (ko ? '잠금 필요' : 'Unlocked')
+                    : isolation.claude.active_remote_pids.length > 0
+                      ? (ko ? `CLI 원격 ${isolation.claude.active_remote_pids.length}개` : `${isolation.claude.active_remote_pids.length} CLI remote`)
+                      : isolation.claude.needs_desktop_restart
+                        ? (ko ? 'Claude.app 재시작 필요' : 'Restart Claude.app')
+                        : (ko ? '로컬 전용 잠금됨' : 'Locked local-only')}
+                </span>
+              </p>
+              <p className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                {isolation.claude.needs_desktop_restart
+                  ? (ko ? '설정은 차단되었으나 실행 중인 Claude.app을 재시작해야 클라우드 연결이 완전히 끊깁니다.' : 'Config locked; restart Claude.app to drop the active bridge.')
+                  : (ko ? 'CLI · Claude.app · 격리 프로필 자동 차단 유지' : 'CLI, Claude.app, and isolated profiles auto-locked')}
+              </p>
+            </div>
+            {(!isolation.claude.cli_locked || !isolation.claude.desktop_configs_locked || isolation.claude.active_remote_pids.length > 0) &&
+              <button type="button" className={button} onClick={() => act(async () => {
+                setIsolation(await api.runLocalIsolationAction('claude'));
+                setFeedback(ko ? 'Claude 로컬 전용 잠금을 적용했습니다.' : 'Applied Claude local-only lockdown.');
+              })}>{ko ? '잠금 적용' : 'Lock down'}</button>}
+          </li>
+          <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-2.5 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1.5 font-medium">
+                <span>OpenAI Codex</span>
+                <span className={tag.base + ' ' + (isolation.codex.active_remote_pids.length > 0 ? tag.warn : tag.ok)}>
+                  {isolation.codex.active_remote_pids.length > 0
+                    ? (ko ? `클라우드 원격 실행 중 (${isolation.codex.active_remote_pids.length})` : `Cloud remote active (${isolation.codex.active_remote_pids.length})`)
+                    : (ko ? '꺼짐' : 'Off')}
+                </span>
+              </p>
+              <p className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                {isolation.codex.active_remote_pids.length > 0
+                  ? (ko ? 'ChatGPT.app의 Codex 클라우드 원격 프로세스가 실행 중입니다.' : 'ChatGPT.app is running a Codex cloud remote executor.')
+                  : isolation.codex.remote_projects_count > 0
+                    ? (ko ? `외부 원격 프로젝트 기록 ${isolation.codex.remote_projects_count}건 (현재 데몬 꺼짐)` : `${isolation.codex.remote_projects_count} remote project record(s) (inactive)`)
+                    : (ko ? '순수 로컬 stdio 모드만 사용 중' : 'Local stdio only')}
+              </p>
+            </div>
+            {isolation.codex.active_remote_pids.length > 0 &&
+              <button type="button" className={button} onClick={() => act(async () => {
+                setIsolation(await api.runLocalIsolationAction('codex'));
+                setFeedback(ko ? 'Codex 클라우드 원격 프로세스를 중지했습니다.' : 'Stopped Codex cloud remote process.');
+              })}>{ko ? '원격 연결 중지' : 'Stop remote'}</button>}
+          </li>
+          <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-2.5 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1.5 font-medium">
+                <span>Google Antigravity</span>
+                <span className={tag.base + ' ' + (isolation.antigravity.active_remote_pids.length > 0 ? tag.warn : tag.ok)}>
+                  {isolation.antigravity.active_remote_pids.length > 0
+                    ? (ko ? `원격 데몬 실행 중 (${isolation.antigravity.active_remote_pids.length})` : `Remote daemon active (${isolation.antigravity.active_remote_pids.length})`)
+                    : (ko ? '꺼짐' : 'Off')}
+                </span>
+              </p>
+              <p className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                {ko ? 'agy 원격 제어 데몬 및 /remote-control 명령 차단됨' : 'agy remote-control daemon off; /remote-control blocked'}
+              </p>
+            </div>
+            {isolation.antigravity.active_remote_pids.length > 0 &&
+              <button type="button" className={button} onClick={() => act(async () => {
+                setIsolation(await api.runLocalIsolationAction('antigravity'));
+                setFeedback(ko ? 'Antigravity 원격 데몬을 중지했습니다.' : 'Stopped Antigravity remote daemon.');
+              })}>{ko ? '원격 중지' : 'Stop remote'}</button>}
+          </li>
+        </ul>
+      </section>}
     </fieldset> : <p hidden={!!loadError}>{ko ? '게이트웨이 상태 확인 중…' : 'Checking gateway status…'}</p>}
     {loadError && visible && <Problem raw={loadError} ko={ko}>
       <button className={button + ' shrink-0'} type="button" onClick={load}>{ko ? '다시 시도' : 'Retry'}</button>

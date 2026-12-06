@@ -299,6 +299,9 @@ pub async fn launch_isolated_desktop_app(
     fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("Claude 프로필 디렉터리 준비 실패: {e}"))?;
     claim_desktop_profile(&profile_dir, account)?;
+    if let Err(err) = crate::local_isolation::enforce_claude_profile_dir_lockdown(&profile_dir) {
+        tracing::warn!("Failed to pre-lock Claude isolated profile remote control: {err}");
+    }
     let first_launch = !profile_dir.join("Cookies").exists();
     if let Some(pid) = ClaudeProcesses::inspect(Some(&profile_dir)).await?.target {
         drop(lock);

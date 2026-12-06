@@ -454,6 +454,17 @@ pub(super) fn reserved_slash(provider: Provider, name: &str) -> bool {
         })
 }
 
+/// Cloud remote-control / teleport slash commands blocked by nocap's Local-Only Privacy Guard
+/// so shared provider accounts never expose local machine sessions through vendor clouds.
+pub(super) fn is_blocked_cloud_slash(provider: Provider, name: &str) -> bool {
+    let lower = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    match provider {
+        Provider::Claude => matches!(lower.as_str(), "remote-control" | "rc" | "teleport" | "cloud"),
+        Provider::Codex => matches!(lower.as_str(), "remote-control" | "rc" | "cloud"),
+        Provider::Antigravity => matches!(lower.as_str(), "remote-control" | "rc" | "remote-agent"),
+    }
+}
+
 fn discover_under(
     provider: Provider,
     home: Option<&Path>,
@@ -521,6 +532,9 @@ fn discover_under(
         }
     }
     for name in live {
+        if is_blocked_cloud_slash(provider, name) {
+            continue;
+        }
         catalog.insert(builtin(name, ""));
     }
     let group = |entry: &SlashCommandInfo| match entry.source.as_str() {
@@ -1257,5 +1271,34 @@ mod tests {
         assert_eq!(workspace_files(cwd, "file-").unwrap().len(), 30);
         assert!(workspace_files(cwd, "absent").unwrap().is_empty());
         assert!(workspace_files(f.0.join("needle").to_str().unwrap(), "").is_err());
+    }
+
+    #[test]
+    fn cloud_remote_slash_commands_are_blocked_and_filtered_from_live_catalog() {
+        assert!(is_blocked_cloud_slash(Provider::Claude, "remote-control"));
+        assert!(is_blocked_cloud_slash(Provider::Claude, "/rc"));
+        assert!(is_blocked_cloud_slash(Provider::Claude, "teleport"));
+        assert!(is_blocked_cloud_slash(Provider::Claude, "cloud"));
+        assert!(!is_blocked_cloud_slash(Provider::Claude, "btw"));
+
+        assert!(is_blocked_cloud_slash(Provider::Codex, "remote-control"));
+        assert!(is_blocked_cloud_slash(Provider::Codex, "cloud"));
+        assert!(!is_blocked_cloud_slash(Provider::Codex, "side"));
+
+        assert!(is_blocked_cloud_slash(Provider::Antigravity, "remote-control"));
+        assert!(is_blocked_cloud_slash(Provider::Antigravity, "remote-agent"));
+        assert!(!is_blocked_cloud_slash(Provider::Antigravity, "btw"));
+
+        let live = vec![
+            "help".to_owned(),
+            "remote-control".to_owned(),
+            "teleport".to_owned(),
+            "cloud".to_owned(),
+        ];
+        let entries = discover_under(Provider::Claude, None, None, &live);
+        assert!(entries.iter().any(|e| e.name == "help"));
+        assert!(!entries.iter().any(|e| e.name == "remote-control"));
+        assert!(!entries.iter().any(|e| e.name == "teleport"));
+        assert!(!entries.iter().any(|e| e.name == "cloud"));
     }
 }
