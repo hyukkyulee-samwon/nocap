@@ -4,6 +4,7 @@ use crate::models::{
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::HashMap;
 
 const USER_AGENT: &str = "nocap/1.3 (local-personal-dashboard; attribution: codex-reset.com, geminireset.app, claude-resets.com)";
 
@@ -17,11 +18,11 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         fetch_error: None,
     };
 
-    let (forecast_res, feed_res, gemini_reset_res, claude_reset_res, agy_reddit, claude_reddit) = tokio::join!(
+    let (forecast_res, feed_res, gemini_reset_res, ledger_res, agy_reddit, claude_reddit) = tokio::join!(
         fetch_codex_forecast(client),
         fetch_codex_feed(client),
         fetch_gemini_reset_feed(client),
-        fetch_claude_reset_feed(client),
+        fetch_multi_provider_reset_ledger(client),
         fetch_reddit_signals(client, "google_antigravity", ProviderKind::Antigravity),
         fetch_reddit_signals(client, "ClaudeAI", ProviderKind::Claude),
     );
@@ -38,6 +39,8 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         Err(e) => errors.push(format!("codex-reset forecast: {e}")),
     }
 
+    // Ingest primary provider feeds first so canonical tweet dedup keeps richer primary copy
+    // while inheriting official-reset verification & missing newer events from claude-resets.com.
     match feed_res {
         Ok(items) => snapshot.feed_items.extend(items),
         Err(e) => errors.push(format!("codex-reset feed: {e}")),
@@ -46,7 +49,7 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
     if let Ok(items) = gemini_reset_res {
         snapshot.feed_items.extend(items);
     }
-    if let Ok(items) = claude_reset_res {
+    if let Ok(items) = ledger_res {
         snapshot.feed_items.extend(items);
     }
     if let Ok(items) = agy_reddit {
@@ -56,21 +59,23 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         snapshot.feed_items.extend(items);
     }
 
+    dedup_and_merge_feed_items(&mut snapshot.feed_items);
+
     // Sort combined feed newest-first by parsed UTC timestamp (handles mixed offsets & YYYY-MM-DD)
     snapshot.feed_items.sort_by(|a, b| {
-        let parse_ts = |s: Option<&str>| -> i64 {
-            let Some(raw) = s else { return 0 };
-            if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-                return dt.timestamp();
-            }
-            if let Ok(d) = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
-                if let Some(ndt) = d.and_hms_opt(12, 0, 0) {
-                    return DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).timestamp();
-                }
-            }
-            0
-        };
-        parse_ts(b.published_at.as_deref()).cmp(&parse_ts(a.published_at.as_deref()))
+        let ts_a = a
+            .published_at
+            .as_deref()
+            .and_then(parse_feed_timestamp)
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        let ts_b = b
+            .published_at
+            .as_deref()
+            .and_then(parse_feed_timestamp)
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        ts_b.cmp(&ts_a)
     });
 
     // Also detect any pre-announced UPCOMING global reset in official feed items across ALL 3 providers
@@ -164,8 +169,185 @@ async fn fetch_gemini_reset_feed(client: &Client) -> Result<Vec<NewsFeedItem>, S
     }])
 }
 
-/// Official Anthropic Claude / Claude Code curated reset ledger (`@ClaudeDevs`) via claude-resets.com
-async fn fetch_claude_reset_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> {
+/// Parses RFC3339 or `YYYY-MM-DD` feed timestamps into UTC.
+pub fn parse_feed_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(12, 0, 0))
+        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+}
+
+/// Extracts a canonical X/Twitter status snowflake ID from a post URL or provider-prefixed item ID
+/// so overlapping reset trackers (`geminireset.app`, `codex-reset.com`, `claude-resets.com`) merge cleanly.
+pub fn canonical_status_id(url: Option<&str>, id: &str) -> Option<String> {
+    if let Some(u) = url
+        && let Some(pos) = u.find("/status/")
+    {
+        let tail = &u[pos + "/status/".len()..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 10 {
+            return Some(digits);
+        }
+    }
+    let stripped = id
+        .strip_prefix("geminireset-")
+        .or_else(|| id.strip_prefix("claudereset-claude-"))
+        .or_else(|| id.strip_prefix("claudereset-gemini-"))
+        .or_else(|| id.strip_prefix("claudereset-codex-"))
+        .or_else(|| id.strip_prefix("claudereset-"))
+        .unwrap_or(id);
+    if stripped.len() >= 10 && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(stripped.to_owned());
+    }
+    None
+}
+
+/// Deduplicates feed items that refer to the same canonical X/Twitter status ID while preserving
+/// the primary provider feed's copy and inheriting official reset confirmation from secondary ledgers.
+pub fn dedup_and_merge_feed_items(items: &mut Vec<NewsFeedItem>) {
+    let mut merged: Vec<NewsFeedItem> = Vec::with_capacity(items.len());
+    let mut seen_by_status: HashMap<String, usize> = HashMap::new();
+
+    for item in items.drain(..) {
+        if let Some(status_id) = canonical_status_id(item.url.as_deref(), &item.id) {
+            if let Some(&idx) = seen_by_status.get(&status_id) {
+                let existing = &mut merged[idx];
+                existing.is_reset_signal |= item.is_reset_signal;
+                if item.kind == "official" && existing.kind != "official" {
+                    existing.kind = "official".into();
+                }
+                if existing.published_at.is_none() {
+                    existing.published_at = item.published_at;
+                }
+                if existing.url.is_none() {
+                    existing.url = item.url;
+                }
+                continue;
+            }
+            seen_by_status.insert(status_id, merged.len());
+        }
+        merged.push(item);
+    }
+
+    *items = merged;
+}
+
+fn extract_x_handle(account: Option<&str>, url: Option<&str>) -> Option<String> {
+    if let Some(acct) = account.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(acct.trim_start_matches('@').to_owned());
+    }
+    let u = url?;
+    for host in ["x.com/", "twitter.com/"] {
+        if let Some(pos) = u.find(host) {
+            let rest = &u[pos + host.len()..];
+            let handle = rest.split('/').next().unwrap_or("").trim();
+            if !handle.is_empty() && !matches!(handle, "i" | "intent" | "search") {
+                return Some(handle.trim_start_matches('@').to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn format_ledger_author(
+    provider: ProviderKind,
+    account: Option<&str>,
+    url: Option<&str>,
+) -> String {
+    let handle = extract_x_handle(account, url);
+    match handle.as_deref() {
+        Some("_mohansolo") => "Varun Mohan (@_mohansolo)".into(),
+        Some("thsottiaux") => "Tibo (@thsottiaux)".into(),
+        Some("ClaudeDevs") => "Claude (@ClaudeDevs)".into(),
+        Some("bcherny") => "Boris Cherny (@bcherny)".into(),
+        Some("OfficialLoganK") => "Logan Kilpatrick (@OfficialLoganK)".into(),
+        Some(h) => format!("{} (@{h})", provider.display_name()),
+        None => match provider {
+            ProviderKind::Claude => "Claude (@ClaudeDevs)".into(),
+            ProviderKind::Antigravity => "Varun Mohan (@_mohansolo)".into(),
+            ProviderKind::Codex => "Tibo (@thsottiaux)".into(),
+        },
+    }
+}
+
+/// Parses the multi-provider reset ledger (`claude`, `gemini` -> Antigravity, `codex`)
+/// returned by `https://claude-resets.com/api/resets`.
+pub fn parse_multi_provider_reset_ledger(v: &Value) -> Vec<NewsFeedItem> {
+    let mut out = Vec::new();
+    let specs = [
+        ("claude", ProviderKind::Claude),
+        ("gemini", ProviderKind::Antigravity),
+        ("codex", ProviderKind::Codex),
+    ];
+
+    for (prov_key, provider) in specs {
+        let Some(events) = v
+            .pointer(&format!("/providers/{prov_key}/events"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+
+        for ev in events.iter().rev().take(5) {
+            let id = ev.get("id").and_then(Value::as_str).unwrap_or_default();
+            let note = ev.get("note").and_then(Value::as_str).unwrap_or("").trim();
+            if note.is_empty() {
+                continue;
+            }
+            let raw_kind = ev.get("kind").and_then(Value::as_str).unwrap_or("reset");
+            let is_reset_event = raw_kind.eq_ignore_ascii_case("reset");
+            let url = ev.get("url").and_then(Value::as_str).map(str::to_owned);
+            let account = ev.get("account").and_then(Value::as_str);
+
+            // Guard `gemini` ledger items so only Antigravity / official Gemini quota resets map to Antigravity
+            if prov_key == "gemini" {
+                let lower_note = note.to_ascii_lowercase();
+                let handle = extract_x_handle(account, url.as_deref()).unwrap_or_default();
+                let is_agy_relevant = handle.eq_ignore_ascii_case("_mohansolo")
+                    || lower_note.contains("antigravity")
+                    || lower_note.contains("agy")
+                    || lower_note.contains("gemini");
+                if !is_agy_relevant {
+                    continue;
+                }
+            }
+
+            let title = if note.chars().count() > 78 {
+                format!("{}…", note.chars().take(78).collect::<String>())
+            } else {
+                note.to_owned()
+            };
+            let author = format_ledger_author(provider, account, url.as_deref());
+
+            out.push(NewsFeedItem {
+                id: format!("claudereset-{prov_key}-{id}"),
+                source: "claude-resets.com".into(),
+                provider: Some(provider),
+                author,
+                title,
+                text: note.to_owned(),
+                url,
+                published_at: ev.get("date").and_then(Value::as_str).map(str::to_owned),
+                kind: if is_reset_event {
+                    "official".into()
+                } else {
+                    "policy".into()
+                },
+                is_reset_signal: is_reset_event || note.to_ascii_lowercase().contains("reset"),
+            });
+        }
+    }
+
+    out
+}
+
+/// Multi-provider curated + upstream reset ledger (`claude`, `gemini`/Antigravity, `codex`)
+/// via `claude-resets.com/api/resets`. Ensures Antigravity & Codex resets are caught even if
+/// `geminireset.app` or `codex-reset.com` lags behind.
+async fn fetch_multi_provider_reset_ledger(client: &Client) -> Result<Vec<NewsFeedItem>, String> {
     let resp = client
         .get("https://claude-resets.com/api/resets")
         .header("User-Agent", USER_AGENT)
@@ -178,40 +360,7 @@ async fn fetch_claude_reset_feed(client: &Client) -> Result<Vec<NewsFeedItem>, S
         return Err(format!("claude-resets HTTP {}", resp.status()));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let Some(events) = v
-        .pointer("/providers/claude/events")
-        .and_then(Value::as_array)
-    else {
-        return Ok(vec![]);
-    };
-
-    let mut out = Vec::new();
-    for ev in events.iter().rev().take(5) {
-        let id = ev.get("id").and_then(Value::as_str).unwrap_or_default();
-        let note = ev.get("note").and_then(Value::as_str).unwrap_or("").trim();
-        if note.is_empty() {
-            continue;
-        }
-        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("reset");
-        let title = if note.chars().count() > 78 {
-            format!("{}…", note.chars().take(78).collect::<String>())
-        } else {
-            note.to_owned()
-        };
-        out.push(NewsFeedItem {
-            id: format!("claudereset-{id}"),
-            source: "claude-resets.com".into(),
-            provider: Some(ProviderKind::Claude),
-            author: "Claude (@ClaudeDevs)".into(),
-            title,
-            text: note.to_owned(),
-            url: ev.get("url").and_then(Value::as_str).map(str::to_owned),
-            published_at: ev.get("date").and_then(Value::as_str).map(str::to_owned),
-            kind: "official".into(),
-            is_reset_signal: kind == "reset" || note.to_ascii_lowercase().contains("reset"),
-        });
-    }
-    Ok(out)
+    Ok(parse_multi_provider_reset_ledger(&v))
 }
 
 /// Parses structured `official_signal` JSON from codex-reset.com/api/forecast.
@@ -288,6 +437,48 @@ pub fn extract_codex_official_signal(
     })
 }
 
+fn has_future_reset_cue(lower: &str) -> bool {
+    lower.contains("tomorrow")
+        || lower.contains("tonight")
+        || lower.contains("will reset")
+        || lower.contains("scheduled")
+        || lower.contains("upcoming")
+        || lower.contains("around ")
+        || (lower.contains("in ") && (lower.contains("hour") || lower.contains("hr")))
+}
+
+/// Returns true when a feed item is an official **immediate / active** global reset or banked-reset
+/// announcement (e.g., `"Resetting Gemini quota for everyone!"` or `"Banked reset is online"`),
+/// as opposed to a purely future pre-announcement (which belongs in `upcoming_resets`).
+pub fn is_immediate_official_reset(item: &NewsFeedItem) -> bool {
+    if item.provider.is_none() || !item.is_reset_signal || item.kind != "official" {
+        return false;
+    }
+    let is_official_source = matches!(
+        item.source.as_str(),
+        "codex-reset.com" | "geminireset.app" | "claude-resets.com"
+    );
+    if !is_official_source {
+        return false;
+    }
+    let lower = item.text.to_ascii_lowercase();
+    if !lower.contains("reset") {
+        return false;
+    }
+    // Pure future-scheduled pre-announcements (e.g. "Global reset tomorrow around 4pm PST")
+    // are handled via `upcoming_resets` instead of firing an immediate "just reset" alert.
+    if has_future_reset_cue(&lower)
+        && let Some(announced_at) = item
+            .published_at
+            .as_deref()
+            .and_then(parse_feed_timestamp)
+        && parse_announced_reset_time(&item.text, announced_at).is_some()
+    {
+        return false;
+    }
+    true
+}
+
 /// Detects pre-announced UPCOMING global resets from official feed posts (Codex, Antigravity, Claude)
 /// and converts mentioned PST/PDT/PT/EST/EDT/ET/UTC times into exact UTC timestamps.
 /// Already-completed resets (no future schedule) are intentionally ignored here since live usage reflects them.
@@ -313,31 +504,14 @@ pub fn extract_upcoming_reset_from_feed_item(
     let announced_at = item
         .published_at
         .as_deref()
-        .and_then(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&Utc))
-                .ok()
-                .or_else(|| {
-                    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                        .ok()
-                        .and_then(|d| d.and_hms_opt(12, 0, 0))
-                        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
-                })
-        })?;
+        .and_then(parse_feed_timestamp)?;
 
     // Ignore announcements older than 48h
     if (now - announced_at).num_hours() > 48 {
         return None;
     }
 
-    let has_future_cue = lower.contains("tomorrow")
-        || lower.contains("tonight")
-        || lower.contains("will reset")
-        || lower.contains("scheduled")
-        || lower.contains("upcoming")
-        || lower.contains("around ")
-        || lower.contains("in ") && (lower.contains("hour") || lower.contains("hr"));
-    if !has_future_cue {
+    if !has_future_reset_cue(&lower) {
         return None;
     }
 
@@ -428,6 +602,16 @@ pub fn parse_announced_reset_time(text: &str, announced_at: DateTime<Utc>) -> Op
                     break;
                 }
             }
+        }
+    }
+
+    // Case 3: "by EOD" / "end of day" (e.g. "Tomorrow, we reset again... by EOD") -> 23:59 PT
+    if parsed_hm.is_none()
+        && (tokens.iter().any(|t| t == "eod") || lower.contains("end of day"))
+    {
+        parsed_hm = Some((23, 59));
+        if parsed_tz.is_none() {
+            parsed_tz = Some(ParsedTz::UsDst(-8));
         }
     }
 
@@ -773,7 +957,7 @@ async fn fetch_codex_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> 
         if text.is_empty() {
             continue;
         }
-        let kind = t
+        let mut kind = t
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("update")
@@ -787,7 +971,15 @@ async fn fetch_codex_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> 
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let lower = text.to_lowercase();
-        let is_reset_signal = explicit_reset
+        let confirmed_live_reset = explicit_reset
+            || lower.contains("reset is done")
+            || lower.contains("reset is live")
+            || lower.contains("banked reset is online")
+            || (lower.contains("resetting") && lower.contains("quota"));
+        if confirmed_live_reset {
+            kind = "official".into();
+        }
+        let is_reset_signal = confirmed_live_reset
             || lane.contains("reset")
             || lower.contains("banked reset")
             || lower.contains("reset")
@@ -936,5 +1128,165 @@ mod tests {
             sig.target_at.unwrap().to_rfc3339(),
             "2026-12-02T00:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn multi_provider_ledger_ingests_antigravity_and_dedups_with_geminireset() {
+        let ledger_json: Value = serde_json::json!({
+            "providers": {
+                "claude": {
+                    "events": [
+                        {
+                            "id": "policy-1",
+                            "date": "2026-12-04T00:00:00Z",
+                            "kind": "policy",
+                            "note": "Usage policy clarification for Team plans",
+                            "url": "https://x.com/ClaudeDevs/status/2129000000000000001"
+                        },
+                        {
+                            "id": "2120275296637321476",
+                            "date": "2026-11-10T21:59:58Z",
+                            "kind": "reset",
+                            "resetType": "banked",
+                            "note": "One free full reset for all Pro, Max, Ultra and Team users, usable until December 10.",
+                            "url": "https://x.com/ClaudeDevs/status/2120275296637321476"
+                        }
+                    ]
+                },
+                "gemini": {
+                    "events": [
+                        {
+                            "id": "2127648858826223888",
+                            "date": "2026-12-01T06:19:52Z",
+                            "kind": "reset",
+                            "resetType": "regular",
+                            "url": "https://x.com/_mohansolo/status/2127648858826223888",
+                            "note": "Resetting Gemini quota on AGY for all users 🚀"
+                        },
+                        {
+                            "id": "2129336314948681895",
+                            "date": "2026-12-05T22:05:13Z",
+                            "kind": "reset",
+                            "resetType": "regular",
+                            "url": "https://x.com/_mohansolo/status/2129336314948681895",
+                            "note": "Antigravity is growing quickly, just hit 5 million weekly active users 🚀 Resetting Gemini quota for everyone!"
+                        }
+                    ]
+                },
+                "codex": {
+                    "events": [
+                        {
+                            "id": "2128395632465576043",
+                            "date": "2026-12-03T07:47:17Z",
+                            "kind": "reset",
+                            "resetType": "regular",
+                            "url": "https://x.com/thsottiaux/status/2128395632465576043",
+                            "note": "My dot just confirmed that the reset is done"
+                        }
+                    ]
+                }
+            }
+        });
+
+        let mut items = vec![
+            // Primary codex-reset.com feed item (kind="other") for same Codex status ID
+            NewsFeedItem {
+                id: "2128395632465576043".into(),
+                source: "codex-reset.com".into(),
+                provider: Some(ProviderKind::Codex),
+                author: "Tibo (@thsottiaux)".into(),
+                title: "My dot just confirmed that the reset is done".into(),
+                text: "My dot just confirmed that the reset is done".into(),
+                url: Some("https://x.com/thsottiaux/status/2128395632465576043".into()),
+                published_at: Some("2026-12-03T07:47:17.000Z".into()),
+                kind: "other".into(),
+                is_reset_signal: true,
+            },
+            // Stale geminireset.app Dec 1 item
+            NewsFeedItem {
+                id: "geminireset-2127648858826223888".into(),
+                source: "geminireset.app".into(),
+                provider: Some(ProviderKind::Antigravity),
+                author: "Varun Mohan (@_mohansolo)".into(),
+                title: "Antigravity Global Gemini Quota Reset".into(),
+                text: "Resetting Gemini quota on AGY for all users.".into(),
+                url: Some("https://x.com/_mohansolo/status/2127648858826223888".into()),
+                published_at: Some("2026-12-01T06:19:52.000Z".into()),
+                kind: "official".into(),
+                is_reset_signal: true,
+            },
+        ];
+
+        items.extend(parse_multi_provider_reset_ledger(&ledger_json));
+        dedup_and_merge_feed_items(&mut items);
+
+        // Dec 1 Antigravity status must appear only once (deduped across geminireset.app & claude-resets.com)
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| canonical_status_id(i.url.as_deref(), &i.id).as_deref()
+                    == Some("2127648858826223888"))
+                .count(),
+            1
+        );
+        // Dec 3 Codex status must appear once and be promoted to kind="official"
+        let codex_item = items
+            .iter()
+            .find(|i| {
+                canonical_status_id(i.url.as_deref(), &i.id).as_deref()
+                    == Some("2128395632465576043")
+            })
+            .expect("codex reset item present");
+        assert_eq!(codex_item.kind, "official");
+        assert!(is_immediate_official_reset(codex_item));
+
+        // Dec 5 Antigravity 5M WAU reset MUST be ingested as immediate official Antigravity reset!
+        let dec5 = items
+            .iter()
+            .find(|i| {
+                canonical_status_id(i.url.as_deref(), &i.id).as_deref()
+                    == Some("2129336314948681895")
+            })
+            .expect("Dec 5 Antigravity reset ingested from multi-provider ledger");
+        assert_eq!(dec5.provider, Some(ProviderKind::Antigravity));
+        assert_eq!(dec5.author, "Varun Mohan (@_mohansolo)");
+        assert_eq!(dec5.kind, "official");
+        assert!(dec5.is_reset_signal);
+        assert!(is_immediate_official_reset(dec5));
+
+        // Claude policy note must NOT be classified as an immediate reset alert
+        let policy = items
+            .iter()
+            .find(|i| i.id.contains("policy-1"))
+            .expect("policy item present");
+        assert_eq!(policy.kind, "policy");
+        assert!(!is_immediate_official_reset(policy));
+    }
+
+    #[test]
+    fn parses_tomorrow_by_eod_as_upcoming_and_not_immediate() {
+        let now = DateTime::parse_from_rfc3339("2026-12-02T05:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let item = NewsFeedItem {
+            id: "2127987172976529572".into(),
+            source: "codex-reset.com".into(),
+            provider: Some(ProviderKind::Codex),
+            author: "Tibo (@thsottiaux)".into(),
+            title: "Tomorrow, we reset again by EOD".into(),
+            text: "Took a while longer to propagate, but all done. Tomorrow, we reset again. Will just say that it will be by EOD and not a specific time.".into(),
+            url: Some("https://x.com/thsottiaux/status/2127987172976529572".into()),
+            published_at: Some("2026-12-02T04:44:12Z".into()),
+            kind: "official".into(),
+            is_reset_signal: true,
+        };
+        let upcoming = extract_upcoming_reset_from_feed_item(&item, ProviderKind::Codex, now)
+            .expect("should parse tomorrow by EOD as upcoming reset");
+        // 2026-12-02T04:44Z = 2026-12-01 20:44 PST -> tomorrow 23:59 PST = 2026-12-03T07:59:00Z
+        assert_eq!(
+            upcoming.target_at.unwrap().to_rfc3339(),
+            "2026-12-03T07:59:00+00:00"
+        );
+        assert!(!is_immediate_official_reset(&item));
     }
 }
