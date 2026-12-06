@@ -2,12 +2,17 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tokio::process::Command;
 
-/// Tracks whether nocap had to flip a running Claude.app config from enabled -> disabled
-/// during this process lifetime, so the UI can prompt a restart until Claude.app is relaunched.
-static CLAUDE_RESTART_NEEDED: AtomicBool = AtomicBool::new(false);
+/// Tracks the exact `Claude.app` main-process PIDs that were ALREADY running when nocap
+/// flipped `ccRemoteControlDefaultEnabled` from enabled -> disabled. As soon as all of
+/// those pre-lockdown PIDs exit (even if the user immediately relaunches Claude.app between
+/// polls), `needs_desktop_restart` clears automatically.
+fn stale_claude_pids() -> &'static Mutex<Vec<u32>> {
+    static PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaudeIsolationStatus {
@@ -50,7 +55,7 @@ pub struct ClaudeLockdownOutcome {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedRemotePids {
     claude_remote: Vec<u32>,
-    claude_desktop_running: bool,
+    claude_desktop_pids: Vec<u32>,
     codex_remote: Vec<u32>,
     antigravity_remote: Vec<u32>,
 }
@@ -268,13 +273,28 @@ fn default_home_and_support() -> Option<(PathBuf, PathBuf)> {
     Some((home, support))
 }
 
+fn read_ps_output_sync() -> String {
+    match std::process::Command::new("/bin/ps")
+        .args(["-xww", "-o", "pid=,command="])
+        .stdin(std::process::Stdio::null())
+        .env_remove("COLUMNS")
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
 pub fn enforce_claude_local_only_lockdown() -> ClaudeLockdownOutcome {
     let Some((home, support)) = default_home_and_support() else {
         return ClaudeLockdownOutcome::default();
     };
     let outcome = enforce_claude_local_only_lockdown_under(&home, &support);
     if outcome.desktop_config_flipped {
-        CLAUDE_RESTART_NEEDED.store(true, Ordering::Relaxed);
+        let running = parse_remote_pids_from_ps(&read_ps_output_sync()).claude_desktop_pids;
+        if let Ok(mut guard) = stale_claude_pids().lock() {
+            *guard = running;
+        }
     }
     outcome
 }
@@ -403,7 +423,7 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
         if cmd.contains("Claude.app/Contents/MacOS/Claude")
             && !tokens.iter().any(|t| t.starts_with("--type=") || *t == "Helper")
         {
-            parsed.claude_desktop_running = true;
+            parsed.claude_desktop_pids.push(pid);
             continue;
         }
 
@@ -459,11 +479,13 @@ fn inspect_under(home: &Path, support: &Path, ps_out: &str) -> LocalIsolationRep
         .count();
     let desktop_configs_locked = unlocked_config_count == 0;
     let bridged_session_count = count_claude_bridged_sessions(support);
-    if !pids.claude_desktop_running {
-        CLAUDE_RESTART_NEEDED.store(false, Ordering::Relaxed);
-    }
-    let needs_desktop_restart =
-        pids.claude_desktop_running && CLAUDE_RESTART_NEEDED.load(Ordering::Relaxed);
+    let claude_desktop_running = !pids.claude_desktop_pids.is_empty();
+    let needs_desktop_restart = if let Ok(mut guard) = stale_claude_pids().lock() {
+        guard.retain(|pid| pids.claude_desktop_pids.contains(pid));
+        !guard.is_empty()
+    } else {
+        false
+    };
 
     let (remote_projects_count, cloud_env_registered) = inspect_codex_global_state(home);
 
@@ -481,7 +503,7 @@ fn inspect_under(home: &Path, support: &Path, ps_out: &str) -> LocalIsolationRep
             unlocked_config_count,
             bridged_session_count,
             active_remote_pids: pids.claude_remote,
-            desktop_app_running: pids.claude_desktop_running,
+            desktop_app_running: claude_desktop_running,
             needs_desktop_restart,
         },
         codex: CodexIsolationStatus {
@@ -719,9 +741,41 @@ mod tests {
   96002 /usr/local/bin/agy remote-control start\n\
 ";
         let parsed = parse_remote_pids_from_ps(ps);
-        assert!(parsed.claude_desktop_running);
+        assert_eq!(parsed.claude_desktop_pids, vec![79895]);
         assert_eq!(parsed.claude_remote, vec![95001, 95002]);
         assert_eq!(parsed.codex_remote, vec![90951]);
         assert_eq!(parsed.antigravity_remote, vec![96002]);
+    }
+
+    #[test]
+    fn restart_needed_clears_as_soon_as_pre_lockdown_claude_pids_are_replaced() {
+        let root = temp_root("restart-pids");
+        let home = root.join("home");
+        let support = root.join("support");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(support.join("Claude")).unwrap();
+        enforce_claude_local_only_lockdown_under(&home, &support);
+
+        {
+            let mut guard = stale_claude_pids().lock().unwrap();
+            *guard = vec![79895];
+        }
+        let still_old = inspect_under(
+            &home,
+            &support,
+            "  79895 /Applications/Claude.app/Contents/MacOS/Claude\n",
+        );
+        assert!(still_old.claude.needs_desktop_restart);
+
+        // User restarts Claude.app -> new PID 99999 appears, old PID 79895 gone -> immediately cleared!
+        let restarted = inspect_under(
+            &home,
+            &support,
+            "  99999 /Applications/Claude.app/Contents/MacOS/Claude\n",
+        );
+        assert!(restarted.claude.desktop_app_running);
+        assert!(!restarted.claude.needs_desktop_restart);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
