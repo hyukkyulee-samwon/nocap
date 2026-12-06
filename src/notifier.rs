@@ -94,16 +94,22 @@ pub fn drain_pending_notifications() -> Vec<PendingNotification> {
     }
 }
 
+type WeeklyWindowSnapshot = (f64, Option<DateTime<Utc>>);
+
 pub struct Notifier {
     /// Dedup map: alert_key -> last_sent_at
     sent: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
     prev_session: Mutex<HashMap<String, f64>>,
+    /// Track previous weekly (7d) window `(remaining_pct, resets_at)` per account to detect unexpected early/global resets
+    prev_weekly: Mutex<HashMap<String, WeeklyWindowSnapshot>>,
+    /// Track canonical IDs of immediate official global reset posts already observed
+    seen_official_resets: Mutex<Option<HashSet<String>>>,
     /// Track previous #1 Burn Priority recommendation (account_id, score)
     prev_top_rec: Mutex<Option<(String, f64)>>,
     /// Track previous service status indicator per provider name to detect outages & recoveries
     prev_service_status: Mutex<HashMap<String, String>>,
-    /// Track previous Banked Reset count per account to detect newly granted credits
+    /// Track previous Banked Reset count per account to detect newly granted credits & manual redemptions
     prev_banked_counts: Mutex<HashMap<String, usize>>,
     /// Track previous Extra Credits balance per account to warn when 0% weekly starts burning paid credits
     prev_extra_credits: Mutex<HashMap<String, f64>>,
@@ -114,6 +120,8 @@ impl Notifier {
         Self {
             sent: Mutex::new(HashMap::new()),
             prev_session: Mutex::new(HashMap::new()),
+            prev_weekly: Mutex::new(HashMap::new()),
+            seen_official_resets: Mutex::new(None),
             prev_top_rec: Mutex::new(None),
             prev_service_status: Mutex::new(HashMap::new()),
             prev_banked_counts: Mutex::new(HashMap::new()),
@@ -153,22 +161,27 @@ impl Notifier {
                 continue;
             }
 
+            // Track banked reset count unconditionally so manual banked-reset redemptions
+            // are never misclassified as unannounced global resets.
+            let curr_banked_count = acc.banked_resets.len();
+            let prev_banked_count = {
+                let mut counts_guard = self.prev_banked_counts.lock().await;
+                counts_guard.insert(acc.id.clone(), curr_banked_count)
+            };
+            let banked_redeemed = prev_banked_count.is_some_and(|prev| curr_banked_count < prev);
+
             // 1. Banked Reset expiring within 24h + newly granted Banked Reset credit detection
             if settings.banked_expiry_24h {
-                let curr_count = acc.banked_resets.len();
-                let mut counts_guard = self.prev_banked_counts.lock().await;
-                let prev_count = counts_guard.insert(acc.id.clone(), curr_count);
-                drop(counts_guard);
-                if let Some(prev) = prev_count {
-                    if curr_count > prev {
-                        let added = curr_count - prev;
-                        let key = format!("banked-grant-{}-{}", acc.id, curr_count);
+                if let Some(prev) = prev_banked_count {
+                    if curr_banked_count > prev {
+                        let added = curr_banked_count - prev;
+                        let key = format!("banked-grant-{}-{}", acc.id, curr_banked_count);
                         if self.should_fire(&key, now, 12).await {
                             fired.push((
                                 format!("🎁 새 리셋권 지급 · {}", acc.provider_name),
                                 format!(
                                     "{}에 Banked Reset +{}개 추가됨 (총 {}개 보유) — 만료일을 확인하세요!",
-                                    acc.label, added, curr_count
+                                    acc.label, added, curr_banked_count
                                 ),
                             ));
                         }
@@ -286,10 +299,65 @@ impl Notifier {
                     }
                 }
             }
+            // 3c. Early / unexpected weekly reset detection (local ground-truth global reset fallback
+            //     when external X trackers lag behind or miss an unannounced reset).
+            for w in acc.windows.iter().filter(|w| {
+                let l = w.label.to_ascii_lowercase();
+                is_weekly_window(w)
+                    && !l.contains("spark")
+                    && !l.contains("fable")
+                    && !l.contains("oauth apps")
+                    && !l.contains("sonnet")
+                    && !l.contains("opus")
+            }) {
+                let Some(curr) = w.remaining_percent else {
+                    continue;
+                };
+                let map_key = format!("{}::{}", acc.id, w.id);
+                let prev = {
+                    let mut weekly_map = self.prev_weekly.lock().await;
+                    weekly_map.insert(map_key, (curr, w.resets_at))
+                };
+                if settings.codex_reset_signal
+                    && !banked_redeemed
+                    && let Some((prev_rem, Some(prev_reset_at))) = prev
+                {
+                    let hrs_early = (prev_reset_at - now).num_hours();
+                    if prev_rem <= 75.0
+                        && curr >= 98.0
+                        && (curr - prev_rem) >= 25.0
+                        && hrs_early >= 2
+                    {
+                        let wl = w.label.to_ascii_lowercase();
+                        let family = if wl.contains("3p")
+                            || (acc.provider == ProviderKind::Antigravity
+                                && wl.contains("claude"))
+                        {
+                            "3p"
+                        } else {
+                            "main"
+                        };
+                        let key = format!("early-global-reset-{:?}-{}", acc.provider, family);
+                        if self.should_fire(&key, now, 6).await {
+                            fired.push((
+                                format!(
+                                    "🎉 {} 조기 주간 리셋 감지 (글로벌 리셋 추정)",
+                                    acc.provider_name
+                                ),
+                                format!(
+                                    "{} ({}) 한도가 예정 리셋보다 약 {}시간 일찍 {:.0}% → {:.0}%로 복구되었습니다!",
+                                    acc.label, w.label, hrs_early, prev_rem, curr
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
-        // 4. Official upcoming Global Reset announcements (ALL 3 providers: Codex, Antigravity, Claude)
-        //    & codex-reset.com high odds
+        // 4. Official Global Reset announcements (ALL 3 providers: Codex, Antigravity, Claude)
+        //    — BOTH pre-announced upcoming resets AND immediate "resetting for everyone!" announcements,
+        //    plus codex-reset.com high odds
         if settings.codex_reset_signal {
             for ur in &dashboard.news.upcoming_resets {
                 let active_until = ur.end_at.or(ur.target_at);
@@ -311,6 +379,79 @@ impl Notifier {
                                 ur.author, ur.summary
                             ),
                         ));
+                    }
+                }
+            }
+
+            // 4b. Immediate / just-announced official global resets (e.g. Antigravity @_mohansolo
+            //     "Resetting Gemini quota for everyone!", Codex "reset is done", Claude banked grant)
+            let upcoming_status_ids: HashSet<String> = dashboard
+                .news
+                .upcoming_resets
+                .iter()
+                .filter_map(|ur| crate::news::canonical_status_id(ur.url.as_deref(), &ur.id))
+                .collect();
+
+            let mut immediate_candidates = Vec::new();
+            for item in &dashboard.news.feed_items {
+                if !crate::news::is_immediate_official_reset(item) {
+                    continue;
+                }
+                let Some(prov) = item.provider else { continue };
+                let Some(published_at) = item
+                    .published_at
+                    .as_deref()
+                    .and_then(crate::news::parse_feed_timestamp)
+                else {
+                    continue;
+                };
+                let canon = crate::news::canonical_status_id(item.url.as_deref(), &item.id)
+                    .unwrap_or_else(|| item.id.clone());
+                if upcoming_status_ids.contains(&canon) {
+                    continue;
+                }
+                let age_secs = (now - published_at).num_seconds();
+                immediate_candidates.push((item, prov, canon, age_secs));
+            }
+
+            if !dashboard.news.feed_items.is_empty() {
+                let mut seen_guard = self.seen_official_resets.lock().await;
+                let is_cold_start = seen_guard.is_none();
+                let seen = seen_guard.get_or_insert_with(HashSet::new);
+                let mut to_notify = Vec::new();
+                for (item, prov, canon, age_secs) in immediate_candidates {
+                    if !seen.insert(canon.clone()) {
+                        continue;
+                    }
+                    // On cold start, only alert for very fresh (<= 6h) official resets to avoid startup spam.
+                    // While running, alert for any newly ingested official reset published within 48h (handles tracker lag).
+                    let max_age_secs = if is_cold_start { 6 * 3600 } else { 48 * 3600 };
+                    if (-300..=max_age_secs).contains(&age_secs) {
+                        to_notify.push((item, prov, canon));
+                    }
+                }
+                drop(seen_guard);
+
+                for (item, prov, canon) in to_notify {
+                    let key = format!("official-reset-{canon}");
+                    if self.should_fire(&key, now, 72).await {
+                        let lower = item.text.to_ascii_lowercase();
+                        let is_banked = lower.contains("banked") || lower.contains("usable until");
+                        let (title, body) = if is_banked {
+                            (
+                                format!("🎁 {} 공식 리셋권 공지", prov.display_name()),
+                                format!("{} — \"{}\"", item.author, item.title),
+                            )
+                        } else {
+                            (
+                                format!("🎉 {} 공식 글로벌 리셋 발동!", prov.display_name()),
+                                format!(
+                                    "{} — \"{}\" · 쿼터가 초기화되었으니 새로고침 후 확인하세요.",
+                                    item.author, item.title
+                                ),
+                            )
+                        };
+                        fired.push((title, body));
                     }
                 }
             }
@@ -965,5 +1106,180 @@ mod tests {
             "Expected Claude USD extra usage warning for -$0.75 burn, got: {:?}",
             a2
         );
+    }
+
+    #[tokio::test]
+    async fn alerts_once_for_immediate_official_global_reset_without_startup_spam() {
+        use crate::advisor;
+        use crate::models::{NewsFeedItem, NewsSnapshot, PersistedStore};
+
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let base = DateTime::parse_from_rfc3339("2026-12-06T00:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let store = PersistedStore::default();
+
+        // Cold start: one stale Dec 1 reset (5d old) + one fresh Dec 5/6 Antigravity reset (2.5h old)
+        // + one Claude policy note -> ONLY the fresh Antigravity reset must fire!
+        let news1 = NewsSnapshot {
+            feed_items: vec![
+                NewsFeedItem {
+                    id: "claudereset-gemini-2129336314948681895".into(),
+                    source: "claude-resets.com".into(),
+                    provider: Some(ProviderKind::Antigravity),
+                    author: "Varun Mohan (@_mohansolo)".into(),
+                    title: "Antigravity is growing quickly, just hit 5 million weekly active users 🚀 Reset…".into(),
+                    text: "Antigravity is growing quickly, just hit 5 million weekly active users 🚀 Resetting Gemini quota for everyone!".into(),
+                    url: Some("https://x.com/_mohansolo/status/2129336314948681895".into()),
+                    published_at: Some("2026-12-05T22:05:13Z".into()),
+                    kind: "official".into(),
+                    is_reset_signal: true,
+                },
+                NewsFeedItem {
+                    id: "geminireset-2127648858826223888".into(),
+                    source: "geminireset.app".into(),
+                    provider: Some(ProviderKind::Antigravity),
+                    author: "Varun Mohan (@_mohansolo)".into(),
+                    title: "Antigravity Global Gemini Quota Reset".into(),
+                    text: "Resetting Gemini quota on AGY for all users.".into(),
+                    url: Some("https://x.com/_mohansolo/status/2127648858826223888".into()),
+                    published_at: Some("2026-12-01T06:19:52Z".into()),
+                    kind: "official".into(),
+                    is_reset_signal: true,
+                },
+                NewsFeedItem {
+                    id: "claudereset-claude-policy-1".into(),
+                    source: "claude-resets.com".into(),
+                    provider: Some(ProviderKind::Claude),
+                    author: "Claude (@ClaudeDevs)".into(),
+                    title: "Policy update about reset schedule".into(),
+                    text: "Policy update about reset schedule".into(),
+                    url: None,
+                    published_at: Some("2026-12-06T00:10:00Z".into()),
+                    kind: "policy".into(),
+                    is_reset_signal: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let dash1 = advisor::build_dashboard(&store, news1.clone(), "ko");
+        let a1 = notifier.evaluate_at(&dash1, &settings, base).await;
+        assert_eq!(a1.len(), 1, "Only fresh immediate reset should fire: {:?}", a1);
+        assert!(a1[0].0.contains("Antigravity") && a1[0].0.contains("공식 글로벌 리셋 발동"));
+
+        // Second poll: geminireset.app catches up with the SAME tweet ID -> MUST NOT double-fire!
+        let mut news2 = news1.clone();
+        news2.feed_items[0].id = "geminireset-2129336314948681895".into();
+        news2.feed_items[0].source = "geminireset.app".into();
+        let dash2 = advisor::build_dashboard(&store, news2.clone(), "ko");
+        let a2 = notifier
+            .evaluate_at(&dash2, &settings, base + Duration::minutes(10))
+            .await;
+        assert!(a2.is_empty(), "Same canonical tweet ID must not double-fire: {:?}", a2);
+
+        // Third poll: a brand-new Codex reset arrives 10h late (tracker lag < 48h) -> MUST fire once!
+        let mut news3 = news2;
+        news3.feed_items.insert(
+            0,
+            NewsFeedItem {
+                id: "claudereset-codex-2129500000000000001".into(),
+                source: "claude-resets.com".into(),
+                provider: Some(ProviderKind::Codex),
+                author: "Tibo (@thsottiaux)".into(),
+                title: "Reset is done for everyone".into(),
+                text: "Reset is done for everyone".into(),
+                url: Some("https://x.com/thsottiaux/status/2129500000000000001".into()),
+                published_at: Some((base - Duration::hours(10)).to_rfc3339()),
+                kind: "official".into(),
+                is_reset_signal: true,
+            },
+        );
+        let dash3 = advisor::build_dashboard(&store, news3, "ko");
+        let a3 = notifier
+            .evaluate_at(&dash3, &settings, base + Duration::minutes(20))
+            .await;
+        assert_eq!(a3.len(), 1, "Delayed tracker catch-up must fire once: {:?}", a3);
+        assert!(a3[0].0.contains("Codex") && a3[0].0.contains("공식 글로벌 리셋 발동"));
+    }
+
+    #[tokio::test]
+    async fn detects_early_weekly_quota_jump_and_ignores_normal_or_banked_resets() {
+        use crate::advisor;
+        use crate::models::{BankedResetCredit, NewsSnapshot, PersistedStore};
+
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let base = Utc::now();
+
+        // Account 1: Antigravity Gemini Weekly at 42%, scheduled reset 72h away -> early global reset!
+        let mut agy = make_acc(42.0, 604_800, "Gemini Weekly (7d)", 72 * 3600);
+        agy.id = "agy-1".into();
+        agy.provider = ProviderKind::Antigravity;
+        agy.label = "agy@example.com".into();
+        agy.windows[0].resets_at = Some(base + Duration::hours(72));
+
+        // Account 2: Codex Weekly at 30%, scheduled reset 48h away, WITH 1 banked reset -> user redeems it!
+        let mut codex_banked = make_acc(30.0, 604_800, "Weekly (7d)", 48 * 3600);
+        codex_banked.id = "codex-banked".into();
+        codex_banked.provider = ProviderKind::Codex;
+        codex_banked.label = "banked@example.com".into();
+        codex_banked.windows[0].resets_at = Some(base + Duration::hours(48));
+        codex_banked.api_banked_resets.push(BankedResetCredit {
+            id: "br-1".into(),
+            label: "Free reset".into(),
+            expires_at: Some(base + Duration::days(7)),
+            source: "codex_api".into(),
+            grant_id: None,
+            usable_now: Some(true),
+            use_requires_limit: Some(false),
+        });
+
+        // Account 3: Claude Weekly at 20%, scheduled reset in 10m -> normal scheduled reset!
+        let mut claude_sched = make_acc(20.0, 604_800, "Weekly (7d)", 600);
+        claude_sched.id = "claude-sched".into();
+        claude_sched.provider = ProviderKind::Claude;
+        claude_sched.label = "sched@example.com".into();
+        claude_sched.windows[0].resets_at = Some(base + Duration::minutes(10));
+
+        let mut store = PersistedStore {
+            accounts: vec![agy, codex_banked, claude_sched],
+            ..Default::default()
+        };
+
+        // Baseline snapshot
+        let dash1 = advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let a1 = notifier.evaluate_at(&dash1, &settings, base).await;
+        assert!(a1.is_empty(), "Baseline must not fire early-reset alert: {:?}", a1);
+
+        // 15 minutes later:
+        // - Antigravity jumps 42% -> 100% with 71h45m still left before prev resets_at -> ALERT!
+        // - Codex jumps 30% -> 100% because user redeemed their banked reset (1 -> 0) -> NO early-global alert!
+        // - Claude jumps 20% -> 100% because its scheduled reset passed 5m ago -> NO early-global alert!
+        let t2 = base + Duration::minutes(15);
+        store.accounts[0].windows[0].remaining_percent = Some(100.0);
+        store.accounts[0].windows[0].resets_at = Some(t2 + Duration::days(7));
+
+        store.accounts[1].windows[0].remaining_percent = Some(100.0);
+        store.accounts[1].api_banked_resets.clear();
+
+        store.accounts[2].windows[0].remaining_percent = Some(100.0);
+        store.accounts[2].windows[0].resets_at = Some(t2 + Duration::days(7));
+
+        let dash2 = advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let a2 = notifier.evaluate_at(&dash2, &settings, t2).await;
+        let early_alerts: Vec<_> = a2
+            .iter()
+            .filter(|(t, _)| t.contains("조기 주간 리셋 감지"))
+            .collect();
+        assert_eq!(
+            early_alerts.len(),
+            1,
+            "Only Antigravity early jump should fire: {:?}",
+            early_alerts
+        );
+        assert!(early_alerts[0].0.contains("Antigravity"));
+        assert!(early_alerts[0].1.contains("42% → 100%"));
     }
 }
