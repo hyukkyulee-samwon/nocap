@@ -51,10 +51,12 @@ pub struct SessionSummary {
     /// pending background subagents/tasks and NOT a timeout, abort, or recurring cron wakeup.
     #[serde(default)]
     pub turn_completed: bool,
-    /// True when the provider's CLI can resume this conversation directly (false for
-    /// Antigravity Desktop-only conversations whose trajectory does not exist in `agy` CLI).
+    /// True when the provider CLI can resume the native conversation directly.
     #[serde(default = "default_true")]
     pub cli_resumable: bool,
+    /// One-line summary of the active tool, focus, or step when `status == "active"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_activity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -449,7 +451,6 @@ fn detect_is_live(
     provider: ProviderKind,
     path: &Path,
     mtime: SystemTime,
-    _last_msg_at: DateTime<Utc>,
     active_run: bool,
 ) -> bool {
     detect_turn_state_at(provider, path, mtime, Utc::now(), active_run).is_live
@@ -494,6 +495,260 @@ enum PendingWork {
 struct TurnFacts {
     event: TurnEvent,
     pending: PendingWork,
+    live_activity: Option<String>,
+}
+
+fn unquote_json_str(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"')
+        && let Ok(parsed) = serde_json::from_str::<String>(raw)
+    {
+        let trimmed = parsed.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    Some(raw.to_owned())
+}
+
+fn short_activity_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn first_activity_line(raw: &str, max_chars: usize) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(clean_snippet(line, max_chars))
+}
+
+fn codex_command_preview(command: &Value) -> Option<String> {
+    match command {
+        Value::String(s) => first_activity_line(s, 72),
+        Value::Array(args) => {
+            let command = args
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            first_activity_line(&command, 72)
+        }
+        _ => None,
+    }
+}
+
+fn extract_live_activity(provider: ProviderKind, tail: &str) -> Option<String> {
+    for line in tail.lines().rev().take(60) {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match provider {
+            ProviderKind::Antigravity => {
+                if kind == "USER_INPUT" {
+                    let injected = obj
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s != "USER_EXPLICIT");
+                    if !injected {
+                        break;
+                    }
+                }
+                if kind == "PLANNER_RESPONSE"
+                    && let Some(calls) = obj.get("tool_calls").and_then(Value::as_array)
+                    && !calls.is_empty()
+                {
+                    for tc in calls.iter().rev() {
+                        if tc.get("name").and_then(Value::as_str) == Some("update_focus")
+                            && let Some(focus) = tc
+                                .pointer("/args/focus")
+                                .and_then(unquote_json_str)
+                                .and_then(|s| first_activity_line(&s, 84))
+                        {
+                            return Some(focus);
+                        }
+                    }
+                    for tc in calls.iter().rev() {
+                        let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+                        if name.is_empty() || name == "update_steps" {
+                            continue;
+                        }
+                        let args = tc.get("args");
+                        let detail = match name {
+                            "run_command" => args
+                                .and_then(|a| a.get("toolSummary"))
+                                .and_then(unquote_json_str)
+                                .or_else(|| {
+                                    args.and_then(|a| a.get("CommandLine"))
+                                        .and_then(unquote_json_str)
+                                })
+                                .and_then(|s| first_activity_line(&s, 76)),
+                            "edit_file" | "write_file" => args
+                                .and_then(|a| a.get("Path"))
+                                .and_then(unquote_json_str)
+                                .map(|p| format!("Edit {}", short_activity_path(&p))),
+                            "read_file" => args
+                                .and_then(|a| a.get("Path"))
+                                .and_then(unquote_json_str)
+                                .map(|p| format!("Read {}", short_activity_path(&p))),
+                            "invoke_subagent" => args
+                                .and_then(|a| a.get("Role"))
+                                .and_then(unquote_json_str)
+                                .and_then(|r| first_activity_line(&r, 64))
+                                .map(|r| format!("Subagent · {r}")),
+                            "search_web" => args
+                                .and_then(|a| a.get("query"))
+                                .and_then(unquote_json_str)
+                                .and_then(|q| first_activity_line(&q, 60))
+                                .map(|q| format!("Search · {q}")),
+                            _ => Some(name.to_owned()),
+                        };
+                        if detail.is_some() {
+                            return detail;
+                        }
+                    }
+                }
+            }
+            ProviderKind::Claude => {
+                if kind == "system"
+                    && matches!(
+                        obj.get("subtype").and_then(Value::as_str),
+                        Some("stop_hook_summary" | "turn_duration")
+                    )
+                {
+                    break;
+                }
+                if kind == "assistant"
+                    && matches!(
+                        obj.pointer("/message/stop_reason").and_then(Value::as_str),
+                        Some("end_turn" | "stop_sequence" | "max_tokens")
+                    )
+                {
+                    break;
+                }
+                let content = obj.pointer("/message/content").and_then(Value::as_array);
+                if kind == "user"
+                    && !content.is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                    })
+                {
+                    break;
+                }
+                if kind == "assistant" && let Some(items) = content {
+                    for item in items.iter().rev() {
+                        if item.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            continue;
+                        }
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let input = item.get("input");
+                        if let Some(desc) = input
+                            .and_then(|i| i.get("description"))
+                            .and_then(Value::as_str)
+                            .and_then(|s| first_activity_line(s, 84))
+                        {
+                            return Some(desc);
+                        }
+                        let file = input
+                            .and_then(|i| i.get("file_path").or_else(|| i.get("notebook_path")))
+                            .and_then(Value::as_str);
+                        let detail = match name {
+                            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                                file.map(|p| format!("Edit {}", short_activity_path(p)))
+                            }
+                            "Read" => file.map(|p| format!("Read {}", short_activity_path(p))),
+                            "Bash" => input
+                                .and_then(|i| i.get("command"))
+                                .and_then(Value::as_str)
+                                .and_then(|c| first_activity_line(c, 72)),
+                            "Grep" | "Glob" => input
+                                .and_then(|i| i.get("pattern"))
+                                .and_then(Value::as_str)
+                                .and_then(|p| first_activity_line(p, 56))
+                                .map(|p| format!("{name} · {p}")),
+                            "" => None,
+                            _ => Some(name.to_owned()),
+                        };
+                        if detail.is_some() {
+                            return detail;
+                        }
+                    }
+                }
+            }
+            ProviderKind::Codex => {
+                let Some(payload) = obj.get("payload") else {
+                    continue;
+                };
+                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ptype, "task_complete" | "turn_aborted" | "user_message") {
+                    break;
+                }
+                if matches!(ptype, "function_call" | "custom_tool_call") {
+                    let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args_val = payload.get("arguments").and_then(|v| match v {
+                        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                        other if other.is_object() => Some(other.clone()),
+                        _ => None,
+                    });
+                    if let Some(summary) = args_val
+                        .as_ref()
+                        .and_then(|a| a.get("toolSummary").or_else(|| a.get("description")))
+                        .and_then(Value::as_str)
+                        .and_then(|s| first_activity_line(s, 84))
+                    {
+                        return Some(summary);
+                    }
+                    if let Some(cmd) = args_val
+                        .as_ref()
+                        .and_then(|a| a.get("cmd").or_else(|| a.get("command")))
+                        .and_then(codex_command_preview)
+                    {
+                        return Some(cmd);
+                    }
+                    if let Some(path) = args_val
+                        .as_ref()
+                        .and_then(|a| a.get("path").or_else(|| a.get("file_path")))
+                        .and_then(Value::as_str)
+                    {
+                        return Some(format!("{} {}", name, short_activity_path(path)).trim().to_owned());
+                    }
+                    if !name.is_empty() {
+                        return Some(name.to_owned());
+                    }
+                } else if ptype == "local_shell_call" {
+                    if let Some(cmd) = payload
+                        .pointer("/action/command")
+                        .and_then(codex_command_preview)
+                    {
+                        return Some(cmd);
+                    }
+                } else if matches!(ptype, "agent_message" | "message")
+                    && payload.get("phase").and_then(Value::as_str) == Some("commentary")
+                {
+                    let msg = payload
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .and_then(|s| first_activity_line(s, 84))
+                        .or_else(|| {
+                            payload
+                                .get("content")
+                                .and_then(|c| extract_content_text(c, false))
+                                .and_then(|s| first_activity_line(&s, 84))
+                        });
+                    if msg.is_some() {
+                        return msg;
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl TurnFacts {
@@ -519,7 +774,16 @@ impl TurnFacts {
         {
             event.completed = false;
         }
-        Ok(Self { event, pending })
+        let live_activity = if event.completed {
+            None
+        } else {
+            extract_live_activity(provider, &tail)
+        };
+        Ok(Self {
+            event,
+            pending,
+            live_activity,
+        })
     }
 
     fn evaluate(
@@ -1011,6 +1275,39 @@ struct SummaryFacts {
 struct ParsedTranscript {
     facts: SummaryFacts,
     messages: Vec<SessionMessage>,
+}
+
+struct MessageSummary {
+    first_user_title: Option<String>,
+    last_user: String,
+    last_assistant: Option<String>,
+    updated_at: DateTime<Utc>,
+    count: usize,
+}
+
+fn finalize_messages(
+    messages: &mut Vec<SessionMessage>,
+    mtime: SystemTime,
+    detail_mode: bool,
+) -> Option<MessageSummary> {
+    let last_user = messages.iter().rfind(|m| m.role == "user")?;
+    let summary = MessageSummary {
+        first_user_title: messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| clean_snippet(&m.text, 72)),
+        last_user: clean_snippet(&last_user.text, 140),
+        last_assistant: messages
+            .iter()
+            .rfind(|m| m.role == "assistant")
+            .map(|m| clean_snippet(&m.text, 160)),
+        updated_at: last_message_timestamp(messages, mtime),
+        count: messages.len(),
+    };
+    if detail_mode && messages.len() > 80 {
+        *messages = messages.split_off(messages.len() - 80);
+    }
+    Some(summary)
 }
 
 struct CacheEntry {
@@ -1542,7 +1839,7 @@ fn parse_antigravity_summaries_with_projects(
 }
 
 /// Rows of `conversation_id \t title \t workspace_uris \t parent_conversation_id \t nesting_depth \t killed`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn parse_antigravity_summaries(rows: &str) -> HashMap<String, AntigravityMeta> {
     parse_antigravity_summaries_with_projects(rows, &HashMap::new(), &HashMap::new())
 }
@@ -1625,7 +1922,7 @@ fn read_antigravity_index_with_projects(
     Some(map)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn read_antigravity_index(db: &Path) -> Option<HashMap<String, AntigravityMeta>> {
     read_antigravity_index_with_projects(db, None)
 }
@@ -1683,8 +1980,7 @@ fn load_antigravity_index() -> Arc<HashMap<String, AntigravityMeta>> {
     cached_sqlite_index(&CACHE, || read_antigravity_indexes(&dirs::home_dir()?))
 }
 
-/// True when `agy` itself owns this conversation (`antigravity-cli/conversations/<id>.db`), the
-/// same file the harness checks before it passes `--conversation`. Desktop-only chats have none.
+/// A CLI-store database supports stream-json resume, and a Desktop database supports ACP resume.
 ///
 /// The `.gemini` directory is taken from the transcript's own location
 /// (`<.gemini>/<store>/brain/<id>/.system_generated/logs/transcript.jsonl`) so the answer always
@@ -1694,10 +1990,10 @@ fn antigravity_cli_resumable(transcript: &Path, id: &str) -> bool {
         return false;
     }
     let has_db = |gemini: &Path| {
-        gemini
-            .join("antigravity-cli/conversations")
-            .join(format!("{id}.db"))
-            .is_file()
+        let db = format!("{id}.db");
+        ANTIGRAVITY_STORES.iter().any(|store| {
+            gemini.join(store).join("conversations").join(&db).is_file()
+        })
     };
     match transcript.ancestors().nth(6) {
         Some(gemini) if gemini.file_name().is_some_and(|n| n == ".gemini") => has_db(gemini),
@@ -1815,34 +2111,16 @@ fn parse_codex_file(
         },
     )?;
 
-    // Skip sessions with zero real human prompts
-    let has_user = messages.iter().any(|m| m.role == "user");
-    if messages.is_empty() || !has_user {
+    let Some(summary) = finalize_messages(&mut messages, mtime, detail_mode) else {
         return Ok(None);
-    }
-
-    let first_user = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| m.text.as_str());
-    let last_user = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
-    let last_assistant = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .map(|m| clean_snippet(&m.text, 160));
+    };
 
     let project = project_basename(cwd.as_deref());
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
+    let title = summary
+        .first_user_title
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Codex Session".into());
 
-    let updated_at = last_message_timestamp(&messages, mtime);
     let native_app = if originator
         .as_deref()
         .is_some_and(|o| o.to_lowercase().contains("desktop"))
@@ -1851,11 +2129,6 @@ fn parse_codex_file(
     } else {
         "Codex CLI / Terminal".into()
     };
-
-    let msg_count = messages.len();
-    if detail_mode && messages.len() > 80 {
-        messages = messages.split_off(messages.len() - 80);
-    }
 
     let file_id = codex_session_id_from_path(path);
     // `session_meta` can be missing or cut off (its line outgrows the head window); the rollout
@@ -1872,17 +2145,18 @@ fn parse_codex_file(
                 title,
                 project,
                 cwd,
-                last_user_message: last_user,
-                last_assistant_message: last_assistant,
-                updated_at,
+                last_user_message: Some(summary.last_user),
+                last_assistant_message: summary.last_assistant,
+                updated_at: summary.updated_at,
                 status: String::new(),
-                message_count: msg_count,
+                message_count: summary.count,
                 model,
                 native_app,
                 profile_label: None,
                 is_background_worker,
                 turn_completed: false,
                 cli_resumable: true,
+                live_activity: None,
             },
         },
         messages,
@@ -2277,26 +2551,9 @@ fn parse_claude_file(
         },
     )?;
 
-    // Skip subagent-only brains that have zero real human prompts
-    let has_user = messages.iter().any(|m| m.role == "user");
-    if messages.is_empty() || !has_user {
+    let Some(summary) = finalize_messages(&mut messages, mtime, detail_mode) else {
         return Ok(None);
-    }
-
-    let first_user = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| m.text.as_str());
-    let last_user = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
-    let last_assistant = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .map(|m| clean_snippet(&m.text, 160));
+    };
 
     let project = project_basename(cwd.as_deref()).or_else(|| {
         path.parent()
@@ -2304,22 +2561,16 @@ fn parse_claude_file(
             .and_then(|n| n.to_str())
             .map(|s| s.trim_start_matches('-').to_owned())
     });
-    let updated_at = last_message_timestamp(&messages, mtime);
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_owned();
 
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
+    let title = summary
+        .first_user_title
         .or_else(|| project.clone())
         .unwrap_or_else(|| "Claude Session".into());
-
-    let msg_count = messages.len();
-    if detail_mode && messages.len() > 80 {
-        messages = messages.split_off(messages.len() - 80);
-    }
 
     let claude_is_bg = is_sidechain_only
         || path.to_string_lossy().contains("/subagents/")
@@ -2338,17 +2589,18 @@ fn parse_claude_file(
                 title,
                 project,
                 cwd,
-                last_user_message: last_user,
-                last_assistant_message: last_assistant,
-                updated_at,
+                last_user_message: Some(summary.last_user),
+                last_assistant_message: summary.last_assistant,
+                updated_at: summary.updated_at,
                 status: String::new(),
-                message_count: msg_count,
+                message_count: summary.count,
                 model,
                 native_app: "Claude".into(),
                 profile_label: None,
                 is_background_worker: claude_is_bg,
                 turn_completed: false,
                 cli_resumable: true,
+                live_activity: None,
             },
         },
         messages,
@@ -2595,7 +2847,7 @@ fn antigravity_pending_state(
     let Some(brain_dir) = path
         .ancestors()
         .nth(3)
-        .filter(|_| path.ends_with(".system_generated/logs/transcript.jsonl"))
+        .filter(|_| path.ends_with(ANTIGRAVITY_TRANSCRIPT))
     else {
         return (false, has_recent_unclosed);
     };
@@ -2621,10 +2873,7 @@ fn antigravity_pending_state(
             }
             let sibling = root.join(id.to_string());
             sibling != brain_dir
-                && recently_written(
-                    sibling.join(".system_generated/logs/transcript.jsonl"),
-                    LIVE_ACTIVITY_SECS,
-                )
+                && recently_written(sibling.join(ANTIGRAVITY_TRANSCRIPT), LIVE_ACTIVITY_SECS)
         })
     });
     (child_active, has_recent_unclosed || child_active)
@@ -2755,36 +3004,13 @@ fn parse_antigravity_file(
         },
     )?;
 
-    // Skip subagent-only brains that have zero real human prompts
-    let has_user = messages.iter().any(|m| m.role == "user");
-    if messages.is_empty() || !has_user {
+    let Some(summary) = finalize_messages(&mut messages, mtime, detail_mode) else {
         return Ok(None);
-    }
+    };
 
-    let first_user = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| m.text.as_str());
-    let last_user = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
-    let last_assistant = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .map(|m| clean_snippet(&m.text, 160));
-
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
+    let title = summary
+        .first_user_title
         .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
-
-    let updated_at = last_message_timestamp(&messages, mtime);
-    let msg_count = messages.len();
-    if detail_mode && messages.len() > 80 {
-        messages = messages.split_off(messages.len() - 80);
-    }
 
     Ok(Some(ParsedTranscript {
         facts: SummaryFacts {
@@ -2797,17 +3023,18 @@ fn parse_antigravity_file(
                 title,
                 project: None,
                 cwd: None,
-                last_user_message: last_user,
-                last_assistant_message: last_assistant,
-                updated_at,
+                last_user_message: Some(summary.last_user),
+                last_assistant_message: summary.last_assistant,
+                updated_at: summary.updated_at,
                 status: String::new(),
-                message_count: msg_count,
+                message_count: summary.count,
                 model,
                 native_app: "Antigravity".into(),
                 profile_label: None,
                 is_background_worker: false,
                 turn_completed: false,
                 cli_resumable: antigravity_cli_resumable(path, id),
+                live_activity: None,
             },
         },
         messages,
@@ -2991,6 +3218,11 @@ impl TranscriptFile {
             summary.updated_at = summary.updated_at.max(self.version.modified.into());
         }
         summary.status = compute_status(summary.updated_at, live, now);
+        summary.live_activity = if live {
+            turn.live_activity.clone()
+        } else {
+            None
+        };
         summary.turn_completed =
             state.turn_completed && !(summary.provider == ProviderKind::Claude && live);
         (summary, active_run, last_error)
@@ -3231,193 +3463,6 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
             true,
         ),
     }
-}
-
-// ============================================================
-// Continuation preamble & recent workspaces (harness + remote bridge)
-// ============================================================
-
-/// Upper bound, in bytes, of a continuation preamble.
-const CONTINUATION_MAX_BYTES: usize = 6 * 1024;
-/// How many of the latest user/assistant messages a preamble may quote.
-const CONTINUATION_MAX_TURNS: usize = 12;
-/// Per-message quote budget, so one long answer cannot push every other turn out.
-const CONTINUATION_TURN_BYTES: usize = 900;
-
-/// Shortens `text` to at most `max_bytes` by cutting out its middle: the opening states the
-/// request or approach and the ending usually carries the conclusion.
-fn clip_middle(text: &str, max_bytes: usize) -> String {
-    const GAP: &str = " … ";
-    let text = text.trim();
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let room = max_bytes.saturating_sub(GAP.len());
-    let head = text[..text.floor_char_boundary(room * 2 / 3)].trim_end();
-    let tail = text[text.ceil_char_boundary(text.len() - room / 3)..].trim_start();
-    format!("{head}{GAP}{tail}")
-}
-
-/// Context block that seeds a fresh CLI thread with where an earlier conversation left off:
-/// title, workspace and the latest turns, newest kept first when the budget runs out. Never
-/// longer than [`CONTINUATION_MAX_BYTES`].
-fn continuation_preamble(detail: &SessionDetail) -> String {
-    let summary = &detail.summary;
-    let mut header = format!(
-        "[Context from an earlier {} conversation, continued here in a new chat]\n",
-        summary.provider.display_name()
-    );
-    header.push_str(&format!("Title: {}\n", clip_middle(&summary.title, 200)));
-    if let Some(cwd) = summary.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        header.push_str(&format!("Workspace: {}\n", clip_middle(cwd, 400)));
-    }
-    const FOOTER: &str = "[End of earlier conversation. Treat it as background and continue from \
-                          there; the user's new message follows.]\n\n";
-
-    let mut budget = CONTINUATION_MAX_BYTES.saturating_sub(header.len() + FOOTER.len());
-    let mut turns = Vec::new();
-    for message in detail
-        .messages
-        .iter()
-        .rev()
-        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
-        .take(CONTINUATION_MAX_TURNS)
-    {
-        let speaker = if message.role == "user" { "User" } else { "Assistant" };
-        let turn = format!(
-            "{speaker}: {}\n\n",
-            clip_middle(&message.text, CONTINUATION_TURN_BYTES)
-        );
-        if turn.len() > budget {
-            break;
-        }
-        budget -= turn.len();
-        turns.push(turn);
-    }
-
-    let mut out = header;
-    if !turns.is_empty() {
-        out.push_str("\nRecent turns, oldest first:\n\n");
-        out.extend(turns.into_iter().rev());
-    }
-    out.push_str(FOOTER);
-    out
-}
-
-/// Preamble for continuing native session `id` in a brand-new CLI thread, for conversations the
-/// CLI cannot resume directly (Antigravity Desktop chats) or that should start a fresh thread.
-///
-/// Returns `(preamble, title, cwd)`: the caller prepends the preamble to the first prompt, names
-/// the thread after the session, and starts it in `cwd`. `cwd` is only returned while it is
-/// still a directory (a removed agent worktree has already been mapped back to its repository),
-/// so it can be passed straight to a launch. Errors are `invalid_provider`, `invalid_session_id`
-/// and `session_not_found`. Reads the transcript: call from a blocking context.
-// Called from the harness and the remote bridge, which are wired up separately.
-#[allow(dead_code)]
-pub fn build_continuation_preamble(
-    provider: &str,
-    id: &str,
-) -> Result<(String, Option<String>, Option<String>), String> {
-    let provider = match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => ProviderKind::Codex,
-        "claude" => ProviderKind::Claude,
-        "antigravity" => ProviderKind::Antigravity,
-        _ => return Err("invalid_provider".into()),
-    };
-    if !is_valid_session_id(id) {
-        return Err("invalid_session_id".into());
-    }
-    let detail = get_session_detail(provider, id).ok_or("session_not_found")?;
-    let preamble = continuation_preamble(&detail);
-    let cwd = detail.summary.cwd.filter(|c| Path::new(c).is_dir());
-    Ok((preamble, Some(detail.summary.title), cwd))
-}
-
-/// The folder a new chat for this session's project should start in, if it still exists.
-/// Agent worktrees are throwaway: Claude's map back to their repository, and Codex worktrees and
-/// Claude scratch folders (whose origin is not recorded) are not offered at all.
-fn workspace_folder(cwd: &str) -> Option<String> {
-    let trimmed = cwd.trim();
-    let path = match trimmed.trim_end_matches('/') {
-        "" if trimmed.starts_with('/') => "/",
-        path => path,
-    };
-    if path.is_empty()
-        || path.contains("/.codex/worktrees/")
-        || path.contains("/scratch-workspaces/")
-    {
-        return None;
-    }
-    let path = agent_worktree(path).map_or(path, |(repo, _)| repo);
-    (Path::new(path).is_absolute() && Path::new(path).is_dir()).then(|| compose_hangul(path))
-}
-
-/// Distinct workspace folders of real conversations for the mobile new-chat picker, most recently
-/// used first. Each folder is listed once, under the provider that used it last, with its path
-/// and project label NFC-normalized (see [`compose_hangul`]). Every provider is guaranteed an
-/// equal share of `limit`; slots a provider cannot fill go to the most recent of the rest.
-/// Background workers are ignored, and folders that no longer exist are dropped.
-// Called from the harness and the remote bridge, which are wired up separately.
-#[allow(dead_code)]
-pub fn collect_recent_workspaces(
-    sessions: &[SessionSummary],
-    limit: usize,
-) -> Vec<chat_protocol::RecentWorkspace> {
-    let mut recent: Vec<&SessionSummary> = sessions
-        .iter()
-        .filter(|s| !s.is_background_worker)
-        .collect();
-    recent.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-
-    let mut seen = HashSet::new();
-    let mut workspaces = Vec::new();
-    for session in recent {
-        let Some(path) = session.cwd.as_deref().and_then(workspace_folder) else {
-            continue;
-        };
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let project = session
-            .project
-            .as_deref()
-            .map(|p| compose_hangul(p.trim()))
-            .filter(|p| !p.is_empty())
-            .or_else(|| project_basename(Some(&path)))
-            .unwrap_or_default();
-        workspaces.push(chat_protocol::RecentWorkspace {
-            path,
-            project,
-            provider: match session.provider {
-                ProviderKind::Codex => chat_protocol::Provider::Codex,
-                ProviderKind::Claude => chat_protocol::Provider::Claude,
-                ProviderKind::Antigravity => chat_protocol::Provider::Antigravity,
-            },
-        });
-    }
-
-    // Guaranteed share first, then the most recent leftovers; recency order is kept throughout.
-    let share = limit / 3;
-    let mut taken: HashMap<chat_protocol::Provider, usize> = HashMap::new();
-    let mut keep: Vec<bool> = workspaces
-        .iter()
-        .map(|w| {
-            let count = taken.entry(w.provider).or_default();
-            *count += 1;
-            *count <= share
-        })
-        .collect();
-    let mut spare = limit.saturating_sub(keep.iter().filter(|k| **k).count());
-    for slot in keep.iter_mut().filter(|k| !**k) {
-        if spare == 0 {
-            break;
-        }
-        *slot = true;
-        spare -= 1;
-    }
-    let mut keep = keep.into_iter();
-    workspaces.retain(|_| keep.next().unwrap_or(false));
-    workspaces
 }
 
 const ALLOWED_GUI_AI_APPS: &[&str] = &["Codex", "ChatGPT", "Claude", "Antigravity", "Cursor"];
@@ -5123,6 +5168,34 @@ mod tests {
     }
 
     #[test]
+    fn claude_live_activity_stays_within_the_current_turn() {
+        let bash = json!({
+            "type": "assistant",
+            "message": {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": "tool1", "name": "Bash", "input": {"command": "pwd"}}
+            ]}
+        });
+        let activity_after = |row: Value| {
+            extract_live_activity(ProviderKind::Claude, &format!("{bash}\n{row}"))
+        };
+        for prompt in [
+            json!("Next task"),
+            json!([{"type": "text", "text": "Next task"}]),
+        ] {
+            let user = json!({"type": "user", "message": {"content": prompt}});
+            assert_eq!(activity_after(user), None, "new prompt: {prompt}");
+        }
+        for reason in ["end_turn", "stop_sequence", "max_tokens"] {
+            let stop = json!({"type": "assistant", "message": {"stop_reason": reason}});
+            assert_eq!(activity_after(stop), None, "stop reason: {reason}");
+        }
+        let result = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tool1", "content": "/project"}
+        ]}});
+        assert_eq!(activity_after(result).as_deref(), Some("pwd"));
+    }
+
+    #[test]
     fn claude_pending_async_subagents_and_bg_bash_stay_live_across_stop_hook() {
         let f = Fixture::new();
         let mut rows = vec![
@@ -5352,13 +5425,7 @@ mod tests {
         );
         std::fs::write(&tmp, content).unwrap();
         let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
-        assert!(detect_is_live(
-            ProviderKind::Antigravity,
-            &tmp,
-            mtime,
-            old_msg,
-            false
-        ));
+        assert!(detect_is_live(ProviderKind::Antigravity, &tmp, mtime, false));
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -5374,13 +5441,7 @@ mod tests {
         );
         std::fs::write(&tmp, content).unwrap();
         let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
-        assert!(!detect_is_live(
-            ProviderKind::Claude,
-            &tmp,
-            mtime,
-            old_msg,
-            false
-        ));
+        assert!(!detect_is_live(ProviderKind::Claude, &tmp, mtime, false));
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -5396,13 +5457,7 @@ mod tests {
         );
         std::fs::write(&tmp, content).unwrap();
         let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
-        assert!(detect_is_live(
-            ProviderKind::Claude,
-            &tmp,
-            mtime,
-            now,
-            false
-        ));
+        assert!(detect_is_live(ProviderKind::Claude, &tmp, mtime, false));
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -5426,13 +5481,7 @@ mod tests {
         );
         std::fs::write(&tmp, content).unwrap();
         let mtime = std::fs::metadata(&tmp).unwrap().modified().unwrap();
-        assert!(!detect_is_live(
-            ProviderKind::Antigravity,
-            &tmp,
-            mtime,
-            old_input,
-            false
-        ));
+        assert!(!detect_is_live(ProviderKind::Antigravity, &tmp, mtime, false));
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -6302,14 +6351,14 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_cli_and_desktop_chats_are_both_listed_and_only_cli_ones_resume() {
+    fn antigravity_cli_and_desktop_chats_resume_when_the_native_database_exists() {
         let f = Fixture::new();
         antigravity_chat(&f, "ag-desktop", "Desktop prompt", 300);
         antigravity_cli_chat(&f, "ag-cli", "CLI prompt", 200);
         // In both stores, with the Desktop copy written last: still one row, from the CLI.
         antigravity_cli_chat(&f, "ag-both", "CLI copy", 500);
         antigravity_chat(&f, "ag-both", "Desktop copy", 100);
-        // Desktop's own conversation file does not make a chat resumable through `agy`.
+        antigravity_chat(&f, "ag-transcript", "Transcript only", 400);
         f.write(".gemini/antigravity/conversations/ag-desktop.db", &[], 300);
         // A CLI brain folder that has no transcript yet hides nothing.
         fs::create_dir_all(f.root.join(".gemini/antigravity-cli/brain/ag-desktop")).unwrap();
@@ -6322,12 +6371,13 @@ mod tests {
                 &SessionIndexes::default(),
                 f.now,
             );
-            assert_eq!(ids(&sessions), ["ag-both", "ag-cli", "ag-desktop"]);
+            assert_eq!(ids(&sessions), ["ag-both", "ag-cli", "ag-desktop", "ag-transcript"]);
             let get = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
             assert!(get("ag-cli").cli_resumable);
             assert_eq!(get("ag-cli").resume_id.as_deref(), Some("ag-cli"));
             assert_eq!(get("ag-cli").model.as_deref(), Some("gemini-cli-model"));
-            assert!(!get("ag-desktop").cli_resumable);
+            assert!(get("ag-desktop").cli_resumable);
+            assert!(!get("ag-transcript").cli_resumable);
             assert!(get("ag-both").cli_resumable);
             assert_eq!(get("ag-both").title, "CLI copy");
             assert_eq!(get("ag-both").updated_at, f.time(500));
@@ -6348,7 +6398,8 @@ mod tests {
         assert_eq!(texts, ["CLI prompt", "Done in the CLI"]);
         assert_eq!(detail("ag-both").unwrap().messages[0].text, "CLI copy");
         let desktop = detail("ag-desktop").unwrap();
-        assert!(!desktop.summary.cli_resumable);
+        assert!(desktop.summary.cli_resumable);
+        assert!(!detail("ag-transcript").unwrap().summary.cli_resumable);
         assert_eq!(desktop.messages[0].text, "Desktop prompt");
         assert!(detail("ag-missing").is_none());
         // A brain entry that links out of its store is not followed.
@@ -6360,9 +6411,9 @@ mod tests {
         assert!(find_antigravity_transcript(&f.root, "ag-link").is_none());
 
         // A conversation `agy` picks up later becomes resumable without its transcript changing.
-        f.write(".gemini/antigravity-cli/conversations/ag-desktop.db", &[], 300);
+        f.write(".gemini/antigravity/conversations/ag-transcript.db", &[], 400);
         let sessions = list_sessions_in(&f.root, 40, false, &SessionIndexes::default(), f.now);
-        assert!(sessions.iter().find(|s| s.id == "ag-desktop").unwrap().cli_resumable);
+        assert!(sessions.iter().find(|s| s.id == "ag-transcript").unwrap().cli_resumable);
     }
 
     #[test]
@@ -6537,7 +6588,6 @@ mod tests {
         for (id, cwd) in [("checkout", &checkout), ("nested", &nested)] {
             codex_rollout(&f, id, json!({"id":id,"cwd":cwd}), "Work on topic", 100);
             assert_eq!(deleted_worktree_repo(cwd.to_str().unwrap()), None);
-            assert_eq!(workspace_folder(cwd.to_str().unwrap()).as_deref(), Some(owner_key.as_str()));
         }
         let list = || list_sessions_in(&f.root, 10, false, &indexes, f.now);
         let sessions = list();
@@ -6555,223 +6605,6 @@ mod tests {
             assert_eq!(s.cwd.as_deref(), repo.to_str());
             assert_eq!(s.project.as_deref(), Some("Renamed project"));
         }
-    }
-
-    fn summary_at(
-        provider: ProviderKind,
-        id: &str,
-        cwd: Option<&str>,
-        updated_at: DateTime<Utc>,
-    ) -> SessionSummary {
-        SessionSummary {
-            id: id.to_owned(),
-            resume_id: Some(id.to_owned()),
-            provider,
-            provider_name: provider.display_name().to_owned(),
-            title: format!("Title of {id}"),
-            project: None,
-            cwd: cwd.map(str::to_owned),
-            last_user_message: None,
-            last_assistant_message: None,
-            updated_at,
-            status: "idle".into(),
-            message_count: 2,
-            model: None,
-            native_app: String::new(),
-            profile_label: None,
-            is_background_worker: false,
-            turn_completed: true,
-            cli_resumable: true,
-        }
-    }
-
-    #[test]
-    fn continuation_preamble_is_bounded_and_keeps_the_latest_turns_in_order() {
-        let f = Fixture::new();
-        let message = |i: usize, text: String| SessionMessage {
-            role: if i.is_multiple_of(2) { "user" } else { "assistant" }.into(),
-            text,
-            timestamp: None,
-            model: None,
-        };
-        let mut summary = summary_at(ProviderKind::Antigravity, "ag-1", Some("/work/shop"), f.now);
-        summary.title = "결제 흐름 수정".into();
-
-        // A short chat is quoted whole, oldest turn first.
-        let short = SessionDetail {
-            summary: summary.clone(),
-            messages: vec![
-                message(0, "fix the checkout".into()),
-                message(1, "Patched cart.rs".into()),
-                SessionMessage { role: "system".into(), ..message(0, "internal note".into()) },
-                message(2, "now add a test".into()),
-            ],
-            active_run: false,
-            last_run_error: None,
-        };
-        let preamble = continuation_preamble(&short);
-        assert!(preamble.starts_with("[Context from an earlier Antigravity conversation"));
-        assert!(preamble.contains("Title: 결제 흐름 수정\n"));
-        assert!(preamble.contains("Workspace: /work/shop\n"));
-        assert!(!preamble.contains("internal note"));
-        let at = |needle: &str| preamble.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        assert!(at("User: fix the checkout") < at("Assistant: Patched cart.rs"));
-        assert!(at("Assistant: Patched cart.rs") < at("User: now add a test"));
-        // Ends ready for the caller to append the user's new prompt.
-        assert!(preamble.ends_with("]\n\n"));
-
-        // 40 long Korean messages: bounded, newest kept, each one clipped around its middle.
-        let long = SessionDetail {
-            summary: summary.clone(),
-            messages: (0..40)
-                .map(|i| message(i, format!("<{i:02}-start> {} <{i:02}-end>", "가나다라 ".repeat(800))))
-                .collect(),
-            active_run: false,
-            last_run_error: None,
-        };
-        let preamble = continuation_preamble(&long);
-        assert!(preamble.len() <= CONTINUATION_MAX_BYTES, "{}", preamble.len());
-        assert!(preamble.len() > CONTINUATION_MAX_BYTES / 2, "{}", preamble.len());
-        assert!(preamble.contains("<39-start>") && preamble.contains("<39-end>"));
-        assert!(!preamble.contains("<27-start>"), "at most 12 turns");
-        let quoted: Vec<usize> = (0..40)
-            .filter(|i| preamble.contains(&format!("<{i:02}-start>")))
-            .collect();
-        assert!(quoted.len() >= 4 && quoted.len() <= CONTINUATION_MAX_TURNS, "{quoted:?}");
-        assert_eq!(quoted, (40 - quoted.len()..40).collect::<Vec<_>>());
-        let at = |needle: &str| preamble.find(needle).unwrap();
-        assert!(at("<38-start>") < at("<39-start>"));
-
-        // An absurd title or workspace cannot break the bound either, and no turn means no heading.
-        let mut huge = summary.clone();
-        huge.title = "제목".repeat(5_000);
-        huge.cwd = Some(format!("/{}", "폴더/".repeat(5_000)));
-        let preamble = continuation_preamble(&SessionDetail {
-            summary: huge,
-            messages: Vec::new(),
-            active_run: false,
-            last_run_error: None,
-        });
-        assert!(preamble.len() <= CONTINUATION_MAX_BYTES);
-        assert!(!preamble.contains("Recent turns"));
-
-        assert_eq!(clip_middle("  short  ", 100), "short");
-        let clipped = clip_middle(&"한글".repeat(100), 100);
-        assert!(clipped.len() <= 100 && clipped.contains(" … "), "{clipped}");
-
-        // Rejected before any transcript is looked up.
-        assert_eq!(
-            build_continuation_preamble("gemini", "ag-1").unwrap_err(),
-            "invalid_provider"
-        );
-        for id in ["", "../ag-1", "a/b", "-rf"] {
-            assert_eq!(
-                build_continuation_preamble("antigravity", id).unwrap_err(),
-                "invalid_session_id",
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn recent_workspaces_are_distinct_existing_folders_balanced_across_providers() {
-        use chat_protocol::Provider;
-        let f = Fixture::new();
-        // Decomposed (NFD) Hangul, as macOS file APIs hand it out.
-        const NFD: &str = "\u{1110}\u{1169}\u{110F}\u{1173}\u{11AB}";
-        let dir = |name: &str| {
-            let path = f.root.join(name);
-            fs::create_dir_all(&path).unwrap();
-            path.to_str().unwrap().to_owned()
-        };
-        let shop = dir("shop");
-        let api = dir("api");
-        let korean = dir(NFD);
-        let codex: Vec<String> = (0..5).map(|i| dir(&format!("codex-{i}"))).collect();
-        let missing = format!("{}/missing", f.root.display());
-        let worktree = format!("{shop}/.claude/worktrees/busy-fox/src");
-
-        let mut sessions = Vec::new();
-        // Codex is the busiest and most recent provider.
-        for (i, path) in codex.iter().enumerate() {
-            sessions.push(summary_at(ProviderKind::Codex, &format!("cx-{i}"), Some(path), f.time(i as i64)));
-        }
-        sessions.push(summary_at(ProviderKind::Codex, "cx-shop", Some(&format!("{shop}/")), f.time(50)));
-        sessions.push(summary_at(ProviderKind::Claude, "cl-worktree", Some(&worktree), f.time(100)));
-        sessions.push(summary_at(ProviderKind::Claude, "cl-api", Some(&api), f.time(110)));
-        sessions.push(summary_at(ProviderKind::Antigravity, "ag-korean", Some(&korean), f.time(200)));
-        sessions.push(summary_at(ProviderKind::Antigravity, "ag-missing", Some(&missing), f.time(1)));
-        sessions.push(summary_at(ProviderKind::Antigravity, "ag-nocwd", None, f.time(2)));
-        sessions.push(summary_at(
-            ProviderKind::Claude,
-            "cl-scratch",
-            Some(&format!("{}/scratch-workspaces/s1", f.root.display())),
-            f.time(3),
-        ));
-        let mut worker = summary_at(ProviderKind::Claude, "cl-worker", Some(&dir("worker-only")), f.time(0));
-        worker.is_background_worker = true;
-        sessions.push(worker);
-        let mut renamed = summary_at(ProviderKind::Antigravity, "ag-renamed", Some(&dir("raw-folder")), f.time(300));
-        renamed.project = Some(format!(" {NFD} project "));
-        sessions.push(renamed);
-        // Listing order must not matter: recency does.
-        sessions.reverse();
-
-        let all = collect_recent_workspaces(&sessions, 50);
-        let paths: Vec<&str> = all.iter().map(|w| w.path.as_str()).collect();
-        let korean_nfc = format!("{}/토큰", f.root.display());
-        let mut expected: Vec<&str> = codex.iter().map(String::as_str).collect();
-        expected.extend([shop.as_str(), api.as_str(), korean_nfc.as_str()]);
-        expected.push(all.last().unwrap().path.as_str());
-        assert_eq!(paths, expected);
-        assert!(all.last().unwrap().path.ends_with("/raw-folder"));
-        let get = |path: &str| all.iter().find(|w| w.path == path).unwrap();
-        // The live worktree and `shop/` are one folder, listed under whoever used it last.
-        assert_eq!(get(&shop).provider, Provider::Codex);
-        assert_eq!(get(&shop).project, "shop");
-        assert_eq!(get(&api).provider, Provider::Claude);
-        // Path and label are NFC, and a renamed project keeps its official name.
-        assert_eq!(get(&korean_nfc).project, "토큰");
-        assert_eq!(get(&korean_nfc).provider, Provider::Antigravity);
-        assert_eq!(all.last().unwrap().project, "토큰 project");
-
-        // Recency alone would hand every slot to Codex.
-        let three = collect_recent_workspaces(&sessions, 3);
-        let providers = |list: &[chat_protocol::RecentWorkspace]| {
-            list.iter().map(|w| w.provider).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            providers(&three),
-            [Provider::Codex, Provider::Claude, Provider::Antigravity]
-        );
-        assert_eq!(three[0].path, codex[0]);
-        assert_eq!(three[1].path, api);
-        assert_eq!(three[2].path, korean_nfc);
-        // Spare slots go to the most recent leftovers, and the result stays in recency order.
-        // (two each for Codex, Claude and Antigravity; Claude has one, so Codex gets two more).
-        let seven = collect_recent_workspaces(&sessions, 7);
-        let seven_paths: Vec<&str> = seven.iter().map(|w| w.path.as_str()).collect();
-        assert_eq!(
-            seven_paths,
-            [
-                codex[0].as_str(),
-                codex[1].as_str(),
-                codex[2].as_str(),
-                codex[3].as_str(),
-                api.as_str(),
-                korean_nfc.as_str(),
-                all.last().unwrap().path.as_str(),
-            ]
-        );
-        assert_eq!(
-            providers(&seven)[4..],
-            [Provider::Claude, Provider::Antigravity, Provider::Antigravity]
-        );
-
-        // Tiny limits are plain recency; zero and empty input are empty.
-        assert_eq!(collect_recent_workspaces(&sessions, 1)[0].path, codex[0]);
-        assert!(collect_recent_workspaces(&sessions, 0).is_empty());
-        assert!(collect_recent_workspaces(&[], 10).is_empty());
     }
 
     #[test]
@@ -6871,6 +6704,32 @@ mod tests {
         for kept in ["message sender=me", "<message>hi</message>", "a < b"] {
             assert!(!is_boilerplate_user_text(kept));
             assert_eq!(strip_user_request_tags(kept), kept);
+        }
+    }
+
+    #[test]
+    fn detail_cap_preserves_summary_from_earlier_turns() {
+        let f = Fixture::new();
+        let mut rows = vec![
+            json!({"type":"USER_INPUT","content":"First question"}),
+            json!({"type":"USER_INPUT","content":"Follow-up","created_at":f.time(90)}),
+        ];
+        for i in 0..81 {
+            rows.push(json!({"type":"PLANNER_RESPONSE","content":format!("Reply {i}")}));
+        }
+        let path = f.write(PARENT, &rows, 10);
+        for detail in [false, true] {
+            let parsed = parse_antigravity_file("conv", &path, f.time(10).into(), detail)
+                .unwrap()
+                .unwrap();
+            let summary = parsed.facts.base;
+            assert_eq!(summary.title, "First question");
+            assert_eq!(summary.last_user_message.as_deref(), Some("Follow-up"));
+            assert_eq!(summary.last_assistant_message.as_deref(), Some("Reply 80"));
+            assert_eq!(summary.updated_at, f.time(90));
+            assert_eq!(summary.message_count, 83);
+            assert_eq!(parsed.messages.len(), if detail { 80 } else { 83 });
+            assert_eq!(parsed.messages[0].text, if detail { "Reply 1" } else { "First question" });
         }
     }
 

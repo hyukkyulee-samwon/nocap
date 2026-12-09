@@ -1,5 +1,52 @@
-import type { ProviderKind } from './types';
+import type { ProviderKind, PublicAccount, QuotaWindow, Session5hMode } from './types';
 import type { Lang } from './i18n';
+
+export function isScopedSecondaryWindow(w: QuotaWindow): boolean {
+  return /spark|fable|overage_included|sonnet|opus|oauth[ _]apps|cowork/i.test(`${w.id} ${w.label}`);
+}
+
+export function is5hSessionWindow(w: QuotaWindow): boolean {
+  return !isScopedSecondaryWindow(w) && (
+    w.id.toLowerCase() === 'five_hour' ||
+    (w.window_seconds !== null && w.window_seconds <= 21600) ||
+    /5h|session/i.test(w.label)
+  );
+}
+
+export function isAggregateWeeklyWindow(w: QuotaWindow): boolean {
+  return !isScopedSecondaryWindow(w) && !is5hSessionWindow(w) && (
+    w.id.toLowerCase() === 'seven_day' ||
+    (w.window_seconds !== null && w.window_seconds >= 86400) ||
+    /weekly|7d/i.test(w.label)
+  );
+}
+
+export function isWeeklyOnlyManualPlan(provider: ProviderKind, plan: string): boolean {
+  return (provider === 'claude' && /ultra/i.test(plan)) ||
+    (provider === 'codex' && /^(?:chatgpt\s+|codex\s+)?pro(?:\s+max)?$/i.test(plan.trim()));
+}
+
+export function resolveSession5hMode(
+  acc: Pick<PublicAccount, 'provider' | 'plan' | 'billing' | 'windows' | 'session_5h_mode' | 'last_error'>,
+): Session5hMode {
+  if (acc.session_5h_mode != null) return acc.session_5h_mode;
+  if (acc.windows.some(w => w.id !== 'manual-session' && is5hSessionWindow(w))) return 'capped';
+  if (acc.provider === 'claude' && [acc.plan, acc.billing.plan_name].some(plan =>
+    plan && isWeeklyOnlyManualPlan('claude', plan))) return 'weekly_only';
+  if (acc.provider === 'codex' && acc.windows.some(isAggregateWeeklyWindow) &&
+      !acc.windows.some(is5hSessionWindow)) return 'weekly_only';
+  return 'unknown';
+}
+
+export function hasAccountWeeklyRoom(
+  acc: Pick<PublicAccount, 'provider' | 'windows'>,
+  targetWindow: QuotaWindow,
+): boolean {
+  const thirdPartyPool = /3p|claude/i;
+  return !acc.windows.some(w => isAggregateWeeklyWindow(w) &&
+    w.remaining_percent !== null && w.remaining_percent <= 1 &&
+    (acc.provider !== 'antigravity' || thirdPartyPool.test(w.label) === thirdPartyPool.test(targetWindow.label)));
+}
 
 const IANA_SHORT_TZ: Record<string, string> = {
   'Asia/Seoul': 'KST',
@@ -155,6 +202,25 @@ export const providerAccent: Record<ProviderKind, string> = {
   antigravity: '#6366f1',
 };
 
+/** 5-step color saturation (%) for Timeline bars & card accent stripes */
+export const TIMELINE_HEAT_STEPS = [14, 30, 50, 74, 92] as const;
+
+/** 5-step color saturation (%) for thin Bento card progress bars so calm tiers stay crisp */
+export const CARD_BAR_HEAT_STEPS = [38, 54, 70, 86, 100] as const;
+
+/** Shared 0..4 priority heat level from advisor burn_score with a 3/5 floor for urgent markers */
+export function computeHeatLevel(
+  burnScore: number,
+  hasUrgentMarker: boolean,
+): 0 | 1 | 2 | 3 | 4 {
+  let level: 0 | 1 | 2 | 3 | 4 =
+    burnScore >= 65 ? 4 : burnScore >= 48 ? 3 : burnScore >= 32 ? 2 : burnScore >= 20 ? 1 : 0;
+  if (hasUrgentMarker && level < 2) {
+    level = 2;
+  }
+  return level;
+}
+
 export function providerMeta(provider: ProviderKind) {
   const dotColor = providerAccent[provider];
   switch (provider) {
@@ -165,13 +231,6 @@ export function providerMeta(provider: ProviderKind) {
     case 'claude':
       return { dotColor, name: 'Claude', short: 'CLD' };
   }
-}
-
-export function quotaFillColor(remaining: number | null): string {
-  if (remaining === null) return '#a1a1aa';
-  if (remaining <= 15) return '#dc2626';
-  if (remaining <= 35) return '#d97706';
-  return '#16a34a';
 }
 
 export interface FriendlyError {

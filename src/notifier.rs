@@ -1,12 +1,14 @@
 use crate::advisor::format_local_reset_ko_en;
+use crate::harness::mobile_alerts::MobileAlertBus;
 use crate::models::{
-    AccountRecord, DashboardResponse, NotificationSettings, ProviderKind, QuotaWindow,
-    UpcomingGlobalReset,
+    AccountRecord, DashboardResponse, NotificationSettings, ProviderKind, PublicAccount,
+    Session5hMode, UpcomingGlobalReset, is_aggregate_weekly_window, is_primary_5h_window,
 };
+use chat_protocol::{MobileAlertCategory, MobileAlertTarget};
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,10 +99,11 @@ pub fn drain_pending_notifications() -> Vec<PendingNotification> {
 type WeeklyWindowSnapshot = (f64, Option<DateTime<Utc>>);
 
 pub struct Notifier {
+    mobile: Arc<MobileAlertBus>,
     /// Dedup map: alert_key -> last_sent_at
     sent: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
-    prev_session: Mutex<HashMap<String, f64>>,
+    prev_session: Mutex<HashMap<(String, String), f64>>,
     /// Track previous weekly (7d) window `(remaining_pct, resets_at)` per account to detect unexpected early/global resets
     prev_weekly: Mutex<HashMap<String, WeeklyWindowSnapshot>>,
     /// Track canonical IDs of immediate official global reset posts already observed
@@ -116,8 +119,14 @@ pub struct Notifier {
 }
 
 impl Notifier {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_mobile_alerts(Arc::default())
+    }
+
+    pub fn with_mobile_alerts(mobile: Arc<MobileAlertBus>) -> Self {
         Self {
+            mobile,
             sent: Mutex::new(HashMap::new()),
             prev_session: Mutex::new(HashMap::new()),
             prev_weekly: Mutex::new(HashMap::new()),
@@ -129,7 +138,35 @@ impl Notifier {
         }
     }
 
+    fn publish_quota(&self, provider: Option<ProviderKind>, title: &str, body: &str) {
+        self.mobile.publish(
+            MobileAlertCategory::QuotaReset,
+            provider.map(crate::chat_api::map_provider),
+            title,
+            body,
+            MobileAlertTarget::Quotas,
+        );
+    }
+
+    pub fn timer_started(&self, account: &AccountRecord, window: &str) {
+        self.publish_quota(
+            Some(account.provider),
+            "⏱️ 5h 타이머 시동",
+            &format!("{} · {}", account.label, window),
+        );
+    }
+
+    fn quota_alert(&self, provider: ProviderKind, message: (String, String)) -> (String, String) {
+        self.publish_quota(Some(provider), &message.0, &message.1);
+        message
+    }
+
     pub async fn send_test(&self) -> Result<(), String> {
+        self.publish_quota(
+            None,
+            "nocap 알림 테스트",
+            "모바일 쿼터 알림이 연결되었습니다.",
+        );
         enqueue_notification(
             "nocap 알림 테스트",
             "글로벌 리셋 예고, 소진 1순위 변경, 리셋권 만료, 서비스 장애 알림을 이렇게 바로 받습니다.",
@@ -139,9 +176,13 @@ impl Notifier {
     }
 
     pub async fn evaluate(&self, dashboard: &DashboardResponse, settings: &NotificationSettings) {
-        let alerts = self.evaluate_at(dashboard, settings, Utc::now()).await;
-        for (title, body) in alerts {
-            enqueue_notification(&title, &body, "open_dashboard");
+        let mut eval_settings = settings.clone();
+        eval_settings.enabled = true;
+        let alerts = self.evaluate_at(dashboard, &eval_settings, Utc::now()).await;
+        if settings.enabled {
+            for (title, body) in alerts {
+                enqueue_notification(&title, &body, "open_dashboard");
+            }
         }
     }
 
@@ -157,6 +198,13 @@ impl Notifier {
         let mut fired: Vec<(String, String)> = Vec::new();
 
         for acc in &dashboard.accounts {
+            let weekly_only = acc.session_5h_mode == Some(Session5hMode::WeeklyOnly);
+            let session_windows = acc.windows.iter().filter(|w| !weekly_only && is_primary_5h_window(w));
+            if acc.last_error.is_none() {
+                self.prev_session.lock().await.retain(|(account_id, window_id), _| {
+                    account_id != &acc.id || session_windows.clone().any(|w| &w.id == window_id)
+                });
+            }
             if !acc.enabled {
                 continue;
             }
@@ -177,54 +225,122 @@ impl Notifier {
                         let added = curr_banked_count - prev;
                         let key = format!("banked-grant-{}-{}", acc.id, curr_banked_count);
                         if self.should_fire(&key, now, 12).await {
-                            fired.push((
+                            fired.push(self.quota_alert(acc.provider, (
                                 format!("🎁 새 리셋권 지급 · {}", acc.provider_name),
                                 format!(
                                     "{}에 Banked Reset +{}개 추가됨 (총 {}개 보유) — 만료일을 확인하세요!",
                                     acc.label, added, curr_banked_count
                                 ),
-                            ));
+                            )));
                         }
                     }
                 }
 
-                if let Some(hrs) = acc.earliest_banked_expiry_hours {
-                    if hrs > 0.0 && hrs <= 24.0 {
-                        let key = format!("banked-24h-{}", acc.id);
-                        if self.should_fire(&key, now, 12).await {
-                            fired.push((
-                                format!("⏰ 리셋권 24시간 내 만료 · {}", acc.label),
-                                format!(
-                                    "{} Banked Reset이 약 {:.0}시간 뒤 소멸됩니다. 현재 한도를 소진하고 발동하세요!",
-                                    acc.token_estimate.tier_label,
-                                    hrs.max(1.0)
-                                ),
-                            ));
+                // Ordinary expiry and subscription cutoff can fall on different deadlines.
+                for cutoff_by_sub in [false, true] {
+                    let deadline = acc
+                        .banked_resets
+                        .iter()
+                        .filter(|b| b.cutoff_by_subscription.unwrap_or(false) == cutoff_by_sub)
+                        .filter_map(|b| b.effective_expires_at.or(b.expires_at))
+                        .filter(|&at| at > now)
+                        .min();
+                    let Some(at) = deadline else { continue };
+                    let remaining = at - now;
+                    if remaining > chrono::Duration::hours(24) {
+                        continue;
+                    }
+                    let key = format!("banked-24h-{}-{cutoff_by_sub}-{at}", acc.id);
+                    if !self.should_fire(&key, now, 12).await {
+                        continue;
+                    }
+                    let hrs = (remaining.num_seconds() as f64 / 3600.0).max(1.0);
+                    let (title, body) = if cutoff_by_sub {
+                        (
+                            format!("🚨 구독 종료로 리셋권 24시간 내 소멸 · {}", acc.label),
+                            format!(
+                                "{} 구독이 약 {:.0}시간 뒤 종료되며 미사용 Claude 리셋권이 강제 소멸됩니다. 현재 한도를 소진하고 바로 발동하세요!",
+                                acc.token_estimate.tier_label, hrs
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("⏰ 리셋권 24시간 내 만료 · {}", acc.label),
+                            format!(
+                                "{} Banked Reset이 약 {:.0}시간 뒤 소멸됩니다. 현재 한도를 소진하고 발동하세요!",
+                                acc.token_estimate.tier_label, hrs
+                            ),
+                        )
+                    };
+                    fired.push(self.quota_alert(acc.provider, (title, body)));
+                }
+            }
+
+            // 2. Billing renewal D-3 OR non-renewing subscription end warning
+            if settings.renewal_d3 {
+                if let Some(days) = acc.renewal_days_left {
+                    let is_ending = !acc.billing.auto_renew;
+                    let claude_banked_at_risk = acc.provider == crate::models::ProviderKind::Claude
+                        && !acc.banked_resets.is_empty();
+                    let warn_window = if is_ending && claude_banked_at_risk {
+                        5
+                    } else {
+                        3
+                    };
+                    if (0..=warn_window).contains(&days) {
+                        let key = format!(
+                            "{}-{}-{}",
+                            if is_ending { "sub-end" } else { "renewal" },
+                            acc.id,
+                            acc.next_renewal_iso.as_deref().unwrap_or("")
+                        );
+                        if self.should_fire(&key, now, 24).await {
+                            if is_ending {
+                                let detail = if claude_banked_at_risk {
+                                    format!(
+                                        "{} ({}) 구독이 {}일 뒤 종료됩니다. 남은 주간 쿼터와 미사용 리셋권 {}장이 종료 즉시 소멸하므로 지금 소진하세요!",
+                                        acc.provider_name,
+                                        acc.token_estimate.tier_label,
+                                        days,
+                                        acc.banked_resets.len()
+                                    )
+                                } else if acc.provider == crate::models::ProviderKind::Codex
+                                    && !acc.banked_resets.is_empty()
+                                {
+                                    format!(
+                                        "{} ({}) 구독이 {}일 뒤 종료됩니다. 남은 유료 주간 한도를 먼저 소진하세요 (보유 리셋권 {}장은 자체 만료 전 재구독 시 유지).",
+                                        acc.provider_name,
+                                        acc.token_estimate.tier_label,
+                                        days,
+                                        acc.banked_resets.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} ({}) 구독이 {}일 뒤 자동 갱신 없이 종료됩니다. 종료 전 남은 유료 쿼터와 크레딧을 소진하세요.",
+                                        acc.provider_name, acc.token_estimate.tier_label, days
+                                    )
+                                };
+                                fired.push((
+                                    format!("🔴 구독 종료 D-{} · {}", days, acc.label),
+                                    detail,
+                                ));
+                            } else {
+                                fired.push((
+                                    format!("💳 재결제 D-{} · {}", days, acc.label),
+                                    format!(
+                                        "{} ({}) 구독이 {}일 뒤 갱신됩니다. 결제 전 잔여 쿼터를 확인하세요.",
+                                        acc.provider_name, acc.token_estimate.tier_label, days
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Billing renewal D-3
-            if settings.renewal_d3 {
-                if let Some(days) = acc.renewal_days_left {
-                    if (0..=3).contains(&days) {
-                        let key = format!(
-                            "renewal-{}-{}",
-                            acc.id,
-                            acc.next_renewal_iso.as_deref().unwrap_or("")
-                        );
-                        if self.should_fire(&key, now, 24).await {
-                            fired.push((
-                                format!("💳 재결제 D-{} · {}", days, acc.label),
-                                format!(
-                                    "{} ({}) 구독이 {}일 뒤 갱신됩니다. 결제 전 잔여 쿼터를 확인하세요.",
-                                    acc.provider_name, acc.token_estimate.tier_label, days
-                                ),
-                            ));
-                        }
-                    }
-                }
+            // 2b. Non-rollover monthly API credit perks expire at the billing date (D-3 ~ D-0).
+            if settings.perk_credit_expiry {
+                fired.extend(self.perk_credit_expiry_alerts(acc, now).await);
             }
 
             // 3b. Extra Credits / Extra Usage overage burn alert
@@ -235,10 +351,8 @@ impl Notifier {
                 drop(cr_guard);
 
                 let primary_at_zero = acc.windows.iter().any(|w| {
-                    let l = w.label.to_ascii_lowercase();
-                    let is_secondary = l.contains("spark") || l.contains("fable") || l.contains("oauth apps");
-                    let is_primary = !is_secondary && (is_session_window(w) || is_weekly_window(w));
-                    is_primary && w.remaining_percent.is_some_and(|r| r <= 1.0)
+                    (is_aggregate_weekly_window(w) || (!weekly_only && is_primary_5h_window(w)))
+                        && w.remaining_percent.is_some_and(|r| r <= 1.0)
                 });
                 if let Some(prev) = prev_cr {
                     let burned = prev - curr_cr;
@@ -272,27 +386,21 @@ impl Notifier {
             }
 
             // 3. 5h session recovery (from <=15% to >=95%, tracked per (account, window) so Antigravity dual-5h works!)
-            if settings.session_recovery {
-                for w in acc.windows.iter().filter(|w| {
-                    let l = w.label.to_ascii_lowercase();
-                    is_session_window(w) && !l.contains("spark") && !l.contains("fable")
-                }) {
+            if settings.session_recovery && acc.last_error.is_none() {
+                for w in session_windows {
                     if let Some(curr) = w.remaining_percent {
-                        let map_key = format!("{}::{}", acc.id, w.id);
-                        let mut prev_map = self.prev_session.lock().await;
-                        let prev = prev_map.insert(map_key.clone(), curr);
-                        drop(prev_map);
+                        let prev = self.prev_session.lock().await.insert((acc.id.clone(), w.id.clone()), curr);
                         if let Some(p) = prev {
                             if p <= 15.0 && curr >= 95.0 {
-                                let key = format!("recovery-{}", map_key);
+                                let key = format!("recovery-{}::{}", acc.id, w.id);
                                 if self.should_fire(&key, now, 3).await {
-                                    fired.push((
+                                    fired.push(self.quota_alert(acc.provider, (
                                         format!("✅ {} 복구 · {}", w.label, acc.label),
                                         format!(
                                             "{} {} 한도가 {:.0}%로 복구되었습니다.",
                                             acc.provider_name, w.label, curr
                                         ),
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -301,15 +409,7 @@ impl Notifier {
             }
             // 3c. Early / unexpected weekly reset detection (local ground-truth global reset fallback
             //     when external X trackers lag behind or miss an unannounced reset).
-            for w in acc.windows.iter().filter(|w| {
-                let l = w.label.to_ascii_lowercase();
-                is_weekly_window(w)
-                    && !l.contains("spark")
-                    && !l.contains("fable")
-                    && !l.contains("oauth apps")
-                    && !l.contains("sonnet")
-                    && !l.contains("opus")
-            }) {
+            for w in acc.windows.iter().filter(|w| is_aggregate_weekly_window(w)) {
                 let Some(curr) = w.remaining_percent else {
                     continue;
                 };
@@ -339,7 +439,7 @@ impl Notifier {
                         };
                         let key = format!("early-global-reset-{:?}-{}", acc.provider, family);
                         if self.should_fire(&key, now, 6).await {
-                            fired.push((
+                            fired.push(self.quota_alert(acc.provider, (
                                 format!(
                                     "🎉 {} 조기 주간 리셋 감지 (글로벌 리셋 추정)",
                                     acc.provider_name
@@ -348,7 +448,7 @@ impl Notifier {
                                     "{} ({}) 한도가 예정 리셋보다 약 {}시간 일찍 {:.0}% → {:.0}%로 복구되었습니다!",
                                     acc.label, w.label, hrs_early, prev_rem, curr
                                 ),
-                            ));
+                            )));
                         }
                     }
                 }
@@ -368,6 +468,13 @@ impl Notifier {
                             .target_at
                             .map(|t| format_local_reset_ko_en(t, true))
                             .unwrap_or_else(|| "곧 예정".into());
+                        if ur.target_at.is_some_and(|target| target > now) {
+                            self.publish_quota(
+                                Some(ur.provider),
+                                "공식 글로벌 리셋 예고",
+                                &format!("{} · {}", ur.provider.display_name(), local_time),
+                            );
+                        }
                         fired.push((
                             format!(
                                 "🚨 {} 공식 글로벌 리셋 예고 ({})",
@@ -489,6 +596,11 @@ impl Notifier {
                     {
                         let key = format!("priority-top-{}", top.account_id);
                         if self.should_fire(&key, now, 2).await {
+                            self.publish_quota(
+                                Some(top.provider),
+                                "🔥 소진 1순위 변경",
+                                &format!("{} · {}", top.provider_name, top.label),
+                            );
                             fired.push((
                                 format!(
                                     "🔥 소진 1순위 변경 → {} ({})",
@@ -565,11 +677,15 @@ impl Notifier {
         settings: &NotificationSettings,
     ) -> Vec<String> {
         let now = Utc::now();
+        let mut eval_settings = settings.clone();
+        eval_settings.enabled = true;
         let (notifications, refresh_ids) = self
-            .evaluate_reset_timers_at(accounts, upcoming_resets, settings, now)
+            .evaluate_reset_timers_at(accounts, upcoming_resets, &eval_settings, now)
             .await;
-        for (title, body) in notifications {
-            enqueue_notification(&title, &body, "open_dashboard");
+        if settings.enabled {
+            for (title, body) in notifications {
+                enqueue_notification(&title, &body, "open_dashboard");
+            }
         }
         refresh_ids
     }
@@ -594,24 +710,16 @@ impl Notifier {
                 continue;
             }
             let provider = acc.provider.display_name();
+            let weekly_only = acc.is_weekly_only();
 
             for win in &acc.windows {
                 let (Some(rem), Some(reset_at)) = (win.remaining_percent, win.resets_at) else {
                     continue;
                 };
-                let wl = win.label.to_ascii_lowercase();
-                if wl.contains("spark")
-                    || wl.contains("fable")
-                    || wl.contains("oauth apps")
-                    || wl.contains("sonnet")
-                    || wl.contains("opus")
-                {
-                    continue;
-                }
                 let secs_left = (reset_at - now).num_seconds();
                 let reset_clock = reset_at.with_timezone(&Local).format("%H:%M").to_string();
-                let is_session = is_session_window(win);
-                let is_weekly = is_weekly_window(win);
+                let is_session = !weekly_only && is_primary_5h_window(win);
+                let is_weekly = is_aggregate_weekly_window(win);
                 if !is_session && !is_weekly {
                     continue;
                 }
@@ -646,13 +754,13 @@ impl Notifier {
                             let rec_key = format!("recovery-{}::{}", acc.id, win.id);
                             self.sent.lock().await.insert(rec_key, now);
 
-                            fired.push((
+                            fired.push(self.quota_alert(acc.provider, (
                                 format!("✅ {} · {} 리셋 완료!", provider, win_short),
                                 format!(
                                     "{} ({}) 한도가 초기화되었습니다. 지금 바로 작업을 재개하세요.",
                                     acc.label, win.label
                                 ),
-                            ));
+                            )));
                             if refresh_seen.insert(acc.id.clone()) {
                                 refresh_ids.push(acc.id.clone());
                             }
@@ -666,7 +774,7 @@ impl Notifier {
                                 _ => continue,
                             };
                             let suffix = if milestone <= 5 { "!" } else { "" };
-                            fired.push((
+                            fired.push(self.quota_alert(acc.provider, (
                                 format!(
                                     "⏳ {} · {} {} 뒤 리셋{}",
                                     provider, win_short, label_time, suffix
@@ -675,7 +783,7 @@ impl Notifier {
                                     "{} ({}) · {}에 초기화됩니다. (현재 {:.0}% 대기 중)",
                                     acc.label, win.label, reset_clock, rem
                                 ),
-                            ));
+                            )));
                         }
                     }
                 }
@@ -685,7 +793,7 @@ impl Notifier {
                     if is_session && in_countdown_window(secs_left, 60) {
                         let key = format!("evap-5h-{}-{}-{}-60", acc.id, win.id, reset_bucket);
                         if self.should_fire(&key, now, 24).await {
-                            fired.push((
+                            fired.push(self.quota_alert(acc.provider, (
                                 format!(
                                     "🔥 {} · 5h 세션 잔여 {:.0}% 곧 초기화",
                                     provider, rem
@@ -694,7 +802,7 @@ impl Notifier {
                                     "{} ({}) · 1시간 뒤({}) 리셋됩니다. 남는 한도를 지금 소진하세요.",
                                     acc.label, win.label, reset_clock
                                 ),
-                            ));
+                            )));
                         }
                     } else if is_weekly {
                         for (hrs, lo, hi, when_word) in [
@@ -707,7 +815,7 @@ impl Notifier {
                                     acc.id, win.id, reset_bucket, hrs
                                 );
                                 if self.should_fire(&key, now, 24).await {
-                                    fired.push((
+                                    fired.push(self.quota_alert(acc.provider, (
                                         format!(
                                             "🔥 {} · 주간 잔여 {:.0}% · {} 증발",
                                             provider, rem, when_word
@@ -716,7 +824,7 @@ impl Notifier {
                                             "{} ({}, {} 초기화) · 증발 전 남은 주간 한도를 우선 사용하세요.",
                                             acc.label, win.label, reset_clock
                                         ),
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -737,7 +845,7 @@ impl Notifier {
                     let key = format!("global-reset-2h-{}", ur.id);
                     if self.should_fire(&key, now, 24).await {
                         let local_time = format_local_reset_ko_en(target, true);
-                        fired.push((
+                        fired.push(self.quota_alert(ur.provider, (
                             format!(
                                 "⏰ 2시간 뒤 {} 공식 글로벌 리셋!",
                                 ur.provider.display_name()
@@ -746,13 +854,76 @@ impl Notifier {
                                 "{}에 무료 초기화됩니다 — 남은 토큰을 마지막으로 풀소진하세요!",
                                 local_time
                             ),
-                        ));
+                        )));
                     }
                 }
             }
         }
 
         (fired, refresh_ids)
+    }
+
+    /// D-3 ~ D-0 reminders for monthly API credit perks that do not roll over
+    /// (OpenAI/Claude API credits). Google's 12-month stacking grants are skipped.
+    async fn perk_credit_expiry_alerts(
+        &self,
+        acc: &PublicAccount,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String)> {
+        let (Some(date), Some(days)) = (
+            acc.next_renewal_iso.as_deref().map(str::trim).filter(|d| !d.is_empty()),
+            acc.renewal_days_left,
+        ) else {
+            return Vec::new();
+        };
+        if !(0..=3).contains(&days) {
+            return Vec::new();
+        }
+        let shown_date = date.get(..10).unwrap_or(date);
+        let when = if days == 0 { "오늘".to_owned() } else { format!("D-{days}") };
+        // Account labels may default to an email address; never surface it raw.
+        let who = format!(
+            "{} ({})",
+            crate::harness::mobile_alerts::public_text(&acc.label),
+            acc.token_estimate.tier_label
+        );
+
+        let mut out = Vec::new();
+        for item in acc.perks.items.iter().filter(|item| {
+            item.resets_monthly
+                && item.category == "api_credits"
+                && item.availability != "unavailable_in_region"
+        }) {
+            let state = if item.claimed { "claimed" } else { "unclaimed" };
+            let key = format!("perk-credit-{}-{}-{}-{}", acc.id, item.id, state, date);
+            if !self.should_fire(&key, now, 24).await {
+                continue;
+            }
+            let usd = item.estimated_monthly_usd;
+            let (title, body) = if item.claimed {
+                let amount = usd.map(|v| format!(" ${v:.0}")).unwrap_or_default();
+                let detail = match usd {
+                    Some(v) => format!("이번 달 미사용 API 크레딧(${v:.0})은"),
+                    None => "이번 달 미사용 팀 공유(풀) API 크레딧 잔액은".to_owned(),
+                };
+                (
+                    format!("🎁 {} 월간 API 크레딧{} 소멸 {}", acc.provider_name, amount, when),
+                    format!(
+                        "{who} — {detail} 이월되지 않고 결제일({shown_date})에 소멸됩니다. 그 전에 소진하세요."
+                    ),
+                )
+            } else {
+                let amount = usd.map(|v| format!("(${v:.0}/월)")).unwrap_or_default();
+                (
+                    format!("🎁 {} 월간 API 크레딧 미연동 ({})", acc.provider_name, when),
+                    format!(
+                        "{who} — 매달 자동 지급되는 API 크레딧{amount}이 아직 1회 연동 전입니다. 결제일({shown_date}) 전 연동하면 매달 자동 적립됩니다."
+                    ),
+                )
+            };
+            out.push(self.quota_alert(acc.provider, (title, body)));
+        }
+        out
     }
 
     async fn should_fire(&self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
@@ -771,26 +942,6 @@ impl Notifier {
     }
 }
 
-fn is_session_window(win: &QuotaWindow) -> bool {
-    if let Some(s) = win.window_seconds {
-        if s <= 21_600 {
-            return true;
-        }
-    }
-    let l = win.label.to_lowercase();
-    l.contains("5h") || l.contains("session")
-}
-
-fn is_weekly_window(win: &QuotaWindow) -> bool {
-    if let Some(s) = win.window_seconds {
-        if s >= 86_400 {
-            return true;
-        }
-    }
-    let l = win.label.to_lowercase();
-    l.contains("weekly") || l.contains("7d")
-}
-
 fn in_countdown_window(secs_left: i64, milestone_mins: u32) -> bool {
     match milestone_mins {
         60 => (3_480..=3_615).contains(&secs_left),
@@ -807,7 +958,7 @@ fn in_countdown_window(secs_left: i64, milestone_mins: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AccountSource, BillingInfo, ProviderKind};
+    use crate::models::{AccountSource, BillingInfo, ProviderKind, QuotaWindow};
     use chrono::Duration;
 
     fn make_acc(rem: f64, window_secs: u64, label: &str, secs_until_reset: i64) -> AccountRecord {
@@ -840,7 +991,308 @@ mod tests {
             last_error: None,
             enabled: true,
             credentials: None,
+            claimed_perks: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn notifies_claude_subscription_end_and_forfeited_banked_resets_at_d5() {
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let mut dash = subscription_dashboard(ProviderKind::Claude, 5);
+        let now = dash.generated_at;
+
+        dash.accounts[0].renewal_days_left = Some(6);
+        let early = notifier.evaluate_at(&dash, &settings, now - Duration::days(1)).await;
+        assert!(early.is_empty(), "{early:?}");
+        dash.accounts[0].renewal_days_left = Some(5);
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].0.contains("구독 종료 D-5"));
+        assert!(alerts[0].1.contains("리셋권 1장이 종료 즉시 소멸"));
+        assert!(notifier.evaluate_at(&dash, &settings, now).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notifies_codex_subscription_end_noting_surviving_banked_resets() {
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let mut dash = subscription_dashboard(ProviderKind::Codex, 3);
+        let now = dash.generated_at;
+
+        dash.accounts[0].renewal_days_left = Some(4);
+        let early = notifier.evaluate_at(&dash, &settings, now - Duration::days(1)).await;
+        assert!(early.is_empty(), "{early:?}");
+        dash.accounts[0].renewal_days_left = Some(3);
+        dash.accounts[0].billing.auto_renew = true;
+        let renewal = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(renewal.len(), 1, "{renewal:?}");
+        assert!(renewal[0].0.contains("재결제 D-3"));
+
+        dash.accounts[0].billing.auto_renew = false;
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].0.contains("구독 종료 D-3"));
+        assert!(alerts[0].1.contains("리셋권 1장은 자체 만료 전 재구독 시 유지"));
+        assert!(notifier.evaluate_at(&dash, &settings, now).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notifies_24h_forced_cutoff_for_claude_banked_reset() {
+        let notifier = Notifier::new();
+        let settings = NotificationSettings {
+            renewal_d3: false,
+            perk_credit_expiry: false,
+            ..Default::default()
+        };
+        let mut dash = subscription_dashboard(ProviderKind::Claude, 1);
+        let now = dash.generated_at;
+        let acc = &mut dash.accounts[0];
+        let mut ordinary = acc.banked_resets[0].clone();
+        ordinary.id = "ordinary".into();
+        ordinary.expires_at = Some(now + Duration::hours(1));
+        ordinary.effective_expires_at = None;
+        ordinary.cutoff_by_subscription = None;
+        acc.banked_resets.push(ordinary);
+        acc.earliest_banked_expiry_hours = Some(1.0);
+
+        let early = notifier.evaluate_at(&dash, &settings, now - Duration::seconds(1)).await;
+        assert_eq!(early.len(), 1, "{early:?}");
+        assert!(early[0].0.contains("리셋권 24시간 내 만료"));
+        assert!(early[0].1.contains("약 1시간"));
+
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].0.contains("구독 종료로 리셋권 24시간 내 소멸"));
+        assert!(alerts[0].1.contains("약 24시간") && alerts[0].1.contains("강제 소멸"));
+        assert!(notifier.evaluate_at(&dash, &settings, now).await.is_empty());
+    }
+
+    fn subscription_dashboard(provider: ProviderKind, days_left: i64) -> DashboardResponse {
+        use crate::models::{BankedResetCredit, NewsSnapshot, PersistedStore};
+
+        let now = DateTime::UNIX_EPOCH;
+        let end = now + Duration::days(days_left);
+        let expiry = now + Duration::days(30);
+        let cutoff = provider == ProviderKind::Claude;
+        let effective = if cutoff { end } else { expiry };
+        let mut record = make_acc(50.0, 604_800, "Weekly (7d)", 604_800);
+        record.provider = provider;
+        record.billing.auto_renew = false;
+        let store = PersistedStore {
+            accounts: vec![record],
+            ..Default::default()
+        };
+        let mut dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        dash.generated_at = now;
+        let acc = &mut dash.accounts[0];
+        acc.renewal_days_left = Some(days_left);
+        acc.next_renewal_iso = Some(end.date_naive().to_string());
+        acc.earliest_banked_expiry_hours = Some((effective - now).num_hours() as f64);
+        acc.banked_resets.push(BankedResetCredit {
+            id: "reset".into(),
+            label: "Test reset".into(),
+            source: "manual".into(),
+            expires_at: Some(expiry),
+            effective_expires_at: Some(effective),
+            cutoff_by_subscription: Some(cutoff),
+            grant_id: None,
+            survival_policy: None,
+            usable_now: None,
+            use_requires_limit: None,
+        });
+        dash
+    }
+
+    /// Synthetic auto-renewing account whose perks are resolved in-memory (US market).
+    fn perk_dashboard(
+        provider: ProviderKind,
+        plan: &str,
+        renewal: DateTime<Utc>,
+        now: DateTime<Utc>,
+        claimed: &[&str],
+    ) -> DashboardResponse {
+        use crate::models::{NewsSnapshot, PersistedStore};
+
+        let mut record = make_acc(50.0, 604_800, "Weekly (7d)", 604_800);
+        record.id = "perk-acc".into();
+        record.label = "perk-fixture@example.invalid".into();
+        record.provider = provider;
+        record.plan = Some(plan.into());
+        record.billing.auto_renew = true;
+        record.billing.country = Some("US".into());
+        record.claimed_perks = claimed.iter().map(|s| (*s).to_owned()).collect();
+        let perks = crate::perks::resolve_account_perks(&record, Some("US"), None, None, true);
+        let store = PersistedStore {
+            accounts: vec![record],
+            ..Default::default()
+        };
+        let mut dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+        dash.generated_at = now;
+        set_renewal(&mut dash, renewal, now);
+        dash.accounts[0].perks = perks;
+        dash
+    }
+
+    fn set_renewal(dash: &mut DashboardResponse, renewal: DateTime<Utc>, now: DateTime<Utc>) {
+        let acc = &mut dash.accounts[0];
+        acc.next_renewal_iso = Some(renewal.date_naive().to_string());
+        acc.renewal_days_left = Some((renewal.date_naive() - now.date_naive()).num_days());
+    }
+
+    fn perk_alerts(alerts: &[(String, String)]) -> Vec<&(String, String)> {
+        alerts.iter().filter(|(t, _)| t.starts_with("🎁 ") && t.contains("API 크레딧")).collect()
+    }
+
+    #[tokio::test]
+    async fn perk_credit_expiry_fires_at_d3_through_d0_and_dedups_per_cycle() {
+        let notifier = Notifier::new();
+        let settings = NotificationSettings::default();
+        let renewal = DateTime::UNIX_EPOCH + Duration::days(40);
+        let d = |n: i64| renewal - Duration::days(n);
+
+        // D-4: excluded entirely (neither renewal nor perk alert).
+        let dash = perk_dashboard(
+            ProviderKind::Codex,
+            "Pro 200",
+            renewal,
+            d(4),
+            &["openai_api_credits"],
+        );
+        let early = notifier.evaluate_at(&dash, &settings, d(4)).await;
+        assert!(perk_alerts(&early).is_empty(), "{early:?}");
+
+        // D-3: one perk alert, separate from the 재결제 D-3 renewal alert.
+        let mut dash = perk_dashboard(
+            ProviderKind::Codex,
+            "Pro 200",
+            renewal,
+            d(3),
+            &["openai_api_credits"],
+        );
+        let alerts = notifier.evaluate_at(&dash, &settings, d(3)).await;
+        assert_eq!(alerts.len(), 2, "{alerts:?}");
+        assert!(alerts.iter().any(|(t, _)| t.contains("재결제 D-3")));
+        let perk = perk_alerts(&alerts);
+        assert_eq!(perk.len(), 1, "{alerts:?}");
+        let (title, body) = perk[0];
+        assert!(title.contains("월간 API 크레딧 $200 소멸 D-3"), "{title}");
+        assert!(body.contains("미사용 API 크레딧($200)은 이월되지 않고"), "{body}");
+        assert!(body.contains(&renewal.date_naive().to_string()), "{body}");
+        for text in [title, body] {
+            assert!(!text.contains("perk-fixture@example.invalid"), "{text}");
+        }
+
+        // Same instant and +12h: deduped by the 24h cooldown.
+        assert!(perk_alerts(&notifier.evaluate_at(&dash, &settings, d(3)).await).is_empty());
+        let later = d(3) + Duration::hours(12);
+        assert!(perk_alerts(&notifier.evaluate_at(&dash, &settings, later).await).is_empty());
+
+        // D-0 (24h+ later, same cycle) reminds once more as "오늘".
+        set_renewal(&mut dash, renewal, d(0));
+        let today = notifier.evaluate_at(&dash, &settings, d(0)).await;
+        let perk = perk_alerts(&today);
+        assert_eq!(perk.len(), 1, "{today:?}");
+        assert!(perk[0].0.ends_with("소멸 오늘"), "{:?}", perk[0]);
+
+        // Past renewal date: never fires.
+        dash.accounts[0].renewal_days_left = Some(-1);
+        let past = notifier.evaluate_at(&dash, &settings, d(-1) + Duration::days(2)).await;
+        assert!(perk_alerts(&past).is_empty(), "{past:?}");
+
+        // Next billing cycle (renewal advanced a month) at D-3 fires again.
+        let next = renewal + Duration::days(30);
+        set_renewal(&mut dash, next, next - Duration::days(3));
+        let again = notifier.evaluate_at(&dash, &settings, next - Duration::days(3)).await;
+        assert_eq!(perk_alerts(&again).len(), 1, "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn perk_credit_expiry_nudges_unclaimed_and_handles_pooled_credits() {
+        let settings = NotificationSettings {
+            renewal_d3: false,
+            ..Default::default()
+        };
+        let renewal = DateTime::UNIX_EPOCH + Duration::days(40);
+        let now = renewal - Duration::days(3);
+
+        let notifier = Notifier::new();
+        let dash = perk_dashboard(ProviderKind::Claude, "Max 5x", renewal, now, &[]);
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        let (title, body) = &alerts[0];
+        assert!(title.contains("Claude 월간 API 크레딧 미연동 (D-3)"), "{title}");
+        assert!(body.contains("API 크레딧($100/월)이 아직 1회 연동 전입니다"), "{body}");
+        assert!(body.contains("전 연동하면 매달 자동 적립됩니다"), "{body}");
+
+        let notifier = Notifier::new();
+        let dash =
+            perk_dashboard(ProviderKind::Claude, "Team", renewal, now, &["claude_api_credits"]);
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].0.contains("월간 API 크레딧 소멸 D-3"), "{:?}", alerts[0]);
+        assert!(alerts[0].1.contains("팀 공유(풀) API 크레딧"), "{:?}", alerts[0]);
+        assert!(!alerts[0].0.contains('$') && !alerts[0].1.contains("크레딧($"), "{:?}", alerts[0]);
+    }
+
+    #[tokio::test]
+    async fn perk_credit_expiry_respects_setting_rollover_and_region() {
+        let renewal = DateTime::UNIX_EPOCH + Duration::days(40);
+        let now = renewal - Duration::days(3);
+
+        // Setting disabled: renewal D-3 still fires, perk reminder does not.
+        let notifier = Notifier::new();
+        let settings = NotificationSettings {
+            perk_credit_expiry: false,
+            ..Default::default()
+        };
+        let dash = perk_dashboard(
+            ProviderKind::Codex,
+            "Pro 200",
+            renewal,
+            now,
+            &["openai_api_credits"],
+        );
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].0.contains("재결제 D-3"));
+
+        // Google Ultra API credits stack for 12 months (resets_monthly == false): no alert.
+        let settings = NotificationSettings::default();
+        let notifier = Notifier::new();
+        let dash = perk_dashboard(
+            ProviderKind::Antigravity,
+            "Ultra 20x",
+            renewal,
+            now,
+            &["google_api_credits"],
+        );
+        let google = dash.accounts[0]
+            .perks
+            .items
+            .iter()
+            .find(|p| p.id == "google_api_credits")
+            .expect("Ultra exposes google_api_credits");
+        assert!(!google.resets_monthly);
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert!(perk_alerts(&alerts).is_empty(), "{alerts:?}");
+
+        // Region-unavailable monthly credits: no alert.
+        let notifier = Notifier::new();
+        let mut dash = perk_dashboard(
+            ProviderKind::Codex,
+            "Pro 200",
+            renewal,
+            now,
+            &["openai_api_credits"],
+        );
+        for item in &mut dash.accounts[0].perks.items {
+            if item.id == "openai_api_credits" {
+                item.availability = "unavailable_in_region".into();
+            }
+        }
+        let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+        assert!(perk_alerts(&alerts).is_empty(), "{alerts:?}");
     }
 
     #[tokio::test]
@@ -886,6 +1338,12 @@ mod tests {
         assert_eq!(f0.len(), 1);
         assert!(f0[0].0.contains("리셋 완료"));
         assert_eq!(r0, vec!["acc-1".to_string()]);
+        let alerts = notifier.mobile.recent_alerts(32);
+        assert_eq!(alerts.len(), 4);
+        assert!(alerts.iter().all(|alert| alert.category == MobileAlertCategory::QuotaReset
+            && alert.target == MobileAlertTarget::Quotas && !alert.body.contains("@example.com")));
+        assert_eq!(alerts[3].title, f0[0].0);
+
     }
 
     #[tokio::test]
@@ -1028,6 +1486,21 @@ mod tests {
             a2
         );
 
+        let mobile = notifier.mobile.recent_alerts(32);
+        assert_eq!(mobile.len(), 2);
+        assert!(
+            mobile
+                .iter()
+                .all(|a| a.category == MobileAlertCategory::QuotaReset)
+        );
+        assert!(mobile.iter().any(|a| a.title.contains("1순위")));
+        assert!(mobile.iter().any(|a| a.title.contains("공식 글로벌 리셋")));
+        assert!(
+            !serde_json::to_string(&mobile)
+                .unwrap()
+                .contains("Global reset tomorrow")
+        );
+
         // Claude recovers -> recovery alert fires
         let mut dash3 = advisor::build_dashboard(&store, news.clone(), "ko");
         dash3.service_status = vec![ServiceStatusItem {
@@ -1047,6 +1520,7 @@ mod tests {
             a3
         );
 
+        assert_eq!(notifier.mobile.recent_alerts(32), mobile);
         // 2 hours before global reset -> final 2h reminder fires via lightweight timer!
         let (f2h, _) = notifier
             .evaluate_reset_timers_at(
@@ -1106,6 +1580,102 @@ mod tests {
             "Expected Claude USD extra usage warning for -$0.75 burn, got: {:?}",
             a2
         );
+    }
+
+    #[tokio::test]
+    async fn successful_sync_prunes_disappearing_session_baselines() {
+        use crate::models::{NewsSnapshot, PersistedStore};
+
+        let now = Utc::now();
+        let settings = NotificationSettings::default();
+        for next_plan in ["Ultra", "Max 5x"] {
+            let notifier = Notifier::new();
+            let mut acc = make_acc(10.0, 18_000, "Session (5h)", 3600);
+            acc.windows[0].id = "five_hour".into();
+            let mut store = PersistedStore { accounts: vec![acc], ..Default::default() };
+            let dashboard = |s: &PersistedStore| crate::advisor::build_dashboard(s, NewsSnapshot::default(), "ko");
+            notifier.evaluate_at(&dashboard(&store), &settings, now).await;
+            let key = ("acc-1".into(), "five_hour".into());
+            assert_eq!(notifier.prev_session.lock().await.get(&key), Some(&10.0));
+
+            let mut session = store.accounts[0].windows.pop().unwrap();
+            store.accounts[0].windows = make_acc(96.0, 604_800, "Weekly (7d)", 604_800).windows;
+            store.accounts[0].plan = Some(next_plan.into());
+            store.accounts[0].last_error = Some("fixture sync failed".into());
+            notifier.evaluate_at(&dashboard(&store), &settings, now).await;
+            assert_eq!(notifier.prev_session.lock().await.get(&key), Some(&10.0));
+
+            store.accounts[0].last_error = None;
+            let dash = dashboard(&store);
+            let mode = if next_plan == "Ultra" { Session5hMode::WeeklyOnly } else { Session5hMode::Capped };
+            assert_eq!(dash.accounts[0].session_5h_mode, Some(mode));
+            let alerts = notifier.evaluate_at(&dash, &settings, now).await;
+            assert!(!alerts.iter().any(|(title, _)| title.contains("복구")));
+            assert!(!notifier.prev_session.lock().await.contains_key(&key));
+
+            session.remaining_percent = Some(100.0);
+            session.used_percent = Some(0.0);
+            store.accounts[0].windows.push(session);
+            let alerts = notifier.evaluate_at(&dashboard(&store), &settings, now).await;
+            assert!(!alerts.iter().any(|(title, _)| title.contains("복구")));
+            assert_eq!(notifier.prev_session.lock().await.get(&key), Some(&100.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn ultra_extra_usage_requires_aggregate_weekly_exhaustion() {
+        use crate::models::{NewsSnapshot, PersistedStore};
+
+        let now = Utc::now();
+        let settings = NotificationSettings::default();
+        for (weekly, should_alert) in [(0.0, true), (96.0, false)] {
+            let notifier = Notifier::new();
+            let mut acc = make_acc(weekly, 604_800, "Weekly (7d)", 604_800);
+            acc.plan = Some("Ultra".into());
+            acc.windows[0].id = "seven_day".into();
+            acc.windows.insert(0, QuotaWindow {
+                id: "seven_day_sonnet".into(),
+                label: "Sonnet Weekly".into(),
+                remaining_percent: Some(0.0),
+                used_percent: Some(100.0),
+                ..acc.windows[0].clone()
+            });
+            acc.extra_credits_balance = Some(50.0);
+            let store = PersistedStore { accounts: vec![acc], ..Default::default() };
+            let mut dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "ko");
+            assert_eq!(dash.accounts[0].session_5h_mode, Some(Session5hMode::WeeklyOnly));
+            notifier.evaluate_at(&dash, &settings, now).await;
+            dash.accounts[0].extra_credits_balance = Some(49.25);
+            let alerts = notifier.evaluate_at(&dash, &settings, now + Duration::minutes(5)).await;
+            let extra: Vec<_> = alerts.iter().filter(|(title, _)| title.contains("Extra Usage")).collect();
+            if should_alert {
+                assert_eq!(extra.len(), 1);
+                assert!(extra[0].1.contains("-$0.75"));
+            } else {
+                assert!(extra.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_alerts_exclude_forecasts_and_announcements_without_a_reset_time() {
+        use crate::models::{NewsSnapshot, PersistedStore};
+
+        let notifier = Notifier::new();
+        let now = Utc::now();
+        let news: NewsSnapshot = serde_json::from_value(serde_json::json!({
+            "feed_items": [],
+            "codex_forecast": {"prob_24h": 80},
+            "upcoming_resets": [{
+                "id": "undated", "provider": "codex", "author": "fixture",
+                "summary": "news-only-copy", "end_at": now + Duration::days(1),
+                "confidence": 90, "signal_type": "fixture"
+            }]
+        })).unwrap();
+        let dashboard = crate::advisor::build_dashboard(&PersistedStore::default(), news, "ko");
+        let desktop = notifier.evaluate_at(&dashboard, &NotificationSettings::default(), now).await;
+        assert_eq!(desktop.len(), 2);
+        assert!(notifier.mobile.recent_alerts(32).is_empty());
     }
 
     #[tokio::test]
@@ -1169,6 +1739,7 @@ mod tests {
         assert_eq!(a1.len(), 1, "Only fresh immediate reset should fire: {:?}", a1);
         assert!(a1[0].0.contains("Antigravity") && a1[0].0.contains("공식 글로벌 리셋 발동"));
 
+        assert!(notifier.mobile.recent_alerts(32).is_empty());
         // Second poll: geminireset.app catches up with the SAME tweet ID -> MUST NOT double-fire!
         let mut news2 = news1.clone();
         news2.feed_items[0].id = "geminireset-2129336314948681895".into();
@@ -1202,6 +1773,12 @@ mod tests {
             .await;
         assert_eq!(a3.len(), 1, "Delayed tracker catch-up must fire once: {:?}", a3);
         assert!(a3[0].0.contains("Codex") && a3[0].0.contains("공식 글로벌 리셋 발동"));
+        assert!(notifier.mobile.recent_alerts(32).is_empty());
+        notifier.send_test().await.unwrap();
+        let alerts = notifier.mobile.recent_alerts(32);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].category, MobileAlertCategory::QuotaReset);
+        assert_eq!(alerts[0].target, MobileAlertTarget::Quotas);
     }
 
     #[tokio::test]
@@ -1234,6 +1811,9 @@ mod tests {
             grant_id: None,
             usable_now: Some(true),
             use_requires_limit: Some(false),
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
         });
 
         // Account 3: Claude Weekly at 20%, scheduled reset in 10m -> normal scheduled reset!

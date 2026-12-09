@@ -25,7 +25,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import type { Lang } from '../i18n';
+import { TEXT, type Lang } from '../i18n';
+import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import type {
   AutoStart5hSettings,
   MenuBarMode,
@@ -64,6 +65,9 @@ interface Props {
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
   onToggleAutoFailoverCodex: (enabled: boolean) => Promise<void>;
+  defaultCountry?: string | null;
+  resolvedDefaultCountry?: string;
+  onChangeDefaultCountry?: (country: string | null) => Promise<void>;
   onClose: () => void;
   onDiscover: () => Promise<void>;
   onOpenAddAccount: () => void;
@@ -94,6 +98,9 @@ export default function SetupGuideModal({
   onUpdateNotifications,
   onUpdateAutoStart5h,
   onToggleAutoFailoverCodex,
+  defaultCountry,
+  resolvedDefaultCountry,
+  onChangeDefaultCountry,
   onClose,
   onDiscover,
   onOpenAddAccount,
@@ -112,6 +119,7 @@ export default function SetupGuideModal({
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const preUpdateCommitRef = useRef<string | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
+  const [savingRegion, setSavingRegion] = useState(false);
   const [savingAuto5h, setSavingAuto5h] = useState(false);
   const [savingFailover, setSavingFailover] = useState(false);
   const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
@@ -494,11 +502,24 @@ export default function SetupGuideModal({
     }
   };
 
+  const handleChangeRegion = async (val: string) => {
+    if (!onChangeDefaultCountry) return;
+    setSavingRegion(true);
+    try {
+      await onChangeDefaultCountry(val || null);
+    } catch {
+      onToast(ko ? '기본 국가를 저장하지 못했습니다.' : 'Failed to save the default country.');
+    } finally {
+      setSavingRegion(false);
+    }
+  };
+
   const DEFAULT_COUNTDOWN_MINUTES = [60, 30, 15, 5, 1, 0];
 
   const getEffectiveNotif = (): NotificationSettings => ({
     enabled: notifications?.enabled ?? status?.notifications_enabled ?? true,
     banked_expiry_24h: notifications?.banked_expiry_24h ?? true,
+    perk_credit_expiry: notifications?.perk_credit_expiry ?? true,
     renewal_d3: notifications?.renewal_d3 ?? true,
     codex_reset_signal: notifications?.codex_reset_signal ?? true,
     priority_change: notifications?.priority_change ?? true,
@@ -1183,6 +1204,11 @@ export default function SetupGuideModal({
                           ? '맥이 켜져 있는 동안 5h 창이 100%로 멈춰 있으면 최소 프롬프트(1~10 tok · 세션 기록 미저장)를 자동 전송해 리셋 시계를 바로 시작합니다. (주간 한도 0%일 때는 건너뜀 · 수동 ▶ 5h 시동 상시 가능)'
                           : 'Whenever your Mac is awake and a 5h rolling window sits idle at 100%, sends a tiny 1-token ephemeral ping to start the reset clock immediately (skips when weekly quota is 0%).'}
                       </p>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+                        {ko
+                          ? '5시간 세션 한도가 있는 계정에만 적용됩니다 (Claude Ultra $200 등 주간 전용 플랜은 자동 제외)'
+                          : 'Applies only to accounts with a 5-hour limit (weekly-only plans like Claude Ultra $200 are excluded)'}
+                      </p>
                     </div>
                   </div>
                   <ToggleSwitch
@@ -1495,6 +1521,34 @@ export default function SetupGuideModal({
                     onChange={() => onTogglePrivacy(!privacy)}
                   />
                 </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-(--border) pt-3">
+                  <div className="min-w-0 flex-1 basis-48">
+                    <label htmlFor="settings-default-country" className="text-xs font-medium">
+                      {ko ? '구독 혜택 기본 국가' : 'Default Country / Region'}
+                    </label>
+                    <p id="settings-default-country-hint" className="mt-0.5 text-[11px] leading-snug text-(--ink-secondary)">
+                      {ko
+                        ? '계정별 국가는 계정 편집 또는 혜택에서 변경할 수 있습니다.'
+                        : 'Override this for individual accounts in Edit Account or Perks.'}
+                    </p>
+                  </div>
+                  <select
+                    id="settings-default-country"
+                    aria-describedby="settings-default-country-hint"
+                    className="max-w-full rounded-lg border border-(--border) bg-(--surface) px-2 py-1 text-xs text-(--ink) disabled:opacity-50"
+                    value={defaultCountry ?? ''}
+                    disabled={savingRegion || !onChangeDefaultCountry}
+                    onChange={(e) => handleChangeRegion(e.currentTarget.value)}
+                  >
+                    <option value="">
+                      {TEXT[lang].regionAuto}{resolvedDefaultCountry && ` · ${countryLabel(resolvedDefaultCountry, lang)}`}
+                    </option>
+                    {COUNTRY_OPTIONS.map(({ code }) => (
+                      <option key={code} value={code}>{countryLabel(code, lang)}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </>
           )}
@@ -1639,6 +1693,19 @@ export default function SetupGuideModal({
                     checked={notifState.banked_expiry_24h}
                     disabled={savingNotif || !notifState.enabled}
                     onChange={() => handleNotifFieldToggle('banked_expiry_24h')}
+                  />
+                </div>
+
+                <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                  <ToggleRow
+                    title={ko ? '월간 API 크레딧 소멸 D-3' : 'Monthly API credit expiry (D-3)'}
+                    description={
+                      ko
+                        ? 'OpenAI Pro와 Claude Max/Ultra의 월간 API 크레딧은 이월되지 않습니다. 소멸 3일 전에 알려드립니다.'
+                        : 'Get a reminder 3 days before unused monthly API credits expire on OpenAI Pro and Claude Max/Ultra. Credits do not roll over.'}
+                    checked={notifState.perk_credit_expiry ?? true}
+                    disabled={savingNotif || !notifState.enabled}
+                    onChange={() => handleNotifFieldToggle('perk_credit_expiry')}
                   />
                 </div>
 

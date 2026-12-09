@@ -1,28 +1,35 @@
 package com.nocap.mobile.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import com.nocap.mobile.NocapApplication
+import com.nocap.mobile.NocapConnectionService
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -42,6 +49,9 @@ data class SessionUi(
     /** Its transcript once loaded. Null with no [previewError] means it is still loading. */
     val previewTranscript: RemoteSessionTranscript? = null,
     val previewError: String? = null,
+    /** Synced Mac native transcript when viewing an idle HarnessThread whose Mac session is newer or active. */
+    val syncedMacThreadId: String? = null,
+    val syncedMacTranscript: RemoteSessionTranscript? = null,
     /** Live threads that finished a turn while the user was elsewhere. Opening one clears it. */
     val unreadDoneIds: Set<String> = emptySet(),
     /** The inbox is on screen. True at launch; opening a chat or a transcript clears it, Back restores it. */
@@ -61,6 +71,17 @@ private class PairReply(
     @SerialName("device_id") val deviceId: String? = null,
     @SerialName("bearer_token") val bearerToken: String? = null,
 )
+
+internal enum class NetworkRecovery { Ignore, Restart, Wake }
+
+internal fun networkRecovery(status: String, manualDisconnect: Boolean): NetworkRecovery {
+    if (manualDisconnect) return NetworkRecovery.Ignore
+    return when (status) {
+        "auth_revoked", "update_required" -> NetworkRecovery.Ignore
+        "error", "disconnected", "repair_required" -> NetworkRecovery.Restart
+        else -> NetworkRecovery.Wake
+    }
+}
 
 internal data class TrackedCommand(
     val id: String, val message: WsClientMsg, val ack: CommandAckState? = null, val uncertain: Boolean = false,
@@ -165,6 +186,9 @@ internal object UnreadRules {
 }
 
 class NocapViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
+    private val nocapApp get() = getApplication<Application>() as NocapApplication
+    private val runtime get() = nocapApp.coreRuntime
+    private val alertPrefs by lazy { application.getSharedPreferences("nocap_mobile_alerts", Context.MODE_PRIVATE) }
     private val createNavigation = CreateNavigation()
     private var readPositions: SharedPreferences? = null
     private var foreground = false
@@ -172,20 +196,39 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         private set
     internal var linkVersion by mutableStateOf(0)
         private set
+    internal var requestedHomeTab by mutableStateOf(0)
+        private set
+    internal var requestedHomeTabVersion by mutableStateOf(0)
+        private set
+    var onRequestNotificationPermission: (() -> Unit)? = null
+
     private val vault = KeystoreVault(application)
     // The pairing in use, kept so a reconnect or a transcript fetch does not depend on the Keystore answering again.
-    private var device: PairingRecord? = null
-    private val mutableState = MutableStateFlow(MobileUiState())
-    val state = mutableState.asStateFlow()
+    private val device: PairingRecord? get() = runtime.device
+    val state = runtime.state
     // The inbox comes first. Only a chat left open before process death is reopened in its place.
     private val sessionState = MutableStateFlow(SessionUi(homeVisible = saved.get<Boolean>(KEY_HOME) != false))
     val session = sessionState.asStateFlow()
 
-    // JNI dispatch only signals. A single collector drains the latest full
-    // snapshot, so heavy parsing cannot reorder or back up streaming deltas.
-    private val wakes = Channel<Long>(Channel.CONFLATED)
-    private fun createHandle() = NativeCore.nativeCreate { id, _ -> wakes.trySend(id) }
-    private var handle = createHandle()
+    private val quotasState = MutableStateFlow(
+        QuotasUiState(
+            privacy = alertPrefs.getBoolean("quotasPrivacy", false),
+            fallbackCookOrder = runtime.state.value.cookOrder,
+            notifySessionDone = nocapApp.alertNotifier.settings.notifySessionDone,
+            notifyQuotaReset = nocapApp.alertNotifier.settings.notifyQuotaReset,
+            backgroundKeepAlive = nocapApp.alertNotifier.settings.backgroundKeepAlive,
+            notificationPermissionGranted = hasNotificationPermission(application),
+        )
+    )
+    val quotasUi = quotasState.asStateFlow()
+    private var quotasFetchJob: Job? = null
+    private var quotasAutoRefreshJob: Job? = null
+    private var lastQuotasFetchedAtMs: Long = 0L
+    private var confirmedQuotasRange = quotasState.value.range
+    private var quotaGeneration: Long = 0L
+    private var notificationsRevision = 0L
+
+    private val handle: Long get() = runtime.handle
     // Native state exposes only its last ack. Keep one mutation in flight and
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
@@ -200,9 +243,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // failure in its state, so the dismissal is remembered until something new happens.
     internal var dismissedProblem by mutableStateOf<String?>(null)
         private set
-    private var nativeSignals = true
     private var networkSignal: Job? = null
+    private val manualDisconnect get() = runtime.manualDisconnect
+    private var vaultLoadFailed = false
     private var previewJob: Job? = null
+    private var macThreadSyncJob: Job? = null
     /** The inbox is on screen, so a reconnect must not pull the user into a chat. */
     private val home get() = sessionState.value.homeVisible
     /** Row key of the Mac session the last resume was sent for; its row shows the progress or the refusal. */
@@ -219,23 +264,27 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (commands[owner]?.id == id && activeOwner != owner) commands.remove(owner)
     }
 
+    private val stopBgCallback: () -> Unit = {
+        quotasState.update { it.copy(backgroundKeepAlive = false) }
+    }
+
     init {
+        runtime.ensureHandle()
+        nocapApp.onStopBackgroundRequested = stopBgCallback
         viewModelScope.launch {
-            for (id in wakes) {
-                if (id != handle || id == 0L) continue
-                val next = try {
-                    withContext(Dispatchers.Default) {
-                        WireJson.decodeFromString<MobileUiState>(NativeCore.nativeDrainState(id))
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    if (id == handle) report(text(R.string.vm_state_unreadable))
-                    continue
+            runtime.unreadable.collect { id ->
+                if (id == handle) report(text(R.string.vm_state_unreadable))
+            }
+        }
+        viewModelScope.launch {
+            var previous = MobileUiState()
+            runtime.state.collect { next ->
+                val prior = previous
+                previous = next
+                quotasState.update {
+                    if (it.fallbackCookOrder == next.cookOrder) it else it.copy(fallbackCookOrder = next.cookOrder)
                 }
-                if (id != handle) continue
-                val previous = mutableState.value
-                mutableState.value = next
+                syncActiveForegroundThread(next)
                 // Survives process death, so the app reopens on the chat the user left.
                 val side = sideChat
                 if (side != null && side.returning && next.selectedThreadId == side.parent.threadId &&
@@ -243,19 +292,21 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 (sideChat?.parent?.threadId ?: next.selectedThreadId)?.let { if (saved.get<String>(KEY_SELECTED) != it) saved[KEY_SELECTED] = it }
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
-                if (next.lastError != previous.lastError || ack != previous.lastCommandAck) dismissedProblem = null
-                if (connected) trackUnread(previous, next)
+                if (next.lastError != prior.lastError || ack != prior.lastCommandAck) dismissedProblem = null
+                if (connected) trackUnread(prior, next)
                 if (next.connection.status == "auth_revoked") {
+                    resetQuotasState()
                     cancelNavigation()
                     closeSessionPreview()
+                    watchExternalMacSession(null, null)
                     markHome(true)
                 }
-                if (ack != null && ack != previous.lastCommandAck) {
+                if (ack != null && ack != prior.lastCommandAck) {
                     val message = acknowledge(ack)
-                    if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && previous.epoch == next.epoch) {
+                    if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && prior.epoch == next.epoch) {
                         if (ack.ok && ack.threadId != null) {
                             selectThread(ack.threadId)
-                            continue
+                            return@collect
                         }
                         // The chat went live between the tap and the Mac's answer: open it instead of refusing.
                         val open = message.resumeId?.takeIf { ack.error == "thread_already_open" }
@@ -264,33 +315,39 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                             resumeTarget = null
                             dismissError(ack.error)
                             selectThread(open.threadId)
-                            continue
+                            return@collect
                         }
                     }
-                    if (message is WsClientMsg.CreateThread && connected && previous.epoch == next.epoch) {
+                    if (message is WsClientMsg.CreateThread && connected && prior.epoch == next.epoch) {
                         val created = sideChat?.created(ack, next.activeSnapshot)
                         if (created != null && ack.threadId != null) {
                             sideChat = created
                             displayThread(ack.threadId)
-                            continue
+                            return@collect
                         }
                     }
                 }
-                if (!connected || previous.epoch != next.epoch) markUnconfirmed()
+                if (!connected || prior.epoch != next.epoch) markUnconfirmed()
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
-                val hello = connected && (previous.connection.status != "connected" || previous.epoch != next.epoch)
-                if (followThreadLink(next)) continue
+                val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
+                val latestQuotaAlert = next.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
+                val priorQuotaAlert = prior.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
+                val quotaAlertArrived = latestQuotaAlert != null && latestQuotaAlert != priorQuotaAlert
+                if (connected && (hello || next.cookOrder != prior.cookOrder || quotaAlertArrived)) {
+                    scheduleQuotasAutoRefresh(followUpAfterResetSync = quotaAlertArrived)
+                }
+                if (followThreadLink(next)) return@collect
                 val sideId = sideChat?.takeUnless { it.returning }?.threadId
                 if (connected && sideId != null) {
                     val exists = next.threads.any { it.threadId == sideId }
-                    if (!exists && (hello || previous.threads.any { it.threadId == sideId })) {
+                    if (!exists && (hello || prior.threads.any { it.threadId == sideId })) {
                         dismissSideChat()
-                        continue
+                        return@collect
                     }
                     if (hello && exists && next.selectedThreadId != sideId) {
                         displayThread(sideId)
-                        continue
+                        return@collect
                     }
                 }
                 if (hello && !home && session.value.previewSource == null &&
@@ -298,21 +355,53 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     val wanted = sideChat?.takeUnless { it.returning }?.threadId ?: saved.get<String>(KEY_SELECTED)
                     val left = next.threads.find { it.threadId == wanted }
                     // The chat the user left is gone: the inbox is where they choose the next one.
-                    if (left != null) NativeCore.nativeSelectThread(id, left.threadId) else markHome(true)
+                    if (left != null && handle != 0L) NativeCore.nativeSelectThread(handle, left.threadId) else markHome(true)
                 }
             }
         }
+        restorePairing()
+    }
+
+    private fun restorePairing() {
+        val active = runtime.device
+        if (active != null && runtime.handle != 0L) {
+            readPositions = getApplication<Application>().getSharedPreferences(
+                UnreadRules.preferencesName(active.endpoint, active.deviceId), Context.MODE_PRIVATE,
+            )
+            sessionState.update {
+                it.copy(
+                    ready = true,
+                    busy = false,
+                    paired = true,
+                    allowWrite = active.allowWrite,
+                    allowApprovals = active.allowApprovals,
+                )
+            }
+            syncBackgroundService()
+            return
+        }
+        sessionState.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
-                val device = loadPairing()
-                if (device != null) connect(device)
-                if (handle == 0L) report(text(R.string.vm_core_failed))
+                val device = try {
+                    loadPairing()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    vaultLoadFailed = true
+                    report(text(R.string.vm_vault_failed))
+                    return@launch
+                }
+                if (vaultLoadFailed && session.value.error == text(R.string.vm_vault_failed)) clearError()
+                vaultLoadFailed = false
+                if (runtime.ensureHandle() == 0L) report(text(R.string.vm_core_failed))
+                else if (device != null) connect(device)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                report(text(R.string.vm_vault_failed))
+                report(text(R.string.vm_core_failed))
             } finally {
-                sessionState.update { it.copy(ready = true) }
+                sessionState.update { it.copy(ready = true, busy = false) }
             }
         }
     }
@@ -341,13 +430,30 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         followThreadLink(state.value)
     }
 
+    fun openHomeTab(tab: Int) {
+        requestedHomeTab = tab
+        requestedHomeTabVersion++
+        if (session.value.paired) closeInvite()
+        showHome()
+        if (tab == 2) loadQuotas(force = true)
+    }
+
     private fun followThreadLink(next: MobileUiState): Boolean {
         val id = saved.get<String>(KEY_LINK) ?: return false
         if (next.connection.status != "connected") return false
         if (next.threads.none { it.threadId == id }) return false
         if (home || session.value.previewSource != null || next.selectedThreadId != id) displayThread(id)
         val link = ThreadLink(id, saved[KEY_LINK_APPROVAL])
-        val snapshot = link.readySnapshot(next) ?: return true
+        val snapshot = link.readySnapshot(next) ?: run {
+            val head = next.threads.find { it.threadId == id }
+            val resolvedAlready = head != null && next.selectedThreadId == id &&
+                next.activeSnapshot?.let {
+                    it.thread.threadId == id && it.epoch == head.epoch && it.seq >= head.lastSeq &&
+                        head.pendingApprovalCount == 0uL
+                } == true
+            if (resolvedAlready) clearThreadLink()
+            return true
+        }
         if (snapshot.pendingApprovals.isNotEmpty()) updateReview(link)
         clearThreadLink()
         return true
@@ -413,54 +519,72 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * lost/available pair during a Wi-Fi to cellular handoff) collapse into one.
      */
     fun onNetworkChanged() {
-        // A revoked pairing, a moved Mac address or an outdated app cannot be fixed by retrying.
-        if (!session.value.paired || networkSignal?.isActive == true ||
-            state.value.connection.status in setOf("auth_revoked", "repair_required", "update_required")) return
+        val current = session.value
+        if (!current.paired) {
+            if (current.ready && !current.busy && vaultLoadFailed) restorePairing()
+            return
+        }
+        if (networkSignal?.isActive == true || networkRecovery(state.value.connection.status, manualDisconnect) == NetworkRecovery.Ignore) return
         networkSignal = viewModelScope.launch {
             delay(250)
             if (!session.value.paired) return@launch
-            // After an error the core's retry loop has exited, so there is nothing left to wake.
-            if (state.value.connection.status == "error") reconnect() else signal { NativeCore.nativeNetworkChanged(it) }
+            when (networkRecovery(state.value.connection.status, manualDisconnect)) {
+                NetworkRecovery.Ignore -> Unit
+                NetworkRecovery.Restart -> reconnect()
+                NetworkRecovery.Wake -> signal { NativeCore.nativeNetworkChanged(it) }
+            }
         }
     }
 
-    // These entry points are newer than the rest of the JNI surface. A core
-    // library built before them has nothing registered, which must not crash the app.
-    private inline fun signal(call: (Long) -> Unit) {
-        val target = handle
-        if (target == 0L || !nativeSignals) return
-        try {
-            call(target)
-        } catch (_: UnsatisfiedLinkError) {
-            nativeSignals = false
-        }
-    }
+    private fun signal(call: (Long) -> Unit) = runtime.signal(call)
 
     private fun connect(device: PairingRecord) {
-        check(handle != 0L)
-        NativeCore.nativeConnect(handle, device.endpoint, device.bearerToken)
-        this.device = device
+        check(runtime.ensureHandle() != 0L)
+        runtime.connect(device)
+        vaultLoadFailed = false
         readPositions = getApplication<Application>().getSharedPreferences(
             UnreadRules.preferencesName(device.endpoint, device.deviceId), Context.MODE_PRIVATE,
         )
         sessionState.update { it.copy(paired = true, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals) }
+        syncBackgroundService()
     }
 
     private fun retireHandle() {
-        val old = handle
-        handle = 0L
-        if (old != 0L) NativeCore.nativeDestroy(old)
+        networkSignal?.cancel()
+        networkSignal = null
+        resetQuotasState()
+        runtime.retireHandle()
         ackTimeout?.cancel()
         activeOwner = null
         commands.clear()
         submittedApproval = null
         readPositions = null
         cancelNavigation()
-        device = null
         resumeTarget = null
         closeSessionPreview()
+        watchExternalMacSession(null, null)
         sessionState.update { if (it.unreadDoneIds.isEmpty()) it else it.copy(unreadDoneIds = emptySet()) }
-        mutableState.value = MobileUiState()
+    }
+
+    private fun resetQuotasState() {
+        quotaGeneration++
+        quotasFetchJob?.cancel()
+        quotasAutoRefreshJob?.cancel()
+        lastQuotasFetchedAtMs = 0L
+        quotasState.update {
+            it.copy(
+                loading = false,
+                refreshingAll = false,
+                refreshingAccountIds = emptySet(),
+                starting5hKey = null,
+                activatingAccountId = null,
+                togglingNotifications = false,
+                range = confirmedQuotasRange,
+                quotas = null,
+                fallbackCookOrder = emptyList(),
+                error = null,
+            )
+        }
     }
 
     fun pairAndConnect(endpoint: String, inviteCode: String, deviceName: String) {
@@ -478,8 +602,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
+                val existingBearer = this@NocapViewModel.device?.bearerToken
+                    ?: (if (session.value.paired) runCatching { loadPairing()?.bearerToken }.getOrNull() else null)
                 val reply = withContext(Dispatchers.IO) {
-                    WireJson.decodeFromString<PairReply>(NativeCore.nativePair(address, inviteCode.trim(), deviceName.trim()))
+                    val result = try {
+                        NativeCore.nativePairReplacing(address, inviteCode.trim(), deviceName.trim(), existingBearer.orEmpty())
+                    } catch (_: UnsatisfiedLinkError) {
+                        NativeCore.nativePair(address, inviteCode.trim(), deviceName.trim())
+                    }
+                    WireJson.decodeFromString<PairReply>(result)
                 }
                 if (!reply.ok) {
                     report(reply.error ?: text(R.string.vm_pairing_declined))
@@ -494,8 +625,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     retireHandle()
                     sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
                 }
-                if (handle == 0L) handle = createHandle()
-                check(handle != 0L)
+                check(runtime.ensureHandle() != 0L)
                 connect(device)
                 closeInvite()
             } catch (cancel: CancellationException) {
@@ -508,7 +638,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun disconnect() = NativeCore.nativeDisconnect(handle)
+    fun disconnect() {
+        runtime.disconnect()
+    }
 
     fun reconnect() {
         if (!session.value.paired || session.value.busy) return
@@ -562,7 +694,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             trackUnread(state.value, state.value, threadId)
         }
         closeSessionPreview()
-        NativeCore.nativeSelectThread(handle, threadId)
+        if (handle != 0L) NativeCore.nativeSelectThread(handle, threadId)
+        syncActiveForegroundThread()
     }
 
     /** Returns to the inbox, and keeps it across reconnects until a chat is opened. */
@@ -570,13 +703,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         cancelNavigation()
         markHome(true)
         closeSessionPreview()
-        NativeCore.nativeSelectThread(handle, "")
+        if (handle != 0L) NativeCore.nativeSelectThread(handle, "")
+        syncActiveForegroundThread()
     }
 
-    /** [persist] is off for a transcript preview, which cannot be reopened after process death. */
-    private fun markHome(value: Boolean, persist: Boolean = true) {
+    private fun markHome(value: Boolean) {
         sessionState.update { if (it.homeVisible == value) it else it.copy(homeVisible = value) }
-        if (persist && saved.get<Boolean>(KEY_HOME) != value) saved[KEY_HOME] = value
+        if (saved.get<Boolean>(KEY_HOME) != value) saved[KEY_HOME] = value
+        syncActiveForegroundThread()
     }
 
     private fun forgetNavigation() {
@@ -586,7 +720,32 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun setForeground(visible: Boolean) {
         foreground = visible
-        if (visible && state.value.connection.status == "connected") trackUnread(state.value, state.value)
+        syncActiveForegroundThread()
+        if (visible) syncBackgroundService()
+        if (visible && state.value.connection.status == "connected") {
+            trackUnread(state.value, state.value)
+            if (lastQuotasFetchedAtMs == 0L) scheduleQuotasAutoRefresh()
+        }
+        if (!visible && quotasAutoRefreshJob?.isActive == true) {
+            quotasAutoRefreshJob?.cancel()
+            lastQuotasFetchedAtMs = 0L
+        }
+    }
+
+    private fun syncActiveForegroundThread(ui: MobileUiState = state.value) {
+        val openId = ui.selectedThreadId?.takeIf {
+            foreground && !sessionState.value.homeVisible && sessionState.value.previewSource == null && it.isNotEmpty()
+        }
+        val epoch = openId?.let { id ->
+            ui.threads.find { it.threadId == id }?.epoch ?: ui.activeSnapshot?.takeIf { it.thread.threadId == id }?.epoch
+        }
+        runtime.updateActiveForegroundThread(if (openId != null && epoch != null) "$epoch:$openId" else null)
+    }
+
+    private fun syncBackgroundService() {
+        val paired = sessionState.value.paired && !manualDisconnect &&
+            state.value.connection.status !in setOf("auth_revoked", "update_required")
+        NocapConnectionService.syncServiceState(nocapApp, paired, nocapApp.alertNotifier.settings)
     }
 
     private fun trackUnread(previous: MobileUiState, next: MobileUiState, open: String? =
@@ -673,80 +832,145 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     /**
-     * Opens an archived Mac session. One that is already live is selected as it is, a
-     * desktop-only one opens as a read-only transcript, and anything else is resumed
-     * as a live thread whose ack selects it like any new thread. False means nothing
-     * was opened or sent.
+     * Opens a Mac session directly in the same conversation (`resumeInCli`) whenever
+     * `cliResumable` is true (never splitting into a `continue_from` copy!).
      */
     fun resumeSession(recent: RemoteRecentSession): Boolean {
+        if (recent.providerKind == null) return false
+        if (!recent.cliResumable) {
+            openSessionPreview(recent)
+            return true
+        }
+        return resumeInCli(recent)
+    }
+
+    /** Explicitly resumes a CLI-resumable Mac session into a remote-controlled HarnessThread. */
+    fun resumeInCli(recent: RemoteRecentSession): Boolean {
         val provider = recent.providerKind ?: return false
         state.value.threads.liveThreadFor(recent)?.let {
             selectThread(it.threadId)
             return true
         }
-        if (!recent.cliResumable) {
-            openSessionPreview(recent)
-            return true
-        }
-        if (commandPending) return false
-        val sent = submit(CREATE) { WsClientMsg.CreateThread(it, provider, recent.cwd, resumeId = recent.resumeId) }
+        if (!recent.cliResumable || commandPending) return false
+        val allowApprovals = sessionState.value.effectiveAllowApprovals(state.value)
+        val settings = SettingsRules.forApprovalScope(provider.defaultSettings(), allowApprovals)
+        val sent = submit(CREATE) { WsClientMsg.CreateThread(it, provider, recent.cwd, resumeId = recent.resumeId, settings = settings) }
         // The row shows the progress, or the refusal, since the drawer covers the banner.
         resumeTarget = recent.rowKey
         return sent
     }
 
+    private suspend fun fetchSessionTranscriptOnce(
+        paired: PairingRecord,
+        provider: Provider,
+        sessionId: String,
+    ): TranscriptReply? = try {
+        withContext(Dispatchers.IO) {
+            WireJson.decodeFromString<TranscriptReply>(
+                NativeCore.nativeFetchSessionTranscript(paired.endpoint, paired.bearerToken, provider.wireName, sessionId)
+            )
+        }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    } catch (_: UnsatisfiedLinkError) {
+        null
+    }
+
+    private fun pollSessionTranscript(
+        recent: RemoteRecentSession,
+        provider: Provider,
+        idleDelayMs: Long,
+        isCurrent: () -> Boolean,
+        isLive: () -> Boolean,
+        onResult: (RemoteSessionTranscript?, String?) -> Unit,
+    ): Job = viewModelScope.launch {
+        var firstFetch = true
+        while (isCurrent()) {
+            val paired = device
+            if (paired != null && (firstFetch || (foreground && state.value.connection.status == "connected"))) {
+                val reply = fetchSessionTranscriptOnce(paired, provider, recent.id)
+                if (!isCurrent()) break
+                onResult(reply?.transcript?.takeIf { reply.ok }, reply?.error)
+                firstFetch = false
+            }
+            delay(if (isLive()) 2_500L else idleDelayMs)
+        }
+    }
+
     /**
-     * Shows a Mac session's transcript without opening a thread. Used for chats the
-     * CLI cannot resume (the Antigravity desktop app's), which can then be continued
-     * with [continueInCli].
+     * Shows a Mac session's transcript and keeps polling while open so actively-running
+     * desktop/CLI turns update live on screen.
      */
     fun openSessionPreview(recent: RemoteRecentSession) {
         val provider = recent.providerKind ?: return
         cancelNavigation()
-        val paired = device
         previewJob?.cancel()
-        sessionState.update { it.copy(previewSource = recent, previewTranscript = null, previewError = null, homeVisible = false) }
-        previewJob = viewModelScope.launch {
-            val reply = if (paired == null) null else try {
-                withContext(Dispatchers.IO) {
-                    WireJson.decodeFromString<TranscriptReply>(
-                        NativeCore.nativeFetchSessionTranscript(paired.endpoint, paired.bearerToken, provider.wireName, recent.id))
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                null
-            } catch (_: UnsatisfiedLinkError) {
-                // A core library built before transcript previews; continuing in the CLI still works.
-                null
+        sessionState.update {
+            it.copy(
+                previewSource = recent,
+                previewTranscript = null,
+                previewError = null,
+                homeVisible = false,
+            )
+        }
+        previewJob = pollSessionTranscript(
+            recent, provider, idleDelayMs = 5_000L,
+            isCurrent = { sessionState.value.previewSource?.rowKey == recent.rowKey },
+            isLive = { sessionState.value.previewTranscript?.isActive == true || sessionState.value.previewSource?.isActive == true },
+        ) { transcript, error ->
+            val latestRecent = state.value.recentSessions.firstOrNull { it.rowKey == recent.rowKey }
+            sessionState.update { cur ->
+                val shown = transcript ?: cur.previewTranscript
+                cur.copy(
+                    previewSource = latestRecent ?: cur.previewSource,
+                    previewTranscript = shown,
+                    previewError = if (shown != null) null else error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable),
+                )
             }
-            val transcript = reply?.transcript?.takeIf { reply.ok }
-            val problem = if (transcript != null) null else reply?.error?.takeIf { it.isNotBlank() } ?: text(R.string.vm_state_unreadable)
+        }
+    }
+
+    /**
+     * Keeps an open idle HarnessThread in sync when its underlying Mac session has newer turns
+     * or is actively running in a Mac desktop app / terminal.
+     */
+    internal fun watchExternalMacSession(threadId: String?, macSession: RemoteRecentSession?) {
+        macThreadSyncJob?.cancel()
+        if (threadId == null || macSession == null) {
             sessionState.update {
-                // Closed, or replaced by another preview, while this one loaded.
-                if (it.previewSource != recent) it else it.copy(previewTranscript = transcript, previewError = problem)
+                if (it.syncedMacThreadId == null && it.syncedMacTranscript == null) it
+                else it.copy(syncedMacThreadId = null, syncedMacTranscript = null)
             }
+            return
+        }
+        val provider = macSession.providerKind ?: return
+        if (sessionState.value.syncedMacThreadId != threadId) {
+            sessionState.update { it.copy(syncedMacThreadId = threadId, syncedMacTranscript = null) }
+        }
+        macThreadSyncJob = pollSessionTranscript(
+            macSession, provider, idleDelayMs = 6_000L,
+            isCurrent = { sessionState.value.syncedMacThreadId == threadId },
+            isLive = {
+                sessionState.value.syncedMacTranscript?.isActive == true ||
+                    state.value.recentSessions.firstOrNull { it.rowKey == macSession.rowKey }?.isActive == true
+            },
+        ) { transcript, _ ->
+            if (transcript != null) sessionState.update { it.copy(syncedMacTranscript = transcript) }
         }
     }
 
     fun closeSessionPreview() {
         previewJob?.cancel()
         sessionState.update {
-            if (it.previewSource == null) it else it.copy(previewSource = null, previewTranscript = null, previewError = null)
+            if (it.previewSource == null) it
+            else it.copy(
+                previewSource = null,
+                previewTranscript = null,
+                previewError = null,
+            )
         }
-    }
-
-    /**
-     * Starts a fresh CLI thread seeded with the recent turns of [transcript]'s session.
-     * Only the ids travel; the Mac builds the context itself. The ack selects the new thread.
-     */
-    fun continueInCli(transcript: RemoteSessionTranscript): Boolean {
-        val sent = submit(CREATE) {
-            WsClientMsg.CreateThread(it, transcript.provider, transcript.cwd?.takeIf { cwd -> cwd.isNotBlank() },
-                continueFrom = ContinueFrom(transcript.provider, transcript.id))
-        }
-        if (sent) resumeTarget = null
-        return sent
     }
 
     internal fun forkThread(parent: HarnessThreadSummary) = submit(CREATE) { parent.branchMessage(it) }
@@ -791,9 +1015,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings) }
 
     fun steerTurn(threadId: String, expectedTurnId: String, prompt: String): Boolean {
-        val state = mutableState.value
-        val thread = state.threads.find { it.threadId == threadId } ?: return false
-        val supportsSteer = state.capabilities.find { it.provider == thread.provider }?.supportsSteer == true
+        val currentState = state.value
+        val thread = currentState.threads.find { it.threadId == threadId } ?: return false
+        val supportsSteer = currentState.capabilities.find { it.provider == thread.provider }?.supportsSteer == true
         if (thread.activeTurnId != expectedTurnId || !ComposerRules.canSteer(thread.provider, thread.status, thread.activeTurnId, supportsSteer)) return false
         return submit("composer:$threadId") { WsClientMsg.SteerTurn(it, threadId, expectedTurnId, prompt) }
     }
@@ -824,9 +1048,253 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         commands["approval"]?.takeUnless { it.uncertain }?.let { consumeCommand("approval", it.id) }
     }
 
+    private fun currentLang(): String = if (Locale.getDefault().language == "ko") "ko" else "en"
+
+    private fun scheduleQuotasAutoRefresh(followUpAfterResetSync: Boolean = false) {
+        quotasAutoRefreshJob?.cancel()
+        if (!foreground) {
+            lastQuotasFetchedAtMs = 0L
+            return
+        }
+        quotasAutoRefreshJob = viewModelScope.launch {
+            delay(300)
+            loadQuotas(force = true)
+            if (followUpAfterResetSync) {
+                delay(3500)
+                loadQuotas(force = true)
+            }
+        }
+    }
+
+    fun onQuotasTabVisible() {
+        val stale = System.currentTimeMillis() - lastQuotasFetchedAtMs > 30_000L
+        if (quotasState.value.quotas == null || stale) {
+            loadQuotas(force = true)
+        }
+    }
+
+    fun loadQuotas(force: Boolean = false, rangeOverride: String? = null) {
+        val paired = device ?: return
+        val gen = quotaGeneration
+        val revision = notificationsRevision
+        val targetRange = rangeOverride ?: quotasState.value.range
+        if (!force && quotasFetchJob?.isActive == true) return
+        quotasFetchJob?.cancel()
+        quotasState.update {
+            it.copy(loading = it.quotas == null || targetRange != it.range, range = targetRange, error = null)
+        }
+        quotasFetchJob = viewModelScope.launch {
+            val reply = try {
+                val lang = currentLang()
+                withContext(Dispatchers.IO) {
+                    WireJson.decodeFromString<QuotasReply>(
+                        NativeCore.nativeFetchQuotas(paired.endpoint, paired.bearerToken, lang, targetRange)
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: UnsatisfiedLinkError) {
+                QuotasReply(error = text(R.string.vm_state_unreadable))
+            } catch (_: Exception) {
+                QuotasReply(error = text(R.string.vm_state_unreadable))
+            }
+            if (!isActive || gen != quotaGeneration || targetRange != quotasState.value.range) return@launch
+            if (reply.ok && reply.quotas != null) {
+                confirmedQuotasRange = targetRange
+                if (foreground) lastQuotasFetchedAtMs = System.currentTimeMillis()
+                quotasState.update { it.copy(loading = false, quotas = it.mergeQuotas(reply.quotas, revision), error = null) }
+            } else {
+                val error = reply.error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable)
+                quotasState.update { it.copy(loading = false, range = it.quotas?.range ?: confirmedQuotasRange, error = error) }
+            }
+        }
+    }
+
+    // A snapshot started before the toggle was acknowledged may arrive after the switch is enabled again.
+    private fun QuotasUiState.mergeQuotas(fetched: RemoteQuotas, revision: Long): RemoteQuotas {
+        val current = quotas?.notificationsEnabled
+        return if (current != null && (togglingNotifications || revision != notificationsRevision)) {
+            fetched.copy(notificationsEnabled = current)
+        } else fetched
+    }
+
+    private fun runQuotaMutation(
+        setBusy: QuotasUiState.(Boolean) -> QuotasUiState,
+        action: (PairingRecord, String, String) -> String,
+    ) {
+        val paired = device ?: return
+        val generation = quotaGeneration
+        val revision = notificationsRevision
+        val range = quotasState.value.range
+        val lang = currentLang()
+        quotasState.update { it.setBusy(true).copy(error = null) }
+        viewModelScope.launch {
+            val reply = try {
+                withContext(Dispatchers.IO) {
+                    WireJson.decodeFromString<RemoteActionReply>(action(paired, lang, range))
+                }
+            } catch (cancel: CancellationException) {
+                if (generation == quotaGeneration) quotasState.update { it.setBusy(false) }
+                throw cancel
+            } catch (_: UnsatisfiedLinkError) {
+                RemoteActionReply(error = text(R.string.vm_state_unreadable))
+            } catch (_: Exception) {
+                RemoteActionReply(error = text(R.string.vm_state_unreadable))
+            }
+            if (generation != quotaGeneration) return@launch
+
+            val updated = reply.quotas?.takeIf { reply.ok && range == quotasState.value.range }
+            val error = if (reply.ok) null else reply.error ?: reply.message ?: text(R.string.command_declined)
+            if (foreground && updated != null) lastQuotasFetchedAtMs = System.currentTimeMillis()
+            quotasState.update { cur ->
+                cur.setBusy(false).copy(quotas = updated?.let { cur.mergeQuotas(it, revision) } ?: cur.quotas, error = error)
+            }
+            if (reply.ok && updated == null) loadQuotas(force = true)
+        }
+    }
+
+    fun refreshAllQuotas() {
+        if (!sessionState.value.effectiveAllowWrite(state.value)) {
+            loadQuotas(force = true)
+            return
+        }
+        if (quotasState.value.refreshingAll) return
+        runQuotaMutation(setBusy = { busy -> copy(refreshingAll = busy) }) { paired, lang, range ->
+            NativeCore.nativeRefreshQuotas(paired.endpoint, paired.bearerToken, "", lang, range)
+        }
+    }
+
+    fun refreshAccountQuota(accountId: String) {
+        if (!sessionState.value.effectiveAllowWrite(state.value)) {
+            loadQuotas(force = true)
+            return
+        }
+        if (accountId.isBlank() || accountId in quotasState.value.refreshingAccountIds) return
+        runQuotaMutation(setBusy = { busy ->
+            copy(refreshingAccountIds = if (busy) refreshingAccountIds + accountId else refreshingAccountIds - accountId)
+        }) { paired, lang, range ->
+            NativeCore.nativeRefreshQuotas(paired.endpoint, paired.bearerToken, accountId, lang, range)
+        }
+    }
+
+    fun start5hTimer(accountId: String, windowId: String) {
+        if (quotasState.value.starting5hKey != null) return
+        runQuotaMutation(setBusy = { busy ->
+            copy(starting5hKey = if (busy) "$accountId:$windowId" else null)
+        }) { paired, lang, range ->
+            NativeCore.nativeStart5h(paired.endpoint, paired.bearerToken, accountId, windowId, lang, range)
+        }
+    }
+
+    fun activateRemoteAccount(provider: Provider, accountId: String) {
+        if (quotasState.value.activatingAccountId != null) return
+        runQuotaMutation(setBusy = { busy ->
+            copy(activatingAccountId = if (busy) accountId else null)
+        }) { paired, _, _ ->
+            NativeCore.nativeActivateAccount(paired.endpoint, paired.bearerToken, provider.wireName, accountId)
+        }
+    }
+
+    fun changeQuotasRange(newRange: String) {
+        val ui = quotasState.value
+        if (newRange == ui.range && ui.quotas != null && ui.error == null) return
+        loadQuotas(force = true, rangeOverride = newRange)
+    }
+
+    fun toggleQuotasPrivacy() {
+        val next = !quotasState.value.privacy
+        alertPrefs.edit().putBoolean("quotasPrivacy", next).apply()
+        quotasState.update { it.copy(privacy = next) }
+    }
+
+    fun toggleMacNotifications(enabled: Boolean) {
+        val ui = quotasState.value
+        if (ui.togglingNotifications) return
+        val paired = device ?: return
+        val generation = quotaGeneration
+        val previous = ui.quotas?.notificationsEnabled ?: return
+        fun rollback(error: String?) {
+            if (generation != quotaGeneration) return
+            quotasState.update { cur ->
+                cur.copy(
+                    quotas = cur.quotas?.copy(notificationsEnabled = previous),
+                    togglingNotifications = false,
+                    error = error ?: cur.error,
+                )
+            }
+        }
+        quotasState.update { cur ->
+            cur.copy(quotas = cur.quotas?.copy(notificationsEnabled = enabled), togglingNotifications = true, error = null)
+        }
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) {
+                    WireJson.decodeFromString<RemoteActionReply>(
+                        NativeCore.nativeToggleRemoteNotifications(paired.endpoint, paired.bearerToken, enabled)
+                    )
+                }
+                if (generation != quotaGeneration) return@launch
+                if (reply.ok) {
+                    notificationsRevision++
+                    quotasState.update { cur ->
+                        val quotas = reply.quotas?.takeIf { it.range == cur.range } ?: cur.quotas
+                        cur.copy(quotas = quotas?.copy(notificationsEnabled = enabled), togglingNotifications = false)
+                    }
+                } else {
+                    rollback(reply.error ?: reply.message ?: text(R.string.command_declined))
+                }
+            } catch (cancel: CancellationException) {
+                rollback(null)
+                throw cancel
+            } catch (_: UnsatisfiedLinkError) {
+                rollback(text(R.string.vm_state_unreadable))
+            } catch (_: Exception) {
+                rollback(text(R.string.vm_state_unreadable))
+            }
+        }
+    }
+
+    fun updateMobileAlertPrefs(notifyDone: Boolean, notifyReset: Boolean, keepAlive: Boolean) {
+        nocapApp.alertNotifier.settings = MobileAlertSettings(
+            notifySessionDone = notifyDone,
+            notifyQuotaReset = notifyReset,
+            backgroundKeepAlive = keepAlive,
+        )
+        quotasState.update {
+            it.copy(
+                notifySessionDone = notifyDone,
+                notifyQuotaReset = notifyReset,
+                backgroundKeepAlive = keepAlive,
+            )
+        }
+        syncBackgroundService()
+    }
+
+    fun refreshNotificationPermission() {
+        val granted = hasNotificationPermission(getApplication())
+        quotasState.update { if (it.notificationPermissionGranted == granted) it else it.copy(notificationPermissionGranted = granted) }
+    }
+
+    fun onNotificationPermissionChanged(granted: Boolean) {
+        quotasState.update { it.copy(notificationPermissionGranted = granted) }
+        syncBackgroundService()
+    }
+
+    fun requestNotificationPermission() {
+        onRequestNotificationPermission?.invoke()
+    }
+
     override fun onCleared() {
-        wakes.close()
-        retireHandle()
+        runtime.updateActiveForegroundThread(null)
+        if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
+            nocapApp.onStopBackgroundRequested = null
+        }
+        val keepAliveActive = sessionState.value.paired &&
+            nocapApp.alertNotifier.settings.backgroundKeepAlive &&
+            (nocapApp.alertNotifier.settings.notifySessionDone || nocapApp.alertNotifier.settings.notifyQuotaReset)
+        if (!keepAliveActive) {
+            runtime.retireHandle()
+        }
         super.onCleared()
     }
 
@@ -844,6 +1312,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_HOME = "home"
     }
 }
+
+private fun hasNotificationPermission(context: Context): Boolean =
+    Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(
+        context, Manifest.permission.POST_NOTIFICATIONS,
+    ) == PackageManager.PERMISSION_GRANTED
 
 /** The provider's name on the wire, as the Mac's routes expect it. */
 internal val Provider.wireName: String

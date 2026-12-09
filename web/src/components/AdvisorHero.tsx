@@ -1,8 +1,8 @@
 import { memo } from 'react';
 import { AppWindow, ArrowDownRight, ArrowLeftRight, ExternalLink, Flame, Plus, Radar, Ticket } from 'lucide-react';
-import type { BurnRecommendation, PublicAccount } from '../types';
+import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
 import { TEXT, type Lang } from '../i18n';
-import { formatCountdown, formatShortDate, formatTokens, maskIdentity, providerMeta } from '../utils';
+import { formatCountdown, formatTokens, is5hSessionWindow, isAggregateWeeklyWindow, maskIdentity, providerMeta, resolveSession5hMode } from '../utils';
 
 interface Props {
   recommendations: BurnRecommendation[];
@@ -21,13 +21,13 @@ interface Props {
   onJumpToValue?: () => void;
 }
 
-function computeWeeklyPacePin(acc?: PublicAccount): number | null {
-  if (!acc) return null;
-  const wk = acc.windows.find((w) => {
-    const wl = w.label.toLowerCase();
-    if (wl.includes('spark') || wl.includes('fable') || wl.includes('sonnet')) return false;
-    return (w.window_seconds !== null && w.window_seconds >= 86400) || wl.includes('weekly') || wl.includes('7d');
-  });
+const dangerChipStyle = {
+  backgroundColor: 'var(--danger-bg)',
+  color: 'var(--danger-ink)',
+  border: '1px solid var(--danger-border)',
+};
+
+function computeWeeklyPacePin(wk?: QuotaWindow): number | null {
   if (!wk || !wk.resets_at) return null;
   const totalSec = wk.window_seconds && wk.window_seconds >= 86400 ? wk.window_seconds : 7 * 86400;
   const remSec = (new Date(wk.resets_at).getTime() - Date.now()) / 1000;
@@ -116,41 +116,51 @@ export const AdvisorHero = memo(function AdvisorHero({
   const switchingThis = Boolean(topAcc && activatingId === topAcc.id);
 
   // Build concise, intuitive human-readable reason chips instead of cryptic numeric score
-  const reasonChips: string[] = [];
+  const reasonChips: { label: string; danger?: boolean }[] = [];
   if (top.weekly_remaining !== null) {
-    reasonChips.push(
-      ko ? `주간 ${Math.round(top.weekly_remaining)}% 여유` : `${Math.round(top.weekly_remaining)}% weekly left`,
-    );
+    reasonChips.push({
+      label: ko ? `주간 ${Math.round(top.weekly_remaining)}% 여유` : `${Math.round(top.weekly_remaining)}% weekly left`,
+    });
   }
-  if (topAcc?.renewal_days_left !== null && topAcc?.renewal_days_left !== undefined && topAcc.renewal_days_left <= 10) {
-    const dStr = topAcc.renewal_days_left <= 0 ? 'D-Day' : `D-${topAcc.renewal_days_left}`;
-    reasonChips.push(ko ? `${dStr} 재결제` : `Renews ${dStr}`);
+  const isEnding = top.auto_renew === false || topAcc?.billing.auto_renew === false;
+  const daysLeft = topAcc?.renewal_days_left;
+  if (daysLeft != null && daysLeft <= (isEnding ? 14 : 10)) {
+    const dStr = daysLeft <= 0 ? 'D-Day' : `D-${daysLeft}`;
+    if (isEnding) {
+      reasonChips.push({ label: ko ? `🔴 구독 종료 ${dStr}` : `🔴 Ends ${dStr}`, danger: true });
+    } else {
+      reasonChips.push({ label: ko ? `${dStr} 재결제` : `Renews ${dStr}` });
+    }
   }
-  if (top.banked_count > 0) {
+  const survivingCount = top.surviving_banked_count ?? 0;
+  if (topAcc?.banked_resets.some((reset) => reset.cutoff_by_subscription === true)) {
+    reasonChips.push({
+      label: ko ? `리셋권 ${top.banked_count}장 종료 시 소멸` : `${top.banked_count} Reset forfeits at end`,
+      danger: true,
+    });
+  } else if (isEnding && survivingCount > 0) {
+    reasonChips.push({
+      label: ko ? `리셋권 ${survivingCount}장 재구독 시 유지` : `${survivingCount} Reset survives resubscribe`,
+    });
+  } else if (top.banked_count > 0) {
     const urgentBanked =
       top.earliest_banked_expiry_hours !== null && top.earliest_banked_expiry_hours <= 120;
-    reasonChips.push(
-      urgentBanked
+    reasonChips.push({
+      label: urgentBanked
         ? ko
           ? `리셋권 ${top.banked_count}장 만료 임박`
           : `${top.banked_count} Reset expiring soon`
         : ko
           ? `리셋권 ${top.banked_count}장 보유`
           : `${top.banked_count} Banked Resets`,
-    );
+    });
   }
 
-  const weeklyWin = topAcc?.windows.find((w) => {
-    const wl = w.label.toLowerCase();
-    if (wl.includes('spark') || wl.includes('fable') || wl.includes('sonnet')) return false;
-    return (w.window_seconds !== null && w.window_seconds >= 86400) || wl.includes('weekly') || wl.includes('7d');
-  });
-  const s5Win = topAcc?.windows.find((w) => {
-    const wl = w.label.toLowerCase();
-    if (wl.includes('spark') || wl.includes('fable')) return false;
-    return (w.window_seconds !== null && w.window_seconds <= 21600) || wl.includes('5h') || wl.includes('session');
-  });
-  const pacePin = computeWeeklyPacePin(topAcc);
+  const sessionMode = top.session_5h_mode ?? (topAcc && resolveSession5hMode(topAcc));
+  const isWeeklyOnly = sessionMode === 'weekly_only';
+  const weeklyWin = topAcc?.windows.find(isAggregateWeeklyWindow);
+  const s5Win = isWeeklyOnly ? undefined : topAcc?.windows.find(is5hSessionWindow);
+  const pacePin = computeWeeklyPacePin(weeklyWin);
   const weeklyPct =
     top.weekly_remaining !== null
       ? Math.max(0, Math.min(100, Math.round(top.weekly_remaining)))
@@ -192,13 +202,18 @@ export const AdvisorHero = memo(function AdvisorHero({
             <Flame className="h-3 w-3" />
             {ko ? '지금 1순위 추천' : t.nextToBurn}
           </span>
+          {isWeeklyOnly && (
+            <span className="rounded-full bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+              {ko ? '5h 제한 없음' : 'No 5h cap'}
+            </span>
+          )}
           {reasonChips.slice(0, 3).map((chip) => (
             <span
-              key={chip}
+              key={chip.label}
               className="rounded-md px-2 py-0.5 text-[11px] font-medium"
-              style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
+              style={chip.danger ? dangerChipStyle : { backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
             >
-              {chip}
+              {chip.label}
             </span>
           ))}
         </div>
@@ -421,11 +436,9 @@ export const AdvisorHero = memo(function AdvisorHero({
             <span>
               {weeklyWin?.resets_at
                 ? `${formatCountdown(weeklyWin.resets_at, lang)} ${ko ? '남음' : 'left'}`
-                : weeklyWin?.resets_at
-                  ? formatShortDate(weeklyWin.resets_at, lang)
-                  : top.banked_count > 0
-                    ? `${top.banked_count} ${ko ? '리셋권' : 'Resets'}`
-                    : ''}
+                : top.banked_count > 0
+                  ? `${top.banked_count} ${ko ? '리셋권' : 'Resets'}`
+                  : ''}
             </span>
           </div>
         </div>
@@ -470,6 +483,11 @@ export const AdvisorHero = memo(function AdvisorHero({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2 font-mono-num text-[11px]">
+                  {rec.auto_renew === false && rec.renewal_days_left !== null && rec.renewal_days_left <= 14 && (
+                    <span className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold" style={dangerChipStyle}>
+                      {ko ? '종료' : 'Ends'} D-{rec.renewal_days_left}
+                    </span>
+                  )}
                   {rec.weekly_remaining !== null && (
                     <span className="font-semibold">
                       {ko ? '주간' : 'Wk'} {Math.round(rec.weekly_remaining)}%

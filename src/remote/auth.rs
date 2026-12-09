@@ -88,6 +88,7 @@ struct Invite {
 struct Records {
     invites: HashMap<[u8; 32], Invite>,
     devices: HashMap<String, Grant>,
+    live_ws: HashMap<String, usize>,
     unflushed_revocations: HashSet<String>,
     seen_flushed: Option<Instant>,
 }
@@ -104,6 +105,25 @@ struct Inner {
 #[derive(Clone)]
 pub struct RemoteAuthStore(Arc<Inner>);
 
+/// Holds one upgraded WebSocket's contribution to the device's live count.
+#[must_use]
+pub struct WsConnectionGuard {
+    store: RemoteAuthStore,
+    device_id: String,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        let mut records = self.store.0.records.lock().unwrap();
+        if let Some(count) = records.live_ws.get_mut(&self.device_id) {
+            *count -= 1;
+            if *count == 0 {
+                records.live_ws.remove(&self.device_id);
+            }
+        }
+    }
+}
+
 impl fmt::Debug for RemoteAuthStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteAuthStore").finish_non_exhaustive()
@@ -119,6 +139,10 @@ impl Default for RemoteAuthStore {
 impl RemoteAuthStore {
     pub fn new() -> Self {
         Self::from_devices(None, HashMap::new())
+    }
+
+    pub(super) fn sidecar_path(&self, file_name: &str) -> Option<PathBuf> {
+        self.0.path.as_ref().map(|p| p.with_file_name(file_name))
     }
 
     fn from_devices(path: Option<PathBuf>, devices: HashMap<String, Grant>) -> Self {
@@ -148,7 +172,7 @@ impl RemoteAuthStore {
                 "expected a dedicated grants path",
             ));
         }
-        let devices = match fs::symlink_metadata(path) {
+        let mut devices: HashMap<String, Grant> = match fs::symlink_metadata(path) {
             Ok(meta)
                 if meta.is_file()
                     && meta.nlink() == 1
@@ -172,6 +196,9 @@ impl RemoteAuthStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => HashMap::new(),
             Err(err) => return Err(err),
         };
+        for grant in devices.values_mut() {
+            grant.info.connected = false;
+        }
         Ok(Self::from_devices(Some(path.to_owned()), devices))
     }
 
@@ -251,16 +278,17 @@ impl RemoteAuthStore {
         code: &str,
         device_name: &str,
     ) -> Result<PairedCredentials, AuthError> {
-        self.redeem_invite_with_nonce(code, device_name, None)
+        self.redeem_invite_with_options(code, device_name, None, None)
     }
 
     /// A client keeps its random nonce until it receives the pairing response.
     /// Legacy clients without one can redeem only once.
-    pub fn redeem_invite_with_nonce(
+    pub fn redeem_invite_with_options(
         &self,
         code: &str,
         device_name: &str,
         client_nonce: Option<&str>,
+        replace: Option<(&str, &str)>,
     ) -> Result<PairedCredentials, AuthError> {
         if client_nonce.is_some_and(|n| !(16..=128).contains(&n.len()) || !n.is_ascii()) {
             return Err(AuthError::Unauthorized);
@@ -309,6 +337,23 @@ impl RemoteAuthStore {
             allow_approvals: invite.allow_approvals,
             device_id: device_id.clone(),
         };
+        let replaced_grant = replace.and_then(|(old_id, presented_proof)| {
+            let old_grant = records.devices.get(old_id)?;
+            let proof = Sha256::new()
+                .chain_update(b"nocap pairing replace v1")
+                .chain_update(key)
+                .chain_update(old_id.as_bytes())
+                .chain_update(old_grant.digest)
+                .finalize();
+            let expected_hex = format!("{proof:x}");
+            if presented_proof.len() == expected_hex.len()
+                && bool::from(expected_hex.as_bytes().ct_eq(presented_proof.as_bytes()))
+            {
+                records.devices.remove_entry(old_id)
+            } else {
+                None
+            }
+        });
         records.devices.insert(
             device_id.clone(),
             Grant {
@@ -316,6 +361,7 @@ impl RemoteAuthStore {
                     device_id: device_id.clone(),
                     name: name.to_owned(),
                     created_at: Utc::now().to_rfc3339(),
+                    connected: false,
                     last_seen_at: None,
                     allow_write: credentials.allow_write,
                     allow_approvals: credentials.allow_approvals,
@@ -325,7 +371,16 @@ impl RemoteAuthStore {
         );
         if self.persist(&records.devices).is_err() {
             records.devices.remove(&device_id);
+            if let Some((old_id, grant)) = replaced_grant {
+                records.devices.insert(old_id, grant);
+                // A directory sync can fail after the rename has already landed.
+                // Restore the old file as well if the filesystem still accepts writes.
+                let _ = self.persist(&records.devices);
+            }
             return Err(AuthError::StorageUnavailable);
+        }
+        if let Some((old_id, _)) = replaced_grant {
+            let _ = self.0.revocations.send(old_id);
         }
         records.unflushed_revocations.clear();
         if client_nonce.is_some() {
@@ -428,7 +483,8 @@ impl RemoteAuthStore {
             allow_approvals.unwrap_or(before.1),
         );
         (info.allow_write, info.allow_approvals) = after;
-        let updated = info.clone();
+        let mut updated = info.clone();
+        updated.connected = records.live_ws.contains_key(device_id);
         if self.persist(&records.devices).is_err() {
             // The disk still holds the old grant. Keep nothing in memory that it does
             // not record, and do not hand back a scope that was just withdrawn.
@@ -443,9 +499,19 @@ impl RemoteAuthStore {
 
     pub fn devices(&self) -> Vec<RemoteDeviceInfo> {
         let records = self.0.records.lock().unwrap();
-        let mut devices: Vec<_> = records.devices.values().map(|g| g.info.clone()).collect();
+        let mut devices: Vec<_> = records.devices.values().map(|grant| {
+            let mut info = grant.info.clone();
+            info.connected = records.live_ws.contains_key(&info.device_id);
+            info
+        }).collect();
         devices.sort_unstable_by(|a, b| a.device_id.cmp(&b.device_id));
         devices
+    }
+
+    pub fn track_ws_connection(&self, device_id: &str) -> WsConnectionGuard {
+        let mut records = self.0.records.lock().unwrap();
+        *records.live_ws.entry(device_id.to_owned()).or_default() += 1;
+        WsConnectionGuard { store: self.clone(), device_id: device_id.to_owned() }
     }
 
     pub(super) fn is_active(&self, device_id: &str) -> bool {

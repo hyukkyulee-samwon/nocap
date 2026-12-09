@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
+@preconcurrency import AVFoundation
 import CryptoKit
+@preconcurrency import Speech
 import SwiftUI
 import UserNotifications
 import WebKit
@@ -60,12 +62,14 @@ struct TRRec: Decodable, Identifiable {
     let tier_label: String
     let score: Double
     let headline: String
+    let session_5h_mode: String?
     let weekly_remaining: Double?
     let total_available_tokens: UInt64?
     let banked_count: Int
 }
 
 struct TRBillingInfo: Decodable {
+    let plan_name: String?
     let renewal_day: Int?
     let next_renewal_date: String?
     let renewal_source: String?
@@ -76,14 +80,42 @@ struct TRAccount: Decodable, Identifiable {
     let provider: String
     let label: String
     let email: String?
+    let plan: String?
+    let session_5h_mode: String?
     let enabled: Bool
     let is_active_local: Bool?
     let has_credentials: Bool?
     let earliest_banked_expiry_hours: Double?
+    let external_account_id: String?
     let billing: TRBillingInfo?
     let token_estimate: TRTokenEstimate
     let windows: [TRWindow]
     let banked_resets: [TRBanked]
+
+    var aggregateWeeklyWindow: TRWindow? {
+        windows.first { $0.id?.lowercased() == "seven_day" && $0.isAggregateWeeklyWindow }
+            ?? windows.first(where: \.isAggregateWeeklyWindow)
+    }
+
+    var isWeeklyOnly: Bool {
+        if let mode = session_5h_mode { return mode == "weekly_only" }
+        if windows.contains(where: \.isProvider5hWindow) { return false }
+        switch provider {
+        case "claude":
+            return [plan, billing?.plan_name, token_estimate.tier_label].contains {
+                $0?.lowercased().contains("ultra") == true
+            }
+        case "codex":
+            return aggregateWeeklyWindow != nil
+        default:
+            return false
+        }
+    }
+
+    var sessionWindow: TRWindow? {
+        guard !isWeeklyOnly else { return nil }
+        return windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)
+    }
 }
 
 struct TRTokenEstimate: Decodable {
@@ -94,10 +126,39 @@ struct TRTokenEstimate: Decodable {
 }
 
 struct TRWindow: Decodable {
+    let id: String?
     let label: String
     let remaining_percent: Double?
     let window_seconds: UInt64?
     let resets_at: String?
+
+    var isScopedSecondaryWindow: Bool {
+        let key = id?.lowercased() ?? ""
+        let name = label.lowercased()
+        let scopes = ["spark", "fable", "overage_included", "sonnet", "opus", "oauth apps", "oauth_apps", "cowork"]
+        return key.hasPrefix("claude-limit-") || scopes.contains { key.contains($0) || name.contains($0) }
+    }
+
+    var isPrimary5hWindow: Bool {
+        guard !isScopedSecondaryWindow else { return false }
+        let name = label.lowercased()
+        return id?.lowercased() == "five_hour" || (window_seconds.map { $0 <= 21_600 } ?? false)
+            || name.contains("5h") || name.contains("session")
+    }
+
+    var isProvider5hWindow: Bool {
+        isPrimary5hWindow && id != "manual-session"
+    }
+
+    var hasWeeklyCadence: Bool {
+        let name = label.lowercased()
+        return id?.lowercased() == "seven_day" || (window_seconds.map { $0 >= 86_400 } ?? false)
+            || name.contains("weekly") || name.contains("7d")
+    }
+
+    var isAggregateWeeklyWindow: Bool {
+        !isScopedSecondaryWindow && !isPrimary5hWindow && hasWeeklyCadence
+    }
 }
 
 struct TRBanked: Decodable {
@@ -130,22 +191,6 @@ func providerShortCode(_ provider: String) -> String {
     }
 }
 
-func isWeeklyWindow(_ win: TRWindow) -> Bool {
-    if let s = win.window_seconds, s >= 86_400 {
-        return true
-    }
-    let l = win.label.lowercased()
-    return l.contains("weekly") || l.contains("7d")
-}
-
-func isSessionWindow(_ win: TRWindow) -> Bool {
-    if let s = win.window_seconds, s <= 21_600 {
-        return true
-    }
-    let l = win.label.lowercased()
-    return l.contains("5h") || l.contains("session")
-}
-
 func formatShortDurationHours(_ hrs: Double) -> String {
     if hrs >= 24 {
         let d = Int(hrs / 24)
@@ -159,7 +204,7 @@ func formatShortDurationHours(_ hrs: Double) -> String {
 }
 
 func sessionWindowBadge(_ acc: TRAccount) -> (pct: Int, resetText: String?)? {
-    guard let win = acc.windows.first(where: { isSessionWindow($0) }),
+    guard let win = acc.sessionWindow,
           let rem = win.remaining_percent else {
         return nil
     }
@@ -175,7 +220,7 @@ func sessionWindowBadge(_ acc: TRAccount) -> (pct: Int, resetText: String?)? {
 }
 
 func weeklyResetBadge(_ acc: TRAccount) -> String? {
-    guard let win = acc.windows.first(where: { isWeeklyWindow($0) }),
+    guard let win = acc.aggregateWeeklyWindow,
           let dt = parseISO8601Date(win.resets_at) else {
         return nil
     }
@@ -185,13 +230,10 @@ func weeklyResetBadge(_ acc: TRAccount) -> String? {
 }
 
 func primaryWindowPercent(_ acc: TRAccount) -> Double? {
-    if let wk = acc.windows.first(where: {
-        let l = $0.label.lowercased()
-        return l.contains("weekly") || l.contains("7d")
-    })?.remaining_percent {
-        return wk
-    }
-    return acc.windows.first?.remaining_percent
+    if let weekly = acc.aggregateWeeklyWindow { return weekly.remaining_percent }
+    guard !acc.isWeeklyOnly else { return nil }
+    let primary = acc.sessionWindow ?? acc.windows.first { !$0.isScopedSecondaryWindow }
+    return primary?.remaining_percent
 }
 
 /// Capacity-weighted overall remaining percentage across all enabled accounts.
@@ -250,49 +292,35 @@ func formatMenuBarTitle(_ dash: TRDashboard) -> String {
         }
     case "urgent_reset":
         let now = Date()
-        var candidates: [(hours: Double, provider: String, hasQuota: Bool)] = []
+        // Banked expiries and usable weekly quotas come first, followed by weekly
+        // recovery, primary sessions, and finally explicitly labeled scoped weeklies.
+        enum Priority: Int { case usableWeekly, weeklyRecovery, session, scopedWeekly }
+        var candidates: [(priority: Priority, hours: Double, tag: String)] = []
 
         for acc in dash.accounts where acc.enabled {
-            // 1. Weekly resets (7d windows) across all providers
-            for win in acc.windows where isWeeklyWindow(win) {
-                if let resetDate = parseISO8601Date(win.resets_at) {
-                    let hrs = resetDate.timeIntervalSince(now) / 3600.0
-                    if hrs > 0 {
-                        let rem = win.remaining_percent ?? 100.0
-                        candidates.append((hours: hrs, provider: acc.provider, hasQuota: rem > 5.0))
-                    }
+            let tag = providerShortCode(acc.provider)
+            let weeklyOnly = acc.isWeeklyOnly
+            for win in acc.windows {
+                guard let resetDate = parseISO8601Date(win.resets_at) else { continue }
+                let hours = resetDate.timeIntervalSince(now) / 3600
+                guard hours > 0 else { continue }
+                if win.isAggregateWeeklyWindow {
+                    let priority: Priority = (win.remaining_percent ?? 100) > 5 ? .usableWeekly : .weeklyRecovery
+                    candidates.append((priority, hours, tag))
+                } else if !weeklyOnly && win.isPrimary5hWindow {
+                    candidates.append((.session, hours, tag))
+                } else if win.isScopedSecondaryWindow && win.hasWeeklyCadence {
+                    candidates.append((.scopedWeekly, hours, "\(tag) scoped · \(win.label)"))
                 }
             }
-            // 2. Banked Reset expiries compete fairly on actual time remaining
             if let bankedH = acc.earliest_banked_expiry_hours, bankedH > 0 {
-                candidates.append((hours: bankedH, provider: acc.provider, hasQuota: true))
+                candidates.append((.usableWeekly, bankedH, tag))
             }
         }
 
-        // Prefer the soonest upcoming weekly reset or banked expiry that still has quota to burn;
-        // if every weekly window is already exhausted, fall back to the soonest recovery reset.
-        let activeCandidates = candidates.filter { $0.hasQuota }
-        let primaryBest = (activeCandidates.isEmpty ? candidates : activeCandidates)
-            .min(by: { $0.hours < $1.hours })
-
-        // Final fallback: soonest active session (5h) reset if no weekly/banked timers exist
-        var fallbackBest: (hours: Double, provider: String)? = nil
-        if primaryBest == nil {
-            for acc in dash.accounts where acc.enabled {
-                for win in acc.windows {
-                    if let resetDate = parseISO8601Date(win.resets_at) {
-                        let hrs = resetDate.timeIntervalSince(now) / 3600.0
-                        if hrs > 0, (fallbackBest == nil || hrs < fallbackBest!.hours) {
-                            fallbackBest = (hours: hrs, provider: acc.provider)
-                        }
-                    }
-                }
-            }
-        }
-
-        if let best = primaryBest.map({ ($0.hours, $0.provider) }) ?? fallbackBest {
-            let h = best.0
-            let tag = providerShortCode(best.1)
+        if let best = candidates.min(by: { ($0.priority.rawValue, $0.hours) < ($1.priority.rawValue, $1.hours) }) {
+            let h = best.hours
+            let tag = best.tag
             let tagPrefix = tag.isEmpty ? "" : "\(tag) "
             if h >= 24 {
                 let d = Int(h / 24)
@@ -397,6 +425,7 @@ private struct PollSequence {
 struct TRRemoteDevice: Decodable {
     let device_id: String
     let last_seen_at: String?
+    let connected: Bool?
 }
 
 /// Mirrors `chat_protocol::RemoteStatus`. Everything beyond the two flags is optional so a
@@ -452,6 +481,9 @@ func remoteStatusSummary(_ status: TRRemoteStatus?, now: Date = Date()) -> Strin
     let devices = status.devices ?? []
     var parts = [mode, devices.count == 1 ? "1 device" : "\(devices.count) devices"]
     let active = devices.filter { device in
+        if let connected = device.connected {
+            return connected
+        }
         guard let seen = parseISO8601Date(device.last_seen_at) else { return false }
         return now.timeIntervalSince(seen) < 120
     }.count
@@ -1074,6 +1106,15 @@ struct MenuBarPopoverView: View {
                                             Text(nativeDisplayText(acc.label))
                                                 .font(.system(size: 12, weight: .medium))
                                                 .lineLimit(1)
+                                            if acc.provider == "claude" && acc.isWeeklyOnly {
+                                                Text("No 5h")
+                                                    .font(.system(size: 9, weight: .medium))
+                                                    .foregroundColor(.secondary)
+                                                    .padding(.horizontal, 4)
+                                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                    .fixedSize()
+                                                    .help("No 5h limit · Weekly cap only")
+                                            }
                                             if acc.provider == "codex" && acc.is_active_local == true {
                                                 Text("ACTIVE")
                                                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
@@ -1267,21 +1308,21 @@ struct MenuBarPopoverView: View {
 
 // MARK: - WKWebView Window Delegate
 
-final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     let accountId: String
     let email: String?
     let interactive: Bool
     var onFinished: (([String: Any]?) -> Void)?
 
     private var window: NSWindow?
-    private var statusLabel: NSTextField?
-    private var webView: WKWebView?
+    fileprivate var statusLabel: NSTextField?
+    fileprivate var webView: WKWebView?
     private var pollTimer: Timer?
     private var timeoutWorkItem: DispatchWorkItem?
-    private var isCompleted = false
-    private var inFlightParse = false
-    private var notFoundChecks = 0
-    private var triedGoogleOneFallback = false
+    fileprivate var isCompleted = false
+    fileprivate var inFlightParse = false
+    fileprivate var notFoundChecks = 0
+    fileprivate var parseTask: URLSessionDataTask?
 
     init(accountId: String, email: String?, interactive: Bool) {
         self.accountId = accountId
@@ -1290,8 +1331,8 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         super.init()
     }
 
-    private static func dataStoreUUID(for key: String) -> UUID {
-        let digest = Array(SHA256.hash(data: Data("nocap-google-billing:\(key.lowercased())".utf8)))
+    private static func dataStoreUUID(for storeKey: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data(storeKey.utf8)))
         var bytes = Array(digest.prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x50
         bytes[8] = (bytes[8] & 0x3F) | 0x80
@@ -1303,12 +1344,17 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         ))
     }
 
-    func start() {
+    fileprivate var accountKey: String {
+        email.flatMap { $0.isEmpty ? nil : $0 } ?? accountId
+    }
+
+    fileprivate func start(provider: String, storeKey: String, initialURLString: String, banner: String) {
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        let storeKey = (email?.isEmpty == false ? email! : accountId)
         if #available(macOS 14.0, *) {
             config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.dataStoreUUID(for: storeKey))
+        } else if provider == "Claude" {
+            config.websiteDataStore = .nonPersistent()
         }
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 540, height: 640), configuration: config)
@@ -1319,24 +1365,24 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
 
         if interactive {
             let container = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 684))
-            let banner = NSView(frame: NSRect(x: 0, y: 640, width: 540, height: 44))
-            banner.wantsLayer = true
-            banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-            banner.autoresizingMask = [.width, .minYMargin]
+            let bannerView = NSView(frame: NSRect(x: 0, y: 640, width: 540, height: 44))
+            bannerView.wantsLayer = true
+            bannerView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            bannerView.autoresizingMask = [.width, .minYMargin]
 
-            let label = NSTextField(labelWithString: bannerInitialText())
+            let label = NSTextField(labelWithString: banner)
             label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
             label.textColor = NSColor.labelColor
             label.lineBreakMode = .byTruncatingTail
             label.frame = NSRect(x: 14, y: 12, width: 512, height: 20)
             label.autoresizingMask = [.width]
-            banner.addSubview(label)
+            bannerView.addSubview(label)
             self.statusLabel = label
 
             wv.frame = NSRect(x: 0, y: 0, width: 540, height: 640)
             wv.autoresizingMask = [.width, .height]
             container.addSubview(wv)
-            container.addSubview(banner)
+            container.addSubview(bannerView)
 
             let win = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 540, height: 684),
@@ -1346,7 +1392,7 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
             )
             win.minSize = NSSize(width: 440, height: 520)
             let emailSuffix = (email?.isEmpty == false) ? " — \(email!)" : ""
-            win.title = "Google 구독 결제일 자동 인식\(emailSuffix)"
+            win.title = "\(provider) 구독 결제일 자동 인식\(emailSuffix)"
             win.center()
             win.isReleasedWhenClosed = false
             win.delegate = self
@@ -1362,15 +1408,6 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
             DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: timeout)
         }
 
-        let targetPlay = "https://play.google.com/store/account/subscriptions?hl=en"
-        let initialURLString: String
-        if interactive, let em = email, !em.isEmpty,
-           let encEmail = em.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let encCont = targetPlay.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            initialURLString = "https://accounts.google.com/AccountChooser?Email=\(encEmail)&continue=\(encCont)"
-        } else {
-            initialURLString = targetPlay
-        }
         if let url = URL(string: initialURLString) {
             wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         }
@@ -1380,12 +1417,7 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         }
     }
 
-    private func bannerInitialText() -> String {
-        if let em = email, !em.isEmpty {
-            return "🔐 \(em) 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
-        }
-        return "🔐 Google 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
-    }
+    fileprivate func inspectCurrentPageIfReady() {}
 
     func windowWillClose(_ notification: Notification) {
         if !isCompleted {
@@ -1402,13 +1434,15 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         timeoutWorkItem?.cancel()
     }
 
-    private func finish(result: [String: Any]?) {
+    fileprivate func finish(result: [String: Any]?) {
         guard !isCompleted else { return }
         isCompleted = true
         pollTimer?.invalidate()
         pollTimer = nil
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
+        parseTask?.cancel()
+        parseTask = nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
@@ -1447,8 +1481,7 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
             return
         }
         let scheme = url.scheme?.lowercased() ?? ""
-        let host = url.host?.lowercased() ?? ""
-        if !interactive && host.contains("accounts.google.com") {
+        if !interactive && shouldAbortSilentNavigation(to: url) {
             // Silent background sync must never hang on login screen when unauthenticated
             decisionHandler(.cancel)
             DispatchQueue.main.async { [weak self] in
@@ -1463,6 +1496,37 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         }
     }
 
+    fileprivate func shouldAbortSilentNavigation(to url: URL) -> Bool { false }
+}
+
+final class GoogleBillingSyncController: BillingSyncController {
+    private var triedGoogleOneFallback = false
+
+    func start() {
+        let targetPlay = "https://play.google.com/store/account/subscriptions?hl=en"
+        let initialURLString: String
+        if interactive, let em = email, !em.isEmpty,
+           let encEmail = em.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let encCont = targetPlay.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            initialURLString = "https://accounts.google.com/AccountChooser?Email=\(encEmail)&continue=\(encCont)"
+        } else {
+            initialURLString = targetPlay
+        }
+        start(provider: "Google", storeKey: "nocap-google-billing:\(accountKey.lowercased())",
+              initialURLString: initialURLString, banner: bannerInitialText())
+    }
+
+    override fileprivate func shouldAbortSilentNavigation(to url: URL) -> Bool {
+        url.host?.lowercased().contains("accounts.google.com") == true
+    }
+
+    private func bannerInitialText() -> String {
+        if let em = email, !em.isEmpty {
+            return "🔐 \(em) 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+        }
+        return "🔐 Google 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let host = webView.url?.host?.lowercased() ?? ""
         if host.contains("accounts.google.com") {
@@ -1473,7 +1537,7 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
         }
     }
 
-    private func inspectCurrentPageIfReady() {
+    override fileprivate func inspectCurrentPageIfReady() {
         guard !isCompleted, !inFlightParse, let wv = webView else { return }
         let host = wv.url?.host?.lowercased() ?? ""
         guard host == "play.google.com" || host == "one.google.com" else { return }
@@ -1587,6 +1651,195 @@ final class GoogleBillingSyncController: NSObject, WKNavigationDelegate, WKUIDel
     }
 }
 
+final class ClaudeBillingSyncController: BillingSyncController {
+    private static let billingURL = "https://claude.ai/settings/billing"
+    var expectedOrgUuid: String?
+    private var matchedResult: [String: Any]?
+
+    private var initialBanner: String {
+        if let email, !email.isEmpty {
+            return "🔐 \(email) 계정으로 claude.ai에 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+        }
+        return "🔐 claude.ai에 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
+    }
+
+    func start() {
+        start(provider: "Claude", storeKey: "nocap-claude-billing:\(accountKey.lowercased())",
+              initialURLString: Self.billingURL, banner: initialBanner)
+    }
+
+    override fileprivate func finish(result: [String: Any]?) {
+        super.finish(result: matchedResult ?? result)
+    }
+
+    override fileprivate func shouldAbortSilentNavigation(to url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        return host == "accounts.google.com" || host == "challenges.cloudflare.com" || host == "auth.claude.ai"
+            || path.hasPrefix("/login") || path.hasPrefix("/signin") || path.hasPrefix("/oauth") || path.hasPrefix("/auth")
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if !interactive, let url = webView.url, shouldAbortSilentNavigation(to: url) {
+            finish(result: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard matchedResult == nil else { return }
+        notFoundChecks = 0
+        if webView.url?.path == "/settings/billing" {
+            statusLabel?.stringValue = "🔎 Claude 결제 설정에서 재결제일을 읽는 중..."
+        } else {
+            statusLabel?.stringValue = initialBanner
+        }
+        inspectCurrentPageIfReady()
+    }
+
+    override fileprivate func inspectCurrentPageIfReady() {
+        guard !isCompleted, !inFlightParse, let wv = webView, let url = wv.url else { return }
+        if shouldAbortSilentNavigation(to: url) {
+            if !interactive { finish(result: nil) }
+            return
+        }
+        let host = url.host?.lowercased() ?? ""
+        guard url.scheme == "https", host == "claude.ai" || host.hasSuffix(".claude.ai"),
+              notFoundChecks < 5 || url.path != "/settings/billing" else { return }
+
+        let script = #"""
+        const { protocol, hostname, pathname } = location;
+        if (protocol !== 'https:' || !(hostname === 'claude.ai' || hostname.endsWith('.claude.ai'))
+            || /^\/(login|oauth|auth)/i.test(pathname)) return null;
+        const ready = document.readyState;
+        const loginControls = document.querySelectorAll('input[name="email"], button');
+        const isLoginPage = Array.from(loginControls).some(el => el.getClientRects().length &&
+          (el.matches('input, form[action*="/login"] button') || /^(log in|sign in|continue with google)$/i.test(el.innerText.trim())));
+        if (isLoginPage || !/^\/settings\/billing\/?$/.test(pathname)) return { ready, isLoginPage };
+
+        // Bound each request so a stalled API still leaves time for the DOM fallback.
+        async function fetchJSON(path) {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 2200);
+          try {
+            const response = await fetch(path, {
+              credentials: 'include', mode: 'same-origin', redirect: 'error', signal: controller.signal
+            });
+            return response.ok ? await response.json() : null;
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+        const [account, organizations] = await Promise.all([fetchJSON('/api/account'), fetchJSON('/api/organizations')]);
+        let detectedEmail = account?.email_address || account?.email;
+        if (!detectedEmail) {
+          const bootstrap = await fetchJSON('/api/bootstrap');
+          detectedEmail = bootstrap?.account?.email_address || bootstrap?.account?.email;
+        }
+        const orgs = Array.isArray(organizations) ? organizations.filter(org => typeof org?.uuid === 'string' && org.uuid) : [];
+        const org = orgs.find(org => org.uuid.toLowerCase() === expectedOrgUuid.toLowerCase())
+          || orgs.find(org => Array.isArray(org.capabilities) && org.capabilities.includes('chat'))
+          || orgs[0];
+        let subscriptionJson = null;
+        if (org) {
+          const prefix = '/api/organizations/' + encodeURIComponent(org.uuid);
+          for (const suffix of ['/subscription_details', '/billing']) {
+            const data = await fetchJSON(prefix + suffix);
+            if (data && typeof data === 'object' && Object.keys(data).length) {
+              subscriptionJson = data;
+              break;
+            }
+          }
+          subscriptionJson ??= org;
+        }
+        const bodyText = document.body ? (document.body.innerText || '').slice(0, 12000) : '';
+        detectedEmail ||= bodyText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0];
+        return { ready, isLoginPage, detectedEmail: detectedEmail || '', detectedOrgUuid: org?.uuid || '',
+                 subscriptionJson, bodyText };
+        """#
+        inFlightParse = true
+        wv.callAsyncJavaScript(script, arguments: ["expectedOrgUuid": expectedOrgUuid ?? ""],
+                               in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, !self.isCompleted else { return }
+            self.inFlightParse = false
+            guard wv.url == url, case .success(let value) = result, let page = value as? [String: Any] else { return }
+            if page["isLoginPage"] as? Bool == true {
+                self.statusLabel?.stringValue = self.initialBanner
+                if !self.interactive { self.finish(result: nil) }
+                return
+            }
+            guard let bodyText = page["bodyText"] as? String else {
+                // Login may land at the chat home instead of returning to settings.
+                if page["ready"] as? String == "complete", ["/", "", "/new"].contains(url.path), !wv.isLoading {
+                    wv.load(URLRequest(url: URL(string: Self.billingURL)!))
+                }
+                return
+            }
+            var payload: [String: Any] = [
+                "detected_email": page["detectedEmail"] as? String ?? "",
+                "detected_org_uuid": page["detectedOrgUuid"] as? String ?? "",
+                "body_text": bodyText,
+                "force_override_manual": self.interactive
+            ]
+            if let subscription = page["subscriptionJson"], !(subscription is NSNull) {
+                payload["subscription_json"] = subscription
+            }
+            self.submit(payload, complete: page["ready"] as? String == "complete")
+        }
+    }
+
+    private func submit(_ payload: [String: Any], complete: Bool) {
+        guard let encodedId = accountId.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: "http://127.0.0.1:4747/api/accounts/\(encodedId)/claude-billing-parse"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        inFlightParse = true
+        parseTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isCompleted else { return }
+                self.parseTask = nil
+                self.inFlightParse = false
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                self.handleParseResult(obj, complete: complete, payload: payload)
+            }
+        }
+        parseTask?.resume()
+    }
+
+    private func handleParseResult(_ obj: [String: Any], complete: Bool, payload: [String: Any]) {
+        switch obj["status"] as? String {
+        case "matched":
+            matchedResult = obj
+            guard interactive else { finish(result: obj); return }
+            inFlightParse = true
+            let iso = obj["next_renewal_date"] as? String ?? ""
+            statusLabel?.stringValue = "✅ Claude 결제일 자동 연동 완료! (\(iso))"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.finish(result: obj) }
+        case "email_mismatch", "account_mismatch":
+            guard interactive else { finish(result: obj); return }
+            notFoundChecks = 0
+            expectedOrgUuid = obj["expected_org_uuid"] as? String ?? expectedOrgUuid
+            let expected = obj["expected_email"] as? String ?? email ?? expectedOrgUuid ?? accountId
+            let detected = [obj["detected_email"], obj["detected_org_uuid"], payload["detected_email"], payload["detected_org_uuid"]]
+                .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "?"
+            statusLabel?.stringValue = "⚠️ 다른 Claude 계정(\(detected))으로 로그인되어 있습니다 — \(expected) 계정으로 전환해 주세요"
+        case "not_found" where complete:
+            notFoundChecks += 1
+            if notFoundChecks >= 5 {
+                guard interactive else { finish(result: obj); return }
+                statusLabel?.stringValue = "ℹ️ Claude 결제 설정에서 재결제일을 찾지 못했습니다. 구독 정보를 확인해 주세요"
+            }
+        default:
+            break
+        }
+    }
+}
+
 private struct ExportDestination {
     let finalURL: URL
     let tempURL: URL
@@ -1611,11 +1864,554 @@ private struct ExportDestination {
     }
 }
 
-enum BackendHealth {
-    case ready, stale, down, portConflict
+enum BackendHealth: Equatable {
+    case ready, down, portConflict
+    case stale(pid: pid_t?)
+}
+
+@MainActor
+final class NocapVoiceBridge: NSObject, WKScriptMessageHandler, AVSpeechSynthesizerDelegate {
+    // Delegate events identify the playback even if AVFoundation copies its utterance.
+    private final class ReplySynthesizer: AVSpeechSynthesizer {
+        let playbackToken = UUID()
+    }
+    private weak var webView: WKWebView?
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private var synthesizer: ReplySynthesizer?
+    private var currentSpeechId: String?
+
+    private var sessionId = 0
+    private var requestId: String?
+    private var recognizer: SFSpeechRecognizer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var analyzerCleanup: ((Bool) -> Void)?
+    private var hasActiveTranscriber = false
+    private var hasTap = false
+    private var latestTranscript = ""
+    private var isStopping = false
+    private var extendedStopOnce = false
+    private var finishAutoSend = false
+    private var silenceTimer: DispatchWorkItem?
+    private var stopDeadline: DispatchWorkItem?
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.protocol == "http",
+              origin.host == "127.0.0.1" || origin.host == "localhost",
+              origin.port == (NocapEndpoint.base.port ?? 4747),
+              let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
+        webView = message.webView
+        let id = body["requestId"] as? String ?? ""
+        let lang = body["lang"] as? String ?? "ko-KR"
+        switch action {
+        case "start":
+            stopSpeaking()
+            clearRecognition()
+            requestId = id
+            finishAutoSend = body["autoSendOnSilence"] as? Bool ?? false
+            authorizeAndStart(lang, sessionId)
+        case "stop" where id == requestId:
+            stopAndCommit(autoSend: body["autoSend"] as? Bool ?? false)
+        case "setAutoSendOnSilence" where id == requestId && !isStopping:
+            finishAutoSend = body["autoSendOnSilence"] as? Bool ?? false
+            resetSilenceTimer()
+        case "cancel" where id == requestId:
+            finish(["type": "cancelled"])
+        case "speak":
+            if let speechId = body["id"] as? String, let text = body["text"] as? String {
+                speak(speechId, text: text, lang: lang)
+            }
+        case "stopSpeak":
+            stopSpeaking()
+        default: break
+        }
+    }
+
+    private func emit(_ event: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: event),
+              let json = String(data: data, encoding: .utf8) else { return }
+        // Check the destination too: a navigation may commit while WebKit queues this evaluation.
+        let port = NocapEndpoint.base.port ?? 4747
+        webView?.evaluateJavaScript("""
+            if (location.origin === 'http://127.0.0.1:\(port)' || location.origin === 'http://localhost:\(port)') {
+                window.__nocapVoiceEvent && window.__nocapVoiceEvent(\(json))
+            }
+            """, completionHandler: nil)
+    }
+
+    private func emitRecognition(_ event: [String: Any]) {
+        guard let requestId else { return }
+        var payload = event
+        payload["sessionId"] = sessionId
+        payload["requestId"] = requestId
+        emit(payload)
+    }
+
+    private nonisolated static func joinSpeechSegments(_ a: String, _ b: String) -> String {
+        let left = a.trimmingCharacters(in: .whitespaces)
+        let right = b.trimmingCharacters(in: .whitespaces)
+        if left.isEmpty { return right }
+        if right.isEmpty { return left }
+        return "\(left) \(right)"
+    }
+
+    private func authorizeAndStart(_ lang: String, _ sid: Int) {
+        Task { @MainActor [weak self] in
+            guard self?.sessionId == sid else { return }
+            let micAllowed = await AVCaptureDevice.requestAccess(for: .audio)
+            guard let self, self.sessionId == sid else { return }
+            guard micAllowed else {
+                self.finish(["type": "error", "code": "not-allowed"])
+                return
+            }
+            // Prefer macOS 26+ standalone on-device SpeechAnalyzer/SpeechTranscriber:
+            // works 100% locally even when Siri and macOS Dictation are disabled in System Settings.
+            if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
+                await self.beginSpeechAnalyzer(lang, sid)
+                return
+            }
+            var status = SFSpeechRecognizer.authorizationStatus()
+            if status == .notDetermined {
+                status = await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { @Sendable status in continuation.resume(returning: status) }
+                }
+            }
+            guard self.sessionId == sid else { return }
+            guard status == .authorized else {
+                self.finish(["type": "error", "code": "not-allowed"])
+                return
+            }
+            self.beginLegacyRecognition(lang, sid)
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private nonisolated static func analyzerAudioTap(
+        targetFormat: AVAudioFormat?,
+        continuation: AsyncStream<AnalyzerInput>.Continuation,
+        report: @escaping @Sendable (Double) -> Void
+    ) -> AVAudioNodeTapBlock {
+        var lastSample: TimeInterval = 0
+        var converter: AVAudioConverter?
+        var converterSourceFormat: AVAudioFormat?
+        return { buffer, _ in
+            guard buffer.frameLength > 0 else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastSample >= 0.05, let samples = buffer.floatChannelData?[0] {
+                lastSample = now
+                var energy: Float = 0
+                for i in 0..<Int(buffer.frameLength) {
+                    let value = samples[i * buffer.stride]
+                    energy += value * value
+                }
+                let db = 10 * log10(max(1e-10, Double(energy) / Double(buffer.frameLength)))
+                let level = max(0, min(1, (db + 50) / 50))
+                report((level * 100).rounded() / 100)
+            }
+            if let dstFormat = targetFormat, buffer.format != dstFormat {
+                if converter == nil || converterSourceFormat != buffer.format {
+                    converter = AVAudioConverter(from: buffer.format, to: dstFormat)
+                    converterSourceFormat = buffer.format
+                }
+                guard let conv = converter else { return }
+                let ratio = dstFormat.sampleRate / max(1, buffer.format.sampleRate)
+                let outCap = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: outCap) else { return }
+                var fed = false
+                var err: NSError?
+                conv.convert(to: outBuf, error: &err) { _, status in
+                    if fed {
+                        status.pointee = .noDataNow
+                        return nil
+                    }
+                    fed = true
+                    status.pointee = .haveData
+                    return buffer
+                }
+                if err == nil, outBuf.frameLength > 0 {
+                    continuation.yield(AnalyzerInput(buffer: outBuf))
+                }
+            } else {
+                guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+                copy.frameLength = buffer.frameLength
+                if let src = buffer.audioBufferList.pointee.mBuffers.mData,
+                   let dst = copy.audioBufferList.pointee.mBuffers.mData {
+                    memcpy(dst, src, Int(buffer.audioBufferList.pointee.mBuffers.mDataByteSize))
+                    continuation.yield(AnalyzerInput(buffer: copy))
+                }
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func beginSpeechAnalyzer(_ lang: String, _ sid: Int) async {
+        var resolvedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: lang))
+        if resolvedLocale == nil {
+            resolvedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US"))
+        }
+        guard let locale = resolvedLocale else {
+            beginLegacyRecognition(lang, sid)
+            return
+        }
+        guard sessionId == sid else { return }
+        let transcriber = SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults],
+            attributeOptions: []
+        )
+        if await AssetInventory.status(forModules: [transcriber]) != .installed {
+            do {
+                if let installReq = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    try await installReq.downloadAndInstall()
+                }
+            } catch {
+                guard sessionId == sid else { return }
+                finish(["type": "error", "code": "unavailable"])
+                return
+            }
+        }
+        guard sessionId == sid else { return }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        guard sessionId == sid else { return }
+
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let resultsTask = Task { @MainActor [weak self] in
+            var committed = ""
+            do {
+                for try await result in transcriber.results {
+                    guard let self, self.sessionId == sid else { return }
+                    let chunk = String(result.text.characters)
+                    let full: String
+                    if result.isFinal {
+                        committed = Self.joinSpeechSegments(committed, chunk)
+                        full = committed
+                    } else {
+                        full = Self.joinSpeechSegments(committed, chunk)
+                    }
+                    let changed = full != self.latestTranscript
+                    self.latestTranscript = full
+                    self.emitRecognition(["type": "result", "text": full, "isFinal": false])
+                    if changed {
+                        if self.isStopping && !self.extendedStopOnce {
+                            self.extendedStopOnce = true
+                            self.scheduleStopDeadline(afterMs: 140)
+                        } else {
+                            self.resetSilenceTimer()
+                        }
+                    }
+                }
+                guard let self, self.sessionId == sid else { return }
+                self.finishTranscript()
+            } catch {
+                guard let self, self.sessionId == sid else { return }
+                if Task.isCancelled || self.isStopping || !self.latestTranscript.isEmpty {
+                    self.finishTranscript()
+                } else {
+                    self.finish(["type": "error", "code": "recognition-failed"])
+                }
+            }
+        }
+        var finalized = false
+        analyzerCleanup = { graceful in
+            guard !finalized else { return }
+            finalized = true
+            continuation.finish()
+            if graceful {
+                Task { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
+            } else {
+                resultsTask.cancel()
+                Task { await analyzer.cancelAndFinishNow() }
+            }
+        }
+        hasActiveTranscriber = true
+        do {
+            try await analyzer.start(inputSequence: stream)
+        } catch {
+            guard sessionId == sid else { return }
+            finish(["type": "error", "code": "recognition-failed"])
+            return
+        }
+        guard sessionId == sid else { return }
+
+        guard startAudioEngine(sid: sid, tapBlock: Self.analyzerAudioTap(
+            targetFormat: targetFormat,
+            continuation: continuation
+        ) { [weak self] level in
+            DispatchQueue.main.async {
+                guard let self, self.sessionId == sid, !self.isStopping else { return }
+                self.emitRecognition(["type": "level", "level": level])
+            }
+        }) else { return }
+
+        emitRecognition(["type": "listening"])
+    }
+
+    // The tap runs on the audio thread. Only meter samples cross over to the UI thread.
+    private nonisolated static func audioTap(_ request: SFSpeechAudioBufferRecognitionRequest,
+                                             report: @escaping @Sendable (Double) -> Void) -> AVAudioNodeTapBlock {
+        var lastSample: TimeInterval = 0
+        return { buffer, _ in
+            request.append(buffer)
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastSample >= 0.05, let samples = buffer.floatChannelData?[0],
+                  buffer.frameLength > 0 else { return }
+            lastSample = now
+            var energy: Float = 0
+            for i in 0..<Int(buffer.frameLength) {
+                let value = samples[i * buffer.stride]
+                energy += value * value
+            }
+            let db = 10 * log10(max(1e-10, Double(energy) / Double(buffer.frameLength)))
+            let level = max(0, min(1, (db + 50) / 50))
+            report((level * 100).rounded() / 100)
+        }
+    }
+
+    private func startAudioEngine(sid: Int, tapBlock: @escaping AVAudioNodeTapBlock) -> Bool {
+        let eng = AVAudioEngine()
+        engine = eng
+        let input = eng.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            finish(["type": "error", "code": "audio-capture"])
+            return false
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionId == sid else { return }
+                if self.isStopping || !self.latestTranscript.isEmpty {
+                    self.finishTranscript()
+                } else {
+                    self.finish(["type": "error", "code": "audio-capture"])
+                }
+            }
+        }
+        // Pass nil format so AVAudioEngine binds to the live hardware bus format without sample-rate NSExceptions.
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: tapBlock)
+        hasTap = true
+        do {
+            eng.prepare()
+            try eng.start()
+            return true
+        } catch {
+            finish(["type": "error", "code": "audio-capture"])
+            return false
+        }
+    }
+
+    private func beginLegacyRecognition(_ lang: String, _ sid: Int) {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            finish(["type": "error", "code": "unavailable"])
+            return
+        }
+        self.recognizer = recognizer
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        request = req
+        req.shouldReportPartialResults = true
+        req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        if #available(macOS 13.0, *) { req.addsPunctuation = true }
+
+        guard startAudioEngine(sid: sid, tapBlock: Self.audioTap(req) { [weak self] level in
+            DispatchQueue.main.async {
+                guard let self, self.sessionId == sid, !self.isStopping else { return }
+                self.emitRecognition(["type": "level", "level": level])
+            }
+        }) else { return }
+
+        hasActiveTranscriber = true
+        emitRecognition(["type": "listening"])
+        task = recognizer.recognitionTask(with: req) { @Sendable [weak self] result, error in
+            let text = result?.bestTranscription.formattedString
+            let final = result?.isFinal == true
+            let nsError = error as NSError?
+            DispatchQueue.main.async {
+                guard let self, self.sessionId == sid else { return }
+                if let text {
+                    let changed = text != self.latestTranscript
+                    self.latestTranscript = text
+                    self.emitRecognition(["type": "result", "text": text, "isFinal": final])
+                    if final {
+                        self.finishTranscript()
+                        return
+                    }
+                    if changed {
+                        if self.isStopping && !self.extendedStopOnce {
+                            self.extendedStopOnce = true
+                            self.scheduleStopDeadline(afterMs: 140)
+                        } else {
+                            self.resetSilenceTimer()
+                        }
+                    }
+                }
+                if let nsError {
+                    let desc = nsError.localizedDescription.lowercased()
+                    if (nsError.domain == "kLSRErrorDomain" && nsError.code == 201)
+                        || desc.contains("siri and dictation are disabled") {
+                        self.finish(["type": "error", "code": "dictation-disabled"])
+                        return
+                    }
+                    let quietSilence = nsError.code == 1110 || nsError.code == 203 || nsError.code == 216
+                        || desc.contains("no speech") || desc.contains("cancel")
+                    if self.isStopping || !self.latestTranscript.isEmpty || quietSilence {
+                        self.finishTranscript()
+                    } else {
+                        self.finish(["type": "error", "code": "recognition-failed"])
+                    }
+                }
+            }
+        }
+    }
+
+    private func resetSilenceTimer() {
+        silenceTimer?.cancel()
+        guard finishAutoSend, !isStopping, !latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let sid = sessionId
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionId == sid else { return }
+            self.stopAndCommit(autoSend: true)
+        }
+        silenceTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: timer)
+    }
+
+    private func stopInput(gracefulAnalyzer: Bool) {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        if let eng = engine {
+            if eng.isRunning { eng.stop() }
+            if hasTap {
+                eng.inputNode.removeTap(onBus: 0)
+                hasTap = false
+                request?.endAudio()
+            }
+        }
+        engine = nil
+        analyzerCleanup?(gracefulAnalyzer)
+        if !gracefulAnalyzer { analyzerCleanup = nil }
+    }
+
+    private func scheduleStopDeadline(afterMs: Int) {
+        stopDeadline?.cancel()
+        let sid = sessionId
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionId == sid else { return }
+            self.finishTranscript()
+        }
+        stopDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(afterMs), execute: deadline)
+    }
+
+    private func stopAndCommit(autoSend: Bool) {
+        guard !isStopping else { return }
+        isStopping = true
+        extendedStopOnce = false
+        finishAutoSend = autoSend
+        silenceTimer?.cancel()
+        stopInput(gracefulAnalyzer: true)
+        guard hasActiveTranscriber else { finishTranscript(); return } // Still waiting for permission/setup.
+        scheduleStopDeadline(afterMs: 260)
+    }
+
+    private func finishTranscript() {
+        finish(["type": "end", "text": latestTranscript, "autoSend": finishAutoSend])
+    }
+
+    private func finish(_ event: [String: Any]) {
+        emitRecognition(event)
+        clearRecognition()
+    }
+
+    private func clearRecognition() {
+        sessionId += 1
+        requestId = nil
+        silenceTimer?.cancel()
+        silenceTimer = nil
+        stopDeadline?.cancel()
+        stopDeadline = nil
+        stopInput(gracefulAnalyzer: false)
+        analyzerCleanup = nil
+        hasActiveTranscriber = false
+        task?.cancel()
+        task = nil
+        request = nil
+        recognizer = nil
+        latestTranscript = ""
+        isStopping = false
+        extendedStopOnce = false
+    }
+
+    func stopAll() {
+        if requestId != nil { finish(["type": "cancelled"]) }
+        stopSpeaking()
+    }
+
+    private func speak(_ id: String, text: String, lang: String) {
+        stopAll()
+        let prefix = lang.split(separator: "-").first?.lowercased()
+        let voices = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.split(separator: "-").first?.lowercased() == prefix
+        }
+        guard let voice = voices.max(by: {
+            ($0.quality.rawValue, $0.language == lang ? 1 : 0) < ($1.quality.rawValue, $1.language == lang ? 1 : 0)
+        }) ?? AVSpeechSynthesisVoice(language: lang) else {
+            emit(["type": "tts_error", "id": id])
+            return
+        }
+        let line = AVSpeechUtterance(string: text)
+        line.voice = voice
+        line.rate = AVSpeechUtteranceDefaultSpeechRate
+        currentSpeechId = id
+        let speaker = ReplySynthesizer()
+        speaker.delegate = self
+        synthesizer = speaker
+        speaker.speak(line)
+    }
+
+    private func stopSpeaking() {
+        guard let id = currentSpeechId else { return }
+        emit(["type": "tts_end", "id": id])
+        currentSpeechId = nil
+        synthesizer?.delegate = nil
+        synthesizer?.stopSpeaking(at: .immediate)
+        synthesizer = nil
+    }
+
+    private nonisolated func speechEvent(_ type: String, _ sender: AVSpeechSynthesizer) {
+        guard let token = (sender as? ReplySynthesizer)?.playbackToken else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.synthesizer?.playbackToken == token, let id = self.currentSpeechId else { return }
+            self.emit(["type": type, "id": id])
+            if type != "tts_start" {
+                self.currentSpeechId = nil
+                self.synthesizer = nil
+            }
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        speechEvent("tts_start", synthesizer)
+    }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        speechEvent("tts_end", synthesizer)
+    }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        speechEvent("tts_error", synthesizer)
+    }
 }
 
 final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+    let voiceBridge = NocapVoiceBridge()
     private var retryCount = 0
     private var retryPending = false
     /// Bumped on every successful load so a retry queued before it never reloads a healthy page.
@@ -1630,6 +2426,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     private var backendProblem: String?
     var onDashboardFinished: (() -> Void)?
     var onSyncRequested: (() -> Void)?
+    var onClaudeBillingRequested: ((String, String?, Bool, String?) -> Void)?
     var onGoogleBillingRequested: ((String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
     /// Asked (rate-limited by the owner) to make sure the server is up while the page keeps failing to load.
@@ -1661,6 +2458,19 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let body = message.body as? [String: Any]
+        if message.name == "nocapClaudeBilling" || (message.name == "nocapSync" && body?["action"] as? String == "syncClaudeBilling") {
+            guard message.frameInfo.isMainFrame,
+                  let originURL = message.frameInfo.request.url, Self.isLocalNocapURL(originURL),
+                  let body, let accountId = body["accountId"] as? String, !accountId.isEmpty else { return }
+            let email = body["email"] as? String
+            let interactive = body["interactive"] as? Bool ?? true
+            let expectedOrgUuid = body["expectedOrgUuid"] as? String
+            DispatchQueue.main.async { [weak self] in
+                self?.onClaudeBillingRequested?(accountId, email, interactive, expectedOrgUuid)
+            }
+            return
+        }
         if message.name == "nocapSync" {
             DispatchQueue.main.async { [weak self] in
                 self?.onSyncRequested?()
@@ -1682,6 +2492,24 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    @available(macOS 12.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let localHost = origin.host == "127.0.0.1" || origin.host == "localhost"
+        let expectedPort = NocapEndpoint.base.port ?? 4747
+        let allowed = frame.isMainFrame
+            && origin.`protocol` == "http"
+            && origin.port == expectedPort
+            && localHost
+            && type == .microphone
+        decisionHandler(allowed ? .grant : .deny)
     }
 
     func webView(
@@ -1891,8 +2719,13 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        voiceBridge.stopAll()
+    }
+
     /// The WebContent process was killed (memory pressure, long sleep): the window is blank until reloaded.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        voiceBridge.stopAll()
         retryCount = 0
         loadGeneration &+= 1
         loadDashboard(in: webView)
@@ -2084,6 +2917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var backendProcess: Process?
     private var lastBackendRestart = Date.distantPast
     private var notificationTimer: Timer?
+    private var activeClaudeBillingSyncs: [String: ClaudeBillingSyncController] = [:]
+    private var lastSilentClaudeBillingSync: [String: Date] = [:]
     private var activeGoogleBillingSyncs: [String: GoogleBillingSyncController] = [:]
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
     private var suppressReopenUntil = Date.distantPast
@@ -2149,9 +2984,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
             self?.maybeRunSilentGoogleBillingSync()
+            self?.maybeRunSilentClaudeBillingSync()
         }
         Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
             self?.maybeRunSilentGoogleBillingSync()
+            self?.maybeRunSilentClaudeBillingSync()
         }
     }
 
@@ -2261,6 +3098,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             }
             lastSilentGoogleBillingSync[acc.id] = now
             startGoogleBillingSync(accountId: acc.id, email: acc.email, interactive: false)
+        }
+    }
+
+    private func startClaudeBillingSync(accountId: String, email: String?, interactive: Bool, expectedOrgUuid: String? = nil) {
+        if let existing = activeClaudeBillingSyncs[accountId] {
+            guard interactive else { return }
+            existing.onFinished = nil
+            existing.cancel()
+        }
+
+        let account = store.dashboard?.accounts.first { $0.id == accountId }
+        let controller = ClaudeBillingSyncController(accountId: accountId, email: email ?? account?.email, interactive: interactive)
+        controller.expectedOrgUuid = expectedOrgUuid ?? account?.external_account_id
+        activeClaudeBillingSyncs[accountId] = controller
+        controller.onFinished = { [weak self, weak controller] result in
+            guard let self, let controller, self.activeClaudeBillingSyncs[accountId] === controller else { return }
+            self.activeClaudeBillingSyncs.removeValue(forKey: accountId)
+            var payload = result ?? ["status": "cancelled"]
+            payload["account_id"] = accountId
+            if payload["status"] as? String == "matched" {
+                self.store.refresh(forceBackend: false)
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: payload),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                let js = "typeof window.__nocapOnClaudeBillingSynced === 'function' && window.__nocapOnClaudeBillingSynced(\(jsonStr));"
+                self.webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+        controller.start()
+    }
+
+    private func maybeRunSilentClaudeBillingSync() {
+        guard let dash = store.dashboard else { return }
+        let now = Date()
+        for acc in dash.accounts where acc.enabled && acc.provider == "claude" && acc.billing?.renewal_source != "manual" {
+            guard activeClaudeBillingSyncs[acc.id] == nil else { continue }
+            if let last = lastSilentClaudeBillingSync[acc.id], now.timeIntervalSince(last) < 12 * 3600 { continue }
+            lastSilentClaudeBillingSync[acc.id] = now
+            startClaudeBillingSync(accountId: acc.id, email: acc.email, interactive: false)
         }
     }
 
@@ -2736,8 +3612,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         store.stopPolling()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         updateSleepAssertion(keepAwake: false)
+        webDelegate.voiceBridge.stopAll()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapVoice")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapSync")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapGoogleBilling")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapClaudeBilling")
+        for controller in activeClaudeBillingSyncs.values {
+            controller.onFinished = nil
+            controller.cancel()
+        }
+        activeClaudeBillingSyncs.removeAll()
         backendQueue.sync {
             if let proc = backendProcess, proc.isRunning {
                 proc.terminate()
@@ -2937,13 +3821,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         let config = WKWebViewConfiguration()
         let bridgeScript = WKUserScript(
-            source: "window.__nocapNativeGoogleBilling = true;",
+            source: "window.__nocapNativeGoogleBilling = true; window.__nocapNativeClaudeBilling = true;",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
         config.userContentController.addUserScript(bridgeScript)
+        config.userContentController.addUserScript(WKUserScript(
+            source: "window.__NOCAP_NATIVE_VOICE__ = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true
+        ))
+        config.userContentController.add(webDelegate.voiceBridge, name: "nocapVoice")
         config.userContentController.add(webDelegate, name: "nocapSync")
         config.userContentController.add(webDelegate, name: "nocapGoogleBilling")
+        config.userContentController.add(webDelegate, name: "nocapClaudeBilling")
         webDelegate.checkBackend = { [weak self] completion in
             guard let self = self else { completion(.down); return }
             self.backendQueue.async {
@@ -2956,6 +3845,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self?.store.refresh(forceBackend: false)
             self?.store.refreshKeepAwakeSignals()
             self?.drainPendingNotifications()
+        }
+        webDelegate.onClaudeBillingRequested = { [weak self] accountId, email, interactive, expectedOrgUuid in
+            self?.startClaudeBillingSync(accountId: accountId, email: email, interactive: interactive, expectedOrgUuid: expectedOrgUuid)
         }
         webDelegate.onGoogleBillingRequested = { [weak self] accountId, email, interactive in
             self?.startGoogleBillingSync(accountId: accountId, email: email, interactive: interactive)
@@ -3009,13 +3901,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        for controller in activeClaudeBillingSyncs.values {
+            controller.cancel()
+        }
         // Keep running in menu bar when window is closed
+        webDelegate.voiceBridge.stopAll()
         sender.orderOut(nil)
         return false
     }
 
     private var bundleVersion: String? {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")
+        return NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String
     }
 
     private func terminateDuplicateInstances() {
@@ -3071,15 +3968,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             // Only a refused connection proves nothing is listening. A timeout means a server may be alive
             // but busy; calling that "down" would spawn a second server that cannot bind the port.
             if statusSnapshot != 0 { return .portConflict }
-            return refusedSnapshot ? .down : .stale
+            return refusedSnapshot ? .down : .stale(pid: nil)
         }
 
         guard let data = dataSnapshot, let status = NocapHealth.verified(data) else {
             return .portConflict
         }
-        if status.ui_ok == false { return .stale }
+        if status.ui_ok == false { return .stale(pid: status.pid) }
         if let expected = bundleVersion, !expected.isEmpty, status.version != expected {
-            return .stale
+            return .stale(pid: status.pid)
         }
 
         // Also verify GET / actually serves the UI HTML (not a 404 from an orphaned .app.bak cwd)
@@ -3106,7 +4003,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         lock.lock()
         let rootOkSnapshot = rootOk
         lock.unlock()
-        return rootOkSnapshot ? .ready : .stale
+        return rootOkSnapshot ? .ready : .stale(pid: status.pid)
+    }
+
+    private func terminateBundledServer(_ pid: pid_t) -> Bool {
+        guard pid > 1, let resources = Bundle.main.resourceURL else { return false }
+        let expected = resources.appendingPathComponent("nocap-server").resolvingSymlinksInPath()
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let size = UInt32(path.count)
+        guard proc_pidpath(pid, &path, size) > 0 else { return false }
+        let actual = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath()
+        guard actual.path == expected.path else { return false }
+        return kill(pid, SIGTERM) == 0
     }
 
     private func stopStaleBackendsLocked() {
@@ -3130,7 +4038,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         var failures = 1
         while true {
             Thread.sleep(forTimeInterval: 1.5)
-            switch probeBackendHealth(timeout: 2.0) {
+            let health = probeBackendHealth(timeout: 2.0)
+            switch health {
             case .ready:
                 return .ready
             case .portConflict:
@@ -3140,7 +4049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             case .stale:
                 failures += 1
                 if failures >= 3, Date().timeIntervalSince(started) >= 3.0 {
-                    return .stale
+                    return health
                 }
             }
         }
@@ -3149,15 +4058,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     /// Must ONLY be called on `backendQueue` (serializes process spawn/stop cleanly).
     private func ensureBackendRunningLocked() {
         var health = probeBackendHealth(timeout: 0.5)
-        if health == .stale {
+        if case .stale = health {
             health = confirmBackendStaleLocked()
         }
         switch health {
         case .ready, .portConflict:
             return
-        case .stale:
-            guard backendProcess?.isRunning == true else { return }
-            stopStaleBackendsLocked()
+        case .stale(let pid):
+            if backendProcess?.isRunning == true {
+                stopStaleBackendsLocked()
+            } else {
+                guard let pid, terminateBundledServer(pid) else { return }
+                for _ in 0..<30 {
+                    if probeBackendHealth(timeout: 0.2) == .down { break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
             guard probeBackendHealth() == .down else { return }
         case .down:
             break
@@ -3172,6 +4088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         proc.currentDirectoryURL = resDir
         proc.standardInput = FileHandle.nullDevice
         var env = ProcessInfo.processInfo.environment
+        env["NOCAP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         if AXIsProcessTrusted() {
             env["NOCAP_PARENT_AX"] = "1"
         }

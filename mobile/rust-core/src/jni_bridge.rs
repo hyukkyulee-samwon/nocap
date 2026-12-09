@@ -93,6 +93,17 @@ fn slot(id: jlong) -> Option<Arc<HandleSlot>> {
     lock(&HANDLES).get(&id).cloned()
 }
 
+fn with_handle<T>(
+    handle: jlong,
+    fallback: T,
+    call: impl FnOnce(Option<&MobileCoreEngine>) -> T,
+) -> T {
+    guarded(fallback, || {
+        let slot = slot(handle);
+        call(slot.as_ref().map(|slot| &slot.engine))
+    })
+}
+
 fn dispatch(vm: JavaVM, rx: Receiver<Wake>, ready: SyncSender<bool>) {
     let Ok(mut env) = vm.attach_current_thread_permanently() else {
         let _ = ready.send(false);
@@ -261,13 +272,13 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeConnect(
     endpoint: JString,
     bearer: JString,
 ) {
-    guarded((), || {
-        if let (Some(slot), Some(endpoint), Some(bearer)) = (
-            slot(handle),
+    with_handle(handle, (), |engine| {
+        if let (Some(engine), Some(endpoint), Some(bearer)) = (
+            engine,
             string(&mut env, &endpoint),
             string(&mut env, &bearer),
         ) {
-            let _ = slot.engine.connect(&endpoint, &bearer);
+            let _ = engine.connect(&endpoint, &bearer);
         }
     })
 }
@@ -278,38 +289,143 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDisconnect(
     _class: JClass,
     handle: jlong,
 ) {
-    guarded((), || {
-        if let Some(slot) = slot(handle) {
-            slot.engine.disconnect();
+    with_handle(handle, (), |engine| {
+        if let Some(engine) = engine {
+            engine.disconnect();
         }
     })
 }
 
-// The three exports below are bound by name on first call rather than through
+// These exports are bound by name on first call rather than through
 // RegisterNatives, which fails the whole library load when the installed
 // NativeCore class does not declare one of the registered methods.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchSessionTranscript(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     endpoint: JString,
     bearer: JString,
     provider: JString,
     session_id: JString,
 ) -> jstring {
+    json_call(env, |env| {
+        Some(MobileCoreEngine::fetch_session_transcript(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            &string(env, &provider)?,
+            &string(env, &session_id)?,
+        ))
+    })
+}
+
+fn json_call(mut env: JNIEnv, call: impl FnOnce(&mut JNIEnv) -> Option<String>) -> jstring {
     guarded(ptr::null_mut(), || {
-        let response = match (
-            string(&mut env, &endpoint),
-            string(&mut env, &bearer),
-            string(&mut env, &provider),
-            string(&mut env, &session_id),
-        ) {
-            (Some(endpoint), Some(bearer), Some(provider), Some(id)) => {
-                MobileCoreEngine::fetch_session_transcript(&endpoint, &bearer, &provider, &id)
-            }
-            _ => r#"{"ok":false,"error":"invalid_command"}"#.into(),
-        };
-        java_string(&env, &response)
+        let response = call(&mut env);
+        java_string(
+            &env,
+            response
+                .as_deref()
+                .unwrap_or(r#"{"ok":false,"error":"invalid_command"}"#),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchQuotas(
+    env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    lang: JString,
+    range: JString,
+) -> jstring {
+    json_call(env, |env| {
+        Some(crate::fetch_remote_quotas(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            &string(env, &lang)?,
+            &string(env, &range)?,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeRefreshQuotas(
+    env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    account_id: JString,
+    lang: JString,
+    range: JString,
+) -> jstring {
+    json_call(env, |env| {
+        Some(crate::refresh_remote_quotas(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            &string(env, &account_id)?,
+            &string(env, &lang)?,
+            &string(env, &range)?,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeStart5h(
+    env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    account_id: JString,
+    window_id: JString,
+    lang: JString,
+    range: JString,
+) -> jstring {
+    json_call(env, |env| {
+        Some(crate::start_remote_5h(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            &string(env, &account_id)?,
+            &string(env, &window_id)?,
+            &string(env, &lang)?,
+            &string(env, &range)?,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeActivateAccount(
+    env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    provider: JString,
+    account_id: JString,
+) -> jstring {
+    json_call(env, |env| {
+        Some(crate::activate_remote_account(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            &string(env, &provider)?,
+            &string(env, &account_id)?,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeToggleRemoteNotifications(
+    env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    bearer: JString,
+    enabled: jboolean,
+) -> jstring {
+    json_call(env, |env| {
+        Some(crate::toggle_remote_notifications(
+            &string(env, &endpoint)?,
+            &string(env, &bearer)?,
+            enabled != 0,
+        ))
     })
 }
 
@@ -319,9 +435,9 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeNetworkChange
     _class: JClass,
     handle: jlong,
 ) {
-    guarded((), || {
-        if let Some(slot) = slot(handle) {
-            slot.engine.network_changed();
+    with_handle(handle, (), |engine| {
+        if let Some(engine) = engine {
+            engine.network_changed();
         }
     })
 }
@@ -332,9 +448,9 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDismissError(
     _class: JClass,
     handle: jlong,
 ) {
-    guarded((), || {
-        if let Some(slot) = slot(handle) {
-            slot.engine.dismiss_error();
+    with_handle(handle, (), |engine| {
+        if let Some(engine) = engine {
+            engine.dismiss_error();
         }
     })
 }
@@ -363,16 +479,46 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePair(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePairReplacing(
+    mut env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    invite_code: JString,
+    device_name: JString,
+    replace_bearer: JString,
+) -> jstring {
+    guarded(ptr::null_mut(), || {
+        let response = match (
+            string(&mut env, &endpoint),
+            string(&mut env, &invite_code),
+            string(&mut env, &device_name),
+        ) {
+            (Some(endpoint), Some(code), Some(name)) => {
+                let bearer = string(&mut env, &replace_bearer);
+                MobileCoreEngine::pair_device_replacing(
+                    &endpoint,
+                    &code,
+                    &name,
+                    bearer.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                )
+            }
+            _ => r#"{"ok":false,"error":"Invalid pairing arguments"}"#.into(),
+        };
+        java_string(&env, &response)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSendCommand(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
     command_json: JString,
 ) -> jboolean {
-    guarded(0, || {
-        slot(handle)
+    with_handle(handle, 0, |engine| {
+        engine
             .zip(string(&mut env, &command_json))
-            .is_some_and(|(s, cmd)| s.engine.send_command_json(&cmd).is_ok())
+            .is_some_and(|(engine, cmd)| engine.send_command_json(&cmd).is_ok())
             .into()
     })
 }
@@ -384,9 +530,9 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSelectThread(
     handle: jlong,
     thread_id: JString,
 ) {
-    guarded((), || {
-        if let (Some(slot), Some(id)) = (slot(handle), string(&mut env, &thread_id)) {
-            slot.engine.select_thread(&id);
+    with_handle(handle, (), |engine| {
+        if let (Some(engine), Some(id)) = (engine, string(&mut env, &thread_id)) {
+            engine.select_thread(&id);
         }
     })
 }
@@ -397,9 +543,9 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDrainState(
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    guarded(ptr::null_mut(), || {
-        let json = slot(handle)
-            .map(|s| s.engine.drain_snapshot_json())
+    with_handle(handle, ptr::null_mut(), |engine| {
+        let json = engine
+            .map(MobileCoreEngine::drain_snapshot_json)
             .unwrap_or_else(|| "{}".into());
         java_string(&env, &json)
     })

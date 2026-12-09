@@ -107,7 +107,11 @@ function ReportSelector<T extends string>({ label, options, value, onChange }: {
 
 function UtilizationBar({ value, color }: { value: number | null | undefined; color: string }) {
   return (
-    <div aria-hidden="true" className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[var(--border)]">
+    <div
+      aria-hidden="true"
+      className="mt-2.5 h-1.5 overflow-hidden rounded-full"
+      style={{ backgroundColor: `color-mix(in srgb, ${color} 14%, var(--surface-subtle))` }}
+    >
       <div className="h-full rounded-full" style={{ width: `${Math.max(0, Math.min(100, value ?? 0))}%`, backgroundColor: color }} />
     </div>
   );
@@ -137,7 +141,7 @@ function AccountCard({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: bool
           <strong className="text-[var(--ok-ink)]">{ko ? '본전 100% 회수' : '100% recovered'}</strong>
         ) : null}
       </div>
-      <UtilizationBar value={barPct} color={style.color} />
+      <UtilizationBar value={barPct} color={providerMeta(acc.provider).dotColor} />
       <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
         <span>{ko ? `구독 ${usd(acc.period_subscription_usd)}` : `${usd(acc.period_subscription_usd)} subscription`}
           {util != null
@@ -167,7 +171,7 @@ function ServiceCard({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
         <strong>{row.provider_name}</strong>
         <span className={badgeClass} style={style}>{label}</span>
       </div>
-      <UtilizationBar value={util} color={style.color} />
+      <UtilizationBar value={util} color={providerMeta(row.provider).dotColor} />
       <p className="mt-2 font-medium">
         {ko ? '구독 ' : 'Subscription '}{usd(row.period_subscription_usd ?? row.monthly_subscription_usd)}
         {util != null && row.utilized_usd != null && (ko ? ` 중 ${usd(row.utilized_usd)} 활용` : ` · ${usd(row.utilized_usd)} used`)}

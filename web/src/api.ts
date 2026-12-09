@@ -9,7 +9,6 @@ import type {
   ApprovalResolution,
   CreateHarnessThreadRequest,
   GitStatusInfo,
-  GitWorktreeInfo,
   HarnessThreadSummary,
   ProviderCapabilities,
   ProviderSettings,
@@ -32,7 +31,6 @@ import type {
   ProbeResetResp,
   PromoEvent,
   ProviderKind,
-  SendSessionPromptResp,
   ServiceStatusItem,
   SessionDetail,
   SessionSummary,
@@ -40,7 +38,12 @@ import type {
   TelegramStatus,
   UpdateStatus,
   UsageAnalytics,
+  AccountPerksSummary,
+  ApiCreditsStatusResponse,
+  StudioRunRequest,
+  StudioRunResponse,
 } from './types';
+import type { Lang } from './i18n';
 
 interface ActivateAccountResponse {
   ok: boolean;
@@ -140,8 +143,6 @@ export const api = {
     request<{ ok: boolean }>(`/api/harness/approvals/${encodeURIComponent(id)}`, post(resolution)),
   getGitStatus: (cwd: string) =>
     request<GitStatusInfo>(`/api/harness/git-status?cwd=${encodeURIComponent(cwd)}`),
-  createWorktree: (cwd: string, name?: string) =>
-    request<GitWorktreeInfo>('/api/harness/worktrees', post({ cwd, name })),
   removeWorktree: (path: string) =>
     request<{ ok: boolean }>('/api/harness/worktrees', { method: 'DELETE', body: JSON.stringify({ path }) }),
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
@@ -196,6 +197,7 @@ export const api = {
       task_tags?: string[];
       enabled?: boolean;
       billing?: BillingInfo;
+      auto_renew?: boolean;
       manual_banked_resets?: BankedResetCredit[];
       session_remaining?: number | null;
       session_resets_at?: string | null;
@@ -294,32 +296,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }, slow),
-  sendSessionPrompt: (payload: {
-    provider: ProviderKind;
-    session_id: string;
-    resume_id?: string | null;
-    cwd?: string | null;
-    prompt: string;
-    auto_send?: boolean;
-  }) =>
-    request<SendSessionPromptResp>('/api/sessions/send', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }, slow),
   stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) =>
     request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  startNewSession: (payload: { provider: ProviderKind; cwd?: string | null; prompt: string }) =>
-    request<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
-      '/api/sessions/new',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      slow,
-    ),
   getSetupStatus: () => request<SetupStatus>('/api/setup/status'),
   getServiceStatus: () => request<ServiceStatusItem[]>('/api/status'),
   openMacSettings: (pane: 'accessibility' | 'notifications') =>
@@ -379,6 +360,108 @@ export const api = {
       { method: 'POST' },
       slow,
     ),
+  /** `null` clears the override so the daemon falls back to its inferred country. */
+  updateRegion: (default_country: string | null, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      default_country: string | null;
+      resolved_default_country: string;
+      dashboard: DashboardResponse;
+    }>(`/api/settings/region?lang=${lang}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ default_country }),
+    }),
+  getPerks: (country?: string, lang: Lang = 'en') => {
+    const query = new URLSearchParams({ lang });
+    if (country) query.set('country', country);
+    return request<{
+      default_country: string | null;
+      resolved_default_country: string;
+      accounts: { account_id: string; perks: AccountPerksSummary }[];
+    }>('/api/perks?' + query);
+  },
+  setPerkClaimed: (accountId: string, perkId: string, claimed: boolean, lang: Lang = 'en') =>
+    request<{ ok: boolean; perk_id: string; claimed: boolean; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/perks/${encodeURIComponent(perkId)}/claim?lang=${lang}`,
+      post({ claimed }),
+    ),
+  openPerkAction: (
+    accountId: string,
+    perkId: string,
+    target?: 'claim' | 'keys' | 'balance' | 'playground',
+    browser?: string,
+  ) => {
+    const body: Record<string, string> = {};
+    if (target) body.target = target;
+    if (browser) body.browser = browser;
+    return request<{ ok: boolean; url: string; browser: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/perks/${encodeURIComponent(perkId)}/open`,
+      post(body),
+    );
+  },
+  getApiCreditsStatus: () => request<ApiCreditsStatusResponse>('/api/api-credits/status'),
+  discoverLocalApiKeys: (lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      imported: number;
+      scanned_candidates: number;
+      skipped_ambiguous: number;
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(`/api/api-credits/discover-keys?lang=${lang}`, post({}), slow),
+  openAccountApiKeysPage: (accountId: string, browser?: string) => {
+    const body: Record<string, string> = {};
+    if (browser) body.browser = browser;
+    return request<{
+      ok: boolean;
+      browser: string;
+      url: string;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/api-key/open-keys`, post(body));
+  },
+  setApiCreditPin: (accountId: string, pinned: boolean, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      provider?: ProviderKind;
+      account_id?: string;
+      dashboard: DashboardResponse;
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/activate-api-credits?lang=${lang}`,
+      pinned ? post({}) : { method: 'DELETE' },
+    ),
+  saveAccountApiKey: (accountId: string, api_key: string, verify = true, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      key_hint: string;
+      verified_models: string[];
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/api-key?lang=${lang}`,
+      post({ api_key, verify }),
+      slow,
+    ),
+  deleteAccountApiKey: (accountId: string, lang: Lang = 'en') =>
+    request<{ ok: boolean; status: ApiCreditsStatusResponse; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/api-key?lang=${lang}`,
+      { method: 'DELETE' },
+      slow,
+    ),
+  testAccountApiKey: (accountId: string, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      verified_at: string;
+      verified_models: string[];
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/api-key/test?lang=${lang}`, { method: 'POST' }, slow),
+  resetAccountApiKeyExhausted: (accountId: string, lang: Lang = 'en') =>
+    request<{ ok: boolean; status: ApiCreditsStatusResponse; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/api-key/reset-exhausted?lang=${lang}`,
+      { method: 'POST' },
+      slow,
+    ),
+  runApiStudio: (payload: StudioRunRequest, signal?: AbortSignal) =>
+    request<StudioRunResponse>('/api/api-credits/run', { ...post(payload), signal }, slow),
   getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') =>
     request<UsageAnalytics>(`/api/analytics?range=${encodeURIComponent(range)}`, undefined, slow),
   exportAnalyticsFile: (range: '30d' | '90d' | '365d' | 'all', format: 'csv' | 'json') =>

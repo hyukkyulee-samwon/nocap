@@ -6,8 +6,16 @@
 
 use chat_protocol::{GitStatusInfo, GitWorktreeInfo};
 use std::{
+    ffi::CString,
     fs,
     io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -28,26 +36,80 @@ const SUFFIX_LEN: usize = 8;
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Reject bare repositories (including planted `HEAD`+`objects`+`refs` layouts inside
+/// non-git folders or subdirectories of a parent repo) before spawning `git`, so the
+/// protection holds even on Git versions older than 2.38 that ignore `safe.bareRepository`.
+fn is_git_dir_layout(path: &Path) -> bool {
+    path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir()
+}
+
+fn has_non_bare_git_root(dir: &Path) -> bool {
+    let Ok(canonical_dir) = dir.canonicalize() else {
+        return false;
+    };
+    for ancestor in canonical_dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_file() || (dot_git.is_dir() && is_git_dir_layout(&dot_git)) {
+            return true;
+        }
+        if is_git_dir_layout(ancestor) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Run `git -C <dir> <args>` and return its stdout. A `git` that outlives `limit` is killed.
 fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
-    let mut command = Command::new("git");
+    let mut command = git_command();
+    command.arg("-C").arg(dir).args(args);
+    run_git(command, limit)
+}
+
+fn git_command() -> Command {
+    let mut command = Command::new(if Path::new("/usr/bin/git").exists() {
+        "/usr/bin/git"
+    } else {
+        "git"
+    });
     #[cfg(test)]
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
-    let mut child = command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "safe.bareRepository=explicit",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.smudge=cat",
+            "-c",
+            "filter.lfs.required=false",
+        ])
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_EXEC_PATH")
         // Never wait for a credential or an editor, and never touch the index for a query.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    command
+}
+
+fn run_git(mut command: Command, limit: Duration) -> Option<String> {
+    let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     // Read on the side, so a chatty `git` cannot fill the pipe and block its own exit.
     let reader = thread::spawn(move || {
@@ -107,6 +169,9 @@ fn git_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
 }
 
 fn repo(cwd: &Path) -> Option<Repo> {
+    if !has_non_bare_git_root(cwd) {
+        return None;
+    }
     let toplevel = git_path(cwd, "--show-toplevel")?;
     let common_dir = git_path(cwd, "--git-common-dir")?;
     let listing = git(
@@ -325,6 +390,65 @@ fn ensure_directory(path: &Path) -> Result<()> {
         .ok_or_else(|| "worktree_create_failed".into())
 }
 
+// Values from the Darwin and Linux fcntl headers. read(true) supplies O_RDONLY.
+#[cfg(target_os = "macos")]
+const DIRECTORY_NOFOLLOW: i32 = 0x100000 | 0x100;
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const DIRECTORY_NOFOLLOW: i32 = 0o40000 | 0o100000;
+#[cfg(all(
+    not(target_os = "macos"),
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const DIRECTORY_NOFOLLOW: i32 = 0o200000 | 0o400000;
+
+#[cfg(target_os = "macos")]
+type Mode = u16;
+#[cfg(not(target_os = "macos"))]
+type Mode = u32;
+#[cfg(target_os = "macos")]
+const AT_REMOVEDIR: i32 = 0x80;
+#[cfg(not(target_os = "macos"))]
+const AT_REMOVEDIR: i32 = 0x200;
+unsafe extern "C" {
+    fn mkdirat(dir: i32, path: *const std::ffi::c_char, mode: Mode) -> i32;
+    fn unlinkat(dir: i32, path: *const std::ffi::c_char, flags: i32) -> i32;
+    fn fchdir(dir: i32) -> i32;
+}
+
+fn same_directory(dir: &fs::File, path: &Path) -> bool {
+    let Ok(opened) = dir.metadata() else {
+        return false;
+    };
+    fs::symlink_metadata(path).is_ok_and(|named| {
+        named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+    }) && path.canonicalize().is_ok_and(|canonical| canonical == path)
+}
+
+fn add_in_parent(parent: &fs::File, common_dir: &Path, slug: &str, branch: &str) -> Option<String> {
+    let mut command = git_command();
+    command
+        .arg("--git-dir")
+        .arg(common_dir)
+        .arg("--work-tree=.")
+        .args(["worktree", "add", "--quiet", &format!("./{slug}"), branch]);
+    let fd = parent.as_raw_fd();
+    // parent remains open across spawn. fchdir is async-signal-safe and pins
+    // the child's working directory before Git interprets the relative destination.
+    unsafe {
+        command.pre_exec(move || {
+            if fchdir(fd) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    run_git(command, CHECKOUT_TIMEOUT)
+}
+
 fn session_path(root: &Path, prefix: &str) -> Result<PathBuf> {
     if prefix.is_empty() {
         return Ok(root.to_owned());
@@ -362,8 +486,17 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
     let prefix = git(&cwd, &["rev-parse", "--show-prefix"], QUERY_TIMEOUT).ok_or(failed)?;
     let parent = repo.root.join(WORKTREES_DIR);
     ensure_directory(&parent)?;
+    let parent_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY_NOFOLLOW)
+        .open(&parent)
+        .map_err(|_| failed)?;
+    if !same_directory(&parent_dir, &parent) {
+        return Err(failed.into());
+    }
     exclude(&repo.common_dir)?;
     for slug in slugs.take(8) {
+        let name = CString::new(slug.as_str()).map_err(|_| failed)?;
         let path = parent.join(&slug);
         let branch = format!("{BRANCH_PREFIX}{slug}");
         // A prunable checkout may still have a registered name with no directory.
@@ -395,31 +528,30 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
         }
         // Delete only a ref we created, using Git's checked-out/merged safeguards.
         let release_branch = || git(&cwd, &["branch", "-d", &branch], QUERY_TIMEOUT);
-        if let Err(err) = fs::create_dir(&path) {
+        // Reserve the leaf on the same descriptor used by Git and by rollback.
+        if unsafe { mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+            let err = io::Error::last_os_error();
             release_branch();
             if err.kind() == io::ErrorKind::AlreadyExists {
                 continue;
             }
             return Err(failed.into());
         }
-        if !real_directory(&parent) || !real_directory(&path) {
+        let remove_reservation =
+            || unsafe { unlinkat(parent_dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) };
+        if !same_directory(&parent_dir, &parent) || !real_directory(&path) {
+            remove_reservation();
             release_branch();
             return Err(failed.into());
         }
-        if git(
-            &repo.root,
-            &["worktree", "add", "--quiet", &text(&path), &branch],
-            CHECKOUT_TIMEOUT,
-        )
-        .is_none()
-        {
+        if add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch).is_none() {
             // A failed Git command does not prove that a checkout was installed.
             // Only release the empty reservation and our own unused branch.
-            let _ = fs::remove_dir(&path);
+            remove_reservation();
             release_branch();
             return Err(failed.into());
         }
-        if !real_directory(&parent) || !real_directory(&path) {
+        if !same_directory(&parent_dir, &parent) || !real_directory(&path) {
             return Err(failed.into());
         }
         let final_path = session_path(&path, &prefix).inspect_err(|_| {
@@ -665,6 +797,26 @@ mod tests {
         remove_worktree(&wt.path).unwrap();
         assert!(!Path::new(&wt.path).exists());
         assert!(t.git(&["branch", "--list", &branch]).contains(&branch));
+    }
+
+    #[test]
+    fn checkout_uses_the_open_parent_after_a_rename() {
+        let t = Temp::repo();
+        let parent = t.0.join(WORKTREES_DIR);
+        ensure_directory(&parent).unwrap();
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(DIRECTORY_NOFOLLOW)
+            .open(&parent)
+            .unwrap();
+        t.git(&["branch", "nocap/fixture"]);
+        let moved = t.0.join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(!same_directory(&dir, &parent));
+        add_in_parent(&dir, &t.0.join(".git"), "fixture", "nocap/fixture").unwrap();
+        assert!(moved.join("fixture/README.md").is_file());
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
     }
 
     #[test]
@@ -937,18 +1089,23 @@ mod tests {
             bare.to_str().unwrap(),
         ]);
         let linked = outside.0.join("linked");
-        git(
-            &bare,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                linked.to_str().unwrap(),
-                "HEAD",
-            ],
-            CHECKOUT_TIMEOUT,
-        )
-        .unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "worktree",
+                    "add",
+                    "--detach",
+                    linked.to_str().unwrap(),
+                    "HEAD",
+                ])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
         for cwd in [&bare, &linked] {
             assert_eq!(
                 create_worktree(cwd.to_str().unwrap(), None).unwrap_err(),

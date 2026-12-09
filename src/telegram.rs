@@ -149,7 +149,8 @@ pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<Str
         .json(&json!({
             "commands": [
                 { "command": "cook", "description": "🔥 지금 먼저 태울 1순위 & 전체 쿼터" },
-                { "command": "start5h", "description": "⏱️ 유휴 5시간 타이머 즉시 시동" },
+                { "command": "perks", "description": "구독별 Usage 외 혜택 & 국가별 지원 조회" },
+                { "command": "start5h", "description": "⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)" },
                 { "command": "switch", "description": "⚡ Codex CLI 계정 원격 전환" },
                 { "command": "sessions", "description": "💻 실행 중인 AI 코딩 세션 확인" },
                 { "command": "refresh", "description": "🔄 전체 쿼터 & 리셋 피드 강제 새로고침" },
@@ -179,6 +180,28 @@ pub fn format_pre_block_safe(plain: &str, max_chars: usize) -> String {
         trimmed.push_str("\n… (truncated)");
     }
     format!("<pre>{}</pre>", escape_html(&trimmed))
+}
+
+/// Keep catalog lines together and leave room for the HTML wrapper in send_message.
+pub fn perks_message_blocks(report: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut block = String::new();
+    let mut chars = 0;
+    for line in report.split_inclusive('\n') {
+        let escaped = escape_html(line);
+        let line_chars = escaped.chars().count();
+        if chars > 0 && chars + line_chars > 3950 {
+            blocks.push(format!("<pre>{block}</pre>"));
+            block.clear();
+            chars = 0;
+        }
+        block.push_str(&escaped);
+        chars += line_chars;
+    }
+    if !block.is_empty() {
+        blocks.push(format!("<pre>{block}</pre>"));
+    }
+    blocks
 }
 
 pub async fn send_message(

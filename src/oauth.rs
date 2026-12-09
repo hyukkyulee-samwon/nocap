@@ -460,6 +460,7 @@ impl OAuthManager {
                 expires_at: Some(Utc::now().timestamp() + tokens.expires_in),
                 project_id: None,
             }),
+            claimed_perks: vec![],
         };
 
         preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
@@ -573,6 +574,7 @@ impl OAuthManager {
                 expires_at: Some(Utc::now().timestamp() + tokens.expires_in),
                 project_id: None,
             }),
+            claimed_perks: vec![],
         };
 
         preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
@@ -835,9 +837,11 @@ impl OAuthManager {
                 expires_at: Some(Utc::now().timestamp() + expires_in),
                 project_id: None,
             }),
+            claimed_perks: vec![],
         };
 
         preserve_existing_user_fields(&mut account, explicit_label.is_some(), store).await;
+        providers::claude::forget_account_state(&account.id);
         providers::sync_account(http, &mut account).await;
         let saved = store.upsert_account(account).await?;
 
@@ -914,6 +918,7 @@ async fn preserve_existing_user_fields(
         if existing.preferred_browser.is_some() {
             account.preferred_browser = existing.preferred_browser.clone();
         }
+        account.claimed_perks = existing.claimed_perks.clone();
         account.enabled = existing.enabled;
     }
 }

@@ -27,7 +27,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::broadcast, time::timeout};
+use tokio::{
+    sync::broadcast,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_tungstenite::tungstenite::{
     Message as WsMsg, client::IntoClientRequest, http::HeaderValue,
 };
@@ -81,6 +84,7 @@ impl RemoteBridge for LiveBridge {
                 tier_label: "Pro Max".into(),
                 urgency: "high".into(),
                 session_remaining: Some(88.0),
+                session_5h_mode: None,
                 weekly_remaining: Some(92.0),
                 headline: "Burn Codex first".into(),
                 is_active_local: true,
@@ -309,12 +313,50 @@ for line in sys.stdin:
         emit({"method": "turn/completed", "params": {"threadId": "thr_live_e2e", "turn": {"id": "turn_live_1", "items": [], "status": "completed"}}})
 "#;
 
+type GatewaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_message(ws: &mut GatewaySocket, deadline: Instant, phase: &str) -> WsServerMsg {
+    loop {
+        let frame = timeout_at(deadline, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("{phase}: timed out"))
+            .unwrap_or_else(|| panic!("{phase}: socket closed"))
+            .unwrap_or_else(|err| panic!("{phase}: {err}"));
+        match frame {
+            WsMsg::Text(text) => {
+                return serde_json::from_str(&text)
+                    .unwrap_or_else(|err| panic!("{phase}: invalid server message: {err}"));
+            }
+            WsMsg::Ping(_) | WsMsg::Pong(_) => continue,
+            other => panic!("{phase}: unexpected WebSocket frame {other:?}"),
+        }
+    }
+}
+
+async fn next_update(
+    ws: &mut GatewaySocket,
+    deadline: Instant,
+    gateway_epoch: &str,
+    phase: &str,
+) -> WsServerMsg {
+    loop {
+        match next_message(ws, deadline, phase).await {
+            WsServerMsg::MobileAlert { .. } => continue,
+            // A capability probe finishing after the handshake can refresh Hello.
+            WsServerMsg::Hello { epoch, .. } => assert_eq!(epoch, gateway_epoch),
+            msg => return msg,
+        }
+    }
+}
+
 #[tokio::test]
 async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     let fixture = TempFixture::new();
     let codex_script = fixture.write_exec("codex", STREAMING_CODEX_SCRIPT);
     let manager =
-        HarnessManager::with_binaries(codex_script, "/nonexistent/claude", "/nonexistent/agy");
+        HarnessManager::with_binaries(codex_script, "/nonexistent/claude", "/nonexistent/agy")
+            .with_workspace_home(fixture.0.clone());
 
     let auth = RemoteAuthStore::new();
     let gateway = RemoteGateway::new(auth.clone());
@@ -407,15 +449,19 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
         .expect("authenticated WS upgrade");
     assert_eq!(resp.status().as_u16(), 101);
 
-    let hello_raw = timeout(Duration::from_secs(5), ws.next())
-        .await
-        .expect("hello timeout")
-        .expect("ws stream")
-        .expect("ws frame");
-    let WsServerMsg::Hello { epoch, cook_order, .. } =
-        serde_json::from_str::<WsServerMsg>(&hello_raw.into_text().expect("text")).expect("parse hello")
+    let hello = next_message(
+        &mut ws,
+        Instant::now() + Duration::from_secs(5),
+        "initial Hello",
+    )
+    .await;
+    let WsServerMsg::Hello {
+        epoch: gateway_epoch,
+        cook_order,
+        ..
+    } = hello
     else {
-        panic!("expected Hello frame first");
+        panic!("expected Hello first, got {hello:?}");
     };
     assert_eq!(cook_order.len(), 1);
     assert_eq!(cook_order[0].rank, 1);
@@ -425,7 +471,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
         serde_json::to_string(&WsClientMsg::CreateThread {
             command_id: "cmd-create-1".into(),
             provider: Provider::Codex,
-            cwd: Some("/tmp".into()),
+            cwd: None,
             resume_id: None,
             continue_from: None,
             create_worktree: false,
@@ -438,27 +484,30 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     .await
     .unwrap();
 
-    let ack_raw = timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let WsServerMsg::CommandAck {
-        ok,
-        thread_id: Some(thread_id),
-        ..
-    } = serde_json::from_str::<WsServerMsg>(&ack_raw.into_text().unwrap()).unwrap()
-    else {
-        panic!("expected CommandAck with thread_id");
+    let ack = next_update(
+        &mut ws,
+        Instant::now() + Duration::from_secs(5),
+        &gateway_epoch,
+        "CreateThread",
+    )
+    .await;
+    let thread_id = match ack {
+        WsServerMsg::CommandAck {
+            command_id,
+            ok: true,
+            error: None,
+            thread_id: Some(id),
+            ..
+        } if command_id == "cmd-create-1" => id,
+        other => panic!("expected successful cmd-create-1 acknowledgement, got {other:?}"),
     };
-    assert!(ok);
 
     // Subscribe and receive mid-turn Korean delta + interactive approval BEFORE turn completes!
     ws.send(WsMsg::Text(
         serde_json::to_string(&WsClientMsg::Subscribe {
             targets: vec![SubscribeTarget {
                 thread_id: thread_id.clone(),
-                epoch: Some(epoch.clone()),
+                epoch: None,
                 after_seq: 0,
             }],
         })
@@ -468,49 +517,49 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     .await
     .unwrap();
 
-    let mut saw_korean_mid_turn = false;
-    let mut approval_id: Option<String> = None;
-    let mut approval_rev: Option<u64> = None;
-    let mut last_seq = 0u64;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    while tokio::time::Instant::now() < deadline && (!saw_korean_mid_turn || approval_id.is_none()) {
-        let frame = timeout(Duration::from_secs(4), ws.next())
-            .await
-            .expect("waiting for mid-turn delta/approval")
-            .expect("ws open")
-            .expect("ws ok");
-        if let WsMsg::Text(txt) = frame {
-            match serde_json::from_str::<WsServerMsg>(&txt).unwrap() {
-                WsServerMsg::Snapshot { snapshot } => {
-                    last_seq = last_seq.max(snapshot.seq);
-                    if snapshot.items.iter().any(|i| i.text.contains("안녕 ")) {
-                        saw_korean_mid_turn = true;
-                    }
-                    if let Some(a) = snapshot.pending_approvals.first() {
-                        approval_id = Some(a.approval_id.clone());
-                        approval_rev = Some(a.revision);
-                    }
-                }
-                WsServerMsg::Event { event } => {
-                    last_seq = last_seq.max(event.seq);
-                    match event.payload {
-                        HarnessEventPayload::TextDelta { ref delta, .. } if delta.contains("안녕 ") => {
-                            saw_korean_mid_turn = true;
-                        }
-                        HarnessEventPayload::ApprovalOpened { approval } => {
-                            approval_id = Some(approval.approval_id);
-                            approval_rev = Some(approval.revision);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let first = next_update(
+        &mut ws,
+        deadline.min(Instant::now() + Duration::from_secs(4)),
+        &gateway_epoch,
+        "initial snapshot",
+    )
+    .await;
+    let WsServerMsg::Snapshot { snapshot } = first else {
+        panic!("expected initial thread snapshot, got {first:?}");
+    };
+    assert_eq!(snapshot.thread.thread_id, thread_id);
+    let thread_epoch = snapshot.epoch;
+    let mut last_seq = snapshot.seq;
+    let mut saw_korean_mid_turn = snapshot.items.iter().any(|i| i.text.contains("안녕 "));
+    let mut approval = snapshot.pending_approvals.into_iter().next();
+    while !saw_korean_mid_turn || approval.is_none() {
+        let msg = next_update(
+            &mut ws,
+            deadline.min(Instant::now() + Duration::from_secs(4)),
+            &gateway_epoch,
+            "mid-turn delta/approval",
+        )
+        .await;
+        let WsServerMsg::Event { event } = msg else {
+            panic!("expected mid-turn event, got {msg:?}");
+        };
+        assert_eq!(event.thread_id, thread_id);
+        assert_eq!(event.epoch, thread_epoch);
+        assert_eq!(event.seq, last_seq + 1);
+        last_seq = event.seq;
+        match event.payload {
+            HarnessEventPayload::TextDelta { delta, .. } if delta.contains("안녕 ") => {
+                saw_korean_mid_turn = true;
             }
+            HarnessEventPayload::ApprovalOpened { approval: opened } => approval = Some(opened),
+            HarnessEventPayload::TurnCompleted { .. } => panic!("turn completed before approval"),
+            _ => {}
         }
     }
     assert!(saw_korean_mid_turn, "must stream Korean delta mid-turn before completion");
-    let approval_id = approval_id.expect("must receive interactive approval");
+    let approval = approval.expect("must receive interactive approval");
+    let approval_id = approval.approval_id;
 
     // 5. Simulate cellular drop: close WS, verify stale revision fails closed (409), then approve with exact revision!
     let _ = ws.close(None).await;
@@ -537,7 +586,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
             decision: "accept".into(),
             answers: None,
             updated_input: None,
-            revision: approval_rev,
+            revision: Some(approval.revision),
         })
         .send()
         .await
@@ -550,16 +599,31 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {bearer}")).expect("hdr2"),
     );
-    let (mut ws2, _) = tokio_tungstenite::connect_async(ws_req2)
+    let (mut ws2, reconnect) = tokio_tungstenite::connect_async(ws_req2)
         .await
         .expect("reconnect WS");
-    let _hello2 = timeout(Duration::from_secs(5), ws2.next()).await.unwrap();
+    assert_eq!(reconnect.status().as_u16(), 101);
+    let hello = next_message(
+        &mut ws2,
+        Instant::now() + Duration::from_secs(5),
+        "reconnect Hello",
+    )
+    .await;
+    let WsServerMsg::Hello { epoch, threads, .. } = hello else {
+        panic!("expected reconnect Hello first, got {hello:?}");
+    };
+    assert_eq!(epoch, gateway_epoch);
+    assert!(
+        threads
+            .iter()
+            .any(|t| t.thread_id == thread_id && t.epoch == thread_epoch)
+    );
 
     ws2.send(WsMsg::Text(
         serde_json::to_string(&WsClientMsg::Subscribe {
             targets: vec![SubscribeTarget {
                 thread_id: thread_id.clone(),
-                epoch: Some(epoch.clone()),
+                epoch: Some(thread_epoch.clone()),
                 after_seq: last_seq,
             }],
         })
@@ -571,32 +635,38 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
 
     let mut saw_second_half = false;
     let mut saw_completed = false;
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(6);
-    while tokio::time::Instant::now() < deadline2 && (!saw_second_half || !saw_completed) {
-        let frame = timeout(Duration::from_secs(4), ws2.next())
-            .await
-            .expect("replay timeout")
-            .expect("ws2 open")
-            .expect("ws2 ok");
-        if let WsMsg::Text(txt) = frame
-            && let WsServerMsg::Event { event } =
-                serde_json::from_str::<WsServerMsg>(&txt).unwrap()
-        {
-            assert!(
-                event.seq > last_seq,
-                "replay must strictly advance beyond cursor"
-            );
-            match event.payload {
-                HarnessEventPayload::TextDelta { ref delta, .. }
-                    if delta.contains("승인:accept 🚀") =>
-                {
-                    saw_second_half = true;
-                }
-                HarnessEventPayload::TurnCompleted { ref status, .. } if status == "completed" => {
-                    saw_completed = true;
-                }
-                _ => {}
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !saw_second_half || !saw_completed {
+        let msg = next_update(
+            &mut ws2,
+            deadline.min(Instant::now() + Duration::from_secs(4)),
+            &gateway_epoch,
+            "replay",
+        )
+        .await;
+        let WsServerMsg::Event { event } = msg else {
+            panic!("expected replay event, got {msg:?}");
+        };
+        assert_eq!(event.thread_id, thread_id);
+        assert_eq!(event.epoch, thread_epoch);
+        assert_eq!(
+            event.seq,
+            last_seq + 1,
+            "replay must advance without gaps or duplicates"
+        );
+        last_seq = event.seq;
+        match event.payload {
+            HarnessEventPayload::TextDelta { delta, .. } if delta == "승인:accept 🚀" => {
+                saw_second_half = true;
             }
+            HarnessEventPayload::TurnCompleted { status, .. } if status == "completed" => {
+                assert!(
+                    saw_second_half,
+                    "completion must follow the approved Korean delta"
+                );
+                saw_completed = true;
+            }
+            _ => {}
         }
     }
     assert!(saw_second_half, "reconnected client must receive exact post-approval Korean delta");

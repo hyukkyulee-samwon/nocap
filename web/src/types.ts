@@ -1,4 +1,5 @@
 export type ProviderKind = 'antigravity' | 'codex' | 'claude';
+export type Session5hMode = 'weekly_only' | 'capped' | 'unknown';
 export type AccountSource = 'local_auto' | 'oauth' | 'manual';
 
 export interface BankedResetCredit {
@@ -9,6 +10,9 @@ export interface BankedResetCredit {
   grant_id?: string | null;
   usable_now?: boolean | null;
   use_requires_limit?: boolean | null;
+  effective_expires_at?: string | null;
+  cutoff_by_subscription?: boolean | null;
+  survival_policy?: 'forfeited_on_cancel' | 'survives_on_resubscribe' | 'locked_on_cancel' | string | null;
 }
 
 export interface QuotaWindow {
@@ -21,6 +25,15 @@ export interface QuotaWindow {
   extra_note: string | null;
 }
 
+export interface BillingSyncPayload {
+  status?: string;
+  account_id?: string;
+  next_renewal_date?: string;
+  renewal_day?: number;
+  auto_renew?: boolean;
+  plan_title?: string | null;
+}
+
 export interface BillingInfo {
   renewal_day: number | null;
   next_renewal_date: string | null;
@@ -29,7 +42,11 @@ export interface BillingInfo {
   plan_name: string | null;
   custom_weekly_tokens?: number | null;
   auto_renew: boolean;
-  renewal_source?: 'api' | 'api_anchor' | 'play_store' | 'manual' | null;
+  renewal_source?: 'api' | 'api_anchor' | 'play_store' | 'claude_web' | 'manual' | null;
+  extra_credits_is_prepaid?: boolean;
+  manual_promo_credits_usd?: number | null;
+  manual_promo_credits_expires_at?: string | null;
+  country?: string | null;
 }
 
 export interface DailyTokenBucket {
@@ -58,6 +75,7 @@ export interface NotificationSettings {
   reset_countdown_enabled: boolean;
   reset_countdown_minutes: number[];
   unused_quota_warning: boolean;
+  perk_credit_expiry?: boolean;
 }
 
 export interface AutoStart5hSettings {
@@ -85,7 +103,17 @@ export interface TelegramStatus {
 
 export interface TimelineEvent {
   id: string;
-  kind: 'banked_expiry' | 'weekly_reset' | 'renewal' | 'promo_expiry' | string;
+  kind:
+    | 'banked_expiry'
+    | 'weekly_reset'
+    | 'final_cycle'
+    | 'renewal'
+    | 'subscription_end'
+    | 'credit_expiry'
+    | 'perk_credit_expiry'
+    | 'global_reset'
+    | 'promo_expiry'
+    | string;
   at: string;
   days_from_now: number;
   provider: ProviderKind | null;
@@ -94,6 +122,29 @@ export interface TimelineEvent {
   title: string;
   detail: string;
   urgent: boolean;
+  nominal_at?: string | null;
+  value_usd?: number | null;
+  tokens?: number | null;
+  remaining_percent?: number | null;
+  policy_tag?:
+    | 'forfeit_on_cancel'
+    | 'survives_on_resubscribe'
+    | 'credits_locked'
+    | 'prepaid_at_risk'
+    | 'auto_renew'
+    | string
+    | null;
+  policy_note?: string | null;
+}
+
+export interface BurnPlan {
+  deadline_at: string | null;
+  must_burn_usd: number;
+  must_burn_tokens: number;
+  firm_usd: number;
+  conditional_usd: number;
+  banked_included: number;
+  pressure_usd_per_day: number;
 }
 
 export interface TokenEstimate {
@@ -112,17 +163,204 @@ export interface TokenEstimate {
   expiring_banked_7d_value_usd: number;
   daily_burn_target_usd: number | null;
   actual_7d_tokens: number | null;
-  estimation_source: 'calibrated' | 'custom' | 'tier_baseline' | string;
+  estimation_source: 'calibrated' | 'peer_calibrated' | 'custom' | 'tier_baseline' | string;
   burn_pace: BurnPace | null;
+  burn_plan?: BurnPlan | null;
+}
+
+export type CountryCode = 'KR' | 'US' | 'JP' | 'UK' | 'DE' | 'CA' | 'AU' | 'OTHER';
+
+export type PerkAvailability = 'available' | 'caveat' | 'unavailable_in_region';
+
+export type PerkClaimCadence = 'automatic' | 'one_time_auto_renew' | 'monthly_manual';
+
+export interface SubscriptionPerk {
+  id: string;
+  category: 'api_credits' | 'storage' | 'media' | 'compute' | 'ecosystem' | 'productivity' | string;
+  title: string;
+  summary: string;
+  availability: PerkAvailability | string;
+  availability_note?: string | null;
+  claim_cadence: PerkClaimCadence | string;
+  requires_claim: boolean;
+  claimed: boolean;
+  resets_monthly: boolean;
+  family_shareable: boolean;
+  setup_note?: string | null;
+  action_url?: string | null;
+  action_label?: string | null;
+  estimated_monthly_usd?: number | null;
+}
+
+export interface AccountPerksSummary {
+  tier_key: string;
+  tier_ambiguous: boolean;
+  tier_hint?: string | null;
+  effective_country: CountryCode | string;
+  country_source: 'account' | 'currency' | 'global' | 'timezone' | 'fallback' | string;
+  catalog_updated: string;
+  available_count: number;
+  caveat_count: number;
+  unavailable_count: number;
+  unclaimed_action_count: number;
+  monthly_api_credit_usd: number;
+  expiring_monthly_credit_usd: number;
+  items: SubscriptionPerk[];
+}
+
+export interface ApiCreditVaultMeta {
+  has_key: boolean;
+  key_hint?: string | null;
+  verified_at?: string | null;
+  last_error?: string | null;
+  cycle_key?: string | null;
+  spent_usd: number;
+  request_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  exhausted_cycle_key?: string | null;
+  exhausted?: boolean;
+  verified_models?: string[];
+}
+
+export interface ApiCreditAccountSummary {
+  account_id: string;
+  provider: ProviderKind;
+  has_key: boolean;
+  is_active_api_credit: boolean;
+  monthly_allowance_usd: number;
+  spent_usd: number;
+  remaining_usd: number;
+  resets_monthly: boolean;
+  next_expiry_iso?: string | null;
+  days_until_expiry?: number | null;
+  exhausted: boolean;
+  over_allowance: boolean;
+  verified_models?: string[];
+}
+
+export interface ApiCreditPoolAccount {
+  account_id: string;
+  provider: ProviderKind;
+  provider_name: string;
+  label: string;
+  tier_label: string;
+  preferred_browser?: string | null;
+  keys_url: string;
+  is_active_api_credit?: boolean;
+  monthly_allowance_usd: number;
+  resets_monthly: boolean;
+  next_expiry_iso?: string | null;
+  days_until_expiry?: number | null;
+  claimed: boolean;
+  has_key: boolean;
+  key_hint?: string | null;
+  verified_at?: string | null;
+  last_error?: string | null;
+  cycle_key: string;
+  spent_usd: number;
+  remaining_usd: number;
+  request_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  exhausted: boolean;
+  over_allowance?: boolean;
+  verified_models: string[];
+  cook_rank?: number | null;
+}
+
+export interface RecentApiCall {
+  id: string;
+  at: string;
+  source: string;
+  provider: ProviderKind;
+  account_id: string;
+  account_label: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  est_cost_usd: number;
+  latency_ms: number;
+  status: number;
+  failovers: number;
+}
+
+export interface ApiCreditsStatusResponse {
+  proxy_openai_base_url: string;
+  proxy_anthropic_base_url: string;
+  proxy_token: string;
+  total_monthly_allowance_usd: number;
+  total_ready_allowance_usd: number;
+  total_spent_usd: number;
+  total_remaining_ready_usd: number;
+  ready_key_count: number;
+  accounts: ApiCreditPoolAccount[];
+  recent_calls: RecentApiCall[];
+  active_api_accounts?: Partial<Record<ProviderKind, string>>;
+}
+
+export interface StudioMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface StudioTarget {
+  provider?: ProviderKind;
+  account_id?: string;
+  model?: string;
+}
+
+export interface StudioRunRequest {
+  mode?: 'chat' | 'compare' | 'image';
+  provider?: ProviderKind;
+  account_id?: string;
+  model?: string;
+  system?: string;
+  messages: StudioMessage[];
+  web_search?: boolean;
+  max_tokens?: number;
+  image_size?: '1024x1024' | '1536x1024' | '1024x1536' | 'auto';
+  image_quality?: 'low' | 'medium' | 'high' | 'auto';
+  targets?: StudioTarget[];
+}
+
+export interface StudioCitation {
+  title: string;
+  url: string;
+}
+
+export interface StudioResultItem {
+  provider: ProviderKind;
+  account_id: string;
+  account_label: string;
+  model: string;
+  text: string;
+  images: string[];
+  citations: StudioCitation[];
+  input_tokens: number;
+  output_tokens: number;
+  est_cost_usd: number;
+  latency_ms: number;
+  failovers: number;
+  error?: string;
+}
+
+export interface StudioRunResponse {
+  ok: boolean;
+  mode: 'chat' | 'compare' | 'image';
+  results: StudioResultItem[];
+  status: ApiCreditsStatusResponse;
 }
 
 export interface PublicAccount {
+  session_5h_mode?: Session5hMode;
   id: string;
   provider: ProviderKind;
   provider_name: string;
   source: AccountSource;
   label: string;
   email: string | null;
+  external_account_id?: string | null;
   plan: string | null;
   native_app_note: string;
   preferred_browser?: string | null;
@@ -135,10 +373,13 @@ export interface PublicAccount {
   windows: QuotaWindow[];
   extra_credits_balance: number | null;
   token_estimate: TokenEstimate;
+  perks?: AccountPerksSummary;
+  api_credit_vault?: ApiCreditVaultMeta | null;
   last_synced_at: string | null;
   last_error: string | null;
   has_credentials: boolean;
   is_active_local?: boolean;
+  is_active_api_credit?: boolean;
   enabled: boolean;
   burn_score: number;
   burn_reasons: string[];
@@ -227,6 +468,7 @@ export interface NewsSnapshot {
 }
 
 export interface BurnRecommendation {
+  session_5h_mode?: Session5hMode;
   rank: number;
   account_id: string;
   provider: ProviderKind;
@@ -250,6 +492,9 @@ export interface BurnRecommendation {
   banked_count: number;
   earliest_banked_expiry_hours: number | null;
   renewal_days_left: number | null;
+  auto_renew?: boolean;
+  subscription_cutoff_risk?: boolean;
+  surviving_banked_count?: number;
 }
 
 export interface DashboardSummary {
@@ -258,6 +503,8 @@ export interface DashboardSummary {
   expiring_banked_resets_72h: number;
   expiring_banked_resets_7d: number;
   upcoming_renewals_7d: number;
+  ending_subscriptions_7d?: number;
+  ending_subscriptions_14d?: number;
   total_remaining_tokens: number;
   total_banked_tokens: number;
   total_available_tokens: number;
@@ -396,6 +643,10 @@ export interface DashboardResponse {
   menu_bar_mode: MenuBarMode;
   sync_interval_mins: number;
   service_status: ServiceStatusItem[];
+  default_country?: CountryCode | string | null;
+  resolved_default_country?: CountryCode | string;
+  active_api_accounts?: Partial<Record<ProviderKind, string>>;
+  api_credit_summaries?: ApiCreditAccountSummary[];
 }
 
 export interface OAuthSessionView {
@@ -421,6 +672,8 @@ export interface SessionSummary {
   last_assistant_message: string | null;
   updated_at: string;
   status: 'active' | 'recent' | 'idle';
+  live_activity?: string | null;
+  turn_completed?: boolean;
   message_count: number;
   model: string | null;
   native_app: string;
@@ -442,14 +695,6 @@ export interface SessionDetail {
   messages: SessionMessage[];
   active_run: boolean;
   last_run_error: string | null;
-}
-
-export interface SendSessionPromptResp {
-  ok: boolean;
-  mode: 'native_cli' | 'native_cli_queued' | 'native_app';
-  target: string;
-  auto_sent: boolean;
-  hint: string | null;
 }
 
 export interface OpenNativeAppResp {
@@ -504,7 +749,14 @@ export interface UpdateStatus {
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
-export type HarnessSurface = 'codex_app_server' | 'claude_stream_json' | 'agy_stream_json' | 'agy_acp' | 'native_focus_only';
+export type HarnessSurface =
+  | 'codex_app_server'
+  | 'claude_stream_json'
+  | 'agy_stream_json'
+  | 'agy_acp'
+  | 'openai_responses_api'
+  | 'gemini_api'
+  | 'native_focus_only';
 
 export interface CodexSettings {
   model?: string;
@@ -512,6 +764,7 @@ export interface CodexSettings {
   service_tier?: string;
   approval_policy?: string;
   sandbox_mode?: string;
+  api_credit_account_id?: string;
 }
 
 export interface ClaudeSettings {
@@ -519,12 +772,14 @@ export interface ClaudeSettings {
   effort?: string;
   permission_mode?: string;
   allowed_tools?: string[];
+  api_credit_account_id?: string;
 }
 
 export interface AntigravitySettings {
   model?: string;
   effort?: string;
   mode?: string;
+  api_credit_account_id?: string;
 }
 
 export type ProviderSettings =
@@ -615,6 +870,13 @@ export interface AttachmentUploadResponse {
   size: number;
 }
 
+export interface ApiCreditRouteInfo {
+  turn_id: string;
+  account_id: string;
+  account_label: string;
+  failovers: number;
+}
+
 export interface HarnessThreadSummary {
   thread_id: string;
   /** The provider's own conversation ID, where it differs from the daemon's `thread_id`. */
@@ -633,6 +895,7 @@ export interface HarnessThreadSummary {
   model?: string;
   last_error?: string;
   remote_shared: boolean;
+  api_credit_route?: ApiCreditRouteInfo;
 }
 
 export type ChatRole = 'user' | 'assistant' | 'system' | 'tool';
@@ -700,8 +963,6 @@ export interface UserInputQuestion {
   multi_select?: boolean;
   options: UserInputOption[];
 }
-
-export type ApprovalQuestion = UserInputQuestion;
 
 export interface ApprovalRequest {
   approval_id: string;
@@ -772,6 +1033,7 @@ export interface ThreadSnapshot {
 }
 
 export interface CookOrderProjection {
+  session_5h_mode?: Session5hMode;
   rank: number;
   account_id: string;
   provider: ProviderKind;
@@ -789,6 +1051,7 @@ export interface RemoteDeviceInfo {
   name: string;
   created_at: string;
   last_seen_at?: string;
+  connected?: boolean;
   allow_write: boolean;
   allow_approvals: boolean;
 }
@@ -820,6 +1083,7 @@ export interface LocalIsolationReport {
   };
   codex: {
     active_remote_pids: number[];
+    app_local_executor_pids: number[];
     remote_projects_count: number;
     cloud_env_registered: boolean;
   };
@@ -885,12 +1149,27 @@ export type WsClientMsg =
   | { op: 'unsubscribe'; thread_ids: string[]; }
   | ({ op: 'create_thread'; command_id: string; } & CreateHarnessThreadRequest)
   | { op: 'close_thread'; command_id: string; thread_id: string; }
-  | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; }
+  | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; attachments?: AttachmentRef[]; }
   | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string; }
   | { op: 'interrupt_turn'; command_id: string; thread_id: string; turn_id?: string; }
   | { op: 'resolve_approval'; command_id: string; approval_id: string; resolution: ApprovalResolution; }
   | { op: 'update_settings'; command_id: string; thread_id: string; settings: ProviderSettings; }
   | { op: 'ping'; ts: number; };
+
+export interface MobileAlert {
+  stream_id: string;
+  seq: number;
+  id: string;
+  created_at_ms: number;
+  category: 'session_done' | 'approval_needed' | 'quota_reset';
+  provider?: ProviderKind;
+  title: string;
+  body: string;
+  target:
+    | { kind: 'thread'; thread_id: string; thread_epoch?: string; approval_id?: string; }
+    | { kind: 'inbox'; }
+    | { kind: 'quotas'; };
+}
 
 export type WsServerMsg =
   | { op: 'hello'; v: number; epoch: string; capabilities: ProviderCapabilities[]; cook_order: CookOrderProjection[]; threads: HarnessThreadSummary[]; }
@@ -899,5 +1178,6 @@ export type WsServerMsg =
   | { op: 'history_expired'; thread_id: string; epoch: string; earliest_seq: number; }
   | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string; }
   | { op: 'cook_order_updated'; cook_order: CookOrderProjection[]; }
+  | { op: 'mobile_alert'; alert: MobileAlert; }
   | { op: 'pong'; ts: number; }
   | { op: 'error'; code: string; message: string; thread_id?: string; };

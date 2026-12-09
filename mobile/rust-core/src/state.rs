@@ -5,8 +5,9 @@ use std::{
 };
 
 use chat_protocol::{
-    ApplyOutcome, CookOrderProjection, HarnessThreadSummary, OrderedThreadState,
-    ProviderCapabilities, SubscribeTarget, ThreadRunStatus, ThreadSnapshot, WsServerMsg,
+    AlertCursor, ApplyOutcome, CookOrderProjection, HarnessThreadSummary, MobileAlert,
+    OrderedThreadState, ProviderCapabilities, SubscribeTarget, ThreadRunStatus, ThreadSnapshot,
+    WsServerMsg,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -24,7 +25,7 @@ pub enum ConnectionStatus {
     },
     AuthRevoked,
     UpdateRequired,
-    // The paired address is gone for good. The app offers to scan a new pairing code.
+    // The app offers a new pairing code while the tunnel is unreachable.
     RepairRequired {
         message: String,
     },
@@ -66,6 +67,10 @@ pub struct RemoteRecentSession {
     pub message_count: u32,
     #[serde(default)]
     pub preview: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_activity: Option<String>,
 }
 
 fn yes() -> bool {
@@ -82,8 +87,7 @@ pub struct RecentWorkspace {
     pub provider: String,
 }
 
-// These lists only feed pickers, so an entry this build cannot read is left out
-// rather than failing the whole poll.
+// A list entry from a newer gateway can be skipped without failing the whole poll.
 fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(source: D) -> Result<Vec<T>, D::Error> {
     let entries = Option::<Vec<Value>>::deserialize(source)?.unwrap_or_default();
     Ok(entries
@@ -105,11 +109,11 @@ pub struct RemoteBootstrapDevice {
 pub struct RemoteBootstrap {
     #[serde(default)]
     pub device: Option<RemoteBootstrapDevice>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable")]
     pub capabilities: Vec<ProviderCapabilities>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable")]
     pub cook_order: Vec<CookOrderProjection>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable")]
     pub threads: Vec<HarnessThreadSummary>,
     // Gateways older than the recent-sessions list omit it.
     #[serde(default, deserialize_with = "readable")]
@@ -117,6 +121,10 @@ pub struct RemoteBootstrap {
     // Gateways older than the workspace list omit it, and the UI derives one instead.
     #[serde(default, deserialize_with = "readable")]
     pub recent_cwds: Vec<RecentWorkspace>,
+    #[serde(default)]
+    pub alert_head: Option<AlertCursor>,
+    #[serde(default, deserialize_with = "readable")]
+    pub recent_alerts: Vec<MobileAlert>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -136,6 +144,10 @@ pub struct MobileUiState {
     pub recent_sessions: Vec<RemoteRecentSession>,
     #[serde(default)]
     pub recent_cwds: Vec<RecentWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_head: Option<AlertCursor>,
+    #[serde(default)]
+    pub recent_alerts: Vec<MobileAlert>,
     pub selected_thread_id: Option<String>,
     pub active_snapshot: Option<ThreadSnapshot>,
     pub pending_approvals_total: usize,
@@ -196,6 +208,42 @@ impl<'a> Timestamp<'a> {
 }
 
 impl MobileUiState {
+    fn advance_alert_head(&mut self, stream_id: &str, seq: u64) -> bool {
+        if let Some(head) = &mut self.alert_head
+            && head.stream_id == stream_id
+        {
+            if seq <= head.seq {
+                return false;
+            }
+            head.seq = seq;
+        } else {
+            self.recent_alerts.clear();
+            self.alert_head = Some(AlertCursor {
+                stream_id: stream_id.into(),
+                seq,
+            });
+        }
+        true
+    }
+
+    fn merge_alert(&mut self, alert: MobileAlert) -> bool {
+        const CAPACITY: usize = 64;
+        let head_changed = self.advance_alert_head(&alert.stream_id, alert.seq);
+        // All retained entries belong to the current stream.
+        let alerts = &mut self.recent_alerts;
+        let Err(index) = alerts.binary_search_by_key(&alert.seq, |entry| entry.seq) else {
+            return head_changed;
+        };
+        if index == 0 && alerts.len() == CAPACITY {
+            return head_changed;
+        }
+        alerts.insert(index, alert);
+        if alerts.len() > CAPACITY {
+            alerts.remove(0);
+        }
+        true
+    }
+
     fn sort_threads(&mut self) {
         fn key(t: &HarnessThreadSummary) -> (u8, Reverse<Timestamp<'_>>, &str) {
             let rank = match t.status {
@@ -498,6 +546,11 @@ impl MobileStateStore {
                 });
             }
             WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
+            WsServerMsg::MobileAlert { alert } => {
+                if !inner.ui.merge_alert(alert) {
+                    return Vec::new();
+                }
+            }
             // The app words each error from its code, in the phone's language. The
             // gateway's own message is English and written for logs.
             WsServerMsg::Error { code, message, .. } => {
@@ -547,7 +600,19 @@ impl MobileStateStore {
             .map(|device| (device.allow_write, device.allow_approvals))
             .unzip();
         let ui = &mut inner.ui;
-        if !gone.is_empty()
+        let head = bootstrap.alert_head.as_ref();
+        let mut alerts_changed = head.is_some_and(|h| ui.advance_alert_head(&h.stream_id, h.seq));
+        let stream_id = head
+            .map(|h| &h.stream_id)
+            .or_else(|| bootstrap.recent_alerts.last().map(|alert| &alert.stream_id))
+            .cloned();
+        for alert in bootstrap.recent_alerts {
+            if Some(&alert.stream_id) == stream_id.as_ref() {
+                alerts_changed |= ui.merge_alert(alert);
+            }
+        }
+        if alerts_changed
+            || !gone.is_empty()
             || ui.threads != threads
             || ui.capabilities != bootstrap.capabilities
             || ui.cook_order != bootstrap.cook_order
@@ -569,13 +634,19 @@ impl MobileStateStore {
         false
     }
 
-    /// Whether any chat has a turn in flight or is waiting on an approval.
+    /// Whether any chat has a turn in flight, is waiting on an approval, or is actively running on Mac.
     pub(crate) fn busy(&self) -> bool {
-        self.lock()
+        let inner = self.lock();
+        inner
             .ui
             .threads
             .iter()
             .any(|t| !matches!(t.status, ThreadRunStatus::Idle | ThreadRunStatus::Error))
+            || inner
+                .ui
+                .recent_sessions
+                .iter()
+                .any(|s| s.status.eq_ignore_ascii_case("active"))
     }
 
     /// Requests a fresh snapshot after an event for `thread_id` could not be read,
@@ -686,6 +757,96 @@ mod tests {
             thread_id: None,
             turn_id: None,
         }
+    }
+
+    fn alert(stream: &str, seq: u64) -> MobileAlert {
+        serde_json::from_value(json!({
+            "stream_id": stream, "seq": seq, "id": format!("{stream}-{seq}"),
+            "created_at_ms": 0, "category": "quota_reset", "title": "Quota reset",
+            "body": "", "target": {"kind": "quotas"}
+        }))
+        .unwrap()
+    }
+
+    fn push_alert(store: &MobileStateStore, stream: &str, seq: u64) {
+        store.apply_server_msg(WsServerMsg::MobileAlert {
+            alert: alert(stream, seq),
+        });
+    }
+
+    #[test]
+    fn live_alerts_keep_the_latest_64_in_order_and_rotate_with_the_stream() {
+        let store = MobileStateStore::default();
+        for seq in (3..=66).rev() {
+            push_alert(&store, "a", seq);
+        }
+        let version = store.version();
+        push_alert(&store, "a", 2); // Already below the retained window.
+        let mut duplicate = alert("a", 40);
+        duplicate.body = "duplicate".into();
+        store.apply_server_msg(WsServerMsg::MobileAlert { alert: duplicate });
+        assert_eq!(store.version(), version);
+        push_alert(&store, "a", 67);
+        assert_eq!(store.version(), version + 1);
+        let ui = view(&store);
+        assert_eq!(ui["alert_head"], json!({"stream_id": "a", "seq": 67}));
+        assert_eq!(
+            ui["recent_alerts"],
+            json!((4..=67).map(|s| alert("a", s)).collect::<Vec<_>>())
+        );
+
+        push_alert(&store, "b", 4);
+        let ui = view(&store);
+        assert_eq!(ui["alert_head"], json!({"stream_id": "b", "seq": 4}));
+        assert_eq!(ui["recent_alerts"], json!([alert("b", 4)]));
+    }
+
+    #[test]
+    fn bootstrap_backfills_alerts_and_wakes_once_for_each_visible_change() {
+        let store = MobileStateStore::default();
+        push_alert(&store, "a", 68);
+        let mut recent = (1..=65)
+            .rev()
+            .map(|s| json!(alert("a", s)))
+            .collect::<Vec<_>>();
+        recent.extend([json!(alert("a", 65)), json!({"category": "future_kind"})]);
+        let poll: RemoteBootstrap = serde_json::from_value(json!({
+            "alert_head": {"stream_id": "a", "seq": 65}, "recent_alerts": recent
+        }))
+        .unwrap();
+        let version = store.version();
+        assert!(store.apply_bootstrap(poll.clone()));
+        assert_eq!(store.version(), version + 1);
+        assert!(!store.apply_bootstrap(poll));
+        assert!(!store.apply_bootstrap(bootstrap(&[]))); // Older gateway omits both fields.
+        let ui = view(&store);
+        assert_eq!(ui["alert_head"], json!({"stream_id": "a", "seq": 68}));
+        let retained = (3..=65)
+            .chain([68])
+            .map(|s| alert("a", s))
+            .collect::<Vec<_>>();
+        assert_eq!(ui["recent_alerts"], json!(retained));
+
+        let mut poll = bootstrap(&[]);
+        poll.alert_head = Some(AlertCursor {
+            stream_id: "a".into(),
+            seq: 70,
+        });
+        assert!(store.apply_bootstrap(poll.clone()));
+        assert_eq!(store.version(), version + 2);
+        assert_eq!(view(&store)["alert_head"]["seq"], 70);
+
+        poll.alert_head = Some(AlertCursor {
+            stream_id: "b".into(),
+            seq: 2,
+        });
+        poll.recent_alerts = vec![alert("b", 1), alert("a", 68)];
+        assert!(store.apply_bootstrap(poll.clone()));
+        assert!(!store.apply_bootstrap(poll));
+        assert_eq!(store.version(), version + 3);
+        let ui = view(&store);
+        assert_eq!(ui["alert_head"], json!({"stream_id": "b", "seq": 2}));
+        assert_eq!(ui["recent_alerts"], json!([alert("b", 1)]));
     }
 
     #[test]
@@ -933,6 +1094,36 @@ mod tests {
             assert!(store.version() > version);
         }
         assert_eq!(ids(&view(&store)), ["t"]);
+    }
+
+    #[test]
+    fn bootstrap_skips_unreadable_entries_and_keeps_their_neighbors() {
+        let known = snapshot("known").thread;
+        let mut future = json!(snapshot("future").thread);
+        future["status"] = json!("future_status");
+        let capability = json!({
+            "provider": "codex", "available": true, "surface": "codex_app_server",
+            "supports_streaming": true, "supports_steer": true, "supports_interrupt": true,
+            "supports_approvals": true, "supports_live_settings": true, "observed_at": "",
+        });
+        let mut future_capability = capability.clone();
+        future_capability["surface"] = json!("future_surface");
+        let poll: RemoteBootstrap = serde_json::from_value(json!({
+            "threads": [future, known],
+            "capabilities": [future_capability, capability],
+            "cook_order": [null, {"rank": 1, "account_id": "acct", "provider": "claude",
+                "label": "Claude", "tier_label": "Max", "urgency": "high", "headline": "Cook"}],
+        }))
+        .unwrap();
+
+        assert_eq!(poll.threads, [known]);
+        assert_eq!(poll.capabilities.len(), 1);
+        assert_eq!(
+            poll.capabilities[0].surface,
+            chat_protocol::HarnessSurface::CodexAppServer
+        );
+        assert_eq!(poll.cook_order.len(), 1);
+        assert_eq!(poll.cook_order[0].account_id, "acct");
     }
 
     #[test]

@@ -26,8 +26,20 @@ internal object SettingsRules {
     fun isDangerous(value: String?, provider: Provider? = null): Boolean =
         value in dangerous || (provider == Provider.Antigravity && value == "auto")
 
-    fun forApprovalScope(settings: ProviderSettings, allowApprovals: Boolean): ProviderSettings =
-        if (!allowApprovals && settings is ProviderSettings.Antigravity) settings.copy(mode = "plan") else settings
+    fun forApprovalScope(settings: ProviderSettings, allowApprovals: Boolean): ProviderSettings {
+        if (allowApprovals) return settings
+        return when (settings) {
+            is ProviderSettings.Codex -> settings.copy(
+                approvalPolicy = settings.approvalPolicy?.takeUnless { it == "never" },
+                sandboxMode = settings.sandboxMode?.takeUnless { it == "danger-full-access" },
+            )
+            is ProviderSettings.Claude -> settings.copy(
+                permissionMode = settings.permissionMode?.takeIf { it == "default" || it == "plan" },
+                allowedTools = emptyList(),
+            )
+            is ProviderSettings.Antigravity -> settings.copy(mode = "plan")
+        }
+    }
 
     /** Last-resort label for a value the app has no name for: "some-new_mode" becomes "Some new mode". */
     fun prettify(slug: String): String {
@@ -108,6 +120,9 @@ internal object TokenRules {
     }
 }
 
+// Subagents belong to the same contiguous run as the other steps in a turn.
+private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning", "subagent")
+
 internal object TranscriptRules {
     /**
      * Whether an item belongs in the transcript. The Mac publishes bookkeeping
@@ -124,6 +139,37 @@ internal object TranscriptRules {
         if (activeTurnId == null) return null
         return items.lastOrNull { it.turnId == activeTurnId && isFocus(it) && it.text.isNotBlank() }
             ?.text?.trim()?.lineSequence()?.first()
+    }
+
+    /**
+     * Best 1-line summary of what an active chat is doing right now: explicit focus first,
+     * else the newest active tool/command/reasoning step, else a Mac native session's live activity.
+     */
+    fun liveWorkSummary(
+        items: List<ChatItem>,
+        activeTurnId: String?,
+        externalActivity: String? = null,
+    ): String? {
+        activeFocus(items, activeTurnId)?.let { return it }
+        val runningStates = setOf("in_progress", "inprogress", "running", "active")
+        val candidate = items.lastOrNull { item ->
+            item.kind in stepKinds && (
+                item.status?.lowercase() in runningStates ||
+                    (activeTurnId != null && item.turnId == activeTurnId)
+                )
+        }
+        if (candidate != null) {
+            val detail = ToolCallRules.details(candidate)
+            val generic = setOf("Thinking", "Reasoning", "Thought")
+            val text = detail.summary
+                ?: candidate.title?.takeIf { it.isNotBlank() && it !in generic }
+                ?: ToolCallRules.toolName(candidate)?.let { tool ->
+                    ToolCallRules.argument(candidate.command, candidate.metadata)?.let { "$tool · $it" } ?: tool
+                }
+                ?: detail.command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
+            if (!text.isNullOrBlank()) return text.trim().lineSequence().first().take(96)
+        }
+        return externalActivity?.trim()?.lineSequence()?.firstOrNull { it.isNotBlank() }
     }
 }
 
@@ -232,6 +278,9 @@ internal object ToolCallRules {
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
+    private fun JsonObject?.commandArrayText(): String? =
+        (this?.get("command") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.joinToString(" ")
+
     private fun JsonObject?.field(vararg keys: String): String? =
         keys.firstNotNullOfOrNull { key -> this?.text(key)?.takeIf(String::isNotBlank) }
 
@@ -300,16 +349,13 @@ internal object ToolCallRules {
             }
         return ToolDetails(
             item.command?.takeIf(String::isNotBlank) ?: args.field("CommandLine", "command", "cmd")
-                ?: (args?.get("command") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.joinToString(" "),
+                ?: args.commandArrayText(),
             args.field("Path", "file_path", "notebook_path", "path"), line("StartLine"), line("EndLine"),
             args.field("toolSummary", "description") ?: info.field("toolSummary") ?: root.field("toolSummary"),
             args.field("Query", "query"), args.field("Pattern", "pattern"), args.field("Url", "url"),
             output.orEmpty(), duration,
         )
     }
-
-    // A subagent is a step like any other tool: left out, each one would split the run around it in two.
-    private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning", "subagent")
 
     /** One display row per message, single step, or contiguous run of steps from the same turn. */
     fun groupSteps(items: List<ChatItem>): List<List<ChatItem>> = buildList {
@@ -383,8 +429,7 @@ internal object ToolCallRules {
         val input = toolInput as? JsonObject ?: return null
         val tool = toolName.orEmpty().lowercase()
         if (tool in shellTools) {
-            val command = input.text("command")
-                ?: (input["command"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.joinToString(" ")
+            val command = input.text("command") ?: input.commandArrayText()
             return command?.takeIf { it.isNotBlank() }?.let { ToolView(command = it, note = input.text("description")?.takeIf(String::isNotBlank)) }
         }
         if (tool !in editTools) return null
@@ -588,13 +633,41 @@ internal object InboxRules {
     /**
      * Where a thread stands. A pending approval outranks a running turn, since
      * the turn is waiting on it. [unreadDoneIds] holds the threads that finished
-     * a turn the user has not opened yet.
+     * a turn the user has not opened yet; [macActiveThreadIds] marks idle harness
+     * threads whose underlying Mac desktop/CLI session is actively running.
      */
-    fun statusOf(thread: HarnessThreadSummary, unreadDoneIds: Set<String>): AgentInboxStatus = when {
+    fun statusOf(
+        thread: HarnessThreadSummary,
+        unreadDoneIds: Set<String>,
+        macActiveThreadIds: Set<String> = emptySet(),
+    ): AgentInboxStatus = when {
         thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
-        thread.status in busy || thread.activeTurnId != null -> AgentInboxStatus.Working
+        thread.status in busy || thread.activeTurnId != null || thread.threadId in macActiveThreadIds -> AgentInboxStatus.Working
         thread.threadId in unreadDoneIds -> AgentInboxStatus.DoneUnread
         else -> AgentInboxStatus.Idle
+    }
+
+    /** Maps each open harness thread ID to its actively-running Mac session twin, if any. */
+    fun macActiveThreads(
+        threads: List<HarnessThreadSummary>,
+        recents: List<RemoteRecentSession>,
+    ): Map<String, RemoteRecentSession> {
+        if (threads.isEmpty() || recents.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, RemoteRecentSession>()
+        for (recent in recents) {
+            if (!recent.isActive) continue
+            val kind = recent.providerKind ?: continue
+            val matched = threads.firstOrNull { t ->
+                t.provider == kind && (
+                    t.nativeResumeId == recent.resumeId ||
+                        t.threadId == recent.resumeId ||
+                        t.nativeResumeId == recent.id ||
+                        t.threadId == recent.id
+                    )
+            } ?: continue
+            out.putIfAbsent(matched.threadId, recent)
+        }
+        return out
     }
 
     /** Splits [threads] into the inbox sections, keeping those that match [query] and [providerFilter]. */
@@ -603,13 +676,14 @@ internal object InboxRules {
         unreadDoneIds: Set<String>,
         query: String = "",
         providerFilter: Provider? = null,
+        macActiveThreadIds: Set<String> = emptySet(),
     ): InboxSections {
         val needle = GroupingText.fold(query)
         val byStatus = threads.asSequence()
             .filter { providerFilter == null || it.provider == providerFilter }
             .filter { GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label) }
             .sortedByDescending { GroupingText.millis(it.updatedAt) }
-            .groupBy { statusOf(it, unreadDoneIds) }
+            .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds) }
         return InboxSections(
             needsYou = byStatus[AgentInboxStatus.NeedsYou].orEmpty(),
             working = byStatus[AgentInboxStatus.Working].orEmpty(),
@@ -645,6 +719,11 @@ internal data class ProjectGroup(
     val liveThreads: List<HarnessThreadSummary>,
     val recentSessions: List<RemoteRecentSession>,
     val providers: Set<Provider>,
+    val workingCount: Int = 0,
+    val needsYouCount: Int = 0,
+    val activeHeadline: String? = null,
+    val activeProvider: Provider? = null,
+    val macActiveByThreadId: Map<String, RemoteRecentSession> = emptyMap(),
 )
 
 internal object ProjectGroupRules {
@@ -733,23 +812,67 @@ internal object ProjectGroupRules {
                 group.name += " (" + GroupingText.nfc(parent.ifEmpty { "/" }) + ")"
             }
         }
+        val macActive = InboxRules.macActiveThreads(threads, recents)
         val needle = GroupingText.fold(query)
         return buckets.entries.mapNotNull { (key, group) ->
             // A query that names the project keeps all of it; otherwise only the chats that match.
             val whole = GroupingText.matches(needle, group.name)
             val liveThreads = group.threads
-                .filter { whole || GroupingText.matches(needle, it.title, InboxRules.worktreeBadge(it.cwd)) }
-                .sortedByDescending { GroupingText.millis(it.updatedAt) }
+                .filter {
+                    whole || GroupingText.matches(
+                        needle,
+                        it.title,
+                        InboxRules.worktreeBadge(it.cwd),
+                        macActive[it.threadId]?.liveActivity,
+                    )
+                }
+                .sortedWith(
+                    compareBy<HarnessThreadSummary> { InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
+                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                )
             val sessions = group.recents
-                .filter { whole || GroupingText.matches(needle, it.title, it.preview) }
-                .sortedByDescending { GroupingText.millis(it.updatedAt) }
+                .filter { whole || GroupingText.matches(needle, it.title, it.preview, it.liveActivity) }
+                .sortedWith(
+                    compareByDescending<RemoteRecentSession> { it.isActive }
+                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                )
             if (!whole && liveThreads.isEmpty() && sessions.isEmpty()) return@mapNotNull null
+            val groupMacActive = macActive.filterKeys { id -> liveThreads.any { it.threadId == id } }
+            val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
+            val needsYouThreads = threadStates.filter { it.second == AgentInboxStatus.NeedsYou }.map { it.first }
+            val workingThreads = threadStates.filter { it.second == AgentInboxStatus.Working }.map { it.first }
+            val workingSessions = sessions.filter { it.isActive }
+            val bestThreadStatus = threadStates.minOfOrNull { it.second }
+            val bestSessionStatus = if (workingSessions.isNotEmpty()) AgentInboxStatus.Working else null
+            val rolledStatus = listOfNotNull(bestThreadStatus, bestSessionStatus).minOrNull() ?: AgentInboxStatus.Idle
+            val (activeProvider, activeHeadline) = when {
+                needsYouThreads.isNotEmpty() -> {
+                    val t = needsYouThreads.first()
+                    t.provider to t.title
+                }
+                workingThreads.isNotEmpty() -> {
+                    val t = workingThreads.first()
+                    val step = groupMacActive[t.threadId]?.liveActivity?.takeIf { it.isNotBlank() }
+                    t.provider to (if (step != null) "${t.title} · $step" else t.title)
+                }
+                workingSessions.isNotEmpty() -> {
+                    val s = workingSessions.first()
+                    val step = s.liveActivity?.takeIf { it.isNotBlank() }
+                    s.providerKind to (if (step != null) "${s.title} · $step" else s.title)
+                }
+                else -> null to null
+            }
             ProjectGroup(
                 key = key, name = group.name, cwd = group.cwd,
-                status = liveThreads.minOfOrNull { InboxRules.statusOf(it, unreadDoneIds) } ?: AgentInboxStatus.Idle,
+                status = rolledStatus,
                 liveThreads = liveThreads, recentSessions = sessions,
                 providers = if (whole) group.providers.toSet()
                 else (liveThreads.map { it.provider } + sessions.mapNotNull { it.providerKind }).toSet(),
+                workingCount = workingThreads.size + workingSessions.size,
+                needsYouCount = needsYouThreads.size,
+                activeHeadline = activeHeadline,
+                activeProvider = activeProvider,
+                macActiveByThreadId = groupMacActive,
             )
         }.sortedWith(
             compareBy<ProjectGroup> { it.status }

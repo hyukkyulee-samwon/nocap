@@ -24,18 +24,20 @@ const levels = {
   approve: { ko: '채팅 + 도구 승인', en: 'Chat + tool approvals' },
 };
 
-/** A device counts as online while its last authenticated request is this recent. */
-const ONLINE_MS = 60_000;
+function isDeviceOnline(device: RemoteDeviceInfo, now: number) {
+  if (typeof device.connected === 'boolean') return device.connected;
+  return !!device.last_seen_at && now - Date.parse(device.last_seen_at) < 60_000;
+}
 
 function lastSeen(value: string | undefined, now: number, ko: boolean) {
   const at = value ? Date.parse(value) : NaN;
-  if (Number.isNaN(at)) return { online: false, label: ko ? '아직 접속 안 함' : 'Never connected' };
+  if (Number.isNaN(at)) return ko ? '활동 기록 없음' : 'No activity yet';
   const age = Math.max(0, now - at);
-  if (age < ONLINE_MS) return { online: true, label: ko ? '방금 접속' : 'Online' };
+  if (age < 60_000) return ko ? '마지막 활동 · 방금' : 'Last active just now';
   const minutes = Math.floor(age / 60_000);
   const [count, unit] = minutes < 60 ? [minutes, ko ? '분' : 'm']
     : minutes < 1440 ? [Math.floor(minutes / 60), ko ? '시간' : 'h'] : [Math.floor(minutes / 1440), ko ? '일' : 'd'];
-  return { online: false, label: ko ? `${count}${unit} 전 접속` : `Seen ${count}${unit} ago` };
+  return ko ? `마지막 활동 · ${count}${unit} 전` : `Last active ${count}${unit} ago`;
 }
 
 // Gateway errors arrive as short English strings. Each known one becomes a sentence with a next step.
@@ -149,6 +151,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const [approvals, setApprovals] = useState(true);
   // Devices that existed when the visible QR was made; anything else joined through it.
   const [known, setKnown] = useState<string[]>([]);
+  const [joinedId, setJoinedId] = useState<string | null>(null);
   const [reveal, setReveal] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -201,8 +204,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   }
   const seconds = invite ? Math.max(0, Math.ceil((Date.parse(invite.expires_at) - now) / 1000)) : 0;
   const bindAddress = bind === '127.0.0.1' ? bind : status?.tailscale_ip || '127.0.0.1';
-  // Status only reports MagicDNS while the gateway is off, which is when a mode can be picked.
-  const tailscaleReady = !!status?.tailscale_dns;
+  const tailscaleReady = !!status?.tailscale_dns?.trim();
   const cloudflareReady = !!status?.cloudflared_installed;
   // Tailscale Serve keeps one HTTPS name across restarts, so it wins whenever MagicDNS is there.
   const picked = choice === 'tailscale_serve' && !tailscaleReady ? undefined : choice;
@@ -216,8 +218,15 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const phoneEndpoint = endpoint.trim() || suggested;
   const grant = { allow_write: write, allow_approvals: write && approvals };
   const level = !write ? 'view' : approvals ? 'approve' : 'chat';
-  const joined = invite && status?.enabled ? status.devices.find(d => !known.includes(d.device_id)) : undefined;
-  const awaiting = !!invite && !joined && seconds > 0;
+  const joined = invite && status?.enabled ? status.devices.find(d =>
+    joinedId !== null ? d.device_id === joinedId : !known.includes(d.device_id)) : undefined;
+  const detectedId = joined?.device_id;
+  useEffect(() => {
+    if (detectedId && joinedId === null) setJoinedId(detectedId);
+    // If the paired device is revoked elsewhere, its consumed QR cannot be used again.
+    if (invite && joinedId !== null && !detectedId) setInvite(null);
+  }, [invite, joinedId, detectedId]);
+  const awaiting = !!invite && (joined ? joined.connected === false : seconds > 0);
   useEffect(() => {
     // Poll faster than the idle cadence so the scan is acknowledged promptly.
     if (!awaiting) return;
@@ -227,7 +236,9 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   // A failed enable is reported by the request and again by the next status poll.
   const actionError = bare(error);
   const devices = new Map(status?.devices.map(d => [d.device_id, d]));
-  for (const [id, device] of failedRevocations) devices.set(id, device);
+  for (const [id, device] of failedRevocations) {
+    if (!devices.has(id)) devices.set(id, { ...device, connected: false });
+  }
   async function copy(value: string) {
     try { await navigator.clipboard.writeText(value); setFeedback(ko ? '복사됨' : 'Copied'); }
     catch { setError(ko ? '복사 실패' : 'Copy failed'); }
@@ -248,7 +259,10 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     : status ? <fieldset disabled={busy} className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0"><strong>{ko ? '원격 게이트웨이' : 'Remote gateway'}</strong>
-          <p className="text-[var(--ink-muted)]">{status.listening ? `${status.bind_address}:${status.port}`
+          <p className="text-[var(--ink-muted)]">{status.listening
+            ? (status.bind_address.startsWith('unix:')
+              ? (ko ? '비공개 소켓 · remote.sock (TCP 포트 미사용)' : 'Private socket · remote.sock (no TCP port)')
+              : `${status.bind_address}:${status.port}`)
             : status.enabled ? (ko ? '연결 대기 중' : 'Waiting for listener') : (ko ? '꺼짐' : 'Off')}</p>
           {status.enabled && status.tunnel_url && (
             <p className="truncate font-mono text-[11px] text-[var(--ok-ink)]">{status.tunnel_url}</p>
@@ -270,8 +284,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
             ko ? '영구 HTTPS 주소 · Mac 재시작 후 자동 재연결 (폰에 Tailscale 필요)'
               : 'Permanent HTTPS address · reconnects by itself after a Mac restart (phone needs Tailscale)'],
           ['cloudflare', ko ? 'Cloudflare 빠른 터널' : 'Cloudflare quick tunnel', ko ? '임시' : 'Temporary', tag.warn,
-            ko ? '임시 주소 · 앱 설치 없이 어디서나 5G/Wi-Fi 접속 (Mac 재시작 시 재페어링 필요)'
-              : 'Temporary address · reach it anywhere on 5G/Wi-Fi with no extra app (re-pair after a Mac restart)'],
+            ko ? '임시 주소 · 앱 설치 없이 5G/Wi-Fi 접속 (앱 업데이트·잠자기에도 유지, Mac 재부팅 시에만 재페어링)'
+              : 'Temporary address · 5G/Wi-Fi with no extra app (survives app restarts & sleep; re-pair only after a Mac reboot)'],
           ['none', ko ? '로컬/직접 지정' : 'Local / custom endpoint', '', '',
             ko ? '직접 준비한 HTTPS 주소나 Tailscale IP를 입력' : 'Enter your own HTTPS URL or Tailscale IP'],
         ] as const).map(([value, label, badge, tone, description]) => {
@@ -308,12 +322,27 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           </div>;
         })}
       </fieldset>
-      <p className="text-[11px] text-[var(--ink-muted)]">
+      <div className="space-y-1.5 text-[11px] text-[var(--ink-muted)]">
+        <p>
         {ko ? '한 번 켜 두면 Mac이나 nocap을 재시작해도 원격 접속이 자동으로 다시 켜집니다.'
           : 'Once enabled, remote access turns itself back on whenever the Mac or nocap restarts.'}
-        {mode === 'cloudflare' && (ko ? ' Cloudflare 임시 주소는 그때 바뀌므로 휴대전화는 다시 페어링해야 합니다.'
-          : ' The temporary Cloudflare address changes then, so the phone has to be paired again.')}
-      </p>
+        {mode === 'cloudflare' && (ko ? ' Cloudflare 주소는 nocap을 껐다 켜거나 업데이트해도 비공개 소켓(remote.sock)을 통해 그대로 유지되며, Mac을 재부팅할 때만 다시 페어링하면 됩니다.'
+          : ' The Cloudflare address stays the same across nocap restarts and updates over a private socket (remote.sock); you only re-pair after a Mac reboot.')}
+        </p>
+        {status.tunnel_mode === 'cloudflare' && tailscaleReady && <>
+          <p>{ko ? '휴대전화에서 Tailscale에 연결한 뒤 새 QR을 한 번 스캔하면 영구 HTTPS 주소를 사용할 수 있습니다.'
+            : 'Connect your phone to Tailscale and scan a new QR once to use a permanent HTTPS address.'}</p>
+          <button type="button" className={button} onClick={() => act(async () => {
+            setStage(ko ? 'Tailscale HTTPS로 전환 중…' : 'Switching to Tailscale HTTPS…');
+            if (status.enabled) setStatus(await api.disableRemote());
+            setInvite(null);
+            setJoinedId(null);
+            setEndpoint('');
+            setChoice('tailscale_serve');
+            setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' }));
+          })}>{ko ? 'Tailscale HTTPS로 전환' : 'Switch to Tailscale HTTPS'}</button>
+        </>}
+      </div>
       {direct && !status.enabled && <label className="flex items-center justify-between">{ko ? '수신 주소' : 'Listen address'}
         <select value={bindAddress} className={button + ' bg-[var(--surface)]'} onChange={e => setBind(e.target.value)}>
           <option>127.0.0.1</option>{status.tailscale_ip && <option>{status.tailscale_ip}</option>}
@@ -369,6 +398,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         </fieldset>
         <button type="button" className={button} disabled={(direct && !validEndpoint(phoneEndpoint)) || (status.enabled && !status.listening) || needsInstall} onClick={() => act(async () => {
           setInvite(null);
+          setJoinedId(null);
           let remote = status;
           if (!status.enabled) {
             setStage(direct ? (ko ? '게이트웨이 시작 중…' : 'Starting the gateway…')
@@ -380,6 +410,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           } else {
             setStage(ko ? '페어링 QR 생성 중…' : 'Generating the pairing QR…');
           }
+          setKnown(remote.devices.map(d => d.device_id));
           const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined,
             allow_write: grant.allow_write, allow_approvals: grant.allow_approvals });
           if (mode === 'cloudflare' && !remote.tunnel_url) {
@@ -387,7 +418,6 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
             remote = refreshed;
             setStatus(refreshed);
           }
-          setKnown(remote.devices.map(d => d.device_id));
           setNow(Date.now()); setInvite(value);
         })}><QrCode size={15}/>{status.enabled ? (ko ? '페어링 QR 생성' : 'Generate pairing QR')
           : (ko ? '원격 접속 켜기 & QR 생성' : 'Enable remote access & generate QR')}</button>
@@ -396,11 +426,14 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         {busy && <p role="status" className="flex items-center gap-1.5">
           <LoaderCircle size={13} aria-hidden="true" className="shrink-0 animate-spin"/>{stage || (ko ? '처리 중…' : 'Working…')}</p>}
       </div>
-      {invite && status.enabled && (joined ? <div role="status" className="flex items-center gap-3 rounded-xl border border-[var(--ok-ink)]/30 bg-[var(--ok-bg)] p-4">
-        <CircleCheck size={28} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>
+      {invite && status.enabled && (joined ? <div role="status" className={'flex items-center gap-3 rounded-xl border p-4 ' + (joined.connected === true ? tag.ok : tag.warn)}>
+        {joined.connected === true ? <CircleCheck size={28} aria-hidden="true" className="shrink-0"/>
+          : <Smartphone size={28} aria-hidden="true" className="shrink-0"/>}
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold">✓ {joined.name} {ko ? '연결됨' : 'connected'}</p>
-          <p className="text-[var(--ink-secondary)]">{[joined.allow_write ? (ko ? '채팅' : 'Chat') : (ko ? '보기 전용' : 'View only'),
+          <p className="text-sm font-semibold">{joined.connected === true ? (ko ? '✓ 연결됨' : '✓ Connected')
+            : joined.connected === false ? (ko ? '페어링 완료 · 앱 연결 대기 중…' : 'Paired · waiting for live socket…')
+            : (ko ? '페어링 완료' : 'Paired')}</p>
+          <p className="text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? (ko ? '채팅' : 'Chat') : (ko ? '보기 전용' : 'View only'),
             joined.allow_approvals && (ko ? '도구 승인' : 'Tool approvals')].filter(Boolean).join(' · ')}
             {ko ? ' — 권한은 아래에서 바로 바꿀 수 있습니다.' : ' — change permissions below at any time.'}</p>
         </div>
@@ -421,18 +454,19 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
               ['allow_write', ko ? '채팅' : 'Chat', d.allow_write],
               ['allow_approvals', ko ? '도구 승인' : 'Approvals', d.allow_approvals],
             ] as const;
-            const seen = lastSeen(d.last_seen_at, now, ko);
+            const online = isDeviceOnline(d, now);
             return <li key={d.device_id} className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-[var(--border)] px-2.5 py-2">
               <div className="min-w-0 flex-1">
                 <p className="flex items-center gap-1.5 font-medium">
                   <span aria-hidden="true" className="relative flex size-2 shrink-0">
-                    {seen.online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}
-                    <span className={'relative inline-flex size-2 rounded-full ' + (seen.online ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]')}/>
+                    {online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}
+                    <span className={'relative inline-flex size-2 rounded-full ' + (online ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]')}/>
                   </span>
                   <span className="truncate">{d.name}</span>
                 </p>
                 <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-[var(--ink-muted)]">
-                  <span className={seen.online ? 'font-medium text-[var(--ok-ink)]' : ''}>{seen.label}</span>
+                  <span className={online ? 'font-medium text-[var(--ok-ink)]' : ''}>{online ? (ko ? '온라인' : 'Online') : (ko ? '오프라인' : 'Offline')}</span>
+                  <span>· {lastSeen(d.last_seen_at, now, ko)}</span>
                   {!d.allow_write && !d.allow_approvals && <span>· {ko ? '보기 전용' : 'View only'}</span>}
                   {!d.allow_approvals && <span className={tag.base + ' ' + tag.warn}>{ko ? '승인은 Mac에서만' : 'Approvals on Mac only'}</span>}
                 </p>
@@ -510,16 +544,18 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                 <span>OpenAI Codex</span>
                 <span className={tag.base + ' ' + (isolation.codex.active_remote_pids.length > 0 ? tag.warn : tag.ok)}>
                   {isolation.codex.active_remote_pids.length > 0
-                    ? (ko ? `클라우드 원격 실행 중 (${isolation.codex.active_remote_pids.length})` : `Cloud remote active (${isolation.codex.active_remote_pids.length})`)
+                    ? (ko ? `원격 제어 실행 중 (${isolation.codex.active_remote_pids.length})` : `Remote active (${isolation.codex.active_remote_pids.length})`)
                     : (ko ? '꺼짐' : 'Off')}
                 </span>
               </p>
               <p className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
                 {isolation.codex.active_remote_pids.length > 0
-                  ? (ko ? 'ChatGPT.app의 Codex 클라우드 원격 프로세스가 실행 중입니다.' : 'ChatGPT.app is running a Codex cloud remote executor.')
-                  : isolation.codex.remote_projects_count > 0
-                    ? (ko ? `외부 원격 프로젝트 기록 ${isolation.codex.remote_projects_count}건 (현재 데몬 꺼짐)` : `${isolation.codex.remote_projects_count} remote project record(s) (inactive)`)
-                    : (ko ? '순수 로컬 stdio 모드만 사용 중' : 'Local stdio only')}
+                  ? (ko ? 'Codex 원격 제어 데몬이 실행 중입니다.' : 'A Codex remote-control daemon is running.')
+                  : isolation.codex.app_local_executor_pids.length > 0
+                    ? (ko ? '원격 제어 꺼짐 · ChatGPT.app 내장 실행기만 동작 중(종료하려면 ChatGPT.app 종료)' : 'Remote control off · ChatGPT.app local executor active (quit ChatGPT.app to stop)')
+                    : isolation.codex.remote_projects_count > 0
+                      ? (ko ? `외부 원격 프로젝트 기록 ${isolation.codex.remote_projects_count}건 (현재 데몬 꺼짐)` : `${isolation.codex.remote_projects_count} remote project record(s) (inactive)`)
+                      : (ko ? '순수 로컬 stdio 모드만 사용 중' : 'Local stdio only')}
               </p>
             </div>
             {isolation.codex.active_remote_pids.length > 0 &&

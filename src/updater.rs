@@ -95,8 +95,9 @@ fn save_prefs(prefs: &UpdaterPrefs) {
 }
 
 fn detect_repo_dir() -> Option<PathBuf> {
-    if !BUILD_REPO_DIR.is_empty() {
-        let p = PathBuf::from(BUILD_REPO_DIR);
+    let source_repo = option_env!("NOCAP_UPDATE_SOURCE_REPO").unwrap_or(BUILD_REPO_DIR);
+    if !source_repo.is_empty() {
+        let p = PathBuf::from(source_repo);
         if p.join(".git").exists() && p.join("Cargo.toml").exists() {
             return Some(p);
         }
@@ -412,7 +413,18 @@ impl UpdateManager {
                                 // of our local HEAD (prevents false "새 커밋 있음" when running local builds ahead of origin).
                                 let already_included = if let Some(ref rd) = repo_dir_opt {
                                     Command::new("/usr/bin/git")
-                                        .args(["merge-base", "--is-ancestor", sha, CURRENT_COMMIT])
+                                        .args([
+                                            "-c",
+                                            "core.fsmonitor=false",
+                                            "-c",
+                                            "core.hooksPath=/dev/null",
+                                            "-c",
+                                            "safe.bareRepository=explicit",
+                                            "merge-base",
+                                            "--is-ancestor",
+                                            sha,
+                                            CURRENT_COMMIT,
+                                        ])
                                         .current_dir(rd)
                                         .status()
                                         .await
@@ -673,76 +685,258 @@ impl UpdateManager {
         let repo = Path::new(repo_dir);
         let path_env = enriched_path();
 
-        // Safety: only auto-pull when checked out on `main`
-        let branch_out = Command::new("/usr/bin/git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(repo)
-            .output()
-            .await
-            .map_err(|e| format!("git branch check failed: {e}"))?;
-        let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_owned();
-        if branch != "main" {
-            return Err(format!(
-                "Local repo is on branch '{branch}' (not 'main') — switch to main before auto-updating."
-            ));
-        }
+        ensure_clean_main(repo).await?;
+        self.set_progress("Fetching latest changes from GitHub...")
+            .await;
+        run_git(repo, &["fetch", "origin", "main"]).await?;
 
-        // Safety: refuse to clobber uncommitted local modifications
-        let dirty = Command::new("/usr/bin/git")
-            .args(["status", "--porcelain"])
-            .current_dir(repo)
-            .output()
-            .await
-            .map_err(|e| format!("git status failed: {e}"))?;
-        if !dirty.stdout.is_empty() {
-            return Err(
-                "Local repo has uncommitted changes — commit or stash them before auto-updating."
-                    .into(),
-            );
-        }
+        let tree = UpdateWorktree::checkout(repo).await?;
+        let commit = run_git(&tree.path, &["rev-parse", "HEAD"]).await?;
+        let commit = std::str::from_utf8(&commit)
+            .map_err(|e| e.to_string())?
+            .trim();
 
-        self.set_progress("Pulling latest changes from GitHub...").await;
-        let pull = Command::new("/usr/bin/git")
-            .args(["pull", "--ff-only", "origin", "main"])
-            .current_dir(repo)
+        self.set_progress("Installing locked web dependencies...")
+            .await;
+        let web = tree.path.join("web");
+        let deps = Command::new("bun")
+            .args(["install", "--frozen-lockfile"])
+            .current_dir(&web)
+            .env("PATH", &path_env)
             .output()
-            .await
-            .map_err(|e| format!("git pull failed: {e}"))?;
-        if !pull.status.success() {
-            let err = String::from_utf8_lossy(&pull.stderr).trim().to_owned();
-            return Err(format!("git pull failed: {err}"));
-        }
+            .await;
+        let deps = match deps {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Command::new("npm")
+                    .arg("ci")
+                    .current_dir(&web)
+                    .env("PATH", &path_env)
+                    .output()
+                    .await
+            }
+            result => result,
+        };
+        checked_output("Installing locked web dependencies", deps)?;
 
         self.set_progress("Rebuilding nocap.app...").await;
-        let build = Command::new("/bin/bash")
-            .arg(repo.join("macos/build-app.sh"))
-            .env("PATH", &path_env)
-            .current_dir(repo)
-            .output()
-            .await
-            .map_err(|e| format!("build failed: {e}"))?;
-        if !build.status.success() {
-            let err = String::from_utf8_lossy(&build.stderr);
-            let tail = err.lines().rev().take(4).collect::<Vec<_>>().join(" | ");
-            return Err(format!("Build failed: {tail}"));
+        checked_output(
+            "Building nocap.app",
+            Command::new("/bin/bash")
+                .arg(tree.path.join("macos/build-app.sh"))
+                .env("PATH", &path_env)
+                .env("CARGO_TARGET_DIR", tree.path.join("target"))
+                .env("NOCAP_SKIP_APPLICATIONS_SYNC", "1")
+                .env("NOCAP_UPDATE_SOURCE_REPO", repo)
+                .current_dir(&tree.path)
+                .output()
+                .await,
+        )?;
+
+        let built_app = tree.path.join("nocap.app");
+        if !built_app.join("Contents/MacOS/nocap").is_file()
+            || !built_app.join("Contents/Resources/nocap-server").is_file()
+        {
+            return Err("Built app is missing its GUI or server binary".into());
         }
+        checked_output(
+            "Verifying built app",
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&built_app)
+                .output()
+                .await,
+        )?;
 
-        let built_app = repo.join("nocap.app");
-        let target_app = if Path::new("/Applications/nocap.app").is_dir() {
-            PathBuf::from("/Applications/nocap.app")
-        } else {
-            built_app.clone()
-        };
+        // The live checkout may have changed while we built. Advance only to the exact
+        // commit we verified, preserving ignored files and refusing a local-ahead branch.
+        ensure_clean_main(repo).await?;
+        run_git(repo, &["merge-base", "--is-ancestor", "HEAD", commit])
+            .await
+            .map_err(|_| "Local main cannot fast-forward to the verified update".to_owned())?;
+        run_git(
+            repo,
+            &["merge", "--ff-only", "--no-overwrite-ignore", commit],
+        )
+        .await?;
 
-        self.set_progress("Restarting nocap to apply update...").await;
-        if target_app != built_app {
-            // Swap & remove repo build copy AFTER nocap exits so UI never breaks mid-update
-            // and no duplicate app bundle remains in the workspace folder.
-            schedule_swap_and_relaunch(Some(&built_app), Some(&built_app), &target_app)?;
-        } else {
-            schedule_swap_and_relaunch(None, None, &target_app)?;
+        let target = detect_app_bundle().unwrap_or_else(|| repo.join("nocap.app"));
+        self.set_progress("Restarting nocap to apply update...")
+            .await;
+        // The detached helper needs the verified bundle after the worktree guard is gone.
+        let staged = std::env::temp_dir().join(format!("nocap-built-{}.app", uuid::Uuid::new_v4()));
+        std::fs::rename(&built_app, &staged).map_err(|e| format!("Staging verified app: {e}"))?;
+        drop(tree);
+        if let Err(error) = schedule_swap_and_relaunch(Some(&staged), Some(&staged), &target) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(error);
         }
         Ok("Updated from GitHub! Restarting nocap...".into())
+    }
+}
+
+fn update_git(repo: &Path) -> std::process::Command {
+    let mut git = std::process::Command::new("/usr/bin/git");
+    git.current_dir(repo).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "safe.bareRepository=explicit",
+    ]);
+    git
+}
+
+fn checked_output(
+    operation: &str,
+    result: std::io::Result<std::process::Output>,
+) -> Result<Vec<u8>, String> {
+    let output = result.map_err(|e| format!("{operation} failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<_> = stderr.lines().rev().take(4).collect();
+        let detail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        return Err(format!("{operation} failed ({}): {detail}", output.status));
+    }
+    Ok(output.stdout)
+}
+
+async fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let result = Command::from(update_git(repo)).args(args).output().await;
+    checked_output(&format!("git {}", args[0]), result)
+}
+
+async fn ensure_clean_main(repo: &Path) -> Result<(), String> {
+    if run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await? != b"main\n" {
+        return Err("Switch the local checkout to main before updating".into());
+    }
+    let entries = run_git(repo, &["ls-files", "-v", "-z"]).await?;
+    if entries
+        .split(|b| *b == 0)
+        .filter_map(|entry| entry.first())
+        .any(|flag| flag.is_ascii_lowercase() || *flag == b'S')
+    {
+        return Err("Clear skip-worktree and assume-unchanged index flags before updating".into());
+    }
+    if !run_git(repo, &["status", "--porcelain", "--untracked-files=all"])
+        .await?
+        .is_empty()
+    {
+        return Err("Commit or stash local changes before updating".into());
+    }
+    Ok(())
+}
+
+struct UpdateWorktree<'a> {
+    repo: &'a Path,
+    path: PathBuf,
+}
+
+impl<'a> UpdateWorktree<'a> {
+    async fn checkout(repo: &'a Path) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("nocap-updater-{}", uuid::Uuid::new_v4()));
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&path)
+            .map_err(|e| format!("Creating update worktree directory: {e}"))?;
+        let tree = Self { repo, path };
+        checked_output(
+            "git worktree add",
+            Command::from(update_git(repo))
+                .args(["worktree", "add", "--detach"])
+                .arg(&tree.path)
+                .arg("FETCH_HEAD")
+                .output()
+                .await,
+        )?;
+        Ok(tree)
+    }
+}
+
+impl Drop for UpdateWorktree<'_> {
+    fn drop(&mut self) {
+        let _ = update_git(self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output();
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clean_update_worktree_excludes_ignored_files_and_refuses_hidden_index_changes() {
+        let repo = std::env::temp_dir().join(format!("nocap-git-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]).await.unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        run_git(&repo, &["add", ".gitignore"]).await.unwrap();
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/local-only"), "fixture").unwrap();
+        for (set, clear) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            run_git(&repo, &["update-index", set, ".gitignore"])
+                .await
+                .unwrap();
+            assert!(
+                ensure_clean_main(&repo)
+                    .await
+                    .unwrap_err()
+                    .contains("index flags")
+            );
+            run_git(&repo, &["update-index", clear, ".gitignore"])
+                .await
+                .unwrap();
+        }
+        ensure_clean_main(&repo).await.unwrap();
+        run_git(&repo, &["fetch", ".", "main"]).await.unwrap();
+        let before = run_git(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        let tree = UpdateWorktree::checkout(&repo).await.unwrap();
+        let path = tree.path.clone();
+        assert_eq!(
+            run_git(&path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap(),
+            b"HEAD\n"
+        );
+        assert!(path.join(".gitignore").is_file());
+        assert!(!path.join("node_modules").exists());
+        drop(tree);
+        assert!(!path.exists());
+        assert_eq!(
+            run_git(&repo, &["worktree", "list", "--porcelain"])
+                .await
+                .unwrap(),
+            before
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 }
 

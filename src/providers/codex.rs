@@ -390,6 +390,7 @@ pub fn discover_local() -> Option<AccountRecord> {
             expires_at: None,
             project_id: None,
         }),
+        claimed_perks: vec![],
     })
 }
 
@@ -632,30 +633,38 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
     }
 
     if let Some(sub) = sub_val {
-        let renews_str = sub
-            .pointer("/entitlement/renews_at")
-            .or_else(|| sub.get("active_until"))
-            .or_else(|| sub.pointer("/entitlement/cancels_at"))
-            .or_else(|| sub.pointer("/entitlement/expires_at"))
-            .and_then(Value::as_str);
+        let cancels_at = sub
+            .pointer("/entitlement/cancels_at")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let will_renew = sub
+            .get("will_renew")
+            .and_then(Value::as_bool)
+            .or_else(|| sub.pointer("/last_active_subscription/will_renew").and_then(Value::as_bool))
+            .unwrap_or(!cancels_at);
+        let auto_renew = will_renew && !cancels_at;
+
+        let renews_str = if !auto_renew {
+            sub.pointer("/entitlement/cancels_at")
+                .and_then(Value::as_str)
+                .or_else(|| sub.pointer("/entitlement/expires_at").and_then(Value::as_str))
+                .or_else(|| sub.get("active_until").and_then(Value::as_str))
+                .or_else(|| sub.pointer("/entitlement/renews_at").and_then(Value::as_str))
+        } else {
+            sub.pointer("/entitlement/renews_at")
+                .and_then(Value::as_str)
+                .or_else(|| sub.get("active_until").and_then(Value::as_str))
+                .or_else(|| sub.pointer("/entitlement/cancels_at").and_then(Value::as_str))
+                .or_else(|| sub.pointer("/entitlement/expires_at").and_then(Value::as_str))
+        };
 
         if let Some(dt) = renews_str
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Local))
         {
-            let cancels_at = sub
-                .pointer("/entitlement/cancels_at")
-                .and_then(Value::as_str)
-                .is_some();
-            let will_renew = sub
-                .get("will_renew")
-                .or_else(|| sub.pointer("/last_active_subscription/will_renew"))
-                .and_then(Value::as_bool)
-                .unwrap_or(!cancels_at);
-
             account.billing.next_renewal_date = Some(dt.format("%Y-%m-%d").to_string());
             account.billing.renewal_day = Some(dt.day() as u8);
-            account.billing.auto_renew = will_renew && !cancels_at;
+            account.billing.auto_renew = auto_renew;
             account.billing.renewal_source = Some("api".into());
             if account.billing.currency.is_none() {
                 if let Some(cur) = sub
@@ -668,9 +677,20 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
             }
             return;
         }
+        // Even if date is omitted, preserve explicit non-renewing status from API.
+        if !auto_renew {
+            account.billing.auto_renew = false;
+            account.billing.renewal_source = Some("api".into());
+            return;
+        }
     }
 
-    // Fallback: OpenAI OAuth id_token JWT `https://api.openai.com/auth` claims
+    // Fallback: OpenAI OAuth id_token JWT `https://api.openai.com/auth` claims.
+    // Never overwrite a previously confirmed API billing state (e.g. auto_renew = false)
+    // when `/backend-api/subscriptions` transiently fails!
+    if account.billing.renewal_source.as_deref() == Some("api") {
+        return;
+    }
     let id_tok = account
         .credentials
         .as_ref()
@@ -928,6 +948,9 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
             grant_id: None,
             usable_now: None,
             use_requires_limit: None,
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
         });
     }
     out.sort_by_key(|c| c.expires_at);
@@ -1199,6 +1222,7 @@ mod tests {
             last_error: None,
             enabled: true,
             credentials: None,
+            claimed_perks: vec![],
         }
     }
 
@@ -1227,5 +1251,33 @@ mod tests {
         apply_subscription_billing(Some(&sub), &mut acc);
         assert_eq!(acc.billing.renewal_day, Some(5));
         assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2026-12-05"));
+
+        // Transient API failure (None) must NOT overwrite confirmed API auto_renew=false via JWT fallback
+        let mut canceling = sample_codex_account();
+        let canceling_sub = json!({
+            "entitlement": {
+                "cancels_at": "2026-12-15T12:00:00+00:00"
+            },
+            "will_renew": null,
+            "last_active_subscription": { "will_renew": false }
+        });
+        apply_subscription_billing(Some(&canceling_sub), &mut canceling);
+        assert!(!canceling.billing.auto_renew);
+        assert_eq!(canceling.billing.renewal_source.as_deref(), Some("api"));
+        // Even with a JWT carrying active_until, None response preserves auto_renew=false
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"https://api.openai.com/auth":{"chatgpt_subscription_active_until":"2026-12-15T12:00:00Z"}}"#,
+        );
+        canceling.credentials = Some(AccountCredentials {
+            access_token: None,
+            refresh_token: None,
+            id_token: Some(format!("{header}.{payload}.sig")),
+            external_account_id: None,
+            expires_at: None,
+            project_id: None,
+        });
+        apply_subscription_billing(None, &mut canceling);
+        assert!(!canceling.billing.auto_renew);
     }
 }

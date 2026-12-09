@@ -1,10 +1,11 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sun } from 'lucide-react';
 import { api } from './api';
-import { maskIdentity } from './utils';
+import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, type Lang } from './i18n';
-import type { AnalyticsRange, AutoStart5hSettings, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
+import { countryLabel, type PerkActionTarget } from './perksMeta';
+import type { AnalyticsRange, ApiCreditAccountSummary, AutoStart5hSettings, BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
@@ -15,10 +16,23 @@ import type { SettingsTab } from './components/SetupGuideModal';
 
 const RemotePairingModal = lazy(() => import('./components/studio/RemotePairingModal'));
 const SessionsView = lazy(() => import('./components/SessionsView'));
+const ApiStudioView = lazy(() => import('./components/ApiStudioView'));
 const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
 const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
 const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
 const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel'));
+const PerksModal = lazy(() => import('./components/PerksModal'));
+
+/** Pending perk keys are `${accountId}:${perkId}` so a spinner never leaks onto another account's card. */
+function perkKey(accountId: string, perkId: string): string {
+  return `${accountId}:${perkId}`;
+}
+
+/** Bare perk id for `accountId` (what PerksModal / AccountPerksStrip compare against), else null. */
+function scopedPerkId(key: string | null, accountId: string): string | null {
+  const prefix = `${accountId}:`;
+  return key && key.startsWith(prefix) ? key.slice(prefix.length) : null;
+}
 
 class LazyChunkBoundary extends Component<
   { children: ReactNode; lang: Lang },
@@ -55,19 +69,14 @@ class LazyChunkBoundary extends Component<
 declare global {
   interface Window {
     __nocapNativeGoogleBilling?: boolean;
+    __nocapNativeClaudeBilling?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
-    __nocapOpenView?: (view: 'quotas' | 'sessions') => void;
+    __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
     __nocapOpenThread?: (threadId: string) => void;
     __nocapNewChat?: () => void;
     __nocapOpenPairing?: () => void;
-    __nocapOnGoogleBillingSynced?: (payload: {
-      status?: string;
-      account_id?: string;
-      next_renewal_date?: string;
-      renewal_day?: number;
-      auto_renew?: boolean;
-      plan_title?: string | null;
-    }) => void;
+    __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
+    __nocapOnClaudeBillingSynced?: (payload: BillingSyncPayload) => void;
     webkit?: {
       messageHandlers?: {
         nocapSync?: { postMessage: (msg: string) => void };
@@ -76,6 +85,14 @@ declare global {
             accountId: string;
             email?: string | null;
             interactive?: boolean;
+          }) => void;
+        };
+        nocapClaudeBilling?: {
+          postMessage: (msg: {
+            accountId: string;
+            email?: string | null;
+            interactive?: boolean;
+            expectedOrgUuid?: string | null;
           }) => void;
         };
       };
@@ -88,10 +105,20 @@ function reuseIfUnchanged<T>(previous: T, next: T): T {
   return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
 }
 
+function start5hWindowKey(accountId: string, windowId: string): string {
+  return JSON.stringify([accountId, windowId]);
+}
+
 export default function App() {
-  const [view, setView] = useState<'quotas' | 'sessions'>(() =>
-    localStorage.getItem('nocap-view') === 'sessions' ? 'sessions' : 'quotas',
-  );
+  const [view, setView] = useState<'quotas' | 'sessions' | 'api'>(() => {
+    const saved = localStorage.getItem('nocap-view');
+    return saved === 'sessions' || saved === 'api' ? saved : 'quotas';
+  });
+  // Keep ApiStudioView mounted after first visit so tab switches never wipe turns or generated images.
+  const [apiStudioVisited, setApiStudioVisited] = useState<boolean>(() => localStorage.getItem('nocap-view') === 'api');
+  useEffect(() => {
+    if (view === 'api') setApiStudioVisited(true);
+  }, [view]);
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('nocap-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() =>
     localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en',
@@ -105,16 +132,20 @@ export default function App() {
     const saved = localStorage.getItem('nocap-analytics-range');
     return saved === '90d' || saved === '365d' || saved === 'all' ? saved : '30d';
   });
+  const analyticsSeqRef = useRef(0);
+  const analyticsRangeRef = useRef(analyticsRange);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set());
   const [togglingNotif, setTogglingNotif] = useState(false);
+  const [togglingAutoRenewId, setTogglingAutoRenewId] = useState<string | null>(null);
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [installedBrowsers, setInstalledBrowsers] = useState<InstalledBrowser[]>([]);
   const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
-  const [starting5h, setStarting5h] = useState<{ accountId: string; windowId: string } | null>(null);
+  const [starting5h, setStarting5h] = useState<Set<string>>(() => new Set());
+  const starting5hRef = useRef(new Set<string>());
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const dashboardSeqRef = useRef(0);
@@ -146,6 +177,31 @@ export default function App() {
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
+  const [perksAccountId, setPerksAccountId] = useState<string | null>(null);
+  const [claimingPerkId, setClaimingPerkId] = useState<string | null>(null);
+  const [openingPerkId, setOpeningPerkId] = useState<string | null>(null);
+  const [apiPinBusyId, setApiPinBusyId] = useState<string | null>(null);
+  const [apiCreditRevision, setApiCreditRevision] = useState(0);
+  const [pendingApiSessionLaunch, setPendingApiSessionLaunch] = useState<{
+    provider: ProviderKind;
+    accountId: string;
+    seq: number;
+    commandId: string;
+  } | null>(null);
+  const [apiKeySetupTarget, setApiKeySetupTarget] = useState<{
+    accountId: string;
+    seq: number;
+  } | null>(null);
+  const apiPinLockRef = useRef(false);
+  const handoffSeqRef = useRef(0);
+  const perksAccount = useMemo(
+    () => (perksAccountId ? data?.accounts.find((a) => a.id === perksAccountId) ?? null : null),
+    [perksAccountId, data?.accounts],
+  );
+  // Account vanished (deleted / disabled) while its perks modal was open → close it cleanly.
+  useEffect(() => {
+    if (perksAccountId && data && !perksAccount) setPerksAccountId(null);
+  }, [perksAccountId, data, perksAccount]);
   const accountsRef = useRef(data?.accounts);
   useLayoutEffect(() => {
     accountsRef.current = data?.accounts;
@@ -218,9 +274,10 @@ export default function App() {
       if (document.hidden) return;
       try {
         const remote = await api.getRemoteStatus();
-        // Two poll intervals, so a phone that is merely between requests stays green.
-        const recent = remote.devices.some(d => !!d.last_seen_at && Date.now() - Date.parse(d.last_seen_at) < 60_000);
-        if (!cancelled) setRemoteBadge(!remote.listening ? 'off' : recent ? 'online' : 'waiting');
+        const online = remote.devices.some(d => typeof d.connected === 'boolean'
+          ? d.connected
+          : (!!d.last_seen_at && Date.now() - Date.parse(d.last_seen_at) < 60_000));
+        if (!cancelled) setRemoteBadge(!remote.listening ? 'off' : online ? 'online' : 'waiting');
       } catch {
         if (!cancelled) setRemoteBadge(null);
       }
@@ -280,18 +337,25 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const refreshAnalytics = useCallback(
-    (rangeOverride?: AnalyticsRange) => {
-      const target = rangeOverride ?? analyticsRange;
-      api.getAnalytics(target).then(setAnalytics).catch(() => {});
-    },
-    [analyticsRange],
-  );
+  const refreshAnalytics = useCallback(() => {
+    const seq = ++analyticsSeqRef.current;
+    api.getAnalytics(analyticsRangeRef.current).then((next) => {
+      if (seq === analyticsSeqRef.current) setAnalytics(next);
+    }).catch(() => {});
+  }, []);
 
   const handleChangeAnalyticsRange = useCallback((next: AnalyticsRange) => {
+    analyticsRangeRef.current = next;
     setAnalyticsRange(next);
     localStorage.setItem('nocap-analytics-range', next);
-    api.getAnalytics(next).then(setAnalytics).catch(() => {});
+    refreshAnalytics();
+  }, [refreshAnalytics]);
+
+  const applyDashboard = useCallback((next: DashboardResponse) => {
+    ++dashboardSeqRef.current;
+    setData(next);
+    setLoading(false);
+    setLoadError(null);
   }, []);
 
   const loadDashboard = useCallback(async () => {
@@ -320,12 +384,34 @@ export default function App() {
     }
   }, [lang]);
 
+  const handleToggleAutoRenew = useCallback(async (acc: PublicAccount) => {
+    const autoRenew = !acc.billing.auto_renew;
+    setTogglingAutoRenewId(acc.id);
+    try {
+      await api.patchAccount(acc.id, { auto_renew: autoRenew });
+      await loadDashboard();
+      const label = maskIdentity(acc.label, privacyRef.current);
+      showToast(
+        lang === 'ko'
+          ? `"${label}" 구독을 ${autoRenew ? '자동 갱신 중' : '해지 예정(자동 갱신 꺼짐)'}으로 전환했습니다.`
+          : `Auto-renew ${autoRenew ? 'enabled' : 'disabled'} for "${label}".`,
+      );
+    } catch {
+      showToast(lang === 'ko' ? '자동 갱신 설정을 변경하지 못했습니다.' : 'Failed to change auto-renew.');
+    } finally {
+      setTogglingAutoRenewId(null);
+    }
+  }, [lang, loadDashboard, showToast]);
+
   useEffect(() => {
     loadDashboard();
-    refreshAnalytics();
     const interval = setInterval(loadDashboard, 30000);
     return () => clearInterval(interval);
-  }, [loadDashboard, refreshAnalytics]);
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    refreshAnalytics();
+  }, [refreshAnalytics]);
 
   // Fast 6s UI poll while any enabled account has an expired/idle 5h window awaiting auto-start
   useEffect(() => {
@@ -334,33 +420,12 @@ export default function App() {
     const nowMs = Date.now();
     const hasPendingIdle5h = data.accounts.some((acc) => {
       if (!acc.enabled || !auto5h[acc.provider]) return false;
+      if (resolveSession5hMode(acc) === 'weekly_only') return false;
+      if (!acc.has_credentials && acc.provider !== 'antigravity') return false;
       return acc.windows.some((w) => {
-        const wl = w.label.toLowerCase();
-        const is5h =
-          ((w.window_seconds !== null && w.window_seconds <= 21600) ||
-            wl.includes('5h') ||
-            wl.includes('session')) &&
-          !wl.includes('spark') &&
-          !wl.includes('fable');
-        if (!is5h) return false;
+        if (w.id === 'manual-session' || !is5hSessionWindow(w)) return false;
         const stopped = !w.resets_at || new Date(w.resets_at).getTime() <= nowMs;
-        if (!stopped || w.remaining_percent === null || w.remaining_percent < 99) return false;
-        const weeklyExhausted = acc.windows.some((ow) => {
-          const owl = ow.label.toLowerCase();
-          if (owl.includes('spark') || owl.includes('fable')) return false;
-          const isWk =
-            (ow.window_seconds !== null && ow.window_seconds >= 86400) ||
-            owl.includes('weekly') ||
-            owl.includes('7d');
-          if (!isWk) return false;
-          if (acc.provider === 'antigravity') {
-            const targetIs3p = wl.includes('3p') || wl.includes('claude');
-            const owIs3p = owl.includes('3p') || owl.includes('claude');
-            if (targetIs3p !== owIs3p) return false;
-          }
-          return ow.remaining_percent !== null && ow.remaining_percent <= 1;
-        });
-        return !weeklyExhausted;
+        return stopped && w.remaining_percent !== null && w.remaining_percent >= 99 && hasAccountWeeklyRoom(acc, w);
       });
     });
     if (!hasPendingIdle5h) return;
@@ -400,7 +465,7 @@ export default function App() {
     window.__nocapOpenSettings = (tab?: SettingsTab, checkUpdate?: boolean) => {
       openSettings(tab ?? 'general', Boolean(checkUpdate));
     };
-    window.__nocapOpenView = (v: 'quotas' | 'sessions') => {
+    window.__nocapOpenView = (v: 'quotas' | 'sessions' | 'api') => {
       setView(v);
     };
     const navigate = (request: SessionsNavigation) => {
@@ -424,6 +489,12 @@ export default function App() {
         loadDashboard();
       }
     };
+    window.__nocapOnClaudeBillingSynced = (payload) => {
+      window.dispatchEvent(new CustomEvent('nocap-claude-billing-synced', { detail: payload }));
+      if (payload?.status === 'matched') {
+        loadDashboard();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -438,19 +509,16 @@ export default function App() {
       delete window.__nocapNewChat;
       delete window.__nocapOpenPairing;
       delete window.__nocapOnGoogleBillingSynced;
+      delete window.__nocapOnClaudeBillingSynced;
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [openSettings, loadDashboard]);
 
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
-    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.refreshAll(lang);
-      if (seq === dashboardSeqRef.current) {
-        setData(res);
-        setLoadError(null);
-      }
+      applyDashboard(res);
       refreshAnalytics();
       showToast(lang === 'ko' ? '모든 계정과 피드를 갱신했습니다.' : 'All accounts & feeds refreshed.');
     } catch (e) {
@@ -462,13 +530,9 @@ export default function App() {
 
   const handleDiscover = useCallback(async () => {
     setDiscovering(true);
-    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.discoverLocal(true, lang);
-      if (seq === dashboardSeqRef.current) {
-        setData(res.dashboard);
-        setLoadError(null);
-      }
+      applyDashboard(res.dashboard);
       refreshAnalytics();
       showToast(
         lang === 'ko'
@@ -480,7 +544,7 @@ export default function App() {
     } finally {
       setDiscovering(false);
     }
-  }, [lang, refreshAnalytics, showToast]);
+  }, [lang, applyDashboard, refreshAnalytics, showToast]);
 
   const handleRefreshOne = async (id: string) => {
     setRefreshingIds((prev) => {
@@ -488,12 +552,9 @@ export default function App() {
       next.add(id);
       return next;
     });
-    const seq = ++dashboardSeqRef.current;
     try {
       const res = await api.refreshOne(id, lang);
-      if (seq === dashboardSeqRef.current) {
-        setData(res);
-      }
+      applyDashboard(res);
       refreshAnalytics();
     } catch (e) {
       showToast(e instanceof Error ? e.message : lang === 'ko' ? '계정 갱신 실패' : 'Refresh failed');
@@ -520,8 +581,7 @@ export default function App() {
         try {
           const res = await api.activateCodexAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || (lang === 'ko' ? 'Codex CLI 계정 전환 실패' : 'Failed to switch Codex CLI account'));
-          ++dashboardSeqRef.current;
-          setData(res.dashboard);
+          applyDashboard(res.dashboard);
           const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           const suffix = res.daemon_restarted
             ? lang === 'ko'
@@ -559,8 +619,7 @@ export default function App() {
         try {
           const res = await api.activateClaudeAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || failure);
-          ++dashboardSeqRef.current;
-          setData(res.dashboard);
+          applyDashboard(res.dashboard);
           const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           showToast(
             ko
@@ -591,8 +650,7 @@ export default function App() {
         try {
           const res = await api.activateAntigravityAccount(acc.id, lang);
           if (!res.ok) throw new Error(res.daemon_note || failure);
-          ++dashboardSeqRef.current;
-          setData(res.dashboard);
+          applyDashboard(res.dashboard);
           const activatedLabel = maskIdentity(res.activated_label, privacyRef.current);
           showToast(
             ko
@@ -637,22 +695,279 @@ export default function App() {
   const handleOpenUsage = async (acc: PublicAccount) => {
     try {
       const res = await api.openAccountUsage(acc.id);
+      const label = maskIdentity(acc.label, privacyRef.current);
       showToast(
         lang === 'ko'
-          ? `${res.browser}에서 "${acc.label}" Usage 페이지를 열었습니다.`
-          : `Opened "${acc.label}" Usage page in ${res.browser}.`,
+          ? `${res.browser}에서 "${label}" Usage 페이지를 열었습니다.`
+          : `Opened "${label}" Usage page in ${res.browser}.`,
       );
     } catch (e) {
       showToast(e instanceof Error ? e.message : lang === 'ko' ? '브라우저 열기 실패' : 'Failed to open browser');
     }
   };
 
+  // ── Subscription perks ────────────────────────────────────────────────
+  // Handlers toast (privacy-safe) and then rethrow so PerksModal can also show
+  // its inline error state; card call sites swallow the rejection.
+
+  const safeErrorMessage = useCallback(
+    (e: unknown, fallback: string) =>
+      !privacyRef.current && e instanceof Error && e.message ? e.message : fallback,
+    [],
+  );
+
+  const handleTogglePerkClaim = async (accountId: string, perkId: string, claimed: boolean) => {
+    const ko = lang === 'ko';
+    setClaimingPerkId(perkKey(accountId, perkId));
+    try {
+      const res = await api.setPerkClaimed(accountId, perkId, claimed, lang);
+      applyDashboard(res.dashboard);
+      const acc = accountsRef.current?.find((a) => a.id === accountId);
+      const label = maskIdentity(acc?.label ?? '', privacyRef.current);
+      const title = acc?.perks?.items.find((p) => p.id === perkId)?.title;
+      const what = title ? `"${title}"` : ko ? '혜택' : 'Perk';
+      showToast(
+        ko
+          ? `${label ? `"${label}" ` : ''}${what}: ${res.claimed ? '연동 완료로 표시했습니다.' : '미연동으로 되돌렸습니다.'}`
+          : `${what} marked as ${res.claimed ? 'linked' : 'not linked'}${label ? ` for "${label}"` : ''}.`,
+      );
+    } catch (e) {
+      showToast(safeErrorMessage(e, ko ? '혜택 연동 상태를 바꾸지 못했습니다.' : 'Failed to update perk status.'));
+      throw e;
+    } finally {
+      setClaimingPerkId((cur) => (cur === perkKey(accountId, perkId) ? null : cur));
+    }
+  };
+
+  const handleOpenPerk = async (
+    accountId: string,
+    perkId: string,
+    target?: PerkActionTarget,
+    browser?: string,
+  ) => {
+    const ko = lang === 'ko';
+    const key = perkKey(accountId, target && target !== 'claim' ? `${perkId}:${target}` : perkId);
+    setOpeningPerkId(key);
+    try {
+      const res = await api.openPerkAction(accountId, perkId, target, browser);
+      showToast(ko ? `${res.browser}에서 열었습니다` : `Opened in ${res.browser}`);
+    } catch (e) {
+      showToast(safeErrorMessage(e, ko ? '혜택 페이지를 열지 못했습니다.' : 'Failed to open perk page.'));
+      throw e;
+    } finally {
+      setOpeningPerkId((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const handleChangeAccountBrowser = async (accountId: string, browser: string) => {
+    const ko = lang === 'ko';
+    try {
+      await api.patchAccount(accountId, { preferred_browser: browser || 'default' });
+      await loadDashboard();
+    } catch (e) {
+      showToast(
+        safeErrorMessage(e, ko ? '브라우저 설정을 저장하지 못했습니다.' : 'Failed to save browser preference.'),
+      );
+      throw e;
+    }
+  };
+
+  const handleChangeAccountCountry = async (accountId: string, country: string | null) => {
+    const ko = lang === 'ko';
+    const acc = accountsRef.current?.find((a) => a.id === accountId);
+    if (!acc) throw new Error('Account not found');
+    try {
+      await api.patchAccount(accountId, { billing: { ...acc.billing, country } });
+      await loadDashboard();
+      const label = maskIdentity(acc.label, privacyRef.current);
+      const where = country
+        ? countryLabel(country, lang)
+        : ko ? '자동 (전역 기본값)' : 'Auto (global default)';
+      showToast(ko ? `"${label}" 결제 국가: ${where}` : `Billing country for "${label}": ${where}`);
+    } catch (e) {
+      showToast(safeErrorMessage(e, ko ? '결제 국가를 저장하지 못했습니다.' : 'Failed to save billing country.'));
+      throw e;
+    }
+  };
+
+  const handleChangeDefaultCountry = async (country: string | null) => {
+    const ko = lang === 'ko';
+    try {
+      const res = await api.updateRegion(country, lang);
+      applyDashboard(res.dashboard);
+      const where = countryLabel(res.resolved_default_country, lang);
+      showToast(
+        country
+          ? ko ? `기본 지역을 ${where}(으)로 설정했습니다.` : `Default region set to ${where}.`
+          : ko ? `기본 지역을 자동 감지로 되돌렸습니다 (${where}).` : `Default region reset to auto (${where}).`,
+      );
+    } catch (e) {
+      showToast(safeErrorMessage(e, ko ? '기본 지역을 저장하지 못했습니다.' : 'Failed to save default region.'));
+      throw e;
+    }
+  };
+
+  const handleFetchPreviewPerks = async (accountId: string, country: string) => {
+    const res = await api.getPerks(country, lang);
+    return res.accounts.find((a) => a.account_id === accountId)?.perks ?? null;
+  };
+
+  const applyDashboardFromChild = useCallback((next: DashboardResponse) => {
+    ++dashboardSeqRef.current;
+    setData((prev) => (prev ? reuseIfUnchanged(prev, next) : next));
+    setLoading(false);
+    setLoadError(null);
+  }, []);
+
+  const handleSaveAccountApiKey = async (accountId: string, apiKey: string) => {
+    const ko = lang === 'ko';
+    const res = await api.saveAccountApiKey(accountId, apiKey, true, lang);
+    applyDashboard(res.dashboard);
+    const hintSuffix = !privacyRef.current && res.key_hint ? ` (${res.key_hint})` : '';
+    showToast(
+      res.verified_models.length > 0
+        ? ko
+          ? `macOS Keychain에 API 키를 저장하고 검증했습니다${hintSuffix}.`
+          : `API key verified and saved to macOS Keychain${hintSuffix}.`
+        : ko
+          ? `macOS Keychain에 API 키를 저장했습니다${hintSuffix}.`
+          : `API key saved to macOS Keychain${hintSuffix}.`,
+    );
+  };
+
+  const handleDeleteAccountApiKey = async (accountId: string) => {
+    const ko = lang === 'ko';
+    const res = await api.deleteAccountApiKey(accountId, lang);
+    applyDashboard(res.dashboard);
+    setApiCreditRevision((r) => r + 1);
+    showToast(ko ? 'Keychain에서 API 키를 삭제했습니다.' : 'API key removed from Keychain.');
+  };
+
+  const apiCreditById = useMemo(() => {
+    const m = new Map<string, ApiCreditAccountSummary>();
+    for (const s of data?.api_credit_summaries ?? []) {
+      m.set(s.account_id, s);
+    }
+    return m;
+  }, [data?.api_credit_summaries]);
+
+  const apiCreditPins = data?.active_api_accounts;
+
+  const urgentExpiringApiCredits = useMemo(() => {
+    if (!data) return [];
+    const accById = new Map(data.accounts.map((a) => [a.id, a]));
+    return (data.api_credit_summaries ?? [])
+      .filter((s) => {
+        const acc = accById.get(s.account_id);
+        return (
+          acc?.enabled &&
+          s.monthly_allowance_usd > 0 &&
+          s.has_key &&
+          s.resets_monthly &&
+          !s.exhausted &&
+          !s.over_allowance &&
+          s.remaining_usd > 0 &&
+          s.days_until_expiry != null &&
+          s.days_until_expiry >= 0 &&
+          s.days_until_expiry <= 7
+        );
+      })
+      .sort((a, b) => {
+        const da = a.days_until_expiry ?? 999;
+        const db = b.days_until_expiry ?? 999;
+        if (da !== db) return da - db;
+        if (b.remaining_usd !== a.remaining_usd) return b.remaining_usd - a.remaining_usd;
+        return a.account_id.localeCompare(b.account_id);
+      })
+      .slice(0, 3)
+      .map((summary) => ({ summary, account: accById.get(summary.account_id)! }));
+  }, [data]);
+
+  const handleApiPinChange = useCallback(
+    async (accountId: string, pinned: boolean): Promise<boolean> => {
+      const ko = lang === 'ko';
+      if (apiPinLockRef.current) {
+        showToast(ko ? '다른 API 우선순위 변경이 진행 중입니다.' : 'Another API priority update is in progress.');
+        return false;
+      }
+      apiPinLockRef.current = true;
+      setApiPinBusyId(accountId);
+      try {
+        const res = await api.setApiCreditPin(accountId, pinned, lang);
+        if (!res.ok) {
+          throw new Error('error' in res && typeof res.error === 'string' ? res.error.trim() : '');
+        }
+        applyDashboardFromChild(res.dashboard);
+        setApiCreditRevision((r) => r + 1);
+        return true;
+      } catch (e) {
+        showToast(
+          safeErrorMessage(
+            e,
+            pinned
+              ? ko ? 'API 우선 계정 고정에 실패했습니다.' : 'Failed to pin API credit account.'
+              : ko ? 'API 우선 고정 해제에 실패했습니다.' : 'Failed to unpin API credit account.',
+          ),
+        );
+        return false;
+      } finally {
+        apiPinLockRef.current = false;
+        setApiPinBusyId(null);
+      }
+    },
+    [lang, applyDashboardFromChild, safeErrorMessage, showToast],
+  );
+
+  const handleLaunchApiSession = useCallback(
+    async (acc: PublicAccount) => {
+      if (apiCreditPins?.[acc.provider] !== acc.id && !(await handleApiPinChange(acc.id, true))) return;
+      const seq = ++handoffSeqRef.current;
+      const commandId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `api-launch-${Date.now()}-${seq}`;
+      setSessionsNavigation(null);
+      setPendingApiSessionLaunch({
+        provider: acc.provider,
+        accountId: acc.id,
+        seq,
+        commandId,
+      });
+      setView('sessions');
+    },
+    [apiCreditPins, handleApiPinChange],
+  );
+
+  const handleOpenApiKeySetup = useCallback((accountId: string) => {
+    const seq = ++handoffSeqRef.current;
+    setApiKeySetupTarget({ accountId, seq });
+    setView('api');
+  }, []);
+
+  const handleApiSessionLaunchConsumed = useCallback((seq: number) => {
+    setPendingApiSessionLaunch((cur) => (cur && cur.seq === seq ? null : cur));
+  }, []);
+
+  const handleApiKeySetupConsumed = useCallback((seq: number) => {
+    setApiKeySetupTarget((cur) => (cur && cur.seq === seq ? null : cur));
+  }, []);
+
   useEffect(() => {
-    if (view !== 'quotas' || addOpen || setupOpen || editing || confirmDialog || activatingId) return;
+    if (
+      view !== 'quotas' ||
+      addOpen ||
+      setupOpen ||
+      pairingOpen ||
+      editing ||
+      Boolean(perksAccountId) ||
+      confirmDialog ||
+      activatingId
+    ) return;
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter') return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
       if (!data || data.recommendations.length === 0) return;
       const top = data.recommendations[0];
       const topAcc = data.accounts.find((a) => a.id === top.account_id);
@@ -670,6 +985,7 @@ export default function App() {
   });
 
   const handleProbeReset = (acc: PublicAccount) => {
+    const label = maskIdentity(acc.label, privacyRef.current);
     const hasCredits = (acc.extra_credits_balance ?? 0) > 0;
     const creditsWarnKo = hasCredits
       ? `• 아직 OpenAI 측 리셋이 미반영 상태라면 Extra Credits(${Math.round(acc.extra_credits_balance!).toLocaleString()} cr)에서 소량(수 cr)이 차감될 수 있습니다.\n`
@@ -681,16 +997,17 @@ export default function App() {
       title: lang === 'ko' ? '1토큰 리셋 확인 핑 (CLI 미전환)' : 'Probe Codex Reset (CLI Untouched)',
       body:
         lang === 'ko'
-          ? `"${acc.label}" 계정 토큰으로만 1토큰(store: false) 확인 요청을 보낼까요?\n• 현재 활성 Codex CLI 계정과 실행 중인 작업은 전혀 건드리지 않습니다.\n${creditsWarnKo}• 지연(Lazy) 리셋 상태라면 즉시 0% → 100%로 반영됩니다.`
-          : `Send a 1-token (store: false) probe using only "${acc.label}"'s OAuth token?\n• Your active Codex CLI account and running tasks will NOT be touched.\n${creditsWarnEn}• If a lazy global reset is pending, quota will immediately flip to 100%.`,
+          ? `"${label}" 계정 토큰으로만 1토큰(store: false) 확인 요청을 보낼까요?\n• 현재 활성 Codex CLI 계정과 실행 중인 작업은 전혀 건드리지 않습니다.\n${creditsWarnKo}• 지연(Lazy) 리셋 상태라면 즉시 0% → 100%로 반영됩니다.`
+          : `Send a 1-token (store: false) probe using only "${label}"'s OAuth token?\n• Your active Codex CLI account and running tasks will NOT be touched.\n${creditsWarnEn}• If a lazy global reset is pending, quota will immediately flip to 100%.`,
       confirmLabel: lang === 'ko' ? '확인 핑 보내기' : 'Send Probe',
       onConfirm: async () => {
         setProbingId(acc.id);
-        const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.probeAccountReset(acc.id, lang);
-          if (seq === dashboardSeqRef.current) setData(res.dashboard);
-          showToast(res.message);
+          applyDashboard(res.dashboard);
+          showToast(privacyRef.current
+            ? res.message.replace(` ${res.label} `, ` ${maskIdentity(res.label, true)} `)
+            : res.message);
         } catch (e) {
           showToast(e instanceof Error ? e.message : lang === 'ko' ? '리셋 확인 실패' : 'Reset probe failed');
         } finally {
@@ -701,20 +1018,20 @@ export default function App() {
   };
 
   const handleUseBankedReset = (acc: PublicAccount, creditId: string) => {
+    const label = maskIdentity(acc.label, privacyRef.current);
     setConfirmDialog({
       title: lang === 'ko' ? 'Banked Reset 사용' : 'Redeem Banked Reset',
       body:
         lang === 'ko'
-          ? `"${acc.label}" 계정의 Banked Reset 크레딧 1개를 지금 즉시 사용할까요?\n(사용 시 취소할 수 없으며 현재 한도가 초기화됩니다)`
-          : `Redeem 1 Banked Reset credit on "${acc.label}" right now?\n(This cannot be undone and will reset your current quota.)`,
+          ? `"${label}" 계정의 Banked Reset 크레딧 1개를 지금 즉시 사용할까요?\n(사용 시 취소할 수 없으며 현재 한도가 초기화됩니다)`
+          : `Redeem 1 Banked Reset credit on "${label}" right now?\n(This cannot be undone and will reset your current quota.)`,
       confirmLabel: lang === 'ko' ? '지금 사용' : 'Redeem Now',
       danger: true,
       onConfirm: async () => {
         setRedeemingCreditId(creditId);
-        const seq = ++dashboardSeqRef.current;
         try {
           const res = await api.useBankedReset(acc.id, creditId, lang);
-          if (seq === dashboardSeqRef.current) setData(res.dashboard);
+          applyDashboard(res.dashboard);
           showToast(
             lang === 'ko'
               ? 'Banked Reset 크레딧이 적용되어 한도가 초기화되었습니다!'
@@ -782,19 +1099,21 @@ export default function App() {
   };
 
   const handleDeleteAccount = (acc: PublicAccount) => {
+    const label = maskIdentity(acc.label, privacyRef.current);
     setConfirmDialog({
       title: lang === 'ko' ? '계정 삭제' : 'Delete Account',
       body:
         lang === 'ko'
-          ? `"${acc.label}" 계정을 nocap에서 삭제할까요?`
-          : `Delete account "${acc.label}" from nocap?`,
+          ? `"${label}" 계정을 nocap에서 삭제할까요?`
+          : `Delete account "${label}" from nocap?`,
       confirmLabel: lang === 'ko' ? '삭제' : 'Delete',
       danger: true,
       onConfirm: async () => {
         await api.deleteAccount(acc.id);
         await loadDashboard();
         refreshAnalytics();
-        showToast(lang === 'ko' ? `"${acc.label}" 계정을 삭제했습니다.` : `"${acc.label}" deleted`);
+        const deletedLabel = maskIdentity(acc.label, privacyRef.current);
+        showToast(lang === 'ko' ? `"${deletedLabel}" 계정을 삭제했습니다.` : `"${deletedLabel}" deleted`);
       },
     });
   };
@@ -852,22 +1171,25 @@ export default function App() {
   };
 
   const handleStart5hWindow = async (acc: PublicAccount, windowId: string) => {
-    setStarting5h({ accountId: acc.id, windowId });
-    const seq = ++dashboardSeqRef.current;
+    const key = start5hWindowKey(acc.id, windowId);
+    const inFlight = starting5hRef.current;
+    if (inFlight.has(key)) return;
+    inFlight.add(key);
+    setStarting5h(new Set(inFlight));
     try {
       const res = await api.start5hWindow(acc.id, windowId, lang);
-      if (seq === dashboardSeqRef.current) {
-        setData(res.dashboard);
-      }
+      applyDashboard(res.dashboard);
+      const label = maskIdentity(acc.label, privacyRef.current);
       showToast(
         lang === 'ko'
-          ? `⏱️ ${acc.label} (${res.window_label}) 5시간 타이머를 시작했습니다 (${res.via}).`
-          : `⏱️ Started 5h timer on ${acc.label} (${res.window_label} via ${res.via}).`,
+          ? `⏱️ ${label} (${res.window_label}) 5시간 타이머를 시작했습니다 (${res.via}).`
+          : `⏱️ Started 5h timer on ${label} (${res.window_label} via ${res.via}).`,
       );
     } catch (e) {
       showToast(e instanceof Error ? e.message : '5h timer start failed');
     } finally {
-      setStarting5h(null);
+      inFlight.delete(key);
+      setStarting5h(new Set(inFlight));
     }
   };
 
@@ -938,6 +1260,14 @@ export default function App() {
     };
   }, [data]);
 
+  const apiNavBadge = useMemo(() => {
+    const all = (data?.accounts ?? []).filter((a) => a.enabled);
+    const keyed = all.filter((a) => a.api_credit_vault?.has_key && !a.api_credit_vault?.exhausted).length;
+    if (keyed > 0) return `🔑${keyed}`;
+    const totalUsd = all.reduce((sum, a) => sum + (a.perks?.monthly_api_credit_usd ?? 0), 0);
+    return totalUsd > 0 ? `$${Math.round(totalUsd).toLocaleString('en-US')}` : null;
+  }, [data]);
+
   const notifEnabled = data?.notifications?.enabled ?? true;
   const activeIncidents = useMemo(
     () =>
@@ -969,6 +1299,7 @@ export default function App() {
                 [
                   { id: 'quotas', label: lang === 'ko' ? '쿼터' : 'Quotas', badge: counts.all > 0 ? String(counts.all) : null },
                   { id: 'sessions', label: lang === 'ko' ? '통합 세션' : 'Sessions', badge: null },
+                  { id: 'api', label: lang === 'ko' ? 'API 스튜디오' : 'API Studio', badge: apiNavBadge },
                 ] as const
               ).map((tab) => {
                 const active = view === tab.id;
@@ -1207,6 +1538,29 @@ export default function App() {
       </Suspense></LazyChunkBoundary>}
 
       {/* Main Workspace */}
+      {apiStudioVisited && (
+        <div className={view === 'api' ? '' : 'hidden'}>
+          <LazyChunkBoundary lang={lang}>
+            <Suspense fallback={<div role="status" className="py-24 text-center text-xs">{t.loading}</div>}>
+              <ApiStudioView
+                active={view === 'api'}
+                lang={lang}
+                privacy={privacy}
+                browsers={installedBrowsers}
+                onToast={showToast}
+                onDashboardUpdated={applyDashboardFromChild}
+                onOpenSessions={() => setView('sessions')}
+                apiCreditPins={apiCreditPins}
+                apiPinBusyId={apiPinBusyId}
+                apiCreditRevision={apiCreditRevision}
+                onApiPinChange={handleApiPinChange}
+                apiKeySetupTarget={apiKeySetupTarget}
+                onApiKeySetupConsumed={handleApiKeySetupConsumed}
+              />
+            </Suspense>
+          </LazyChunkBoundary>
+        </div>
+      )}
       {view === 'sessions' ? (
         <LazyChunkBoundary lang={lang}>
           <Suspense fallback={<div role="status" className="py-24 text-center text-xs">{t.loading}</div>}>
@@ -1215,6 +1569,10 @@ export default function App() {
               privacy={privacy}
               accounts={data?.accounts ?? []}
               recommendations={data?.recommendations ?? []}
+              apiCreditSummaries={data?.api_credit_summaries}
+              apiCreditPins={apiCreditPins}
+              pendingApiSessionLaunch={pendingApiSessionLaunch}
+              onApiSessionLaunchConsumed={handleApiSessionLaunchConsumed}
               onActivateCodex={handleActivateCodex}
               onActivateClaude={handleActivateClaude}
               onActivateAntigravity={handleActivateAntigravity}
@@ -1226,7 +1584,7 @@ export default function App() {
             />
           </Suspense>
         </LazyChunkBoundary>
-      ) : (
+      ) : view === 'quotas' ? (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (
           <div className="py-24 text-center text-xs" style={{ color: 'var(--ink-muted)' }}>
@@ -1259,7 +1617,7 @@ export default function App() {
           <>
             {/* Row 1: Cook First Spotlight (8 cols) + Portfolio Pulse 2x2 (4 cols) */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-              <div className="lg:col-span-8">
+              <div className="flex flex-col gap-3 lg:col-span-8">
                 <AdvisorHero
                   recommendations={data.recommendations}
                   accounts={data.accounts}
@@ -1276,6 +1634,64 @@ export default function App() {
                   onOpenUsage={handleOpenUsage}
                   onJumpToValue={analytics ? jumpToAnalytics : undefined}
                 />
+                {urgentExpiringApiCredits.length > 0 && (
+                  <div
+                    className="bento-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                    style={{ borderColor: 'var(--warn-border)', backgroundColor: 'var(--warn-bg)' }}
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--warn-ink)' }}>
+                      <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                      <span>
+                        {lang === 'ko'
+                          ? '만료 임박 무료 API 크레딧'
+                          : 'Expiring monthly API credits'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {urgentExpiringApiCredits.map(({ summary, account }) => {
+                        const busy = apiPinBusyId === account.id;
+                        const remLabel = `$${Math.round(summary.remaining_usd).toLocaleString('en-US')}`;
+                        return (
+                          <button
+                            key={account.id}
+                            type="button"
+                            disabled={busy || apiPinBusyId !== null}
+                            onClick={() => void handleLaunchApiSession(account)}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--surface)',
+                              borderColor: 'var(--warn-border)',
+                              color: 'var(--ink)',
+                            }}
+                            title={
+                              lang === 'ko'
+                                ? `${maskIdentity(account.label, privacy)} 계정을 API 1순위로 고정하고 통합 세션 열기`
+                                : `Pin ${maskIdentity(account.label, privacy)} as #1 API account and open Unified Sessions`
+                            }
+                          >
+                            {busy ? (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                            ) : (
+                              <span
+                                className="rounded px-1 py-0.2 font-mono-num text-[10px] font-bold"
+                                style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
+                              >
+                                D-{summary.days_until_expiry}
+                              </span>
+                            )}
+                            <span>{account.provider_name}</span>
+                            <span className="font-mono-num font-bold" style={{ color: 'var(--ok-ink)' }}>
+                              {remLabel}
+                            </span>
+                            <span className="text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                              {lang === 'ko' ? '세션 열기 →' : 'Open →'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="lg:col-span-4">
                 <AlertsStrip
@@ -1287,7 +1703,17 @@ export default function App() {
               </div>
             </div>
 
-            {/* Row 2: Accounts Bento Grid (8 cols) + Deadlines & Reset Radar Rail (4 cols) */}
+            {/* Row 2: Full-Width Interactive Swimlane Deadlines Timeline */}
+            <TimelineStrip
+              events={data.timeline}
+              accounts={data.accounts}
+              lang={lang}
+              privacy={privacy}
+              onSelectAccount={selectAccount}
+              onToggleAutoRenew={handleToggleAutoRenew}
+            />
+
+            {/* Row 3: Accounts Bento Grid (8 cols) + News & Reset Radar Rail (4 cols) */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
               <section className="space-y-3 lg:col-span-8">
                 {/* Clean Filter & Sort Bar */}
@@ -1296,9 +1722,9 @@ export default function App() {
                     {(
                       [
                         { id: 'all', label: t.all, count: counts.all },
-                        { id: 'codex', label: 'Codex', count: counts.codex, dot: '#10b981' },
-                        { id: 'claude', label: 'Claude', count: counts.claude, dot: '#d97706' },
-                        { id: 'antigravity', label: 'Antigravity', count: counts.antigravity, dot: '#2563eb' },
+                        { id: 'codex', label: 'Codex', count: counts.codex },
+                        { id: 'claude', label: 'Claude', count: counts.claude },
+                        { id: 'antigravity', label: 'Antigravity', count: counts.antigravity },
                       ] as const
                     ).map((tab) => {
                       const active = filter === tab.id;
@@ -1320,10 +1746,10 @@ export default function App() {
                                 }
                           }
                         >
-                          {'dot' in tab && (
+                          {tab.id !== 'all' && (
                             <span
                               className="h-1.5 w-1.5 rounded-full"
-                              style={{ backgroundColor: tab.dot }}
+                              style={{ backgroundColor: providerAccent[tab.id] }}
                             />
                           )}
                           <span>{tab.label}</span>
@@ -1491,14 +1917,16 @@ export default function App() {
                               lang={lang}
                               privacy={privacy}
                               refreshing={refreshingIds.has(acc.id)}
+                              togglingAutoRenew={togglingAutoRenewId === acc.id}
                               activating={activatingId === acc.id}
                               probingReset={probingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
-                              starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
+                              isStarting5hWindow={(wid) => starting5h.has(start5hWindowKey(acc.id, wid))}
                               autoStart5hEnabled={Boolean(
                                 data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
                               )}
                               onRefresh={() => handleRefreshOne(acc.id)}
+                              onToggleAutoRenew={() => handleToggleAutoRenew(acc)}
                               onEdit={() => setEditing(acc)}
                               onDelete={() => handleDeleteAccount(acc)}
                               onActivateCodex={() => handleActivateCodex(acc)}
@@ -1509,6 +1937,15 @@ export default function App() {
                               onOpenUsage={() => handleOpenUsage(acc)}
                               onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                               onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
+                              claimingPerkId={scopedPerkId(claimingPerkId, acc.id)}
+                              openingPerkId={scopedPerkId(openingPerkId, acc.id)}
+                              onOpenPerks={() => setPerksAccountId(acc.id)}
+                              onOpenPerkUrl={(perkId) => void handleOpenPerk(acc.id, perkId).catch(() => undefined)}
+                              apiCredit={apiCreditById.get(acc.id) ?? null}
+                              apiPinned={apiCreditPins?.[acc.provider] === acc.id || Boolean(acc.is_active_api_credit)}
+                              apiBusy={apiPinBusyId === acc.id}
+                              onLaunchApiSession={() => void handleLaunchApiSession(acc)}
+                              onSetupApiKey={() => handleOpenApiKeySetup(acc.id)}
                             />
                           ))}
                         </div>
@@ -1525,14 +1962,16 @@ export default function App() {
                         lang={lang}
                         privacy={privacy}
                         refreshing={refreshingIds.has(acc.id)}
+                        togglingAutoRenew={togglingAutoRenewId === acc.id}
                         activating={activatingId === acc.id}
                         probingReset={probingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
-                        starting5hWindowId={starting5h?.accountId === acc.id ? starting5h.windowId : null}
+                        isStarting5hWindow={(wid) => starting5h.has(start5hWindowKey(acc.id, wid))}
                         autoStart5hEnabled={Boolean(
                           data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
                         )}
                         onRefresh={() => handleRefreshOne(acc.id)}
+                        onToggleAutoRenew={() => handleToggleAutoRenew(acc)}
                         onEdit={() => setEditing(acc)}
                         onDelete={() => handleDeleteAccount(acc)}
                         onActivateCodex={() => handleActivateCodex(acc)}
@@ -1543,6 +1982,15 @@ export default function App() {
                         onOpenUsage={() => handleOpenUsage(acc)}
                         onUseBankedReset={(cid) => handleUseBankedReset(acc, cid)}
                         onStart5hWindow={(wid) => handleStart5hWindow(acc, wid)}
+                        claimingPerkId={scopedPerkId(claimingPerkId, acc.id)}
+                        openingPerkId={scopedPerkId(openingPerkId, acc.id)}
+                        onOpenPerks={() => setPerksAccountId(acc.id)}
+                        onOpenPerkUrl={(perkId) => void handleOpenPerk(acc.id, perkId).catch(() => undefined)}
+                        apiCredit={apiCreditById.get(acc.id) ?? null}
+                        apiPinned={apiCreditPins?.[acc.provider] === acc.id || Boolean(acc.is_active_api_credit)}
+                        apiBusy={apiPinBusyId === acc.id}
+                        onLaunchApiSession={() => void handleLaunchApiSession(acc)}
+                        onSetupApiKey={() => handleOpenApiKeySetup(acc.id)}
                       />
                     ))}
                   </div>
@@ -1566,14 +2014,8 @@ export default function App() {
                 )}
               </section>
 
-              {/* Right Rail: Vertical Deadlines Agenda + Unified Reset Radar */}
+              {/* Right Rail: News & Reset Radar */}
               <aside className="space-y-4 lg:col-span-4">
-                <TimelineStrip
-                  events={data.timeline}
-                  lang={lang}
-                  privacy={privacy}
-                  onSelectAccount={selectAccount}
-                />
                 <NewsPanel
                   news={data.news}
                   promos={data.promo_events}
@@ -1603,7 +2045,7 @@ export default function App() {
           </>
           )}
         </main>
-      )}
+      ) : null}
 
       {addOpen && (
         <LazyChunkBoundary lang={lang}>
@@ -1630,12 +2072,42 @@ export default function App() {
               browsers={installedBrowsers}
               lang={lang}
               privacy={privacy}
+              resolvedDefaultCountry={data?.resolved_default_country}
               onClose={() => setEditing(null)}
               onSaved={() => {
                 loadDashboard();
                 refreshAnalytics();
                 showToast(lang === 'ko' ? '설정을 저장했습니다.' : 'Saved.');
               }}
+            />
+          </Suspense>
+        </LazyChunkBoundary>
+      )}
+
+      {perksAccount && (
+        <LazyChunkBoundary lang={lang}>
+          <Suspense fallback={null}>
+            <PerksModal
+              account={perksAccount}
+              lang={lang}
+              privacy={privacy}
+              browsers={installedBrowsers}
+              resolvedDefaultCountry={data?.resolved_default_country}
+              claimingPerkId={scopedPerkId(claimingPerkId, perksAccount.id)}
+              openingPerkId={scopedPerkId(openingPerkId, perksAccount.id)}
+              onClose={() => setPerksAccountId(null)}
+              onToggleClaim={handleTogglePerkClaim}
+              onOpenPerk={handleOpenPerk}
+              onChangeAccountCountry={handleChangeAccountCountry}
+              onChangeAccountBrowser={handleChangeAccountBrowser}
+              onFetchPreviewPerks={handleFetchPreviewPerks}
+              onOpenApiStudio={() => {
+                const targetId = perksAccount.id;
+                setPerksAccountId(null);
+                handleOpenApiKeySetup(targetId);
+              }}
+              onSaveApiKey={handleSaveAccountApiKey}
+              onDeleteApiKey={handleDeleteAccountApiKey}
             />
           </Suspense>
         </LazyChunkBoundary>
@@ -1667,6 +2139,9 @@ export default function App() {
             onUpdateNotifications={handleUpdateNotifications}
             onUpdateAutoStart5h={handleUpdateAutoStart5h}
             onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex}
+            defaultCountry={data?.default_country ?? null}
+            resolvedDefaultCountry={data?.resolved_default_country}
+            onChangeDefaultCountry={handleChangeDefaultCountry}
             onClose={() => {
               localStorage.setItem('nocap-onboarding-done', '1');
               setSetupOpen(false);

@@ -33,7 +33,7 @@ internal data class SlashSuggestion(
 internal object ComposerRules {
     @Suppress("UNUSED_PARAMETER") // The provider capability is authoritative.
     fun canSteer(provider: Provider, status: String, activeTurnId: String?, supportsSteer: Boolean): Boolean =
-        supportsSteer && status == "running" && activeTurnId != null
+        supportsSteer && status in setOf("running", "needs_approval") && activeTurnId != null
 
     // Tap-to-send deliberately ignores IME composition: the last Hangul syllable
     // (and Gboard's current word) stays in composition until a space is typed,

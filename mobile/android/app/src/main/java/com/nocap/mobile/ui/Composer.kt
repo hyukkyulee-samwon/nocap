@@ -1,6 +1,10 @@
 package com.nocap.mobile.ui
 
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -10,7 +14,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,6 +26,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
@@ -59,7 +70,8 @@ internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     allowApprovals: Boolean, settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
     onSendTurn: (String, ProviderSettings?) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
-    draftState: MutableState<TextFieldValue>, onLocalCommand: (ChatCommand) -> Boolean,
+    draftState: MutableState<TextFieldValue>, voice: VoiceController, voiceInputPaused: Boolean,
+    onSteerQueued: (String) -> Unit, onLocalCommand: (ChatCommand) -> Boolean,
 ) {
     if (!allowWrite) {
         ReadOnlyBar()
@@ -74,15 +86,16 @@ internal fun Composer(
     val canSteer = ComposerRules.canSteer(thread.provider, thread.status, turn, capability?.supportsSteer == true)
     val idle = turn == null && thread.status in setOf("idle", "error")
     val usable = canWrite && capability?.available == true
+    val canDictate = usable && (idle || canSteer) && !voiceInputPaused
     val provider = thread.provider
     val action = remember(value.text, provider) { ComposerRules.dispatch(value.text, provider) }
-    fun canSubmit(current: ChatCommand = action) = when (current) {
+    fun canSubmitFor(text: String, current: ChatCommand = ComposerRules.dispatch(text, provider)) = when (current) {
         // Another provider's side command is explained above the field, never sent.
         is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
-        ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(value.text)
+        ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(text)
     }
     val owner = "composer:${thread.threadId}"
     val command = studio.commandFor(owner)
@@ -116,10 +129,10 @@ internal fun Composer(
         }
     }
 
-    fun submit() {
-        val draft = value.text
+    fun submit(overrideDraft: String? = null) {
+        val draft = overrideDraft ?: value.text
         val current = ComposerRules.dispatch(draft, provider)
-        if (!canSubmit(current)) return
+        if (!canSubmitFor(draft, current)) return
         if (current != ChatCommand.Send) {
             if (onLocalCommand(current)) {
                 value = TextFieldValue()
@@ -131,10 +144,49 @@ internal fun Composer(
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
             else onSendTurn(text, turnSettings)
         if (queued) {
+            if (canSteer && turn != null) onSteerQueued(turn)
             // Clears even mid-composition: the composing syllable was part of what was sent.
             pendingDraft = draft
             value = TextFieldValue()
         }
+    }
+
+    // A recognition result can outlive several recompositions (including a change of turn or write access).
+    val finishDictation by rememberUpdatedState<(String?, String, Boolean) -> Unit> { startedTurn, spoken, isFinal ->
+        val text = VoiceText.mergeTranscript(value.text, spoken)
+        value = TextFieldValue(text, TextRange(text.length))
+        // Keep partial text or a draft whose turn changed for review, rather than sending it automatically.
+        if (isFinal && voice.autoSpeak && canDictate && !studio.commandPending && startedTurn == turn &&
+            ComposerRules.dispatch(text, provider) == ChatCommand.Send) submit(text)
+    }
+    DisposableEffect(voice) { onDispose { voice.cancelListening() } }
+    val dictating = voice.inputActive
+    val fieldValue = if (voice.isListening && voice.partialText.isNotEmpty()) {
+        val preview = VoiceText.mergeTranscript(value.text, voice.partialText)
+        TextFieldValue(preview, TextRange(preview.length))
+    } else value
+    val effectiveText = fieldValue.text
+    val effectiveAction = remember(effectiveText, provider) { ComposerRules.dispatch(effectiveText, provider) }
+    val submitEnabled = canSubmitFor(effectiveText, effectiveAction)
+    fun submitDisplayedText() {
+        if (voice.inputActive) {
+            val textNow = if (voice.partialText.isNotEmpty()) {
+                VoiceText.mergeTranscript(value.text, voice.partialText)
+            } else {
+                value.text
+            }
+            if (!canSubmitFor(textNow)) return
+            // Invalidate the session before submitting so a late result cannot append or send again.
+            voice.cancelListening()
+            value = TextFieldValue(textNow, TextRange(textNow.length))
+            submit(textNow)
+            return
+        }
+        submit()
+    }
+    LaunchedEffect(voice.isListening) {
+        // Keep hardware Enter routed to the read-only field even if dictation started from the mic button.
+        if (voice.isListening) focus.requestFocus()
     }
 
     val interactions = remember { MutableInteractionSource() }
@@ -162,13 +214,13 @@ internal fun Composer(
         manualPalette = !open
     }
     Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (action is ChatCommand.Hint) {
+        if (!dictating && action is ChatCommand.Hint) {
             Text(stringResource(action.message, provider.label), Modifier.padding(horizontal = 8.dp), color = skin.accentInk,
                 style = MaterialTheme.typography.labelMedium)
-        } else if (palette && suggestions.isEmpty()) {
+        } else if (!dictating && palette && suggestions.isEmpty()) {
             Text(stringResource(R.string.slash_empty), Modifier.padding(horizontal = 8.dp), color = skin.inkMuted,
                 style = MaterialTheme.typography.labelSmall)
-        } else if (palette) {
+        } else if (!dictating && palette) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (suggestion in suggestions) {
                     val command = suggestion.command
@@ -201,26 +253,52 @@ internal fun Composer(
         Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink, shadowElevation = skin.composerElevation,
             border = BorderStroke(1.dp, if (focused) skin.composerFocusedBorder else skin.composerBorder)) {
             Column {
+                if (voice.isListening) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    VoiceWaveform(rmsDb = voice.rmsDb, color = skin.accent)
+                    Text(stringResource(R.string.voice_listening), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = voice::cancelListening, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.cancel))
+                    }
+                    TextButton(onClick = {
+                        val spoken = voice.commitNow()
+                        val text = VoiceText.mergeTranscript(value.text, spoken)
+                        value = TextFieldValue(text, TextRange(text.length))
+                    }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.voice_done))
+                    }
+                }
                 val textStyle = skin.prose.copy(color = skin.ink)
-                BasicTextField(value, { value = it; manualPalette = null },
+                BasicTextField(fieldValue, {
+                    // Read-only fields can still emit selection changes; don't save the live preview as the draft.
+                    if (!voice.inputActive) {
+                        value = it
+                        manualPalette = null
+                    }
+                },
                     Modifier.fillMaxWidth().focusRequester(focus).padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
                         val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
-                        if (enter && canSubmit() && ComposerRules.submitOnEnter(
+                        if (enter && submitEnabled && ComposerRules.submitOnEnter(
                                 event.type == KeyEventType.KeyDown, event.nativeKeyEvent.repeatCount,
                                 event.isShiftPressed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed,
-                                composing = value.composition != null,
+                                composing = !dictating && fieldValue.composition != null,
                                 softKeyboard = (event.nativeKeyEvent.flags and android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0,
                             )) {
-                            submit()
+                            submitDisplayedText()
                             true
                         } else false
                     },
-                    textStyle = textStyle, maxLines = 6, interactionSource = interactions,
+                    readOnly = dictating, textStyle = textStyle, maxLines = 6, interactionSource = interactions,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     cursorBrush = SolidColor(skin.accent),
                     decorationBox = { field ->
                         Box {
-                            if (value.text.isEmpty()) {
+                            if (fieldValue.text.isEmpty()) {
                                 Text(if (canSteer) stringResource(R.string.composer_steer_hint)
                                     else stringResource(R.string.composer_hint, provider.label),
                                     style = textStyle, color = skin.inkMuted, maxLines = 1)
@@ -228,32 +306,31 @@ internal fun Composer(
                             field()
                         }
                     })
-                Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
-                    val paletteLabel = stringResource(R.string.slash_palette)
-                    IconButton(onClick = { togglePalette("/") },
-                        modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
-                        Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
-                    }
-                    // Only Codex invokes skills with '$'.
-                    if (provider == Provider.Codex) {
-                        val skillsLabel = stringResource(R.string.skill_palette)
-                        IconButton(onClick = { togglePalette("$") },
-                            modifier = Modifier.size(40.dp).semantics { contentDescription = skillsLabel }) {
-                            Text(stringResource(R.string.skill_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                val actions: @Composable () -> Unit = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val micLabel = stringResource(when {
+                            voice.isListening -> R.string.voice_finish_input
+                            canSteer -> R.string.voice_dictate_steer
+                            else -> R.string.voice_dictate
+                        })
+                        VoiceTooltip(micLabel) {
+                            val micEnabled = voice.isListening || (canDictate && !dictating)
+                            IconButton(
+                                onClick = {
+                                    if (voice.isListening) voice.stopListening()
+                                    else voice.startListening { spoken, isFinal -> finishDictation(turn, spoken, isFinal) }
+                                },
+                                enabled = micEnabled,
+                            ) {
+                                Icon(if (voice.isListening) Icons.Default.Stop else Icons.Default.Mic, micLabel, tint = when {
+                                    voice.isListening -> MaterialTheme.colorScheme.error
+                                    micEnabled -> skin.accentInk
+                                    else -> skin.inkMuted.copy(alpha = .5f)
+                                })
+                            }
                         }
-                    }
-                    Column(Modifier.weight(1f)) {
-                        // Settings stay editable during a turn; they just take effect on the next one.
-                        if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
-                            style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
-                        SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle, skin = skin,
-                            runningModel = thread.model, onChange = onSettings)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Row(Modifier.padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        // During a turn the send button gives way to Stop, and returns beside it once there is a steer to send.
-                        // A steer on its way keeps the button, and its spinner, though the field is already empty.
-                        val sending = idle || action != ChatCommand.Send || (canSteer && (value.text.isNotBlank() || pendingDraft != null))
+                        // Keep the steering target in place even when the field is empty or the draft is in flight.
+                        val sending = idle || canSteer || effectiveAction != ChatCommand.Send
                         if (!idle && turn != null) {
                             ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
                                 enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {
@@ -262,8 +339,43 @@ internal fun Composer(
                         }
                         if (sending) {
                             ComposerButton(skin, Icons.Default.ArrowUpward, stringResource(if (canSteer) R.string.steer else R.string.send),
-                                quiet = false, enabled = canSubmit(), busy = studio.commandPending && pendingDraft != null, onClick = ::submit)
+                                quiet = false, enabled = submitEnabled, busy = studio.commandPending && pendingDraft != null,
+                                onClick = ::submitDisplayedText)
                         }
+                    }
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
+                    // On narrow phones, give the ribbon and palettes their own line rather than squeezing them
+                    // between three fixed touch targets. Mic, Stop and Steer always stay together.
+                    val stackActions = canSteer && maxWidth < 360.dp
+                    Column {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                            val paletteLabel = stringResource(R.string.slash_palette)
+                            IconButton(onClick = { togglePalette("/") }, enabled = !dictating,
+                                modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
+                                Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                            }
+                            // Only Codex invokes skills with '$'.
+                            if (provider == Provider.Codex) {
+                                val skillsLabel = stringResource(R.string.skill_palette)
+                                IconButton(onClick = { togglePalette("$") }, enabled = !dictating,
+                                    modifier = Modifier.size(40.dp).semantics { contentDescription = skillsLabel }) {
+                                    Text(stringResource(R.string.skill_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                            Column(Modifier.weight(1f)) {
+                                // Settings stay editable during a turn; they just take effect on the next one.
+                                if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
+                                    style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
+                                SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle, skin = skin,
+                                    runningModel = thread.model, onChange = onSettings)
+                            }
+                            if (!stackActions) {
+                                Spacer(Modifier.width(6.dp))
+                                actions()
+                            }
+                        }
+                        if (stackActions) Box(Modifier.align(Alignment.End)) { actions() }
                     }
                 }
             }
@@ -271,8 +383,41 @@ internal fun Composer(
     }
 }
 
+/** Map the recognizer's useful RMS range to a visible bar height, even in silence. */
+internal fun normalizeRmsDb(rmsDb: Float): Float {
+    val minLevel = 0.15f
+    if (!rmsDb.isFinite()) return minLevel
+    val maxDb = 10f
+    val fraction = (rmsDb.coerceIn(QUIET_RMS_DB, maxDb) - QUIET_RMS_DB) / (maxDb - QUIET_RMS_DB)
+    return minLevel + (1f - minLevel) * fraction
+}
+
+@Composable
+private fun VoiceWaveform(rmsDb: Float, color: Color) {
+    val level by animateFloatAsState(
+        targetValue = normalizeRmsDb(rmsDb),
+        animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing),
+        label = "voice RMS",
+    )
+    val gains = remember { floatArrayOf(0.55f, 0.8f, 1f, 0.85f, 0.6f) }
+    Canvas(Modifier.size(width = 31.dp, height = 20.dp)) {
+        val barWidth = 3.dp.toPx()
+        val step = (size.width - barWidth) / gains.lastIndex
+        val rise = (size.height * level - barWidth).coerceAtLeast(0f)
+        gains.forEachIndexed { index, gain ->
+            val height = barWidth + rise * gain
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(step * index, (size.height - height) / 2f),
+                size = Size(barWidth, height),
+                cornerRadius = CornerRadius(barWidth / 2f),
+            )
+        }
+    }
+}
+
 /**
- * The 40dp send or stop button in the skin's shape and colours: a black disc
+ * The send or stop button in the skin's shape and colours: a black disc
  * for Codex, a terracotta rounded square for Claude, a Google Blue disc for
  * Antigravity. [quiet] is the secondary look Stop takes when Send sits beside it.
  */
@@ -282,7 +427,7 @@ private fun ComposerButton(
     onClick: () -> Unit,
 ) {
     val container = if (quiet) skin.chip else skin.send
-    Surface(onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp), shape = skin.sendShape,
+    Surface(onClick = onClick, enabled = enabled, modifier = Modifier.minimumInteractiveComponentSize().size(40.dp), shape = skin.sendShape,
         color = if (enabled || busy) container else container.copy(alpha = .35f), contentColor = if (quiet) skin.ink else skin.onSend,
         border = if (quiet) BorderStroke(1.dp, skin.chipBorder) else null) {
         Box(contentAlignment = Alignment.Center) {

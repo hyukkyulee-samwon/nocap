@@ -341,17 +341,12 @@ export function ComposerToolbar({ tools, attach }: {
 /** A turn as it is sent: its text, and the images that travel beside it. */
 export interface ComposedTurn { prompt: string; attachments?: AttachmentRef[] }
 
-/**
- * Pairs a prompt with its images the way the provider takes them. Codex and
- * Claude receive structured attachments; agy's stream-json input is text
- * blocks only, so there each image stays a path note in the prompt.
- */
-export function composeTurn(provider: ProviderKind, prompt: string, images: AttachmentRef[]): ComposedTurn {
-  if (!images.length) return { prompt };
-  return provider === 'antigravity' ? { prompt: flattenTurn({ prompt, attachments: images }) } : { prompt, attachments: images };
+/** Keeps images structured until the send route explicitly needs text alone. */
+export function composeTurn(prompt: string, images: AttachmentRef[]): ComposedTurn {
+  return images.length ? { prompt, attachments: images } : { prompt };
 }
 
-/** The turn for a route that carries text alone (a steer, a thread's first prompt, the native app): images become path notes. */
+/** On text-only routes, images become path notes. */
 export function flattenTurn({ prompt, attachments = [] }: ComposedTurn) {
   return [...attachments.map(image => '[Attached image: ' + image.path + ']'), prompt].filter(Boolean).join('\n');
 }

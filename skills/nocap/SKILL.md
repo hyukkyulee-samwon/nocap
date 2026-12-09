@@ -23,7 +23,8 @@ nocap cook --task coding
 ```
 
 Other commands:
-- `nocap status [--lang ko|en]` — full quota breakdown across every connected account + 14-day local-TZ deadline agenda + `codex-reset.com` odds
+- `nocap status [--lang ko|en]` — full quota breakdown across every connected account + 30-day local-TZ deadline agenda (including non-renewing subscription cutoffs, Claude forfeit deadlines vs Codex surviving resets, and prepaid credits) + `codex-reset.com` odds
+- `nocap perks [--country KR|US|JP|UK|DE|CA|AU|OTHER] [--json] [--lang ko|en]` — non-usage subscription benefits (monthly API credits, storage, YouTube/Home/Health/Colab/Flow) with country-specific availability and claim guidance
 - `nocap refresh [--lang ko|en]` — force-sync live provider quotas first, then print updated Cook Order
 - `nocap skill` — print the full CLI usage guide matching the installed version
 

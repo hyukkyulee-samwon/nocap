@@ -28,6 +28,7 @@ pub struct ClaudeIsolationStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct CodexIsolationStatus {
     pub active_remote_pids: Vec<u32>,
+    pub app_local_executor_pids: Vec<u32>,
     pub remote_projects_count: usize,
     pub cloud_env_registered: bool,
 }
@@ -57,6 +58,7 @@ struct ParsedRemotePids {
     claude_remote: Vec<u32>,
     claude_desktop_pids: Vec<u32>,
     codex_remote: Vec<u32>,
+    codex_app_local_executor: Vec<u32>,
     antigravity_remote: Vec<u32>,
 }
 
@@ -439,7 +441,10 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
             continue;
         }
 
-        // Codex CLI cloud exec-server or remote-control daemon (NOT local stdio app-server!)
+        // Codex CLI remote-control daemon or standalone remote exec-server.
+        // ChatGPT.app's bundled local executor (`ChatGPT.app/.../codex ... exec-server --remote`)
+        // runs automatically whenever ChatGPT.app is open (even with Remote Control OFF) and
+        // respawns on SIGTERM, so track it separately as informational instead of a false alarm.
         if exe_name.eq_ignore_ascii_case("codex") {
             let has_remote_sub = tokens.iter().skip(1).any(|t| *t == "remote-control");
             let has_exec_remote = tokens.iter().skip(1).any(|t| *t == "exec-server")
@@ -447,8 +452,14 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
                     .iter()
                     .skip(1)
                     .any(|t| *t == "--remote" || t.starts_with("--remote="));
-            if has_remote_sub || has_exec_remote {
+            if has_remote_sub {
                 parsed.codex_remote.push(pid);
+            } else if has_exec_remote {
+                if first.contains("ChatGPT.app/") {
+                    parsed.codex_app_local_executor.push(pid);
+                } else {
+                    parsed.codex_remote.push(pid);
+                }
             }
             continue;
         }
@@ -508,6 +519,7 @@ fn inspect_under(home: &Path, support: &Path, ps_out: &str) -> LocalIsolationRep
         },
         codex: CodexIsolationStatus {
             active_remote_pids: pids.codex_remote,
+            app_local_executor_pids: pids.codex_app_local_executor,
             remote_projects_count,
             cloud_env_registered,
         },
@@ -546,6 +558,7 @@ pub async fn inspect_local_isolation() -> LocalIsolationReport {
             },
             codex: CodexIsolationStatus {
                 active_remote_pids: vec![],
+                app_local_executor_pids: vec![],
                 remote_projects_count: 0,
                 cloud_env_registered: false,
             },
@@ -737,13 +750,16 @@ mod tests {
   95002 /Users/lee/.local/bin/claude --remote-control\n\
   94084 /Users/lee/.bun/bin/codex app-server --listen stdio://\n\
   90951 /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c forced_login_method=\"chatgpt\" exec-server --concurrent-requests 32 --remote https://codex-cloud-environments.chatgpt.com/api\n\
+  90952 /Users/lee/.bun/bin/codex remote-control start\n\
+  90953 /Users/lee/.bun/bin/codex exec-server --remote https://example.com\n\
   96001 /usr/local/bin/agy --input-format stream-json --output-format stream-json\n\
   96002 /usr/local/bin/agy remote-control start\n\
 ";
         let parsed = parse_remote_pids_from_ps(ps);
         assert_eq!(parsed.claude_desktop_pids, vec![79895]);
         assert_eq!(parsed.claude_remote, vec![95001, 95002]);
-        assert_eq!(parsed.codex_remote, vec![90951]);
+        assert_eq!(parsed.codex_app_local_executor, vec![90951]);
+        assert_eq!(parsed.codex_remote, vec![90952, 90953]);
         assert_eq!(parsed.antigravity_remote, vec![96002]);
     }
 

@@ -12,6 +12,7 @@ use tokio::{
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A peer that sent nothing for this long, not even a pong, is gone.
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
 /// Commands one connection may have waiting for their acknowledgement.
@@ -37,10 +38,20 @@ fn thread_gone(id: String) -> WsServerMsg {
     }
 }
 
+#[allow(dead_code)]
 pub async fn handle_harness_ws(
     socket: WebSocket,
     manager: HarnessManager,
     cook_order: Vec<CookOrderProjection>,
+    device: Option<WsDevice>,
+) {
+    serve_ws(socket, manager, std::future::ready(cook_order), device).await;
+}
+
+pub async fn serve_ws(
+    socket: WebSocket,
+    manager: HarnessManager,
+    cook_order: impl Future<Output = Vec<CookOrderProjection>> + Send,
     device: Option<WsDevice>,
 ) {
     let (device_id, mut revocations, scope) = match device {
@@ -63,8 +74,13 @@ pub async fn handle_harness_ws(
         }
         None => manager.clone(),
     };
+    let mut alerts = device_id
+        .as_ref()
+        .map(|_| manager.mobile_alerts().subscribe());
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsServerMsg>(256);
+    // Hello leads this queue so even a ping sent during the upgrade follows Hello.
+    let (control_tx, mut control_rx) = mpsc::channel::<WsServerMsg>(8);
     let heard = Mutex::new(Instant::now());
     // Resolves to whether this device's grant was withdrawn.
     let revoked = async {
@@ -87,11 +103,11 @@ pub async fn handle_harness_ws(
     };
     let read = async {
         let mut tasks = JoinSet::new();
-        let hello = |capabilities| WsServerMsg::Hello {
+        let hello = |capabilities, order: &[CookOrderProjection]| WsServerMsg::Hello {
             v: PROTOCOL_VERSION,
             epoch: view.inner.epoch.clone(),
             capabilities,
-            cook_order: cook_order.clone(),
+            cook_order: order.to_vec(),
             threads: view.list_threads(),
         };
         // Keep the handshake progressing even while a command waits for the same CLI.
@@ -100,14 +116,20 @@ pub async fn handle_harness_ws(
         tasks.spawn(async move {
             let _ = complete.send(probe_manager.probe_capabilities().await);
         });
-        let fast = timeout(Duration::from_millis(750), &mut probe).await;
+        tokio::pin!(cook_order);
+        let (fast, order) = tokio::join!(
+            timeout(HELLO_BUDGET, &mut probe),
+            timeout(HELLO_BUDGET, &mut cook_order),
+        );
+        let mut awaiting_order = order.is_err();
+        let mut order = order.unwrap_or_default();
         let mut probing = fast.is_err();
         let capabilities = fast
             .ok()
             .and_then(|result| result.ok())
             .or_else(|| view.cached_capabilities(false))
             .unwrap_or_default();
-        if tx.send(hello(capabilities)).await.is_err() {
+        if control_tx.send(hello(capabilities, &order)).await.is_err() {
             return;
         }
         let mut subscriptions = HashMap::<String, AbortHandle>::new();
@@ -116,7 +138,23 @@ pub async fn handle_harness_ws(
             let frame = tokio::select! {
                 caps = &mut probe, if probing => {
                     probing = false;
-                    if let Ok(caps) = caps && tx.send(hello(caps)).await.is_err() { break; }
+                    if let Ok(caps) = caps && control_tx.send(hello(caps, &order)).await.is_err() { break; }
+                    continue;
+                }
+                ready = &mut cook_order, if awaiting_order => {
+                    awaiting_order = false;
+                    order = ready;
+                    if control_tx.send(WsServerMsg::CookOrderUpdated { cook_order: order.clone() }).await.is_err() { break; }
+                    continue;
+                }
+                result = async { alerts.as_mut().unwrap().recv().await }, if alerts.is_some() => {
+                    match result {
+                        Ok(alert) => {
+                            if tx.send(WsServerMsg::MobileAlert { alert }).await.is_err() { break; }
+                        }
+                        // Reconnect/bootstrap restores the retained tail after an overrun.
+                        Err(_) => break,
+                    }
                     continue;
                 }
                 frame = source.next() => match frame { Some(Ok(frame)) => frame, _ => break },
@@ -199,7 +237,7 @@ pub async fn handle_harness_ws(
                 }),
             }
             for msg in replies {
-                if tx.send(msg).await.is_err() {
+                if control_tx.send(msg).await.is_err() {
                     break 'socket;
                 }
             }
@@ -209,14 +247,33 @@ pub async fn handle_harness_ws(
         let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            let frame = tokio::select! {
-                msg = rx.recv() => {
-                    let Some(mut msg) = msg else { break };
+            let outgoing = tokio::select! {
+                biased;
+                _ = ping.tick() => None,
+                Some(control) = control_rx.recv() => Some(control),
+                Some(event) = rx.recv() => Some(event),
+            };
+            let frame = match outgoing {
+                None => {
+                    if lock(&heard).elapsed() >= PONG_TIMEOUT {
+                        break;
+                    }
+                    Message::Ping(Default::default())
+                }
+                Some(mut msg) => {
                     // Recheck queued frames at the socket boundary after a desktop unshare.
                     if view.is_remote() {
                         let id = match &mut msg {
                             WsServerMsg::Hello { threads, .. } => {
                                 *threads = view.list_threads();
+                                None
+                            }
+                            WsServerMsg::MobileAlert { alert } => {
+                                if !view.alert_visible(alert)
+                                    || scope.as_ref().and_then(|scope| scope()).is_none()
+                                {
+                                    continue;
+                                }
                                 None
                             }
                             WsServerMsg::Snapshot { snapshot } => Some(&snapshot.thread.thread_id),
@@ -233,12 +290,6 @@ pub async fn handle_harness_ws(
                     };
                     Message::Text(data.into())
                 }
-                _ = ping.tick() => {
-                    if lock(&heard).elapsed() >= PONG_TIMEOUT {
-                        break;
-                    }
-                    Message::Ping(Default::default())
-                }
             };
             if !matches!(
                 timeout(RPC_TIMEOUT, sink.send(frame)).await,
@@ -251,8 +302,8 @@ pub async fn handle_harness_ws(
     let revoked = tokio::select! {
         biased;
         revoked = revoked => revoked,
-        _ = write => false,
         _ = read => false,
+        _ = write => false,
     };
     let _ = timeout(Duration::from_millis(200), async {
         if revoked {
@@ -467,5 +518,117 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
             thread_id: tid,
             turn_id: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod mobile_alert_tests {
+    use super::*;
+    use axum::{Router, extract::WebSocketUpgrade, routing::get};
+    use tokio::io::DuplexStream;
+
+    struct OneConnection(Option<DuplexStream>);
+    impl axum::serve::Listener for OneConnection {
+        type Io = DuplexStream;
+        type Addr = ();
+        async fn accept(&mut self) -> (DuplexStream, ()) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+        fn local_addr(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_quotas_alerts_stream_shared_events_after_hello() {
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
+        let chat: HarnessThreadSummary = serde_json::from_value(json!({
+            "thread_id":"chat", "native_resume_id":"native-id", "epoch":"epoch",
+            "provider":"claude", "title":"private prompt", "status":"idle",
+            "settings":ProviderSettings::default_for(Provider::Claude),
+            "pending_approval_count":0, "last_seq":0, "updated_at":"now", "remote_shared":true
+        }))
+        .unwrap();
+        manager.insert(chat, "fixture".into()).unwrap();
+        manager.threads_mut().get_mut("chat").unwrap().ready = true;
+        let (revoke, _) = broadcast::channel::<String>(8);
+        let app = Router::new().route(
+            "/ws/chat",
+            get({
+                let manager = manager.clone();
+                move |upgrade: WebSocketUpgrade| {
+                    let manager = manager.clone();
+                    let device = WsDevice {
+                        id: "reader".into(),
+                        revocations: revoke.subscribe(),
+                        scope: Box::new(|| {
+                            Some(RemoteScope {
+                                write: false,
+                                approvals: false,
+                            })
+                        }),
+                    };
+                    async move {
+                        upgrade.on_upgrade(move |ws| {
+                            handle_harness_ws(ws, manager, vec![], Some(device))
+                        })
+                    }
+                }
+            }),
+        );
+        let (client, server) = tokio::io::duplex(8192);
+        let serving =
+            tokio::spawn(
+                async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() },
+            );
+        let (mut socket, _) =
+            tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client)
+                .await
+                .unwrap();
+        async fn next(
+            socket: &mut tokio_tungstenite::WebSocketStream<DuplexStream>,
+        ) -> WsServerMsg {
+            let frame = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
+        assert!(manager.has_native_session(Provider::Claude, "transcript", Some("native-id")));
+        manager.finish("chat", "fast", "completed", None);
+        assert!(matches!(next(&mut socket).await,
+            WsServerMsg::MobileAlert { alert } if alert.category == MobileAlertCategory::SessionDone && alert.seq == 1));
+
+        manager.set_remote_shared("chat", false).unwrap();
+        manager.finish("chat", "private", "completed", None);
+        // Simulate an already queued notification arriving after an unshare.
+        manager.mobile_alerts().publish(
+            MobileAlertCategory::ApprovalNeeded,
+            None,
+            "private",
+            "",
+            MobileAlertTarget::Thread {
+                thread_id: "chat".into(),
+                thread_epoch: Some("epoch".into()),
+                approval_id: Some("id".into()),
+            },
+        );
+        let quota = manager.mobile_alerts().publish(
+            MobileAlertCategory::QuotaReset,
+            None,
+            "reset",
+            "",
+            MobileAlertTarget::Quotas,
+        );
+        assert!(
+            matches!(next(&mut socket).await, WsServerMsg::MobileAlert { alert } if alert == quota && alert.seq == 3)
+        );
+        serving.abort();
     }
 }

@@ -9,7 +9,7 @@ pub enum DisconnectReason {
     TlsError,
     UpdateRequired,
     ManualDisconnect,
-    // The paired address no longer leads to the Mac, so only pairing again can help.
+    // The tunnel appears gone. A network change can recheck it before the device re-pairs.
     EndpointGone,
 }
 

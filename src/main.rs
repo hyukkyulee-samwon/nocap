@@ -1,5 +1,6 @@
 mod advisor;
 mod analytics;
+mod api_credits;
 mod chat_api;
 mod harness;
 mod local_isolation;
@@ -8,6 +9,7 @@ mod models;
 mod news;
 mod notifier;
 mod oauth;
+mod perks;
 mod providers;
 mod remote;
 mod sessions;
@@ -17,16 +19,10 @@ mod store;
 mod telegram;
 mod updater;
 
-// Keep the legacy Claude provider entry points available while switches use checked reads and backups.
-pub use providers::claude::{
-    activate_local_account as activate_local_claude_account,
-    read_local_auth_credentials as read_local_claude_credentials,
-};
-
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{delete, get, patch, post},
 };
@@ -46,6 +42,7 @@ use tower_http::{
 
 struct AppState {
     store: Arc<Store>,
+    api_credits: Arc<api_credits::ApiCreditsManager>,
     http: Client,
     news: RwLock<NewsSnapshot>,
     service_status: RwLock<Vec<ServiceStatusItem>>,
@@ -54,12 +51,15 @@ struct AppState {
     updater: Arc<updater::UpdateManager>,
     harness: harness::HarnessManager,
     remote: Arc<remote::RemoteGateway>,
+    notification_settings_lock: Mutex<()>,
     account_locks: AccountLocks,
+    sync_inflight: Arc<InflightSyncs>,
     codex_switch_lock: tokio::sync::Mutex<()>,
     claude_switch_lock: Arc<Mutex<()>>,
     antigravity_switch_lock: Arc<Mutex<()>>,
     auto_start_pass_lock: tokio::sync::Mutex<()>,
-    auto_start_last: tokio::sync::Mutex<HashMap<String, DateTime<Utc>>>,
+    auto_start_last: tokio::sync::Mutex<HashMap<String, (DateTime<Utc>, u32)>>,
+    last_full_refresh: tokio::sync::Mutex<(tokio::time::Instant, DateTime<Utc>)>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
     telegram_last_error: RwLock<Option<String>>,
     telegram_pairing: tokio::sync::Mutex<bool>,
@@ -77,6 +77,50 @@ impl AccountLocks {
     }
 }
 
+type InflightSyncOutcome = (providers::SyncMode, bool, Option<AccountRecord>);
+type InflightSyncRx = tokio::sync::watch::Receiver<Option<InflightSyncOutcome>>;
+
+#[derive(Default)]
+struct InflightSyncs(std::sync::Mutex<HashMap<String, InflightSyncRx>>);
+
+struct InflightSyncGuard {
+    map: Arc<InflightSyncs>,
+    account_id: String,
+}
+
+impl Drop for InflightSyncGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.account_id);
+    }
+}
+
+enum InflightSlot {
+    Joined(InflightSyncRx),
+    Leader(
+        tokio::sync::watch::Sender<Option<InflightSyncOutcome>>,
+        InflightSyncGuard,
+    ),
+}
+
+impl InflightSyncs {
+    fn acquire_or_join(self: &Arc<Self>, account_id: &str) -> InflightSlot {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = guard.get(account_id) {
+            return InflightSlot::Joined(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        guard.insert(account_id.to_owned(), rx);
+        InflightSlot::Leader(
+            tx,
+            InflightSyncGuard {
+                map: Arc::clone(self),
+                account_id: account_id.to_owned(),
+            },
+        )
+    }
+}
+
 impl AppState {
     async fn current_pairing_nonce(&self) -> Option<String> {
         let now = Utc::now();
@@ -88,17 +132,73 @@ impl AppState {
     }
 }
 
+fn parse_perks_args(args: &[String]) -> Result<(Option<&'static str>, bool, &str), &'static str> {
+    let mut country = None;
+    let mut json = false;
+    let mut lang = "en";
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        match flag {
+            "-h" | "--help" => return Err("HELP"),
+            "--country" => {
+                let raw = args.next().ok_or("--country requires a country code")?;
+                country =
+                    Some(perks::normalize_country_code(raw).ok_or("Unsupported country code")?);
+            }
+            "--json" => json = true,
+            "--lang" => {
+                lang = args
+                    .next()
+                    .filter(|l| matches!(*l, "ko" | "en"))
+                    .ok_or("--lang requires ko or en")?
+            }
+            _ => {
+                return Err(
+                    "Unexpected argument. Usage: nocap perks [--country CODE] [--json] [--lang ko|en]",
+                );
+            }
+        }
+    }
+    Ok((country, json, lang))
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
+            "--tunnel-sidecar" => {
+                remote::run_tunnel_sidecar_cli(&args[1..]).await;
+                return;
+            }
             "--mcp" | "mcp" => {
                 mcp::run_mcp_stdio().await;
                 return;
             }
             "skill" => {
                 mcp::print_skill_guide();
+                return;
+            }
+            "perks" => {
+                let (country, json, lang) = match parse_perks_args(&args[1..]) {
+                    Ok(parsed) => parsed,
+                    Err("HELP") => {
+                        println!(
+                            "Usage: nocap perks [--country KR|US|JP|UK|DE|CA|AU|OTHER] [--json] [--lang ko|en]"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                };
+                mcp::run_cli_perks(country, json, lang).await;
+                return;
+            }
+            "api" => {
+                let sub = args.get(1).map(String::as_str).unwrap_or("status");
+                mcp::run_cli_api(sub).await;
                 return;
             }
             "cook" | "status" | "refresh" => {
@@ -197,6 +297,7 @@ async fn main() {
                        nocap                       Start local server (http://127.0.0.1:4747)\n  \
                        nocap cook [--task T] [--bar] [--ko] [--refresh]\n  \
                        nocap status [--ko]\n  \
+                       nocap perks [--country CODE] [--json] [--lang ko|en]\n  \
                        nocap refresh [--ko]\n  \
                        nocap run [--task T] [--dry-run] [prompt]\n  \
                        nocap switch [email|label|id]   List or switch local accounts\n  \
@@ -256,6 +357,159 @@ async fn main() {
         None => (remote::RemoteAuthStore::new(), None),
     };
     let harness_mgr = harness::HarnessManager::new();
+    let api_credits = Arc::new(api_credits::ApiCreditsManager::new());
+    {
+        let mgr_resolve = Arc::clone(&api_credits);
+        let store_resolve = Arc::clone(&store);
+        let mgr_spend = Arc::clone(&api_credits);
+        let store_spend = Arc::clone(&store);
+        let mgr_revoke = Arc::clone(&api_credits);
+        harness_mgr.set_claude_api_hooks(
+            Arc::new(move |thread_id: String, selector: String| {
+                let mgr = Arc::clone(&mgr_resolve);
+                let st = Arc::clone(&store_resolve);
+                Box::pin(async move {
+                    let (account_id, session_token, base_url) = mgr
+                        .prepare_claude_harness_session(&st, &thread_id, &selector)
+                        .await?;
+                    Ok(harness::ClaudeApiLaunchEnv {
+                        account_id,
+                        api_key_or_token: session_token,
+                        base_url: Some(base_url),
+                        tracked_by_proxy: true,
+                    })
+                })
+            }),
+            Arc::new(move |account_id, model, input_tokens, output_tokens, cost_usd| {
+                let mgr = Arc::clone(&mgr_spend);
+                let st = Arc::clone(&store_spend);
+                tokio::spawn(async move {
+                    let est = if cost_usd > 0.0 {
+                        cost_usd
+                    } else {
+                        api_credits::estimate_cost_usd_usage(
+                            ProviderKind::Claude,
+                            &model,
+                            api_credits::ApiUsage {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens: 0,
+                                cache_write_tokens: 0,
+                            },
+                        )
+                    };
+                    mgr.record_spend(
+                        &st,
+                        &account_id,
+                        ProviderKind::Claude,
+                        "claude_harness",
+                        &model,
+                        input_tokens,
+                        output_tokens,
+                        est,
+                        0,
+                        200,
+                        0,
+                    )
+                    .await;
+                });
+            }),
+            Arc::new(move |thread_id: String| {
+                mgr_revoke.revoke_session_proxy_tokens(&thread_id);
+            }),
+        );
+        let mgr_token_revoke = Arc::clone(&api_credits);
+        harness_mgr.set_claude_token_revoke_hook(Arc::new(move |token: String| {
+            mgr_token_revoke.revoke_session_proxy_token(&token);
+        }));
+        let harness_route = harness_mgr.clone();
+        api_credits.set_claude_route_hook(Arc::new(
+            move |thread_id: String, account_id: String, account_label: String, failovers: usize| {
+                harness_route.record_claude_api_route(
+                    &thread_id,
+                    account_id,
+                    account_label,
+                    failovers,
+                );
+            },
+        ));
+        let mgr_native = Arc::clone(&api_credits);
+        let store_native = Arc::clone(&store);
+        harness_mgr.set_native_api_runner(Arc::new(move |req, chunk_tx| {
+            let mgr = Arc::clone(&mgr_native);
+            let st = Arc::clone(&store_native);
+            Box::pin(async move {
+                let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+                let forward = tokio::spawn(async move {
+                    while let Some(delta) = delta_rx.recv().await {
+                        let mapped = match delta {
+                            api_credits::NativeStreamDelta::Text(s) => {
+                                harness::NativeApiStreamChunk::TextDelta(s)
+                            }
+                            api_credits::NativeStreamDelta::Reasoning(s) => {
+                                harness::NativeApiStreamChunk::ReasoningDelta(s)
+                            }
+                        };
+                        if chunk_tx.send(mapped).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let res = match req.provider {
+                    chat_protocol::Provider::Codex => {
+                        mgr.execute_native_openai_responses_stream(
+                            &st,
+                            &req.selector,
+                            req.model.as_deref(),
+                            req.effort.as_deref(),
+                            req.history_account_id.as_deref(),
+                            req.payload,
+                            delta_tx,
+                        )
+                        .await
+                    }
+                    chat_protocol::Provider::Antigravity => {
+                        mgr.execute_native_gemini_stream(
+                            &st,
+                            &req.selector,
+                            req.model.as_deref(),
+                            req.effort.as_deref(),
+                            req.payload,
+                            delta_tx,
+                        )
+                        .await
+                    }
+                    chat_protocol::Provider::Claude => {
+                        Err("Claude API 크레딧 모드는 전용 claude -p 경로를 사용합니다.".into())
+                    }
+                };
+                // Wait for any already-queued deltas to flush before returning the completed turn.
+                let _ = forward.await;
+                let reply = res?;
+                Ok(harness::NativeApiModelResponse {
+                    account_id: reply.account_id,
+                    account_label: reply.account_label,
+                    model: reply.model,
+                    failovers: reply.failovers,
+                    raw_output: reply.raw_output,
+                    tool_calls: reply
+                        .tool_calls
+                        .into_iter()
+                        .map(|tc| harness::NativeApiToolCall {
+                            call_id: tc.call_id,
+                            name: tc.name,
+                            arguments: tc.arguments,
+                        })
+                        .collect(),
+                    assistant_text: reply.assistant_text,
+                    input_tokens: reply.input_tokens,
+                    output_tokens: reply.output_tokens,
+                    cached_input_tokens: reply.cached_input_tokens,
+                    reasoning_tokens: reply.reasoning_tokens,
+                })
+            })
+        }));
+    }
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
     if let Some(message) = grants_error {
         remote_gw.set_storage_error(message);
@@ -264,20 +518,26 @@ async fn main() {
     // Bind port 4747 IMMEDIATELY (0ms) so cold reboots / slow Wi-Fi never block the UI or menu bar!
     let state = Arc::new(AppState {
         store,
+        api_credits,
         http,
         news: RwLock::new(NewsSnapshot::default()),
         service_status: RwLock::new(Vec::new()),
         oauth,
-        notifier: Arc::new(Notifier::new()),
+        notifier: Arc::new(Notifier::with_mobile_alerts(
+            harness_mgr.mobile_alerts().clone(),
+        )),
         updater: Arc::new(updater::UpdateManager::new()),
         harness: harness_mgr,
         remote: remote_gw,
+        notification_settings_lock: Mutex::default(),
         account_locks: AccountLocks::default(),
+        sync_inflight: Arc::new(InflightSyncs::default()),
         codex_switch_lock: tokio::sync::Mutex::new(()),
         claude_switch_lock: Arc::new(Mutex::new(())),
         antigravity_switch_lock: Arc::new(Mutex::new(())),
         auto_start_pass_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
+        last_full_refresh: tokio::sync::Mutex::new((tokio::time::Instant::now(), Utc::now())),
         last_codex_failover: tokio::sync::Mutex::new(None),
         telegram_last_error: RwLock::new(None),
         telegram_pairing: tokio::sync::Mutex::new(false),
@@ -383,6 +643,9 @@ async fn main() {
                     if !acc.enabled || (acc.source == AccountSource::Manual && acc.credentials.is_none()) {
                         continue;
                     }
+                    let claude_backoff = (acc.provider == ProviderKind::Claude)
+                        .then(|| providers::claude::auto_backoff_deadline(&acc.id, now))
+                        .flatten();
                     for win in &acc.windows {
                         if let Some(reset_at) = win.resets_at {
                             if reset_at <= now {
@@ -392,6 +655,15 @@ async fn main() {
                                     Some(&(nb, att)) => (now >= nb, att),
                                 };
                                 if ready_to_sync {
+                                    // If Claude is in active 429 backoff, align next retry right after the
+                                    // backoff expires without burning an attempt or firing a no-op task.
+                                    if let Some(deadline) = claude_backoff {
+                                        expired_sync_not_before.insert(
+                                            exp_key,
+                                            (deadline + chrono::Duration::seconds(5), prev_attempts),
+                                        );
+                                        continue;
+                                    }
                                     let shift = prev_attempts.min(5);
                                     let delay_secs = (45_i64.saturating_mul(1_i64 << shift)).min(900);
                                     expired_sync_not_before.insert(
@@ -412,7 +684,10 @@ async fn main() {
                 if persisted.auto_start_5h.enabled {
                     let cooldowns = st.auto_start_last.lock().await;
                     for acc in &persisted.accounts {
-                        if !acc.enabled {
+                        if !acc.enabled
+                            || acc.is_weekly_only()
+                            || is_auto_start_blocked_by_error(acc.last_error.as_deref())
+                        {
                             continue;
                         }
                         let provider_on = match acc.provider {
@@ -423,9 +698,9 @@ async fn main() {
                         if !provider_on {
                             continue;
                         }
-                        for (win_id, _) in providers::find_idle_5h_windows(acc, now) {
+                        for (win_id, _) in startable_5h_windows(acc, now) {
                             let ck = format!("{}:{}", acc.id, win_id);
-                            if cooldowns.get(&ck).is_none_or(|&nb| now >= nb) {
+                            if cooldowns.get(&ck).is_none_or(|&(nb, _)| now >= nb) {
                                 has_ready_idle_5h = true;
                                 break;
                             }
@@ -438,14 +713,31 @@ async fn main() {
 
                 if !to_refresh.is_empty() || has_ready_idle_5h {
                     let st_ref = Arc::clone(&st);
+                    let snapshot_read_at = now;
                     tokio::spawn(async move {
                         if !to_refresh.is_empty() {
                             // Brief grace delay so upstream servers flip resets_at cleanly before refreshing
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            let mut any_synced = false;
                             for acc_id in to_refresh {
-                                let _ = sync_account_serialized(&st_ref, &acc_id).await;
+                                // Re-check after the grace sleep so a startup/periodic/manual sync that just
+                                // completed and updated resets_at does not trigger a duplicate Reset call.
+                                if let Some(curr) = st_ref.store.account_by_id(&acc_id).await {
+                                    if !should_run_reset_sync_after_grace(&curr, snapshot_read_at, Utc::now()) {
+                                        continue;
+                                    }
+                                }
+                                let _ = sync_account_serialized_with_mode(
+                                    &st_ref,
+                                    &acc_id,
+                                    providers::SyncMode::Reset,
+                                )
+                                .await;
+                                any_synced = true;
                             }
-                            evaluate_notifications_now(&st_ref).await;
+                            if any_synced {
+                                evaluate_notifications_now(&st_ref).await;
+                            }
                         }
                         run_auto_start_5h_pass(&st_ref).await;
                     });
@@ -488,63 +780,87 @@ async fn main() {
             if let Err(error) = discover_accounts(&st, false, true).await {
                 tracing::warn!("Local account discovery failed: {error}");
             }
-            // Refresh all existing accounts once, then evaluate alerts, Codex auto-failover & idle 5h auto-start
-            refresh_all_accounts(&st).await;
+            // Refresh all existing accounts once (skipping accounts just synced by local discovery),
+            // then evaluate alerts, Codex auto-failover & idle 5h auto-start.
+            refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto).await;
             evaluate_notifications_now(&st).await;
             run_codex_auto_failover(&st).await;
             run_auto_start_5h_pass(&st).await;
         });
     }
 
-    // Periodic background refresh using user-configured interval (default 10m; 5/10/15/30m in Settings),
-    // automatically tightening to 2m whenever an account with armed Extra Credits drops <= 15% to prevent surprise overage!
+    // Periodic background refresh using user-configured interval (default 10m; 5/10/15/30m in Settings).
+    // Accounts with armed Extra Credits at <= 15% remaining are polled on their own shorter overage
+    // cadence (2m Codex/Antigravity, 5m Claude) without accelerating unrelated accounts or feeds.
+    // Tracks both monotonic `Instant` and wall-clock `Utc` so macOS sleep/wake triggers promptly
+    // while remaining immune to backwards system-clock jumps.
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut last_overage_attempt: HashMap<String, (tokio::time::Instant, DateTime<Utc>)> =
+                HashMap::new();
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume immediate 0ms tick because the startup task already runs the initial sync.
+            tick.tick().await;
             loop {
+                tick.tick().await;
                 let snap = st.store.snapshot().await;
-                let base_mins = match snap.sync_interval_mins {
-                    5 | 10 | 15 | 30 => snap.sync_interval_mins,
-                    _ => 10,
-                };
-                let near_overage = snap.accounts.iter().any(|a| {
-                    a.enabled
-                        && a.extra_credits_balance.is_some_and(|b| b > 0.0)
-                        && a.windows.iter().any(|w| {
-                            let l = w.label.to_ascii_lowercase();
-                            !l.contains("spark")
-                                && !l.contains("fable")
-                                && (w.window_seconds.is_some_and(|s| s >= 18_000)
-                                    || l.contains("weekly")
-                                    || l.contains("5h"))
-                                && w.remaining_percent.is_some_and(|r| r <= 15.0)
-                        })
-                });
-                let mins = if near_overage { base_mins.min(2) } else { base_mins };
-                tokio::time::sleep(std::time::Duration::from_secs(u64::from(mins) * 60)).await;
-                let lock_outcome = local_isolation::enforce_claude_local_only_lockdown();
-                if lock_outcome.desktop_config_flipped {
-                    notifier::enqueue_notification(
-                        "🔒 Claude Remote Control 자동 재차단",
-                        "Claude.app 설정에서 원격 제어가 다시 켜져 있어 자동으로 껐습니다. Claude.app을 재시작하면 반영됩니다.",
-                        "open_dashboard",
+                let base_mins = normalized_sync_interval_mins(snap.sync_interval_mins);
+                let base_interval = std::time::Duration::from_secs(u64::from(base_mins) * 60);
+                let now_inst = tokio::time::Instant::now();
+                let now_wall = Utc::now();
+                let (last_full_inst, last_full_wall) = *st.last_full_refresh.lock().await;
+
+                if is_interval_elapsed(last_full_inst, last_full_wall, base_interval, now_inst, now_wall) {
+                    *st.last_full_refresh.lock().await = (now_inst, now_wall);
+                    let lock_outcome = local_isolation::enforce_claude_local_only_lockdown();
+                    if lock_outcome.desktop_config_flipped {
+                        notifier::enqueue_notification(
+                            "🔒 Claude Remote Control 자동 재차단",
+                            "Claude.app 설정에서 원격 제어가 다시 켜져 있어 자동으로 껐습니다. Claude.app을 재시작하면 반영됩니다.",
+                            "open_dashboard",
+                        );
+                    }
+                    let (_, latest_news, latest_status) = tokio::join!(
+                        refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto),
+                        news::fetch_news(&st.http),
+                        status::fetch_service_statuses(&st.http),
                     );
+                    *st.news.write().await = latest_news;
+                    *st.service_status.write().await = latest_status;
+                    evaluate_notifications_now(&st).await;
+                    run_codex_auto_failover(&st).await;
+                    run_auto_start_5h_pass(&st).await;
+                    // Keep ~/Library/Application Support/nocap/history.json up to date even when UI is closed
+                    let st_hist = Arc::clone(&st);
+                    tokio::spawn(async move {
+                        let _ = compute_analytics_for_state(&st_hist, analytics::AnalyticsRange::Days30).await;
+                    });
+                    last_overage_attempt.clear();
+                    continue;
                 }
-                let (_, latest_news, latest_status) = tokio::join!(
-                    refresh_all_accounts(&st),
-                    news::fetch_news(&st.http),
-                    status::fetch_service_statuses(&st.http),
+
+                let due_overage_ids = select_due_overage_account_ids(
+                    &snap.accounts,
+                    &last_overage_attempt,
+                    (last_full_inst, last_full_wall),
+                    (now_inst, now_wall),
                 );
-                *st.news.write().await = latest_news;
-                *st.service_status.write().await = latest_status;
-                evaluate_notifications_now(&st).await;
-                run_codex_auto_failover(&st).await;
-                run_auto_start_5h_pass(&st).await;
-                // Keep ~/Library/Application Support/nocap/history.json up to date even when UI is closed
-                let st_hist = Arc::clone(&st);
-                tokio::spawn(async move {
-                    let _ = compute_analytics_for_state(&st_hist, analytics::AnalyticsRange::Days30).await;
-                });
+                if !due_overage_ids.is_empty() {
+                    for id in &due_overage_ids {
+                        last_overage_attempt.insert(id.clone(), (now_inst, now_wall));
+                    }
+                    if last_overage_attempt.len() > 64 {
+                        last_overage_attempt.retain(|id, _| snap.accounts.iter().any(|a| a.id == *id));
+                    }
+                    for id in due_overage_ids {
+                        let _ = sync_account_serialized_with_mode(&st, &id, providers::SyncMode::Auto).await;
+                    }
+                    evaluate_notifications_now(&st).await;
+                    run_codex_auto_failover(&st).await;
+                    run_auto_start_5h_pass(&st).await;
+                }
             }
         });
     }
@@ -556,6 +872,30 @@ async fn main() {
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
     let api = Router::new()
+        .route("/perks", get(get_perks))
+        .route("/settings/region", patch(patch_region))
+        .route("/accounts/{id}/perks/{perk_id}/claim", post(claim_perk))
+        .route("/accounts/{id}/perks/{perk_id}/open", post(open_perk))
+        .route_layer(axum::middleware::map_response(sanitize_perks_rejection))
+        .route("/api-credits/status", get(get_api_credits_status))
+        .route("/api-credits/discover-keys", post(post_discover_api_keys))
+        .route(
+            "/api-credits/run",
+            post(post_api_credits_run).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/accounts/{id}/api-key",
+            post(post_account_api_key).delete(delete_account_api_key),
+        )
+        .route(
+            "/accounts/{id}/api-key/open-keys",
+            post(post_open_account_api_keys_page),
+        )
+        .route("/accounts/{id}/api-key/test", post(post_test_account_api_key))
+        .route(
+            "/accounts/{id}/api-key/reset-exhausted",
+            post(post_reset_account_api_key_exhausted),
+        )
         .route("/health", get(health))
         .route("/dashboard", get(get_dashboard))
         .route("/cook", get(get_cook_order))
@@ -565,6 +905,10 @@ async fn main() {
         .route("/accounts/{id}", patch(patch_account))
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/refresh", post(post_refresh_one))
+        .route(
+            "/accounts/{id}/activate-api-credits",
+            post(post_activate_api_credits).delete(delete_activate_api_credits),
+        )
         .route("/accounts/{id}/activate-codex", post(post_activate_codex))
         .route("/accounts/{id}/activate-claude", post(post_activate_claude))
         .route("/accounts/{id}/activate-antigravity", post(post_activate_antigravity))
@@ -575,6 +919,10 @@ async fn main() {
         .route(
             "/accounts/{id}/google-billing-parse",
             post(post_google_billing_parse),
+        )
+        .route(
+            "/accounts/{id}/claude-billing-parse",
+            post(post_claude_billing_parse),
         )
         .route(
             "/accounts/{id}/banked-resets/{credit_id}/use",
@@ -690,10 +1038,30 @@ async fn main() {
         .route("/update/prefs", patch(patch_update_prefs))
         .fallback(chat_api::api_not_found);
 
+    let v1_proxy = Router::new()
+        .route("/models", get(proxy_v1_models))
+        .route("/chat/completions", post(proxy_v1_chat_completions))
+        .route("/responses", post(proxy_v1_responses))
+        .route("/images/generations", post(proxy_v1_images_generations))
+        .route("/messages", post(proxy_v1_anthropic_messages))
+        .route("/messages/count_tokens", post(proxy_v1_anthropic_count_tokens))
+        .route("/anthropic/v1/messages", post(proxy_v1_anthropic_messages))
+        .route(
+            "/anthropic/v1/messages/count_tokens",
+            post(proxy_v1_anthropic_count_tokens),
+        )
+        .fallback(proxy_v1_not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_v1_proxy_auth,
+        ));
+
     let shutdown_state = Arc::clone(&state);
     let mut app = Router::new()
         .route("/ws/chat", axum::routing::any(chat_api::ws_chat))
         .nest("/api", api)
+        .nest("/v1", v1_proxy)
         .layer(cors)
         .with_state(state);
 
@@ -721,28 +1089,56 @@ async fn main() {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
-            {
+            let parent_exited = {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut terminate =
                     signal(SignalKind::terminate()).expect("install SIGTERM handler");
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
+                    _ = tokio::signal::ctrl_c() => false,
+                    _ = terminate.recv() => false,
+                    _ = wait_for_parent_exit() => true,
                 }
-            }
+            };
             #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
+            let parent_exited = {
+                let _ = tokio::signal::ctrl_c().await;
+                false
+            };
             // Stop the supervisor first, or it would restart the gateway being shut down.
             // The saved settings stay as they are: the next launch restores the gateway.
             if let Some(supervisor) = remote_supervisor {
                 supervisor.abort();
                 let _ = supervisor.await;
             }
-            let _ = shutdown_state.remote.stop().await;
+            if parent_exited {
+                // A crashed GUI has no successor to adopt a detached tunnel.
+                shutdown_state.remote.stop().await;
+            } else {
+                shutdown_state.remote.shutdown_for_process_exit().await;
+            }
             shutdown_state.harness.shutdown().await;
         })
         .await
         .expect("server error");
+}
+
+#[cfg(unix)]
+async fn wait_for_parent_exit() {
+    let expected = std::env::var("NOCAP_PARENT_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .filter(|pid| *pid > 1);
+    let Some(expected) = expected else {
+        return std::future::pending().await;
+    };
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    // getppid has no arguments or preconditions.
+    while unsafe { getppid() } as u32 == expected {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    tracing::info!("Parent app exited, shutting down nocap-server");
 }
 
 fn telegram_notice_enabled(action: &str, title: &str, sessions: bool, alerts: bool) -> bool {
@@ -753,34 +1149,26 @@ fn telegram_notice_enabled(action: &str, title: &str, sessions: bool, alerts: bo
     }
 }
 
-fn allowed_local_origins() -> Vec<HeaderValue> {
-    #[allow(unused_mut)]
-    let mut list = vec![
-        HeaderValue::from_static("http://127.0.0.1:4747"),
-        HeaderValue::from_static("http://localhost:4747"),
-        HeaderValue::from_static("http://[::1]:4747"),
-    ];
+const LOCAL_ORIGINS: &[&str] = &[
+    "http://127.0.0.1:4747",
+    "http://localhost:4747",
+    "http://[::1]:4747",
     #[cfg(debug_assertions)]
-    {
-        list.push(HeaderValue::from_static("http://127.0.0.1:5173"));
-        list.push(HeaderValue::from_static("http://localhost:5173"));
-    }
-    list
+    "http://127.0.0.1:5173",
+    #[cfg(debug_assertions)]
+    "http://localhost:5173",
+];
+
+fn allowed_local_origins() -> Vec<HeaderValue> {
+    LOCAL_ORIGINS
+        .iter()
+        .copied()
+        .map(HeaderValue::from_static)
+        .collect()
 }
 
 fn is_allowed_origin(origin: &str) -> bool {
-    let o = origin.trim();
-    if matches!(
-        o,
-        "http://127.0.0.1:4747" | "http://localhost:4747" | "http://[::1]:4747"
-    ) {
-        return true;
-    }
-    #[cfg(debug_assertions)]
-    if matches!(o, "http://127.0.0.1:5173" | "http://localhost:5173") {
-        return true;
-    }
-    false
+    LOCAL_ORIGINS.contains(&origin.trim())
 }
 
 fn is_allowed_host(host: &str) -> bool {
@@ -791,39 +1179,41 @@ fn is_allowed_host(host: &str) -> bool {
     )
 }
 
+fn check_local_headers(headers: &axum::http::HeaderMap) -> Result<(), &'static str> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    if !hosts
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_allowed_host)
+        || hosts.next().is_some()
+    {
+        return Err("Forbidden host");
+    }
+
+    // Non-browser clients can omit Origin. If supplied, it must be a single local origin.
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if !origin.to_str().is_ok_and(is_allowed_origin) || origins.next().is_some() {
+            return Err("Forbidden origin");
+        }
+    }
+    Ok(())
+}
+
 async fn local_security_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    // 1. Strict Host allowlist — stops DNS rebinding completely
-    if let Some(host) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !is_allowed_host(host) {
-            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
-        }
+    if let Err(message) = check_local_headers(req.headers()) {
+        return (StatusCode::FORBIDDEN, message).into_response();
     }
 
     let path = req.uri().path();
     let method = req.method();
     let is_oauth_callback = method == Method::GET && path == "/api/oauth/google/callback";
 
-    // 2. Strict Origin allowlist — stops cross-site browser fetch/XHR & sandboxed `Origin: null`
-    //    (Non-browser local clients like nocap CLI, curl, and URLSession omit Origin.)
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !is_allowed_origin(origin) {
-            return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
-        }
-    }
-
-    // 3. Strict Sec-Fetch-Site check on `/api/*` and `/ws/*` — stops simple-request CSRF & cross-site WS hijacking
-    if path.starts_with("/api/") || path.starts_with("/ws/") {
+    // 3. Strict Sec-Fetch-Site check on `/api/*`, `/ws/*`, and `/v1/*` — stops simple-request CSRF & cross-site WS hijacking
+    if path.starts_with("/api/") || path.starts_with("/ws/") || path.starts_with("/v1/") {
         if let Some(sfs) = req
             .headers()
             .get("sec-fetch-site")
@@ -924,37 +1314,249 @@ fn resolve_web_dist() -> Option<PathBuf> {
     None
 }
 
-/// Serializes provider sync per account inside a spawned task so client disconnects never abort
-/// mid-rotation, concurrent refreshes never race OAuth refresh tokens, and out-of-band OAuth
-/// re-logins are never overwritten by stale in-flight syncs.
-async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
-    let acc_lock = state.account_locks.lock_for_account(account_id).await;
-    let store = Arc::clone(&state.store);
-    let http = state.http.clone();
-    let id = account_id.to_owned();
-    tokio::spawn(async move {
-        let _guard = acc_lock.lock().await;
-        let mut acc = store.account_by_id(&id).await?;
-        let pre_creds = acc.credentials.clone();
-        providers::sync_account(&http, &mut acc).await;
-        store
-            .merge_sync_result_guarded(&acc, pre_creds.as_ref(), true)
-            .await
-            .ok()
-            .flatten()
+fn normalized_sync_interval_mins(raw: u32) -> u32 {
+    match raw {
+        5 | 10 | 15 | 30 => raw,
+        _ => 10,
+    }
+}
+
+fn is_near_overage_account(acc: &AccountRecord) -> bool {
+    acc.enabled
+        && acc.extra_credits_balance.is_some_and(|b| b > 0.0)
+        && acc.windows.iter().any(|w| {
+            (is_aggregate_weekly_window(w) || is_primary_5h_window(w))
+                && w.remaining_percent.is_some_and(|r| r <= 15.0)
+        })
+}
+
+fn overage_poll_interval(provider: ProviderKind) -> std::time::Duration {
+    match provider {
+        // Anthropic's /api/oauth/usage enforces strict sliding-window 429 limits; keep a >=5m floor.
+        ProviderKind::Claude => std::time::Duration::from_secs(5 * 60),
+        ProviderKind::Codex | ProviderKind::Antigravity => std::time::Duration::from_secs(2 * 60),
+    }
+}
+
+fn is_interval_elapsed(
+    since_inst: tokio::time::Instant,
+    since_wall: DateTime<Utc>,
+    interval: std::time::Duration,
+    now_inst: tokio::time::Instant,
+    now_wall: DateTime<Utc>,
+) -> bool {
+    if now_inst.saturating_duration_since(since_inst) >= interval {
+        return true;
+    }
+    let chrono_interval = chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX);
+    now_wall - since_wall >= chrono_interval
+}
+
+fn select_due_overage_account_ids(
+    accounts: &[AccountRecord],
+    last_attempt: &HashMap<String, (tokio::time::Instant, DateTime<Utc>)>,
+    last_full_refresh: (tokio::time::Instant, DateTime<Utc>),
+    now: (tokio::time::Instant, DateTime<Utc>),
+) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|acc| is_near_overage_account(acc))
+        .filter(|acc| {
+            let (since_inst, since_wall) = last_attempt
+                .get(&acc.id)
+                .copied()
+                .unwrap_or(last_full_refresh);
+            is_interval_elapsed(
+                since_inst,
+                since_wall,
+                overage_poll_interval(acc.provider),
+                now.0,
+                now.1,
+            )
+        })
+        .map(|acc| acc.id.clone())
+        .collect()
+}
+
+fn auto_sync_freshness_window(provider: ProviderKind) -> chrono::Duration {
+    match provider {
+        ProviderKind::Claude => chrono::Duration::seconds(90),
+        ProviderKind::Codex | ProviderKind::Antigravity => chrono::Duration::seconds(20),
+    }
+}
+
+fn manual_sync_dedup_window(provider: ProviderKind) -> chrono::Duration {
+    match provider {
+        ProviderKind::Claude => chrono::Duration::seconds(15),
+        ProviderKind::Codex | ProviderKind::Antigravity => chrono::Duration::seconds(5),
+    }
+}
+
+fn is_fresh_for_auto_sync(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    if acc.last_error.is_some() {
+        return false;
+    }
+    acc.last_synced_at.is_some_and(|synced_at| {
+        let age = now - synced_at;
+        age >= chrono::Duration::zero() && age < auto_sync_freshness_window(acc.provider)
     })
-    .await
-    .ok()
-    .flatten()
+}
+
+fn is_just_synced_cleanly(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    if acc.last_error.is_some() {
+        return false;
+    }
+    acc.last_synced_at.is_some_and(|synced_at| {
+        let age = now - synced_at;
+        age >= chrono::Duration::zero() && age < manual_sync_dedup_window(acc.provider)
+    })
+}
+
+fn has_expired_window(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    acc.windows
+        .iter()
+        .any(|w| w.resets_at.is_some_and(|reset_at| reset_at <= now))
+}
+
+fn should_run_reset_sync_after_grace(
+    acc: &AccountRecord,
+    snapshot_read_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    if acc.last_error.is_none()
+        && acc.last_synced_at.is_some_and(|t| t >= snapshot_read_at)
+        && !has_expired_window(acc, now)
+    {
+        return false;
+    }
+    true
+}
+
+fn sync_mode_rank(mode: providers::SyncMode) -> u8 {
+    match mode {
+        providers::SyncMode::Auto => 0,
+        providers::SyncMode::Reset => 1,
+        providers::SyncMode::Manual => 2,
+    }
+}
+
+fn is_rate_limit_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+}
+
+fn is_auto_start_blocked_by_error(error: Option<&str>) -> bool {
+    error.is_some_and(|e| is_auth_error(e) || is_rate_limit_error(e))
+}
+
+fn auto_start_error_backoff_mins(prev_failures: u32, error: &str) -> (i64, u32) {
+    let failures = prev_failures.saturating_add(1);
+    if is_auth_error(error) {
+        return (60, failures);
+    }
+    let mins = match failures {
+        1 => 2,
+        2 => 5,
+        3 => 15,
+        4 => 30,
+        _ => 60,
+    };
+    (mins, failures)
+}
+
+/// Serializes provider sync per account inside a spawned task so client disconnects never abort
+/// mid-rotation, concurrent refreshes coalesce onto a single upstream call instead of firing
+/// duplicate requests, and out-of-band OAuth re-logins are never overwritten by stale syncs.
+async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<AccountRecord> {
+    sync_account_serialized_with_mode(state, account_id, providers::SyncMode::Manual).await
+}
+
+async fn sync_account_serialized_with_mode(
+    state: &AppState,
+    account_id: &str,
+    mode: providers::SyncMode,
+) -> Option<AccountRecord> {
+    for attempt in 0..2 {
+        // Resolve the per-account lock BEFORE acquiring leader status so there is no `.await`
+        // between registering in `sync_inflight` and spawning the detached worker task.
+        let acc_lock = state.account_locks.lock_for_account(account_id).await;
+        let (tx, inflight_guard) = match state.sync_inflight.acquire_or_join(account_id) {
+            InflightSlot::Joined(mut rx) => {
+                if let Ok(done) = rx.wait_for(|v| v.is_some()).await {
+                    if let Some((leader_mode, attempted, result)) = done.clone() {
+                        // If a higher-priority caller (Manual/Reset) joined an Auto leader that
+                        // skipped without hitting upstream, loop once to run with our own mode.
+                        if !attempted
+                            && attempt == 0
+                            && sync_mode_rank(mode) > sync_mode_rank(leader_mode)
+                        {
+                            continue;
+                        }
+                        return result;
+                    }
+                }
+                return state.store.account_by_id(account_id).await;
+            }
+            InflightSlot::Leader(tx, guard) => (tx, guard),
+        };
+
+        let store = Arc::clone(&state.store);
+        let http = state.http.clone();
+        let id = account_id.to_owned();
+        return tokio::spawn(async move {
+            let _inflight_guard = inflight_guard;
+            let _guard = acc_lock.lock().await;
+            let (attempted, result) = match store.account_by_id(&id).await {
+                None => (false, None),
+                Some(mut acc) => {
+                    let now = Utc::now();
+                    let skip_fresh = match mode {
+                        providers::SyncMode::Auto => is_fresh_for_auto_sync(&acc, now),
+                        providers::SyncMode::Reset => {
+                            is_just_synced_cleanly(&acc, now) && !has_expired_window(&acc, now)
+                        }
+                        providers::SyncMode::Manual => is_just_synced_cleanly(&acc, now),
+                    };
+                    if skip_fresh {
+                        (false, Some(acc))
+                    } else {
+                        let pre_creds = acc.credentials.clone();
+                        let did_attempt =
+                            providers::sync_account_with_mode(&http, &mut acc, mode).await;
+                        if did_attempt {
+                            let merged = store
+                                .merge_sync_result_guarded(&acc, pre_creds.as_ref(), true)
+                                .await
+                                .ok()
+                                .flatten();
+                            (true, merged)
+                        } else {
+                            (false, Some(acc))
+                        }
+                    }
+                }
+            };
+            drop(_inflight_guard);
+            let _ = tx.send(Some((mode, attempted, result.clone())));
+            result
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    state.store.account_by_id(account_id).await
 }
 
 async fn refresh_all_accounts(state: &AppState) {
-    {
-        let _guard = state.antigravity_switch_lock.lock().await;
+    refresh_all_accounts_with_mode(state, providers::SyncMode::Manual).await;
+}
+
+async fn refresh_all_accounts_with_mode(state: &AppState, mode: providers::SyncMode) {
+    if let Ok(_guard) = state.antigravity_switch_lock.try_lock() {
         providers::antigravity::refresh_active_local_email_cache().await;
     }
     for id in state.store.enabled_account_ids().await {
-        let _ = sync_account_serialized(state, &id).await;
+        let _ = sync_account_serialized_with_mode(state, &id, mode).await;
     }
 }
 
@@ -998,6 +1600,829 @@ async fn post_local_isolation_action(
 #[derive(Deserialize, Default)]
 struct LangQuery {
     lang: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PerksQuery {
+    country: Option<String>,
+    lang: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionPatchReq {
+    default_country: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimPerkReq {
+    claimed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenPerkReq {
+    browser: Option<String>,
+    target: Option<String>,
+}
+
+fn perks_error(status: StatusCode, message: &'static str) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+// Axum's default extractor errors can include caller-supplied field names and values.
+async fn sanitize_perks_rejection(response: axum::response::Response) -> axum::response::Response {
+    if response.status().is_client_error()
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_none_or(|h| h != "application/json")
+    {
+        return perks_error(response.status(), "Invalid perks request");
+    }
+    response
+}
+
+fn optional_country(raw: Option<&str>) -> Result<Option<&'static str>, &'static str> {
+    raw.filter(|s| !s.is_empty())
+        .map(|s| perks::normalize_country_code(s).ok_or("Unsupported country code"))
+        .transpose()
+}
+
+fn perk_action_error(error: perks::PerkError) -> axum::response::Response {
+    use perks::PerkError::*;
+    let (status, message) = match error {
+        UnknownPerk => (StatusCode::NOT_FOUND, "Unknown perk"),
+        NotEligibleForAccount => (
+            StatusCode::BAD_REQUEST,
+            "Account is not eligible for this perk",
+        ),
+        UnavailableInRegion => (StatusCode::BAD_REQUEST, "Perk unavailable in this region"),
+        NoActionUrl => (StatusCode::BAD_REQUEST, "Perk has no action URL"),
+    };
+    perks_error(status, message)
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct AccountPerks {
+    account_id: String,
+    perks: AccountPerksSummary,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct PerksReport {
+    default_country: Option<String>,
+    resolved_default_country: String,
+    accounts: Vec<AccountPerks>,
+}
+
+impl PerksReport {
+    fn resolve(snapshot: &PersistedStore, country: Option<&str>, lang: &str) -> Self {
+        let tz = perks::detect_host_iana_tz();
+        let default = snapshot.default_country.as_deref();
+        let accounts = snapshot
+            .accounts
+            .iter()
+            .map(|account| AccountPerks {
+                account_id: account.id.clone(),
+                perks: perks::resolve_account_perks(
+                    account,
+                    default,
+                    tz.as_deref(),
+                    country,
+                    lang.eq_ignore_ascii_case("ko"),
+                ),
+            })
+            .collect();
+        Self {
+            default_country: snapshot.default_country.clone(),
+            resolved_default_country: perks::resolve_default_country(default, tz.as_deref()).into(),
+            accounts,
+        }
+    }
+
+    fn attach(self, dash: &mut DashboardResponse) {
+        // Dashboard rows are sorted by burn priority, independently of store order.
+        let mut by_id: HashMap<_, _> = self
+            .accounts
+            .into_iter()
+            .map(|row| (row.account_id, row.perks))
+            .collect();
+        for account in &mut dash.accounts {
+            if let Some(summary) = by_id.remove(&account.id) {
+                account.perks = summary;
+            }
+        }
+    }
+
+    fn text(self, snapshot: &PersistedStore, country: Option<&str>, lang: &str) -> String {
+        let mut dashboard = advisor::build_dashboard(snapshot, NewsSnapshot::default(), lang);
+        self.attach(&mut dashboard);
+        perks::format_perks_text(
+            &dashboard.accounts,
+            &dashboard.resolved_default_country,
+            country,
+            lang.eq_ignore_ascii_case("ko"),
+        )
+    }
+}
+
+async fn get_perks(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PerksQuery>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let country = match optional_country(q.country.as_deref()) {
+        Ok(country) => country,
+        Err(msg) => return perks_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let lang = match q.lang.as_deref() {
+        None => "en",
+        Some("en") => "en",
+        Some("ko") => "ko",
+        Some(_) => return perks_error(StatusCode::BAD_REQUEST, "Language must be ko or en"),
+    };
+    let snapshot = state.store.snapshot().await;
+    let report = PerksReport::resolve(&snapshot, country, lang);
+    if headers
+        .get(header::ACCEPT)
+        .is_some_and(|accept| accept == "text/plain")
+    {
+        report.text(&snapshot, country, lang).into_response()
+    } else {
+        Json(report).into_response()
+    }
+}
+
+async fn patch_region(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+    Json(req): Json<RegionPatchReq>,
+) -> axum::response::Response {
+    let country = match optional_country(req.default_country.as_deref().map(str::trim)) {
+        Ok(country) => country.map(str::to_owned),
+        Err(msg) => return perks_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if state.store.set_default_country(country).await.is_err() {
+        return perks_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save region");
+    }
+    let dashboard = build_dashboard_full(&state, q.lang.as_deref().unwrap_or("en")).await;
+    Json(serde_json::json!({
+        "ok": true, "default_country": dashboard.default_country,
+        "resolved_default_country": dashboard.resolved_default_country, "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+async fn claim_perk(
+    State(state): State<Arc<AppState>>,
+    Path((id, perk_id)): Path<(String, String)>,
+    Query(q): Query<LangQuery>,
+    Json(req): Json<ClaimPerkReq>,
+) -> axum::response::Response {
+    let result = {
+        let lock = state.account_locks.lock_for_account(&id).await;
+        let _guard = lock.lock().await;
+        let default_country = state.store.snapshot().await.default_country;
+        let tz = perks::detect_host_iana_tz();
+        state
+            .store
+            .update_account_if_changed(&id, |acc| {
+                match perks::toggle_claimed_perk(
+                    acc,
+                    &perk_id,
+                    req.claimed,
+                    default_country.as_deref(),
+                    tz.as_deref(),
+                ) {
+                    Ok((canonical_id, changed)) => (Ok(canonical_id), changed),
+                    Err(error) => (Err(error), false),
+                }
+            })
+            .await
+    };
+    let canonical_id = match result {
+        Ok(Some(Ok(id))) => id,
+        Ok(Some(Err(error))) => return perk_action_error(error),
+        Ok(None) => return perks_error(StatusCode::NOT_FOUND, "Account not found"),
+        Err(_) => return perks_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save claim"),
+    };
+    let dashboard = build_dashboard_full(&state, q.lang.as_deref().unwrap_or("en")).await;
+    Json(serde_json::json!({
+        "ok": true, "perk_id": canonical_id, "claimed": req.claimed, "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+async fn open_perk(
+    State(state): State<Arc<AppState>>,
+    Path((id, perk_id)): Path<(String, String)>,
+    body: Option<Json<OpenPerkReq>>,
+) -> axum::response::Response {
+    let snapshot = state.store.snapshot().await;
+    let Some(acc) = snapshot.accounts.iter().find(|a| a.id == id) else {
+        return perks_error(StatusCode::NOT_FOUND, "Account not found");
+    };
+    let tz = perks::detect_host_iana_tz();
+    let (browser, target) = match body {
+        Some(Json(req)) => (
+            req.browser.filter(|s| !s.trim().is_empty()),
+            req.target.filter(|s| !s.trim().is_empty()),
+        ),
+        None => (None, None),
+    };
+    let url = match perks::lookup_account_perk_target_action(
+        acc,
+        &perk_id,
+        target.as_deref(),
+        snapshot.default_country.as_deref(),
+        tz.as_deref(),
+    ) {
+        Ok((_, url)) => url,
+        Err(error) => return perk_action_error(error),
+    };
+    match open_url_in_browser(url, browser.as_deref().or(acc.preferred_browser.as_deref())).await {
+        Ok(opened_with) => {
+            Json(serde_json::json!({ "ok": true, "url": url, "browser": opened_with }))
+                .into_response()
+        }
+        Err(_) => perks_error(
+            StatusCode::BAD_REQUEST,
+            "Could not open perk in selected browser",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveApiKeyReq {
+    api_key: String,
+    #[serde(default = "default_true_flag")]
+    verify: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+async fn build_api_credits_status(state: &AppState) -> api_credits::ApiCreditsStatusResponse {
+    let snapshot = state.store.snapshot().await;
+    let recent = state.api_credits.recent_calls().await;
+    api_credits::build_status_response(
+        &snapshot,
+        recent,
+        state.api_credits.proxy_token(),
+        Utc::now(),
+    )
+}
+
+async fn get_api_credits_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(build_api_credits_status(&state).await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DiscoverApiKeysReq {}
+
+async fn post_discover_api_keys(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+    Json(_req): Json<DiscoverApiKeysReq>,
+) -> impl IntoResponse {
+    let result = state
+        .api_credits
+        .discover_local_api_keys(&state.store)
+        .await;
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let dashboard = build_dashboard_full(&state, lang).await;
+    let status = build_api_credits_status(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "imported": result.imported,
+        "scanned_candidates": result.scanned_candidates,
+        "skipped_ambiguous": result.skipped_ambiguous,
+        "status": status,
+        "dashboard": dashboard,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OpenApiKeysPageReq {
+    #[serde(default)]
+    browser: Option<String>,
+}
+
+async fn post_open_account_api_keys_page(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenApiKeysPageReq>,
+) -> axum::response::Response {
+    let snapshot = state.store.snapshot().await;
+    let Some(acc) = snapshot.accounts.iter().find(|a| a.id == id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다." })),
+        )
+            .into_response();
+    };
+    let requested_browser = req
+        .browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let chosen_browser = match requested_browser {
+        Some(b) if b.eq_ignore_ascii_case("default") => None,
+        Some(b) => Some(b),
+        None => acc.preferred_browser.as_deref(),
+    };
+    let tz = perks::detect_host_iana_tz();
+    let url = api_credits::api_keys_url_for_account(
+        &acc,
+        snapshot.default_country.as_deref(),
+        tz.as_deref(),
+    );
+    let opened_with = match open_url_in_browser(url, chosen_browser).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("브라우저 열기 실패: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "browser": opened_with,
+        "url": url,
+    }))
+    .into_response()
+}
+
+async fn post_account_api_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+    Json(req): Json<SaveApiKeyReq>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let snapshot = state.store.snapshot().await;
+    let Some(acc) = snapshot.accounts.iter().find(|a| a.id == id).cloned() else {
+        return api_credit_pin_error(store::ActivateApiCreditError::NotFound, lang);
+    };
+    let trimmed = req.api_key.trim();
+    if let Err(msg) = api_credits::validate_key_for_provider(acc.provider, trimmed) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    let (verified_at, verified_models) = if req.verify {
+        match state.api_credits.verify_key(acc.provider, trimmed).await {
+            Ok(models) => (Some(Utc::now()), models),
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        (None, vec![])
+    };
+    let now = Utc::now();
+    let cycle = api_credits::current_cycle_key(&acc, &snapshot, now);
+    let state_save = Arc::clone(&state);
+    let id_save = id.clone();
+    let key_owned = trimmed.to_owned();
+    let verified_models_save = verified_models.clone();
+    let verify_flag = req.verify;
+    let save_outcome = tokio::spawn(async move {
+        let account_lock = state_save.account_locks.lock_for_account(&id_save).await;
+        let _key_guard = account_lock.lock().await;
+        let prior = state_save.api_credits.load_key(&id_save).await.ok().flatten();
+        let hint = state_save
+            .api_credits
+            .save_key(&id_save, &key_owned)
+            .await
+            .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?;
+        if let Err(msg) = state_save
+            .store
+            .update_api_credit_vault(&id_save, |slot| {
+                let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
+                meta.has_key = true;
+                meta.key_hint = Some(hint.clone());
+                meta.verified_at = verified_at;
+                meta.last_error = None;
+                meta.exhausted_cycle_key = None;
+                if meta.cycle_key.is_none() {
+                    meta.cycle_key = Some(cycle.clone());
+                }
+                if verify_flag {
+                    meta.verified_models = verified_models_save.clone();
+                }
+            })
+            .await
+        {
+            if let Some(previous_key) = prior {
+                if let Err(error) = state_save
+                    .api_credits
+                    .save_key(&id_save, &previous_key)
+                    .await
+                {
+                    tracing::warn!("Failed to restore prior API key after vault error: {error}");
+                }
+            } else if let Err(error) = state_save.api_credits.delete_key(&id_save).await {
+                tracing::warn!("Failed to undo API key write: {error}");
+            }
+            if msg == "account not found" {
+                return Err((StatusCode::NOT_FOUND, msg));
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, msg));
+        }
+        Ok(hint)
+    })
+    .await;
+    let hint = match save_outcome {
+        Ok(Ok(h)) => h,
+        Ok(Err((StatusCode::NOT_FOUND, _))) => {
+            return api_credit_pin_error(store::ActivateApiCreditError::NotFound, lang);
+        }
+        Ok(Err((status, msg))) => {
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("API key save task failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    // Auto-mark the provider's API credits perk as linked if eligible.
+    let api_perk_id = match acc.provider {
+        ProviderKind::Codex => "openai_api_credits",
+        ProviderKind::Claude => "claude_api_credits",
+        ProviderKind::Antigravity => "google_api_credits",
+    };
+    let tz = perks::detect_host_iana_tz();
+    let default_country = snapshot.default_country.clone();
+    let _ = state
+        .store
+        .update_account_if_changed(&id, |a| {
+            match perks::toggle_claimed_perk(
+                a,
+                api_perk_id,
+                true,
+                default_country.as_deref(),
+                tz.as_deref(),
+            ) {
+                Ok((_, changed)) => ((), changed),
+                Err(_) => ((), false),
+            }
+        })
+        .await;
+
+    let dashboard = build_dashboard_full(&state, lang).await;
+    let status = build_api_credits_status(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "key_hint": hint,
+        "verified_models": verified_models,
+        "status": status,
+        "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+async fn delete_account_api_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let account_lock = state.account_locks.lock_for_account(&id).await;
+    let key_guard = account_lock.lock().await;
+    if let Err(msg) = state
+        .store
+        .update_api_credit_vault(&id, |slot| {
+            *slot = None;
+        })
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = state.api_credits.delete_key(&id).await {
+        tracing::warn!("Vault cleared but failed to remove Keychain entry: {msg}");
+    }
+    drop(key_guard);
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let dashboard = build_dashboard_full(&state, lang).await;
+    let status = build_api_credits_status(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "status": status,
+        "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+async fn post_test_account_api_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let snapshot = state.store.snapshot().await;
+    let Some(acc) = snapshot.accounts.iter().find(|a| a.id == id).cloned() else {
+        return api_credit_pin_error(store::ActivateApiCreditError::NotFound, lang);
+    };
+    let key = match state.api_credits.load_key(&id).await {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": if lang == "ko" { "Keychain에 저장된 API 키가 없습니다." } else { "No API key is stored in Keychain." } })),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    match state.api_credits.verify_key(acc.provider, &key).await {
+        Ok(models) => {
+            let now = Utc::now();
+            state.api_credits.clear_cooldown(&id).await;
+            let _ = state
+                .store
+                .update_api_credit_vault(&id, |slot| {
+                    if let Some(meta) = slot.as_mut() {
+                        meta.verified_at = Some(now);
+                        meta.last_error = None;
+                        if !models.is_empty() {
+                            meta.verified_models = models.clone();
+                        }
+                    }
+                })
+                .await;
+            let dashboard = build_dashboard_full(&state, lang).await;
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "verified_at": now,
+                "verified_models": models,
+                "status": status,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(msg) => {
+            state.api_credits.mark_error(&state.store, &id, &msg).await;
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn post_reset_account_api_key_exhausted(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    state.api_credits.clear_cooldown(&id).await;
+    let _ = state
+        .store
+        .update_api_credit_vault(&id, |slot| {
+            if let Some(meta) = slot.as_mut() {
+                meta.exhausted_cycle_key = None;
+                meta.last_error = None;
+            }
+        })
+        .await;
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let dashboard = build_dashboard_full(&state, lang).await;
+    let status = build_api_credits_status(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "status": status,
+        "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+async fn post_api_credits_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<api_credits::StudioRunRequest>,
+) -> axum::response::Response {
+    match state.api_credits.run_studio(&state.store, req).await {
+        Ok(res) => {
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "mode": res.mode,
+                "results": res.results,
+                "status": status,
+            }))
+            .into_response()
+        }
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// Strict authentication, anti-CSRF, and Content-Type guard for `/v1/*` local proxy routes.
+async fn require_v1_proxy_auth(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = req.headers();
+    // 1. Browsers never legitimately call `/v1/*` directly (nocap UI uses `/api/api-credits/*`).
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "Browser requests to /v1 proxy are forbidden",
+                    "type": "nocap_browser_forbidden"
+                }
+            })),
+        )
+            .into_response();
+    }
+    // 2. Enforce application/json on POST to block simple-request CSRF completely.
+    if req.method() == Method::POST {
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json"));
+        if !is_json {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "Content-Type must be application/json",
+                        "type": "nocap_unsupported_media_type"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+    // 3. Require either the per-install local proxy token or an ephemeral Claude session token.
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
+    let Some(token) = presented else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "Missing local proxy token. Run `eval \"$(nocap api env)\"` or copy the token from API Studio.",
+                    "type": "nocap_unauthorized"
+                }
+            })),
+        )
+            .into_response();
+    };
+    let Some(auth) = state.api_credits.authenticate_proxy_token(token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "Invalid local proxy token. Run `eval \"$(nocap api env)\"` or copy the token from API Studio.",
+                    "type": "nocap_unauthorized"
+                }
+            })),
+        )
+            .into_response();
+    };
+    req.extensions_mut().insert(auth);
+    next.run(req).await
+}
+
+async fn proxy_v1_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": {
+                "message": "Endpoint not supported by nocap local proxy",
+                "type": "nocap_unsupported_endpoint"
+            }
+        })),
+    )
+}
+
+async fn proxy_v1_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let snap = state.store.snapshot().await;
+    Json(api_credits::build_openai_models_list(&snap))
+}
+
+async fn proxy_v1_chat_completions(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state
+        .api_credits
+        .proxy_request(
+            Arc::clone(&state.store),
+            api_credits::ProxyKind::OpenAiChat,
+            auth,
+            headers,
+            body,
+        )
+        .await
+}
+
+async fn proxy_v1_responses(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state
+        .api_credits
+        .proxy_request(
+            Arc::clone(&state.store),
+            api_credits::ProxyKind::OpenAiResponses,
+            auth,
+            headers,
+            body,
+        )
+        .await
+}
+
+async fn proxy_v1_images_generations(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state
+        .api_credits
+        .proxy_request(
+            Arc::clone(&state.store),
+            api_credits::ProxyKind::OpenAiImages,
+            auth,
+            headers,
+            body,
+        )
+        .await
+}
+
+async fn proxy_v1_anthropic_messages(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state
+        .api_credits
+        .proxy_request(
+            Arc::clone(&state.store),
+            api_credits::ProxyKind::AnthropicMessages,
+            auth,
+            headers,
+            body,
+        )
+        .await
+}
+
+async fn proxy_v1_anthropic_count_tokens(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state
+        .api_credits
+        .proxy_request(
+            Arc::clone(&state.store),
+            api_credits::ProxyKind::AnthropicCountTokens,
+            auth,
+            headers,
+            body,
+        )
+        .await
 }
 
 async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardResponse {
@@ -1044,22 +2469,40 @@ async fn get_cook_order(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct RefreshAllQuery {
+    lang: Option<String>,
+    soft: Option<String>,
+}
+
 async fn post_refresh_all(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<LangQuery>,
+    Query(q): Query<RefreshAllQuery>,
 ) -> impl IntoResponse {
-    let lang = q.lang.as_deref().unwrap_or("en");
-    refresh_all_accounts(&state).await;
-    let (latest_news, latest_status) = tokio::join!(
-        news::fetch_news(&state.http),
-        status::fetch_service_statuses(&state.http),
-    );
-    *state.news.write().await = latest_news;
-    *state.service_status.write().await = latest_status;
-    evaluate_notifications_now(&state).await;
-    run_codex_auto_failover(&state).await;
-    run_auto_start_5h_pass(&state).await;
-    Json(build_dashboard_full(&state, lang).await)
+    let lang = q.lang.as_deref().unwrap_or("en").to_owned();
+    let mode = if matches!(q.soft.as_deref(), Some("1") | Some("true") | Some("yes")) {
+        providers::SyncMode::Auto
+    } else {
+        providers::SyncMode::Manual
+    };
+    let worker = Arc::clone(&state);
+    // Run detached so short client timeouts (e.g. 12s CLI/MCP) never abort failover or 5h auto-start mid-flight.
+    let _ = tokio::spawn(async move {
+        let started = (tokio::time::Instant::now(), Utc::now());
+        refresh_all_accounts_with_mode(&worker, mode).await;
+        *worker.last_full_refresh.lock().await = started;
+        let (latest_news, latest_status) = tokio::join!(
+            news::fetch_news(&worker.http),
+            status::fetch_service_statuses(&worker.http),
+        );
+        *worker.news.write().await = latest_news;
+        *worker.service_status.write().await = latest_status;
+        evaluate_notifications_now(&worker).await;
+        run_codex_auto_failover(&worker).await;
+        run_auto_start_5h_pass(&worker).await;
+    })
+    .await;
+    Json(build_dashboard_full(&state, &lang).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -1173,8 +2616,15 @@ async fn discover_accounts(
         // Check Claude and Antigravity ownership before sync can rotate a shared refresh token.
         let mut found = Vec::new();
         if let Some(mut acc) = providers::codex::discover_local() {
-            providers::sync_account(&state.http, &mut acc).await;
-            found.push(acc);
+            let prev = existing.accounts.iter().find(|a| accounts_match(a, &acc));
+            let skip_candidate_sync = (startup && prev.is_some())
+                || prev.is_some_and(|p| p.id != acc.id && p.source == AccountSource::OAuth);
+            if !skip_candidate_sync {
+                providers::sync_account(&state.http, &mut acc).await;
+            }
+            if !(startup && prev.is_some()) {
+                found.push(acc);
+            }
         }
         if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
             found.push(acc);
@@ -1280,6 +2730,7 @@ async fn discover_accounts(
             acc.id = prev.id.clone();
             acc.billing = prev.billing.clone();
             acc.manual_banked_resets = prev.manual_banked_resets.clone();
+            acc.claimed_perks = prev.claimed_perks.clone();
             acc.enabled = prev.enabled;
             if !prev.task_tags.is_empty() {
                 acc.task_tags = prev.task_tags.clone();
@@ -1332,12 +2783,11 @@ struct CreateManualAccountReq {
     manual_banked_resets: Vec<BankedResetCredit>,
 }
 
-async fn post_manual_account(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<CreateManualAccountReq>,
-) -> impl IntoResponse {
+fn manual_account_windows(req: &CreateManualAccountReq) -> Vec<QuotaWindow> {
     let mut windows = Vec::new();
-    if let Some(rem) = req.session_remaining {
+    let ultra = req.provider == ProviderKind::Claude
+        && claude_plan_is_explicit_ultra(req.plan.as_deref(), req.billing.plan_name.as_deref());
+    if let Some(rem) = req.session_remaining.filter(|_| !ultra) {
         let r = rem.clamp(0.0, 100.0);
         windows.push(QuotaWindow {
             id: "manual-session".into(),
@@ -1361,7 +2811,14 @@ async fn post_manual_account(
             extra_note: None,
         });
     }
+    windows
+}
 
+async fn post_manual_account(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateManualAccountReq>,
+) -> impl IntoResponse {
+    let windows = manual_account_windows(&req);
     let account = AccountRecord {
         id: format!("manual-{}", uuid::Uuid::new_v4()),
         provider: req.provider,
@@ -1386,6 +2843,7 @@ async fn post_manual_account(
         last_error: None,
         enabled: true,
         credentials: None,
+        claimed_perks: vec![],
     };
 
     match state.store.upsert_account(account).await {
@@ -1402,20 +2860,96 @@ struct PatchAccountReq {
     preferred_browser: Option<String>,
     task_tags: Option<Vec<String>>,
     enabled: Option<bool>,
+    /// Quick 1-click toggle for subscription auto-renewal without sending the full billing object
+    auto_renew: Option<bool>,
     billing: Option<BillingInfo>,
     manual_banked_resets: Option<Vec<BankedResetCredit>>,
-    /// Optional quick manual override for session/weekly remaining %
+    #[serde(flatten)]
+    quotas: ManualQuotaOverrides,
+}
+
+#[derive(Deserialize)]
+struct ManualQuotaOverrides {
     session_remaining: Option<f64>,
     session_resets_at: Option<DateTime<Utc>>,
     weekly_remaining: Option<f64>,
     weekly_resets_at: Option<DateTime<Utc>>,
 }
 
+impl ManualQuotaOverrides {
+    fn apply(self, acc: &mut AccountRecord) {
+        if let Some(rem) = self.session_remaining.filter(|_| !acc.is_weekly_only()) {
+            let r = rem.clamp(0.0, 100.0);
+            if let Some(w) = acc.windows.iter_mut().find(|w| is_primary_5h_window(w)) {
+                w.remaining_percent = Some(r);
+                w.used_percent = Some(100.0 - r);
+                if self.session_resets_at.is_some() {
+                    w.resets_at = self.session_resets_at;
+                }
+            } else {
+                acc.windows.push(QuotaWindow {
+                    id: "manual-session".into(),
+                    label: "Session (5h)".into(),
+                    remaining_percent: Some(r),
+                    used_percent: Some(100.0 - r),
+                    window_seconds: Some(18000),
+                    resets_at: self.session_resets_at,
+                    extra_note: None,
+                });
+            }
+            acc.last_synced_at = Some(Utc::now());
+        }
+        if let Some(rem) = self.weekly_remaining {
+            let r = rem.clamp(0.0, 100.0);
+            if let Some(w) = acc
+                .windows
+                .iter_mut()
+                .find(|w| is_aggregate_weekly_window(w))
+            {
+                w.remaining_percent = Some(r);
+                w.used_percent = Some(100.0 - r);
+                if self.weekly_resets_at.is_some() {
+                    w.resets_at = self.weekly_resets_at;
+                }
+            } else {
+                acc.windows.push(QuotaWindow {
+                    id: "manual-weekly".into(),
+                    label: "Weekly (7d)".into(),
+                    remaining_percent: Some(r),
+                    used_percent: Some(100.0 - r),
+                    window_seconds: Some(604800),
+                    resets_at: self.weekly_resets_at,
+                    extra_note: None,
+                });
+            }
+            acc.last_synced_at = Some(Utc::now());
+        }
+        // A newly added aggregate weekly window can also establish weekly-only mode.
+        if acc.is_weekly_only() {
+            acc.windows.retain(|w| w.id != "manual-session");
+        }
+    }
+}
+
 async fn patch_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<PatchAccountReq>,
+    Json(mut req): Json<PatchAccountReq>,
 ) -> impl IntoResponse {
+    if let Some(billing) = req.billing.as_mut() {
+        billing.country = match optional_country(billing.country.as_deref().map(str::trim)) {
+            Ok(country) => country.map(str::to_owned),
+            Err(msg) => return perks_error(StatusCode::BAD_REQUEST, msg),
+        };
+    }
+    if let Some(ref b) = req.preferred_browser {
+        let trimmed = b.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && trimmed != "default" && normalize_browser_id(&trimmed).is_none() {
+            return perks_error(StatusCode::BAD_REQUEST, "지원하지 않는 브라우저입니다.");
+        }
+    }
+    let lock = state.account_locks.lock_for_account(&id).await;
+    let _guard = lock.lock().await;
     let res = state
         .store
         .update_account(&id, |acc| {
@@ -1442,6 +2976,12 @@ async fn patch_account(
             if let Some(e) = req.enabled {
                 acc.enabled = e;
             }
+            if let Some(ar) = req.auto_renew {
+                if ar != acc.billing.auto_renew {
+                    acc.billing.auto_renew = ar;
+                    acc.billing.renewal_source = Some("manual".into());
+                }
+            }
             if let Some(mut b) = req.billing {
                 let renewal_changed = b.renewal_day != acc.billing.renewal_day
                     || b.next_renewal_date != acc.billing.next_renewal_date
@@ -1460,56 +3000,7 @@ async fn patch_account(
             if let Some(br) = req.manual_banked_resets {
                 acc.manual_banked_resets = br;
             }
-            if let Some(rem) = req.session_remaining {
-                let r = rem.clamp(0.0, 100.0);
-                if let Some(w) = acc
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.label.to_lowercase().contains("session") || w.window_seconds == Some(18000))
-                {
-                    w.remaining_percent = Some(r);
-                    w.used_percent = Some(100.0 - r);
-                    if req.session_resets_at.is_some() {
-                        w.resets_at = req.session_resets_at;
-                    }
-                } else {
-                    acc.windows.push(QuotaWindow {
-                        id: "manual-session".into(),
-                        label: "Session (5h)".into(),
-                        remaining_percent: Some(r),
-                        used_percent: Some(100.0 - r),
-                        window_seconds: Some(18000),
-                        resets_at: req.session_resets_at,
-                        extra_note: None,
-                    });
-                }
-                acc.last_synced_at = Some(Utc::now());
-            }
-            if let Some(rem) = req.weekly_remaining {
-                let r = rem.clamp(0.0, 100.0);
-                if let Some(w) = acc
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.label.to_lowercase().contains("weekly") || w.window_seconds == Some(604800))
-                {
-                    w.remaining_percent = Some(r);
-                    w.used_percent = Some(100.0 - r);
-                    if req.weekly_resets_at.is_some() {
-                        w.resets_at = req.weekly_resets_at;
-                    }
-                } else {
-                    acc.windows.push(QuotaWindow {
-                        id: "manual-weekly".into(),
-                        label: "Weekly (7d)".into(),
-                        remaining_percent: Some(r),
-                        used_percent: Some(100.0 - r),
-                        window_seconds: Some(604800),
-                        resets_at: req.weekly_resets_at,
-                        extra_note: None,
-                    });
-                }
-                acc.last_synced_at = Some(Utc::now());
-            }
+            req.quotas.apply(acc);
         })
         .await;
 
@@ -1539,6 +3030,9 @@ async fn post_google_billing_parse(
     let Some(existing) = snapshot.accounts.iter().find(|a| a.id == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if existing.provider != ProviderKind::Antigravity {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
 
     let outcome = providers::antigravity::parse_google_play_billing(
         existing.email.as_deref(),
@@ -1556,6 +3050,11 @@ async fn post_google_billing_parse(
                         && acc.billing.renewal_source.as_deref() == Some("manual")
                     {
                         return;
+                    }
+                    if acc.billing.plan_name.is_none()
+                        && let Some(title) = matched.plan_title.as_ref().filter(|t| !t.trim().is_empty())
+                    {
+                        acc.plan = Some(title.clone());
                     }
                     acc.billing.renewal_day = Some(matched.renewal_day);
                     acc.billing.next_renewal_date = Some(matched.next_renewal_date.clone());
@@ -1585,12 +3084,92 @@ async fn post_google_billing_parse(
     }
 }
 
+#[derive(Deserialize)]
+struct ClaudeBillingParseReq {
+    #[serde(default)]
+    detected_email: Option<String>,
+    #[serde(default)]
+    detected_org_uuid: Option<String>,
+    #[serde(default)]
+    subscription_json: Option<serde_json::Value>,
+    #[serde(default)]
+    body_text: Option<String>,
+    #[serde(default)]
+    force_override_manual: bool,
+}
+
+impl ClaudeBillingParseReq {
+    fn apply(self, existing: &mut AccountRecord) -> (axum::response::Response, bool) {
+        if existing.provider != ProviderKind::Claude {
+            return (StatusCode::BAD_REQUEST.into_response(), false);
+        }
+        let outcome = providers::claude::parse_claude_web_billing(
+            existing.email.as_deref(),
+            existing
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.as_deref()),
+            self.detected_email.as_deref(),
+            self.detected_org_uuid.as_deref(),
+            self.subscription_json.as_ref(),
+            self.body_text.as_deref(),
+        );
+        let providers::claude::ClaudeWebBillingParseOutcome::Matched(matched) = outcome else {
+            return (Json(outcome).into_response(), false);
+        };
+        let apply = self.force_override_manual
+            || existing.billing.renewal_source.as_deref() != Some("manual");
+        if apply {
+            existing.billing.renewal_day = Some(matched.renewal_day);
+            existing.billing.next_renewal_date = Some(matched.next_renewal_date.clone());
+            existing.billing.auto_renew = matched.auto_renew;
+            existing.billing.renewal_source = Some("claude_web".into());
+        }
+        let response = Json(serde_json::json!({
+            "status": "matched",
+            "account_id": existing.id,
+            "next_renewal_date": matched.next_renewal_date,
+            "renewal_day": matched.renewal_day,
+            "auto_renew": matched.auto_renew,
+            "plan_title": matched.plan_title,
+            "renewal_source": "claude_web",
+        }));
+        (response.into_response(), apply)
+    }
+}
+
+async fn post_claude_billing_parse(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ClaudeBillingParseReq>,
+) -> impl IntoResponse {
+    match state
+        .store
+        .update_account_if_changed(&id, |account| req.apply(account))
+        .await
+    {
+        Ok(Some(response)) => response,
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.store.delete_account(&id).await {
-        Ok(true) => StatusCode::OK.into_response(),
+        Ok(true) => {
+            providers::claude::forget_account_state(&id);
+            if let Err(err) = state.api_credits.delete_key(&id).await {
+                tracing::warn!("Failed to clean up Keychain API key for deleted account: {err}");
+            }
+            StatusCode::OK.into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
@@ -1601,12 +3180,22 @@ async fn post_refresh_one(
     Path(id): Path<String>,
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
-    let lang = q.lang.as_deref().unwrap_or("en");
-    if sync_account_serialized(&state, &id).await.is_none() {
+    let lang = q.lang.as_deref().unwrap_or("en").to_owned();
+    let worker = Arc::clone(&state);
+    let target_id = id.clone();
+    let found = tokio::spawn(async move {
+        if sync_account_serialized(&worker, &target_id).await.is_none() {
+            return false;
+        }
+        run_auto_start_5h_pass(&worker).await;
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if !found {
         return StatusCode::NOT_FOUND.into_response();
     }
-    run_auto_start_5h_pass(&state).await;
-    Json(build_dashboard_full(&state, lang).await).into_response()
+    Json(build_dashboard_full(&state, &lang).await).into_response()
 }
 
 async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1662,6 +3251,7 @@ async fn patch_notifications(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NotificationSettings>,
 ) -> impl IntoResponse {
+    let _guard = state.notification_settings_lock.lock().await;
     match state.store.update_notifications(req).await {
         Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
@@ -1741,26 +3331,23 @@ const KNOWN_BROWSERS: &[(&str, &str, &str)] = &[
     ("chrome", "Google Chrome", "/Applications/Google Chrome.app"),
     ("brave", "Brave Browser", "/Applications/Brave Browser.app"),
     ("safari", "Safari", "/Applications/Safari.app"),
+    ("ego_lite", "ego lite", "/Applications/ego lite.app"),
     ("arc", "Arc", "/Applications/Arc.app"),
     ("dia", "Dia", "/Applications/Dia.app"),
     ("edge", "Microsoft Edge", "/Applications/Microsoft Edge.app"),
     ("zen", "Zen", "/Applications/Zen.app"),
 ];
 
-fn normalize_browser_id(raw: &str) -> Option<&'static str> {
-    let key = raw.trim().to_ascii_lowercase();
+fn known_browser(raw: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let key = raw.trim();
     KNOWN_BROWSERS
         .iter()
-        .find(|(id, _, _)| *id == key)
-        .map(|(id, _, _)| *id)
+        .find(|(id, _, _)| id.eq_ignore_ascii_case(key))
+        .copied()
 }
 
-fn browser_app_name(id: &str) -> Option<&'static str> {
-    let key = id.trim().to_ascii_lowercase();
-    KNOWN_BROWSERS
-        .iter()
-        .find(|(bid, _, _)| *bid == key)
-        .map(|(_, app_name, _)| *app_name)
+fn normalize_browser_id(raw: &str) -> Option<&'static str> {
+    known_browser(raw).map(|(id, _, _)| id)
 }
 
 fn list_installed_browsers() -> Vec<InstalledBrowser> {
@@ -1792,9 +3379,12 @@ async fn open_url_in_browser(url: &str, browser_id: Option<&str>) -> Result<Stri
             Some(t)
         }
     }) {
-        let app_name = browser_app_name(bid)
-            .ok_or_else(|| format!("지원하지 않는 브라우저입니다: {bid}"))?;
-        cmd.args(["-a", app_name, url]);
+        let (_, app_name, app_path) =
+            known_browser(bid).ok_or_else(|| "지원하지 않는 브라우저입니다.".to_owned())?;
+        if !std::path::Path::new(app_path).exists() {
+            return Err(format!("브라우저가 설치되어 있지 않습니다 ({app_name})"));
+        }
+        cmd.args(["-a", app_path, url]);
         app_name.to_owned()
     } else {
         cmd.arg(url);
@@ -1926,11 +3516,26 @@ fn primary_weekly_remaining(acc: &AccountRecord) -> Option<f64> {
         .and_then(|w| w.remaining_percent)
 }
 
+fn account_worker_error(error: tokio::task::JoinError) -> axum::response::Response {
+    tracing::error!("Account operation failed to complete: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "Account operation was interrupted." })),
+    )
+        .into_response()
+}
+
 async fn post_probe_account_reset(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
+    tokio::spawn(async move { probe_account_reset(state, id, q).await })
+        .await
+        .unwrap_or_else(account_worker_error)
+}
+
+async fn probe_account_reset(state: Arc<AppState>, id: String, q: LangQuery) -> axum::response::Response {
     let lang = q.lang.as_deref().unwrap_or("en");
     let ko = lang == "ko";
 
@@ -2376,41 +3981,8 @@ async fn compute_analytics_for_state(
     let news_snap = state.news.read().await.clone();
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
     let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
-    let mut provider_subs: HashMap<ProviderKind, f64> = HashMap::new();
-    let mut account_inputs: Vec<analytics::AccountAnalyticsInput> = Vec::new();
-    for acc in &dash.accounts {
-        if !acc.enabled {
-            continue;
-        }
-        let acc_usd = if let Some(cost) = acc.billing.monthly_cost {
-            match acc.billing.currency.as_deref().unwrap_or("USD") {
-                "KRW" | "₩" => cost / 1400.0,
-                _ => cost,
-            }
-        } else {
-            acc.token_estimate.effective_monthly_usd
-        };
-        if acc_usd > 0.0 {
-            *provider_subs.entry(acc.provider).or_insert(0.0) += acc_usd;
-        }
-        account_inputs.push(analytics::AccountAnalyticsInput {
-            account_id: acc.id.clone(),
-            label: acc.label.clone(),
-            email: acc.email.clone(),
-            provider: acc.provider,
-            tier_label: acc.token_estimate.tier_label.clone(),
-            monthly_subscription_usd: acc_usd,
-            weekly_capacity_tokens: acc.token_estimate.weekly_capacity_tokens,
-        });
-    }
     tokio::task::spawn_blocking(move || {
-        analytics::compute_usage_analytics_with_accounts(
-            &persisted,
-            range,
-            monthly_usd,
-            &provider_subs,
-            &account_inputs,
-        )
+        analytics_for_dashboard(&persisted, &dash, range)
     })
     .await
     .unwrap_or_else(|_| analytics::UsageAnalytics {
@@ -2441,6 +4013,48 @@ async fn compute_analytics_for_state(
         daily_14d: vec![],
         chart_buckets: vec![],
     })
+}
+
+fn analytics_for_dashboard(
+    persisted: &PersistedStore,
+    dash: &DashboardResponse,
+    range: analytics::AnalyticsRange,
+) -> analytics::UsageAnalytics {
+    let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
+    let mut provider_subs: HashMap<ProviderKind, f64> = HashMap::new();
+    let mut account_inputs: Vec<analytics::AccountAnalyticsInput> = Vec::new();
+    for acc in &dash.accounts {
+        if !acc.enabled {
+            continue;
+        }
+        let acc_usd = if let Some(cost) = acc.billing.monthly_cost {
+            match acc.billing.currency.as_deref().unwrap_or("USD") {
+                "KRW" | "₩" => cost / 1400.0,
+                _ => cost,
+            }
+        } else {
+            acc.token_estimate.effective_monthly_usd
+        };
+        if acc_usd > 0.0 {
+            *provider_subs.entry(acc.provider).or_insert(0.0) += acc_usd;
+        }
+        account_inputs.push(analytics::AccountAnalyticsInput {
+            account_id: acc.id.clone(),
+            label: acc.label.clone(),
+            email: acc.email.clone(),
+            provider: acc.provider,
+            tier_label: acc.token_estimate.tier_label.clone(),
+            monthly_subscription_usd: acc_usd,
+            weekly_capacity_tokens: acc.token_estimate.weekly_capacity_tokens,
+        });
+    }
+    analytics::compute_usage_analytics_with_accounts(
+        persisted,
+        range,
+        monthly_usd,
+        &provider_subs,
+        &account_inputs,
+    )
 }
 
 async fn get_analytics(
@@ -2539,13 +4153,87 @@ async fn post_analytics_export_file(
     .into_response()
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ActivateApiCreditsReq {}
+
+async fn post_activate_api_credits(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+    Json(_req): Json<ActivateApiCreditsReq>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    match state
+        .store
+        .activate_api_credit_account(&id, Utc::now())
+        .await
+    {
+        Ok(provider) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "provider": provider,
+                "account_id": id,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(error) => api_credit_pin_error(error, lang),
+    }
+}
+
+async fn delete_activate_api_credits(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    match state.store.clear_api_credit_pin(&id).await {
+        Ok(unpinned) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "unpinned": unpinned,
+                "account_id": id,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(error) => api_credit_pin_error(error, lang),
+    }
+}
+
+fn api_credit_pin_error(
+    error: store::ActivateApiCreditError,
+    lang: &str,
+) -> axum::response::Response {
+    use store::ActivateApiCreditError::*;
+    let status = match error {
+        NotFound => StatusCode::NOT_FOUND,
+        Ineligible(_) => StatusCode::CONFLICT,
+        Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": error.message(lang) })),
+    )
+        .into_response()
+}
+
 async fn post_activate_codex(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
-    match activate_codex_internal(&state, &id).await {
+    let worker = Arc::clone(&state);
+    let result = tokio::spawn(async move { activate_codex_internal(&worker, &id).await }).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return account_worker_error(error),
+    };
+    match result {
         Ok((activated_label, daemon_restarted, daemon_note)) => {
             let dash = build_dashboard_full(&state, lang).await;
             Json(serde_json::json!({
@@ -2625,6 +4313,12 @@ async fn post_use_banked_reset(
     Path((id, credit_id)): Path<(String, String)>,
     Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
+    tokio::spawn(async move { use_banked_reset(state, id, credit_id, q).await })
+        .await
+        .unwrap_or_else(account_worker_error)
+}
+
+async fn use_banked_reset(state: Arc<AppState>, id: String, credit_id: String, q: LangQuery) -> axum::response::Response {
     let lang = q.lang.as_deref().unwrap_or("en");
     let redeem_res = {
         let acc_lock = state.account_locks.lock_for_account(&id).await;
@@ -2707,27 +4401,210 @@ fn accounts_match(existing: &AccountRecord, candidate: &AccountRecord) -> bool {
     false
 }
 
-async fn start_idle_window(
-    state: &AppState,
-    account_id: &str,
-    window_id: &str,
-) -> Option<Result<(String, AccountRecord), String>> {
-    let lock = state.account_locks.lock_for_account(account_id).await;
-    let _guard = lock.lock().await;
-    let mut acc = state.store.account_by_id(account_id).await?;
-    if !providers::find_idle_5h_windows(&acc, Utc::now())
-        .iter()
-        .any(|(id, _)| id == window_id)
-    {
-        return None;
+fn startable_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<(String, String)> {
+    if account.is_weekly_only() {
+        return Vec::new();
     }
-    let previous = acc.credentials.clone();
-    let result = providers::start_5h_window(&state.http, &mut acc, Some(window_id)).await;
+    // Antigravity pairs each 5h window with its own weekly model-family bucket.
+    if account.provider != ProviderKind::Antigravity
+        && account
+            .windows
+            .iter()
+            .any(|w| is_aggregate_weekly_window(w) && w.remaining_percent.is_some_and(|r| r <= 1.0))
+    {
+        return Vec::new();
+    }
+    providers::find_idle_5h_windows(account, now)
+        .into_iter()
+        .filter(|(id, _)| {
+            account
+                .windows
+                .iter()
+                .any(|w| w.id == *id && is_primary_5h_window(w))
+        })
+        .collect()
+}
+
+fn validate_manual_start_5h_target(
+    account: &AccountRecord,
+    req_window_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(String, String), &'static str> {
+    if !account.enabled {
+        return Err("비활성화된 계정의 5h 타이머는 시동할 수 없습니다.");
+    }
+    if account.is_weekly_only() {
+        return Err(
+            "이 계정은 5시간 세션 한도가 없는 주간 전용 플랜이라 5h 타이머를 시동할 수 없습니다.",
+        );
+    }
+    let mut idle = startable_5h_windows(account, now).into_iter();
+    let Some(id) = req_window_id else {
+        return idle.next().ok_or("현재 시동 가능한 유휴 5h 창이 없습니다 (이미 실행 중이거나 주간 전용/주간 한도 소진 계정입니다).");
+    };
+    if let Some(window) = idle.find(|(wid, _)| wid == id) {
+        return Ok(window);
+    }
+    let window = account
+        .windows
+        .iter()
+        .find(|w| w.id == id)
+        .ok_or("요청한 창이 존재하지 않습니다.")?;
+    if !is_primary_5h_window(window) {
+        return Err("요청한 창은 시동 가능한 5시간 세션 창이 아닙니다.");
+    }
+    if window.resets_at.is_some_and(|reset| reset > now) {
+        return Err("요청한 5h 타이머가 이미 실행 중입니다.");
+    }
+    if providers::is_5h_window_idle(window, now) {
+        return Err("해당 5h 창에 대응하는 주간 한도가 소진되었습니다.");
+    }
+    Err("요청한 5h 창은 현재 유휴 상태가 아닙니다.")
+}
+
+fn running_5h_reset(
+    account: &AccountRecord,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    account
+        .windows
+        .iter()
+        .find(|w| w.id == id && is_primary_5h_window(w))
+        .and_then(|w| w.resets_at)
+        .filter(|reset| *reset > now)
+}
+
+enum Start5hError {
+    AccountNotFound,
+    Rejected(&'static str),
+    Provider(String),
+    Unconfirmed,
+}
+
+impl Start5hError {
+    fn message(&self) -> &str {
+        match self {
+            Self::AccountNotFound => "계정을 찾을 수 없습니다",
+            Self::Rejected(message) => message,
+            Self::Provider(message) => message,
+            Self::Unconfirmed => {
+                "시동 요청을 보냈지만 5h 창의 다음 리셋 시각을 확인하지 못했습니다. 자동 시동은 60분 후 다시 시도합니다."
+            }
+        }
+    }
+}
+
+enum Start5hTrigger {
+    Manual,
+    Automatic,
+}
+
+struct Started5hWindow {
+    account: AccountRecord,
+    via: String,
+    label: String,
+    resets_at: DateTime<Utc>,
+}
+
+async fn start_verified_5h_window(
+    state: &AppState,
+    id: &str,
+    req_window_id: Option<&str>,
+    trigger: Start5hTrigger,
+) -> Result<Started5hWindow, Start5hError> {
+    let lock = state.account_locks.lock_for_account(id).await;
+    let _guard = lock.lock().await;
+    let mut target = state
+        .store
+        .account_by_id(id)
+        .await
+        .ok_or(Start5hError::AccountNotFound)?;
+    let now = Utc::now();
+    let (window_id, label) = validate_manual_start_5h_target(&target, req_window_id, now)
+        .map_err(Start5hError::Rejected)?;
+    let key = format!("{id}:{window_id}");
+    if matches!(trigger, Start5hTrigger::Automatic) {
+        if is_auto_start_blocked_by_error(target.last_error.as_deref()) {
+            return Err(Start5hError::Rejected(
+                "인증 또는 요청 한도 오류로 인해 자동 시동을 일시 보류 중입니다.",
+            ));
+        }
+        if state
+            .auto_start_last
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|&(until, _)| until > now)
+        {
+            return Err(Start5hError::Rejected("자동 시동 재시도 대기 중입니다."));
+        }
+    }
+
+    let previous = target.credentials.clone();
+    let ping = providers::start_5h_window(&state.http, &mut target, Some(&window_id)).await;
     state
         .store
-        .persist_rotated_credentials(account_id, previous.as_ref(), acc.credentials.as_ref())
+        .persist_rotated_credentials(id, previous.as_ref(), target.credentials.as_ref())
         .await;
-    Some(result.map(|via| (via, acc)))
+    let via = match ping {
+        Ok(via) => via,
+        Err(error) => {
+            if matches!(trigger, Start5hTrigger::Automatic) {
+                let mut cooldowns = state.auto_start_last.lock().await;
+                let prev_failures = cooldowns.get(&key).map(|&(_, f)| f).unwrap_or(0);
+                let (mins, failures) = auto_start_error_backoff_mins(prev_failures, &error);
+                cooldowns.insert(key, (Utc::now() + chrono::Duration::minutes(mins), failures));
+            }
+            return Err(Start5hError::Provider(error));
+        }
+    };
+
+    // Record a provisional cooldown immediately after the ping succeeds so even a client
+    // disconnect or panic during the confirmation sleep can never send a duplicate ping.
+    state
+        .auto_start_last
+        .lock()
+        .await
+        .insert(key.clone(), (Utc::now() + chrono::Duration::minutes(5), 0));
+
+    // Give the provider a confirmation poll to publish the new reset time without sending another ping.
+    // Claude gets a single 5s confirmation poll to avoid firing 3 usage calls within 10s at every 5h reset.
+    let pre_sync_creds = target.credentials.clone();
+    let mut resets_at = None;
+    let poll_delays: &[u64] = if target.provider == ProviderKind::Claude {
+        &[5000]
+    } else {
+        &[1500, 2500]
+    };
+    for &delay_ms in poll_delays {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let _ = providers::sync_account_with_mode(&state.http, &mut target, providers::SyncMode::Reset).await;
+        if target.last_error.is_none() {
+            resets_at = running_5h_reset(&target, &window_id, Utc::now());
+            if resets_at.is_some() {
+                break;
+            }
+        } else if target.last_error.as_deref().is_some_and(is_rate_limit_error) {
+            break;
+        }
+    }
+    let _ = state
+        .store
+        .merge_sync_result_guarded(&target, pre_sync_creds.as_ref(), true)
+        .await;
+    let cooldown = if resets_at.is_some() { 1 } else { 60 };
+    state
+        .auto_start_last
+        .lock()
+        .await
+        .insert(key, (Utc::now() + chrono::Duration::minutes(cooldown), 0));
+    Ok(Started5hWindow {
+        account: target,
+        via,
+        label,
+        resets_at: resets_at.ok_or(Start5hError::Unconfirmed)?,
+    })
 }
 
 async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
@@ -2740,7 +4617,7 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
 
     let now = Utc::now();
     for snapshot_acc in persisted.accounts {
-        if !snapshot_acc.enabled {
+        if !snapshot_acc.enabled || is_auto_start_blocked_by_error(snapshot_acc.last_error.as_deref()) {
             continue;
         }
         let provider_on = match snapshot_acc.provider {
@@ -2752,93 +4629,43 @@ async fn run_auto_start_5h_pass(state: &Arc<AppState>) {
             continue;
         }
 
-        let candidate_windows = providers::find_idle_5h_windows(&snapshot_acc, now);
-        if candidate_windows.is_empty() {
-            continue;
-        }
-
-        for (win_id, win_label) in candidate_windows {
-            let cooldown_key = format!("{}:{}", snapshot_acc.id, win_id);
-            {
-                let mut guard = state.auto_start_last.lock().await;
-                if let Some(&not_before) = guard.get(&cooldown_key) {
-                    if Utc::now() < not_before {
-                        continue;
-                    }
+        for (win_id, win_label) in startable_5h_windows(&snapshot_acc, now) {
+            let result = start_verified_5h_window(
+                state,
+                &snapshot_acc.id,
+                Some(&win_id),
+                Start5hTrigger::Automatic,
+            )
+            .await;
+            match result {
+                Ok(started) if persisted.notifications.enabled => {
+                    state
+                        .notifier
+                        .timer_started(&started.account, &started.label);
+                    notifier::enqueue_notification(
+                        &format!(
+                            "⏱️ 5h 타이머 자동 시동 · {}",
+                            started.account.provider.display_name()
+                        ),
+                        &format!(
+                            "{} ({}) — {}으로 5시간 시계를 미리 시작했습니다 · {} 리셋 예정",
+                            started.account.label,
+                            started.label,
+                            started.via,
+                            advisor::format_local_reset_ko_en(started.resets_at, true),
+                        ),
+                        "open_dashboard",
+                    );
                 }
-                guard.insert(cooldown_key.clone(), Utc::now() + chrono::Duration::seconds(180));
-            }
-
-            let Some(start_res) = start_idle_window(state, &snapshot_acc.id, &win_id).await else {
-                continue;
-            };
-            match start_res {
-                Ok((via, mut acc)) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    if let Some(synced) = sync_account_serialized(state, &acc.id).await {
-                        acc = synced;
-                    }
-                    // Absorb 2-3s upstream eventual-consistency lag if resets_at hasn't populated on first poll
-                    let clock_started = acc
-                        .windows
-                        .iter()
-                        .find(|w| w.id == win_id)
-                        .and_then(|w| w.resets_at)
-                        .is_some_and(|r| r > Utc::now());
-                    if !clock_started {
-                        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                        if let Some(synced) = sync_account_serialized(state, &acc.id).await {
-                            acc = synced;
-                        }
-                    }
-
-                    let final_started = acc
-                        .windows
-                        .iter()
-                        .find(|w| w.id == win_id)
-                        .and_then(|w| w.resets_at)
-                        .is_some_and(|r| r > Utc::now());
-                    {
-                        let mut guard = state.auto_start_last.lock().await;
-                        let backoff = if final_started {
-                            // `w.resets_at > now` already marks the window non-idle until exact expiry;
-                            // keep only a 60s guard so early Banked/Global resets can immediately re-arm!
-                            chrono::Duration::seconds(60)
-                        } else {
-                            // Upstream accepted ping without exposing a 5h resets_at timestamp -> back off 60m
-                            chrono::Duration::minutes(60)
-                        };
-                        guard.insert(cooldown_key.clone(), Utc::now() + backoff);
-                    }
-
-                    if final_started && persisted.notifications.enabled {
-                        let reset_str = acc
-                            .windows
-                            .iter()
-                            .find(|w| w.id == win_id)
-                            .and_then(|w| w.resets_at)
-                            .map(|t| format!(" · {} 리셋 예정", advisor::format_local_reset_ko_en(t, true)))
-                            .unwrap_or_default();
-                        notifier::enqueue_notification(
-                            &format!("⏱️ 5h 타이머 자동 시동 · {}", acc.provider.display_name()),
-                            &format!(
-                                "{} ({}) — {}으로 5시간 시계를 미리 시작했습니다{}",
-                                acc.label, win_label, via, reset_str
-                            ),
-                            "open_dashboard",
-                        );
-                    }
-                }
-                Err(err) => {
+                Err(Start5hError::Provider(err)) => {
                     tracing::warn!(
                         "5h auto-start failed for {} ({}): {}",
                         snapshot_acc.label,
                         win_label,
                         err
                     );
-                    let mut guard = state.auto_start_last.lock().await;
-                    guard.insert(cooldown_key, Utc::now() + chrono::Duration::seconds(120));
                 }
+                _ => {}
             }
         }
     }
@@ -2858,69 +4685,42 @@ async fn post_start_5h_window(
 ) -> impl IntoResponse {
     let lang = q.lang.as_deref().unwrap_or("en");
     let req_window_id = body.and_then(|Json(b)| b.window_id);
-    let acc_lock = state.account_locks.lock_for_account(&id).await;
-    let _guard = acc_lock.lock().await;
-    let Some(mut target) = state.store.account_by_id(&id).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "계정을 찾을 수 없습니다" })),
-        )
-            .into_response();
+    let worker = Arc::clone(&state);
+    let result = tokio::spawn(async move {
+        start_manual_window(&worker, &id, req_window_id.as_deref()).await
+    })
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return account_worker_error(error),
     };
-
-    let pre_creds = target.credentials.clone();
-    let target_win_id = req_window_id.or_else(|| {
-        providers::find_idle_5h_windows(&target, Utc::now())
-            .into_iter()
-            .next()
-            .map(|(wid, _)| wid)
-    });
-    let target_win_label = target_win_id
-        .as_deref()
-        .and_then(|wid| target.windows.iter().find(|w| w.id == wid))
-        .map(|w| w.label.clone())
-        .unwrap_or_else(|| "Session (5h)".into());
-
-    match providers::start_5h_window(&state.http, &mut target, target_win_id.as_deref()).await {
-        Ok(via) => {
-            if let Some(ref wid) = target_win_id {
-                state
-                    .auto_start_last
-                    .lock()
-                    .await
-                    .insert(
-                        format!("{}:{}", target.id, wid),
-                        Utc::now() + chrono::Duration::seconds(60),
-                    );
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            providers::sync_account(&state.http, &mut target).await;
-            let _ = state
-                .store
-                .merge_sync_result_guarded(&target, pre_creds.as_ref(), true)
-                .await;
-            drop(_guard);
-            let dash = build_dashboard_full(&state, lang).await;
-            Json(serde_json::json!({
-                "ok": true,
-                "via": via,
-                "window_label": target_win_label,
-                "dashboard": dash,
-            }))
-            .into_response()
+    match result {
+        Ok((via, window_label)) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            Json(serde_json::json!({"ok": true, "via": via, "window_label": window_label, "dashboard": dashboard})).into_response()
         }
-        Err(e) => {
-            state
-                .store
-                .persist_rotated_credentials(&id, pre_creds.as_ref(), target.credentials.as_ref())
-                .await;
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
+        Err(error) => {
+            let status = match error {
+                Start5hError::AccountNotFound => StatusCode::NOT_FOUND,
+                Start5hError::Unconfirmed => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(serde_json::json!({"error": error.message()}))).into_response()
         }
     }
+}
+
+async fn start_manual_window(
+    state: &AppState,
+    id: &str,
+    req_window_id: Option<&str>,
+) -> Result<(String, String), Start5hError> {
+    let started =
+        start_verified_5h_window(state, id, req_window_id, Start5hTrigger::Manual).await?;
+    state
+        .notifier
+        .timer_started(&started.account, &started.label);
+    Ok((started.via, started.label))
 }
 
 async fn patch_auto_start_5h(
@@ -2983,7 +4783,23 @@ fn merge_live_credentials(account: &mut AccountRecord, live: AccountCredentials)
 }
 
 fn is_auth_error(error: &str) -> bool {
+    if is_rate_limit_error(error) {
+        return false;
+    }
     let lower = error.to_ascii_lowercase();
+    if [
+        "시간이 초과",
+        "연결할 수 없습니다",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "dns error",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return false;
+    }
     ["401", "403", "토큰", "refresh", "unauthorized"]
         .iter()
         .any(|s| lower.contains(s))
@@ -3039,6 +4855,7 @@ fn outgoing_local_account(
         last_error: None,
         enabled: true,
         credentials: Some(live),
+        claimed_perks: vec![],
     }
 }
 
@@ -3115,7 +4932,11 @@ async fn switch_claude_account(
         store, http, target_id, ProviderKind::Claude, CLAUDE_ACCOUNT_NOT_FOUND,
     )
     .await?;
-    let profile = providers::claude::fetch_profile_for_account(http, &merged).await;
+    let profile = if merged.last_error.as_deref().is_some_and(is_rate_limit_error) {
+        None
+    } else {
+        providers::claude::fetch_profile_for_account(http, &merged).await
+    };
     if active != providers::claude::read_active_local_full_identity() {
         return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
     }
@@ -3525,6 +5346,20 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                         });
                         let already_queued = pending_batch.iter().any(|(pk, _)| pk == k);
                         if *active_ticks >= 4 && !same_turn_already_sent && !already_queued {
+                            let provider = chat_api::map_provider(summary.provider);
+                            if !state.harness.has_native_session(
+                                provider,
+                                &summary.id,
+                                summary.resume_id.as_deref(),
+                            ) {
+                                state.harness.mobile_alerts().publish(
+                                    chat_protocol::MobileAlertCategory::SessionDone,
+                                    Some(provider),
+                                    "작업 완료",
+                                    "데스크톱 세션의 응답이 완료되었습니다.",
+                                    chat_protocol::MobileAlertTarget::Inbox,
+                                );
+                            }
                             if pending_batch.is_empty() {
                                 pending_deadline = Some(
                                     std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -3863,7 +5698,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         let summary = mcp::format_cook_order_text(&dash, None, "ko");
         let tz = advisor::local_tz_short();
         let welcome = format!(
-            "🎉 <b>nocap 텔레그램 연결 완료!</b>\n이제 글로벌 리셋 예고({tz}), 소진 1순위 변경, 5h 타이머, 에이전트 작업 완료 알림을 바로 받아보실 수 있습니다.\n\n{}",
+            "🎉 <b>nocap 텔레그램 연결 완료!</b>\n이제 글로벌 리셋 예고({tz}), 소진 1순위 변경, 5h 타이머 (5h 한도 계정), 에이전트 작업 완료 알림을 바로 받아보실 수 있습니다.\n\n{}",
             telegram::format_pre_block_safe(&summary, 3500)
         );
         if let Err(e) = telegram::send_message(
@@ -3885,18 +5720,36 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         return;
     }
 
-    let cmd = text.split_whitespace().next().unwrap_or("");
-    let cmd_base = cmd.split('@').next().unwrap_or(cmd);
-    handle_telegram_command(state, token, chat_id, cmd_base).await;
+    handle_telegram_command(state, token, chat_id, text).await;
 }
 
 async fn handle_telegram_command(
     state: &Arc<AppState>,
     token: &str,
     chat_id: i64,
-    cmd: &str,
+    text: &str,
 ) {
+    let mut words = text.split_whitespace();
+    let cmd = words.next().unwrap_or("").split('@').next().unwrap_or("");
     match cmd {
+        "/perks" => {
+            let report = match optional_country(words.next()) {
+                Ok(country) => {
+                    let dash = build_dashboard_full(state, "ko").await;
+                    perks::format_perks_text(&dash.accounts, &dash.resolved_default_country, country, true)
+                }
+                Err(_) => format!(
+                    "지원하지 않는 국가 코드입니다. 예: /perks KR\n지원 코드: {}",
+                    perks::SUPPORTED_COUNTRIES.join(", ")
+                ),
+            };
+            for block in telegram::perks_message_blocks(&report) {
+                if let Err(error) = telegram::send_message(&state.http, token, chat_id, &block, None).await {
+                    *state.telegram_last_error.write().await = Some(error);
+                    break;
+                }
+            }
+        }
         "/start" | "/cook" | "/status" => {
             let dash = build_dashboard_full(state, "ko").await;
             let text = if cmd == "/status" {
@@ -3951,26 +5804,16 @@ async fn handle_telegram_command(
             let mut started: Vec<String> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for acc in persisted.accounts {
-                if !acc.enabled {
+                if !acc.enabled || acc.is_weekly_only() {
                     continue;
                 }
-                for (wid, wlabel) in providers::find_idle_5h_windows(&acc, now) {
-                    let Some(result) = start_idle_window(state, &acc.id, &wid).await else {
-                        continue;
-                    };
-                    match result {
-                        Ok((via, _)) => {
-                            state
-                                .auto_start_last
-                                .lock()
-                                .await
-                                .insert(format!("{}:{}", acc.id, wid), now);
-                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                            let _ = sync_account_serialized(state, &acc.id).await;
-                            started.push(format!("• {} ({}) — {}", acc.label, wlabel, via));
+                for (wid, wlabel) in startable_5h_windows(&acc, now) {
+                    match start_manual_window(state, &acc.id, Some(&wid)).await {
+                        Ok((via, label)) => {
+                            started.push(format!("• {} ({}) — {}", acc.label, label, via));
                         }
-                        Err(e) => {
-                            errors.push(format!("• {} ({}): {}", acc.label, wlabel, e));
+                        Err(error) => {
+                            errors.push(format!("• {} ({}): {}", acc.label, wlabel, error.message()));
                         }
                     }
                 }
@@ -4100,7 +5943,8 @@ async fn handle_telegram_command(
             let help = "📖 <b>nocap 텔레그램 원격 명령어</b>\n\
 /cook — 🔥 지금 먼저 태울 1순위 & 잔여량\n\
 /status — 📊 전체 계정 상세 현황\n\
-/start5h — ⏱️ 유휴 5시간 타이머 즉시 시동\n\
+/perks [CODE] — 구독별 Usage 외 혜택 및 국가별 지원 조회\n\
+/start5h — ⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)\n\
 /switch — ⚡ Codex · Claude · Antigravity 계정 원격 전환\n\
 /sessions — 💻 실행 중/최근 코딩 세션\n\
 /refresh — 🔄 전체 쿼터·리셋 뉴스 강제 새로고침";
@@ -4306,9 +6150,346 @@ async fn delete_telegram(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 #[cfg(test)]
+mod manual_start_5h_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn account(provider: ProviderKind, plan: &str, windows: Vec<QuotaWindow>) -> AccountRecord {
+        serde_json::from_value(json!({
+            "id": "fixture", "label": "Fixture", "provider": provider, "source": AccountSource::OAuth,
+            "enabled": true, "plan": plan, "windows": windows
+        })).unwrap()
+    }
+
+    fn window(id: &str, label: &str, seconds: u64, remaining: f64) -> QuotaWindow {
+        QuotaWindow {
+            id: id.into(),
+            label: label.into(),
+            window_seconds: Some(seconds),
+            used_percent: Some(100.0 - remaining),
+            remaining_percent: Some(remaining),
+            resets_at: None,
+            extra_note: None,
+        }
+    }
+
+    fn session() -> QuotaWindow {
+        window("five_hour", "Session (5h)", 18_000, 100.0)
+    }
+
+    fn weekly(remaining: f64) -> QuotaWindow {
+        window("seven_day", "Weekly (7d)", 604_800, remaining)
+    }
+
+    #[test]
+    fn weekly_only_claude_ultra_and_codex_reject_all_targets() {
+        let mut old_manual = session();
+        old_manual.id = "manual-session".into();
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            let plan = if provider == ProviderKind::Claude {
+                "Ultra ($200)"
+            } else {
+                "Free"
+            };
+            let acc = account(provider, plan, vec![old_manual.clone(), weekly(100.0)]);
+            for id in [
+                None,
+                Some("five_hour"),
+                Some("seven_day"),
+                Some("manual-session"),
+            ] {
+                assert!(
+                    validate_manual_start_5h_target(&acc, id, Utc::now())
+                        .unwrap_err()
+                        .contains("주간 전용")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_max_accepts_idle_session_and_rejects_disabled_or_invalid_targets() {
+        let now = Utc::now();
+        let mut acc = account(
+            ProviderKind::Claude,
+            "Max 5x",
+            vec![weekly(99.0), session()],
+        );
+        for id in [None, Some("five_hour")] {
+            assert_eq!(
+                validate_manual_start_5h_target(&acc, id, now),
+                Ok(("five_hour".into(), "Session (5h)".into()))
+            );
+        }
+        for (id, reason) in [
+            ("missing", "존재하지"),
+            ("seven_day", "5시간 세션 창이 아닙니다"),
+        ] {
+            assert!(
+                validate_manual_start_5h_target(&acc, Some(id), now)
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+        acc.enabled = false;
+        for id in [None, Some("five_hour")] {
+            assert!(
+                validate_manual_start_5h_target(&acc, id, now)
+                    .unwrap_err()
+                    .contains("비활성화")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_exhausted_weekly_running_and_partially_used_sessions() {
+        let now = Utc::now();
+        let mut acc = account(ProviderKind::Claude, "Max 5x", vec![session(), weekly(0.0)]);
+        assert!(validate_manual_start_5h_target(&acc, None, now).is_err());
+        assert!(
+            validate_manual_start_5h_target(&acc, Some("five_hour"), now)
+                .unwrap_err()
+                .contains("주간 한도")
+        );
+        acc.windows[1] = weekly(50.0);
+        acc.windows[0].resets_at = Some(now + chrono::Duration::hours(1));
+        assert!(validate_manual_start_5h_target(&acc, None, now).is_err());
+        assert!(
+            validate_manual_start_5h_target(&acc, Some("five_hour"), now)
+                .unwrap_err()
+                .contains("이미 실행")
+        );
+        acc.windows[0].resets_at = None;
+        acc.windows[0].remaining_percent = Some(40.0);
+        assert!(
+            validate_manual_start_5h_target(&acc, Some("five_hour"), now)
+                .unwrap_err()
+                .contains("유휴 상태가 아닙니다")
+        );
+    }
+
+    #[test]
+    fn antigravity_checks_weekly_quota_for_the_requested_model_family() {
+        let acc = account(
+            ProviderKind::Antigravity,
+            "Fixture",
+            vec![
+                window("gemini-5h", "Gemini Session (5h)", 18_000, 100.0),
+                window("gemini-weekly", "Gemini Weekly (7d)", 604_800, 0.0),
+                window("3p-5h", "Claude (3P) Session (5h)", 18_000, 100.0),
+                window("3p-weekly", "Claude (3P) Weekly (7d)", 604_800, 50.0),
+            ],
+        );
+        let now = Utc::now();
+        for id in [None, Some("3p-5h")] {
+            assert_eq!(
+                validate_manual_start_5h_target(&acc, id, now),
+                Ok(("3p-5h".into(), "Claude (3P) Session (5h)".into()))
+            );
+        }
+        assert!(validate_manual_start_5h_target(&acc, Some("gemini-5h"), now).is_err());
+    }
+
+    #[test]
+    fn confirmation_requires_a_future_reset_on_the_same_5h_window() {
+        let now = Utc::now();
+        let mut acc = account(
+            ProviderKind::Claude,
+            "Max 5x",
+            vec![weekly(100.0), session()],
+        );
+        let future = now + chrono::Duration::hours(2);
+        acc.windows[0].resets_at = Some(future);
+        assert_eq!(running_5h_reset(&acc, "seven_day", now), None);
+        for reset in [None, Some(now), Some(now - chrono::Duration::seconds(1))] {
+            acc.windows[1].resets_at = reset;
+            assert_eq!(running_5h_reset(&acc, "five_hour", now), None);
+        }
+        acc.windows[1].resets_at = Some(future);
+        assert_eq!(running_5h_reset(&acc, "five_hour", now), Some(future));
+    }
+
+    #[test]
+    fn manual_create_ignores_legacy_session_default_for_ultra_only() {
+        for (plan, billing, expected) in [
+            ("Ultra", "", vec!["manual-weekly"]),
+            ("", "Claude Ultra", vec!["manual-weekly"]),
+            ("Max 5x", "", vec!["manual-session", "manual-weekly"]),
+        ] {
+            let req = serde_json::from_value(json!({
+                "provider": "claude", "label": "Fixture", "plan": plan, "billing": {"plan_name": billing},
+                "session_remaining": 100.0, "weekly_remaining": 75.0
+            })).unwrap();
+            let windows = manual_account_windows(&req);
+            assert_eq!(
+                windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn patch_strips_legacy_session_and_updates_aggregate_weekly_over_fable() {
+        let mut legacy = session();
+        legacy.id = "manual-session".into();
+        let fable = window("fable", "Fable Weekly", 604_800, 10.0);
+        let mut acc = account(
+            ProviderKind::Claude,
+            "Max 5x",
+            vec![legacy, fable, weekly(60.0)],
+        );
+        acc.source = AccountSource::Manual;
+        acc.billing.plan_name = Some("Claude Ultra".into());
+        let req: PatchAccountReq = serde_json::from_value(json!({
+            "session_remaining": 100.0, "weekly_remaining": 80.0,
+        }))
+        .unwrap();
+        req.quotas.apply(&mut acc);
+        let quotas: Vec<_> = acc
+            .windows
+            .iter()
+            .map(|w| (w.id.as_str(), w.remaining_percent))
+            .collect();
+        assert_eq!(quotas, [("fable", Some(10.0)), ("seven_day", Some(80.0))]);
+        assert_eq!(acc.windows[1].used_percent, Some(20.0));
+        // Replaying the legacy PATCH must not recreate the deleted synthetic session.
+        let req: PatchAccountReq =
+            serde_json::from_value(json!({"session_remaining": 100.0})).unwrap();
+        req.quotas.apply(&mut acc);
+        assert!(acc.is_weekly_only());
+        assert_eq!(acc.windows.len(), 2);
+    }
+}
+
+#[cfg(test)]
 mod account_switch_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_headers_require_one_ascii_host_and_validate_any_origin() {
+        let mut headers = axum::http::HeaderMap::new();
+        let invalid = HeaderValue::from_bytes(&[0xff]).unwrap();
+        assert_eq!(check_local_headers(&headers), Err("Forbidden host"));
+        headers.insert(header::HOST, invalid.clone());
+        assert_eq!(check_local_headers(&headers), Err("Forbidden host"));
+        headers.insert(header::HOST, HeaderValue::from_static("localhost:4747"));
+        assert!(check_local_headers(&headers).is_ok());
+        headers.insert(header::ORIGIN, invalid.clone());
+        assert_eq!(check_local_headers(&headers), Err("Forbidden origin"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:4747"),
+        );
+        assert!(check_local_headers(&headers).is_ok());
+        headers.append(header::ORIGIN, invalid);
+        assert_eq!(check_local_headers(&headers), Err("Forbidden origin"));
+    }
+
+    #[tokio::test]
+    async fn api_credit_pin_errors_have_localized_http_responses() {
+        use store::{ActivateApiCreditError::*, ApiCreditPinReason::*};
+        for (err, lang, status, message) in [
+            (
+                Ineligible(NoAllowance),
+                "en",
+                StatusCode::CONFLICT,
+                "This account has no monthly free API credits.",
+            ),
+            (
+                Ineligible(NoAllowance),
+                "ko",
+                StatusCode::CONFLICT,
+                "월간 무료 API 크레딧이 없는 계정입니다.",
+            ),
+            (NotFound, "en", StatusCode::NOT_FOUND, "Account not found."),
+            (
+                NotFound,
+                "ko",
+                StatusCode::NOT_FOUND,
+                "계정을 찾을 수 없습니다.",
+            ),
+        ] {
+            let response = api_credit_pin_error(err, lang);
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"error": message})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_web_billing_poll_persists_only_an_authorized_match() {
+        use axum::{body::to_bytes, http::StatusCode};
+        use serde_json::{Value, json};
+
+        let mut account = account("test-claude", ProviderKind::Claude);
+        account.email = Some("owner@example.test".into());
+        account.billing.renewal_source = Some("manual".into());
+        account.billing.renewal_day = Some(15);
+        let store = Store::test_fixture(PersistedStore {
+            accounts: vec![account.clone()],
+            ..Default::default()
+        });
+        let poll = async |request: Value| {
+            let req: ClaudeBillingParseReq = serde_json::from_value(request).unwrap();
+            store
+                .update_account_if_changed(&account.id, |acc| req.apply(acc))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut req = json!({"subscription_json": {"ends_at": "2026-12-28", "tier": "Max"}});
+        let body = async |response: axum::response::Response| {
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            body(poll(req.clone()).await).await,
+            json!({"status": "not_found"})
+        );
+        req["detected_email"] = json!("other@example.test");
+        assert_eq!(
+            body(poll(req.clone()).await).await["status"],
+            "email_mismatch"
+        );
+        req["detected_email"] = json!("owner@example.test");
+        let expected = json!({
+            "status": "matched", "account_id": account.id, "next_renewal_date": "2026-12-28",
+            "renewal_day": 28, "auto_renew": false, "plan_title": "Max", "renewal_source": "claude_web"
+        });
+        assert_eq!(body(poll(req.clone()).await).await, expected);
+        assert_eq!(
+            store
+                .account_by_id(&account.id)
+                .await
+                .unwrap()
+                .billing
+                .renewal_day,
+            Some(15)
+        );
+        assert!(!store.store_path().exists());
+        req["force_override_manual"] = json!(true);
+        assert_eq!(body(poll(req.clone()).await).await, expected);
+        let persisted: PersistedStore =
+            serde_json::from_slice(&std::fs::read(store.store_path()).unwrap()).unwrap();
+        let billing = &persisted.accounts[0].billing;
+        assert_eq!(billing.renewal_source.as_deref(), Some("claude_web"));
+        assert_eq!(billing.renewal_day, Some(28));
+        assert_eq!(billing.next_renewal_date.as_deref(), Some("2026-12-28"));
+        assert!(!billing.auto_renew);
+        store
+            .update_account(&account.id, |a| a.provider = ProviderKind::Codex)
+            .await
+            .unwrap();
+        assert_eq!(poll(req).await.status(), StatusCode::BAD_REQUEST);
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
 
     #[test]
     fn harness_completion_and_approval_respect_independent_telegram_preferences() {
@@ -4499,7 +6680,15 @@ mod account_switch_tests {
         ] {
             assert!(is_auth_error(error));
         }
-        assert!(!is_auth_error("HTTP 429"));
+        // Rate limits and network/timeout errors on token refresh must NOT block account switching
+        for transient in [
+            "HTTP 429",
+            "Claude 토큰 갱신 거부 (HTTP 429 Too Many Requests)",
+            "Claude 토큰 갱신 서버 응답 시간이 초과되었습니다 — 인터넷 연결 또는 VPN 상태를 확인해 주세요.",
+            "Claude 토큰 갱신 서버에 연결할 수 없습니다",
+        ] {
+            assert!(!is_auth_error(transient), "unexpected auth error: {transient}");
+        }
     }
 
     #[test]
@@ -4534,5 +6723,179 @@ mod account_switch_tests {
         acc.enabled = true;
         acc.credentials = None;
         assert!(validate_switch_target(&acc, provider).is_err());
+    }
+
+    #[test]
+    fn overage_polling_only_accelerates_overage_accounts_and_caps_claude_at_5m() {
+        let t0 = tokio::time::Instant::now();
+        let w0 = DateTime::parse_from_rfc3339("2026-12-09T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut codex_overage = account("codex-overage", ProviderKind::Codex);
+        codex_overage.extra_credits_balance = Some(27_949.0);
+        codex_overage.windows.push(QuotaWindow {
+            id: "codex-primary".into(),
+            label: "Weekly (7d)".into(),
+            remaining_percent: Some(6.0),
+            used_percent: Some(94.0),
+            window_seconds: Some(604_800),
+            resets_at: None,
+            extra_note: None,
+        });
+
+        let mut claude_normal = account("claude-normal", ProviderKind::Claude);
+        claude_normal.extra_credits_balance = None;
+        claude_normal.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(0.0),
+            used_percent: Some(100.0),
+            window_seconds: Some(18_000),
+            resets_at: None,
+            extra_note: None,
+        });
+
+        let mut claude_overage = account("claude-overage", ProviderKind::Claude);
+        claude_overage.extra_credits_balance = Some(20.0);
+        claude_overage.windows.push(QuotaWindow {
+            id: "seven_day".into(),
+            label: "Weekly (7d)".into(),
+            remaining_percent: Some(10.0),
+            used_percent: Some(90.0),
+            window_seconds: Some(604_800),
+            resets_at: None,
+            extra_note: None,
+        });
+
+        let accounts = vec![codex_overage, claude_normal, claude_overage];
+        let mut attempts = HashMap::new();
+
+        // At +1m: nothing due yet
+        assert!(
+            select_due_overage_account_ids(
+                &accounts,
+                &attempts,
+                (t0, w0),
+                (t0 + std::time::Duration::from_secs(60), w0 + chrono::Duration::seconds(60)),
+            )
+            .is_empty()
+        );
+        // At +2m: ONLY Codex overage account is due — normal Claude and overage Claude stay untouched
+        let at_2m = (t0 + std::time::Duration::from_secs(120), w0 + chrono::Duration::seconds(120));
+        let due_2m = select_due_overage_account_ids(&accounts, &attempts, (t0, w0), at_2m);
+        assert_eq!(due_2m, vec!["codex-overage".to_owned()]);
+        attempts.insert("codex-overage".into(), at_2m);
+
+        // At +5m: both Codex (3m since last attempt >= 2m) and Claude overage (5m >= 5m) are due;
+        // normal Claude is STILL excluded!
+        let at_5m = (t0 + std::time::Duration::from_secs(300), w0 + chrono::Duration::seconds(300));
+        let due_5m = select_due_overage_account_ids(&accounts, &attempts, (t0, w0), at_5m);
+        assert_eq!(due_5m, vec!["codex-overage".to_owned(), "claude-overage".to_owned()]);
+
+        // Simulate macOS lid-closed sleep: monotonic Instant only moved +10s while wall-clock jumped +3h
+        assert!(is_interval_elapsed(
+            t0,
+            w0,
+            std::time::Duration::from_secs(30 * 60),
+            t0 + std::time::Duration::from_secs(10),
+            w0 + chrono::Duration::hours(3),
+        ));
+        // Backwards wall-clock jump still triggers via monotonic Instant
+        assert!(is_interval_elapsed(
+            t0,
+            w0,
+            std::time::Duration::from_secs(30 * 60),
+            t0 + std::time::Duration::from_secs(30 * 60),
+            w0 - chrono::Duration::hours(1),
+        ));
+    }
+
+    #[test]
+    fn auto_sync_freshness_reset_grace_and_auto_start_backoff_prevent_duplicate_loops() {
+        let now = Utc::now();
+        let mut claude = account("claude-a", ProviderKind::Claude);
+        claude.last_synced_at = Some(now - chrono::Duration::seconds(45));
+        assert!(is_fresh_for_auto_sync(&claude, now));
+        assert!(!is_just_synced_cleanly(&claude, now));
+        claude.last_synced_at = Some(now - chrono::Duration::seconds(10));
+        assert!(is_just_synced_cleanly(&claude, now));
+
+        // Any error forces retry (subject to provider 429 backoff)
+        claude.last_error = Some("Claude API HTTP 429 Too Many Requests".into());
+        assert!(!is_fresh_for_auto_sync(&claude, now));
+        assert!(!is_just_synced_cleanly(&claude, now));
+        assert!(is_auto_start_blocked_by_error(claude.last_error.as_deref()));
+
+        claude.last_error = None;
+        claude.last_synced_at = Some(now - chrono::Duration::seconds(95));
+        assert!(!is_fresh_for_auto_sync(&claude, now));
+
+        let mut codex = account("codex-a", ProviderKind::Codex);
+        codex.last_synced_at = Some(now - chrono::Duration::seconds(10));
+        assert!(is_fresh_for_auto_sync(&codex, now));
+        codex.last_synced_at = Some(now - chrono::Duration::seconds(25));
+        assert!(!is_fresh_for_auto_sync(&codex, now));
+
+        // Reset watcher grace re-check skips when startup/periodic sync already updated resets_at
+        let read_at = now - chrono::Duration::seconds(3);
+        let mut updated = account("claude-b", ProviderKind::Claude);
+        updated.last_synced_at = Some(now - chrono::Duration::seconds(1));
+        updated.windows.push(QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(100.0),
+            used_percent: Some(0.0),
+            window_seconds: Some(18_000),
+            resets_at: Some(now + chrono::Duration::hours(5)),
+            extra_note: None,
+        });
+        assert!(!should_run_reset_sync_after_grace(&updated, read_at, now));
+        // Still runs if resets_at is still in the past
+        updated.windows[0].resets_at = Some(now - chrono::Duration::seconds(5));
+        assert!(should_run_reset_sync_after_grace(&updated, read_at, now));
+
+        // Auto-start failure backoff escalates 2m -> 5m -> 15m -> 30m -> 60m, and 60m immediately on auth error
+        assert_eq!(auto_start_error_backoff_mins(0, "HTTP 500"), (2, 1));
+        assert_eq!(auto_start_error_backoff_mins(1, "HTTP 500"), (5, 2));
+        assert_eq!(auto_start_error_backoff_mins(2, "HTTP 500"), (15, 3));
+        assert_eq!(auto_start_error_backoff_mins(3, "HTTP 500"), (30, 4));
+        assert_eq!(auto_start_error_backoff_mins(4, "HTTP 500"), (60, 5));
+        assert_eq!(auto_start_error_backoff_mins(0, "Claude 5h 시동 거부 (HTTP 401)"), (60, 1));
+
+        assert!(is_rate_limit_error("Claude API HTTP 429 Too Many Requests"));
+        assert!(!is_rate_limit_error("Claude API HTTP 401 Unauthorized"));
+    }
+
+    #[tokio::test]
+    async fn inflight_sync_coalesces_concurrent_callers_and_cleans_up_on_drop() {
+        let inflight = Arc::new(InflightSyncs::default());
+        let (tx, guard) = match inflight.acquire_or_join("acc-1") {
+            InflightSlot::Leader(tx, guard) => (tx, guard),
+            InflightSlot::Joined(_) => panic!("first caller must be leader"),
+        };
+        let mut joined_rx = match inflight.acquire_or_join("acc-1") {
+            InflightSlot::Joined(rx) => rx,
+            InflightSlot::Leader(_, _) => panic!("second caller must join in-flight sync"),
+        };
+        let sample = account("acc-1", ProviderKind::Claude);
+        drop(guard);
+        let _ = tx.send(Some((providers::SyncMode::Auto, true, Some(sample.clone()))));
+        let (leader_mode, attempted, received) = joined_rx
+            .wait_for(|v| v.is_some())
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(leader_mode, providers::SyncMode::Auto);
+        assert!(attempted);
+        assert_eq!(received.as_ref().map(|a| a.id.as_str()), Some("acc-1"));
+        assert!(sync_mode_rank(providers::SyncMode::Manual) > sync_mode_rank(providers::SyncMode::Reset));
+        assert!(sync_mode_rank(providers::SyncMode::Reset) > sync_mode_rank(providers::SyncMode::Auto));
+
+        // After leader finishes and drops guard, next caller becomes a fresh leader
+        assert!(matches!(
+            inflight.acquire_or_join("acc-1"),
+            InflightSlot::Leader(_, _)
+        ));
     }
 }

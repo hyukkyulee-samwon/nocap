@@ -1,8 +1,13 @@
 //! Local runtime for the three official CLI transports.
 mod antigravity;
+pub(crate) mod api_agent;
+#[allow(unused_imports)] // Public bridge for the embedding binary and standalone harness clients.
+pub use api_agent::{NativeApiModelRequest, NativeApiModelResponse, NativeApiRunner, NativeApiStreamChunk, NativeApiToolCall};
 mod claude;
 mod codex;
 pub mod commands;
+#[path = "../mobile_alerts.rs"]
+pub mod mobile_alerts;
 pub mod worktree;
 pub mod ws;
 
@@ -13,14 +18,14 @@ use claude::ClaudeManager;
 use codex::CodexSupervisor;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -49,9 +54,9 @@ const REMOTE_WORKSPACE: &str = "nocap-workspace";
 /// Reading a native session back from disk may never hold up opening its thread.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of an earlier conversation a continued chat is told about.
-const PREAMBLE_BYTES: usize = 6 * 1024;
-const PREAMBLE_TURNS: usize = 12;
-const PREAMBLE_TURN_CHARS: usize = 1200;
+const PREAMBLE_BYTES: usize = 48 * 1024;
+const PREAMBLE_TURNS: usize = 40;
+const PREAMBLE_TURN_CHARS: usize = 4000;
 /// What a continued chat is asked when the user has not typed anything yet.
 const CONTINUE_PROMPT: &str = "이전 대화에 이어서 계속 진행해 주세요.";
 /// A turn this long is worth telling someone who has looked away that it finished.
@@ -65,6 +70,53 @@ const MAX_ATTACHMENTS: usize = 8;
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
 
+#[cfg(all(unix, not(test)))]
+fn login_shell_env() -> &'static HashMap<String, String> {
+    const KEYS: &[&str] = &[
+        "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "CARGO_HOME", "RUSTUP_HOME",
+        "NVM_DIR", "PYENV_ROOT", "GOPATH", "PNPM_HOME", "BUN_INSTALL", "DEVELOPER_DIR",
+        "SSH_AUTH_SOCK", "PATH",
+    ];
+    static ENV: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let (send, recv) = std::sync::mpsc::channel();
+        // cli_command is synchronous and can be called from inside a Tokio runtime.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                return;
+            };
+            rt.block_on(async {
+                // Give env only the requested exports. Discard any login banner before the NUL.
+                let script = r#"pairs=()
+                    for key in "$@"; do
+                        [[ ${(tP)key} == *export* ]] && pairs+=("$key=${(P)key}")
+                    done
+                    builtin printf '\0'
+                    exec /usr/bin/env -i -0 "${pairs[@]}""#;
+                let mut cmd = Command::new("/bin/zsh");
+                let Ok(child) = cmd.args(["-lic", script, "nocap"]).args(KEYS)
+                    .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+                    .kill_on_drop(true).spawn() else {
+                    return;
+                };
+                if let Ok(Ok(out)) = tokio::time::timeout_at(deadline, child.wait_with_output()).await
+                    && out.status.success()
+                    && let Some(start) = out.stdout.iter().position(|b| *b == 0)
+                {
+                    let env = out.stdout[start + 1..].split(|b| *b == 0)
+                        .filter_map(|pair| std::str::from_utf8(pair).ok()?.split_once('='))
+                        .filter(|(key, _)| KEYS.contains(key))
+                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                        .collect();
+                    let _ = send.send(env);
+                }
+            });
+        });
+        recv.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default()
+    })
+}
+
 fn cli_dirs() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = dirs::home_dir() {
@@ -75,6 +127,14 @@ fn cli_dirs() -> Vec<PathBuf> {
     paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
     if let Some(path) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+    }
+    #[cfg(all(unix, not(test)))]
+    if let Some(path) = login_shell_env().get("PATH") {
+        for dir in std::env::split_paths(path) {
+            if dir.is_absolute() && !paths.contains(&dir) {
+                paths.push(dir);
+            }
+        }
     }
     paths
 }
@@ -95,6 +155,12 @@ fn cli_binary(bin: &Path) -> Option<PathBuf> {
 
 fn cli_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
+    #[cfg(all(unix, not(test)))]
+    for (key, value) in login_shell_env() {
+        if key != "PATH" && std::env::var_os(key).is_none() {
+            cmd.env(key, value);
+        }
+    }
     if let Ok(path) = std::env::join_paths(cli_dirs()) {
         cmd.env("PATH", path);
     }
@@ -140,13 +206,42 @@ mod host {
         pub fn enqueue_notification(_: &str, _: &str, _: &str) {}
     }
 
+    /// The Codex archive indexes rollout filenames, while a live thread supplies its UUID.
+    fn rollout_stem(dir: &std::path::Path, id: &str, depth: usize) -> Option<String> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            if kind.is_dir() && depth > 1 {
+                return rollout_stem(&path, id, depth - 1);
+            }
+            if !kind.is_file() || path.extension()? != "jsonl" {
+                return None;
+            }
+            let stem = path.file_stem()?.to_str()?;
+            (super::codex_thread_id(stem) == id).then(|| stem.to_owned())
+        })
+    }
+
     /// Reads the archive from disk. Call it from a blocking task.
     pub(super) fn session(provider: Provider, id: &str) -> Option<PriorSession> {
         // A glob import in a block shadows the stand-ins when the root has the real module.
         #[allow(unused_imports)]
         use crate::*;
         let kind = serde_json::from_value(serde_json::Value::from(provider.as_str())).ok()?;
-        let detail = sessions::get_session_detail(kind, id)?;
+        let rollout = if provider == Provider::Codex && uuid::Uuid::parse_str(id).is_ok() {
+            dirs::home_dir().and_then(|home| rollout_stem(&home.join(".codex/sessions"), id, 4))
+        } else {
+            None
+        };
+        let archive_id = rollout.as_deref().unwrap_or(id);
+        let detail = sessions::get_session_detail(kind, archive_id).or_else(|| {
+            let native = super::codex_thread_id(id);
+            if provider == Provider::Codex && native != archive_id {
+                sessions::get_session_detail(kind, native)
+            } else {
+                None
+            }
+        })?;
         Some(PriorSession {
             title: detail.summary.title,
             cwd: detail.summary.cwd,
@@ -198,6 +293,12 @@ fn locate_cwd(
     let mut moved = false;
     let path = match cwd.filter(|s| !s.trim().is_empty()) {
         None if remote => remote_workspace(home()?)?,
+        None if std::env::current_dir().is_ok_and(|cwd| {
+            cwd.ancestors().any(|dir| dir.ends_with("Contents")
+                && dir.parent().and_then(Path::extension).is_some_and(|ext| ext == "app"))
+        }) => {
+            return Ok((Some(home()?.to_string_lossy().into_owned()), false));
+        }
         None => return Ok((None, false)),
         Some(cwd) => {
             let path = match Path::new(&cwd).strip_prefix("~") {
@@ -270,21 +371,50 @@ fn codex_thread_id(id: &str) -> &str {
         .unwrap_or(id)
 }
 
-/// Whether Antigravity keeps this conversation only in its desktop app. `agy` cannot
-/// open one of those.
-fn antigravity_desktop_only(id: &str) -> bool {
-    let Some(root) = dirs::home_dir().map(|home| home.join(".gemini")) else {
-        return false;
-    };
-    let db = |app: &str| root.join(app).join("conversations").join(format!("{id}.db"));
-    !db("antigravity-cli").is_file() && db("antigravity").is_file()
-}
-
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", text[..at].trim_end()),
         None => text.into(),
+    }
+}
+
+/// Keep the size and identity of long character runs (e.g. padding in CLI output)
+/// without copying thousands of identical characters into the continuation prompt.
+fn compact_runs(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut count = 1;
+        while chars.next_if_eq(&c).is_some() {
+            count += 1;
+        }
+        if count >= 1024 {
+            out.push_str(&format!("[{c:?} × {count}]"));
+        } else {
+            out.extend(std::iter::repeat_n(c, count));
+        }
+    }
+    out
+}
+
+fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> {
+    snapshot.items.iter()
+        .filter(|i| i.kind == ChatItemKind::Message
+            && matches!(i.role, ChatRole::User | ChatRole::Assistant)
+            && !i.text.trim().is_empty())
+        .map(|i| (i.role == ChatRole::User, i.text.as_str()))
+}
+
+fn prior_from_snapshot(snapshot: &ThreadSnapshot) -> host::PriorSession {
+    let mut messages: Vec<_> = snapshot_messages(snapshot).rev().take(PREAMBLE_TURNS)
+        .map(|(user, text)| (user, clip(text, PREAMBLE_TURN_CHARS)))
+        .collect();
+    messages.reverse();
+    host::PriorSession {
+        title: snapshot.thread.title.clone(),
+        cwd: snapshot.thread.cwd.clone(),
+        messages,
     }
 }
 
@@ -303,7 +433,7 @@ fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> Stri
             break;
         }
         budget -= turn.len();
-        turns.push(turn);
+        turns.push(compact_runs(&turn));
     }
     turns.reverse();
     let mut out = format!(
@@ -394,9 +524,17 @@ fn valid_cli_value(value: &str) -> bool {
 
 /// Values that become CLI arguments. Codex settings travel as JSON-RPC parameters.
 fn validate_settings(settings: &ProviderSettings) -> Result<()> {
+    if settings.api_credit_account_id().is_some_and(|id| !valid_resume_id(id)) {
+        return Err("invalid_settings".into());
+    }
     let (values, tools): (Vec<&Option<String>>, &[String]) = match settings {
         ProviderSettings::Claude(s) => (
-            vec![&s.model, &s.effort, &s.permission_mode],
+            vec![
+                &s.model,
+                &s.effort,
+                &s.permission_mode,
+                &s.api_credit_account_id,
+            ],
             &s.allowed_tools,
         ),
         ProviderSettings::Antigravity(s) => {
@@ -405,13 +543,27 @@ fn validate_settings(settings: &ProviderSettings) -> Result<()> {
                 .is_some_and(|e| !antigravity::EFFORTS.contains(&e))
                 || s.mode
                     .as_deref()
-                    .is_some_and(|m| !m.is_empty() && !antigravity::MODES.contains(&m))
+                    .is_some_and(|m| {
+                        let native_mode = s.api_credit_account_id.is_some()
+                            && matches!(m, "ask" | "bypass-permissions");
+                        !m.is_empty() && !antigravity::MODES.contains(&m) && !native_mode
+                    })
             {
                 return Err("invalid_settings".into());
             }
             (vec![&s.model], &[])
         }
-        ProviderSettings::Codex(_) => return Ok(()),
+        ProviderSettings::Codex(s) => {
+            if s.api_credit_account_id.is_some() {
+                codex::sandbox(s)?;
+                if !matches!(s.approval_policy.as_deref(),
+                    None | Some("default" | "never" | "on-request" | "untrusted" | "on-failure"))
+                {
+                    return Err("invalid_settings".into());
+                }
+            }
+            return Ok(());
+        }
     };
     let tool = |t: &String| {
         !t.trim().is_empty()
@@ -444,7 +596,7 @@ fn unattended(settings: &ProviderSettings) -> bool {
             )
         }
         ProviderSettings::Antigravity(s) => {
-            matches!(s.mode.as_deref(), Some("auto" | "accept-edits"))
+            matches!(s.mode.as_deref(), Some("auto" | "accept-edits" | "bypass-permissions"))
         }
     }
 }
@@ -504,7 +656,7 @@ fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
 
 /// An uploaded image that passed `validate_attachments`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Image {
+pub(super) struct Image {
     /// Canonical, so no link stands between this check and the CLI that reads it.
     path: String,
     mime: &'static str,
@@ -605,8 +757,8 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         unavailable_reason: None,
         install_hint: None,
         supports_streaming: true,
-        supports_steer: provider != Provider::Antigravity,
-        supports_approvals: provider != Provider::Antigravity,
+        supports_steer: true,
+        supports_approvals: true,
         supports_interrupt: true,
         supports_live_settings: provider == Provider::Claude,
         models: vec![],
@@ -653,8 +805,9 @@ fn usage(v: &Value) -> TurnTokenUsage {
             "cache_read_input_tokens",
             "cache_read_tokens",
             "cachedInputTokens",
+            "cachedReadTokens",
         ]),
-        reasoning_tokens: count(&["thinking_tokens", "reasoningOutputTokens"]),
+        reasoning_tokens: count(&["thinking_tokens", "reasoningOutputTokens", "thoughtTokens"]),
         total_tokens: v["total_tokens"]
             .as_u64()
             .or(v["totalTokens"].as_u64())
@@ -670,9 +823,41 @@ struct Reply {
 }
 type WriteFrame = (Value, oneshot::Sender<Result<()>>);
 
+struct ClaudeApiToken {
+    token: String,
+    revoke: Option<ClaudeApiRevokeHook>,
+}
+impl Drop for ClaudeApiToken {
+    fn drop(&mut self) {
+        if let Some(revoke) = &self.revoke {
+            revoke(std::mem::take(&mut self.token));
+        }
+    }
+}
+
+enum PipeOwner<'a> {
+    Codex,
+    Antigravity(&'a str),
+    Claude(&'a str, Option<ClaudeApiToken>),
+}
+
+struct ClaudeProcessGroup(i32);
+impl Drop for ClaudeProcessGroup {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // The child started its own group. Its shell children may still hold the pipes.
+        unsafe { kill(-self.0, 9) };
+    }
+}
+
 /// Every writer, reader, RPC table and approval belongs to exactly one generation.
 struct Pipe {
+    // Only API-born Codex threads have a public ID different from the app-server ID.
+    codex_aliases: Mutex<HashMap<String, String>>,
     generation: String,
+    claude_api_token: Mutex<Option<ClaudeApiToken>>,
     writer: mpsc::Sender<WriteFrame>,
     pending: Mutex<HashMap<String, Reply>>,
     next: AtomicU64,
@@ -706,13 +891,22 @@ impl Pipe {
     fn spawn(
         mut cmd: Command,
         owner: &HarnessManager,
-        thread: Option<&str>,
+        binding: PipeOwner<'_>,
         mut frame: impl FnMut(&HarnessManager, &Arc<Pipe>, Value) + Send + 'static,
     ) -> Result<Arc<Self>> {
         if owner.inner.closed.load(Ordering::Acquire) {
             return Err("shutdown".into());
         }
+        let is_claude = matches!(binding, PipeOwner::Claude(..));
+        let (thread, claude_api_token) = match binding {
+            PipeOwner::Codex => (None, None),
+            PipeOwner::Antigravity(id) => (Some(id), None),
+            PipeOwner::Claude(id, token) => (Some(id), token),
+        };
         let previous = thread.map(|id| owner.generation(id)).transpose()?;
+        if is_claude {
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -720,14 +914,22 @@ impl Pipe {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| e.to_string())?;
+        let group = if is_claude {
+            Some(ClaudeProcessGroup(child.id().ok_or("missing child pid")? as i32))
+        } else {
+            None
+        };
         let mut stdin = child.stdin.take().ok_or("missing stdin")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let mut stderr = child.stderr.take().ok_or("missing stderr")?;
         let (writer, mut writes) = mpsc::channel::<WriteFrame>(256);
         let (stop, mut stopping) = watch::channel(false);
+        let mut stop_child = stop.subscribe();
         let (done, reaped) = watch::channel(false);
         let pipe = Arc::new(Self {
+            codex_aliases: Mutex::default(),
             generation: uid(),
+            claude_api_token: Mutex::new(claude_api_token),
             writer,
             pending: Mutex::default(),
             next: AtomicU64::new(1),
@@ -749,6 +951,17 @@ impl Pipe {
         let bound = thread
             .zip(previous)
             .is_none_or(|(id, previous)| owner.replace_generation(id, &previous, &pipe));
+        // A descendant can keep stdout open after Claude exits. Watch the process
+        // independently so its exit closes the group and the reader can drain to EOF.
+        let reap = tokio::spawn(async move {
+            tokio::select! {
+                _ = stop_child.changed() => {}
+                _ = child.wait() => {}
+            }
+            drop(group);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        });
         let p = pipe.clone();
         let write_task = tokio::spawn(async move {
             while let Some((msg, ack)) = writes.recv().await {
@@ -800,12 +1013,20 @@ impl Pipe {
                     continue;
                 }
                 // A stray log line or blank line on stdout must not take down the transport.
-                let Ok(msg) = serde_json::from_slice(&line) else {
+                let Ok(mut msg) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
                 let Some(owner) = weak.upgrade() else {
                     break false;
                 };
+                for pointer in ["/params/threadId", "/result/reviewThreadId"] {
+                    if let Some(value) = msg.pointer_mut(pointer)
+                        && let Some(native) = value.as_str()
+                        && let Some((public, _)) = lock(&p.codex_aliases).iter().find(|(_, n)| n.as_str() == native)
+                    {
+                        *value = json!(public);
+                    }
+                }
                 frame(&HarnessManager::local(owner), &p, msg);
             };
             p.stop.send_replace(true);
@@ -817,9 +1038,9 @@ impl Pipe {
             if let Some(owner) = weak.upgrade() {
                 HarnessManager::local(owner).disconnected(&p);
             }
+            drop(lock(&p.claude_api_token).take());
             write_task.abort();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = reap.await;
             drain.abort();
             done.send_replace(true);
             if let Some(owner) = weak.upgrade() {
@@ -827,6 +1048,7 @@ impl Pipe {
             }
         });
         if !bound {
+            drop(lock(&pipe.claude_api_token).take());
             pipe.stop.send_replace(true);
             return Err("thread_not_found".into());
         }
@@ -837,6 +1059,22 @@ impl Pipe {
             self.stop.send_replace(true);
             "write_timeout"
         })?
+    }
+    // Enqueue under a synchronous state lock so a racing prompt reply or Stop
+    // cannot get ahead of this frame on the wire.
+    fn enqueue(&self, msg: Value) -> Result<oneshot::Receiver<Result<()>>> {
+        let (tx, rx) = oneshot::channel();
+        self.writer.try_send((msg, tx)).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "write_queue_full",
+            mpsc::error::TrySendError::Closed(_) => "transport_closed",
+        })?;
+        Ok(rx)
+    }
+    async fn written(&self, rx: oneshot::Receiver<Result<()>>) -> Result<()> {
+        timeout(self.patience(), rx).await.map_err(|_| {
+            self.stop.send_replace(true);
+            "write_timeout"
+        })?.map_err(|_| "transport_closed")?
     }
     async fn write_frame(&self, msg: Value) -> Result<()> {
         if !self.alive() {
@@ -850,11 +1088,16 @@ impl Pipe {
         self.rpc_within(key, msg, self.patience()).await
     }
     /// A request the model itself answers may take longer than the usual patience.
-    async fn rpc_within(&self, key: String, msg: Value, patience: Duration) -> Result<Value> {
+    async fn rpc_within(&self, key: String, mut msg: Value, patience: Duration) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         let starting_thread = (msg["method"] == "turn/start")
             .then(|| string(&msg["params"], "threadId"))
             .flatten();
+        if let Some(value) = msg.pointer_mut("/params/threadId")
+            && let Some(native) = value.as_str().and_then(|id| lock(&self.codex_aliases).get(id).cloned())
+        {
+            *value = json!(native);
+        }
         lock(&self.pending).insert(
             key.clone(),
             Reply {
@@ -970,16 +1213,20 @@ async fn receipt(mut rx: ReceiptRx) -> Result<Receipt> {
 }
 
 struct ThreadRuntime {
+    native_history: api_agent::NativeThreadHistory,
+    native_cancel: Option<watch::Sender<bool>>,
     ready: bool,
     closing: bool,
     state: OrderedThreadState,
     history: VecDeque<HarnessEvent>,
     events: broadcast::Sender<HarnessEvent>,
+    remote_events: OnceLock<broadcast::Sender<HarnessEvent>>,
     commands: Commands,
     jobs: mpsc::Sender<Job>,
     generation: String,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
+    agy_stream: antigravity::StreamTurn,
     last_activity: Instant,
     /// Context from an earlier conversation that the first turn carries to the CLI.
     preamble: Option<String>,
@@ -987,6 +1234,19 @@ struct ThreadRuntime {
     sent_preamble: Option<String>,
     /// The running turn and when it started.
     turn_clock: Option<(String, Instant)>,
+    alerted_turns: HashSet<String>,
+}
+
+fn mask_account_label(thread: &mut HarnessThreadSummary) {
+    if let Some(route) = &mut thread.api_credit_route {
+        route.account_label = mobile_alerts::public_text(&route.account_label);
+    }
+}
+
+fn mask_event_account_label(event: &mut HarnessEvent) {
+    if let Payload::ThreadUpdated { thread } = &mut event.payload {
+        mask_account_label(thread);
+    }
 }
 /// What `create` needs to open a thread.
 struct NewThread {
@@ -999,6 +1259,7 @@ struct NewThread {
     prompt: Option<String>,
 }
 struct PendingApproval {
+    api_turn: Option<String>,
     generation: String,
     thread: String,
     native: Value,
@@ -1008,14 +1269,44 @@ struct PendingApproval {
     claude_questions: Option<Vec<UserInputQuestion>>,
     cancelled: Arc<AtomicBool>,
     options: Vec<ApprovalOption>,
-    tx: oneshot::Sender<ApprovalResolution>,
+    /// A user steer must deny the tool without interrupting the underlying turn.
+    denial: Value,
+    tx: oneshot::Sender<Option<ApprovalResolution>>,
 }
 #[derive(Default)]
 struct ApprovalRegistry {
     pending: Mutex<HashMap<String, PendingApproval>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClaudeApiLaunchEnv {
+    pub account_id: String,
+    pub api_key_or_token: String,
+    pub base_url: Option<String>,
+    /// When true, `nocap`'s local proxy records spend directly so the harness avoids double counting.
+    pub tracked_by_proxy: bool,
+}
+
+pub type ClaudeApiKeyResolver = Arc<
+    dyn Fn(
+            String,
+            String,
+        )
+            -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<ClaudeApiLaunchEnv, String>,
+                        > + Send,
+                >,
+            >
+        + Send
+        + Sync,
+>;
+pub type ClaudeApiSpendHook = Arc<dyn Fn(String, String, u64, u64, f64) + Send + Sync>;
+pub type ClaudeApiRevokeHook = Arc<dyn Fn(String) + Send + Sync>;
+
 struct Inner {
+    mobile_alerts: Arc<mobile_alerts::MobileAlertBus>,
     workspace_home: Option<PathBuf>,
     epoch: String,
     codex: CodexSupervisor,
@@ -1033,6 +1324,15 @@ struct Inner {
     closed: AtomicBool,
     reaping: AtomicBool,
     patience: Arc<AtomicU64>,
+    native_api_runner: RwLock<Option<NativeApiRunner>>,
+    // Serialize native read/replace transactions on files shared between threads.
+    native_file_edits: Mutex<()>,
+    claude_api_key_resolver: Mutex<Option<ClaudeApiKeyResolver>>,
+    claude_api_spend_hook: Mutex<Option<ClaudeApiSpendHook>>,
+    claude_api_revoke_hook: Mutex<Option<ClaudeApiRevokeHook>>,
+    claude_token_revoke: Mutex<Option<ClaudeApiRevokeHook>>,
+    /// Per-thread `(resolved_account_id, last_cumulative_cost_usd)` for non-proxy direct API mode.
+    claude_api_accounts: Mutex<HashMap<String, (String, f64)>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -1071,6 +1371,7 @@ impl HarnessManager {
         agy_bin: impl Into<PathBuf>,
     ) -> Self {
         Self::local(Arc::new(Inner {
+            mobile_alerts: Arc::default(),
             workspace_home: dirs::home_dir(),
             epoch: uid(),
             codex_create: Default::default(),
@@ -1087,7 +1388,137 @@ impl HarnessManager {
             closed: AtomicBool::new(false),
             reaping: AtomicBool::new(false),
             patience: Arc::new(AtomicU64::new(RPC_TIMEOUT.as_millis() as u64)),
+            native_api_runner: RwLock::default(),
+            native_file_edits: Mutex::default(),
+            claude_api_key_resolver: Mutex::default(),
+            claude_api_spend_hook: Mutex::default(),
+            claude_api_revoke_hook: Mutex::default(),
+            claude_token_revoke: Mutex::default(),
+            claude_api_accounts: Mutex::default(),
         }))
+    }
+
+    #[allow(dead_code)] // Installed by the embedding binary.
+    pub fn set_native_api_runner(&self, runner: NativeApiRunner) {
+        *self.inner.native_api_runner.write().unwrap_or_else(|e| e.into_inner()) = Some(runner);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_claude_api_hooks(
+        &self,
+        resolver: ClaudeApiKeyResolver,
+        spend_hook: ClaudeApiSpendHook,
+        revoke_hook: ClaudeApiRevokeHook,
+    ) {
+        *lock(&self.inner.claude_api_key_resolver) = Some(resolver);
+        *lock(&self.inner.claude_api_spend_hook) = Some(spend_hook);
+        *lock(&self.inner.claude_api_revoke_hook) = Some(revoke_hook);
+    }
+
+    #[allow(dead_code)] // Installed by the embedding binary.
+    pub fn set_claude_token_revoke_hook(&self, hook: Arc<dyn Fn(String) + Send + Sync>) {
+        *lock(&self.inner.claude_token_revoke) = Some(hook);
+    }
+
+    #[allow(dead_code)] // Called by the embedding proxy when it selects an account.
+    pub fn record_claude_api_route(
+        &self,
+        thread_id: &str,
+        account_id: String,
+        account_label: String,
+        failovers: usize,
+    ) {
+        self.modify_summary(thread_id, |thread| {
+            thread.api_credit_route = Some(ApiCreditRouteInfo {
+                turn_id: thread.active_turn_id.clone().unwrap_or_default(),
+                account_id,
+                account_label,
+                failovers,
+            });
+        });
+    }
+
+    pub(super) async fn resolve_claude_api_key(
+        &self,
+        thread_id: &str,
+        selector: &str,
+    ) -> Result<ClaudeApiLaunchEnv> {
+        let resolver = lock(&self.inner.claude_api_key_resolver).clone();
+        let Some(resolver) = resolver else {
+            return Err("claude_api_key_resolver_unconfigured".into());
+        };
+        resolver(thread_id.to_owned(), selector.to_owned())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(super) fn revoke_claude_api_session(&self, thread_id: &str) {
+        lock(&self.inner.claude_api_accounts).remove(thread_id);
+        let hook = lock(&self.inner.claude_api_revoke_hook).clone();
+        if let Some(hook) = hook {
+            hook(thread_id.to_owned());
+        }
+    }
+
+    /// Always resets cumulative cost baseline to 0.0 on fresh CLI process launch.
+    pub(super) fn reset_thread_claude_api_account(
+        &self,
+        thread_id: &str,
+        account_id: Option<String>,
+    ) {
+        let mut map = lock(&self.inner.claude_api_accounts);
+        match account_id {
+            Some(aid) => {
+                map.insert(thread_id.to_owned(), (aid, 0.0));
+            }
+            None => {
+                map.remove(thread_id);
+            }
+        }
+    }
+
+    pub(super) fn record_claude_api_turn_spend(
+        &self,
+        thread_id: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cumulative_cost_usd: Option<f64>,
+    ) {
+        let hook = lock(&self.inner.claude_api_spend_hook).clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let delta = {
+            let mut map = lock(&self.inner.claude_api_accounts);
+            let Some((acct_id, prev_total)) = map.get_mut(thread_id) else {
+                return;
+            };
+            let d = match cumulative_cost_usd {
+                Some(total) if total >= *prev_total => {
+                    let diff = total - *prev_total;
+                    *prev_total = total;
+                    diff
+                }
+                Some(total) if total > 0.0 => {
+                    *prev_total = total;
+                    total
+                }
+                _ => 0.0,
+            };
+            (acct_id.clone(), d)
+        };
+        // If cumulative_cost_usd was reported and delta == 0.0, do not fall back to token estimation (avoids double count).
+        if delta.1 > 0.0 || (cumulative_cost_usd.is_none() && (input_tokens > 0 || output_tokens > 0))
+        {
+            hook(
+                delta.0,
+                model.to_owned(),
+                input_tokens,
+                output_tokens,
+                delta.1,
+            );
+        }
     }
     #[cfg(test)]
     #[allow(dead_code)]
@@ -1169,6 +1600,9 @@ impl HarnessManager {
     }
 
     fn authorize_turn(&self, current: &ProviderSettings) -> Result<()> {
+        if self.is_remote() && current.api_credit_account_id().is_some() {
+            return Err("api_credit_mode_desktop_only".into());
+        }
         if self.lacks_approvals() && unattended(current) {
             return Err("approval_scope_required".into());
         }
@@ -1177,11 +1611,16 @@ impl HarnessManager {
 
     /// A device without the approvals scope must not arrange for nobody to be asked:
     /// neither by requesting unattended settings, nor by loosening a thread's own.
+    /// Additionally, ANY remote device (regardless of scope) is blocked from enabling or
+    /// editing a thread that will still use desktop API credits after the update.
     fn authorize_settings(
         &self,
         current: Option<&ProviderSettings>,
         requested: &ProviderSettings,
     ) -> Result<()> {
+        if self.is_remote() && requested.api_credit_account_id().is_some() {
+            return Err("api_credit_mode_desktop_only".into());
+        }
         if !self.lacks_approvals() {
             return Ok(());
         }
@@ -1216,6 +1655,48 @@ impl HarnessManager {
             t.state.snapshot.thread.provider == provider
                 && t.state.snapshot.thread.native_resume_id.as_deref() == Some(native)
                 && !self.visible(t)
+        })
+    }
+
+    pub fn mobile_alerts(&self) -> &Arc<mobile_alerts::MobileAlertBus> {
+        &self.inner.mobile_alerts
+    }
+
+    pub fn alert_visible(&self, alert: &MobileAlert) -> bool {
+        match &alert.target {
+            MobileAlertTarget::Thread {
+                thread_id,
+                thread_epoch,
+                ..
+            } => self.threads().get(thread_id).is_some_and(|r| {
+                r.ready
+                    && !r.closing
+                    && r.state.snapshot.thread.remote_shared
+                    && thread_epoch
+                        .as_ref()
+                        .is_none_or(|e| *e == r.state.snapshot.epoch)
+            }),
+            MobileAlertTarget::Inbox | MobileAlertTarget::Quotas => true,
+        }
+    }
+
+    pub fn has_native_session(
+        &self,
+        provider: Provider,
+        session_id: &str,
+        resume: Option<&str>,
+    ) -> bool {
+        let native = resume.unwrap_or(session_id);
+        let native = if provider == Provider::Codex {
+            codex_thread_id(native)
+        } else {
+            native
+        };
+        self.threads().values().any(|r| {
+            let thread = &r.state.snapshot.thread;
+            thread.provider == provider
+                && (thread.thread_id == session_id
+                    || thread.native_resume_id.as_deref() == Some(native))
         })
     }
 
@@ -1267,7 +1748,7 @@ impl HarnessManager {
             .threads()
             .values()
             .filter(|t| t.ready && self.visible(t))
-            .map(|t| t.state.snapshot.thread.clone())
+            .map(|t| self.project_summary(t.state.snapshot.thread.clone()))
             .collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
@@ -1276,7 +1757,19 @@ impl HarnessManager {
         self.threads()
             .get(id)
             .filter(|t| self.visible(t))
-            .map(|t| t.state.snapshot.clone())
+            .map(|t| {
+                let mut snapshot = t.state.snapshot.clone();
+                if self.is_remote() {
+                    mask_account_label(&mut snapshot.thread);
+                }
+                snapshot
+            })
+    }
+    fn project_summary(&self, mut thread: HarnessThreadSummary) -> HarnessThreadSummary {
+        if self.is_remote() {
+            mask_account_label(&mut thread);
+        }
+        thread
     }
     fn summary(&self, id: &str) -> Result<HarnessThreadSummary> {
         self.threads()
@@ -1365,7 +1858,13 @@ impl HarnessManager {
         self.threads()
             .get(id)
             .filter(|r| self.visible(r))
-            .map(|r| r.events.subscribe())
+            .map(|r| {
+                if self.is_remote() {
+                    r.remote_events.get_or_init(|| broadcast::channel(HISTORY).0).subscribe()
+                } else {
+                    r.events.subscribe()
+                }
+            })
     }
     pub fn replay_since(&self, id: &str, epoch: Option<&str>, after_seq: u64) -> ReplayResult {
         let threads = self.threads();
@@ -1387,6 +1886,12 @@ impl HarnessManager {
                 .iter()
                 .filter(|e| e.seq > after_seq)
                 .cloned()
+                .map(|mut event| {
+                    if self.is_remote() {
+                        mask_event_account_label(&mut event);
+                    }
+                    event
+                })
                 .collect(),
         )
     }
@@ -1401,7 +1906,7 @@ impl HarnessManager {
     ) {
         let _order = lock(&self.inner.publication);
         let mut finished = None;
-        let (tx, event) = {
+        let (tx, remote_tx, event) = {
             let mut threads = self.threads_mut();
             let Some(r) = threads.get_mut(id) else { return };
             let Some(mut payload) = make(r) else { return };
@@ -1427,6 +1932,7 @@ impl HarnessManager {
                     if r.last_started.as_ref() == Some(turn_id) {
                         return;
                     }
+                    r.agy_stream = Default::default();
                     r.last_started = Some(turn_id.clone());
                     r.turn_clock = Some((turn_id.clone(), Instant::now()));
                 }
@@ -1472,14 +1978,26 @@ impl HarnessManager {
                 timestamp: now(),
                 payload,
             };
+            if !r.closing {
+                self.mobile_alerts().publish_thread_event(
+                    &r.state.snapshot.thread,
+                    &mut r.alerted_turns,
+                    &event.payload,
+                );
+            }
             r.state.apply_event(event.clone());
             r.last_activity = Instant::now();
             if r.history.len() == HISTORY {
                 r.history.pop_front();
             }
             r.history.push_back(event.clone());
-            (r.events.clone(), event)
+            (r.events.clone(), r.remote_events.get().cloned(), event)
         };
+        if let Some(remote_tx) = remote_tx.filter(|tx| tx.receiver_count() > 0) {
+            let mut remote_event = event.clone();
+            mask_event_account_label(&mut remote_event);
+            let _ = remote_tx.send(remote_event);
+        }
         let _ = tx.send(event);
         drop(_order);
         if let Some((provider, title)) = finished {
@@ -1500,6 +2018,9 @@ impl HarnessManager {
     }
     fn insert(&self, thread: HarnessThreadSummary, generation: String) -> Result<()> {
         let mut threads = self.threads_mut();
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err("shutdown".into());
+        }
         if threads.contains_key(&thread.thread_id)
             || threads.values().any(|r| {
                 let open = &r.state.snapshot.thread;
@@ -1523,6 +2044,8 @@ impl HarnessManager {
         threads.insert(
             thread.thread_id.clone(),
             ThreadRuntime {
+                native_history: Default::default(),
+                native_cancel: None,
                 ready: false,
                 closing: false,
                 state: OrderedThreadState::from_snapshot(ThreadSnapshot {
@@ -1538,15 +2061,18 @@ impl HarnessManager {
                 }),
                 history: VecDeque::with_capacity(HISTORY),
                 events: broadcast::channel(HISTORY).0,
+                remote_events: OnceLock::new(),
                 commands: Commands::default(),
                 jobs,
                 generation,
                 last_started: None,
                 codex_applied,
+                agy_stream: Default::default(),
                 last_activity: Instant::now(),
                 preamble: None,
                 sent_preamble: None,
                 turn_clock: None,
+                alerted_turns: HashSet::new(),
             },
         );
         drop(threads);
@@ -1658,7 +2184,11 @@ impl HarnessManager {
         if settings.provider() != provider {
             return Err("settings_provider_mismatch".into());
         }
-        let mut resume_id = resume_id.filter(|_| continue_from.is_none());
+        if api_agent::enabled(&settings) && resume_id.is_some() {
+            self.authorize_settings(None, &settings)?;
+            return Err("native_resume_unsupported_in_api_mode".into());
+        }
+        let resume_id = resume_id.filter(|_| continue_from.is_none());
         // The ID becomes a CLI argument. It must never parse as a flag.
         let ids = [
             resume_id.as_deref(),
@@ -1667,34 +2197,41 @@ impl HarnessManager {
         if ids.into_iter().flatten().any(|id| !valid_resume_id(id)) {
             return Err("invalid_resume_id".into());
         }
-        if provider == Provider::Codex {
-            resume_id = resume_id.map(|id| codex_thread_id(&id).to_owned());
-        }
         validate_settings(&settings)?;
         self.authorize_settings(None, &settings)?;
         let past = resume_id.is_some() || continue_from.is_some();
-        let (cwd, moved) = locate_cwd(cwd, self.is_remote(), past, self.inner.workspace_home.as_deref())?;
-        if let Some(native) = &resume_id {
-            if !self.may_resume(provider, native) {
-                return Err("thread_not_found".into());
-            }
-            // Refused before the thread exists, so no client sees one appear and vanish.
-            if provider == Provider::Antigravity && antigravity_desktop_only(native) {
-                return Err("antigravity_desktop_only".into());
-            }
+        let native = resume_id.as_deref().map(|id| {
+            if provider == Provider::Codex { codex_thread_id(id) } else { id }
+        });
+        if let Some(native) = native
+            && !self.may_resume(provider, native)
+        {
+            return Err("thread_not_found".into());
         }
         if let Some(from) = &continue_from
             && !self.may_resume(from.provider, &from.session_id)
         {
             return Err("thread_not_found".into());
         }
+        // For a resume with no explicit folder, resolve the archive once after reservation.
+        let cwd = if api_agent::enabled(&settings) {
+            let root = api_agent::workspace(cwd.as_deref())?;
+            Some(root.into_os_string().into_string().map_err(|_| "workspace_required")?)
+        } else {
+            cwd.filter(|dir| !dir.trim().is_empty())
+        };
+        let (cwd, moved) = if cwd.is_none() && native.is_some() {
+            (None, false)
+        } else {
+            locate_cwd(cwd, self.is_remote(), past, self.inner.workspace_home.as_deref())?
+        };
         let isolate = create_worktree && resume_id.is_none();
         let scope = self.remote_scope.map(|s| (s.write, s.approvals));
         let args = json!([
             scope,
             provider,
             cwd,
-            resume_id,
+            native,
             continue_from,
             settings,
             initial_prompt,
@@ -1740,7 +2277,7 @@ impl HarnessManager {
                 if self.summary(&t.thread_id)?.epoch != t.epoch {
                     return Err("thread_not_found".into());
                 }
-                Ok(*t)
+                Ok(self.project_summary(*t))
             }
             _ => Err("command_id_conflict".into()),
         }
@@ -1757,19 +2294,7 @@ impl HarnessManager {
             if !self.visible(runtime) || snapshot.thread.provider != from.provider {
                 return Err("thread_not_found".into());
             }
-            let mut messages: Vec<_> = snapshot.items.iter().rev()
-                .filter(|i| i.kind == ChatItemKind::Message
-                    && matches!(i.role, ChatRole::User | ChatRole::Assistant)
-                    && !i.text.trim().is_empty())
-                .take(PREAMBLE_TURNS)
-                .map(|i| (i.role == ChatRole::User, clip(&i.text, PREAMBLE_TURN_CHARS)))
-                .collect();
-            messages.reverse();
-            return Ok(host::PriorSession {
-                title: snapshot.thread.title.clone(),
-                cwd: snapshot.thread.cwd.clone(),
-                messages,
-            });
+            return Ok(prior_from_snapshot(snapshot));
         }
         let prior = Self::archived(from.provider, &from.session_id).await;
         if !self.may_resume(from.provider, &from.session_id) {
@@ -1779,6 +2304,12 @@ impl HarnessManager {
     }
     /// Show what was said before this thread existed. `--resume` replays nothing.
     fn seed_history(&self, id: &str, prior: &host::PriorSession) {
+        if let Some(runtime) = self.threads_mut().get_mut(id)
+            && api_agent::enabled(&runtime.state.snapshot.thread.settings)
+        {
+            runtime.native_history.seed(runtime.state.snapshot.thread.provider,
+                prior.messages.iter().map(|(user, text)| (*user, text.as_str())));
+        }
         let said = prior.messages.iter().filter(|(_, text)| !text.trim().is_empty());
         for (n, (user, text)) in said.enumerate() {
             let mut i = item(format!("hist:{n}"), None, ChatItemKind::Message, Value::Null);
@@ -1795,15 +2326,28 @@ impl HarnessManager {
             return Err("shutdown".into());
         }
         let NewThread {
-            cwd,
+            mut cwd,
             resume,
-            moved,
+            mut moved,
             continue_from,
-            settings,
+            mut settings,
             prompt,
         } = new;
         let mut prompt = prompt.filter(|p| !p.trim().is_empty());
         let provider = settings.provider();
+        let recover_cwd = cwd.is_none() && resume.is_some();
+        let mut reopened = None;
+        if let Some(archive_id) = resume.as_deref().filter(|_| recover_cwd) {
+            // A Codex rollout filename is the archive key. Only the RPC takes its UUID.
+            reopened = Self::archived(provider, archive_id).await;
+            (cwd, moved) = locate_cwd(
+                reopened.as_ref().and_then(|p| p.cwd.clone()),
+                self.is_remote(), true, self.inner.workspace_home.as_deref(),
+            )?;
+            if !self.may_resume(provider, archive_id) {
+                return Err("thread_not_found".into());
+            }
+        }
         let mut prior = None;
         let mut preamble = None;
         if let Some(from) = &continue_from {
@@ -1813,29 +2357,31 @@ impl HarnessManager {
             prior = Some(earlier);
         }
         let mut id = uid();
-        let mut generation = String::new();
+        let native_api = api_agent::enabled(&settings);
+        let mut generation = uid();
         let mut native = resume.clone();
         let mut model = settings.model().map(str::to_owned);
         let mut history = Value::Null;
-        let codex_guard = if provider == Provider::Codex {
+        let codex_guard = if provider == Provider::Codex && !native_api {
             Some(self.inner.codex.lifecycle.read().await)
         } else {
             None
         };
-        let create_guard = if provider == Provider::Codex {
+        let create_guard = if provider == Provider::Codex && !native_api {
             Some(self.inner.codex_create.lock().await)
         } else {
             None
         };
-        if let ProviderSettings::Codex(s) = &settings {
-            if resume
-                .as_ref()
-                .is_some_and(|id| self.threads().contains_key(id))
-            {
+        if !native_api && let ProviderSettings::Codex(s) = &mut settings {
+            let resume = resume.as_deref().map(codex_thread_id);
+            if resume.is_some_and(|id| self.threads().contains_key(id)) {
                 return Err("thread_already_open".into());
             }
             let p = self.inner.codex.connection(self).await?;
-            let result = codex::open(&p, cwd.as_deref(), resume.as_deref(), s).await?;
+            let result = codex::open(&p, cwd.as_deref(), resume, s).await?;
+            if resume.is_none() {
+                codex::hydrate_started(&result, s);
+            }
             id = string(&result["thread"], "id").ok_or("missing thread.id")?;
             history = result["thread"]["turns"].clone();
             model = string(&result, "model").or(model);
@@ -1867,6 +2413,7 @@ impl HarnessManager {
             model,
             last_error: None,
             remote_shared: true,
+            api_credit_route: None,
         };
         let epoch = thread.epoch.clone();
         self.insert(thread.clone(), generation)?;
@@ -1874,6 +2421,7 @@ impl HarnessManager {
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
         let cwd = cwd.as_deref();
         let launched = match &settings {
+            _ if native_api => Ok(()),
             ProviderSettings::Codex(_) => {
                 codex::restore(self, &id, &history);
                 Ok(())
@@ -1890,8 +2438,8 @@ impl HarnessManager {
                 };
                 let reopened = async {
                     match &resume {
-                        Some(native) => Self::archived(provider, native).await,
-                        None => None,
+                        Some(native) if !recover_cwd => Self::archived(provider, native).await,
+                        _ => reopened,
                     }
                 };
                 let (mut launched, reopened) = tokio::join!(launch(resume.as_deref()), reopened);
@@ -1943,6 +2491,13 @@ impl HarnessManager {
 
     /// Remove a thread, withdraw its approvals and stop the process only it uses.
     async fn discard(&self, id: &str, epoch: &str) -> Result<()> {
+        let current = self.summary(id)?;
+        if current.epoch != epoch {
+            return Err("thread_not_found".into());
+        }
+        if api_agent::enabled(&current.settings) {
+            self.stop_native_turn(id).await;
+        }
         // Keep the native conversation reserved until its dedicated child has exited.
         let pipe = {
             let mut threads = self.threads_mut();
@@ -1950,6 +2505,13 @@ impl HarnessManager {
                 .filter(|r| self.visible(r) && r.state.snapshot.epoch == epoch)
                 .ok_or("thread_not_found")?;
             thread.closing = true;
+            if let Some(pipe) = lock(&self.inner.children).get(&thread.generation) {
+                lock(&pipe.codex_aliases).remove(id);
+            }
+            if let Some(cancel) = thread.native_cancel.take() {
+                cancel.send_replace(true);
+            }
+            thread.native_history = Default::default();
             if thread.state.snapshot.thread.provider == Provider::Codex {
                 None // The app-server is shared.
             } else {
@@ -1962,6 +2524,7 @@ impl HarnessManager {
             }
             a.thread != id
         });
+        self.revoke_claude_api_session(id);
         if let Some(pipe) = pipe {
             // A disconnected HTTP caller must not leave the conversation reserved.
             let m = self.clone();
@@ -2021,7 +2584,7 @@ impl HarnessManager {
         if thread.epoch != epoch {
             return Err("thread_not_found".into());
         }
-        if thread.provider == Provider::Codex && let Some(turn) = thread.active_turn_id {
+        if !api_agent::enabled(&thread.settings) && thread.provider == Provider::Codex && let Some(turn) = thread.active_turn_id {
             let pipe = self.pipe(id)?;
             codex::call(&pipe, "turn/interrupt", json!({"threadId":id,"turnId":turn})).await?;
         }
@@ -2074,6 +2637,7 @@ impl HarnessManager {
                     lock(&m.inner.children).get(&t.generation).cloned()
                 };
                 if let Some(pipe) = pipe {
+                    m.revoke_claude_api_session(&id);
                     pipe.close().await;
                 }
             });
@@ -2131,9 +2695,23 @@ impl HarnessManager {
         attachments: &[AttachmentRef],
     ) -> Result<String> {
         let mut thread = self.summary(id)?;
-        self.authorize_turn(&thread.settings)?;
+        let next = settings.as_ref().unwrap_or(&thread.settings);
+        // Allow a device to leave credit mode without authorizing a billed turn.
+        self.authorize_turn(next)?;
+        if next != &thread.settings && thread.settings.api_credit_account_id().is_none() {
+            self.authorize_turn(&thread.settings)?;
+        }
         if thread.active_turn_id.is_some() {
             return Err("turn_active".into());
+        }
+        if api_agent::enabled(next) {
+            api_agent::workspace(thread.cwd.as_deref())?;
+            let images = validate_attachments(attachments)?;
+            if let Some(settings) = settings {
+                self.apply_settings(id, settings).await?;
+                thread = self.summary(id)?;
+            }
+            return self.start_native_turn(thread, prompt, &images);
         }
         // Refused before anything changes, so a bad attachment leaves the thread as it was.
         if !attachments.is_empty() {
@@ -2142,7 +2720,16 @@ impl HarnessManager {
         }
         let images = validate_attachments(attachments)?;
         if !images.is_empty() && thread.provider == Provider::Antigravity {
-            return Err("attachments_unsupported".into());
+            let acp_ready = match self.pipe(id) {
+                Ok(p) => self.inner.antigravity.acp_supports_images(&p),
+                Err(_) => antigravity::AntigravityManager::uses_acp(
+                    self.inner.workspace_home.as_deref(),
+                    self.native_id(id).as_deref(),
+                ),
+            };
+            if !acp_ready {
+                return Err("attachments_unsupported".into());
+            }
         }
         let requested = settings.is_some();
         let mut next = settings.unwrap_or_else(|| thread.settings.clone());
@@ -2189,7 +2776,9 @@ impl HarnessManager {
                 }
                 Err(e) => {
                     // Codex refused the turn, so the thread still runs with what it had.
-                    if let Some((settings, model)) = before {
+                    if let Some((settings, model)) = before
+                        && !api_agent::enabled(&settings)
+                    {
                         self.modify_summary(id, |t| {
                             t.settings = settings;
                             t.model = model;
@@ -2227,20 +2816,41 @@ impl HarnessManager {
                     }
                     _ => return Err("unsupported_provider".into()),
                 }
+                thread = self.summary(id)?;
                 self.pipe(id)?
             }
         };
         self.ensure_visible(id)?;
         // Read before the turn is announced. An image that vanished starts nothing.
+        enum OutgoingTurn {
+            Json(Value),
+            AcpBlocks(Vec<Value>),
+        }
         let msg = match thread.provider {
-            Provider::Claude if images.is_empty() => claude_user(&said, &[])?,
+            Provider::Claude if images.is_empty() => OutgoingTurn::Json(claude_user(&said, &[])?),
             Provider::Claude => {
                 let (said, images) = (said.clone(), images.clone());
-                tokio::task::spawn_blocking(move || claude_user(&said, &images))
-                    .await
-                    .map_err(|_| "attachment_not_found")??
+                OutgoingTurn::Json(
+                    tokio::task::spawn_blocking(move || claude_user(&said, &images))
+                        .await
+                        .map_err(|_| "attachment_not_found")??,
+                )
             }
-            _ => json!({"event":"user","message":{"content":said}}),
+                    Provider::Antigravity if self.inner.antigravity.acp_supports_images(&pipe) => {
+                        let (said, images) = (said.clone(), images.clone());
+                        OutgoingTurn::AcpBlocks(
+                            tokio::task::spawn_blocking(move || acp_image_blocks(&said, &images))
+                                .await
+                                .map_err(|_| "attachment_not_found")??,
+                        )
+                    }
+                    Provider::Antigravity if images.is_empty() && self.inner.antigravity.is_acp(&pipe) => {
+                        OutgoingTurn::AcpBlocks(acp_image_blocks(&said, &[])?)
+                    }
+                    Provider::Antigravity if !images.is_empty() => {
+                        return Err("attachments_unsupported".into());
+                    }
+            _ => OutgoingTurn::Json(json!({"event":"user","message":{"content":said}})),
         };
         let turn = uid();
         self.publish_event(
@@ -2262,7 +2872,13 @@ impl HarnessManager {
             user.metadata = json!({"attachments":shown});
         }
         self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: user });
-        if let Err(e) = pipe.send(msg).await {
+        let sent = match msg {
+            OutgoingTurn::Json(msg) => pipe.send(msg).await,
+            OutgoingTurn::AcpBlocks(blocks) => {
+                self.inner.antigravity.send_acp_turn_blocks(&pipe, &turn, blocks).await
+            }
+        };
+        if let Err(e) = sent {
             self.finish(id, &turn, "failed", Some(e.clone()));
             return Err(e);
         }
@@ -2630,12 +3246,20 @@ impl HarnessManager {
         let pipe = self.inner.codex.connection(self).await?;
         if !self.belongs(id, &pipe) {
             let previous = self.generation(id)?;
-            let restored = codex::open(&pipe, cwd, Some(id), settings).await?;
-            if restored["thread"]["id"] != id {
+            let resume = self.native_id(id);
+            let restored = codex::open(&pipe, cwd, resume.as_deref(), settings).await?;
+            let native = string(&restored["thread"], "id").ok_or("missing thread.id")?;
+            if resume.as_ref().is_some_and(|expected| expected != &native) {
                 return Err("resume_id_mismatch".into());
             }
             if !self.replace_generation(id, &previous, &pipe) {
                 return Err("thread_not_found".into());
+            }
+            if native != id {
+                lock(&pipe.codex_aliases).insert(id.into(), native.clone());
+            }
+            if resume.is_none() {
+                self.modify_summary(id, |t| t.native_resume_id = Some(native));
             }
         }
         Ok(pipe)
@@ -2650,6 +3274,9 @@ impl HarnessManager {
         argument: Option<&str>,
     ) -> Result<ThreadCommandResponse> {
         self.require_write()?;
+        if api_agent::enabled(&self.summary(id)?.settings) {
+            return Err("unsupported_in_api_mode".into());
+        }
         let command = command.trim().trim_start_matches('/').to_ascii_lowercase();
         if !codex::THREAD_COMMANDS.contains(&command.as_str()) {
             return Err("unknown_thread_command".into());
@@ -2668,7 +3295,10 @@ impl HarnessManager {
             Ok(Receipt::Command(Box::new(response)))
         });
         match done.await? {
-            Receipt::Command(response) => Ok(*response),
+            Receipt::Command(mut response) => {
+                response.thread = response.thread.map(|thread| self.project_summary(thread));
+                Ok(*response)
+            }
             _ => Err("command_id_conflict".into()),
         }
     }
@@ -2680,6 +3310,9 @@ impl HarnessManager {
         argument: Option<&str>,
     ) -> Result<ThreadCommandResponse> {
         let thread = self.summary(id)?;
+        if api_agent::enabled(&thread.settings) {
+            return Err("unsupported_in_api_mode".into());
+        }
         let ProviderSettings::Codex(settings) = &thread.settings else {
             return Err("thread_command_unsupported".into());
         };
@@ -2778,6 +3411,7 @@ impl HarnessManager {
             model: string(&forked, "model").or_else(|| parent.model.clone()),
             last_error: None,
             remote_shared: !ephemeral && parent.remote_shared,
+            api_credit_route: None,
         };
         self.insert(child.clone(), pipe.generation.clone())?;
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
@@ -2839,6 +3473,37 @@ impl HarnessManager {
             },
         )
     }
+    fn steer_item(turn: &str, input: &str) -> Payload {
+        let mut user = item(uid(), Some(turn), ChatItemKind::Message, Value::Null);
+        user.role = ChatRole::User;
+        user.text = input.into();
+        Payload::ItemUpserted { item: user }
+    }
+
+    fn withdraw_steer_approvals(&self, id: &str, turn: &str) -> Result<Vec<Value>> {
+        let withdrawn: Vec<_> = {
+            let threads = self.threads();
+            let runtime = threads.get(id).ok_or("thread_not_found")?;
+            if runtime.state.snapshot.thread.active_turn_id.as_deref() != Some(turn) {
+                return Err("turn_mismatch".into());
+            }
+            let mut pending = lock(&self.inner.approvals.pending);
+            pending.extract_if(|_, a| a.thread == id).map(|(key, a)| {
+                a.cancelled.store(true, Ordering::Release);
+                drop(a.tx);
+                (key, a.denial)
+            }).collect()
+        };
+        let mut denials = Vec::with_capacity(withdrawn.len());
+        for (approval_id, denial) in withdrawn {
+            self.publish_event(id, Some(turn), Payload::ApprovalResolved {
+                approval_id, decision: "cancel".into(),
+            });
+            denials.push(denial);
+        }
+        Ok(denials)
+    }
+
     pub async fn steer_turn(
         &self,
         id: &str,
@@ -2854,15 +3519,13 @@ impl HarnessManager {
         let args = json!(["steer", expected, prompt]);
         self.dispatch(id, cmd, args, async move {
             let thread = m.summary(&tid)?;
-            m.authorize_turn(&thread.settings)?;
-            if thread.active_turn_id.as_ref() != Some(&turn) {
-                let error = if thread.provider == Provider::Antigravity {
-                    "steer_unsupported"
-                } else {
-                    "turn_mismatch"
-                };
-                return Err(error.into());
+            if api_agent::enabled(&thread.settings) {
+                return Err("unsupported_in_api_mode".into());
             }
+            if thread.active_turn_id.as_ref() != Some(&turn) {
+                return Err("turn_mismatch".into());
+            }
+            m.authorize_turn(&thread.settings)?;
             if thread.provider == Provider::Codex && m.lacks_approvals() {
                 // Settings edits during a turn only affect the next Codex turn.
                 let threads = m.threads();
@@ -2876,22 +3539,26 @@ impl HarnessManager {
             if m.try_handle_inline_slash(&tid, &thread, &input, false, true).await?.is_some() {
                 return Ok(Receipt::Done);
             }
-            if thread.provider == Provider::Antigravity {
-                return Err("steer_unsupported".into());
-            }
-            if thread.provider == Provider::Claude {
-                // Claude reads a message that arrives mid-turn at its next step.
-                m.pipe(&tid)?.send(claude_user(&input, &[])?).await?;
-                let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
-                user.role = ChatRole::User;
-                user.text = input;
-                m.publish(&tid, Some(&turn), |r| {
-                    (r.state.snapshot.thread.active_turn_id.as_ref() == Some(&turn))
-                        .then_some(Payload::ItemUpserted { item: user })
-                });
+            let pipe = m.pipe(&tid)?;
+            if let ProviderSettings::Antigravity(settings) = &thread.settings {
+                let agy = &m.inner.antigravity;
+                if agy.is_acp(&pipe) {
+                    agy.steer_acp_turn(&m, &tid, &pipe, &turn, &input).await?;
+                } else {
+                    agy.steer_stream_turn(&m, &tid, &pipe, &turn, &input, thread.cwd.as_deref(), settings).await?;
+                }
                 return Ok(Receipt::Done);
             }
-            let pipe = m.pipe(&tid)?;
+            for denial in m.withdraw_steer_approvals(&tid, &turn)? {
+                pipe.send(denial).await?;
+            }
+            if thread.provider == Provider::Claude {
+                // Publish before writing: even a CLI that answers immediately keeps
+                // the user's message above its response.
+                m.publish_event(&tid, Some(&turn), Self::steer_item(&turn, &input));
+                pipe.send(claude_user(&input, &[])?).await?;
+                return Ok(Receipt::Done);
+            }
             let params = json!({"threadId":tid,"expectedTurnId":turn,"input":[{"type":"text","text":input}]});
             codex::call(&pipe, "turn/steer", params).await?;
             Ok(Receipt::Done)
@@ -2907,6 +3574,10 @@ impl HarnessManager {
             let active = t.active_turn_id.ok_or("no_active_turn")?;
             if expected.is_some_and(|s| s != active) {
                 return Err("turn_mismatch".into());
+            }
+            if api_agent::enabled(&t.settings) {
+                m.stop_native_turn(&tid).await;
+                return Ok(Receipt::Done);
             }
             let p = m.pipe(&tid)?;
             // Publish first: the reader may see the turn end before the request returns,
@@ -2938,12 +3609,13 @@ impl HarnessManager {
                         other => other.map(|_| ()),
                     }
                 }
-                // agy has no interrupt request. Ending the process ends the turn, and
-                // the next turn resumes the conversation in a new one.
-                Provider::Antigravity => {
-                    p.close().await;
-                    Ok(())
-                }
+                Provider::Antigravity => match m.inner.antigravity.cancel_acp(&p).await {
+                    Some(result) => result,
+                    None => {
+                        p.close().await;
+                        Ok(())
+                    }
+                },
             };
             if let Err(e) = stopped {
                 m.publish(&tid, Some(&active), |r| {
@@ -2970,6 +3642,17 @@ impl HarnessManager {
         self.pin_remote_defaults(&mut settings);
         validate_settings(&settings)?;
         self.authorize_settings(Some(&baseline), &settings)?;
+        let billing_changed = t.settings.api_credit_account_id() != settings.api_credit_account_id();
+        if billing_changed && t.active_turn_id.is_some() {
+            return Err("turn_active".into());
+        }
+        if settings.provider() != t.provider {
+            return Err("settings_provider_mismatch".into());
+        }
+        let transport_changed = api_agent::enabled(&t.settings) != api_agent::enabled(&settings);
+        if transport_changed && api_agent::enabled(&settings) {
+            api_agent::workspace(t.cwd.as_deref())?;
+        }
         let mut resolved = None;
         match (&t.settings, &settings) {
             (ProviderSettings::Claude(old), ProviderSettings::Claude(new)) => {
@@ -2979,18 +3662,50 @@ impl HarnessManager {
                 codex::sandbox(s)?;
             }
             (ProviderSettings::Antigravity(old), ProviderSettings::Antigravity(new))
-                if old == new => {}
-            (ProviderSettings::Antigravity(_), ProviderSettings::Antigravity(_)) => {
+                if old == new || transport_changed || api_agent::enabled(&settings) => {}
+            (ProviderSettings::Antigravity(old), ProviderSettings::Antigravity(new)) => {
                 if t.active_turn_id.is_some() {
                     return Err("turn_active".into());
                 }
-                if let Ok(pipe) = self.pipe(id) {
+                if let Ok(pipe) = self.pipe(id)
+                    && self.inner.antigravity.apply_acp_settings(&pipe, old, new).await.is_err()
+                {
                     pipe.close().await;
                 }
             }
             _ => return Err("settings_provider_mismatch".into()),
         }
+        if billing_changed && (api_agent::enabled(&t.settings) || api_agent::enabled(&settings)) {
+            let old = {
+                let mut threads = self.threads_mut();
+                let r = threads.get_mut(id).ok_or("thread_not_found")?;
+                if transport_changed {
+                    if api_agent::enabled(&settings) {
+                        r.native_history.seed(t.provider, snapshot_messages(&r.state.snapshot));
+                    } else {
+                        let prior = prior_from_snapshot(&r.state.snapshot);
+                        r.preamble = (!prior.messages.is_empty())
+                            .then(|| continuation_preamble(t.provider, &prior));
+                        r.native_history = Default::default();
+                    }
+                }
+                r.last_started = None;
+                r.codex_applied = None;
+                std::mem::replace(&mut r.generation, uid())
+            };
+            let pipe = lock(&self.inner.children).get(&old).cloned();
+            if let Some(pipe) = pipe {
+                lock(&pipe.codex_aliases).remove(id);
+                if t.provider == Provider::Antigravity {
+                    pipe.close().await;
+                }
+            }
+        }
         self.modify_summary(id, |t| {
+            if billing_changed {
+                t.api_credit_route = None;
+                t.model = settings.model().map(str::to_owned);
+            }
             // The CLI names the model an alias resolved to. An unset model keeps running
             // on the one the CLI reported.
             if let Some(model) = resolved.or_else(|| settings.model().map(str::to_owned)) {
@@ -3023,7 +3738,7 @@ impl HarnessManager {
             })
             .await?
         {
-            Receipt::Created(t) => Ok(*t),
+            Receipt::Created(t) => Ok(self.project_summary(*t)),
             _ => Err("command_id_conflict".into()),
         }
     }
@@ -3052,7 +3767,7 @@ impl HarnessManager {
     }
     fn resolve_owned_approval(&self, id: &str, resolution: ApprovalResolution) -> Result<String> {
         self.require_approvals()?;
-        let (thread, decision) = {
+        let pending = {
             let threads = self.threads();
             let mut pending = lock(&self.inner.approvals.pending);
             let a = pending.get(id).ok_or(if self.is_remote() {
@@ -3060,8 +3775,12 @@ impl HarnessManager {
             } else {
                 "approval_not_pending"
             })?;
-            if !threads.get(&a.thread).is_some_and(|t| self.visible(t)) {
-                return Err("thread_not_found".into());
+            let thread = threads.get(&a.thread).filter(|t| self.visible(t)).ok_or("thread_not_found")?;
+            if self.is_remote()
+                && (a.api_turn.is_some() || thread.state.snapshot.thread.settings.api_credit_account_id().is_some())
+                && !matches!(resolution.decision.as_str(), "deny" | "decline" | "cancel")
+            {
+                return Err("api_credit_mode_desktop_only".into());
             }
             if resolution.revision != Some(a.revision)
                 || !a.options.iter().any(|o| o.id == resolution.decision)
@@ -3078,30 +3797,29 @@ impl HarnessManager {
             {
                 return Err("unrequested_permissions".into());
             }
-            if !threads
-                .get(&a.thread)
-                .is_some_and(|t| t.generation == a.generation)
+            let live_transport = match &a.api_turn {
+                Some(turn) => thread.state.snapshot.thread.active_turn_id.as_ref() == Some(turn)
+                    && thread.native_cancel.as_ref().is_some_and(|c| !*c.borrow()),
+                None => lock(&self.inner.children).get(&a.generation).is_some_and(|p| p.alive()),
+            };
+            if thread.generation != a.generation
                 || Instant::now() >= a.deadline
-                || !lock(&self.inner.children)
-                    .get(&a.generation)
-                    .is_some_and(|p| p.alive())
+                || !live_transport
             {
                 return Err("approval_expired".into());
             }
-            let a = pending.remove(id).ok_or("approval_not_pending")?;
-            let decision = resolution.decision.clone();
-            a.tx.send(resolution).map_err(|_| "approval_closed")?;
-            (a.thread, decision)
+            pending.remove(id).ok_or("approval_not_pending")?
         };
-        self.publish_event(
-            &thread,
-            None,
-            Payload::ApprovalResolved {
-                approval_id: id.into(),
-                decision,
-            },
-        );
-        Ok(thread)
+        let payload = Payload::ApprovalResolved {
+            approval_id: id.into(), decision: resolution.decision.clone(),
+        };
+        self.publish(&pending.thread, pending.api_turn.as_deref(), |r| {
+            (r.generation == pending.generation && pending.api_turn.as_ref().is_none_or(
+                |turn| r.state.snapshot.thread.active_turn_id.as_ref() == Some(turn)
+            )).then_some(payload)
+        });
+        pending.tx.send(Some(resolution)).map_err(|_| "approval_closed")?;
+        Ok(pending.thread)
     }
     fn cancel_native(&self, p: &Pipe, native: &Value, thread: Option<&str>) {
         let mut pending = lock(&self.inner.approvals.pending);
@@ -3129,6 +3847,7 @@ impl HarnessManager {
         );
     }
     fn disconnected(&self, p: &Pipe) {
+        self.inner.antigravity.disconnected(p);
         let threads: Vec<_> = self
             .threads()
             .iter()
@@ -3174,7 +3893,7 @@ impl HarnessManager {
         native: Value,
         mut a: ApprovalRequest,
         lifetime: Duration,
-        reply: impl FnOnce(Option<ApprovalResolution>) -> Value + Send + 'static,
+        reply: impl FnOnce(Option<ApprovalResolution>) -> Value + Clone + Send + 'static,
     ) {
         self.cancel_native(p, &native, Some(&a.thread_id));
         a.revision = p.revision.fetch_add(1, Ordering::Relaxed);
@@ -3188,6 +3907,8 @@ impl HarnessManager {
         let deadline = Instant::now() + lifetime.min(APPROVAL_TIMEOUT);
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = PendingApproval {
+            api_turn: None,
+            denial: reply.clone()(None),
             cancelled: cancelled.clone(),
             claude_questions: (a.provider == Provider::Claude && a.kind == ApprovalKind::UserInput)
                 .then(|| a.questions.clone()),
@@ -3232,7 +3953,7 @@ impl HarnessManager {
                         if expired && let Some(inner)=inner {
                             HarnessManager::local(inner).publish_event(&thread,None,Payload::ApprovalResolved{approval_id:id,decision:TIMEOUT_DECISION.into()});
                             // Nobody declined. The provider reply says so and ends the turn.
-                            Some(Ok(ApprovalResolution{decision:TIMEOUT_DECISION.into(),answers:None,updated_input:None,revision:None}))
+                            Some(Ok(Some(ApprovalResolution{decision:TIMEOUT_DECISION.into(),answers:None,updated_input:None,revision:None})))
                         } else {
                             // Another task claimed the entry first. Honor its terminal decision.
                             Some(rx.await)
@@ -3240,7 +3961,7 @@ impl HarnessManager {
                     }
                 };
                 match received {
-                    Some(Ok(d)) => Some(d),
+                    Some(Ok(d)) => d,
                     Some(Err(_)) if cancelled.load(Ordering::Acquire) => return,
                     _ => None,
                 }
@@ -3258,6 +3979,15 @@ impl HarnessManager {
 
     pub async fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::Release);
+        let threads: Vec<_> = self.threads().iter().filter(|(_, r)| api_agent::enabled(&r.state.snapshot.thread.settings))
+            .map(|(id, _)| id.clone()).collect();
+        let owner = Self::local(self.inner.clone());
+        for id in threads {
+            owner.stop_native_turn(&id).await;
+            if let Some(r) = self.threads_mut().get_mut(&id) {
+                r.native_history = Default::default();
+            }
+        }
         let pipes: Vec<_> = lock(&self.inner.children).values().cloned().collect();
         for p in &pipes {
             p.stop.send_replace(true);
@@ -3279,17 +4009,32 @@ impl HarnessManager {
         Ok(lock(&self.pipe(id)?.stderr).len())
     }
 }
-/// A user message for the Claude CLI: each image as a base64 block, then the text.
-fn claude_user(text: &str, images: &[Image]) -> Result<Value> {
+fn encoded_image(image: &Image) -> Result<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = std::fs::read(&image.path).map_err(|_| "attachment_not_found")?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err("attachment_too_large".into());
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
+pub(super) fn acp_image_blocks(text: &str, images: &[Image]) -> Result<Vec<Value>> {
     let mut content = Vec::with_capacity(images.len() + 1);
     for image in images {
-        let bytes = std::fs::read(&image.path).map_err(|_| "attachment_not_found")?;
-        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-            return Err("attachment_too_large".into());
-        }
+        content.push(json!({"type":"image","data":encoded_image(image)?,"mimeType":image.mime}));
+    }
+    if !text.is_empty() || images.is_empty() {
+        content.push(json!({"type":"text","text":text}));
+    }
+    Ok(content)
+}
+
+/// A user message for the Claude CLI: each image as a base64 block, then the text.
+fn claude_user(text: &str, images: &[Image]) -> Result<Value> {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for image in images {
         content.push(json!({"type":"image","source":
-            {"type":"base64","media_type":image.mime,"data":STANDARD.encode(bytes)}}));
+            {"type":"base64","media_type":image.mime,"data":encoded_image(image)?}}));
     }
     content.push(json!({"type":"text","text":text}));
     Ok(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null}))
@@ -3352,4 +4097,36 @@ fn permission_subset(chosen: &Value, requested: &Value) -> bool {
     chosen
         .as_object()
         .is_some_and(|fields| fields.iter().all(|(k, v)| requested.get(k) == Some(v)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_keeps_forty_substantive_turns_within_budget() {
+        let prior = host::PriorSession {
+            title: "Project".into(),
+            cwd: None,
+            messages: (0..41).map(|n| (true, format!("turn {n}: {}", "abcd ".repeat(200)))).collect(),
+        };
+        let prompt = continuation_preamble(Provider::Codex, &prior);
+        assert!(!prompt.contains("turn 0:"));
+        assert!(prompt.contains("turn 1:") && prompt.contains("turn 40:"));
+        assert!(prompt.len() > 40_000 && prompt.len() < 48 * 1024);
+    }
+
+    #[test]
+    fn acp_prompt_orders_images_and_omits_empty_captions() {
+        let path = std::env::temp_dir().join(uid());
+        std::fs::write(&path, [0, 1, 255]).unwrap();
+        let images = [Image { path: path.to_str().unwrap().into(), mime: "image/png" }];
+        let block = json!({"type":"image","data":"AAH/","mimeType":"image/png"});
+        assert_eq!(acp_image_blocks("", &images).unwrap(), [block.clone()]);
+        assert_eq!(acp_image_blocks("caption", &images).unwrap(),
+            [block, json!({"type":"text","text":"caption"})]);
+        assert_eq!(acp_image_blocks("", &[]).unwrap(), [json!({"type":"text","text":""})]);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(acp_image_blocks("", &images).unwrap_err(), "attachment_not_found");
+    }
 }

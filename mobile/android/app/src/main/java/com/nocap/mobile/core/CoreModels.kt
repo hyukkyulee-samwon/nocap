@@ -48,9 +48,9 @@ sealed interface ProviderSettings {
 }
 
 fun Provider.defaultSettings(): ProviderSettings = when (this) {
-    Provider.Codex -> ProviderSettings.Codex()
-    Provider.Claude -> ProviderSettings.Claude()
-    Provider.Antigravity -> ProviderSettings.Antigravity()
+    Provider.Codex -> ProviderSettings.Codex(approvalPolicy = "never", sandboxMode = "danger-full-access")
+    Provider.Claude -> ProviderSettings.Claude(permissionMode = "auto")
+    Provider.Antigravity -> ProviderSettings.Antigravity(mode = "auto")
 }
 
 @Serializable
@@ -242,6 +242,7 @@ data class CookOrderProjection(
     @SerialName("tier_label") val tierLabel: String,
     val urgency: String,
     @SerialName("session_remaining") val sessionRemaining: Double? = null,
+    @SerialName("session_5h_mode") val session5hMode: String? = null,
     @SerialName("weekly_remaining") val weeklyRemaining: Double? = null,
     val headline: String,
     @SerialName("is_active_local") val isActiveLocal: Boolean = false,
@@ -261,6 +262,8 @@ data class RemoteRecentSession(
     @SerialName("cli_resumable") val cliResumable: Boolean = true,
     @SerialName("message_count") val messageCount: Int = 0,
     val preview: String? = null,
+    val status: String = "",
+    @SerialName("live_activity") val liveActivity: String? = null,
 ) {
     /** Null when the Mac reports a provider this build does not know. */
     val providerKind: Provider?
@@ -270,6 +273,10 @@ data class RemoteRecentSession(
             "antigravity", "agy" -> Provider.Antigravity
             else -> null
         }
+
+    /** True while the conversation has an active turn or subagent running on the Mac. */
+    val isActive: Boolean
+        get() = status.equals("active", ignoreCase = true)
 }
 
 @Serializable
@@ -293,8 +300,14 @@ data class RemoteSessionTranscript(
     val cwd: String? = null,
     val project: String? = null,
     @SerialName("cli_resumable") val cliResumable: Boolean = true,
+    val status: String = "",
+    @SerialName("live_activity") val liveActivity: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
     val items: List<ChatItem> = emptyList(),
-)
+) {
+    val isActive: Boolean
+        get() = status.equals("active", ignoreCase = true)
+}
 
 @Serializable
 data class TranscriptReply(
@@ -338,4 +351,6 @@ data class MobileUiState(
     @SerialName("last_command_ack") val lastCommandAck: CommandAckState? = null,
     @SerialName("allow_write") val allowWrite: Boolean? = null,
     @SerialName("allow_approvals") val allowApprovals: Boolean? = null,
+    @SerialName("alert_head") val alertHead: AlertCursor? = null,
+    @SerialName("recent_alerts") val recentAlerts: List<MobileAlert> = emptyList(),
 )

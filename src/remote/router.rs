@@ -1,27 +1,178 @@
 use super::{
-    AuthenticatedDevice, RemoteAuthStore, RemoteBridge,
+    AuthenticatedDevice, RemoteAuthStore,
     auth::{AuthError, RateLimiter},
 };
 use axum::{
     Extension, Json, Router,
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State, ws::WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+        ws::{WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use chat_protocol::{ApprovalResolution, ContinueFrom, HarnessThreadSummary, Provider, ProviderSettings};
+use chat_protocol::*;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    future::pending,
+    future::{Future, pending},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, watch};
+
+pub type BridgeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The adapter supplies public projections and opaque account handles. It must
+/// enforce remote sharing and workspace policy at dispatch (including approval
+/// lookup), and apply the device scopes to every inbound WebSocket command.
+///
+/// Every mutation names the device it acts for. The router has already checked the
+/// scope each route needs. The adapter still has to hold the device to its scopes
+/// for what a request carries, such as settings that would let an agent run with
+/// nobody approving.
+pub trait RemoteBridge: Send + Sync + 'static {
+    fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>>;
+    fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>>;
+    fn alert_head(&self) -> BridgeFuture<'_, AlertCursor> {
+        Box::pin(async {
+            AlertCursor {
+                stream_id: String::new(),
+                seq: 0,
+            }
+        })
+    }
+    fn recent_alerts(&self) -> BridgeFuture<'_, Vec<MobileAlert>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn quotas(&self, _: RemoteQuotasQuery) -> BridgeFuture<'_, Result<RemoteQuotas, String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+    fn refresh_quotas(
+        &self,
+        _: RemoteRefreshQuotasReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+    fn start_5h(&self, _: RemoteStart5hReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+    fn activate_account(
+        &self,
+        _: RemoteActivateAccountReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+    fn toggle_notifications(
+        &self,
+        _: RemoteToggleNotificationsReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+    fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
+    fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
+    /// Native desktop sessions a device may resume, newest first. Never includes a
+    /// session whose thread the desktop chose not to share.
+    fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// Mac workspace folders for the device's new-chat picker, most recent first.
+    /// Like `recent_sessions`, it never reveals an unshared thread's folder.
+    fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// A read-only transcript of one native desktop session. Background workers and
+    /// sessions the desktop did not share answer `not_found`, as an unknown ID does.
+    fn session_transcript<'a>(
+        &'a self,
+        provider: Provider,
+        id: &'a str,
+    ) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> {
+        let _ = (provider, id);
+        Box::pin(async { Err("not_found".into()) })
+    }
+    /// Close a shared thread for good on behalf of a device holding the write scope.
+    fn close_thread<'a>(
+        &'a self,
+        device: AuthenticatedDevice,
+        thread_id: &'a str,
+    ) -> BridgeFuture<'a, Result<(), String>> {
+        let _ = (device, thread_id);
+        Box::pin(async { Err("thread_not_found".into()) })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create_thread(
+        &self,
+        device: AuthenticatedDevice,
+        provider: Provider,
+        cwd: Option<String>,
+        resume_id: Option<String>,
+        settings: Option<ProviderSettings>,
+        initial_prompt: Option<String>,
+        command_id: String,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>>;
+    fn create_thread_from_request(
+        &self,
+        device: AuthenticatedDevice,
+        request: Create,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+        if request.create_worktree || request.continue_from.is_some() {
+            return Box::pin(async { Err("unsupported_thread_options".into()) });
+        }
+        self.create_thread(
+            device,
+            request.provider,
+            request.cwd,
+            request.resume_id,
+            request.settings,
+            request.initial_prompt,
+            request.command_id,
+        )
+    }
+    fn send_turn(
+        &self,
+        device: AuthenticatedDevice,
+        thread_id: String,
+        prompt: String,
+        settings: Option<ProviderSettings>,
+        command_id: String,
+    ) -> BridgeFuture<'_, Result<Option<String>, String>>;
+    fn steer_turn(
+        &self,
+        device: AuthenticatedDevice,
+        thread_id: String,
+        expected_turn_id: String,
+        prompt: String,
+        command_id: String,
+    ) -> BridgeFuture<'_, Result<(), String>>;
+    fn interrupt_turn(
+        &self,
+        device: AuthenticatedDevice,
+        thread_id: String,
+        turn_id: Option<String>,
+        command_id: String,
+    ) -> BridgeFuture<'_, Result<(), String>>;
+    fn resolve_approval(
+        &self,
+        device: AuthenticatedDevice,
+        approval_id: String,
+        resolution: ApprovalResolution,
+    ) -> BridgeFuture<'_, Result<(), String>>;
+    fn activate_codex_account(
+        &self,
+        account_id: String,
+    ) -> BridgeFuture<'_, Result<String, String>>;
+    fn handle_ws(
+        &self,
+        socket: WebSocket,
+        device: AuthenticatedDevice,
+        revoke_rx: broadcast::Receiver<String>,
+    ) -> BridgeFuture<'_, ()>;
+}
 
 /// How long a bridge gets to close a revoked device's socket by itself.
 const REVOCATION_GRACE: Duration = Duration::from_millis(250);
@@ -46,6 +197,10 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/threads/{id}/interrupt", post(interrupt_turn))
         .route("/api/remote/threads/{id}", delete(close_thread))
         .route("/api/remote/accounts/activate-codex", post(activate))
+        .route("/api/remote/quotas/refresh", post(refresh_quotas))
+        .route("/api/remote/quotas/start-5h", post(start_5h))
+        .route("/api/remote/accounts/activate", post(activate_account))
+        .route("/api/remote/notifications", post(toggle_notifications))
         .route_layer(middleware::from_fn(require_write));
     let approvals = Router::new()
         .route("/api/remote/approvals/{id}", post(resolve_approval))
@@ -55,6 +210,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
             "/api/remote/health",
             get(|| async { Json(json!({"ok": true})) }),
         )
+        .route("/api/remote/quotas", get(quotas))
         .route("/api/remote/bootstrap", get(bootstrap))
         .route("/api/remote/sessions", get(recent_sessions))
         .route(
@@ -252,11 +408,20 @@ struct Pair {
     device_name: String,
     #[serde(default)]
     client_nonce: Option<String>,
+    #[serde(default)]
+    replace_device_id: Option<String>,
+    #[serde(default)]
+    replace_proof: Option<String>,
 }
 
 async fn pair(State(s): State<GatewayState>, Payload(p): Payload<Pair>) -> Response {
     match tokio::task::spawn_blocking(move || {
-        s.auth.redeem_invite_with_nonce(&p.code, &p.device_name, p.client_nonce.as_deref())
+        s.auth.redeem_invite_with_options(
+            &p.code,
+            &p.device_name,
+            p.client_nonce.as_deref(),
+            p.replace_device_id.as_deref().zip(p.replace_proof.as_deref()),
+        )
     }).await {
         Ok(Ok(issued)) => Json(issued).into_response(),
         Ok(Err(AuthError::Unauthorized)) => unauthorized(),
@@ -321,6 +486,25 @@ async fn bootstrap(
         s.bridge.recent_sessions(),
         s.bridge.recent_cwds()
     );
+    let mut alert_head = s.bridge.alert_head().await;
+    let mut recent_alerts = s.bridge.recent_alerts().await;
+    recent_alerts.retain(|alert| match &alert.target {
+        MobileAlertTarget::Thread {
+            thread_id,
+            thread_epoch,
+            ..
+        } => threads.iter().any(|thread| {
+            thread.thread_id == *thread_id
+                && thread_epoch
+                    .as_ref()
+                    .is_none_or(|epoch| *epoch == thread.epoch)
+        }),
+        _ => true,
+    });
+    // A publish between the two bridge reads may already be in the returned tail.
+    if let Some(last) = recent_alerts.last() {
+        alert_head.seq = alert_head.seq.max(last.seq);
+    }
     // The scopes can change after pairing. This is where the device learns its current ones.
     let device = json!({
         "device_id": device.device_id,
@@ -333,8 +517,53 @@ async fn bootstrap(
         "threads": threads,
         "recent_sessions": recent_sessions,
         "recent_cwds": recent_cwds,
+        "alert_head": alert_head,
+        "recent_alerts": recent_alerts,
         "device": device,
     }))
+}
+
+fn quota_response<T: serde::Serialize>(result: Result<T, String>) -> Response {
+    match result {
+        Ok(data) => Json(data).into_response(),
+        Err(reason) if reason == "unavailable" => unavailable(),
+        Err(reason) if reason == "account_not_found" => {
+            error(StatusCode::NOT_FOUND, "account not found")
+        }
+        Err(_) => error(StatusCode::CONFLICT, "quota action failed"),
+    }
+}
+
+async fn quotas(State(s): State<GatewayState>, Query(q): Query<RemoteQuotasQuery>) -> Response {
+    quota_response(s.bridge.quotas(q).await)
+}
+
+async fn refresh_quotas(
+    State(s): State<GatewayState>,
+    Payload(req): Payload<RemoteRefreshQuotasReq>,
+) -> Response {
+    quota_response(s.bridge.refresh_quotas(req).await)
+}
+
+async fn start_5h(
+    State(s): State<GatewayState>,
+    Payload(req): Payload<RemoteStart5hReq>,
+) -> Response {
+    quota_response(s.bridge.start_5h(req).await)
+}
+
+async fn activate_account(
+    State(s): State<GatewayState>,
+    Payload(req): Payload<RemoteActivateAccountReq>,
+) -> Response {
+    quota_response(s.bridge.activate_account(req).await)
+}
+
+async fn toggle_notifications(
+    State(s): State<GatewayState>,
+    Payload(req): Payload<RemoteToggleNotificationsReq>,
+) -> Response {
+    quota_response(s.bridge.toggle_notifications(req).await)
 }
 
 async fn recent_sessions(State(s): State<GatewayState>) -> Response {
@@ -366,7 +595,7 @@ async fn snapshot(State(s): State<GatewayState>, Path(id): Path<String>) -> Resp
         Some(snapshot) if snapshot.thread.remote_shared && snapshot.thread.thread_id == id => {
             Json(snapshot).into_response()
         }
-        _ => error(StatusCode::NOT_FOUND, "thread not found"),
+        _ => error(StatusCode::NOT_FOUND, "thread_not_found"),
     }
 }
 
@@ -378,6 +607,7 @@ fn command_failed(reason: &str) -> Response {
         // The request asked for more than the device's scopes cover.
         "permission_denied" => error(StatusCode::FORBIDDEN, "access denied"),
         "approval_scope_required" => error(StatusCode::FORBIDDEN, "approval access required"),
+        "api_credit_mode_desktop_only" => error(StatusCode::FORBIDDEN, "api_credit_mode_desktop_only"),
         "worktree_create_failed" => error(StatusCode::INTERNAL_SERVER_ERROR, "worktree_create_failed"),
         "not_a_git_repo" => error(StatusCode::BAD_REQUEST, "not_a_git_repo"),
         "git_repo_has_no_commits" => error(StatusCode::BAD_REQUEST, "git_repo_has_no_commits"),
@@ -543,6 +773,7 @@ async fn chat(
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |socket| async move {
+            let _ws_guard = s.auth.track_ws_connection(&device_id);
             let bridge = s.bridge.handle_ws(socket, device, bridge_rx);
             tokio::pin!(bridge);
             tokio::select! {

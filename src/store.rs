@@ -14,6 +14,55 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+#[derive(Debug)]
+pub enum ActivateApiCreditError {
+    NotFound,
+    Ineligible(ApiCreditPinReason),
+    Persist(String),
+}
+
+#[derive(Debug)]
+pub enum ApiCreditPinReason {
+    Disabled,
+    MissingKey,
+    NoAllowance,
+    Exhausted,
+}
+
+impl ActivateApiCreditError {
+    pub fn message(&self, lang: &str) -> String {
+        use ApiCreditPinReason::*;
+        let ko = lang == "ko";
+        let (en, kr) = match self {
+            Self::NotFound => ("Account not found.", "계정을 찾을 수 없습니다."),
+            Self::Ineligible(Disabled) => (
+                "A disabled account cannot be pinned.",
+                "비활성화된 계정은 API 우선 계정으로 지정할 수 없습니다.",
+            ),
+            Self::Ineligible(MissingKey) => (
+                "Register this account's API key in macOS Keychain first.",
+                "먼저 이 계정의 API 키를 macOS Keychain에 등록해 주세요.",
+            ),
+            Self::Ineligible(NoAllowance) => (
+                "This account has no monthly free API credits.",
+                "월간 무료 API 크레딧이 없는 계정입니다.",
+            ),
+            Self::Ineligible(Exhausted) => (
+                "This account has exhausted its free credits for this cycle.",
+                "이번 주기 무료 크레딧이 소진되었거나 한도에 도달한 계정입니다.",
+            ),
+            Self::Persist(detail) => {
+                return if ko {
+                    format!("API 우선 계정 설정을 저장하지 못했습니다. {detail}")
+                } else {
+                    format!("Could not save API credit pin settings. {detail}")
+                };
+            }
+        };
+        if ko { kr } else { en }.to_owned()
+    }
+}
+
 pub struct Store {
     path: PathBuf,
     data: RwLock<PersistedStore>,
@@ -25,6 +74,10 @@ pub struct Store {
 impl Store {
     pub fn load() -> Self {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self::load_from_base(base)
+    }
+
+    fn load_from_base(base: PathBuf) -> Self {
         let dir = base.join("nocap");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("store.json");
@@ -92,10 +145,33 @@ impl Store {
             dirty = true;
         }
 
+        let previous_pins = data.active_api_accounts.len();
+        data.active_api_accounts.retain(|provider, id| {
+            data.accounts
+                .iter()
+                .any(|a| a.id == *id && a.enabled && a.provider == *provider)
+                && data
+                    .api_credit_vaults
+                    .get(id)
+                    .is_some_and(|meta| meta.has_key)
+        });
+        dirty |= data.active_api_accounts.len() != previous_pins;
+
         if dirty && !load_failed {
             let _ = write_json_atomic_0600(&path, &data);
         }
 
+        Self::from_data(path, data, load_failed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fixture(data: PersistedStore) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("nocap-store-test-{}.json", uuid::Uuid::new_v4()));
+        Self::from_data(path, data, false)
+    }
+
+    fn from_data(path: PathBuf, data: PersistedStore, load_failed: bool) -> Self {
         Self {
             path,
             data: RwLock::new(data),
@@ -203,6 +279,11 @@ impl Store {
         let merged = {
             let existing = &mut guard.accounts[idx];
             existing.windows = synced.windows.clone();
+            if synced.last_error.is_none() && synced.is_weekly_only() {
+                existing
+                    .windows
+                    .retain(|w| !matches!(w.id.as_str(), "manual-session" | "five_hour"));
+            }
             existing.api_banked_resets = synced.api_banked_resets.clone();
             existing.extra_credits_balance = synced.extra_credits_balance;
             existing.profile_stats = synced.profile_stats.clone();
@@ -219,13 +300,13 @@ impl Store {
             {
                 existing.credentials = synced.credentials.clone();
             }
-            // Merge provider-synced billing renewal date & auto_renew unless user manually pinned it
-            if existing.billing.renewal_source.as_deref() != Some("manual")
-                && matches!(
-                    synced.billing.renewal_source.as_deref(),
-                    Some("api" | "api_anchor")
-                )
-            {
+            let source = existing.billing.renewal_source.as_deref();
+            let merge_billing = match synced.billing.renewal_source.as_deref() {
+                Some("api") => source != Some("manual"),
+                Some("api_anchor") => matches!(source, None | Some("api_anchor")),
+                _ => false,
+            };
+            if merge_billing {
                 existing.billing.renewal_day = synced.billing.renewal_day;
                 existing.billing.next_renewal_date = synced.billing.next_renewal_date.clone();
                 existing.billing.auto_renew = synced.billing.auto_renew;
@@ -284,17 +365,29 @@ impl Store {
     where
         F: FnOnce(&mut AccountRecord),
     {
+        self.update_account_if_changed(id, |account| {
+            f(account);
+            (account.clone(), true)
+        })
+        .await
+    }
+
+    /// Check and update the same account under the write lock. The callback reports
+    /// whether it changed the account so read-only polling outcomes skip persistence.
+    pub async fn update_account_if_changed<T>(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut AccountRecord) -> (T, bool),
+    ) -> Result<Option<T>, String> {
         let mut guard = self.data.write().await;
-        let updated = if let Some(acc) = guard.accounts.iter_mut().find(|a| a.id == id) {
-            f(acc);
-            Some(acc.clone())
-        } else {
-            None
+        let Some(account) = guard.accounts.iter_mut().find(|a| a.id == id) else {
+            return Ok(None);
         };
-        if updated.is_some() {
+        let (result, changed) = update(account);
+        if changed {
             self.persist_locked(&guard).await?;
         }
-        Ok(updated)
+        Ok(Some(result))
     }
 
     pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
@@ -304,9 +397,119 @@ impl Store {
         let removed = guard.accounts.len() < before;
         if removed {
             guard.usage_ledger.remove(id);
+            guard.api_credit_vaults.remove(id);
+            guard.active_api_accounts.retain(|_, v| v != id);
             self.persist_locked(&guard).await?;
         }
         Ok(removed)
+    }
+
+    pub async fn update_api_credit_vault<F, T>(
+        &self,
+        account_id: &str,
+        update: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut Option<crate::models::ApiCreditVaultMeta>) -> T,
+    {
+        let mut guard = self.data.write().await;
+        let before = guard.api_credit_vaults.get(account_id).cloned();
+        let mut entry = before.clone();
+        let out = update(&mut entry);
+        if entry.is_some() && !guard.accounts.iter().any(|a| a.id == account_id) {
+            return Err("account not found".into());
+        }
+        if entry == before {
+            return Ok(out);
+        }
+        let has_key = entry.as_ref().is_some_and(|m| m.has_key);
+        let previous_pins = guard.active_api_accounts.clone();
+        match entry {
+            Some(meta) => {
+                guard.api_credit_vaults.insert(account_id.to_owned(), meta);
+            }
+            None => {
+                guard.api_credit_vaults.remove(account_id);
+            }
+        }
+        if !has_key {
+            guard.active_api_accounts.retain(|_, v| v != account_id);
+        }
+        if let Err(error) = self.persist_locked(&guard).await {
+            guard.api_credit_vaults.remove(account_id);
+            guard
+                .api_credit_vaults
+                .extend(before.map(|meta| (account_id.to_owned(), meta)));
+            guard.active_api_accounts = previous_pins;
+            return Err(error);
+        }
+        Ok(out)
+    }
+
+    pub async fn activate_api_credit_account(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<crate::models::ProviderKind, ActivateApiCreditError> {
+        let mut guard = self.data.write().await;
+        let Some(acc) = guard.accounts.iter().find(|a| a.id == account_id) else {
+            return Err(ActivateApiCreditError::NotFound);
+        };
+        use ActivateApiCreditError::Ineligible;
+        if !acc.enabled {
+            return Err(Ineligible(ApiCreditPinReason::Disabled));
+        }
+        let Some(meta) = guard
+            .api_credit_vaults
+            .get(account_id)
+            .filter(|m| m.has_key)
+        else {
+            return Err(Ineligible(ApiCreditPinReason::MissingKey));
+        };
+        let (allowance, exhausted) =
+            crate::api_credits::account_credit_limits(acc, &guard, meta, now);
+        if allowance <= 0.0 {
+            return Err(Ineligible(ApiCreditPinReason::NoAllowance));
+        }
+        if exhausted {
+            return Err(Ineligible(ApiCreditPinReason::Exhausted));
+        }
+        let provider = acc.provider;
+        let changed =
+            guard.active_api_accounts.get(&provider).map(String::as_str) != Some(account_id);
+        if changed {
+            let previous = guard
+                .active_api_accounts
+                .insert(provider, account_id.to_owned());
+            if let Err(error) = self.persist_locked(&guard).await {
+                guard.active_api_accounts.remove(&provider);
+                guard
+                    .active_api_accounts
+                    .extend(previous.map(|id| (provider, id)));
+                return Err(ActivateApiCreditError::Persist(error));
+            }
+        }
+        Ok(provider)
+    }
+
+    pub async fn clear_api_credit_pin(
+        &self,
+        account_id: &str,
+    ) -> Result<bool, ActivateApiCreditError> {
+        let mut guard = self.data.write().await;
+        if !guard.accounts.iter().any(|acc| acc.id == account_id) {
+            return Err(ActivateApiCreditError::NotFound);
+        }
+        let previous = guard.active_api_accounts.clone();
+        guard.active_api_accounts.retain(|_, v| v != account_id);
+        if guard.active_api_accounts.len() == previous.len() {
+            return Ok(false);
+        }
+        if let Err(error) = self.persist_locked(&guard).await {
+            guard.active_api_accounts = previous;
+            return Err(ActivateApiCreditError::Persist(error));
+        }
+        Ok(true)
     }
 
     pub async fn add_promo_event(&self, event: PromoEvent) -> Result<PromoEvent, String> {
@@ -387,6 +590,16 @@ impl Store {
         self.persist_locked(&guard).await?;
         Ok(normalized)
     }
+
+    pub async fn set_default_country(
+        &self,
+        country: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let mut guard = self.data.write().await;
+        guard.default_country = country.clone();
+        self.persist_locked(&guard).await?;
+        Ok(country)
+    }
 }
 
 /// Writes a JSON file atomically using a unique temp file created directly with mode `0600`
@@ -464,10 +677,28 @@ pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
             .iter()
             .max_by_key(|&&i| {
                 let a = &store.accounts[i];
-                let oauth_score = if a.source == AccountSource::OAuth { 10 } else { 0 };
-                let billing_score = if a.billing.monthly_cost.is_some() { 4 } else { 0 };
-                let reset_score = if !a.manual_banked_resets.is_empty() { 2 } else { 0 };
-                oauth_score + billing_score + reset_score
+                let oauth_score = if a.source == AccountSource::OAuth {
+                    10
+                } else {
+                    0
+                };
+                let billing_score = if a.billing.monthly_cost.is_some() {
+                    4
+                } else {
+                    0
+                };
+                let reset_score = if !a.manual_banked_resets.is_empty() {
+                    2
+                } else {
+                    0
+                };
+                (
+                    oauth_score + billing_score + reset_score,
+                    store
+                        .api_credit_vaults
+                        .get(&a.id)
+                        .is_some_and(|v| v.has_key),
+                )
             })
             .unwrap();
 
@@ -477,11 +708,31 @@ pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
             }
             let dup = store.accounts[idx].clone();
             let keep = &mut store.accounts[keeper];
+            // The account ID is also the Keychain address. Keep a separately keyed
+            // duplicate when merging it would invalidate that address or the canonical OAuth ID.
+            if store
+                .api_credit_vaults
+                .get(&dup.id)
+                .is_some_and(|v| v.has_key)
+            {
+                continue;
+            }
             if keep.email.is_none() {
                 keep.email = dup.email;
             }
             if keep.billing.monthly_cost.is_none() && dup.billing.monthly_cost.is_some() {
+                let keep_country = keep.billing.country.clone();
                 keep.billing = dup.billing;
+                if keep.billing.country.is_none() {
+                    keep.billing.country = keep_country;
+                }
+            } else if keep.billing.country.is_none() && dup.billing.country.is_some() {
+                keep.billing.country = dup.billing.country;
+            }
+            for perk_id in dup.claimed_perks {
+                if !keep.claimed_perks.contains(&perk_id) {
+                    keep.claimed_perks.push(perk_id);
+                }
             }
             if let (Some(kc), Some(dc)) = (keep.credentials.as_mut(), dup.credentials) {
                 if kc.refresh_token.as_deref().unwrap_or("").is_empty() {
@@ -492,6 +743,8 @@ pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
                 }
             }
             store.usage_ledger.remove(&dup.id);
+            store.api_credit_vaults.remove(&dup.id);
+            store.active_api_accounts.retain(|_, v| v != &dup.id);
             remove_indices.push(idx);
         }
     }
@@ -516,17 +769,11 @@ pub fn record_account_usage_delta(
     if !account.enabled {
         return;
     }
-    let weekly = account
+    let Some(win) = account
         .windows
         .iter()
-        .find(|w| w.window_seconds.is_some_and(|s| s >= 86_400))
-        .or_else(|| {
-            account.windows.iter().find(|w| {
-                let l = w.label.to_ascii_lowercase();
-                l.contains("weekly") || l.contains("7d")
-            })
-        });
-    let Some(win) = weekly else {
+        .find(|w| crate::models::is_aggregate_weekly_window(w))
+    else {
         return;
     };
     let Some(curr_used) = win
@@ -618,7 +865,7 @@ mod tests {
             manual_banked_resets: vec![],
             api_banked_resets: vec![],
             windows: vec![QuotaWindow {
-                id: "weekly".into(),
+                id: "seven_day".into(),
                 label: "Weekly (7d)".into(),
                 remaining_percent: Some(100.0 - used),
                 used_percent: Some(used),
@@ -632,7 +879,201 @@ mod tests {
             last_error: None,
             enabled: true,
             credentials: None,
+            claimed_perks: vec![],
         }
+    }
+
+    fn fixture_store(account: AccountRecord) -> Store {
+        Store::test_fixture(PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn vault_update_rejects_missing_account_and_rolls_back_failed_write() {
+        let acc = make_acc(0.0, Utc::now());
+        let id = acc.id.clone();
+        let store = fixture_store(acc);
+        let keyed = crate::models::ApiCreditVaultMeta {
+            has_key: true,
+            ..Default::default()
+        };
+        let missing = store
+            .update_api_credit_vault("deleted", |slot| *slot = Some(keyed.clone()))
+            .await;
+        assert_eq!(missing.unwrap_err(), "account not found");
+        assert!(store.snapshot().await.api_credit_vaults.is_empty());
+        assert!(!store.path.exists());
+
+        // A directory at the destination forces the final atomic rename to fail.
+        std::fs::create_dir(&store.path).unwrap();
+        assert!(
+            store
+                .update_api_credit_vault(&id, |slot| *slot = Some(keyed.clone()))
+                .await
+                .is_err()
+        );
+        assert!(store.snapshot().await.api_credit_vaults.is_empty());
+        {
+            let mut data = store.data.write().await;
+            data.api_credit_vaults.insert(id.clone(), keyed.clone());
+            data.active_api_accounts
+                .insert(ProviderKind::Claude, id.clone());
+        }
+        assert!(
+            store
+                .update_api_credit_vault(&id, |slot| *slot = None)
+                .await
+                .is_err()
+        );
+        let snapshot = store.snapshot().await;
+        assert_eq!(snapshot.api_credit_vaults[&id], keyed);
+        assert_eq!(snapshot.active_api_accounts[&ProviderKind::Claude], id);
+        std::fs::remove_dir(&store.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_persists_only_enabled_existing_keyed_pins() {
+        for (exists, enabled, has_key, valid) in [
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            let base =
+                std::env::temp_dir().join(format!("nocap-pin-test-{}", uuid::Uuid::new_v4()));
+            let path = base.join("nocap/store.json");
+            let mut data = PersistedStore {
+                ledger_version: 2,
+                ..Default::default()
+            };
+            let mut acc = make_acc(0.0, Utc::now());
+            let id = acc.id.clone();
+            acc.enabled = enabled;
+            if exists {
+                data.accounts.push(acc);
+            }
+            data.api_credit_vaults.insert(
+                id.clone(),
+                crate::models::ApiCreditVaultMeta {
+                    has_key,
+                    ..Default::default()
+                },
+            );
+            data.active_api_accounts.insert(ProviderKind::Claude, id);
+            write_json_atomic_0600(&path, &data).unwrap();
+            let store = Store::load_from_base(base.clone());
+            let pins = store.snapshot().await.active_api_accounts;
+            assert_eq!(pins.contains_key(&ProviderKind::Claude), valid);
+            let disk: PersistedStore =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(disk.active_api_accounts, pins);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_keychain_ids_metadata_and_their_pin_addressable() {
+        use crate::models::ApiCreditVaultMeta;
+        let keyed = |id: &str| ApiCreditVaultMeta {
+            has_key: true,
+            key_hint: Some(format!("fixture-{id}")),
+            input_tokens: 123,
+            ..Default::default()
+        };
+        let account = |id: &str, source: AccountSource| {
+            let mut acc = make_acc(0.0, Utc::now());
+            acc.id = id.to_owned();
+            acc.provider = ProviderKind::Codex;
+            acc.source = source;
+            acc.credentials = Some(
+                serde_json::from_value(serde_json::json!({"external_account_id":"shared"}))
+                    .unwrap(),
+            );
+            acc
+        };
+        let mut data = PersistedStore::default();
+        data.accounts = vec![
+            account("vault", AccountSource::LocalAuto),
+            account("empty", AccountSource::LocalAuto),
+        ];
+        data.api_credit_vaults
+            .insert("vault".into(), keyed("vault"));
+        data.active_api_accounts
+            .insert(ProviderKind::Codex, "vault".into());
+        assert!(dedup_codex_accounts(&mut data));
+        assert_eq!(data.accounts.len(), 1);
+        assert_eq!(data.accounts[0].id, "vault");
+        data.accounts
+            .push(account("canonical", AccountSource::OAuth));
+        data.accounts
+            .push(account("unkeyed", AccountSource::LocalAuto));
+        assert!(dedup_codex_accounts(&mut data));
+        for both_keyed in [false, true] {
+            if both_keyed {
+                data.api_credit_vaults
+                    .insert("canonical".into(), keyed("canonical"));
+            }
+            assert!(!dedup_codex_accounts(&mut data));
+            assert_eq!(data.accounts.len(), 2);
+            assert!(
+                data.accounts
+                    .iter()
+                    .any(|a| a.id == "canonical" && a.source == AccountSource::OAuth)
+            );
+            assert!(data.accounts.iter().any(|a| a.id == "vault"));
+            assert_eq!(data.api_credit_vaults["vault"], keyed("vault"));
+            assert_eq!(data.active_api_accounts[&ProviderKind::Codex], "vault");
+        }
+    }
+
+    #[tokio::test]
+    async fn billing_sync_respects_manual_and_exact_source_precedence() {
+        let mut existing = make_acc(20.0, Utc::now());
+        existing.billing.renewal_day = Some(5);
+        existing.billing.next_renewal_date = Some("2027-01-05".into());
+        existing.billing.auto_renew = false;
+        let store = fixture_store(existing.clone());
+        for source in [
+            None,
+            Some("api_anchor"),
+            Some("api"),
+            Some("claude_web"),
+            Some("play_store"),
+            Some("manual"),
+        ] {
+            for incoming in ["api_anchor", "api"] {
+                existing.billing.renewal_source = source.map(str::to_owned);
+                store.upsert_account(existing.clone()).await.unwrap();
+                let mut synced = existing.clone();
+                synced.billing.renewal_source = Some(incoming.into());
+                synced.billing.renewal_day = Some(28);
+                synced.billing.next_renewal_date = (incoming == "api").then(|| "2026-12-28".into());
+                synced.billing.auto_renew = true;
+
+                let merged = store
+                    .merge_sync_result_guarded(&synced, None, true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let expected = match source {
+                    Some("manual") => &existing.billing,
+                    Some("claude_web" | "play_store" | "api") if incoming == "api_anchor" => {
+                        &existing.billing
+                    }
+                    _ => &synced.billing,
+                };
+                assert_eq!(
+                    merged.billing.renewal_source, expected.renewal_source,
+                    "{source:?} <- {incoming}"
+                );
+                assert_eq!(merged.billing.renewal_day, expected.renewal_day);
+                assert_eq!(merged.billing.next_renewal_date, expected.next_renewal_date);
+                assert_eq!(merged.billing.auto_renew, expected.auto_renew);
+            }
+        }
+        std::fs::remove_file(&store.path).unwrap();
     }
 
     #[test]
@@ -651,6 +1092,79 @@ mod tests {
         let inc_pct: f64 = ledger.daily_deltas.iter().map(|d| d.used_pct_delta).sum();
         assert!((inc_pct - 23.0).abs() < 0.01);
         assert!(((ledger.seed_used_pct + inc_pct) - 43.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ledger_uses_seven_day_even_when_fable_is_first() {
+        let now = Utc::now();
+        let reset = now + Duration::days(4);
+        let mut account = make_acc(20.0, reset);
+        let fable = QuotaWindow {
+            id: "claude-fable-weekly".into(),
+            label: "Fable Weekly".into(),
+            used_percent: Some(90.0),
+            remaining_percent: Some(10.0),
+            resets_at: Some(now + Duration::days(2)),
+            ..account.windows[0].clone()
+        };
+        account.windows.insert(0, fable);
+        let mut ledgers = HashMap::new();
+        record_account_usage_delta(&mut ledgers, &account, now);
+        account.windows[0].used_percent = Some(5.0);
+        account.windows[0].remaining_percent = Some(95.0);
+        account.windows[1].used_percent = Some(35.0);
+        account.windows[1].remaining_percent = Some(65.0);
+        record_account_usage_delta(&mut ledgers, &account, now);
+        account.windows.pop();
+        record_account_usage_delta(&mut ledgers, &account, now);
+
+        let ledger = &ledgers[&account.id];
+        assert_eq!(ledger.seed_used_pct, 20.0);
+        assert_eq!(ledger.last_weekly_used_pct, Some(35.0));
+        assert_eq!(ledger.seed_window_resets_at, Some(reset));
+        assert_eq!(ledger.last_weekly_resets_at, Some(reset));
+        assert_eq!(ledger.daily_deltas.len(), 1);
+        assert_eq!(ledger.daily_deltas[0].used_pct_delta, 15.0);
+    }
+
+    #[tokio::test]
+    async fn successful_weekly_only_sync_removes_stale_sessions_from_disk() {
+        let mut synced = make_acc(20.0, Utc::now() + Duration::days(4));
+        synced.plan = Some("Ultra".into());
+        let mut existing = synced.clone();
+        let five_hour = QuotaWindow {
+            id: "five_hour".into(),
+            label: "Session (5h)".into(),
+            window_seconds: Some(18_000),
+            used_percent: Some(0.0),
+            remaining_percent: Some(100.0),
+            resets_at: None,
+            extra_note: None,
+        };
+        existing.windows.push(five_hour.clone());
+        synced.windows.push(QuotaWindow {
+            id: "manual-session".into(),
+            ..five_hour.clone()
+        });
+        let store = fixture_store(existing);
+
+        assert!(synced.is_weekly_only());
+        let merged = store.merge_sync_result(&synced).await.unwrap().unwrap();
+        let persisted: PersistedStore =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        for account in [&merged, &persisted.accounts[0]] {
+            assert_eq!(account.windows.len(), 1);
+            assert_eq!(account.windows[0].id, "seven_day");
+        }
+
+        synced.last_error = Some("fixture sync error".into());
+        let failed = store.merge_sync_result(&synced).await.unwrap().unwrap();
+        assert!(failed.windows.iter().any(|w| w.id == "manual-session"));
+        synced.last_error = None;
+        synced.windows.push(five_hour);
+        let capped = store.merge_sync_result(&synced).await.unwrap().unwrap();
+        assert!(capped.windows.iter().any(|w| w.id == "five_hour"));
+        std::fs::remove_file(&store.path).unwrap();
     }
 
     #[test]

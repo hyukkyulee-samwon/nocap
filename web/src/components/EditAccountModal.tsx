@@ -1,15 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import { TASK_OPTIONS, type Lang } from '../i18n';
-import type { BankedResetCredit, InstalledBrowser, PublicAccount } from '../types';
-import { formatShortDate, maskIdentity } from '../utils';
+import type { BankedResetCredit, BillingSyncPayload, InstalledBrowser, PublicAccount } from '../types';
+import { formatShortDate, isWeeklyOnlyManualPlan, maskIdentity, resolveSession5hMode } from '../utils';
+import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 
 interface Props {
   account: PublicAccount | null;
   browsers: InstalledBrowser[];
   lang: Lang;
   privacy: boolean;
+  resolvedDefaultCountry?: string;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -20,7 +22,33 @@ const inputStyle = {
   color: 'var(--ink)',
 };
 
-export default function EditAccountModal({ account, browsers, lang, privacy, onClose, onSaved }: Props) {
+const subscriptionEndPolicy = {
+  claude: {
+    tone: 'danger',
+    ko: 'Claude 구독이 끝나면 남은 주간 쿼터와 미사용 Banked Resets(cedar_ember)가 즉시 소멸합니다. 리셋권의 실제 만료일은 늦어도 구독 종료일이며, 유료 플랜이 없는 동안에는 Extra Usage 크레딧도 동결됩니다.',
+    en: 'When your Claude subscription ends, you immediately lose any remaining weekly quota and unused Banked Resets (cedar_ember). Resets expire no later than the subscription end date. Extra Usage credits freeze while you have no active paid plan.',
+  },
+  codex: {
+    tone: 'warn',
+    ko: 'Codex 유료 주간 쿼터는 구독 종료일에 끝납니다. Banked Resets는 OpenAI 계정에 남아 각 만료일 전에 재구독하면 다시 쓸 수 있습니다. 구독이 중단된 동안에도 원래 만료일이 지나면 소멸합니다.',
+    en: 'Your paid Codex weekly quota ends with your subscription. Banked Resets stay in your OpenAI account and are available again if you resubscribe before each reset expires. Their original expiry dates still apply during the lapse.',
+  },
+  antigravity: {
+    tone: 'danger',
+    ko: 'Antigravity 구독이 끝나면 유료 주간 쿼터와 월간 기본 AI 크레딧이 초기화됩니다. 별도로 구매한 AI 크레딧은 Pro 또는 Ultra 구독이 활성 상태일 때만 Antigravity 초과 사용분에 쓸 수 있습니다.',
+    en: 'Your paid weekly quota and monthly included AI credits reset when your Antigravity subscription ends. Spending purchased AI credits on Antigravity overages requires an active Pro or Ultra subscription.',
+  },
+};
+
+export default function EditAccountModal({
+  account,
+  browsers,
+  lang,
+  privacy,
+  resolvedDefaultCountry,
+  onClose,
+  onSaved,
+}: Props) {
   if (!account) return null;
   return (
     <EditAccountInner
@@ -29,6 +57,7 @@ export default function EditAccountModal({ account, browsers, lang, privacy, onC
       browsers={browsers}
       lang={lang}
       privacy={privacy}
+      resolvedDefaultCountry={resolvedDefaultCountry}
       onClose={onClose}
       onSaved={onSaved}
     />
@@ -40,6 +69,7 @@ function EditAccountInner({
   browsers,
   lang,
   privacy,
+  resolvedDefaultCountry,
   onClose,
   onSaved,
 }: {
@@ -47,6 +77,7 @@ function EditAccountInner({
   browsers: InstalledBrowser[];
   lang: Lang;
   privacy: boolean;
+  resolvedDefaultCountry?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -58,6 +89,10 @@ function EditAccountInner({
     account.billing.custom_weekly_tokens !== null;
   const [manualPricing, setManualPricing] = useState(hasExistingManualPricing);
   const [planOverride, setPlanOverride] = useState(account.billing.plan_name || account.plan || '');
+  const isWeeklyOnly = resolveSession5hMode(account) === 'weekly_only';
+  const changingToWeeklyOnly = manualPricing && planOverride !== (account.billing.plan_name || account.plan || '') &&
+    isWeeklyOnlyManualPlan(account.provider, planOverride);
+  const hideSessionOverride = isWeeklyOnly || changingToWeeklyOnly;
   const [nativeNote, setNativeNote] = useState(account.native_app_note);
   const [preferredBrowser, setPreferredBrowser] = useState(account.preferred_browser || '');
   const [taskTags, setTaskTags] = useState<string[]>(account.task_tags || []);
@@ -78,36 +113,68 @@ function EditAccountInner({
       : '',
   );
   const [currency, setCurrency] = useState(account.billing.currency || 'USD');
+  const [billingCountry, setBillingCountry] = useState(account.billing.country ?? '');
   const [autoRenew, setAutoRenew] = useState(account.billing.auto_renew ?? true);
+  const policy = subscriptionEndPolicy[account.provider];
+  const [extraCreditsIsPrepaid, setExtraCreditsIsPrepaid] = useState(Boolean(account.billing.extra_credits_is_prepaid));
+  const [manualPromoUsd, setManualPromoUsd] = useState(
+    account.billing.manual_promo_credits_usd != null ? String(account.billing.manual_promo_credits_usd) : '',
+  );
+  const [manualPromoExp, setManualPromoExp] = useState(account.billing.manual_promo_credits_expires_at || '');
   const [renewalSource, setRenewalSource] = useState(account.billing.renewal_source ?? null);
+  const savedBilling = useRef(account.billing);
   const [syncingGoogleBilling, setSyncingGoogleBilling] = useState(false);
+  const [syncingClaudeBilling, setSyncingClaudeBilling] = useState(false);
+  const syncingBilling = syncingGoogleBilling || syncingClaudeBilling;
+  const canSyncClaudeBilling = Boolean(
+    account.provider === 'claude'
+    && typeof window !== 'undefined'
+    && window.__nocapNativeClaudeBilling
+    && window.webkit?.messageHandlers?.nocapClaudeBilling,
+  );
   const hasNativeGooglePopup = Boolean(
     typeof window !== 'undefined' &&
       (window.__nocapNativeGoogleBilling || window.webkit?.messageHandlers?.nocapGoogleBilling),
   );
 
   useEffect(() => {
+    if (account.provider !== 'antigravity' && account.provider !== 'claude') return;
+    const isClaude = account.provider === 'claude';
+    const eventName = isClaude ? 'nocap-claude-billing-synced' : 'nocap-google-billing-synced';
     const handler = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail as {
-        status?: string;
-        account_id?: string;
-        next_renewal_date?: string;
-        renewal_day?: number;
-        auto_renew?: boolean;
-      } | undefined;
+      const detail = (ev as CustomEvent<BillingSyncPayload>).detail;
       if (!detail || detail.account_id !== account.id) return;
-      setSyncingGoogleBilling(false);
+      if (isClaude) setSyncingClaudeBilling(false);
+      else setSyncingGoogleBilling(false);
       if (detail.status === 'matched') {
+        savedBilling.current = {
+          ...savedBilling.current,
+          renewal_day: detail.renewal_day ?? savedBilling.current.renewal_day,
+          next_renewal_date: detail.next_renewal_date ?? savedBilling.current.next_renewal_date,
+          auto_renew: detail.auto_renew ?? savedBilling.current.auto_renew,
+        };
         if (detail.renewal_day) setRenewalDay(String(detail.renewal_day));
         if (detail.next_renewal_date) setNextRenewalDate(detail.next_renewal_date);
         if (typeof detail.auto_renew === 'boolean') setAutoRenew(detail.auto_renew);
-        setRenewalSource('play_store');
+        setRenewalSource(isClaude ? 'claude_web' : 'play_store');
         onSaved();
       }
     };
-    window.addEventListener('nocap-google-billing-synced', handler);
-    return () => window.removeEventListener('nocap-google-billing-synced', handler);
-  }, [account.id, onSaved]);
+    window.addEventListener(eventName, handler);
+    return () => window.removeEventListener(eventName, handler);
+  }, [account.id, account.provider, onSaved]);
+
+  const handleSyncClaudeBilling = () => {
+    const bridge = window.webkit?.messageHandlers?.nocapClaudeBilling;
+    if (!bridge) return;
+    setSyncingClaudeBilling(true);
+    bridge.postMessage({
+      accountId: account.id,
+      email: account.email ?? null,
+      interactive: true,
+      expectedOrgUuid: account.external_account_id ?? null,
+    });
+  };
 
   const handleOpenGoogleBillingPopup = () => {
     if (window.webkit?.messageHandlers?.nocapGoogleBilling) {
@@ -136,6 +203,20 @@ function EditAccountInner({
   const [sessionOverride, setSessionOverride] = useState('');
   const [weeklyOverride, setWeeklyOverride] = useState('');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const backdropPressed = useRef(false);
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !savingRef.current) onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const handleAddReset = () => {
     const safeExpIso = (() => {
@@ -159,6 +240,7 @@ function EditAccountInner({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setSaveError(null);
     try {
       const safeNum = (raw: string, min = 0): number | null => {
         if (!raw.trim()) return null;
@@ -169,9 +251,9 @@ function EditAccountInner({
       const normalizedDay = Number.isFinite(parsedDay) ? Math.max(1, Math.min(31, parsedDay)) : null;
       const normalizedNextDate = nextRenewalDate.trim() || null;
       const renewalEdited =
-        normalizedDay !== (account.billing.renewal_day ?? null) ||
-        normalizedNextDate !== (account.billing.next_renewal_date ?? null) ||
-        autoRenew !== (account.billing.auto_renew ?? true);
+        normalizedDay !== (savedBilling.current.renewal_day ?? null) ||
+        normalizedNextDate !== (savedBilling.current.next_renewal_date ?? null) ||
+        autoRenew !== (savedBilling.current.auto_renew ?? true);
       const parsedWeeklyB = safeNum(customWeeklyB, 0);
       await api.patchAccount(account.id, {
         label: label.trim() || account.label,
@@ -191,15 +273,20 @@ function EditAccountInner({
               : null,
           auto_renew: autoRenew,
           renewal_source: renewalEdited ? undefined : renewalSource,
+          extra_credits_is_prepaid: extraCreditsIsPrepaid,
+          manual_promo_credits_usd: safeNum(manualPromoUsd),
+          manual_promo_credits_expires_at: manualPromoExp || null,
+          country: billingCountry.trim() ? billingCountry.trim() : null,
         },
         manual_banked_resets: manualResets,
-        session_remaining: sessionOverride.trim() !== '' ? (safeNum(sessionOverride, 0) ?? undefined) : undefined,
+        session_remaining: !hideSessionOverride && sessionOverride.trim() !== '' ? (safeNum(sessionOverride, 0) ?? undefined) : undefined,
         weekly_remaining: weeklyOverride.trim() !== '' ? (safeNum(weeklyOverride, 0) ?? undefined) : undefined,
       });
       onSaved();
       onClose();
     } catch (err) {
       console.error(err);
+      setSaveError(ko ? '설정을 저장하지 못했습니다. 입력값을 확인해 주세요.' : 'Could not save account settings. Please check your inputs.');
     } finally {
       setSaving(false);
     }
@@ -208,14 +295,19 @@ function EditAccountInner({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
-      onClick={() => !saving && onClose()}
+      onMouseDown={(e) => {
+        backdropPressed.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropPressed.current && e.target === e.currentTarget && !saving) onClose();
+        backdropPressed.current = false;
+      }}
     >
       <div
         role="dialog"
         aria-modal="true"
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-5 shadow-xl"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
           <div>
@@ -225,13 +317,29 @@ function EditAccountInner({
             </p>
           </div>
           <button
-            onClick={onClose}
+            type="button"
+            onClick={() => !saving && onClose()}
+            aria-label={ko ? '닫기' : 'Close'}
             className="rounded-md p-1 transition hover:opacity-70 cursor-pointer"
             style={{ color: 'var(--ink-muted)' }}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {saveError && (
+          <div
+            role="alert"
+            className="mt-3 rounded-xl border px-3 py-2 text-xs font-medium"
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-ink)',
+            }}
+          >
+            {saveError}
+          </div>
+        )}
 
         <form onSubmit={handleSave} className="mt-5 space-y-5">
           {/* Basic */}
@@ -453,6 +561,7 @@ function EditAccountInner({
                         key={preset.label}
                         type="button"
                         onClick={() => {
+                          if (account.provider === 'claude' && preset.cost === '200') setPlanOverride('Ultra');
                           setMonthlyCost(preset.cost);
                           setCurrency('USD');
                         }}
@@ -529,6 +638,39 @@ function EditAccountInner({
               </div>
             )}
 
+            {/* Billing country (per-account override of the global perks region) */}
+            <div className="space-y-1.5 border-t pt-3.5" style={{ borderColor: 'var(--border)' }}>
+              <label htmlFor="edit-billing-country" className="text-xs font-semibold">
+                {ko ? '결제 국가' : 'Billing Country'}
+              </label>
+              <select
+                id="edit-billing-country"
+                value={billingCountry}
+                onChange={(e) => setBillingCountry(e.target.value)}
+                className="w-full rounded-lg border px-2.5 py-2 text-xs"
+                style={inputStyle}
+              >
+                <option value="">
+                  {ko
+                    ? `자동 · ${countryLabel(account.perks?.effective_country ?? resolvedDefaultCountry, lang)}`
+                    : `Auto · ${countryLabel(account.perks?.effective_country ?? resolvedDefaultCountry, lang)}`}
+                </option>
+                {billingCountry && !COUNTRY_OPTIONS.some((c) => c.code === billingCountry) && (
+                  <option value={billingCountry}>{billingCountry}</option>
+                )}
+                {COUNTRY_OPTIONS.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {countryLabel(c.code, lang)}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                {ko
+                  ? '이 계정에만 적용되며 전역 지역 설정보다 우선합니다. 예: 한국 거주자가 미국 Google 계정으로 구독했다면 "미국"을 선택하세요.'
+                  : 'Applies to this account only and overrides the global region. E.g. a Korea resident subscribed via a US Google account should pick "United States".'}
+              </p>
+            </div>
+
             {/* Renewal date (separate from Plan Auto-Tracking; Codex, Claude & Google Play auto-sync) */}
             <div className="space-y-2.5 border-t pt-3.5" style={{ borderColor: 'var(--border)' }}>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -552,12 +694,14 @@ function EditAccountInner({
                       {ko ? '구독 시작일 자동 추정' : 'Auto-inferred'}
                     </span>
                   )}
-                  {renewalSource === 'play_store' && (
+                  {(renewalSource === 'play_store' || renewalSource === 'claude_web') && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                       style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
                     >
-                      {ko ? 'Google Play 자동 동기화' : 'Google Play synced'}
+                      {renewalSource === 'claude_web'
+                        ? (ko ? 'Claude 웹 자동 동기화' : 'Claude web synced')
+                        : (ko ? 'Google Play 자동 동기화' : 'Google Play synced')}
                     </span>
                   )}
                   {renewalSource === 'manual' && (
@@ -577,11 +721,11 @@ function EditAccountInner({
                     </span>
                   )}
                 </div>
-                {account.provider === 'antigravity' && (
+                {(account.provider === 'antigravity' || canSyncClaudeBilling) && (
                   <button
                     type="button"
-                    disabled={syncingGoogleBilling}
-                    onClick={handleOpenGoogleBillingPopup}
+                    disabled={syncingBilling}
+                    onClick={canSyncClaudeBilling ? handleSyncClaudeBilling : handleOpenGoogleBillingPopup}
                     className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
                     style={{
                       backgroundColor: 'var(--surface-subtle)',
@@ -589,18 +733,14 @@ function EditAccountInner({
                       color: 'var(--ink)',
                     }}
                   >
-                    <RefreshCw className={`h-3 w-3 ${syncingGoogleBilling ? 'animate-spin' : ''}`} />
-                    {syncingGoogleBilling
-                      ? ko
-                        ? '팝업에서 확인 중...'
-                        : 'Checking popup...'
-                      : hasNativeGooglePopup
-                        ? ko
-                          ? 'Google 구독 팝업으로 자동 인식'
-                          : 'Auto-detect via Google popup'
-                        : ko
-                          ? 'Google Play 정기 결제 열기 ↗'
-                          : 'Open Google Play ↗'}
+                    <RefreshCw className={`h-3 w-3 ${syncingBilling ? 'animate-spin' : ''}`} />
+                    {syncingBilling
+                      ? (ko ? '팝업에서 확인 중...' : 'Checking popup...')
+                      : canSyncClaudeBilling
+                        ? (ko ? 'Claude 결제일 자동 동기화' : 'Sync from Claude billing')
+                        : hasNativeGooglePopup
+                          ? (ko ? 'Google 구독 팝업으로 자동 인식' : 'Auto-detect via Google popup')
+                          : (ko ? 'Google Play 정기 결제 열기 ↗' : 'Open Google Play ↗')}
                   </button>
                 )}
                 {renewalSource === 'manual' &&
@@ -625,9 +765,11 @@ function EditAccountInner({
                     ? 'OpenAI 구독 API에서 다음 결제일과 자동 갱신 여부를 자동 동기화합니다. 직접 입력하면 수동 값으로 고정됩니다.'
                     : 'Auto-synced from OpenAI subscription API. Editing below pins a manual override.'
                   : account.provider === 'claude'
-                    ? ko
-                      ? 'Claude 구독 시작일(Stripe 결제 앵커)로 매월 결제일을 자동 추정합니다. 실제 결제일이 다르면 직접 수정하세요.'
-                      : 'Monthly billing day is inferred from your Claude subscription start date. Edit below if your billing day differs.'
+                    ? canSyncClaudeBilling || renewalSource === 'claude_web'
+                      ? (ko ? 'Claude 결제 페이지에서 다음 결제일과 자동 갱신 여부를 확인할 수 있습니다.'
+                        : 'Claude billing settings show the next billing date and whether your subscription will renew.')
+                      : (ko ? 'Claude 구독 시작일(Stripe 결제 앵커)로 매월 결제일을 자동 추정합니다. 실제 결제일이 다르면 직접 수정하세요.'
+                        : 'Monthly billing day is inferred from your Claude subscription start date. Edit below if your billing day differs.')
                     : hasNativeGooglePopup
                       ? ko
                         ? '우측 버튼으로 Google 정기 결제 팝업에서 1회 로그인하면 다음 결제일을 자동으로 읽어 오고, 이후 백그라운드에서 계속 갱신합니다.'
@@ -674,6 +816,67 @@ function EditAccountInner({
                 />
                 {ko ? '구독 자동 갱신 중 (해지 예정이면 체크 해제)' : 'Subscription auto-renews (uncheck if cancelling)'}
               </label>
+              {!autoRenew && (
+                <p
+                  className="rounded-xl border px-3 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    backgroundColor: `var(--${policy.tone}-bg)`,
+                    borderColor: `var(--${policy.tone}-border)`,
+                    color: `var(--${policy.tone}-ink)`,
+                  }}
+                >
+                  {policy[lang]}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2.5 border-t pt-3.5" style={{ borderColor: 'var(--border)' }}>
+              <h4 className="text-xs font-semibold">
+                {ko ? '선불 · 프로모션 크레딧 (선택)' : 'Prepaid & Promo Credits (optional)'}
+              </h4>
+              <label className="flex cursor-pointer items-start gap-2 text-xs" style={{ color: 'var(--ink-secondary)' }}>
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={extraCreditsIsPrepaid}
+                  onChange={(e) => setExtraCreditsIsPrepaid(e.target.checked)}
+                />
+                {ko
+                  ? 'API 감지 Extra Usage/Credits를 선불·프로모션 잔액으로 취급 (구독 종료/만료 전 우선 소진 추천에 반영)'
+                  : 'Treat API-detected Extra Usage/Credits as prepaid/promo balance (boost burn priority before expiry)'}
+              </label>
+              {!extraCreditsIsPrepaid && (
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                  {ko
+                    ? '후불 지출 한도는 우선 소진 추천에서 제외되며, 구독 종료 시 사용 제한을 확인하라는 경고만 표시됩니다.'
+                    : 'Postpaid spend limits only trigger a warning to check for frozen access. They do not raise the priority of paid overage.'}
+                </p>
+              )}
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="min-w-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '수동 크레딧 잔액 (USD)' : 'Manual Promo Credits (USD)'}
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    placeholder="50"
+                    value={manualPromoUsd}
+                    onChange={(e) => setManualPromoUsd(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </label>
+                <label className="min-w-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  {ko ? '만료일 (선택)' : 'Expiry Date (optional)'}
+                  <input
+                    type="date"
+                    value={manualPromoExp}
+                    onChange={(e) => setManualPromoExp(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </label>
+              </div>
             </div>
           </div>
 
@@ -694,17 +897,34 @@ function EditAccountInner({
                 {apiResets.map((b) => (
                   <div
                     key={b.id}
-                    className="flex justify-between text-[11px]"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]"
                     style={{ color: 'var(--ink-secondary)' }}
                   >
-                    <span>{b.label}</span>
-                    <span className="font-mono-num">
-                      {b.expires_at
-                        ? `${ko ? '만료 ' : 'Exp '}${formatShortDate(b.expires_at, lang, true)}`
-                        : ko
-                          ? '만료 없음'
-                          : 'No expiry'}
+                    <span>
+                      {b.label}
+                      {!autoRenew && b.survival_policy === 'survives_on_resubscribe' && (
+                        <span className="ml-1 text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                          {ko ? '(재구독 시 유지)' : '(retained on resubscription)'}
+                        </span>
+                      )}
                     </span>
+                    {b.cutoff_by_subscription === true ? (
+                      <span
+                        className="rounded-full px-2 py-0.5 font-mono-num text-[10px] font-semibold"
+                        style={{ backgroundColor: 'var(--danger-bg)', color: 'var(--danger-ink)' }}
+                      >
+                        {ko ? '구독 종료로 조기 만료' : 'Expires early at subscription end'}
+                        {b.effective_expires_at && ` · ${formatShortDate(b.effective_expires_at, lang, true)}`}
+                      </span>
+                    ) : (
+                      <span className="font-mono-num">
+                        {b.expires_at
+                          ? `${ko ? '만료 ' : 'Exp '}${formatShortDate(b.expires_at, lang, true)}`
+                          : ko
+                            ? '만료 없음'
+                            : 'No expiry'}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -768,16 +988,22 @@ function EditAccountInner({
               {ko ? '쿼터 수동 보정 (선택)' : 'Manual Quota Override (optional)'}
             </h3>
             <div className="grid grid-cols-2 gap-2.5">
-              <input
-                type="number"
-                min={0}
-                max={100}
-                placeholder={ko ? '5h 잔여 %' : '5h Remaining %'}
-                value={sessionOverride}
-                onChange={(e) => setSessionOverride(e.target.value)}
-                className="rounded-lg border px-2.5 py-2 text-xs"
-                style={inputStyle}
-              />
+              {hideSessionOverride ? (
+                <p className="self-center text-[11px] text-[var(--ink-muted)]">
+                  {ko ? '이 플랜은 5시간 세션 한도가 없습니다' : 'This plan has no 5-hour session limit'}
+                </p>
+              ) : (
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  placeholder={ko ? '5h 잔여 %' : '5h Remaining %'}
+                  value={sessionOverride}
+                  onChange={(e) => setSessionOverride(e.target.value)}
+                  className="rounded-lg border px-2.5 py-2 text-xs"
+                  style={inputStyle}
+                />
+              )}
               <input
                 type="number"
                 min={0}

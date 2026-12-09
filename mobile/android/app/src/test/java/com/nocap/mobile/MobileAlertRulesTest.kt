@@ -1,0 +1,117 @@
+package com.nocap.mobile
+
+import com.nocap.mobile.core.AlertCursor
+import com.nocap.mobile.core.MobileAlert
+import com.nocap.mobile.core.MobileAlertCategory
+import com.nocap.mobile.core.MobileAlertTarget
+import com.nocap.mobile.ui.AlertPrefsState
+import com.nocap.mobile.ui.MobileAlertRules
+import com.nocap.mobile.ui.MobileAlertSettings
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MobileAlertRulesTest {
+    private val now = 10_000_000L
+    private val settings = MobileAlertSettings()
+    private val paired = AlertPrefsState("mac", 10uL, emptyList())
+
+    private fun alert(
+        seq: Int,
+        category: MobileAlertCategory = MobileAlertCategory.SessionDone,
+        stream: String = "mac",
+    ) = MobileAlert(
+        streamId = stream,
+        seq = seq.toULong(),
+        id = "$stream/$seq",
+        createdAtMs = now,
+        category = category,
+        title = "Alert $seq",
+        body = "",
+        target = when (category) {
+            MobileAlertCategory.SessionDone -> MobileAlertTarget("thread", "thread", "epoch")
+            MobileAlertCategory.ApprovalNeeded -> MobileAlertTarget("thread", "thread", "epoch", "approval")
+            MobileAlertCategory.QuotaReset -> MobileAlertTarget("quotas")
+        },
+    )
+
+    @Test fun firstEnrollmentSeedsHeadAndTenRecentIdsWithoutPosting() {
+        val history = (1..10).map { alert(it) }
+        val (state, posted) = MobileAlertRules.evaluate(
+            AlertPrefsState(), AlertCursor("mac", 15uL), history, settings, now, null,
+        )
+        assertEquals(AlertPrefsState("mac", 15uL, history.map { it.id }), state)
+        assertTrue(posted.isEmpty())
+    }
+
+    @Test fun networkHandoffDeliversBothAlertsInOrderOnlyOnce() {
+        val history = listOf(alert(12), alert(10), alert(11))
+        val head = AlertCursor("mac", 11uL)
+        val (state, posted) = MobileAlertRules.evaluate(paired, head, history, settings, now, null)
+        assertEquals(listOf(alert(11), alert(12)), posted)
+        assertEquals(12uL, state.committedSeq)
+        val (again, duplicates) = MobileAlertRules.evaluate(state, head, history, settings, now, null)
+        assertEquals(state, again)
+        assertTrue(duplicates.isEmpty())
+    }
+
+    @Test fun openThreadSuppressesOnlyItsCompletionAndMinimizingDoesNotReplayIt() {
+        val completion = alert(11)
+        val quota = alert(12, MobileAlertCategory.QuotaReset)
+        val approval = alert(13, MobileAlertCategory.ApprovalNeeded)
+        val otherEpoch = alert(14).copy(target = completion.target.copy(threadEpoch = "new-epoch"))
+        val history = listOf(completion, quota, approval, otherEpoch)
+        val (state, posted) = MobileAlertRules.evaluate(paired, null, history, settings, now, "epoch:thread")
+        assertEquals(listOf(quota, approval, otherEpoch), posted)
+        assertEquals(14uL, state.committedSeq)
+        assertEquals(history.map { it.id }, state.seenIds)
+        assertTrue(MobileAlertRules.evaluate(state, null, history, settings, now, null).second.isEmpty())
+    }
+
+    @Test fun rotationFromHeadOrHistorySeedsNewStreamWithoutReplaying() {
+        val old = paired.copy(seenIds = listOf("old"))
+        val history = listOf(alert(2, stream = "new"), alert(1, stream = "new"))
+        for (head in listOf(null, AlertCursor("new", 1uL))) {
+            val (state, posted) = MobileAlertRules.evaluate(old, head, history, settings, now, null)
+            assertEquals(AlertPrefsState("new", 2uL, history.map { it.id }), state)
+            assertTrue(posted.isEmpty())
+            val next = alert(3, stream = "new")
+            assertEquals(listOf(next), MobileAlertRules.evaluate(state, head, history + next, settings, now, null).second)
+        }
+        val (headOnly, posted) = MobileAlertRules.evaluate(old, AlertCursor("new", 0uL), emptyList(), settings, now, null)
+        assertEquals(AlertPrefsState("new", 0uL, emptyList()), headOnly)
+        assertTrue(posted.isEmpty())
+    }
+
+    @Test fun staleAndRepeatedIdsAreConsumedIncludingDuplicatesWithinOneBatch() {
+        val stale = alert(11).copy(createdAtMs = now - 101)
+        val fresh = alert(12).copy(createdAtMs = now - 100)
+        val history = listOf(stale, fresh, alert(13).copy(id = fresh.id), alert(14).copy(id = "earlier"))
+        val (state, posted) = MobileAlertRules.evaluate(
+            paired.copy(seenIds = listOf("earlier")), AlertCursor("mac", 18uL), history, settings, now, null, 100,
+        )
+        assertEquals(listOf(fresh), posted)
+        assertEquals(AlertPrefsState("mac", 18uL, listOf("earlier", stale.id, fresh.id)), state)
+    }
+
+    @Test fun categoryPreferencesMuteApprovalsWithSessionsAndLeaveQuotasIndependent() {
+        val history = listOf(alert(11), alert(12, MobileAlertCategory.ApprovalNeeded), alert(13, MobileAlertCategory.QuotaReset))
+        val (state, quotas) = MobileAlertRules.evaluate(paired, null, history, settings.copy(notifySessionDone = false), now, null)
+        assertEquals(listOf(history.last()), quotas)
+        assertEquals(13uL, state.committedSeq)
+        assertEquals(history.dropLast(1), MobileAlertRules.evaluate(
+            paired, null, history, settings.copy(notifyQuotaReset = false, backgroundKeepAlive = false), now, null,
+        ).second)
+    }
+
+    @Test fun remembersLast64IdsAtEnrollmentAndLast128AfterCatchUp() {
+        val history = (1..70).map { alert(it) }
+        val (seed, initial) = MobileAlertRules.evaluate(AlertPrefsState(), null, history, settings, now, null)
+        assertEquals(history.takeLast(64).map { it.id }, seed.seenIds)
+        assertTrue(initial.isEmpty())
+        val next = (71..200).map { alert(it) }
+        val (state, posted) = MobileAlertRules.evaluate(seed, null, next, settings, now, null)
+        assertEquals(next, posted)
+        assertEquals(next.takeLast(128).map { it.id }, state.seenIds)
+    }
+}

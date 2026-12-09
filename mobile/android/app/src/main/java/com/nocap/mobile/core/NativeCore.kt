@@ -11,6 +11,8 @@ object NativeCore {
     @JvmStatic external fun nativeConnect(handle: Long, endpoint: String, bearer: String)
     @JvmStatic external fun nativeDisconnect(handle: Long)
     @JvmStatic external fun nativePair(endpoint: String, inviteCode: String, deviceName: String): String
+    // Pairs while cryptographically proving possession of an existing bearer so Mac replaces the old device row.
+    @JvmStatic external fun nativePairReplacing(endpoint: String, inviteCode: String, deviceName: String, replaceBearer: String): String
     @JvmStatic external fun nativeSendCommand(handle: Long, commandJson: String): Boolean
     @JvmStatic external fun nativeSelectThread(handle: Long, threadId: String)
     @JvmStatic external fun nativeDrainState(handle: Long): String
@@ -21,5 +23,10 @@ object NativeCore {
     @JvmStatic external fun nativeDismissError(handle: Long)
     // Fetches a read-only transcript preview for an archived Mac session.
     @JvmStatic external fun nativeFetchSessionTranscript(endpoint: String, bearer: String, provider: String, sessionId: String): String
+    @JvmStatic external fun nativeFetchQuotas(endpoint: String, bearer: String, lang: String, range: String): String
+    @JvmStatic external fun nativeRefreshQuotas(endpoint: String, bearer: String, accountId: String, lang: String, range: String): String
+    @JvmStatic external fun nativeStart5h(endpoint: String, bearer: String, accountId: String, windowId: String, lang: String, range: String): String
+    @JvmStatic external fun nativeActivateAccount(endpoint: String, bearer: String, provider: String, accountId: String): String
+    @JvmStatic external fun nativeToggleRemoteNotifications(endpoint: String, bearer: String, enabled: Boolean): String
     @JvmStatic external fun nativeVersion(): String
 }
