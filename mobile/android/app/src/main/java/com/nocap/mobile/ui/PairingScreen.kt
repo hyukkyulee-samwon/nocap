@@ -34,7 +34,7 @@ import com.nocap.mobile.core.PairingUriParser
 import kotlinx.coroutines.launch
 
 @Composable
-fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
+fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -53,6 +53,7 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
     // A parsed invite waiting for the user to confirm replacing the current pairing.
     var replacing by remember { mutableStateOf<PairingInvite?>(null) }
     val editable = !session.busy
+    val reconnected = session.paired && session.openPairing && connectionStatus == "connected"
     val scanCancelled = stringResource(R.string.scan_cancelled)
     val cameraDenied = stringResource(R.string.scan_camera_denied)
     val resources = context.resources
@@ -95,6 +96,17 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
         Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp, vertical = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("nocap", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Black)
+            if (reconnected) {
+                Surface(shape = MaterialTheme.shapes.large, color = StatusColors.Done.copy(alpha = .16f)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.mac_reconnected), style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface)
+                        Button(onClick = studio::closeInvite, enabled = editable, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.back_to_studio))
+                        }
+                    }
+                }
+            }
             Text(stringResource(R.string.pairing_title), style = MaterialTheme.typography.headlineMedium)
             Text(stringResource(R.string.pairing_help), color = MaterialTheme.colorScheme.onSurfaceVariant)
             // Opened from a nocap://pair link: the invite is already filled in, so offer it first.
@@ -172,7 +184,7 @@ fun PairingScreen(session: SessionUi, studio: NocapViewModel) {
                     }
                 }
             }
-            if (session.paired) TextButton(onClick = studio::closeInvite, enabled = editable) { Text(stringResource(R.string.back_to_studio)) }
+            if (session.paired && !reconnected) TextButton(onClick = studio::closeInvite, enabled = editable) { Text(stringResource(R.string.back_to_studio)) }
             TextButton(onClick = { showGuide = !showGuide }) { Text(stringResource(R.string.tailscale_guide_title)) }
             if (showGuide) Text(stringResource(R.string.tailscale_guide_body), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)

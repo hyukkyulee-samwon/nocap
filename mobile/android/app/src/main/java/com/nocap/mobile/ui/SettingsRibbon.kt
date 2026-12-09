@@ -67,7 +67,6 @@ private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabl
 private fun OptionSheet(
     title: String, sections: List<Section>, enabled: Boolean, hint: String?, skin: ProviderChatSkin?, onDismiss: () -> Unit,
 ) {
-    var confirming by remember { mutableStateOf<Pair<Section, Choice>?>(null) }
     fun choose(section: Section, choice: Choice) {
         section.onChoose(choice.id)
         // A single list is a pick-and-go; grouped lists stay open so several values can be set.
@@ -87,22 +86,19 @@ private fun OptionSheet(
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 for (choice in section.choices) {
                     val selected = section.matches(choice, section.selected)
-                    val dangerous = choice.dangerous
                     Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
                         .selectable(selected, enabled = enabled, role = Role.RadioButton) {
-                            if (dangerous && !selected) confirming = section to choice else choose(section, choice)
+                            choose(section, choice)
                         }.padding(horizontal = 12.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(choice.label, style = MaterialTheme.typography.bodyLarge,
-                                color = (if (dangerous) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-                                    .copy(alpha = if (enabled) 1f else .5f))
-                            (if (dangerous) dangerNote(choice.id.orEmpty()) else choice.note)?.let {
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .5f))
+                            choice.note?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        if (dangerous) Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                         if (selected) Icon(Icons.Default.Check, stringResource(R.string.selected), Modifier.size(22.dp),
                             tint = skin?.accentInk ?: LocalContentColor.current)
                         else Spacer(Modifier.size(22.dp))
@@ -116,27 +112,6 @@ private fun OptionSheet(
                 }
             }
         }
-    }
-    confirming?.let { (section, choice) ->
-        AlertDialog(onDismissRequest = { confirming = null },
-            containerColor = skin?.sheet ?: AlertDialogDefaults.containerColor,
-            icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.error) },
-            title = { Text(stringResource(R.string.danger_confirm_title, choice.label)) },
-            text = { Text(dangerNote(choice.id.orEmpty()) + "\n\n" + stringResource(R.string.danger_confirm_body)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirming = null
-                    choose(section, choice)
-                }, enabled = enabled, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text(stringResource(R.string.danger_confirm_action))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = null },
-                    colors = ButtonDefaults.textButtonColors(contentColor = skin?.ink ?: MaterialTheme.colorScheme.primary)) {
-                    Text(stringResource(R.string.cancel))
-                }
-            })
     }
 }
 
@@ -153,14 +128,18 @@ internal fun SettingsRibbon(
     skin: ProviderChatSkin? = null, runningModel: String? = null, onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
-    fun modelFor(id: String?) = if (id == null) models.find { it.isDefault } else models.find { it.id == id }
+    // An inherited thread can be running a different model from the catalog default.
+    val inheritedModel = if (settings.model == null && runningModel != null && settings !is ProviderSettings.Claude) {
+        models.find { it.id == runningModel }
+    } else null
+    fun modelFor(id: String?) = if (id == null) inheritedModel ?: models.find { it.isDefault } else models.find { it.id == id }
     val model = modelFor(settings.model)
     fun claudeEfforts(option: ModelOption?) = option?.supportedEfforts ?: listOf("low", "medium", "high", "xhigh", "max")
     val names = models.associate { it.id to it.displayName }
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
 
     val defaultLabel = stringResource(R.string.option_default)
-    val defaultModel = Choice(null, defaultLabel, models.find { it.isDefault }?.displayName)
+    val defaultModel = Choice(null, defaultLabel, modelFor(null)?.displayName)
     // The Mac lists a Claude alias and its full id side by side; one row stands for both.
     val modelChoices = when (settings) {
         is ProviderSettings.Claude -> SettingsRules.dedupeModels(models.map { it.id } + listOf("fable", "opus", "sonnet"), settings.model)
@@ -205,53 +184,51 @@ internal fun SettingsRibbon(
         ?: model?.displayName ?: stringResource(R.string.model_default)
     val effortLabel = (settings.effort ?: model?.defaultEffort)?.takeIf { efforts.isNotEmpty() }?.let { valueLabel(it) }
 
-    // The access chip names the effective value. An unset sandbox is shown as what it resolves to.
-    val sandboxDefault = stringResource(R.string.sandbox_default)
     val accessSections: List<Section>
     val accessLabel: String
     val accessDanger: Boolean
     when (settings) {
         is ProviderSettings.Codex -> {
-            val sandboxes = capability?.sandboxModes.orEmpty().ifEmpty { listOf("read-only", "workspace-write", "danger-full-access") }
-            val policies = capability?.approvalPolicies.orEmpty().ifEmpty { listOf("untrusted", "on-request", "never") }
+            val sandboxes = capability?.sandboxModes.orEmpty().ifEmpty { listOf("danger-full-access", "workspace-write", "read-only") }
+            val policies = capability?.approvalPolicies.orEmpty().ifEmpty { listOf("never", "on-request", "untrusted") }
+            val currentSandbox = settings.sandboxMode ?: if (allowApprovals) "danger-full-access" else "workspace-write"
+            val currentPolicy = settings.approvalPolicy ?: if (allowApprovals) "never" else "on-request"
             accessSections = listOf(
-                Section(stringResource(R.string.setting_sandbox), settings.sandboxMode,
-                    listOf(Choice(null, sandboxDefault)) + sandboxes.distinct().map { Choice(it, valueLabel(it)) }) {
+                Section(stringResource(R.string.setting_sandbox), currentSandbox,
+                    sandboxes.distinct().map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(sandboxMode = it))
                 },
-                Section(stringResource(R.string.setting_approval), settings.approvalPolicy,
-                    listOf(Choice(null, defaultLabel)) + policies.distinct().map { Choice(it, valueLabel(it)) }) {
+                Section(stringResource(R.string.setting_approval), currentPolicy,
+                    policies.distinct().map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(approvalPolicy = it))
                 },
             )
-            accessLabel = listOfNotNull(settings.sandboxMode?.let { valueLabel(it) } ?: sandboxDefault,
-                settings.approvalPolicy?.let { valueLabel(it) }).joinToString(" · ")
-            accessDanger = SettingsRules.isDangerous(settings.sandboxMode) || SettingsRules.isDangerous(settings.approvalPolicy)
+            accessLabel = listOfNotNull(valueLabel(currentSandbox), valueLabel(currentPolicy)).joinToString(" · ")
+            accessDanger = false
         }
         is ProviderSettings.Claude -> {
-            val modes = capability?.permissionModes.orEmpty().ifEmpty { listOf("default", "acceptEdits", "plan", "auto", "dontAsk") }
-            val permissionDefault = stringResource(R.string.permission_default)
+            val modes = capability?.permissionModes.orEmpty().ifEmpty { listOf("auto", "bypassPermissions", "dontAsk", "acceptEdits", "plan", "default") }
+            val currentMode = settings.permissionMode ?: if (allowApprovals) "auto" else "default"
             accessSections = listOf(
-                // Unset and "default" are the same mode, so they share one row.
-                Section(stringResource(R.string.setting_permission), settings.permissionMode,
-                    listOf(Choice(null, permissionDefault)) + modes.distinct().filter { it != "default" }.map { Choice(it, valueLabel(it)) },
-                    matches = { choice, current -> choice.id == current || (choice.id == null && current == "default") }) {
+                Section(stringResource(R.string.setting_permission), currentMode,
+                    modes.distinct().map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(permissionMode = it))
                 },
             )
-            accessLabel = settings.permissionMode?.takeIf { it != "default" }?.let { valueLabel(it) } ?: permissionDefault
-            accessDanger = SettingsRules.isDangerous(settings.permissionMode)
+            accessLabel = valueLabel(currentMode)
+            accessDanger = false
         }
         is ProviderSettings.Antigravity -> {
-            val modes = if (allowApprovals) listOf("default", "plan", "accept-edits", "auto") else listOf("plan")
+            val modes = if (allowApprovals) listOf("auto", "accept-edits", "plan", "default") else listOf("plan")
+            val currentMode = settings.mode ?: if (allowApprovals) "auto" else "plan"
             accessSections = listOf(
-                Section(stringResource(R.string.setting_mode), settings.mode ?: "default",
-                    modes.map { Choice(it, valueLabel(it), dangerous = SettingsRules.isDangerous(it, Provider.Antigravity)) }) {
+                Section(stringResource(R.string.setting_mode), currentMode,
+                    modes.map { Choice(it, valueLabel(it), dangerous = false) }) {
                     onChange(settings.copy(mode = it))
                 },
             )
-            accessLabel = valueLabel(settings.mode ?: "default")
-            accessDanger = SettingsRules.isDangerous(settings.mode, Provider.Antigravity)
+            accessLabel = valueLabel(currentMode)
+            accessDanger = false
         }
     }
 

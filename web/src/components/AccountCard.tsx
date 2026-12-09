@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  KeyRound,
+  Loader2,
   LoaderCircle,
   MoreHorizontal,
   Play,
@@ -17,9 +19,11 @@ import {
   WifiOff,
   Zap,
 } from 'lucide-react';
-import type { PublicAccount, QuotaWindow } from '../types';
+import type { ApiCreditAccountSummary, PublicAccount, QuotaWindow } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
+  CARD_BAR_HEAT_STEPS,
+  computeHeatLevel,
   formatCalendarDate,
   formatCountdown,
   formatMoney,
@@ -27,10 +31,15 @@ import {
   formatShortDate,
   formatTokens,
   formatUserFriendlyError,
+  hasAccountWeeklyRoom,
+  is5hSessionWindow,
+  isAggregateWeeklyWindow,
+  resolveSession5hMode,
   maskIdentity,
   providerMeta,
-  quotaFillColor,
+  TIMELINE_HEAT_STEPS,
 } from '../utils';
+import { AccountPerksStrip, fmtUsd, okPillStyle, warnPillStyle } from './AccountPerksStrip';
 
 interface Props {
   account: PublicAccount;
@@ -41,10 +50,12 @@ interface Props {
   activating?: boolean;
   probingReset?: boolean;
   redeemingCreditId?: string | null;
-  starting5hWindowId?: string | null;
+  isStarting5hWindow?: (windowId: string) => boolean;
   autoStart5hEnabled?: boolean;
   onRefresh: () => void;
   onEdit: () => void;
+  onToggleAutoRenew?: () => void;
+  togglingAutoRenew?: boolean;
   onDelete: () => void;
   onActivateCodex?: () => void;
   onActivateClaude?: () => void;
@@ -54,6 +65,15 @@ interface Props {
   onOpenUsage?: () => void;
   onUseBankedReset?: (creditId: string) => void;
   onStart5hWindow?: (windowId: string) => void;
+  claimingPerkId?: string | null;
+  openingPerkId?: string | null;
+  onOpenPerks?: () => void;
+  onOpenPerkUrl?: (perkId: string) => void;
+  apiCredit?: ApiCreditAccountSummary | null;
+  apiPinned?: boolean;
+  apiBusy?: boolean;
+  onLaunchApiSession?: () => void;
+  onSetupApiKey?: () => void;
 }
 
 const BROWSER_SHORT_NAMES: Record<string, string> = {
@@ -62,6 +82,7 @@ const BROWSER_SHORT_NAMES: Record<string, string> = {
   chrome: 'Chrome',
   brave: 'Brave',
   safari: 'Safari',
+  ego_lite: 'ego lite',
   arc: 'Arc',
   dia: 'Dia',
   edge: 'Edge',
@@ -69,17 +90,70 @@ const BROWSER_SHORT_NAMES: Record<string, string> = {
 };
 
 function computeWindowPacePin(w: QuotaWindow): number | null {
-  const wl = w.label.toLowerCase();
-  if (wl.includes('spark') || wl.includes('fable')) return null;
-  const isLongWindow =
-    (w.window_seconds !== null && w.window_seconds >= 86400) ||
-    wl.includes('weekly') ||
-    wl.includes('7d');
-  if (!isLongWindow || !w.resets_at) return null;
+  if (!isAggregateWeeklyWindow(w) || !w.resets_at) return null;
   const totalSec = w.window_seconds && w.window_seconds >= 86400 ? w.window_seconds : 7 * 86400;
   const remSec = (new Date(w.resets_at).getTime() - Date.now()) / 1000;
   if (!Number.isFinite(remSec) || remSec <= 0 || remSec >= totalSec) return null;
   return Math.max(3, Math.min(97, Math.round((remSec / totalSec) * 100)));
+}
+
+function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly }: Pick<Props, 'account' | 'lang' | 'onEdit'> & { isWeeklyOnly: boolean }) {
+  const { billing, extra_credits_balance: balance, provider } = account;
+  const ko = lang === 'ko';
+  const primaryAtZero = account.windows.some(w =>
+    w.remaining_percent !== null && w.remaining_percent <= 1 &&
+    (isAggregateWeeklyWindow(w) || (!isWeeklyOnly && is5hSessionWindow(w))));
+  const badgeClass = 'whitespace-nowrap rounded-full border border-[var(--warn-border)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn-ink)]';
+  const filledClass = `${badgeClass} bg-[var(--warn-bg)]`;
+  const promo = billing.manual_promo_credits_usd ?? 0;
+
+  if (!primaryAtZero && promo > 0) {
+    const expiry = billing.manual_promo_credits_expires_at;
+    const expiryLabel = expiry
+      ? `${ko ? '만료일' : 'Expires'} ${expiry}`
+      : ko ? '만료일 미지정' : 'No expiry date set';
+    return (
+      <button
+        type="button"
+        onClick={onEdit}
+        className={`${filledClass} cursor-pointer transition hover:opacity-80`}
+        title={`${expiryLabel} · ${ko ? '클릭해서 편집' : 'Click to edit'}`}
+      >
+        💳 {ko ? '선불' : 'Prepaid'} ${Math.round(promo)}
+      </button>
+    );
+  }
+
+  if (balance === null || balance <= 0) return null;
+  const balanceLabel = provider === 'claude'
+    ? `$${balance.toFixed(2)}`
+    : `${Math.round(balance).toLocaleString()} cr`;
+  if (primaryAtZero) {
+    return (
+      <span className={filledClass} title={ko
+        ? `한도 0% 도달 — 현재 ${provider === 'claude' ? 'Claude Extra Usage(USD)' : 'Extra Credits'}가 차감되고 있습니다!`
+        : 'Quota at 0% — drawing down Extra Credits!'}>
+        💳 {balanceLabel} {ko ? '차감 중' : 'overage'}
+      </span>
+    );
+  }
+  if (billing.auto_renew) return null;
+  if (billing.extra_credits_is_prepaid) {
+    return (
+      <span className={filledClass} title={ko ? '구독 종료 전 소진 권장' : 'Use prepaid credits before your subscription ends.'}>
+        💳 {ko ? '선불' : 'Prepaid'} {balanceLabel}
+      </span>
+    );
+  }
+  const checkBalance = provider === 'codex';
+  const title = checkBalance
+    ? (ko ? '구독 종료 후 크레딧 사용 가능 여부를 Codex 사용량 페이지에서 확인하세요.' : 'Check the Codex usage page to confirm credit availability after your subscription ends.')
+    : (ko ? `구독 종료 후 ${account.provider_name} 추가 크레딧 사용이 제한될 수 있습니다.` : `Access to ${account.provider_name} extra credits may be suspended when your subscription ends.`);
+  return (
+    <span className={badgeClass} title={title}>
+      💳 {balanceLabel} {checkBalance ? (ko ? '확인' : 'Check') : (ko ? '동결 주의' : 'May freeze')}
+    </span>
+  );
 }
 
 export function AccountCard({
@@ -91,10 +165,12 @@ export function AccountCard({
   activating = false,
   probingReset = false,
   redeemingCreditId = null,
-  starting5hWindowId = null,
+  isStarting5hWindow,
   autoStart5hEnabled = false,
   onRefresh,
   onEdit,
+  onToggleAutoRenew,
+  togglingAutoRenew,
   onDelete,
   onActivateCodex,
   onActivateClaude,
@@ -104,6 +180,15 @@ export function AccountCard({
   onOpenUsage,
   onUseBankedReset,
   onStart5hWindow,
+  claimingPerkId = null,
+  openingPerkId = null,
+  onOpenPerks,
+  onOpenPerkUrl,
+  apiCredit,
+  apiPinned,
+  apiBusy,
+  onLaunchApiSession,
+  onSetupApiKey,
 }: Props) {
   const [showResets, setShowResets] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -112,6 +197,38 @@ export function AccountCard({
   const t = TEXT[lang];
   const ko = lang === 'ko';
   const meta = providerMeta(account.provider);
+  const apiCreditExhausted = apiCredit?.exhausted || apiCredit?.over_allowance;
+  const apiExpiryDays = apiCredit?.days_until_expiry;
+  const apiCreditExpired = apiCredit?.resets_monthly && (apiExpiryDays ?? 0) < 0;
+  const googleBilling = account.provider === 'antigravity' && typeof window !== 'undefined'
+    ? window.webkit?.messageHandlers?.nocapGoogleBilling
+    : undefined;
+  const claudeBilling = account.provider === 'claude' && typeof window !== 'undefined'
+    ? window.webkit?.messageHandlers?.nocapClaudeBilling
+    : undefined;
+  const canSyncClaudeBilling = Boolean(
+    account.provider === 'claude'
+    && typeof window !== 'undefined'
+    && window.__nocapNativeClaudeBilling
+    && claudeBilling,
+  );
+
+  const detectRenewal = () => {
+    if (canSyncClaudeBilling) {
+      claudeBilling?.postMessage({
+        accountId: account.id,
+        email: account.email ?? null,
+        interactive: true,
+        expectedOrgUuid: account.external_account_id ?? null,
+      });
+    } else {
+      googleBilling?.postMessage({
+        accountId: account.id,
+        email: account.email ?? null,
+        interactive: true,
+      });
+    }
+  };
   const browserLabel = account.preferred_browser
     ? (BROWSER_SHORT_NAMES[account.preferred_browser] ?? account.preferred_browser)
     : null;
@@ -134,23 +251,49 @@ export function AccountCard({
     };
   }, [menuOpen]);
 
-  const primaryCodexAtZero =
-    account.provider === 'codex' &&
-    account.windows.some((w) => {
-      const wl = w.label.toLowerCase();
-      if (wl.includes('spark')) return false;
-      const isWeekly =
-        (w.window_seconds !== null && w.window_seconds >= 86400) ||
-        wl.includes('weekly') ||
-        wl.includes('7d');
-      return isWeekly && w.remaining_percent !== null && w.remaining_percent <= 1;
-    });
+  const session5hMode = resolveSession5hMode(account);
+  const isWeeklyOnly = session5hMode === 'weekly_only';
+  const quotaRows = isWeeklyOnly
+    ? account.windows.filter(w => w.id !== 'manual-session' && !is5hSessionWindow(w))
+    : account.windows;
+  const primaryCodexAtZero = account.provider === 'codex' && account.windows.some(w =>
+    isAggregateWeeklyWindow(w) && w.remaining_percent !== null && w.remaining_percent <= 1);
 
-  const earliestReset = account.banked_resets[0] ?? null;
-  const earliestUrgent =
-    account.earliest_banked_expiry_hours !== null && account.earliest_banked_expiry_hours <= 120;
+  const resets = account.banked_resets.map((br) => ({
+    ...br,
+    expiresAt: br.effective_expires_at ?? br.expires_at,
+  }));
+  let earliestTime = Infinity;
+  let earliestExpiry: string | null = null;
+  for (const { expiresAt } of resets) {
+    if (!expiresAt) continue;
+    const time = Date.parse(expiresAt);
+    if (time < earliestTime) {
+      earliestTime = time;
+      earliestExpiry = expiresAt;
+    }
+  }
+  const earliestUrgent = earliestTime - Date.now() <= 120 * 60 * 60 * 1000 ||
+    resets.some((br) => br.cutoff_by_subscription === true);
 
   const pace = account.token_estimate.burn_pace;
+  const burnPlan = account.token_estimate.burn_plan;
+  const burnPlanDeadlineDay = (() => {
+    if (!burnPlan?.deadline_at) return null;
+    const dlMs = Date.parse(burnPlan.deadline_at);
+    if (!Number.isFinite(dlMs)) return null;
+    const dlDate = new Date(dlMs);
+    const nowDate = new Date();
+    const diffDays = Math.max(
+      0,
+      Math.round(
+        (Date.UTC(dlDate.getFullYear(), dlDate.getMonth(), dlDate.getDate()) -
+          Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate())) /
+          86_400_000,
+      ),
+    );
+    return `D-${diffDays}`;
+  })();
   const maxDaily = pace ? Math.max(...pace.daily_history.map((d) => d.tokens), 1) : 1;
   const valUsd = account.token_estimate.total_available_value_usd;
   const totalTok = account.token_estimate.total_available_tokens;
@@ -172,9 +315,28 @@ export function AccountCard({
   const onActivate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity }[account.provider];
   const activeLabel = `${switchLabel} ${ko ? '활성' : 'Active'}`;
 
+  const heatLevel = computeHeatLevel(account.burn_score, earliestUrgent);
+  const fillMix = TIMELINE_HEAT_STEPS[heatLevel];
+  const barMix = CARD_BAR_HEAT_STEPS[heatLevel];
+  const accent = meta.dotColor;
+  const cardBg = heatLevel >= 3
+    ? `color-mix(in srgb, ${accent} ${heatLevel === 4 ? 6.5 : 3.5}%, var(--surface))`
+    : heatLevel === 2
+      ? `color-mix(in srgb, ${accent} 2%, var(--surface))`
+      : 'var(--surface)';
+  const cardBorder = `color-mix(in srgb, ${accent} ${Math.max(14, Math.round(fillMix * 0.42))}%, var(--border))`;
+  const cardShadow = `inset 3.5px 0 0 color-mix(in srgb, ${accent} ${fillMix}%, var(--surface)), var(--card-shadow)`;
+  const barFill = `color-mix(in srgb, ${accent} ${barMix}%, var(--surface))`;
+  const barTrack = `color-mix(in srgb, ${accent} 10%, var(--surface-subtle))`;
+
   return (
     <article
       className={`bento-card flex flex-col justify-between transition ${!account.enabled ? 'opacity-50' : ''}`}
+      style={{
+        backgroundColor: cardBg,
+        borderColor: cardBorder,
+        boxShadow: cardShadow,
+      }}
     >
       <div className="p-4 sm:p-5">
         {/* Layer 1: Clean Identity & Primary Action */}
@@ -366,6 +528,9 @@ export function AccountCard({
         {/* Error */}
         {account.last_error && (() => {
           const friendly = formatUserFriendlyError(account.last_error, lang);
+          const title = privacy && friendly.title === account.last_error
+            ? (ko ? '계정 갱신 실패' : 'Account refresh failed')
+            : friendly.title;
           return (
             <div
               className="mt-3 flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11px]"
@@ -374,7 +539,7 @@ export function AccountCard({
                 backgroundColor: 'var(--danger-bg)',
                 color: 'var(--danger-ink)',
               }}
-              title={account.last_error}
+              title={privacy ? undefined : account.last_error}
             >
               <div className="flex min-w-0 items-start gap-1.5">
                 {friendly.isNetwork ? (
@@ -383,7 +548,7 @@ export function AccountCard({
                   <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 )}
                 <div className="min-w-0">
-                  <div className="font-semibold leading-snug">{friendly.title}</div>
+                  <div className="font-semibold leading-snug">{title}</div>
                   {friendly.hint && (
                     <div className="mt-0.5 leading-snug opacity-85">{friendly.hint}</div>
                   )}
@@ -434,6 +599,37 @@ export function AccountCard({
                   </>
                 )}
               </div>
+              {burnPlan && burnPlan.must_burn_usd >= 1 && burnPlan.pressure_usd_per_day >= 1 && (
+                <div
+                  className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono-num text-[11px]"
+                  title={
+                    ko
+                      ? `${burnPlanDeadlineDay ? `${burnPlanDeadlineDay}까지 ` : ''}소진 대상 ≈ $${Math.round(burnPlan.must_burn_usd)} (~${formatTokens(burnPlan.must_burn_tokens)} tok${burnPlan.conditional_usd >= 1 ? ` · 확정 $${Math.round(burnPlan.firm_usd)} + 재구독 조건부 리셋권 $${Math.round(burnPlan.conditional_usd)}` : burnPlan.banked_included > 0 ? ` · 리셋권 ${burnPlan.banked_included}장 포함` : ''}) · 하루 필요량 $${burnPlan.pressure_usd_per_day.toFixed(1)}/일`
+                      : `${burnPlanDeadlineDay ? `By ${burnPlanDeadlineDay}: ` : ''}Burn target ≈ $${Math.round(burnPlan.must_burn_usd)} (~${formatTokens(burnPlan.must_burn_tokens)} tok${burnPlan.conditional_usd >= 1 ? ` · firm $${Math.round(burnPlan.firm_usd)} + resubscribe-conditional $${Math.round(burnPlan.conditional_usd)}` : burnPlan.banked_included > 0 ? ` · incl. ${burnPlan.banked_included} resets` : ''}) · $${burnPlan.pressure_usd_per_day.toFixed(1)}/day`
+                  }
+                >
+                  <span
+                    className="font-semibold"
+                    style={{
+                      color:
+                        burnPlan.pressure_usd_per_day >= 30 || !account.billing.auto_renew
+                          ? 'var(--danger-ink)'
+                          : 'var(--ink-secondary)',
+                    }}
+                  >
+                    {burnPlanDeadlineDay ? `${burnPlanDeadlineDay}${ko ? '까지 ' : ' · '}` : ''}
+                    {ko ? '소진 대상' : 'Burn'} ${Math.round(burnPlan.must_burn_usd)} · $
+                    {Math.round(burnPlan.pressure_usd_per_day)}/{ko ? '일' : 'd'}
+                  </span>
+                  {burnPlan.conditional_usd >= 1 && (
+                    <span className="text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                      ({ko
+                        ? `확정 $${Math.round(burnPlan.firm_usd)} + 조건부 $${Math.round(burnPlan.conditional_usd)}`
+                        : `firm $${Math.round(burnPlan.firm_usd)} + cond. $${Math.round(burnPlan.conditional_usd)}`})
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                 {pace ? (
                   <span
@@ -492,8 +688,10 @@ export function AccountCard({
                       className="w-1.5 rounded-t-xs transition-all"
                       style={{
                         height: `${h}%`,
-                        backgroundColor: isLatest ? meta.dotColor : 'var(--ink-muted)',
-                        opacity: isLatest ? 0.95 : 0.3,
+                        backgroundColor: isLatest
+                          ? barFill
+                          : `color-mix(in srgb, ${accent} ${Math.max(24, Math.round(barMix * 0.45))}%, var(--surface))`,
+                        opacity: isLatest ? 1 : 0.82,
                       }}
                     />
                   );
@@ -505,37 +703,36 @@ export function AccountCard({
 
         {/* Layer 3: Crisp Quota Progress Bars with Pace Marker */}
         <div className="mt-3 space-y-2.5">
-          {account.windows.length === 0 ? (
+          {account.provider === 'claude' && isWeeklyOnly && (
+            <span
+              className="inline-flex rounded-full bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]"
+              title={ko
+                ? '5시간 롤링 한도 없이 주간 한도 내에서 연속으로 사용할 수 있습니다. 5시간 자동 시동에서 제외됩니다.'
+                : 'Use your weekly quota continuously without a 5-hour rolling cap. This plan is excluded from 5h auto-start.'}
+            >
+              {ko ? '5h 제한 없음 · 주간 한도만 적용' : 'No 5h limit · Weekly cap only'}
+            </span>
+          )}
+          {account.provider === 'claude' && session5hMode === 'capped' &&
+            account.windows.length > 0 && !account.windows.some(is5hSessionWindow) && (
+              <p className="text-[11px] text-[var(--ink-muted)]">
+                {ko ? '5h 한도 데이터 확인 중' : '5h quota data unavailable'}
+              </p>
+            )}
+          {quotaRows.length === 0 ? (
             <div className="py-1 text-xs" style={{ color: 'var(--ink-muted)' }}>
               {ko ? '조회된 쿼터 없음' : 'No quota windows'}
             </div>
           ) : (
-            account.windows.map((w) => {
+            quotaRows.map((w) => {
               const pct = w.remaining_percent !== null ? Math.round(w.remaining_percent) : null;
-              const wl = w.label.toLowerCase();
-              const is5hWin =
-                ((w.window_seconds !== null && w.window_seconds <= 21600) ||
-                  wl.includes('5h') ||
-                  wl.includes('session')) &&
-                !wl.includes('spark') &&
-                !wl.includes('fable');
+              const is5hWin = is5hSessionWindow(w);
               const clockStopped = !w.resets_at || new Date(w.resets_at).getTime() <= Date.now();
-              const hasWeeklyRoom = !account.windows.some((ow) => {
-                const owl = ow.label.toLowerCase();
-                if (owl.includes('spark') || owl.includes('fable')) return false;
-                const isWk =
-                  (ow.window_seconds !== null && ow.window_seconds >= 86400) ||
-                  owl.includes('weekly') ||
-                  owl.includes('7d');
-                if (!isWk) return false;
-                if (account.provider === 'antigravity') {
-                  const targetIs3p = wl.includes('3p') || wl.includes('claude');
-                  const owIs3p = owl.includes('3p') || owl.includes('claude');
-                  if (targetIs3p !== owIs3p) return false;
-                }
-                return ow.remaining_percent !== null && ow.remaining_percent <= 1;
-              });
+              const hasWeeklyRoom = hasAccountWeeklyRoom(account, w);
               const canStart5h =
+                account.enabled &&
+                !isWeeklyOnly &&
+                w.id !== 'manual-session' &&
                 is5hWin &&
                 clockStopped &&
                 hasWeeklyRoom &&
@@ -543,7 +740,7 @@ export function AccountCard({
                 w.remaining_percent !== null &&
                 w.remaining_percent >= 99 &&
                 Boolean(onStart5hWindow);
-              const startingThis = starting5hWindowId === w.id;
+              const startingThis = isStarting5hWindow?.(w.id) ?? false;
               const pacePin = computeWindowPacePin(w);
               const paceDiff = pacePin !== null && pct !== null ? pct - pacePin : null;
               const localResetTip = w.resets_at
@@ -650,7 +847,7 @@ export function AccountCard({
                   </div>
                   <div
                     className={`relative mt-2 w-full overflow-visible rounded-full ${is5hWin ? 'h-1.5' : 'h-2'}`}
-                    style={{ backgroundColor: 'var(--surface-subtle)' }}
+                    style={{ backgroundColor: barTrack }}
                   >
                     {pacePin !== null && pct !== null && pct < pacePin && (
                       <div
@@ -666,7 +863,10 @@ export function AccountCard({
                       className="relative z-[1] h-full rounded-full transition-all duration-300"
                       style={{
                         width: `${Math.max(0, Math.min(100, pct ?? 0))}%`,
-                        backgroundColor: quotaFillColor(w.remaining_percent),
+                        backgroundColor: w.remaining_percent !== null ? barFill : '#a1a1aa',
+                        boxShadow: heatLevel >= 3 && (pct ?? 0) > 0
+                          ? `0 0 6px color-mix(in srgb, ${accent} 34%, transparent)`
+                          : undefined,
                       }}
                     />
                     {pacePin !== null && (
@@ -737,6 +937,7 @@ export function AccountCard({
             <button
               type="button"
               onClick={() => setShowResets((v) => !v)}
+              aria-expanded={showResets}
               className="flex w-full items-center justify-between px-3 py-2 text-left text-xs cursor-pointer"
             >
               <div className="flex items-center gap-1.5 font-semibold">
@@ -757,8 +958,8 @@ export function AccountCard({
                   className="font-medium"
                   style={{ color: earliestUrgent ? 'var(--danger-ink)' : 'var(--ink-secondary)' }}
                 >
-                  {earliestReset?.expires_at
-                    ? `${ko ? '최단' : 'Next'} ${formatCountdown(earliestReset.expires_at, lang)}`
+                  {earliestExpiry
+                    ? `${ko ? '최단' : 'Next'} ${formatCountdown(earliestExpiry, lang)}`
                     : ko
                       ? '만료 미지정'
                       : 'No expiry'}
@@ -779,19 +980,36 @@ export function AccountCard({
                   backgroundColor: 'var(--surface)',
                 }}
               >
-                {account.banked_resets.map((br) => (
+                {resets.map((br) => (
                   <div
                     key={br.id}
-                    className="flex items-center justify-between gap-2 text-[11px]"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]"
                     style={{ color: 'var(--ink-secondary)' }}
                   >
-                    <span className="truncate font-medium" title={br.label}>
-                      {br.label}
-                    </span>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="truncate font-medium" title={br.label}>{br.label}</span>
+                      {br.cutoff_by_subscription === true ? (
+                        <span
+                          className="rounded-full bg-[var(--danger-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger-ink)]"
+                          title={`${ko ? '원래 만료일' : 'Nominal expiry'} ${formatShortDate(br.expires_at, lang, true)} · ${ko ? '구독 종료일' : 'Subscription cutoff'} ${formatShortDate(br.effective_expires_at ?? account.next_renewal_iso, lang, true)}`}
+                        >
+                          {ko ? '구독 종료 시 소멸' : 'Forfeits at end'}
+                        </span>
+                      ) : !account.billing.auto_renew && br.survival_policy === 'survives_on_resubscribe' && (
+                        <span
+                          className="rounded-full bg-[var(--ok-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ok-ink)]"
+                          title={ko
+                            ? '구독이 끝나도 Codex 리셋권은 자체 만료일까지 계정에 남아 재구독 시 사용할 수 있습니다.'
+                            : 'Codex keeps this reset in your account until its own expiry. Resubscribe before then to use it.'}
+                        >
+                          {ko ? '재구독 시 유지' : 'Survives resubscribe'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                       <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
-                        {br.expires_at
-                          ? `${formatCountdown(br.expires_at, lang)} · ${formatShortDate(br.expires_at, lang, true)}`
+                        {br.expiresAt
+                          ? `${formatCountdown(br.expiresAt, lang)} · ${formatShortDate(br.expiresAt, lang, true)}`
                           : '—'}
                       </span>
                       {((account.provider === 'codex' && br.source === 'codex_api') ||
@@ -839,7 +1057,9 @@ export function AccountCard({
                         br.use_requires_limit !== false && (
                           <span
                             title={
-                              ko
+                              isWeeklyOnly
+                                ? (ko ? '주간 한도 소진 시 사용 가능' : 'Available when weekly quota is exhausted')
+                                : ko
                                 ? '5시간 또는 주간 한도가 0%에 도달하면 자동으로 사용 버튼이 활성화됩니다'
                                 : 'Unlocks automatically when your 5h or weekly quota hits 0%'
                             }
@@ -860,6 +1080,92 @@ export function AccountCard({
             )}
           </div>
         )}
+
+        {apiCredit && (apiCreditExpired || (apiCredit.monthly_allowance_usd <= 0 && !apiCredit.exhausted && apiCredit.has_key)) && (
+          <div className="mt-3.5">
+            <span
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink)]"
+              style={apiCreditExpired ? warnPillStyle : undefined}
+            >
+              {!apiCreditExpired && <KeyRound className="h-3 w-3" aria-hidden />}
+              {apiCreditExpired ? (ko ? '구독 만료' : 'Expired') : (ko ? '유료 API 키' : 'Paid API key')}
+            </span>
+          </div>
+        )}
+        {apiCredit && !apiCreditExpired && apiCredit.monthly_allowance_usd > 0 && (
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink)]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 font-semibold">
+                <KeyRound className="h-3 w-3" aria-hidden />
+                {ko ? 'API 크레딧' : 'API credits'}
+              </span>
+              <span
+                className="font-mono-num font-medium"
+                style={{ color: apiCreditExhausted ? 'var(--warn-ink)' : 'var(--ink)' }}
+                title={ko ? '추정 잔여 크레딧' : 'Estimated remaining credits'}
+              >
+                {apiCreditExhausted
+                  ? (ko ? '소진됨' : 'Exhausted')
+                  : `${ko ? '잔여' : 'Remaining'} ${fmtUsd(apiCredit.remaining_usd)} / ${fmtUsd(apiCredit.monthly_allowance_usd)}`}
+              </span>
+              {(!apiCredit.resets_monthly || apiExpiryDays != null) && (
+                <span
+                  className="whitespace-nowrap rounded-full border px-1.5 text-[10px] font-semibold"
+                  style={apiCredit.resets_monthly && apiExpiryDays != null && apiExpiryDays <= 7
+                    ? warnPillStyle
+                    : { borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+                >
+                  {!apiCredit.resets_monthly
+                    ? (ko ? '12개월 누적' : '12mo rollover')
+                    : `D-${apiExpiryDays}`}
+                </span>
+              )}
+              {(apiPinned || apiCredit.is_active_api_credit) && (
+                <span className="whitespace-nowrap rounded-full border px-1.5 text-[10px] font-semibold" style={okPillStyle}>
+                  {ko ? 'API 우선' : 'API priority'}
+                </span>
+              )}
+            </div>
+            {apiCredit.has_key && !apiCreditExhausted && (
+              <button
+                type="button"
+                onClick={onLaunchApiSession}
+                disabled={apiBusy || !account.enabled}
+                className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 font-semibold transition hover:opacity-85 disabled:cursor-default disabled:opacity-50"
+                style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+                title={ko
+                  ? '이 계정을 제공자 내 1순위로 고정하고 API 크레딧 모드로 통합 세션을 엽니다. 실패 시 만료가 가장 가까운 다음 계정으로 자동 전환합니다.'
+                  : 'Pin this account #1 for its provider and open Unified Sessions in API credit mode. On failure, automatically switch to the next soonest-expiring account.'}
+              >
+                {apiBusy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden />}
+                {ko ? 'API로 세션 열기' : 'Open API session'}
+              </button>
+            )}
+            {!apiCredit.has_key && (
+              <button
+                type="button"
+                onClick={onSetupApiKey}
+                className="ml-auto shrink-0 cursor-pointer rounded-md border border-[var(--border)] px-2 py-1 font-semibold transition hover:opacity-80"
+              >
+                {ko ? 'API 키 설정' : 'Set up API key'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Subscription Perks strip (opens PerksModal) */}
+        {account.perks && account.perks.items.length > 0 && onOpenPerks && (
+          <div className="mt-3.5">
+            <AccountPerksStrip
+              account={account}
+              lang={lang}
+              claimingPerkId={claimingPerkId}
+              openingPerkId={openingPerkId}
+              onOpenModal={onOpenPerks}
+              onOpenPerkUrl={onOpenPerkUrl}
+            />
+          </div>
+        )}
       </div>
 
       {/* Clean 1-line Footer */}
@@ -870,12 +1176,13 @@ export function AccountCard({
           color: 'var(--ink-muted)',
         }}
       >
-        <div className="flex items-center gap-1.5 font-mono-num">
+        <div className="flex flex-wrap items-center gap-1.5 font-mono-num">
           {account.next_renewal_iso ? (
             <button
               type="button"
               onClick={onEdit}
               className="hover:underline cursor-pointer text-left"
+              style={{ color: account.billing.auto_renew ? undefined : 'var(--danger-ink)' }}
               title={
                 account.billing.renewal_source === 'api'
                   ? ko
@@ -889,14 +1196,16 @@ export function AccountCard({
                       ? ko
                         ? 'Google Play 정기 결제 자동 동기화 (클릭해서 편집)'
                         : 'Auto-synced from Google Play Subscriptions (click to edit)'
-                      : undefined
+                      : account.billing.renewal_source === 'claude_web'
+                        ? ko
+                          ? 'Claude 웹 결제 페이지 자동 동기화 (클릭해서 편집)'
+                          : 'Auto-synced from Claude billing settings (click to edit)'
+                        : undefined
               }
             >
-              {(account.billing.renewal_source === 'api' ||
-                account.billing.renewal_source === 'play_store') &&
-              !account.billing.auto_renew
+              {!account.billing.auto_renew
                 ? ko
-                  ? '구독 만료'
+                  ? '구독 종료'
                   : 'Ends'
                 : ko
                   ? '재결제'
@@ -907,7 +1216,8 @@ export function AccountCard({
                   {' '}
                   <strong
                     style={{
-                      color: account.renewal_days_left <= 5 ? 'var(--warn-ink)' : 'var(--ink)',
+                      color: !account.billing.auto_renew ? 'inherit'
+                        : account.renewal_days_left <= 5 ? 'var(--warn-ink)' : 'var(--ink)',
                     }}
                   >
                     {account.renewal_days_left <= 0 ? 'D-Day' : `D-${account.renewal_days_left}`}
@@ -915,18 +1225,10 @@ export function AccountCard({
                 </>
               )}
             </button>
-          ) : account.provider === 'antigravity' &&
-            typeof window !== 'undefined' &&
-            window.webkit?.messageHandlers?.nocapGoogleBilling ? (
+          ) : googleBilling || canSyncClaudeBilling ? (
             <button
               type="button"
-              onClick={() =>
-                window.webkit?.messageHandlers?.nocapGoogleBilling?.postMessage({
-                  accountId: account.id,
-                  email: account.email ?? null,
-                  interactive: true,
-                })
-              }
+              onClick={detectRenewal}
               className="hover:underline cursor-pointer"
             >
               {ko ? '재결제일 자동 인식' : 'Auto-detect renewal'}
@@ -934,6 +1236,25 @@ export function AccountCard({
           ) : (
             <button type="button" onClick={onEdit} className="hover:underline cursor-pointer">
               {ko ? '재결제일 설정' : 'Set renewal'}
+            </button>
+          )}
+
+          {account.next_renewal_iso && onToggleAutoRenew && (
+            <button
+              type="button"
+              onClick={() => onToggleAutoRenew()}
+              disabled={togglingAutoRenew}
+              title={account.billing.auto_renew
+                ? (ko ? '클릭해서 해지 예정으로 전환' : 'Click to mark as non-renewing')
+                : (ko ? '클릭해서 자동 갱신으로 되돌리기' : 'Click to restore auto-renew')}
+              className="cursor-pointer whitespace-nowrap rounded-full border px-2 py-0.5 font-sans text-[10px] font-semibold transition hover:opacity-80 disabled:cursor-wait disabled:opacity-50"
+              style={{
+                backgroundColor: account.billing.auto_renew ? 'var(--surface-subtle)' : 'var(--danger-bg)',
+                borderColor: account.billing.auto_renew ? 'var(--border)' : 'var(--danger-border)',
+                color: account.billing.auto_renew ? 'var(--ink-secondary)' : 'var(--danger-ink)',
+              }}
+            >
+              {account.billing.auto_renew ? (ko ? '자동 갱신' : 'Auto-renew') : (ko ? '해지 예정' : 'No renew')}
             </button>
           )}
 
@@ -957,40 +1278,7 @@ export function AccountCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 font-mono-num">
-          {account.extra_credits_balance !== null && account.extra_credits_balance > 0 && (() => {
-            const primaryAtZero = account.windows.some((w) => {
-              const wl = w.label.toLowerCase();
-              if (wl.includes('spark') || wl.includes('fable') || wl.includes('oauth')) return false;
-              const isPrimary =
-                (w.window_seconds !== null && w.window_seconds >= 18000) ||
-                wl.includes('weekly') ||
-                wl.includes('5h') ||
-                wl.includes('session');
-              return isPrimary && w.remaining_percent !== null && w.remaining_percent <= 1;
-            });
-            if (!primaryAtZero) return null;
-            const isClaudeUsd = account.provider === 'claude';
-            const balanceLabel = isClaudeUsd
-              ? `$${account.extra_credits_balance.toFixed(2)}`
-              : `${Math.round(account.extra_credits_balance).toLocaleString()} cr`;
-            return (
-              <span
-                className="rounded-full border px-1.5 py-0.5 text-[10px] font-semibold"
-                style={{
-                  backgroundColor: 'var(--warn-bg)',
-                  borderColor: 'var(--warn-border)',
-                  color: 'var(--warn-ink)',
-                }}
-                title={
-                  ko
-                    ? `한도 0% 도달 — 현재 ${isClaudeUsd ? 'Claude Extra Usage(USD)' : 'Extra Credits'}가 차감되고 있습니다!`
-                    : 'Quota at 0% — drawing down Extra Credits!'
-                }
-              >
-                💳 {balanceLabel} {ko ? '차감 중' : 'overage'}
-              </span>
-            );
-          })()}
+          <ExtraCreditsBadge isWeeklyOnly={isWeeklyOnly} account={account} lang={lang} onEdit={onEdit} />
 
           {account.billing.monthly_cost !== null && account.billing.currency !== 'USD' && (
             <span>{formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo ·</span>

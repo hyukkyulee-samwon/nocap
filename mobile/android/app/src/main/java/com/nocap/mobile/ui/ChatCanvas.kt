@@ -20,6 +20,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -30,11 +33,13 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
@@ -47,6 +52,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -57,12 +63,34 @@ private val PrettyJson = Json { prettyPrint = true }
 private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
 
 @Composable
-internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier) {
+internal fun ChatCanvas(
+    snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
+    speakingItemId: String? = null, onSpeakItem: ((ChatItem) -> Unit)? = null,
+    externalWorking: Boolean = false, externalActivity: String? = null,
+) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
     val activeTurnId = snapshot?.thread?.activeTurnId
+    val threadStatus = snapshot?.thread?.status?.lowercase().orEmpty()
+    val threadWorking = activeTurnId != null ||
+        threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
+    val isWorking = threadWorking || externalWorking
+    // Previews and side chats share the open screen's player, so only one reply can play at a time.
+    val voice = LocalReplyVoice.current
+    val playing = if (onSpeakItem != null) speakingItemId else voice?.speakingItemId
+    val speak = onSpeakItem ?: voice?.let { controller -> { item: ChatItem -> controller.speak(item.id, item.text) } }
+    val replyActions: @Composable (ChatItem) -> Unit = { item ->
+        val streaming = item.status.isNullOrBlank() && item.turnId == activeTurnId &&
+            (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping"))
+        if (!streaming && VoiceText.isCompletedReply(item)) {
+            ReplyActions(item, skin, speaking = playing == item.id, onSpeak = speak)
+        }
+    }
     val focus = remember(snapshot?.items, activeTurnId) { TranscriptRules.activeFocus(snapshot?.items.orEmpty(), activeTurnId) }
-    if (rows.isEmpty() && focus == null) {
+    val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking) {
+        if (isWorking) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else focus
+    }
+    if (rows.isEmpty() && !isWorking && liveSummary == null) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -101,7 +129,7 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
     }
     // A key of the follow below, so a viewport shrunk by the keyboard scrolls back to the newest lines.
     val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
-    LaunchedEffect(rows.size, rows.lastOrNull(), focus, following, viewport) {
+    LaunchedEffect(rows.size, rows.lastOrNull(), liveSummary, isWorking, following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
@@ -117,21 +145,26 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
                     val id = steps.first().id
                     val expanded = steps.size > 1 && id in expandedGroups
                     item(key = "row:$id") {
-                        ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser, expanded = expanded) {
+                        ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
+                            expanded = expanded, replyActions = replyActions) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
                     }
                     if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
-                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin) }
+                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, replyActions) }
                     }
                 }
                 item(key = 0) {
-                    if (focus == null) Spacer(Modifier.height(1.dp))
-                    else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PulseDot(skin.pulse, active = true)
-                        Text(focus, color = skin.inkMuted, style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!isWorking && liveSummary == null) {
+                        Spacer(Modifier.height(1.dp))
+                    } else {
+                        LiveWorkingFooterCard(
+                            skin = skin,
+                            macLive = externalWorking && !threadWorking,
+                            stopping = threadStatus == "stopping",
+                            summary = liveSummary,
+                        )
                     }
                 }
             }
@@ -155,7 +188,123 @@ internal fun ChatCanvas(snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modif
 private val ChatItem.isFromUser get() = kind == "message" && role == "user"
 
 @Composable
-private fun ChatRow(steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean, onToggle: () -> Unit) {
+private fun LiveWorkingFooterCard(
+    skin: ProviderChatSkin,
+    macLive: Boolean,
+    stopping: Boolean,
+    summary: String?,
+) {
+    val stripeColor = StatusColors.Working
+    val accentInk = if (skin.accentInk == skin.ink) StatusColors.ink(AgentInboxStatus.Working, skin.dark) else skin.accentInk
+    val headline = stringResource(
+        when {
+            stopping -> R.string.chat_banner_stopping
+            macLive -> R.string.chat_banner_working_mac
+            else -> R.string.chat_banner_working
+        }
+    )
+    val detail = summary?.takeIf { it.isNotBlank() }
+        ?: stringResource(if (macLive) R.string.chat_banner_working_mac_sub else R.string.chat_banner_working_sub)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = skin.cardShape,
+        color = skin.card,
+        contentColor = skin.ink,
+        border = BorderStroke(1.dp, stripeColor.copy(alpha = 0.42f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawRect(stripeColor, Offset.Zero, Size(3.5.dp.toPx(), size.height))
+                }
+                .padding(start = 14.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = stripeColor,
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PulseDot(stripeColor, active = true)
+                    Text(
+                        headline,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = skin.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = skin.inkMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (macLive) {
+                Surface(
+                    shape = CircleShape,
+                    color = stripeColor.copy(alpha = 0.14f),
+                    contentColor = accentInk,
+                ) {
+                    Text(
+                        stringResource(R.string.chat_live_sync_badge),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin, speaking: Boolean, onSpeak: ((ChatItem) -> Unit)?) {
+    @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+    var copyAttempt by remember(item.id, item.text) { mutableIntStateOf(0) }
+    val copied = copyAttempt != 0
+    LaunchedEffect(copyAttempt) {
+        if (copied) {
+            delay(1500)
+            copyAttempt = 0
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (onSpeak != null) {
+            val label = stringResource(if (speaking) R.string.voice_stop_reading else R.string.voice_read_reply)
+            VoiceTooltip(label) {
+                IconButton(onClick = { onSpeak(item) }) {
+                    Icon(if (speaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                        label, Modifier.size(18.dp), tint = if (speaking) skin.accentInk else skin.inkMuted)
+                }
+            }
+        }
+        val label = stringResource(if (copied) R.string.copied else R.string.copy)
+        VoiceTooltip(label) {
+            IconButton(onClick = {
+                clipboard.setText(AnnotatedString(item.text))
+                copyAttempt++
+            }) {
+                Icon(if (copied) Icons.Default.Check else Icons.Outlined.ContentCopy,
+                    label, Modifier.size(18.dp), tint = if (copied) skin.accentInk else skin.inkMuted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatRow(
+    steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
+    replyActions: @Composable (ChatItem) -> Unit, onToggle: () -> Unit,
+) {
     val item = steps.first()
     if (item.isFromUser) {
         UserMessage(item.text, skin)
@@ -167,7 +316,7 @@ private fun ChatRow(steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: B
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin) else StepGroup(steps, skin, expanded, onToggle)
+        if (steps.size == 1) ChatItemBody(item, skin, replyActions) else StepGroup(steps, skin, expanded, onToggle)
     }
 }
 
@@ -202,12 +351,13 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
 }
 
 @Composable
-private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin) {
+private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, replyActions: @Composable (ChatItem) -> Unit) {
     when (item.kind) {
         "message" -> {
             if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
                 style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             MarkdownText(item.text, style = skin.prose, skin = skin)
+            replyActions(item)
         }
         "reasoning" -> ReasoningStep(item, skin)
         "tool_call", "subagent" -> ToolStep(item, skin)

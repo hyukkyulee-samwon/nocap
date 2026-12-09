@@ -374,7 +374,7 @@ fn merge_daily_scan_into_history(
         for (&prov, &sub) in provider_subs {
             if sub > 0.0 {
                 let pe = today_entry.providers.entry(prov).or_default();
-                let rounded = (sub * 10.0).round() / 10.0;
+                let rounded = round1(sub);
                 if pe.monthly_sub_usd_snapshot != Some(rounded) {
                     pe.monthly_sub_usd_snapshot = Some(rounded);
                     changed = true;
@@ -634,25 +634,8 @@ struct CodexTurnDelta {
 
 /// Parses a Codex rollout JSONL stream per-turn, tracking mid-session `model` and `service_tier`
 /// (`default` / `priority` / `ultrafast` / `flex`) switches as well as >272K long-context turns.
-#[cfg(test)]
-fn parse_codex_rollout_reader<R: BufRead>(
-    reader: R,
-    cutoff_utc: Option<DateTime<Utc>>,
-    fallback_day: &str,
-) -> (Option<String>, Option<String>, Vec<CodexTurnDelta>) {
-    let mut deltas = Vec::new();
-    let (cwd, day) = parse_codex_lines(
-        &mut TranscriptLines::new(reader),
-        cutoff_utc,
-        fallback_day,
-        |d| deltas.push(d),
-    );
-    (cwd, day, deltas)
-}
-
 fn parse_codex_lines<R: BufRead>(
     lines: &mut TranscriptLines<R>,
-    cutoff_utc: Option<DateTime<Utc>>,
     fallback_day: &str,
     mut on_delta: impl FnMut(CodexTurnDelta),
 ) -> (Option<String>, Option<String>) {
@@ -747,12 +730,6 @@ fn parse_codex_lines<R: BufRead>(
             prev_in = inp;
             prev_cached = cached;
             prev_out = outp;
-
-            if let (Some(cut), Some(ts)) = (cutoff_utc, event_ts)
-                && ts < cut
-            {
-                continue;
-            }
 
             let last_in = payload
                 .pointer("/info/last_token_usage/input_tokens")
@@ -1088,7 +1065,7 @@ fn parse_codex<R: BufRead>(lines: &mut TranscriptLines<R>) -> CachedFileRollup {
     // that marker at refresh time, since an unchanged file can survive midnight.
     let provider = ProviderKind::Codex;
     let mut rollup = CachedFileRollup::default();
-    let (cwd, day) = parse_codex_lines(lines, None, "", |delta| {
+    let (cwd, day) = parse_codex_lines(lines, "", |delta| {
         rollup.push(
             provider,
             Attribution {
@@ -1495,7 +1472,7 @@ fn period_subscription_for_provider(
         }
         total_usd += last_known / 30.4375;
     }
-    let months = ((span_days as f64) / 30.4375 * 10.0).round() / 10.0;
+    let months = round1(span_days as f64 / 30.4375);
     (total_usd, months.max(1.0))
 }
 
@@ -1664,12 +1641,7 @@ fn weekly_snapshot(record: &AccountRecord, now: DateTime<Utc>) -> Option<f64> {
             Some(reset) => reset > now,
             None => record.last_synced_at.is_none_or(|ts| ts > now - Duration::weeks(1)),
         })
-        .filter(|w| {
-            w.window_seconds == Some(604800) || {
-                let label = w.label.to_ascii_lowercase();
-                label.contains("weekly") || label.contains("7d")
-            }
-        })
+        .filter(|w| crate::models::is_aggregate_weekly_window(w))
         .find_map(|w| w.used_percent.or_else(|| w.remaining_percent.map(|r| 100.0 - r)))
         .filter(|p| p.is_finite())
         .map(|p| p.clamp(0.0, 100.0))
@@ -2058,7 +2030,7 @@ fn report_from_history(
         let p_entry = provider_totals.entry(prov).or_insert((0, 0.0, 0, 0, 0.0));
         p_entry.0 = p_entry.0.saturating_add(gap);
         p_entry.1 += gap_usd;
-        remote_by_provider.insert(prov, (gap, (gap_usd * 10.0).round() / 10.0));
+        remote_by_provider.insert(prov, (gap, round1(gap_usd)));
     }
 
     let mut total_period_sub = 0.0;
@@ -2071,9 +2043,8 @@ fn report_from_history(
         .map(|(provider, (total_tokens, raw_usd, sessions, fast_tok, fast_usd))| {
             total_fast_tokens = total_fast_tokens.saturating_add(fast_tok);
             total_fast_api_usd += fast_usd;
-            let api_usd = (raw_usd * 10.0).round() / 10.0;
-            let monthly_sub =
-                (provider_subs.get(&provider).copied().unwrap_or(0.0) * 10.0).round() / 10.0;
+            let api_usd = round1(raw_usd);
+            let monthly_sub = round1(provider_subs.get(&provider).copied().unwrap_or(0.0));
             let rows = by_account.iter().filter(|a| a.provider == provider);
             let utilization_pct = weighted_utilization(rows.clone(), true);
             let utilized_usd = round1(rows.clone().map(|a| a.utilized_usd).sum());
@@ -2104,11 +2075,11 @@ fn report_from_history(
             max_billed_months = max_billed_months.max(months);
 
             let roi_multiplier = if period_sub > 0.0 {
-                Some(((api_usd / period_sub) * 10.0).round() / 10.0)
+                Some(round1(api_usd / period_sub))
             } else {
                 None
             };
-            let net_savings_usd = ((api_usd - period_sub) * 10.0).round() / 10.0;
+            let net_savings_usd = round1(api_usd - period_sub);
             let cost_per_session_usd = if period_sub > 0.0 && sessions > 0 {
                 Some(((period_sub / sessions as f64) * 100.0).round() / 100.0)
             } else {
@@ -2152,7 +2123,7 @@ fn report_from_history(
             project,
             provider,
             tokens,
-            api_usd: (api_usd * 10.0).round() / 10.0,
+            api_usd: round1(api_usd),
             sessions,
         })
         .collect();
@@ -2167,7 +2138,7 @@ fn report_from_history(
             provider,
             speed_tier,
             tokens,
-            api_usd: (api_usd * 10.0).round() / 10.0,
+            api_usd: round1(api_usd),
         })
         .collect();
     top_models
@@ -2183,7 +2154,7 @@ fn report_from_history(
         daily_14d.push(DailySpendBucket {
             date: key,
             tokens,
-            api_usd: (usd * 10.0).round() / 10.0,
+            api_usd: round1(usd),
         });
     }
 
@@ -2191,24 +2162,21 @@ fn report_from_history(
     let chart_buckets = build_chart_buckets(range, &daily_totals, effective_start, today);
 
     let total_tokens_30d: u64 = by_provider.iter().map(|p| p.tokens).sum();
-    let api_equivalent_usd_30d: f64 =
-        (by_provider.iter().map(|p| p.api_usd).sum::<f64>() * 10.0).round() / 10.0;
+    let api_equivalent_usd_30d: f64 = round1(by_provider.iter().map(|p| p.api_usd).sum());
     let total_sessions_30d: usize = by_provider.iter().map(|p| p.sessions).sum();
     let remote_tokens_30d: u64 = by_provider.iter().map(|p| p.remote_tokens).sum();
-    let remote_api_usd_30d: f64 =
-        (by_provider.iter().map(|p| p.remote_api_usd).sum::<f64>() * 10.0).round() / 10.0;
+    let remote_api_usd_30d: f64 = round1(by_provider.iter().map(|p| p.remote_api_usd).sum());
     let period_subscription_usd = if total_period_sub > 0.0 {
-        (total_period_sub * 10.0).round() / 10.0
+        round1(total_period_sub)
     } else {
-        (monthly_sub_usd * 10.0).round() / 10.0
+        round1(monthly_sub_usd)
     };
     let roi_multiplier = if period_subscription_usd > 0.0 && api_equivalent_usd_30d > 0.0 {
-        Some(((api_equivalent_usd_30d / period_subscription_usd) * 10.0).round() / 10.0)
+        Some(round1(api_equivalent_usd_30d / period_subscription_usd))
     } else {
         None
     };
-    let net_savings_usd =
-        ((api_equivalent_usd_30d - period_subscription_usd) * 10.0).round() / 10.0;
+    let net_savings_usd = round1(api_equivalent_usd_30d - period_subscription_usd);
 
     UsageAnalytics {
         generated_at: now,
@@ -2221,7 +2189,7 @@ fn report_from_history(
         by_account,
         total_tokens_30d,
         api_equivalent_usd_30d,
-        monthly_subscription_usd: (monthly_sub_usd * 10.0).round() / 10.0,
+        monthly_subscription_usd: round1(monthly_sub_usd),
         period_subscription_usd,
         roi_multiplier,
         net_savings_usd,
@@ -2229,7 +2197,7 @@ fn report_from_history(
         remote_tokens_30d,
         remote_api_usd_30d,
         fast_tokens: total_fast_tokens,
-        fast_api_usd: (total_fast_api_usd * 10.0).round() / 10.0,
+        fast_api_usd: round1(total_fast_api_usd),
         archive_days,
         archive_since,
         by_provider,
@@ -2257,7 +2225,7 @@ fn build_chart_buckets(
                     label: d.format("%m/%d").to_string(),
                     key,
                     tokens,
-                    api_usd: (usd * 10.0).round() / 10.0,
+                    api_usd: round1(usd),
                     granularity: "day".into(),
                 }
             })
@@ -2281,7 +2249,7 @@ fn build_chart_buckets(
                     key: week_start.format("%Y-%m-%d").to_string(),
                     label: week_start.format("%m/%d").to_string(),
                     tokens: tok,
-                    api_usd: (usd * 10.0).round() / 10.0,
+                    api_usd: round1(usd),
                     granularity: "week".into(),
                 });
             }
@@ -2339,7 +2307,7 @@ fn build_chart_buckets(
                         label: ym.clone(),
                         key: ym,
                         tokens,
-                        api_usd: (usd * 10.0).round() / 10.0,
+                        api_usd: round1(usd),
                         granularity: "month".into(),
                     }
                 })
@@ -2906,6 +2874,21 @@ mod tests {
     }
 
     #[test]
+    fn weekly_snapshot_uses_only_current_aggregate_quota() {
+        let now = fixture_now();
+        let mut record: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "ultra", "provider": "claude", "source": "manual", "label": "Ultra", "enabled": true,
+            "windows": [
+                {"id": "seven_day_overage_included", "label": "Fable Weekly", "remaining_percent": 0.0},
+                {"id": "seven_day", "label": "Weekly (7d)", "remaining_percent": 96.0}
+            ]
+        })).unwrap();
+        assert_eq!(weekly_snapshot(&record, now), Some(4.0));
+        record.windows[1].resets_at = Some(now - Duration::seconds(1));
+        assert_eq!(weekly_snapshot(&record, now), None);
+    }
+
+    #[test]
     fn active_seed_and_weekly_snapshot_never_double_count_or_extrapolate_early_burns() {
         let mut store = PersistedStore::default();
         let mut l = ledger(&[(0, 10.0)]);
@@ -3171,8 +3154,12 @@ mod tests {
 {"timestamp":"2026-12-02T01:01:00Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6.2-sol","service_tier":"ultrafast"}}}
 {"timestamp":"2026-12-02T01:01:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000000,"cached_input_tokens":0,"output_tokens":0,"total_tokens":2000000},"last_token_usage":{"input_tokens":300000}}}}
 "#;
-        let (cwd, day, deltas) =
-            parse_codex_rollout_reader(std::io::Cursor::new(log.as_bytes()), None, "2026-12-02");
+        let mut deltas = Vec::new();
+        let (cwd, day) = parse_codex_lines(
+            &mut TranscriptLines::new(log.as_bytes()),
+            "2026-12-02",
+            |delta| deltas.push(delta),
+        );
         assert_eq!(cwd.as_deref(), Some("/Users/dev/my-app"));
         assert_eq!(day.as_deref(), Some("2026-12-02"));
         // Duplicate token_count line must be deduplicated -> exactly 2 turns

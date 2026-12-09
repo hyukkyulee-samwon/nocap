@@ -1,6 +1,6 @@
 use crate::models::*;
 use crate::providers::claude::{ActiveLocalIdentity, matches_active_local_identity};
-use chrono::{Datelike, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 
 pub fn local_tz_short() -> String {
     local_tz_short_for_offset(Local::now().offset().local_minus_utc())
@@ -79,13 +79,11 @@ pub fn format_local_reset_ko_en(dt: chrono::DateTime<Utc>, ko: bool) -> String {
 
 const KRW_PER_USD: f64 = 1400.0;
 
-pub fn compute_next_renewal(billing: &BillingInfo) -> (Option<String>, Option<i64>) {
-    let today = Local::now().date_naive();
-
+fn compute_next_renewal(billing: &BillingInfo, today: NaiveDate) -> (Option<String>, Option<i64>) {
     if let Some(ref raw) = billing.next_renewal_date {
         if let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
             let days = (date - today).num_days();
-            if days >= 0 {
+            if days >= 0 || !billing.auto_renew {
                 return (Some(date.format("%Y-%m-%d").to_string()), Some(days));
             }
         }
@@ -112,6 +110,49 @@ pub fn compute_next_renewal(billing: &BillingInfo) -> (Option<String>, Option<i6
     (Some(next.format("%Y-%m-%d").to_string()), Some(days))
 }
 
+fn local_end_of_day_utc(iso: &str) -> Option<DateTime<Utc>> {
+    let date = NaiveDate::parse_from_str(iso.trim(), "%Y-%m-%d").ok()?;
+    date.and_hms_opt(23, 59, 0)?
+        .and_local_timezone(Local)
+        .earliest()
+        .map(|local| local.with_timezone(&Utc))
+        .or_else(|| Some(date.and_hms_opt(12, 0, 0)?.and_utc()))
+}
+
+fn effective_banked_expiry(b: &BankedResetCredit) -> Option<DateTime<Utc>> {
+    b.effective_expires_at.or(b.expires_at)
+}
+
+fn hours_until(at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
+    (at - now).as_seconds_f64() / 3600.0
+}
+
+fn timeline_days(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<f64> {
+    let days = hours_until(at, now) / 24.0;
+    (0.0..=35.0).contains(&days).then_some(days)
+}
+
+fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> TimelineEvent {
+    TimelineEvent {
+        id,
+        kind: kind.into(),
+        at,
+        days_from_now: (days * 10.0).round() / 10.0,
+        provider: None,
+        account_id: None,
+        account_label: String::new(),
+        title: String::new(),
+        detail: String::new(),
+        urgent: false,
+        nominal_at: None,
+        value_usd: None,
+        tokens: None,
+        remaining_percent: None,
+        policy_tag: None,
+        policy_note: None,
+    }
+}
+
 fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     let mut d = day;
     loop {
@@ -125,28 +166,6 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     }
 }
 
-fn is_secondary_window(w: &QuotaWindow) -> bool {
-    let l = w.label.to_ascii_lowercase();
-    let id = w.id.to_ascii_lowercase();
-    l.contains("spark")
-        || l.contains("fable")
-        || l.contains("oauth apps")
-        || l.contains("extra usage")
-        || id.contains("spark")
-        || id.contains("fable")
-        || id.contains("oauth_apps")
-}
-
-fn is_session_window(w: &QuotaWindow) -> bool {
-    let l = w.label.to_ascii_lowercase();
-    l == "session" || l.contains("5h") || l.contains("session") || w.window_seconds == Some(18000)
-}
-
-fn is_weekly_window(w: &QuotaWindow) -> bool {
-    let l = w.label.to_ascii_lowercase();
-    l == "weekly" || l.contains("weekly") || l.contains("7d") || w.window_seconds == Some(604800)
-}
-
 /// Extracts primary (session_5h, weekly_7d) windows, excluding secondary specialty caps
 /// (Codex Spark, Claude Fable/OAuth Apps) and handling multi-pool providers (e.g. Antigravity
 /// Gemini + Claude 3P) by choosing the best currently-usable pool when one pool is exhausted.
@@ -154,14 +173,9 @@ fn find_primary_windows(
     provider: ProviderKind,
     windows: &[QuotaWindow],
 ) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let primary_sessions: Vec<&QuotaWindow> = windows
-        .iter()
-        .filter(|w| !is_secondary_window(w) && is_session_window(w))
-        .collect();
-    let primary_weeklies: Vec<&QuotaWindow> = windows
-        .iter()
-        .filter(|w| !is_secondary_window(w) && is_weekly_window(w))
-        .collect();
+    let quota = windows.iter().filter(|w| !w.label.to_ascii_lowercase().contains("extra usage"));
+    let primary_sessions: Vec<_> = quota.clone().filter(|w| is_primary_5h_window(w)).collect();
+    let primary_weeklies: Vec<_> = quota.filter(|w| is_aggregate_weekly_window(w)).collect();
 
     if provider == ProviderKind::Antigravity && (primary_sessions.len() > 1 || primary_weeklies.len() > 1) {
         let mut pools: Vec<(Option<&QuotaWindow>, Option<&QuotaWindow>)> = Vec::new();
@@ -178,41 +192,33 @@ fn find_primary_windows(
                 pools.push((s, wk));
             }
         }
-        if !pools.is_empty() {
-            // Prefer a pool that is currently usable (neither its 5h nor 7d is <= 1%),
-            // breaking ties by highest remaining weekly capacity so an exhausted Gemini pool
-            // never hides a healthy Claude (3P) pool (or vice versa).
-            if let Some(&(s, wk)) = pools.iter().max_by(|a, b| {
-                let usable = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
-                    let s_ok = p.0.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
-                    let w_ok = p.1.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
-                    s_ok && w_ok
-                };
-                let rem = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
-                    p.1.and_then(|w| w.remaining_percent)
-                        .or_else(|| p.0.and_then(|w| w.remaining_percent))
-                        .unwrap_or(0.0)
-                };
-                usable(a)
-                    .cmp(&usable(b))
-                    .then_with(|| rem(a).partial_cmp(&rem(b)).unwrap_or(std::cmp::Ordering::Equal))
-            }) {
-                return (s, wk);
-            }
+        // Prefer a pool that is currently usable (neither its 5h nor 7d is <= 1%),
+        // breaking ties by highest remaining weekly capacity so an exhausted Gemini pool
+        // never hides a healthy Claude (3P) pool (or vice versa).
+        if let Some(&(s, wk)) = pools.iter().max_by(|a, b| {
+            let usable = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
+                let s_ok = p.0.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
+                let w_ok = p.1.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
+                s_ok && w_ok
+            };
+            let rem = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
+                p.1.and_then(|w| w.remaining_percent)
+                    .or_else(|| p.0.and_then(|w| w.remaining_percent))
+                    .unwrap_or(0.0)
+            };
+            usable(a)
+                .cmp(&usable(b))
+                .then_with(|| rem(a).partial_cmp(&rem(b)).unwrap_or(std::cmp::Ordering::Equal))
+        }) {
+            return (s, wk);
         }
     }
 
-    let session = primary_sessions.first().copied();
-    let weekly = primary_weeklies
-        .iter()
-        .copied()
-        .find(|w| {
-            let l = w.label.to_ascii_lowercase();
-            // Prefer aggregate weekly over model-scoped Sonnet/Opus sub-windows on Claude
-            !l.contains("sonnet") && !l.contains("opus")
-        })
-        .or_else(|| primary_weeklies.first().copied());
-    (session, weekly)
+    (primary_sessions.first().copied(), primary_weeklies.first().copied())
+}
+
+pub(crate) fn claude_weekly_only_reason(ko: bool) -> &'static str {
+    if ko { "5h 제한 없음 · 주간 한도만 적용" } else { "No 5h limit · weekly cap only" }
 }
 
 pub(crate) fn switch_weekly_percent(provider: ProviderKind, windows: &[QuotaWindow]) -> String {
@@ -224,13 +230,25 @@ pub(crate) fn switch_weekly_percent(provider: ProviderKind, windows: &[QuotaWind
 }
 
 /// Returns (human_tier_name, default_monthly_usd, baseline_weekly_tokens)
-fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'static str, f64, u64) {
-    let p = raw_plan.unwrap_or("").trim().to_ascii_lowercase();
+fn infer_tier_baseline(
+    provider: ProviderKind,
+    raw_plan: Option<&str>,
+    monthly_usd: Option<f64>,
+) -> (&'static str, f64, u64) {
+    let p = raw_plan
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('×', "x");
     match provider {
         ProviderKind::Codex => {
             if p.contains("promax") || p.contains("pro_max") || p.contains("pro max") || p.contains("500") || p.contains("20x") {
                 ("Pro Max", 500.0, 18_000_000_000) // ~18B tok/wk baseline ($500)
-            } else if p == "pro" || p.contains("pro") || p.contains("200") {
+            } else if (p.contains("pro") && p.contains("100"))
+                || matches!(p.as_str(), "100" | "$100")
+            {
+                ("Pro 100", 100.0, 3_500_000_000)
+            } else if p.contains("pro") || p.contains("200") {
                 ("Pro", 200.0, 7_000_000_000) // ~7B tok/wk baseline ($200)
             } else if p.contains("team") || p.contains("business") {
                 ("Business", 30.0, 1_200_000_000)
@@ -238,12 +256,16 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
                 ("Plus", 20.0, 700_000_000)
             } else if p.contains("free") {
                 ("Free", 0.0, 100_000_000)
+            } else if p.split(|c: char| !c.is_alphanumeric()).any(|w| w == "go") {
+                ("Go", 8.0, 300_000_000)
             } else {
                 ("Plus/Pro", 20.0, 700_000_000)
             }
         }
         ProviderKind::Claude => {
-            if p.contains("ultra") || p.contains("20x") || p.contains("200") {
+            // An explicit tier takes precedence over a custom monthly price.
+            let unnamed_plan_cost = monthly_usd.filter(|_| raw_plan.is_none());
+            if claude_plan_is_200_tier(raw_plan, None, unnamed_plan_cost) {
                 ("Ultra", 200.0, 4_000_000_000)
             } else if p.contains("5x") || p.contains("100") {
                 ("Max 5x", 100.0, 1_200_000_000)
@@ -251,8 +273,6 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
                 ("Max", 100.0, 1_200_000_000)
             } else if p.contains("team") {
                 ("Team", 30.0, 400_000_000)
-            } else if p.contains("pro") {
-                ("Pro", 20.0, 250_000_000)
             } else {
                 ("Pro", 20.0, 250_000_000)
             }
@@ -260,14 +280,24 @@ fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>) -> (&'sta
         ProviderKind::Antigravity => {
             if p.contains("250") {
                 ("AI Ultra", 250.0, 6_000_000_000)
+            } else if p.contains("30 tb")
+                || p.contains("30tb")
+                || (p.contains("ultra") && p.contains("20x"))
+            {
+                ("AI Ultra 20x", 200.0, 5_500_000_000)
+            } else if p.contains("20 tb")
+                || p.contains("20tb")
+                || (p.contains("ultra") && p.contains("5x"))
+                || p.contains("max")
+                || p.contains("100")
+            {
+                ("AI Ultra 5x", 100.0, 3_200_000_000)
             } else if p.contains("ultra") || p.contains("200") {
                 ("AI Ultra", 200.0, 5_500_000_000)
-            } else if p.contains("max") || p.contains("100") {
-                ("AI Max", 100.0, 3_200_000_000)
+            } else if p.contains("ai plus") {
+                ("AI Plus", 5.0, 250_000_000)
             } else if p.contains("enterprise") {
                 ("Enterprise", 45.0, 1_500_000_000)
-            } else if p.contains("pro") || p.contains("one") || p.contains("standard") {
-                ("AI Pro", 20.0, 800_000_000)
             } else {
                 ("AI Pro", 20.0, 800_000_000)
             }
@@ -287,12 +317,50 @@ fn format_tokens_short(tokens: u64) -> String {
     }
 }
 
+fn monthly_cost_usd(billing: &BillingInfo) -> Option<f64> {
+    billing.monthly_cost.map(|cost| match billing.currency.as_deref() {
+        Some("KRW" | "₩") => cost / KRW_PER_USD,
+        _ => cost,
+    })
+}
+
+fn peer_calibration_key(acc: &AccountRecord) -> (ProviderKind, &'static str, u32, u64) {
+    let raw_plan = acc
+        .billing
+        .plan_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(acc.plan.as_deref());
+    let cost = monthly_cost_usd(&acc.billing);
+    let (tier_name, default_usd, base_weekly) = infer_tier_baseline(acc.provider, raw_plan, cost);
+    let effective_monthly_usd = cost.unwrap_or(default_usd).max(0.0);
+    let price_inferred = cost.is_none();
+    let price_scaled_baseline = if !price_inferred && default_usd > 0.0 && effective_monthly_usd > 0.0 {
+        let ratio = (effective_monthly_usd / default_usd).clamp(0.1, 25.0);
+        (base_weekly as f64 * ratio).round() as u64
+    } else {
+        base_weekly
+    };
+    (
+        acc.provider,
+        tier_name,
+        effective_monthly_usd.round() as u32,
+        price_scaled_baseline,
+    )
+}
+
 fn build_token_estimate(
     acc: &AccountRecord,
     weekly_win: Option<&QuotaWindow>,
     session_win: Option<&QuotaWindow>,
     banked: &[BankedResetCredit],
     ledger: Option<&AccountUsageLedger>,
+    now: DateTime<Utc>,
+    subscription_ended: bool,
+    sub_end_at: Option<DateTime<Utc>>,
+    prepaid_usd: f64,
+    prepaid_deadline: Option<DateTime<Utc>>,
+    peer_calibrated_weekly: Option<u64>,
 ) -> TokenEstimate {
     let raw_plan = acc
         .billing
@@ -301,17 +369,10 @@ fn build_token_estimate(
         .filter(|s| !s.trim().is_empty())
         .or(acc.plan.as_deref());
 
-    let (tier_name, default_usd, base_weekly_tokens) = infer_tier_baseline(acc.provider, raw_plan);
-
-    let (effective_monthly_usd, price_inferred) = if let Some(cost) = acc.billing.monthly_cost {
-        let usd = match acc.billing.currency.as_deref().unwrap_or("USD") {
-            "KRW" | "₩" => cost / KRW_PER_USD,
-            _ => cost,
-        };
-        (usd.max(0.0), false)
-    } else {
-        (default_usd.max(0.0), true)
-    };
+    let cost = monthly_cost_usd(&acc.billing);
+    let (tier_name, default_usd, base_weekly_tokens) = infer_tier_baseline(acc.provider, raw_plan, cost);
+    let effective_monthly_usd = cost.unwrap_or(default_usd).max(0.0);
+    let price_inferred = cost.is_none();
 
     // If provider didn't supply a plan name (raw_plan is None) but user set an explicit monthly cost,
     // display an appropriate tier label instead of showing "AI Pro · $200".
@@ -319,7 +380,7 @@ fn build_token_estimate(
         if effective_monthly_usd >= 180.0 {
             "AI Ultra"
         } else if effective_monthly_usd >= 80.0 {
-            "AI Max"
+            "AI Ultra 5x"
         } else {
             tier_name
         }
@@ -344,13 +405,20 @@ fn build_token_estimate(
         let min_bound = (price_scaled_baseline as f64 * 0.45) as u64;
         let max_bound = (price_scaled_baseline as f64 * 2.4) as u64;
         (cal.clamp(min_bound, max_bound), "calibrated".to_owned())
+    } else if let Some(peer_cal) = peer_calibrated_weekly {
+        let min_bound = (price_scaled_baseline as f64 * 0.45) as u64;
+        let max_bound = (price_scaled_baseline as f64 * 2.4) as u64;
+        (peer_cal.clamp(min_bound, max_bound), "peer_calibrated".to_owned())
     } else {
         (price_scaled_baseline, "tier_baseline".to_owned())
     };
 
-    let rem_pct = weekly_win
-        .and_then(|w| w.remaining_percent)
-        .or_else(|| session_win.and_then(|w| w.remaining_percent));
+    let rem_pct = if subscription_ended {
+        Some(0.0)
+    } else {
+        weekly_win.and_then(|w| w.remaining_percent)
+            .or_else(|| session_win.and_then(|w| w.remaining_percent))
+    };
 
     let remaining_weekly_tokens =
         rem_pct.map(|p| ((weekly_capacity_tokens as f64) * (p / 100.0)).round() as u64);
@@ -358,6 +426,7 @@ fn build_token_estimate(
     let banked_count = banked.len() as u64;
     let banked_reset_tokens = weekly_capacity_tokens.saturating_mul(banked_count);
     let total_available_tokens = match remaining_weekly_tokens {
+        _ if subscription_ended => Some(0),
         Some(rem) => Some(rem.saturating_add(banked_reset_tokens)),
         None if banked_reset_tokens > 0 => Some(banked_reset_tokens),
         None => None,
@@ -368,24 +437,135 @@ fn build_token_estimate(
         rem_pct.map(|p| ((weekly_value_usd * (p / 100.0)) * 10.0).round() / 10.0);
     let banked_reset_value_usd = ((weekly_value_usd * banked_count as f64) * 10.0).round() / 10.0;
     let total_available_value_usd = match remaining_weekly_value_usd {
+        _ if subscription_ended => Some(0.0),
         Some(rem) => Some(((rem + banked_reset_value_usd) * 10.0).round() / 10.0),
         None if banked_reset_value_usd > 0.0 => Some(banked_reset_value_usd),
         None => None,
     };
 
-    let now = Utc::now();
     let expiring_banked_7d_count = banked
         .iter()
-        .filter(|b| b.expires_at.is_some_and(|exp| (exp - now).num_hours() <= 168))
+        .filter_map(effective_banked_expiry)
+        .filter(|exp| hours_until(*exp, now) <= 168.0)
         .count();
     let expiring_banked_7d_tokens =
         weekly_capacity_tokens.saturating_mul(expiring_banked_7d_count as u64);
     let expiring_banked_7d_value_usd =
         ((weekly_value_usd * expiring_banked_7d_count as f64) * 10.0).round() / 10.0;
 
+    // Single-source BurnPlan: evaluate every upcoming deadline d_k and compute peak required
+    // daily burn pressure P = max_k(A_k / max(0.5d, d_k - now)) so Card, Hero, and Timeline
+    // share identical $/day pressure, bar thickness, and total burn targets.
+    let burn_plan = if subscription_ended {
+        None
+    } else {
+        let weekly_rem_usd = remaining_weekly_value_usd.unwrap_or(0.0).max(0.0);
+        let weekly_rem_tok = remaining_weekly_tokens.unwrap_or(0);
+        let wk_deadline = weekly_win
+            .and_then(|w| w.resets_at)
+            .filter(|r| *r > now)
+            .map(|r| sub_end_at.map_or(r, |e| r.min(e)));
+        let active_sub_end = sub_end_at.filter(|e| *e > now);
+        let active_prepaid_dl = prepaid_deadline.filter(|d| *d > now && prepaid_usd > 0.0);
+
+        let mut candidates: Vec<DateTime<Utc>> = Vec::new();
+        if let Some(d) = wk_deadline {
+            candidates.push(d);
+        }
+        if let Some(d) = active_sub_end {
+            candidates.push(d);
+        }
+        if let Some(d) = active_prepaid_dl {
+            candidates.push(d);
+        }
+        for b in banked {
+            let dl = if acc.provider == ProviderKind::Codex && active_sub_end.is_some() {
+                let end = active_sub_end.unwrap();
+                Some(b.expires_at.map_or(end, |e| e.min(end)))
+            } else {
+                effective_banked_expiry(b)
+            };
+            if let Some(d) = dl.filter(|d| *d > now && hours_until(*d, now) <= 35.0 * 24.0) {
+                candidates.push(d);
+            }
+        }
+        candidates.sort();
+        candidates.dedup();
+
+        let mut best: Option<BurnPlan> = None;
+        for dl in candidates {
+            let days = (hours_until(dl, now) / 24.0).max(0.5);
+            let mut firm_usd = 0.0f64;
+            let mut conditional_usd = 0.0f64;
+            let mut must_tok = 0u64;
+            let mut banked_included = 0usize;
+
+            if wk_deadline.is_some_and(|w| w <= dl) || active_sub_end.is_some_and(|e| e <= dl) {
+                firm_usd += weekly_rem_usd;
+                must_tok = must_tok.saturating_add(weekly_rem_tok);
+            }
+
+            for b in banked {
+                if acc.provider == ProviderKind::Codex && active_sub_end.is_some() {
+                    let end = active_sub_end.unwrap();
+                    let codex_dl = b.expires_at.map_or(end, |e| e.min(end));
+                    if codex_dl <= dl {
+                        // Codex banked resets survive ONLY if resubscribed before their own expiry.
+                        // If expiry itself <= end, it's firm; otherwise conditional on not resubscribing.
+                        if b.expires_at.is_some_and(|e| e <= end) {
+                            firm_usd += weekly_value_usd;
+                        } else {
+                            conditional_usd += weekly_value_usd;
+                        }
+                        must_tok = must_tok.saturating_add(weekly_capacity_tokens);
+                        banked_included += 1;
+                    }
+                } else if effective_banked_expiry(b).is_some_and(|exp| exp <= dl) {
+                    firm_usd += weekly_value_usd;
+                    must_tok = must_tok.saturating_add(weekly_capacity_tokens);
+                    banked_included += 1;
+                }
+            }
+
+            if active_prepaid_dl.is_some_and(|pd| pd <= dl) {
+                firm_usd += prepaid_usd;
+            }
+
+            let must_usd = firm_usd + conditional_usd;
+            if must_usd <= 0.0 && must_tok == 0 {
+                continue;
+            }
+            let pressure = must_usd / days;
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    pressure > prev.pressure_usd_per_day + 0.05
+                        || ((pressure - prev.pressure_usd_per_day).abs() <= 0.05
+                            && must_usd > prev.must_burn_usd)
+                }
+            };
+            if replace {
+                best = Some(BurnPlan {
+                    deadline_at: Some(dl),
+                    must_burn_usd: (must_usd * 10.0).round() / 10.0,
+                    must_burn_tokens: must_tok,
+                    firm_usd: (firm_usd * 10.0).round() / 10.0,
+                    conditional_usd: (conditional_usd * 10.0).round() / 10.0,
+                    banked_included,
+                    pressure_usd_per_day: (pressure * 10.0).round() / 10.0,
+                });
+            }
+        }
+        best
+    };
+
+    // Keep `daily_burn_target_usd` scoped to weekly + 7d-expiring banked quota so Section 1 scoring
+    // never double-counts prepaid credits (already scored in Section 4c), while `burn_plan` carries
+    // the unified full-pool peak daily pressure ($/day) for Timeline & AccountCard.
     let daily_burn_target_usd = match (remaining_weekly_value_usd, weekly_win.and_then(|w| w.resets_at)) {
         (Some(val), Some(reset_at)) if val > 0.0 && reset_at > now => {
-            let days_left = ((reset_at - now).num_minutes() as f64 / 1440.0).max(0.5);
+            let effective_reset = sub_end_at.map_or(reset_at, |e| reset_at.min(e));
+            let days_left = ((effective_reset - now).num_minutes() as f64 / 1440.0).max(0.5);
             Some((((val + expiring_banked_7d_value_usd) / days_left) * 10.0).round() / 10.0)
         }
         (Some(val), _) if val > 0.0 => Some(((val / 7.0) * 10.0).round() / 10.0),
@@ -483,6 +663,7 @@ fn build_token_estimate(
         actual_7d_tokens,
         estimation_source,
         burn_pace,
+        burn_plan,
     }
 }
 
@@ -540,8 +721,18 @@ pub fn resolve_active_antigravity_account_id(
 }
 
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
+    build_dashboard_at(store, news, lang, Utc::now())
+}
+
+fn build_dashboard_at(
+    store: &PersistedStore,
+    news: NewsSnapshot,
+    lang: &str,
+    now: DateTime<Utc>,
+) -> DashboardResponse {
+    let host_tz = crate::perks::detect_host_iana_tz();
     let ko = lang.eq_ignore_ascii_case("ko");
-    let now = Utc::now();
+    let localized = |korean: &'static str, english: &'static str| if ko { korean } else { english };
     #[cfg(not(test))]
     let active_codex_account_id = crate::providers::codex::read_active_local_account_id();
     #[cfg(not(test))]
@@ -555,12 +746,15 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         resolve_active_antigravity_account_id(&store.accounts, active_antigravity_email.as_deref());
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
+    let mut raw_scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
 
     let mut total_banked_resets = 0usize;
     let mut expiring_banked_resets_72h = 0usize;
     let mut expiring_banked_resets_7d = 0usize;
     let mut upcoming_renewals_7d = 0usize;
+    let mut ending_subscriptions_7d = 0usize;
+    let mut ending_subscriptions_14d = 0usize;
     let mut total_remaining_tokens = 0u64;
     let mut total_banked_tokens = 0u64;
     let mut total_available_tokens = 0u64;
@@ -584,29 +778,134 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             && (item.text.to_lowercase().contains("banked reset") || item.is_reset_signal)
     });
 
+    let today = now.with_timezone(&Local).date_naive();
+
+    // Same-plan peer calibration: if one account on a given (provider, tier, price) has a real calibrated
+    // weekly capacity and another account on the identical plan is still <5% used (no own calibration),
+    // borrow the peer average so two identical $500 plans never diverge 2.2x in token estimates.
+    let mut peer_cal_buckets: std::collections::HashMap<(ProviderKind, &'static str, u32), Vec<u64>> =
+        std::collections::HashMap::new();
+    for acc in store.accounts.iter().filter(|a| a.enabled) {
+        if let Some(cal) = acc
+            .profile_stats
+            .as_ref()
+            .and_then(|s| s.calibrated_weekly_capacity)
+        {
+            let (provider, tier_name, price_usd, scaled_baseline) = peer_calibration_key(acc);
+            let clamped = cal.clamp(
+                (scaled_baseline as f64 * 0.45) as u64,
+                (scaled_baseline as f64 * 2.4) as u64,
+            );
+            peer_cal_buckets
+                .entry((provider, tier_name, price_usd))
+                .or_default()
+                .push(clamped);
+        }
+    }
+    let peer_calibrated: std::collections::HashMap<(ProviderKind, &'static str, u32), u64> =
+        peer_cal_buckets
+            .into_iter()
+            .filter_map(|(k, vals)| {
+                let len = vals.len() as u64;
+                (len > 0).then(|| (k, vals.into_iter().sum::<u64>() / len))
+            })
+            .collect();
+
     for acc in &store.accounts {
+        let (next_renewal_iso, renewal_days_left) = compute_next_renewal(&acc.billing, today);
+        let is_non_renewing = !acc.billing.auto_renew;
+        let sub_end_at = next_renewal_iso
+            .as_deref()
+            .filter(|_| is_non_renewing)
+            .and_then(local_end_of_day_utc);
+        let sub_end_hours = sub_end_at.map(|at| hours_until(at, now));
+        let subscription_ended = sub_end_at.is_some_and(|at| at <= now);
+        let survival_policy = match acc.provider {
+            ProviderKind::Claude => "forfeited_on_cancel",
+            ProviderKind::Codex => "survives_on_resubscribe",
+            ProviderKind::Antigravity => "locked_on_cancel",
+        };
         let mut banked: Vec<BankedResetCredit> = acc
             .api_banked_resets
             .iter()
             .chain(acc.manual_banked_resets.iter())
-            .filter(|b| b.expires_at.is_none_or(|exp| exp > now))
             .cloned()
+            .map(|mut b| {
+                let cutoff = sub_end_at.filter(|end| {
+                    acc.provider == ProviderKind::Claude && b.expires_at.is_none_or(|exp| exp > *end)
+                });
+                b.survival_policy = Some(survival_policy.into());
+                b.effective_expires_at = cutoff.or(b.expires_at);
+                b.cutoff_by_subscription = Some(cutoff.is_some());
+                b
+            })
+            .filter(|b| {
+                b.expires_at.is_none_or(|exp| exp > now)
+                    && effective_banked_expiry(b).is_none_or(|exp| exp > now)
+            })
             .collect();
-        banked.sort_by_key(|b| b.expires_at);
+        banked.sort_by_key(effective_banked_expiry);
 
         let earliest_banked_hours = banked
             .iter()
-            .filter_map(|b| b.expires_at)
-            .map(|exp| (exp - now).num_minutes() as f64 / 60.0)
-            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            .find_map(effective_banked_expiry)
+            .map(|exp| hours_until(exp, now));
+        let claude_cutoff_banked_count = banked
+            .iter()
+            .filter(|b| b.cutoff_by_subscription == Some(true))
+            .count();
+        let survives_cutoff = |b: &BankedResetCredit| {
+            acc.provider == ProviderKind::Codex
+                && sub_end_at.is_some_and(|end| b.expires_at.is_none_or(|exp| exp > end))
+        };
+        let surviving_banked_count = banked.iter().filter(|b| survives_cutoff(b)).count();
+        let within_7d = renewal_days_left.is_some_and(|d| (0..=7).contains(&d));
+        let ending_within_14d =
+            is_non_renewing && renewal_days_left.is_some_and(|d| (0..=14).contains(&d));
 
-        let (next_renewal_iso, renewal_days_left) = compute_next_renewal(&acc.billing);
+        let extra_balance = acc.extra_credits_balance.unwrap_or_default().max(0.0);
+        let api_balance_in_prepaid_usd =
+            acc.billing.extra_credits_is_prepaid && acc.provider == ProviderKind::Claude;
+        let prepaid_usd = acc.billing.manual_promo_credits_usd.unwrap_or_default().max(0.0)
+            + if api_balance_in_prepaid_usd {
+                extra_balance
+            } else {
+                0.0
+            };
+        let manual_exp = acc
+            .billing
+            .manual_promo_credits_expires_at
+            .as_deref()
+            .and_then(local_end_of_day_utc);
+        let prepaid_deadline = match acc.provider {
+            ProviderKind::Codex => manual_exp.or(sub_end_at),
+            _ => manual_exp.into_iter().chain(sub_end_at).min(),
+        };
+        let codex_prepaid_units = acc.provider == ProviderKind::Codex
+            && acc.billing.extra_credits_is_prepaid
+            && extra_balance > 0.0;
+        let claude_forfeit_note = localized(
+            "Claude 구독이 끝나면 남은 리셋권은 소멸합니다.",
+            "Unused Claude Banked Resets are forfeited when the subscription ends.",
+        );
+        let codex_survival_note = localized(
+            "Codex 리셋권은 계정에 보관되며 각 리셋권의 만료 전에 재구독하면 사용할 수 있습니다.",
+            "Codex Banked Resets stay in your account inventory. Resubscribe before each reset’s own expiry to use it.",
+        );
+        let subscription_note = match acc.provider {
+            ProviderKind::Claude => claude_forfeit_note,
+            ProviderKind::Codex => codex_survival_note,
+            ProviderKind::Antigravity => localized(
+                "구독이 끝나면 Antigravity 리셋권이 잠깁니다.",
+                "Antigravity Banked Resets lock when the subscription ends.",
+            ),
+        };
 
         if acc.enabled {
             total_banked_resets += banked.len();
             for b in &banked {
-                if let Some(exp) = b.expires_at {
-                    let hrs = (exp - now).num_minutes() as f64 / 60.0;
+                if let Some(exp) = effective_banked_expiry(b) {
+                    let hrs = hours_until(exp, now);
                     if hrs <= 72.0 {
                         expiring_banked_resets_72h += 1;
                     }
@@ -615,16 +914,24 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                     }
                 }
             }
-            if let Some(days) = renewal_days_left {
-                if days <= 7 {
-                    upcoming_renewals_7d += 1;
-                }
-            }
+            upcoming_renewals_7d += usize::from(within_7d && acc.billing.auto_renew);
+            ending_subscriptions_7d += usize::from(within_7d && is_non_renewing);
+            ending_subscriptions_14d += usize::from(ending_within_14d);
         }
 
-        let (session_win, weekly_win) = find_primary_windows(acc.provider, &acc.windows);
+        let session_mode = acc.session_5h_mode();
+        let mut windows = acc.windows.clone();
+        if session_mode == Session5hMode::WeeklyOnly {
+            windows.retain(|w| !is_primary_5h_window(w));
+        }
+        let (session_win, weekly_win) = find_primary_windows(acc.provider, &windows);
         let session_rem = session_win.and_then(|w| w.remaining_percent);
         let weekly_rem = weekly_win.and_then(|w| w.remaining_percent);
+
+        let (peer_provider, peer_tier_name, peer_price_usd, _) = peer_calibration_key(acc);
+        let peer_cal = peer_calibrated
+            .get(&(peer_provider, peer_tier_name, peer_price_usd))
+            .copied();
 
         let token_est = build_token_estimate(
             acc,
@@ -632,6 +939,12 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             session_win,
             &banked,
             store.usage_ledger.get(&acc.id),
+            now,
+            subscription_ended,
+            sub_end_at,
+            prepaid_usd,
+            prepaid_deadline,
+            peer_cal,
         );
 
         if acc.enabled {
@@ -667,15 +980,22 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
 
         let is_session_empty = session_rem.is_some_and(|r| r <= 1.0);
         let is_weekly_empty = weekly_rem.is_some_and(|r| r <= 1.0);
-        let has_usable_quota = !is_session_empty
+        let missing_primary_quota = if windows.is_empty() {
+            acc.last_error.is_some() || (acc.source != AccountSource::Manual && acc.last_synced_at.is_some())
+        } else {
+            session_win.is_none() && weekly_win.is_none()
+                && (session_mode == Session5hMode::WeeklyOnly || windows.iter().any(is_scoped_secondary_window))
+        };
+        let has_usable_quota = !subscription_ended
+            && !is_session_empty
             && !is_weekly_empty
-            && !(acc.windows.is_empty() && acc.last_error.is_some());
+            && !missing_primary_quota;
 
         // Active upcoming official global reset for this provider (strictly BEFORE target_at passes!)
         let active_global_reset = news.upcoming_resets.iter().find(|ur| {
             ur.provider == acc.provider
                 && match (ur.target_at, ur.end_at) {
-                    (Some(target), _) => target > now,
+                    (Some(target), _) => target > now && sub_end_at.is_none_or(|end| target < end),
                     (None, Some(end)) => end > now,
                     (None, None) => false,
                 }
@@ -688,25 +1008,27 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         let weekly_reset_within_12h = weekly_win
             .and_then(|w| w.resets_at)
             .is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
+        // A free weekly refill cannot save a Claude reset forfeited by the end of the next cycle.
+        let claude_cutoff_soon =
+            claude_cutoff_banked_count > 0 && sub_end_hours.is_some_and(|h| h <= 48.0);
 
         // Whether a Banked Reset credit is genuinely actionable right now:
         // - Respect provider's `usable_now == Some(false)` flag
         // - Don't recommend burning a paid weekly Banked Reset while 5h-throttled with weekly left
         //   (unless the credit itself is explicitly usable now AND expires within 24h)
         // - Don't recommend burning a paid Banked Reset when a free Global Reset (<24h) or free Weekly Reset (<12h) is imminent
-        let has_usable_banked_now = !banked.is_empty()
+        let has_usable_banked_now = !subscription_ended
             && !global_reset_within_24h
-            && !(is_weekly_empty && weekly_reset_within_12h)
             && banked.iter().any(|b| {
                 if b.usable_now == Some(false) {
                     return false;
                 }
                 if is_weekly_empty {
-                    true
+                    !weekly_reset_within_12h
+                        || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true))
                 } else if is_session_empty {
                     b.usable_now == Some(true)
-                        && b.expires_at
-                            .is_some_and(|e| (e - now).num_minutes() <= 24 * 60)
+                        && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0)
                 } else {
                     false
                 }
@@ -714,6 +1036,10 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
 
         if !acc.enabled {
             reasons.push(if ko { "비활성화됨" } else { "Disabled" }.into());
+        } else if subscription_ended {
+            reasons.push(
+                localized("유료 구독이 종료되었습니다.", "The paid subscription has ended.").into(),
+            );
         } else if has_usable_quota {
             // 1. Value-weighted remaining capacity / daily burn pressure
             if let (Some(rem_val), Some(rem_tok)) = (
@@ -897,7 +1223,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             // 3. Weekly reset imminent
             if let (Some(w), Some(rem)) = (weekly_win, weekly_rem) {
                 if rem > 5.0 {
-                    if let Some(reset_at) = w.resets_at {
+                    if let Some(reset_at) =
+                        w.resets_at.filter(|r| sub_end_at.is_none_or(|end| *r <= end))
+                    {
                         let hrs_left = (reset_at - now).num_minutes() as f64 / 60.0;
                         let rem_tok_str = token_est
                             .remaining_weekly_tokens
@@ -960,88 +1288,103 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             } else {
                                 format!("Weekly reset in {:.1}d · {}", hrs_left / 24.0, rem_tok_str)
                             });
+                        } else if hrs_left > 72.0 && hrs_left <= 96.0 && rem >= 35.0 {
+                            // Smooth taper from 72h..96h so a 73h weekly reset doesn't fall off a cliff to 0.
+                            let urgency_base = ((96.0 - hrs_left) / 24.0) * 12.0;
+                            score += (rem / 100.0) * urgency_base * tier_weight.min(1.2);
+                            reasons.push(if ko {
+                                format!("주간 리셋 {:.1}일 남음 · {}", hrs_left / 24.0, rem_tok_str)
+                            } else {
+                                format!("Weekly reset in {:.1}d · {}", hrs_left / 24.0, rem_tok_str)
+                            });
                         }
+                    }
+                }
+            }
 
-                        // 3b. 5-hour session-cap bottleneck risk:
-                        // Accounts with BOTH a 7d weekly quota AND a 5h burst cap (e.g. Claude, Antigravity)
-                        // cannot burn all remaining weekly quota at the last minute because 5h walls throttle you!
-                        // Estimate how many full 5h burns (~18% weekly each) are needed vs remaining awake 5h slots.
-                        if hrs_left > 0.0 && hrs_left <= 72.0 && rem >= 15.0 {
-                            if let (Some(s_win), Some(s_rem)) = (session_win, session_rem) {
-                                let curr_5h_hrs_left = s_win
-                                    .resets_at
-                                    .map(|r| ((r - now).num_minutes() as f64 / 60.0).max(0.0))
-                                    .unwrap_or(0.0);
-                                let future_hrs = (hrs_left - curr_5h_hrs_left).max(0.0);
-                                let curr_slot = if s_rem > 5.0 {
-                                    (s_rem / 100.0).clamp(0.15, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let total_5h_slots = curr_slot + (future_hrs / 5.0);
-                                // Realistic awake/working coverage (~72% of wall-clock hours)
-                                let awake_5h_slots = (total_5h_slots * 0.72).max(0.5);
-                                let needed_5h_cycles = rem / 18.0;
-                                let bottleneck_ratio = needed_5h_cycles / awake_5h_slots;
+            // A subscription can end before the next weekly reset. Count only usable 5h slots.
+            if let (Some(reset_at), Some(rem)) = (weekly_win.and_then(|w| w.resets_at), weekly_rem) {
+                let deadline = sub_end_at.map_or(reset_at, |end| end.min(reset_at));
+                let deadline_name = if deadline < reset_at {
+                    localized("구독 종료", "subscription end")
+                } else {
+                    localized("주간 리셋", "weekly reset")
+                };
+                let bottleneck_hrs_left = hours_until(deadline, now);
+                if bottleneck_hrs_left > 0.0 && bottleneck_hrs_left <= 72.0 && rem >= 15.0 {
+                    if let (Some(s_win), Some(s_rem)) = (session_win, session_rem) {
+                        let curr_5h_hrs_left = s_win
+                            .resets_at
+                            .map(|r| ((r - now).num_minutes() as f64 / 60.0).max(0.0))
+                            .unwrap_or(0.0);
+                        let future_hrs = (bottleneck_hrs_left - curr_5h_hrs_left).max(0.0);
+                        let curr_slot = if s_rem > 5.0 {
+                            (s_rem / 100.0).clamp(0.15, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let total_5h_slots = curr_slot + (future_hrs / 5.0);
+                        // Realistic awake/working coverage (~72% of wall-clock hours)
+                        let awake_5h_slots = (total_5h_slots * 0.72).max(0.5);
+                        let needed_5h_cycles = rem / 18.0;
+                        let bottleneck_ratio = needed_5h_cycles / awake_5h_slots;
 
-                                if bottleneck_ratio >= 0.85 {
-                                    if has_usable_quota {
-                                        let boost = 16.0 + ((bottleneck_ratio - 0.85) * 18.0).min(12.0);
-                                        score += boost;
-                                    }
-                                    reasons.push(if ko {
-                                        format!(
-                                            "⚡ 5h 한도 병목 경고 — 주간 {:.0}% 소진에 5h 창 ~{:.1}회 필요 (리셋 전 가용 ~{:.1}회 · 창 열릴 때마다 바로 소진 필수)",
-                                            rem, needed_5h_cycles, total_5h_slots
-                                        )
-                                    } else {
-                                        format!(
-                                            "⚡ 5h cap bottleneck — ~{:.1} full 5h burns needed for {:.0}% weekly left (~{:.1} slots before reset)",
-                                            needed_5h_cycles, rem, total_5h_slots
-                                        )
-                                    });
-                                    if has_usable_quota && earliest_banked_hours.is_none_or(|bh| bh > 24.0) {
-                                        primary_action = Some(if ko {
-                                            (
-                                                format!(
-                                                    "{} — 5h 병목 주의! 주간 {:.0}% 다 쓰려면 지금 5h 창 바로 소진",
-                                                    token_est.tier_label, rem
-                                                ),
-                                                format!(
-                                                    "리셋까지 남은 5h 창은 약 {:.1}회뿐입니다. 나중에 몰아 쓰면 5h 제한에 걸려 다 못 쓰니 지금 바로 소진하세요.",
-                                                    total_5h_slots
-                                                ),
-                                            )
-                                        } else {
-                                            (
-                                                format!(
-                                                    "{} — 5h bottleneck! Burn this 5h window now ({:.0}% weekly left)",
-                                                    token_est.tier_label, rem
-                                                ),
-                                                format!(
-                                                    "Only ~{:.1} 5h windows remain before weekly reset — delaying will hit 5h walls and waste quota.",
-                                                    total_5h_slots
-                                                ),
-                                            )
-                                        });
-                                    }
-                                } else if bottleneck_ratio >= 0.55 {
-                                    if has_usable_quota {
-                                        score += 9.0;
-                                    }
-                                    reasons.push(if ko {
-                                        format!(
-                                            "⚡ 5h 분산 소진 권장 — 주간 {:.0}%를 리셋 전 ~{:.1}회 5h 창에 나눠 써야 다 씁니다",
-                                            rem, total_5h_slots
-                                        )
-                                    } else {
-                                        format!(
-                                            "⚡ Spread across 5h windows — burn {:.0}% weekly across ~{:.1} remaining 5h slots",
-                                            rem, total_5h_slots
-                                        )
-                                    });
-                                }
+                        if bottleneck_ratio >= 0.85 {
+                            if has_usable_quota {
+                                let boost = 16.0 + ((bottleneck_ratio - 0.85) * 18.0).min(12.0);
+                                score += boost;
                             }
+                            reasons.push(if ko {
+                                format!(
+                                    "⚡ 5h 한도 병목 경고 — 주간 {:.0}% 소진에 5h 창 ~{:.1}회 필요 ({deadline_name} 전 가용 ~{:.1}회 · 창 열릴 때마다 바로 소진 필수)",
+                                    rem, needed_5h_cycles, total_5h_slots
+                                )
+                            } else {
+                                format!(
+                                    "⚡ 5h cap bottleneck — ~{:.1} full 5h burns needed for {:.0}% weekly left (~{:.1} slots before {deadline_name})",
+                                    needed_5h_cycles, rem, total_5h_slots
+                                )
+                            });
+                            if has_usable_quota && earliest_banked_hours.is_none_or(|bh| bh > 24.0) {
+                                primary_action = Some(if ko {
+                                    (
+                                        format!(
+                                            "{} — 5h 병목 주의! 주간 {:.0}% 다 쓰려면 지금 5h 창 바로 소진",
+                                            token_est.tier_label, rem
+                                        ),
+                                        format!(
+                                            "{deadline_name}까지 남은 5h 창은 약 {:.1}회뿐입니다. 나중에 몰아 쓰면 5h 제한에 걸려 다 못 쓰니 지금 바로 소진하세요.",
+                                            total_5h_slots
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        format!(
+                                            "{} — 5h bottleneck! Burn this 5h window now ({:.0}% weekly left)",
+                                            token_est.tier_label, rem
+                                        ),
+                                        format!(
+                                            "Only ~{:.1} 5h windows remain before {deadline_name} — delaying will hit 5h walls and waste quota.",
+                                            total_5h_slots
+                                        ),
+                                    )
+                                });
+                            }
+                        } else if bottleneck_ratio >= 0.55 {
+                            if has_usable_quota {
+                                score += 9.0;
+                            }
+                            reasons.push(if ko {
+                                format!(
+                                    "⚡ 5h 분산 소진 권장 — 주간 {:.0}%를 {deadline_name} 전 ~{:.1}회 5h 창에 나눠 써야 다 씁니다",
+                                    rem, total_5h_slots
+                                )
+                            } else {
+                                format!(
+                                    "⚡ Spread across 5h windows — burn {:.0}% weekly across ~{:.1} remaining 5h slots",
+                                    rem, total_5h_slots
+                                )
+                            });
                         }
                     }
                 }
@@ -1086,10 +1429,63 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 }
             }
 
-            // 5. Billing renewal date approaching
-            if let Some(days) = renewal_days_left {
+            // 5. Billing renewal or final day of paid quota
+            if let Some(days) = renewal_days_left.filter(|d| *d >= 0) {
                 let effective_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
-                if days <= 3 && effective_rem >= 20.0 {
+                let final_cycle_hours = weekly_win
+                    .and_then(|w| w.resets_at)
+                    .zip(sub_end_at)
+                    .filter(|(wk, end)| *wk > now && *wk < *end)
+                    .map(|(wk, end)| hours_until(end, wk));
+                if is_non_renewing {
+                    let points = if days <= 2 && effective_rem >= 10.0 {
+                        42.0 * tier_weight.min(1.35)
+                    } else if days <= 5 && effective_rem >= 15.0 {
+                        28.0 * tier_weight.min(1.3)
+                    } else if days <= 10 && effective_rem >= 25.0 {
+                        15.0 * tier_weight.min(1.2)
+                    } else {
+                        0.0
+                    };
+                    if points > 0.0 {
+                        score += points;
+                        let provider = acc.provider.display_name();
+                        let headline = if let Some(fc_hrs) = final_cycle_hours {
+                            if ko {
+                                format!(
+                                    "{provider} 구독 종료 D-{days} · 주간 리셋 후 마지막 충전분({fc_hrs:.0}h)까지 종료 전 소진"
+                                )
+                            } else {
+                                format!(
+                                    "{provider} subscription ends D-{days} · burn current quota & final {fc_hrs:.0}h refill before cutoff"
+                                )
+                            }
+                        } else if ko {
+                            format!(
+                                "{provider} 구독 종료 D-{days} · 남은 유료 주간 한도는 종료 시 소멸합니다"
+                            )
+                        } else {
+                            format!(
+                                "{provider} subscription ends D-{days} · remaining paid weekly quota expires"
+                            )
+                        };
+                        reasons.push(headline.clone());
+                        if earliest_banked_hours.is_none_or(|h| h > 24.0) {
+                            let tip = if final_cycle_hours.is_some() {
+                                localized(
+                                    "현재 잔여분은 주간 리셋 전 소진하고, 리셋 직후 열리는 마지막 충전분도 종료 전에 모두 사용하세요.",
+                                    "Finish current quota before weekly reset, then burn the final refill cycle before subscription ends.",
+                                )
+                            } else {
+                                localized(
+                                    "구독 종료 전 주간 한도를 사용하세요.",
+                                    "Use the paid weekly quota before your subscription ends.",
+                                )
+                            };
+                            primary_action = Some((headline, format!("{tip} {subscription_note}")));
+                        }
+                    }
+                } else if days <= 3 && effective_rem >= 20.0 {
                     score += 20.0 * tier_weight.min(1.3);
                     reasons.push(if ko {
                         format!("재결제 D-{} · 결제 전 잔여 회수 구간", days)
@@ -1109,14 +1505,36 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                             )
                         });
                     }
-                } else if days <= 7 && effective_rem >= 40.0 {
-                    score += 10.0;
-                    reasons.push(if ko {
-                        format!("재결제 D-{} 다가옴", days)
+                }
+            }
+
+            if let Some(hours) = prepaid_deadline.map(|at| hours_until(at, now)) {
+                if prepaid_usd > 0.0 && (0.0..=168.0).contains(&hours) {
+                    let amount_weight = (prepaid_usd / 10.0).ln_1p();
+                    score += if hours <= 72.0 {
+                        (18.0 + amount_weight * 8.0).min(36.0)
                     } else {
-                        format!("Renewal D-{} approaching", days)
+                        (10.0 + amount_weight * 5.0).min(22.0)
+                    };
+                    reasons.push(if ko {
+                        format!("선불·프로모션 크레딧 ${prepaid_usd:.2} 사용 기한까지 {hours:.0}시간 남았습니다.")
+                    } else {
+                        format!("Use ${prepaid_usd:.2} in prepaid or promotional credits within {hours:.0}h.")
                     });
                 }
+            }
+            if codex_prepaid_units
+                && prepaid_usd == 0.0
+                && sub_end_hours.is_some_and(|h| (0.0..=168.0).contains(&h))
+            {
+                score += 6.0;
+                reasons.push(
+                    localized(
+                        "구독 종료 전 Codex 선불 크레딧을 사용할 수 있습니다.",
+                        "Use available Codex prepaid credits before the subscription ends.",
+                    )
+                    .into(),
+                );
             }
 
             // 6. Global Reset News / Official Upcoming Reset / Promo Events boost
@@ -1370,6 +1788,8 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                         format!("Trigger a Banked Reset in {} settings to restore full weekly quota immediately.", acc.provider.display_name()),
                     )
                 });
+            } else if missing_primary_quota {
+                reasons.push(localized("기본 한도 정보 없음", "Primary quota unavailable").into());
             } else if let Some(ur) = active_global_reset {
                 score = 3.0;
                 let local_str = ur
@@ -1405,6 +1825,62 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             }
         }
 
+        if acc.provider == ProviderKind::Claude && session_mode == Session5hMode::WeeklyOnly {
+            // Keep the tier/value summary (or account state) first on every surface.
+            reasons.insert(1.min(reasons.len()), claude_weekly_only_reason(ko).into());
+        }
+
+        if acc.enabled && claude_cutoff_banked_count > 0 {
+            reasons.push(format!("{claude_forfeit_note} ({claude_cutoff_banked_count})"));
+            if let Some(hrs) = earliest_banked_hours.filter(|h| *h <= 168.0) {
+                if has_usable_quota {
+                    score += if hrs <= 72.0 { 10.0 } else { 6.0 };
+                }
+                if has_usable_quota || has_usable_banked_now {
+                    let tip = localized(
+                        "남은 유료 주간 한도를 소진한 뒤 구독이 끝나기 전에 리셋권을 사용하세요.",
+                        "Use any remaining weekly quota, then trigger the Banked Resets before the subscription ends.",
+                    );
+                    // Preserve an earlier nominal reset deadline or imminent free global reset.
+                    if global_reset_within_24h
+                        || (hrs <= 24.0 && sub_end_hours.is_some_and(|end| hrs < end))
+                    {
+                        if let Some((_, action_tip)) = &mut primary_action {
+                            action_tip.push(' ');
+                            action_tip.push_str(claude_forfeit_note);
+                        }
+                    } else {
+                        primary_action = Some((claude_forfeit_note.into(), tip.into()));
+                    }
+                }
+            }
+        }
+        if acc.enabled && surviving_banked_count > 0 {
+            reasons.push(format!("{codex_survival_note} ({surviving_banked_count})"));
+            if banked.iter().filter(|b| survives_cutoff(b)).any(|b| {
+                b.expires_at
+                    .zip(sub_end_at)
+                    .is_some_and(|(exp, end)| hours_until(exp, end) <= 168.0)
+            }) {
+                reasons.push(localized(
+                    "구독 종료 후 7일 안에 만료되는 Codex 리셋권이 있습니다.",
+                    "At least one Codex Banked Reset expires within 7 days after the subscription ends.",
+                ).into());
+            }
+        }
+        let credits_lock_note = localized(
+            "구독 종료 시 추가 크레딧 사용이 잠깁니다. 후불 지출 한도는 소진할 필요가 없습니다.",
+            "Extra credits freeze when the subscription ends. A postpaid spending limit carries no prepaid value to burn.",
+        );
+        if acc.enabled
+            && ending_within_14d
+            && !acc.billing.extra_credits_is_prepaid
+            && extra_balance > 0.0
+        {
+            reasons.push(credits_lock_note.into());
+        }
+
+        raw_scores.insert(acc.id.clone(), score);
         score = score.clamp(0.0, 100.0);
 
         let native_app_note = match acc.native_app_note.as_deref().map(str::trim) {
@@ -1417,7 +1893,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
         };
 
         let (headline, action_tip) = primary_action.unwrap_or_else(|| {
-            if !has_usable_quota && !banked.is_empty() {
+            if has_usable_banked_now {
                 if ko {
                     (
                         format!("{} — Banked Reset {}개 즉시 발동 가능", token_est.tier_label, banked.len()),
@@ -1501,103 +1977,248 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             acc.task_tags.clone()
         };
 
-        // Collect 14-day timeline events for enabled accounts
+        let perks = crate::perks::resolve_account_perks(
+            acc,
+            store.default_country.as_deref(),
+            host_tz.as_deref(),
+            None,
+            ko,
+        );
         if acc.enabled {
-            let weekly_val_usd = token_est.effective_monthly_usd / 4.33;
+            let event = |id, kind: &str, at, days| TimelineEvent {
+                provider: Some(acc.provider),
+                account_id: Some(acc.id.clone()),
+                account_label: acc.label.clone(),
+                ..timeline_event(id, kind, at, days)
+            };
+            let weekly_value = (token_est.effective_monthly_usd / 4.33 * 10.0).round() / 10.0;
             for b in &banked {
-                if let Some(exp) = b.expires_at {
-                    let days = (exp - now).num_minutes() as f64 / 1440.0;
-                    if days >= 0.0 && days <= 14.5 {
-                        timeline.push(TimelineEvent {
-                            id: format!("tl-br-{}-{}", acc.id, b.id),
-                            kind: "banked_expiry".into(),
-                            at: exp,
-                            days_from_now: (days * 10.0).round() / 10.0,
-                            provider: Some(acc.provider),
-                            account_id: Some(acc.id.clone()),
-                            account_label: acc.label.clone(),
-                            title: if ko {
-                                format!("{} 만료", b.label)
+                let Some(at) = effective_banked_expiry(b) else {
+                    continue;
+                };
+                let Some(days) = timeline_days(at, now) else {
+                    continue;
+                };
+                let cutoff = b.cutoff_by_subscription == Some(true);
+                let policy = if cutoff {
+                    Some(("forfeit_on_cancel", claude_forfeit_note))
+                } else if survives_cutoff(b) {
+                    Some(("survives_on_resubscribe", codex_survival_note))
+                } else {
+                    None
+                };
+                timeline.push(TimelineEvent {
+                    title: if ko {
+                        format!("{} 만료", b.label)
+                    } else {
+                        format!("{} expires", b.label)
+                    },
+                    detail: format!(
+                        "~{} tok · ≈ ${weekly_value:.1}",
+                        format_tokens_short(token_est.weekly_capacity_tokens)
+                    ),
+                    urgent: days <= if cutoff { 7.0 } else { 5.0 },
+                    nominal_at: b.expires_at.filter(|_| cutoff),
+                    value_usd: Some(weekly_value),
+                    tokens: Some(token_est.weekly_capacity_tokens),
+                    policy_tag: policy.map(|(tag, _)| tag.into()),
+                    policy_note: policy.map(|(_, note)| note.into()),
+                    ..event(format!("tl-br-{}-{}", acc.id, b.id), "banked_expiry", at, days)
+                });
+            }
+
+            if let Some(resets_at) = weekly_win.and_then(|w| w.resets_at) {
+                let cutoff = sub_end_at.filter(|at| *at < resets_at);
+                let at = cutoff.unwrap_or(resets_at);
+                if let Some(days) = timeline_days(at, now) {
+                    let rem = weekly_rem.unwrap_or_default();
+                    let title = if cutoff.is_some() {
+                        localized("유료 주간 한도 종료", "Paid weekly quota ends")
+                    } else {
+                        localized("주간 쿼터 초기화", "Weekly quota reset")
+                    };
+                    let amount = token_est
+                        .remaining_weekly_tokens
+                        .map(|t| format!("~{} tok", format_tokens_short(t)))
+                        .or_else(|| weekly_rem.map(|r| format!("{r:.0}%")));
+                    let detail = amount
+                        .map(|s| {
+                            if ko {
+                                format!("{s} 남음")
                             } else {
-                                format!("{} expires", b.label)
+                                format!("{s} left")
+                            }
+                        })
+                        .unwrap_or_default();
+                    timeline.push(TimelineEvent {
+                        title: title.into(),
+                        detail,
+                        urgent: if cutoff.is_some() { days <= 3.0 && rem >= 15.0 } else { days <= 1.5 && rem >= 25.0 },
+                        nominal_at: cutoff.map(|_| resets_at),
+                        value_usd: token_est.remaining_weekly_value_usd,
+                        tokens: token_est.remaining_weekly_tokens,
+                        remaining_percent: weekly_rem,
+                        policy_tag: cutoff.map(|_| "forfeit_on_cancel".into()),
+                        policy_note: cutoff.map(|_| localized(
+                            "주간 리셋 전에 구독이 끝나 남은 유료 주간 한도가 소멸합니다.",
+                            "The subscription ends before the weekly reset. Remaining paid weekly quota expires at that cutoff.",
+                        ).into()),
+                        ..event(format!("tl-wk-{}", acc.id), "weekly_reset", at, days)
+                    });
+                }
+                // When a non-renewing subscription resets BEFORE ending, a brand-new 100% weekly
+                // refill unlocks for the final hours until subscription_end — emit `final_cycle`!
+                if let Some(end) = sub_end_at.filter(|e| resets_at > now && resets_at < *e) {
+                    if let Some(days) = timeline_days(end, now) {
+                        let span_hrs = hours_until(end, resets_at).max(1.0);
+                        let span_str = if span_hrs >= 48.0 {
+                            if ko { format!("{:.1}일", span_hrs / 24.0) } else { format!("{:.1}d", span_hrs / 24.0) }
+                        } else if ko {
+                            format!("{:.0}시간", span_hrs)
+                        } else {
+                            format!("{:.0}h", span_hrs)
+                        };
+                        timeline.push(TimelineEvent {
+                            title: if ko {
+                                format!("마지막 주간 충전분 ({span_str})")
+                            } else {
+                                format!("Final weekly refill ({span_str})")
                             },
                             detail: format!(
-                                "~{} tok · ≈ ${:.0}",
-                                format_tokens_short(token_est.weekly_capacity_tokens),
-                                weekly_val_usd
+                                "100% · ~{} tok · ≈ ${weekly_value:.0}",
+                                format_tokens_short(token_est.weekly_capacity_tokens)
                             ),
-                            urgent: days <= 5.0,
+                            urgent: days <= 7.0,
+                            nominal_at: Some(resets_at),
+                            value_usd: Some(weekly_value),
+                            tokens: Some(token_est.weekly_capacity_tokens),
+                            remaining_percent: Some(100.0),
+                            policy_tag: Some("forfeit_on_cancel".into()),
+                            policy_note: Some(
+                                if ko {
+                                    format!("주간 리셋 직후 100%가 새로 충전되지만 {span_str} 뒤 구독이 종료되며 즉시 소멸합니다.")
+                                } else {
+                                    format!("A fresh 100% weekly refill unlocks at reset, then expires {span_str} later when the subscription ends.")
+                                },
+                            ),
+                            ..event(format!("tl-final-{}", acc.id), "final_cycle", end, days)
                         });
                     }
                 }
             }
-            if let Some(w) = weekly_win {
-                if let Some(resets_at) = w.resets_at {
-                    let days = (resets_at - now).num_minutes() as f64 / 1440.0;
-                    if days >= 0.0 && days <= 14.5 {
-                        let rem_str = token_est
-                            .remaining_weekly_tokens
-                            .map(|t| {
-                                if ko {
-                                    format!("~{} tok 남음", format_tokens_short(t))
-                                } else {
-                                    format!("~{} tok left", format_tokens_short(t))
-                                }
-                            })
-                            .unwrap_or_else(|| {
-                                if ko {
-                                    format!("{:.0}% 남음", w.remaining_percent.unwrap_or(0.0))
-                                } else {
-                                    format!("{:.0}% left", w.remaining_percent.unwrap_or(0.0))
-                                }
-                            });
+
+            if let Some(days) = renewal_days_left.filter(|d| (0..=35).contains(d)) {
+                if let Some(at) = sub_end_at.filter(|at| *at >= now) {
+                    let tag = match acc.provider {
+                        ProviderKind::Claude => "forfeit_on_cancel",
+                        ProviderKind::Codex => "survives_on_resubscribe",
+                        ProviderKind::Antigravity => "credits_locked",
+                    };
+                    let has_final_cycle = weekly_win
+                        .and_then(|w| w.resets_at)
+                        .is_some_and(|wk| wk > now && wk < at);
+                    let weekly_note = if has_final_cycle {
+                        localized(
+                            "리셋 후 마지막 주간 충전분이 종료 시 소멸합니다.",
+                            "The final weekly refill after reset expires at cutoff.",
+                        )
+                    } else {
+                        localized(
+                            "남은 유료 주간 한도가 소멸합니다.",
+                            "Remaining paid weekly quota expires.",
+                        )
+                    };
+                    let end_value_usd = if has_final_cycle {
+                        Some(((weekly_value + weekly_value * claude_cutoff_banked_count as f64) * 10.0).round() / 10.0)
+                    } else {
+                        token_est
+                            .remaining_weekly_value_usd
+                            .or_else(|| (claude_cutoff_banked_count > 0).then_some(0.0))
+                            .map(|v| ((v + weekly_value * claude_cutoff_banked_count as f64) * 10.0).round() / 10.0)
+                    };
+                    timeline.push(TimelineEvent {
+                        title: localized("구독 종료", "Subscription ends").into(),
+                        detail: format!("{weekly_note} {subscription_note}"),
+                        urgent: days <= 3,
+                        value_usd: end_value_usd,
+                        policy_tag: Some(tag.into()),
+                        policy_note: Some(subscription_note.into()),
+                        ..event(format!("tl-end-{}", acc.id), "subscription_end", at, days as f64)
+                    });
+                } else if acc.billing.auto_renew {
+                    // Preserve the calendar-day countdown and noon UTC timestamp for renewals.
+                    let at = next_renewal_iso
+                        .as_deref()
+                        .and_then(|iso| NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok())
+                        .and_then(|d| d.and_hms_opt(12, 0, 0))
+                        .map(|dt| dt.and_utc());
+                    if let Some(at) = at {
                         timeline.push(TimelineEvent {
-                            id: format!("tl-wk-{}", acc.id),
-                            kind: "weekly_reset".into(),
-                            at: resets_at,
-                            days_from_now: (days * 10.0).round() / 10.0,
-                            provider: Some(acc.provider),
-                            account_id: Some(acc.id.clone()),
-                            account_label: acc.label.clone(),
-                            title: if ko {
-                                "주간 쿼터 초기화"
-                            } else {
-                                "Weekly quota reset"
-                            }
-                            .into(),
-                            detail: rem_str,
-                            urgent: days <= 1.5 && w.remaining_percent.unwrap_or(0.0) >= 25.0,
+                            title: localized("구독 재결제", "Subscription renewal").into(),
+                            detail: token_est.tier_label.clone(),
+                            urgent: days <= 3,
+                            value_usd: Some(token_est.effective_monthly_usd),
+                            policy_tag: Some("auto_renew".into()),
+                            policy_note: Some(
+                                localized(
+                                    "다음 결제 주기가 자동으로 시작됩니다.",
+                                    "Automatic billing starts the next subscription period.",
+                                )
+                                .into(),
+                            ),
+                            ..event(format!("tl-ren-{}", acc.id), "renewal", at, days as f64)
                         });
                     }
                 }
             }
-            if let (Some(iso), Some(days)) = (&next_renewal_iso, renewal_days_left) {
-                if (0..=14).contains(&days) {
-                    if let Ok(nd) = NaiveDate::parse_from_str(iso, "%Y-%m-%d") {
-                        // Use 12:00 UTC so date-only renewal events render on the exact calendar date
-                        // across every timezone from UTC-11 to UTC+12.
-                        if let Some(ndt) = nd.and_hms_opt(12, 0, 0) {
-                            let at = chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
-                            timeline.push(TimelineEvent {
-                                id: format!("tl-ren-{}", acc.id),
-                                kind: "renewal".into(),
-                                at,
-                                days_from_now: days as f64,
-                                provider: Some(acc.provider),
-                                account_id: Some(acc.id.clone()),
-                                account_label: acc.label.clone(),
-                                title: if ko {
-                                    "구독 재결제"
-                                } else {
-                                    "Subscription renewal"
-                                }
-                                .into(),
-                                detail: token_est.tier_label.clone(),
-                                urgent: days <= 3,
-                            });
-                        }
-                    }
+
+            if let Some(at) = prepaid_deadline.filter(|_| prepaid_usd > 0.0) {
+                if let Some(days) = timeline_days(at, now) {
+                    timeline.push(TimelineEvent {
+                        title: localized("선불 크레딧 사용 기한", "Prepaid credit deadline").into(),
+                        detail: format!("${prepaid_usd:.2}"),
+                        urgent: days <= 7.0,
+                        value_usd: Some(prepaid_usd),
+                        policy_tag: Some("prepaid_at_risk".into()),
+                        policy_note: Some(
+                            localized(
+                                "기한 전에 선불·프로모션 잔액을 사용하세요.",
+                                "Use the prepaid or promotional balance before this deadline.",
+                            )
+                            .into(),
+                        ),
+                        ..event(format!("tl-prepaid-{}", acc.id), "credit_expiry", at, days)
+                    });
                 }
+            }
+            // A separate API balance may lock even when a manual USD promotion has its own expiry.
+            if let Some(at) = sub_end_at.filter(|_| extra_balance > 0.0 && !api_balance_in_prepaid_usd) {
+                if let Some(days) = timeline_days(at, now) {
+                    let note = if acc.billing.extra_credits_is_prepaid {
+                        localized(
+                            "구독 종료 시 남은 크레딧이 잠깁니다.",
+                            "Unused credits lock when the subscription ends.",
+                        )
+                    } else {
+                        credits_lock_note
+                    };
+                    timeline.push(TimelineEvent {
+                        title: localized("추가 크레딧 잠김", "Extra credits lock").into(),
+                        detail: format!("{extra_balance:.2}"),
+                        policy_tag: Some("credits_locked".into()),
+                        policy_note: Some(note.into()),
+                        ..event(format!("tl-lock-{}", acc.id), "credit_expiry", at, days)
+                    });
+                }
+            }
+            if !subscription_ended {
+                timeline.extend(crate::perks::perk_credit_expiry_events(
+                    acc,
+                    &perks,
+                    next_renewal_iso.as_deref(),
+                    now,
+                    ko,
+                ));
             }
         }
 
@@ -1618,6 +2239,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 action_tip,
                 reasons: reasons.clone(),
                 session_remaining: session_rem,
+                session_5h_mode: Some(session_mode),
                 weekly_remaining: weekly_rem,
                 remaining_weekly_tokens: token_est.remaining_weekly_tokens,
                 total_available_tokens: token_est.total_available_tokens,
@@ -1626,6 +2248,9 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 banked_count: banked.len(),
                 earliest_banked_expiry_hours: earliest_banked_hours,
                 renewal_days_left,
+                auto_renew: acc.billing.auto_renew,
+                subscription_cutoff_risk: ending_within_14d && !subscription_ended,
+                surviving_banked_count,
             });
         }
 
@@ -1647,6 +2272,10 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             source: acc.source,
             label: acc.label.clone(),
             email: acc.email.clone(),
+            external_account_id: acc
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.clone()),
             plan: acc.plan.clone().or_else(|| acc.billing.plan_name.clone()),
             native_app_note,
             preferred_browser: acc.preferred_browser.clone(),
@@ -1656,43 +2285,57 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             renewal_days_left,
             banked_resets: banked,
             earliest_banked_expiry_hours: earliest_banked_hours,
-            windows: acc.windows.clone(),
+            windows,
+            session_5h_mode: Some(session_mode),
             extra_credits_balance: acc.extra_credits_balance,
             token_estimate: token_est,
+            perks,
+            api_credit_vault: store.api_credit_vaults.get(&acc.id).cloned().map(|mut v| {
+                v.exhausted = crate::api_credits::is_vault_exhausted_for_account(
+                    acc,
+                    store,
+                    &v,
+                    now,
+                );
+                v
+            }),
             last_synced_at: acc.last_synced_at,
             last_error: acc.last_error.clone(),
             has_credentials: acc.credentials.is_some(),
             is_active_local,
+            is_active_api_credit: store
+                .active_api_accounts
+                .get(&acc.provider)
+                .map(String::as_str)
+                == Some(acc.id.as_str()),
             enabled: acc.enabled,
             burn_score: (score * 10.0).round() / 10.0,
             burn_reasons: reasons,
         });
     }
 
-    recommendations.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+    let compare_scores = |a_id: &str, a_score: f64, b_id: &str, b_score: f64| {
+        let a_raw = raw_scores.get(a_id).copied().unwrap_or(a_score);
+        let b_raw = raw_scores.get(b_id).copied().unwrap_or(b_score);
+        b_raw.partial_cmp(&a_raw)
             .unwrap_or(std::cmp::Ordering::Equal)
-    });
+            .then_with(|| b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal))
+    };
+    recommendations.sort_by(|a, b| compare_scores(&a.account_id, a.score, &b.account_id, b.score));
     for (i, rec) in recommendations.iter_mut().enumerate() {
         rec.rank = i + 1;
     }
 
-    public_accounts.sort_by(|a, b| {
-        b.burn_score
-            .partial_cmp(&a.burn_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    public_accounts.sort_by(|a, b| compare_scores(&a.id, a.burn_score, &b.id, b.burn_score));
 
-    // Add upcoming official global resets to 14-day timeline (strictly while target_at is in the future)
+    // Only show official global resets whose target is still in the future.
     for ur in &news.upcoming_resets {
         let Some(target) = ur.target_at else { continue };
         if target <= now {
             continue;
         }
         let mins_left = (target - now).num_minutes().max(0);
-        let days = mins_left as f64 / 1440.0;
-        if days <= 14.5 {
+        if let Some(days) = timeline_days(target, now) {
             let short_countdown = if mins_left < 60 {
                 if ko {
                     format!("{}분 뒤", mins_left.max(1))
@@ -1715,12 +2358,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 }
             };
             timeline.push(TimelineEvent {
-                id: format!("tl-global-reset-{}", ur.id),
-                kind: "global_reset".into(),
-                at: target,
-                days_from_now: (days.max(0.0) * 10.0).round() / 10.0,
                 provider: Some(ur.provider),
-                account_id: None,
                 account_label: ur.author.clone(),
                 title: if ko {
                     "🚨 공식 글로벌 리셋 예고".into()
@@ -1729,25 +2367,24 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                 },
                 detail: short_countdown,
                 urgent: days <= 2.0,
+                ..timeline_event(
+                    format!("tl-global-reset-{}", ur.id),
+                    "global_reset",
+                    target,
+                    days.max(0.0),
+                )
             });
         }
     }
 
-    // Add promo expiry events to 14-day timeline
     for promo in &store.promo_events {
         if !promo.active {
             continue;
         }
         if let Some(exp) = promo.expires_at {
-            let days = (exp - now).num_minutes() as f64 / 1440.0;
-            if days >= 0.0 && days <= 14.5 {
+            if let Some(days) = timeline_days(exp, now) {
                 timeline.push(TimelineEvent {
-                    id: format!("tl-promo-{}", promo.id),
-                    kind: "promo_expiry".into(),
-                    at: exp,
-                    days_from_now: (days * 10.0).round() / 10.0,
                     provider: promo.provider,
-                    account_id: None,
                     account_label: promo
                         .provider
                         .map(|p| p.display_name().to_owned())
@@ -1755,6 +2392,7 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
                     title: promo.title.clone(),
                     detail: promo.description.clone(),
                     urgent: days <= 2.0,
+                    ..timeline_event(format!("tl-promo-{}", promo.id), "promo_expiry", exp, days)
                 });
             }
         }
@@ -1770,6 +2408,8 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             expiring_banked_resets_72h,
             expiring_banked_resets_7d,
             upcoming_renewals_7d,
+            ending_subscriptions_7d,
+            ending_subscriptions_14d,
             total_remaining_tokens,
             total_banked_tokens,
             total_available_tokens,
@@ -1797,6 +2437,35 @@ pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -
             _ => 10,
         },
         service_status: Vec::new(),
+        default_country: store.default_country.clone(),
+        resolved_default_country: crate::perks::resolve_default_country(
+            store.default_country.as_deref(),
+            host_tz.as_deref(),
+        )
+        .to_owned(),
+        active_api_accounts: store.active_api_accounts.clone(),
+        api_credit_summaries: crate::api_credits::build_credit_pool(store, now)
+            .into_iter()
+            .map(|p| crate::models::ApiCreditAccountSummary {
+                is_active_api_credit: store
+                    .active_api_accounts
+                    .get(&p.provider)
+                    .map(String::as_str)
+                    == Some(p.account_id.as_str()),
+                account_id: p.account_id,
+                provider: p.provider,
+                has_key: p.has_key,
+                monthly_allowance_usd: p.monthly_allowance_usd,
+                spent_usd: p.spent_usd,
+                remaining_usd: p.remaining_usd,
+                resets_monthly: p.resets_monthly,
+                next_expiry_iso: p.next_expiry_iso,
+                days_until_expiry: p.days_until_expiry,
+                exhausted: p.exhausted,
+                over_allowance: p.over_allowance,
+                verified_models: p.verified_models,
+            })
+            .collect(),
     }
 }
 
@@ -1813,7 +2482,26 @@ mod tests {
         weekly_reset_hours: i64,
         banked_expiry_hours: &[i64],
     ) -> AccountRecord {
-        let now = Utc::now();
+        make_account_at(
+            Utc::now(),
+            id,
+            provider,
+            plan,
+            weekly_remaining,
+            weekly_reset_hours,
+            banked_expiry_hours,
+        )
+    }
+
+    fn make_account_at(
+        now: DateTime<Utc>,
+        id: &str,
+        provider: ProviderKind,
+        plan: &str,
+        weekly_remaining: f64,
+        weekly_reset_hours: i64,
+        banked_expiry_hours: &[i64],
+    ) -> AccountRecord {
         AccountRecord {
             id: id.into(),
             provider,
@@ -1837,6 +2525,9 @@ mod tests {
                     grant_id: None,
                     usable_now: None,
                     use_requires_limit: None,
+                    effective_expires_at: None,
+                    cutoff_by_subscription: None,
+                    survival_policy: None,
                 })
                 .collect(),
             windows: vec![QuotaWindow {
@@ -1854,7 +2545,518 @@ mod tests {
             last_error: None,
             enabled: true,
             credentials: None,
+            claimed_perks: vec![],
         }
+    }
+
+    // A fixed instant at local end of day makes both calendar-day and hourly thresholds testable.
+    fn policy_now() -> DateTime<Utc> {
+        local_end_of_day_utc("2030-05-10").unwrap()
+    }
+
+    fn billing_iso(days: i64) -> String {
+        (policy_now().with_timezone(&Local).date_naive() + Duration::days(days)).to_string()
+    }
+
+    fn ending(provider: ProviderKind, days: i64, resets: &[i64]) -> AccountRecord {
+        let mut acc = make_account_at(
+            policy_now(),
+            provider.as_str(),
+            provider,
+            "Plus",
+            50.0,
+            192,
+            resets,
+        );
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some(billing_iso(days));
+        acc
+    }
+
+    fn policy_dashboard(accounts: Vec<AccountRecord>, lang: &str) -> DashboardResponse {
+        let store = PersistedStore {
+            accounts,
+            ..Default::default()
+        };
+        build_dashboard_at(&store, NewsSnapshot::default(), lang, policy_now())
+    }
+
+    fn event<'a>(dash: &'a DashboardResponse, account: &str, kind: &str) -> &'a TimelineEvent {
+        dash.timeline
+            .iter()
+            .find(|e| e.account_id.as_deref() == Some(account) && e.kind == kind)
+            .unwrap()
+    }
+
+    #[test]
+    fn perk_country_and_claims_preserve_burn_scores_and_recommendation_order() {
+        use serde_json::json;
+        let dashboard = |country: &str, claimed: bool| {
+            let now = policy_now();
+            let mut codex =
+                make_account_at(now, "codex", ProviderKind::Codex, "Pro 200", 80.0, 48, &[24]);
+            let mut claude =
+                make_account_at(now, "claude", ProviderKind::Claude, "Ultra", 45.0, 96, &[]);
+            codex.billing.next_renewal_date = Some(billing_iso(3));
+            claude.billing.next_renewal_date = Some(billing_iso(5));
+            if claimed {
+                codex.claimed_perks.push("openai_api_credits".into());
+                claude.claimed_perks.push("claude_api_credits".into());
+            }
+            let store = PersistedStore {
+                accounts: vec![claude, codex],
+                default_country: Some(country.into()),
+                ..Default::default()
+            };
+            build_dashboard_at(&store, NewsSnapshot::default(), "en", now)
+        };
+        let baseline = dashboard("US", false);
+        assert_eq!(baseline.recommendations.len(), 2);
+        for (country, claimed) in [("KR", false), ("US", true), ("KR", true)] {
+            let dash = dashboard(country, claimed);
+            assert_eq!(dash.resolved_default_country, country);
+            assert_eq!(json!(dash.summary), json!(baseline.summary));
+            assert_eq!(json!(dash.recommendations), json!(baseline.recommendations));
+            assert_eq!(dash.accounts.len(), baseline.accounts.len());
+            for (account, original) in dash.accounts.iter().zip(&baseline.accounts) {
+                assert_eq!(account.id, original.id);
+                assert_eq!(account.burn_score.to_bits(), original.burn_score.to_bits());
+                assert_eq!(json!(account.token_estimate), json!(original.token_estimate));
+                assert_eq!(account.perks.effective_country, country);
+                let credit = account.perks.items.iter().find(|p| p.category == "api_credits").unwrap();
+                assert_eq!(credit.claimed, claimed);
+            }
+        }
+    }
+
+    #[test]
+    fn perk_credit_expiry_uses_the_renewal_and_only_monthly_credits() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let mut store = PersistedStore {
+            default_country: Some("US".into()),
+            ..Default::default()
+        };
+        for (id, provider, plan, days) in [
+            ("codex", Codex, "Pro 200", 2),
+            ("claude", Claude, "Ultra", 35),
+            ("google", Antigravity, "20 TB", 7),
+            ("ended", Codex, "Pro 200", 0),
+            ("disabled", Claude, "Ultra", 2),
+            ("later", Codex, "Pro 200", 36),
+        ] {
+            let mut acc = make_account_at(policy_now(), id, provider, plan, 50.0, 96, &[]);
+            acc.enabled = id != "disabled";
+            // At the exact local cutoff, the non-renewing subscription has already ended.
+            acc.billing.auto_renew = id != "ended";
+            acc.billing.next_renewal_date = Some(billing_iso(days));
+            store.accounts.push(acc);
+        }
+        let dash = build_dashboard_at(&store, NewsSnapshot::default(), "en", policy_now());
+        for (id, perk, days, value) in [
+            ("codex", "openai_api_credits", 2, Some(200.0)),
+            ("claude", "claude_api_credits", 35, Some(200.0)),
+            ("google", "google_flow_credits", 7, None),
+        ] {
+            let expiry = event(&dash, id, "perk_credit_expiry");
+            let date = billing_iso(days);
+            assert_eq!(expiry.id, format!("tl-perk-{id}-{perk}-{date}"));
+            assert_eq!(expiry.at, local_end_of_day_utc(&date).unwrap());
+            assert_eq!(expiry.value_usd, value);
+        }
+        let google = dash.accounts.iter().find(|a| a.id == "google").unwrap();
+        assert_eq!(google.perks.monthly_api_credit_usd, 40.0);
+        assert_eq!(dash.timeline.iter().filter(|e| e.kind == "perk_credit_expiry").count(), 3);
+    }
+
+    #[test]
+    fn local_billing_deadline_uses_2359_and_rejects_invalid_dates() {
+        let end = local_end_of_day_utc("2030-05-10").unwrap().with_timezone(&Local);
+        assert_eq!(end.format("%Y-%m-%d %H:%M:%S").to_string(), "2030-05-10 23:59:00");
+        assert!(local_end_of_day_utc("2030-02-30").is_none());
+        let mut acc = ending(ProviderKind::Claude, 2, &[600]);
+        acc.billing.next_renewal_date = None;
+        let dash = policy_dashboard(vec![acc], "en");
+        let b = &dash.accounts[0].banked_resets[0];
+        assert_eq!(b.effective_expires_at, b.expires_at);
+        assert_eq!(b.cutoff_by_subscription, Some(false));
+        assert!(!dash.recommendations[0].subscription_cutoff_risk);
+    }
+
+    #[test]
+    fn final_quota_boost_uses_day_and_remaining_percent_thresholds() {
+        let tier_weight = 1.0 + 0.1_f64.ln_1p() * 0.45;
+        for (days, rem, points) in [(2, 10.0, 42.0), (5, 15.0, 28.0), (10, 25.0, 15.0)] {
+            let mut acc = ending(ProviderKind::Antigravity, days, &[]);
+            // Keep the same small capacity-value contribution in both cases.
+            acc.windows[0].remaining_percent = Some(rem);
+            let dash = policy_dashboard(vec![acc.clone()], "en");
+            let est = &dash.accounts[0].token_estimate;
+            let value_pts = if est.remaining_weekly_value_usd.unwrap() > 1.0 {
+                est.daily_burn_target_usd.unwrap() * 1.1
+            } else {
+                0.0
+            };
+            let expected = ((value_pts + points * tier_weight) * 10.0).round() / 10.0;
+            assert_eq!(dash.recommendations[0].score, expected);
+            acc.windows[0].remaining_percent = Some(rem - 1.0);
+            let below = policy_dashboard(vec![acc], "en");
+            assert!(below.recommendations[0].score < expected);
+        }
+    }
+
+    #[test]
+    fn end_warning_preserves_more_urgent_reset_actions() {
+        let codex = ending(ProviderKind::Codex, 2, &[5]);
+        let dash = policy_dashboard(vec![codex], "en");
+        assert!(
+            dash.recommendations[0]
+                .headline
+                .contains("Banked Reset expires in 5h")
+        );
+        let store = PersistedStore {
+            accounts: vec![ending(ProviderKind::Claude, 3, &[600])],
+            ..Default::default()
+        };
+        let news = NewsSnapshot {
+            upcoming_resets: vec![UpcomingGlobalReset {
+                id: "urgent".into(),
+                provider: ProviderKind::Claude,
+                author: "fixture".into(),
+                summary: "Scheduled reset".into(),
+                url: None,
+                target_at: Some(policy_now() + Duration::hours(6)),
+                end_at: None,
+                announced_at: None,
+                confidence: 100,
+                signal_type: "scheduled".into(),
+            }],
+            ..Default::default()
+        };
+        let dash = build_dashboard_at(&store, news, "en", policy_now());
+        let rec = &dash.recommendations[0];
+        assert!(rec.headline.contains("Official Global Reset"));
+        assert!(rec.action_tip.contains("forfeited"));
+    }
+
+    #[test]
+    fn claude_forfeiture_moves_expiry_value_and_priority_to_the_cutoff() {
+        let claude = ending(ProviderKind::Claude, 3, &[25 * 24]);
+        let nominal = claude.api_banked_resets[0].expires_at;
+        let cutoff = local_end_of_day_utc(&billing_iso(3)).unwrap();
+        let mut renewing = claude.clone();
+        renewing.id = "renewing".into();
+        renewing.billing.auto_renew = true;
+        let dash = policy_dashboard(vec![renewing, claude], "en");
+
+        let rec = &dash.recommendations[0];
+        assert_eq!((rec.account_id.as_str(), rec.rank), ("claude", 1));
+        assert!(rec.subscription_cutoff_risk && !rec.auto_renew);
+        assert!(rec.headline.contains("forfeited"));
+        let acc = &dash.accounts[0];
+        let b = &acc.banked_resets[0];
+        assert_eq!(b.survival_policy.as_deref(), Some("forfeited_on_cancel"));
+        assert_eq!(b.cutoff_by_subscription, Some(true));
+        assert_eq!((b.expires_at, b.effective_expires_at), (nominal, Some(cutoff)));
+        assert_eq!(dash.summary.expiring_banked_resets_7d, 1);
+        assert_eq!(
+            dash.summary.expiring_banked_resets_72h,
+            usize::from(hours_until(cutoff, policy_now()) <= 72.0)
+        );
+        assert_eq!(
+            acc.earliest_banked_expiry_hours,
+            Some(hours_until(cutoff, policy_now()))
+        );
+        let est = &acc.token_estimate;
+        assert_eq!(est.expiring_banked_7d_count, 1);
+        assert_eq!(est.expiring_banked_7d_tokens, est.weekly_capacity_tokens);
+        let e = event(&dash, "claude", "banked_expiry");
+        assert_eq!((e.at, e.nominal_at), (cutoff, nominal));
+        assert_eq!(e.policy_tag.as_deref(), Some("forfeit_on_cancel"));
+        assert!(e.urgent && e.policy_note.as_ref().unwrap().contains("forfeited"));
+        assert_eq!(e.tokens, Some(est.weekly_capacity_tokens));
+        assert_eq!(e.value_usd, Some(est.expiring_banked_7d_value_usd));
+        let e = event(&dash, "renewing", "banked_expiry");
+        assert_eq!(
+            (Some(e.at), e.nominal_at, e.policy_tag.as_deref()),
+            (nominal, None, None)
+        );
+    }
+
+    #[test]
+    fn codex_weekly_quota_ends_but_inventory_survives_until_nominal_expiry() {
+        let acc = ending(ProviderKind::Codex, 2, &[8 * 24]);
+        let nominal = acc.api_banked_resets[0].expires_at;
+        let reset_at = acc.windows[0].resets_at;
+        let mut renewing = acc.clone();
+        renewing.id = "renewing".into();
+        renewing.billing.auto_renew = true;
+        let dash = policy_dashboard(vec![renewing, acc], "en");
+        let rec = &dash.recommendations[0];
+        assert_eq!(
+            (rec.account_id.as_str(), rec.surviving_banked_count),
+            ("codex", 1)
+        );
+        assert!(rec.score > dash.recommendations[1].score);
+        assert!(rec.action_tip.contains("weekly quota") && rec.action_tip.contains("Resubscribe"));
+        assert!(
+            rec.reasons
+                .iter()
+                .any(|reason| reason.contains("within 7 days after"))
+        );
+        let b = &dash.accounts[0].banked_resets[0];
+        assert_eq!(b.survival_policy.as_deref(), Some("survives_on_resubscribe"));
+        assert_eq!(
+            (b.effective_expires_at, b.cutoff_by_subscription),
+            (nominal, Some(false))
+        );
+        assert_eq!(dash.summary.expiring_banked_resets_7d, 0);
+        let e = event(&dash, "codex", "banked_expiry");
+        assert_eq!((Some(e.at), e.nominal_at), (nominal, None));
+        assert_eq!(e.policy_tag.as_deref(), Some("survives_on_resubscribe"));
+        let end = event(&dash, "codex", "subscription_end");
+        assert!(end.detail.contains("inventory"));
+        let e = event(&dash, "codex", "weekly_reset");
+        assert!(
+            e.urgent
+                && e.policy_note
+                    .as_ref()
+                    .unwrap()
+                    .contains("before the weekly reset")
+        );
+        assert_eq!((e.at, e.nominal_at), (end.at, reset_at));
+        assert_eq!(e.policy_tag.as_deref(), Some("forfeit_on_cancel"));
+        assert_eq!(e.remaining_percent, Some(50.0));
+        assert_eq!(e.tokens, rec.remaining_weekly_tokens);
+        assert_eq!(e.value_usd, rec.remaining_weekly_value_usd);
+    }
+
+    #[test]
+    fn antigravity_weekly_quota_expires_and_banked_resets_lock_at_subscription_end() {
+        let acc = ending(ProviderKind::Antigravity, 5, &[600]);
+        let mut renewing = acc.clone();
+        renewing.id = "renewing".into();
+        renewing.billing.auto_renew = true;
+        let dash = policy_dashboard(vec![renewing, acc], "ko");
+        let rec = &dash.recommendations[0];
+        assert_eq!(rec.provider, ProviderKind::Antigravity);
+        assert!(!rec.auto_renew && rec.score > dash.recommendations[1].score);
+        assert!(rec.headline.contains("구독 종료"));
+        assert_eq!(rec.surviving_banked_count, 0);
+        let b = &dash.accounts[0].banked_resets[0];
+        assert_eq!(b.survival_policy.as_deref(), Some("locked_on_cancel"));
+        assert_eq!(b.effective_expires_at, b.expires_at);
+        assert_eq!(b.cutoff_by_subscription, Some(false));
+        let end = event(&dash, "antigravity", "subscription_end");
+        assert!(end.detail.contains("주간 한도") && end.detail.contains("잠깁니다"));
+        assert_eq!(event(&dash, "antigravity", "weekly_reset").at, end.at);
+    }
+
+    #[test]
+    fn postpaid_cap_has_zero_burn_points_and_prepaid_usd_uses_the_effective_deadline() {
+        let acc = ending(ProviderKind::Claude, 4, &[]);
+        let baseline = policy_dashboard(vec![acc.clone()], "en").recommendations[0].score;
+        let mut api = acc.clone();
+        api.extra_credits_balance = Some(20.0);
+        let dash = policy_dashboard(vec![api.clone()], "en");
+        assert_eq!(dash.recommendations[0].score, baseline);
+        assert!(
+            dash.recommendations[0]
+                .reasons
+                .iter()
+                .any(|r| r.contains("postpaid"))
+        );
+        let locked = event(&dash, "claude", "credit_expiry");
+        assert_eq!(locked.policy_tag.as_deref(), Some("credits_locked"));
+        assert!(!locked.urgent && locked.value_usd.is_none());
+
+        api.billing.extra_credits_is_prepaid = true;
+        api.billing.manual_promo_credits_usd = Some(10.0);
+        api.billing.manual_promo_credits_expires_at = Some(billing_iso(20));
+        let dash = policy_dashboard(vec![api], "en");
+        let points = 10.0 + 4.0_f64.ln() * 5.0;
+        assert!((dash.recommendations[0].score - baseline - points).abs() <= 0.1);
+        let e = event(&dash, "claude", "credit_expiry");
+        assert_eq!(e.policy_tag.as_deref(), Some("prepaid_at_risk"));
+        assert_eq!(e.at, event(&dash, "claude", "subscription_end").at);
+        assert!(e.urgent && e.value_usd == Some(30.0));
+
+        let mut manual = acc;
+        manual.billing.manual_promo_credits_usd = Some(10.0);
+        manual.billing.manual_promo_credits_expires_at = Some(billing_iso(1));
+        let dash = policy_dashboard(vec![manual], "ko");
+        let points = 18.0 + 2.0_f64.ln() * 8.0;
+        assert!((dash.recommendations[0].score - baseline - points).abs() <= 0.1);
+        let e = event(&dash, "claude", "credit_expiry");
+        assert_eq!(Some(e.at), local_end_of_day_utc(&billing_iso(1)));
+        assert_eq!(e.policy_tag.as_deref(), Some("prepaid_at_risk"));
+        assert!(e.policy_note.as_ref().unwrap().contains("선불"));
+    }
+
+    #[test]
+    fn codex_prepaid_units_and_manual_dollars_keep_their_own_units_and_dates() {
+        let mut acc = ending(ProviderKind::Codex, 2, &[]);
+        let base = policy_dashboard(vec![acc.clone()], "en").recommendations[0].score;
+        acc.extra_credits_balance = Some(500.0);
+        acc.billing.extra_credits_is_prepaid = true;
+        let dash = policy_dashboard(vec![acc.clone()], "en");
+        assert_eq!(dash.recommendations[0].score, base + 6.0);
+        assert_eq!(event(&dash, "codex", "credit_expiry").value_usd, None);
+
+        acc.billing.manual_promo_credits_usd = Some(12.0);
+        acc.billing.manual_promo_credits_expires_at = Some(billing_iso(20));
+        let dash = policy_dashboard(vec![acc], "en");
+        assert_eq!(dash.recommendations[0].score, base);
+        let prepaid = dash
+            .timeline
+            .iter()
+            .find(|e| e.policy_tag.as_deref() == Some("prepaid_at_risk"))
+            .unwrap();
+        assert_eq!(Some(prepaid.at), local_end_of_day_utc(&billing_iso(20)));
+        assert!(!prepaid.urgent && prepaid.value_usd == Some(12.0));
+    }
+
+    #[test]
+    fn empty_claude_can_trigger_a_forfeitable_reset_even_near_weekly_refill() {
+        let mut acc = ending(ProviderKind::Claude, 1, &[600]);
+        acc.windows[0].remaining_percent = Some(0.0);
+        acc.windows[0].resets_at = Some(policy_now() + Duration::hours(6));
+        let dash = policy_dashboard(vec![acc.clone()], "en");
+        assert_eq!(dash.recommendations.len(), 1);
+        assert!(dash.recommendations[0].headline.contains("forfeited"));
+        acc.api_banked_resets[0].usable_now = Some(false);
+        assert!(
+            policy_dashboard(vec![acc.clone()], "en")
+                .recommendations
+                .is_empty()
+        );
+        acc.api_banked_resets[0].usable_now = Some(true);
+        acc.billing.auto_renew = true;
+        assert!(policy_dashboard(vec![acc], "en").recommendations.is_empty());
+    }
+
+    #[test]
+    fn effective_inventory_handles_open_ended_expired_and_same_instant_resets() {
+        let mut claude = ending(ProviderKind::Claude, 2, &[600, -12, 9, 600]);
+        claude.api_banked_resets[0].expires_at = None;
+        let cutoff = local_end_of_day_utc(&billing_iso(2));
+        claude.api_banked_resets[3].expires_at = cutoff;
+        let mut codex = claude.clone();
+        codex.id = "codex".into();
+        codex.provider = ProviderKind::Codex;
+        let dash = policy_dashboard(vec![claude, codex], "en");
+        let inventory = &dash
+            .accounts
+            .iter()
+            .find(|a| a.id == "claude")
+            .unwrap()
+            .banked_resets;
+        assert_eq!(inventory.len(), 3);
+        assert_eq!(inventory[0].id, "br-2");
+        assert_eq!(inventory[0].cutoff_by_subscription, Some(false));
+        assert_eq!(inventory[1].effective_expires_at, cutoff);
+        assert_eq!(inventory[1].cutoff_by_subscription, Some(true));
+        assert_eq!(inventory[2].cutoff_by_subscription, Some(false));
+        let rec = dash
+            .recommendations
+            .iter()
+            .find(|r| r.account_id == "codex")
+            .unwrap();
+        assert_eq!(rec.surviving_banked_count, 1);
+        assert!(!rec.reasons.iter().any(|r| r.contains("within 7 days after")));
+
+    }
+
+    #[test]
+    fn ended_subscriptions_keep_surviving_inventory_out_of_available_quota() {
+        let accounts = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
+            .map(|provider| {
+                let mut acc = ending(provider, -1, &[600]);
+                acc.billing.renewal_day = Some(20);
+                acc
+            });
+        let dash = policy_dashboard(accounts.into(), "en");
+        assert!(dash.recommendations.is_empty());
+        assert_eq!(dash.summary.total_banked_resets, 2);
+        assert!(dash.summary.total_banked_tokens > 0);
+        assert_eq!(dash.summary.total_available_tokens, 0);
+        assert_eq!(dash.summary.total_remaining_weekly_value_usd, 0.0);
+        assert_eq!(dash.summary.total_available_value_usd, 0.0);
+        assert!(dash.timeline.iter().all(|e| e.kind == "banked_expiry"));
+        for acc in dash.accounts {
+            assert_eq!(acc.banked_resets.len(), usize::from(acc.provider != ProviderKind::Claude));
+            assert_eq!(acc.token_estimate.remaining_weekly_tokens, Some(0));
+            assert_eq!(acc.token_estimate.total_available_tokens, Some(0));
+        }
+    }
+
+    #[test]
+    fn calendar_counters_and_35_day_timeline_include_only_eligible_events() {
+        let mut store = PersistedStore::default();
+        for (i, day) in [7, 8, 14, 15, 35, 36].into_iter().enumerate() {
+            let mut acc = ending(ProviderKind::Codex, day, &[35 * 24, 35 * 24 + 1]);
+            acc.id = format!("end-{i}");
+            store.accounts.push(acc);
+        }
+        let mut disabled = ending(ProviderKind::Claude, 1, &[1]);
+        disabled.enabled = false;
+        let mut renewing = ending(ProviderKind::Antigravity, 7, &[]);
+        renewing.billing.auto_renew = true;
+        store.accounts.extend([disabled, renewing]);
+        let mut news = NewsSnapshot::default();
+        for hours in [35 * 24, 35 * 24 + 1, -1] {
+            let id = hours.to_string();
+            let at = Some(policy_now() + Duration::hours(hours));
+            news.upcoming_resets.push(UpcomingGlobalReset {
+                id: id.clone(),
+                provider: ProviderKind::Claude,
+                author: "fixture".into(),
+                summary: String::new(),
+                url: None,
+                target_at: at,
+                end_at: None,
+                announced_at: None,
+                confidence: 100,
+                signal_type: "scheduled".into(),
+            });
+            store.promo_events.push(PromoEvent {
+                id,
+                provider: None,
+                title: "fixture".into(),
+                description: String::new(),
+                event_type: "fixture".into(),
+                starts_at: None,
+                expires_at: at,
+                url: None,
+                active: true,
+            });
+        }
+        let dash = build_dashboard_at(&store, news, "en", policy_now());
+        assert_eq!(dash.summary.upcoming_renewals_7d, 1);
+        assert_eq!(dash.summary.ending_subscriptions_7d, 1);
+        assert_eq!(dash.summary.ending_subscriptions_14d, 3);
+        for (kind, count) in [
+            ("renewal", 1),
+            ("subscription_end", 5),
+            ("banked_expiry", 6),
+            ("promo_expiry", 1),
+            ("global_reset", 1),
+        ] {
+            assert_eq!(
+                dash.timeline.iter().filter(|e| e.kind == kind).count(),
+                count,
+                "{kind}"
+            );
+        }
+        assert!(
+            dash.timeline
+                .iter()
+                .all(|e| (0.0..=35.0).contains(&e.days_from_now))
+        );
+        assert!(dash.timeline.windows(2).all(|pair| pair[0].at <= pair[1].at));
+        assert_eq!(
+            event(&dash, "antigravity", "renewal").policy_tag.as_deref(),
+            Some("auto_renew")
+        );
     }
 
     fn claude_login(id: &str) -> AccountRecord {
@@ -1964,8 +3166,38 @@ mod tests {
 
     #[test]
     fn claude_ultra_and_legacy_plan_names_share_a_baseline() {
-        for plan in ["Ultra", "Max 20x", "$200"] {
-            assert_eq!(infer_tier_baseline(ProviderKind::Claude, Some(plan)), ("Ultra", 200.0, 4_000_000_000));
+        for plan in ["Ultra", "Max 20x", "Max 20×", "$200"] {
+            assert_eq!(infer_tier_baseline(ProviderKind::Claude, Some(plan), None), ("Ultra", 200.0, 4_000_000_000));
+        }
+        for plan in ["Max 5x", "Max 5×"] {
+            assert_eq!(infer_tier_baseline(ProviderKind::Claude, Some(plan), None), ("Max 5x", 100.0, 1_200_000_000));
+        }
+    }
+
+    #[test]
+    fn codex_and_google_plan_aliases_match_peer_and_token_baselines() {
+        use ProviderKind::{Antigravity, Codex};
+        for (provider, aliases, tier, usd, weekly) in [
+            (Codex, &["Pro 100", "100", "$100"][..], "Pro 100", 100, 3_500_000_000),
+            (Codex, &["Pro", "Pro 200"], "Pro", 200, 7_000_000_000),
+            (Codex, &["Pro Max", "Pro 20×"], "Pro Max", 500, 18_000_000_000),
+            (Codex, &["Go", "ChatGPT Go"], "Go", 8, 300_000_000),
+            (Codex, &["ongoing"], "Plus/Pro", 20, 700_000_000),
+            (Antigravity, &["20 TB", "20tb", "Ultra 5×", "Max", "100"], "AI Ultra 5x", 100, 3_200_000_000),
+            (Antigravity, &["30 TB", "30tb", "Ultra 20×"], "AI Ultra 20x", 200, 5_500_000_000),
+            (Antigravity, &["Ultra 30TB 250"], "AI Ultra", 250, 6_000_000_000),
+            (Antigravity, &["Ultra", "200"], "AI Ultra", 200, 5_500_000_000),
+            (Antigravity, &["AI Plus", "Google AI Plus"], "AI Plus", 5, 250_000_000),
+            (Antigravity, &["Plus"], "AI Pro", 20, 800_000_000),
+        ] {
+            for &plan in aliases {
+                let acc = make_account_at(policy_now(), "fixture", provider, plan, 50.0, 96, &[]);
+                assert_eq!(peer_calibration_key(&acc), (provider, tier, usd, weekly), "{plan}");
+                let dash = policy_dashboard(vec![acc], "en");
+                let estimate = &dash.accounts[0].token_estimate;
+                assert_eq!(estimate.tier_label, format!("{tier} · ${usd}"), "{plan}");
+                assert_eq!(estimate.weekly_capacity_tokens, weekly, "{plan}");
+            }
         }
     }
 
@@ -2025,41 +3257,128 @@ mod tests {
         );
     }
 
+    fn session_window(id: &str, remaining: f64) -> QuotaWindow {
+        QuotaWindow {
+            id: id.into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(remaining),
+            used_percent: Some(100.0 - remaining),
+            window_seconds: Some(18_000),
+            resets_at: Some(policy_now() + Duration::hours(5)),
+            extra_note: None,
+        }
+    }
+
+    fn ultra_with_fable(weekly: f64, fable: f64) -> AccountRecord {
+        let mut acc = make_account_at(policy_now(), "ultra", ProviderKind::Claude, "Ultra", weekly, 139, &[]);
+        acc.billing.monthly_cost = Some(200.0);
+        acc.windows.insert(0, QuotaWindow {
+            id: "seven_day_overage_included".into(),
+            label: "Fable Weekly".into(),
+            remaining_percent: Some(fable),
+            used_percent: Some(100.0 - fable),
+            ..acc.windows[0].clone()
+        });
+        acc
+    }
+
     #[test]
     fn five_hour_bottleneck_boosts_weekly_urgency() {
-        let now = Utc::now();
-        // Account with 53% weekly left resetting in 18h AND a 5h session cap (currently 100% open)
-        let mut claude_with_5h = make_account("claude-5h", ProviderKind::Claude, "Max 5x", 53.0, 18, &[]);
-        claude_with_5h.windows.push(QuotaWindow {
-            id: "five_hour".into(),
-            label: "Session (5h)".into(),
-            remaining_percent: Some(100.0),
-            used_percent: Some(0.0),
-            window_seconds: Some(18_000),
-            resets_at: Some(now + Duration::hours(5)),
-            extra_note: None,
-        });
-        // Identical account WITHOUT a 5h session bottleneck
-        let claude_no_5h = make_account("claude-no-5h", ProviderKind::Claude, "Max 5x", 53.0, 18, &[]);
+        let missing = make_account_at(policy_now(), "missing", ProviderKind::Claude, "Max 5x", 53.0, 18, &[]);
+        let mut capped = missing.clone();
+        capped.id = "capped".into();
+        capped.windows.push(session_window("five_hour", 100.0));
+        let ultra = make_account_at(policy_now(), "ultra", ProviderKind::Claude, "Ultra", 53.0, 18, &[]);
 
-        let mut store = PersistedStore::default();
-        store.accounts = vec![claude_no_5h, claude_with_5h];
+        let dash = policy_dashboard(vec![capped, missing, ultra], "ko");
+        let rec = |id: &str| dash.recommendations.iter().find(|r| r.account_id == id).unwrap();
+        let (capped, missing, ultra) = (rec("capped"), rec("missing"), rec("ultra"));
+        assert_eq!(capped.session_remaining, Some(100.0));
+        assert_eq!(capped.session_5h_mode, Some(Session5hMode::Capped));
+        assert!(capped.reasons.iter().any(|r| r.contains("5h 한도 병목")));
+        assert!(capped.score > missing.score + 10.0);
+        assert_eq!(missing.session_remaining, None);
+        assert_eq!(missing.session_5h_mode, Some(Session5hMode::Capped));
+        assert!(!missing.reasons.iter().any(|r| r.contains("5h")));
+        assert_eq!(ultra.session_remaining, None);
+        assert_eq!(ultra.session_5h_mode, Some(Session5hMode::WeeklyOnly));
+        assert_eq!(ultra.reasons[1], "5h 제한 없음 · 주간 한도만 적용");
+        assert!(!ultra.headline.contains("대기"));
+        assert!(!ultra.reasons.iter().any(|r| r.contains("병목") || r.contains("대기")));
+    }
 
-        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
-        let rec_5h = dash.recommendations.iter().find(|r| r.account_id == "claude-5h").unwrap();
-        let rec_no = dash.recommendations.iter().find(|r| r.account_id == "claude-no-5h").unwrap();
+    #[test]
+    fn ultra_card_uses_aggregate_weekly_for_value_score_and_availability() {
+        for fable in [95.0, 0.0] {
+            let dash = policy_dashboard(vec![ultra_with_fable(96.0, fable)], "en");
+            let rec = &dash.recommendations[0];
+            assert_eq!(rec.tier_label, "Ultra · $200");
+            assert_eq!(rec.weekly_remaining, Some(96.0));
+            assert_eq!(rec.remaining_weekly_value_usd, Some(44.3));
+            assert_eq!(rec.remaining_weekly_tokens, Some(3_840_000_000));
+            assert_eq!(rec.score, 8.4);
+            assert_eq!(rec.session_5h_mode, Some(Session5hMode::WeeklyOnly));
+            assert_eq!(rec.session_remaining, None);
+            assert_eq!(rec.reasons[1], "No 5h limit · weekly cap only");
+        }
+        let exhausted = policy_dashboard(vec![ultra_with_fable(0.0, 95.0)], "en");
+        assert!(exhausted.recommendations.is_empty());
+        assert_eq!(exhausted.accounts[0].token_estimate.remaining_weekly_tokens, Some(0));
+    }
 
-        assert!(
-            rec_5h.score > rec_no.score + 10.0,
-            "5h cap bottleneck should significantly boost urgency ({} vs {})",
-            rec_5h.score,
-            rec_no.score
-        );
-        assert!(
-            rec_5h.reasons.iter().any(|r| r.contains("5h 한도 병목")),
-            "Expected 5h bottleneck warning in reasons: {:?}",
-            rec_5h.reasons
-        );
+    #[test]
+    fn ultra_ignores_stale_manual_session_even_near_weekly_reset() {
+        let mut ultra = ultra_with_fable(96.0, 95.0);
+        ultra.windows[1].resets_at = Some(policy_now() + Duration::hours(18));
+        let clean = policy_dashboard(vec![ultra.clone()], "en");
+        for remaining in [0.0, 55.0] {
+            let mut stale = ultra.clone();
+            stale.windows.push(session_window("manual-session", remaining));
+            let dash = policy_dashboard(vec![stale], "en");
+            let rec = &dash.recommendations[0];
+            assert_eq!(rec.session_5h_mode, Some(Session5hMode::WeeklyOnly));
+            assert_eq!(rec.session_remaining, None);
+            assert_eq!(rec.score, clean.recommendations[0].score);
+            assert_eq!(rec.reasons, clean.recommendations[0].reasons);
+        }
+    }
+
+    #[test]
+    fn unnamed_200_dollar_claude_uses_ultra_baseline() {
+        let mut acc = ultra_with_fable(96.0, 95.0);
+        acc.plan = None;
+        let dash = policy_dashboard(vec![acc], "en");
+        let estimate = &dash.accounts[0].token_estimate;
+        assert_eq!(estimate.tier_label, "Ultra · $200");
+        assert_eq!(estimate.weekly_capacity_tokens, 4_000_000_000);
+    }
+
+    #[test]
+    fn scoped_only_and_synced_empty_windows_do_not_supply_general_quota() {
+        let mut acc = ultra_with_fable(96.0, 0.0);
+        acc.windows.truncate(1);
+        assert!(policy_dashboard(vec![acc.clone()], "en").recommendations.is_empty());
+        acc.windows.clear();
+        assert!(policy_dashboard(vec![acc.clone()], "en").recommendations.is_empty());
+        acc.source = AccountSource::Manual;
+        assert_eq!(policy_dashboard(vec![acc.clone()], "en").recommendations.len(), 1);
+        acc.source = AccountSource::OAuth;
+        acc.last_synced_at = None;
+        assert_eq!(policy_dashboard(vec![acc], "en").recommendations.len(), 1);
+    }
+
+    #[test]
+    fn five_hour_bottleneck_uses_subscription_end_before_a_distant_weekly_reset() {
+        let mut capped = make_account_at(policy_now(), "capped", ProviderKind::Claude, "Max 5x", 96.0, 139, &[]);
+        capped.windows.push(session_window("five_hour", 100.0));
+        capped.billing.next_renewal_date = Some(billing_iso(1));
+        let renewing = policy_dashboard(vec![capped.clone()], "en");
+        capped.billing.auto_renew = false;
+        let ending = policy_dashboard(vec![capped], "en");
+        let bottleneck = |dash: &DashboardResponse| dash.recommendations[0].reasons.iter().any(|r| r.contains("5h cap bottleneck"));
+        assert!(!bottleneck(&renewing));
+        assert!(bottleneck(&ending));
+        assert!(ending.recommendations[0].reasons.iter().any(|r| r.contains("slots before subscription end")));
     }
 
     #[test]
@@ -2327,5 +3646,135 @@ mod tests {
             .expect("Expected Claude burn_pace synthesized from usage_ledger");
         assert_eq!(pace.daily_history.len(), 2);
         assert!(pace.avg_daily_tokens > 0);
+    }
+
+    #[test]
+    fn burn_plan_computes_peak_daily_pressure_and_codex_conditional_split() {
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
+        let end_date = (today + Duration::days(5)).format("%Y-%m-%d").to_string();
+
+        // Account #1: Non-renewing Codex $500 Pro Max (30% left, weekly reset D-4, sub ends D-5,
+        // plus 2 banked resets expiring D-14 -> conditional on resubscribe).
+        let mut non_renewing = make_account(
+            "codex-ending",
+            ProviderKind::Codex,
+            "Pro Max",
+            30.0,
+            96,
+            &[14 * 24, 21 * 24],
+        );
+        non_renewing.billing.auto_renew = false;
+        non_renewing.billing.next_renewal_date = Some(end_date);
+
+        // Account #2: Renewing Codex $500 Pro Max (98% left, weekly reset D-5).
+        let renewing = make_account(
+            "codex-renewing",
+            ProviderKind::Codex,
+            "Pro Max",
+            98.0,
+            120,
+            &[],
+        );
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![non_renewing, renewing];
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+
+        let ending_pub = dash.accounts.iter().find(|a| a.id == "codex-ending").unwrap();
+        let renew_pub = dash.accounts.iter().find(|a| a.id == "codex-renewing").unwrap();
+
+        let bp1 = ending_pub
+            .token_estimate
+            .burn_plan
+            .as_ref()
+            .expect("ending account should emit BurnPlan");
+        let bp2 = renew_pub
+            .token_estimate
+            .burn_plan
+            .as_ref()
+            .expect("renewing account should emit BurnPlan");
+
+        assert_eq!(bp1.banked_included, 2);
+        assert!(bp1.firm_usd >= 30.0 && bp1.firm_usd <= 40.0, "firm_usd={}", bp1.firm_usd);
+        assert!(
+            bp1.conditional_usd >= 225.0 && bp1.conditional_usd <= 236.0,
+            "conditional_usd={}",
+            bp1.conditional_usd
+        );
+        assert!(
+            (bp1.must_burn_usd - (bp1.firm_usd + bp1.conditional_usd)).abs() <= 0.2,
+            "must_burn_usd must equal firm + conditional"
+        );
+        assert!(
+            bp1.pressure_usd_per_day > bp2.pressure_usd_per_day * 1.6,
+            "Ending account #1 ({}/d) must have strictly higher daily burn pressure than renewing #2 ({}/d)",
+            bp1.pressure_usd_per_day,
+            bp2.pressure_usd_per_day
+        );
+        assert_eq!(dash.recommendations[0].account_id, "codex-ending");
+    }
+
+    #[test]
+    fn final_cycle_emitted_when_weekly_reset_precedes_subscription_end() {
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
+        let end_date = (today + Duration::days(5)).format("%Y-%m-%d").to_string();
+
+        let mut acc = make_account("codex-final", ProviderKind::Codex, "Pro Max", 30.0, 96, &[]);
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some(end_date);
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![acc];
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+
+        let fc = dash
+            .timeline
+            .iter()
+            .find(|e| e.account_id.as_deref() == Some("codex-final") && e.kind == "final_cycle")
+            .expect("final_cycle event should be emitted when weekly reset precedes subscription_end");
+        assert_eq!(fc.policy_tag.as_deref(), Some("forfeit_on_cancel"));
+        assert!(fc.nominal_at.is_some(), "nominal_at should carry weekly reset start time");
+        assert!(fc.nominal_at.unwrap() < fc.at, "final_cycle nominal_at must precede cutoff at");
+        assert!(
+            fc.value_usd.is_some_and(|v| v > 110.0 && v < 120.0),
+            "expected ~$115.5 weekly refill value, got {:?}",
+            fc.value_usd
+        );
+    }
+
+    #[test]
+    fn peer_calibration_shares_weekly_capacity_within_same_tier_and_price() {
+        let mut calibrated_promax =
+            make_account("pm-cal", ProviderKind::Codex, "Pro Max", 30.0, 96, &[]);
+        calibrated_promax.profile_stats = Some(UsageProfileStats {
+            calibrated_weekly_capacity: Some(9_500_000_000),
+            ..Default::default()
+        });
+        let uncalibrated_promax =
+            make_account("pm-new", ProviderKind::Codex, "Pro Max", 98.0, 120, &[]);
+        let uncalibrated_pro =
+            make_account("pro-200", ProviderKind::Codex, "Pro", 80.0, 100, &[]);
+
+        let mut store = PersistedStore::default();
+        store.accounts = vec![calibrated_promax, uncalibrated_promax, uncalibrated_pro];
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+
+        let pm_cal = dash.accounts.iter().find(|a| a.id == "pm-cal").unwrap();
+        let pm_new = dash.accounts.iter().find(|a| a.id == "pm-new").unwrap();
+        let pro_200 = dash.accounts.iter().find(|a| a.id == "pro-200").unwrap();
+
+        assert_eq!(pm_cal.token_estimate.estimation_source, "calibrated");
+        assert_eq!(pm_new.token_estimate.estimation_source, "peer_calibrated");
+        assert_eq!(
+            pm_new.token_estimate.weekly_capacity_tokens,
+            pm_cal.token_estimate.weekly_capacity_tokens,
+            "Same-tier/same-price peer must inherit calibrated weekly capacity"
+        );
+        assert_eq!(
+            pro_200.token_estimate.estimation_source, "tier_baseline",
+            "Different tier ($200 Pro) must NOT inherit $500 Pro Max calibration"
+        );
     }
 }

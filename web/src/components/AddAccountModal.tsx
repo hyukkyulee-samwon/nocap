@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2, X } from 'lucide-react';
 import { api } from '../api';
+import { isWeeklyOnlyManualPlan } from '../utils';
 import type { Lang } from '../i18n';
 import type { BankedResetCredit, InstalledBrowser, OAuthSessionView, ProviderKind } from '../types';
 
@@ -42,6 +43,11 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
   const [mCurrency, setMCurrency] = useState('USD');
   const [mBankedCount, setMBankedCount] = useState('0');
   const [mBankedExp, setMBankedExp] = useState('');
+
+  const isWeeklyOnly = isWeeklyOnlyManualPlan(mProvider, mPlan);
+  useEffect(() => {
+    if (isWeeklyOnly) setMSessionRem('');
+  }, [isWeeklyOnly]);
 
   const onSuccessRef = useRef(onSuccess);
   const onCloseRef = useRef(onClose);
@@ -204,7 +210,7 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
           plan_name: mPlan.trim() || null,
           auto_renew: true,
         },
-        session_remaining: safeFloat(mSessionRem, 0),
+        session_remaining: isWeeklyOnly ? null : safeFloat(mSessionRem, 0),
         weekly_remaining: safeFloat(mWeeklyRem, 0),
         weekly_resets_at: safeIso(mWeeklyReset),
         manual_banked_resets: banked,
@@ -643,6 +649,19 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
                   className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
                   style={inputStyle}
                 />
+                {mProvider === 'claude' && (
+                  <button
+                    type="button"
+                    className="mt-1 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)]"
+                    onClick={() => {
+                      setMPlan('Ultra');
+                      setMCost('200');
+                      setMCurrency('USD');
+                    }}
+                  >
+                    Ultra · $200
+                  </button>
+                )}
               </div>
             </div>
 
@@ -660,20 +679,26 @@ export default function AddAccountModal({ open, browsers, lang, onClose, onSucce
             </div>
 
             <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  {ko ? '5h 잔여 %' : '5h Left %'}
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={mSessionRem}
-                  onChange={(e) => setMSessionRem(e.target.value)}
-                  className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
-                  style={inputStyle}
-                />
-              </div>
+              {isWeeklyOnly ? (
+                <p className="self-center text-[11px] text-[var(--ink-muted)]">
+                  {ko ? '5시간 세션 한도 없음 (주간 전용)' : 'No 5-hour session limit (weekly-only)'}
+                </p>
+              ) : (
+                <div>
+                  <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {ko ? '5h 잔여 %' : '5h Left %'}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={mSessionRem}
+                    onChange={(e) => setMSessionRem(e.target.value)}
+                    className="mt-1 w-full rounded-lg border px-2.5 py-2 text-xs"
+                    style={inputStyle}
+                  />
+                </div>
+              )}
               <div>
                 <label className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                   {ko ? '주간 잔여 %' : 'Weekly Left %'}

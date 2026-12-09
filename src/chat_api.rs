@@ -1,5 +1,5 @@
 use crate::{
-    AppState, activate_codex_internal, build_dashboard_full, harness, is_allowed_origin, models,
+    AppState, activate_codex_internal, harness, is_allowed_origin, models,
     remote::{self, AuthenticatedDevice, BridgeFuture, RemoteBridge, RemoteConfig},
 };
 use axum::{
@@ -15,7 +15,8 @@ use chat_protocol::{
     ApprovalResolution, AttachmentRef, ChatItem, ChatItemKind, ChatRole, ContinueFrom, CookOrderProjection,
     GitStatusInfo, GitWorktreeInfo, HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, RecentWorkspace,
     RemoteRecentSession, RemoteSessionTranscript, RemoteStatus, SideQuestionRequest, ThreadCommandRequest,
-    ThreadSnapshot,
+    ThreadSnapshot, AlertCursor, MobileAlert, RemoteActionReply, RemoteQuotas, RemoteQuotasQuery,
+    RemoteStart5hReq, RemoteActivateAccountReq, RemoteToggleNotificationsReq, RemoteRefreshQuotasReq,
 };
 use serde::Deserialize;
 use std::{
@@ -26,7 +27,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-fn map_provider(kind: models::ProviderKind) -> Provider {
+pub(crate) fn map_provider(kind: models::ProviderKind) -> Provider {
     match kind {
         models::ProviderKind::Codex => Provider::Codex,
         models::ProviderKind::Claude => Provider::Claude,
@@ -52,7 +53,15 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 /// Projects strictly non-secret Cook Order quota summaries for desktop WS & paired mobile clients.
 pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
-    let dash = build_dashboard_full(state, "en").await;
+    let snapshot = state.store.snapshot().await;
+    let news = state.news.read().await.clone();
+    // The dashboard also looks up local provider identities. Keep that synchronous
+    // work off the runtime worker handling the handshake and heartbeat.
+    let Ok(dash) = tokio::task::spawn_blocking(move || {
+        crate::advisor::build_dashboard(&snapshot, news, "en")
+    }).await else {
+        return Vec::new();
+    };
     let active_by_id: std::collections::HashMap<&str, bool> = dash
         .accounts
         .iter()
@@ -69,12 +78,13 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
                 .unwrap_or(false),
             account_id: rec.account_id,
             provider: map_provider(rec.provider),
-            label: rec.label,
+            label: harness::mobile_alerts::public_text(&rec.label),
             tier_label: rec.tier_label,
             urgency: rec.urgency,
             session_remaining: rec.session_remaining,
+            session_5h_mode: rec.session_5h_mode.map(|m| m.as_str().to_owned()),
             weekly_remaining: rec.weekly_remaining,
-            headline: rec.headline,
+            headline: harness::mobile_alerts::public_text(&rec.headline),
         })
         .collect()
 }
@@ -84,7 +94,7 @@ const RECENT_SESSIONS: usize = 90;
 /// The archive scans at most 600 Codex, 400 Claude and 200 Antigravity candidates.
 const RECENT_CANDIDATES: usize = 1_200;
 /// How long one listing of the session files answers every device's polls.
-const RECENT_SESSIONS_TTL: Duration = Duration::from_secs(10);
+const RECENT_SESSIONS_TTL: Duration = Duration::from_secs(3);
 /// Workspace folders offered in the device's new-chat picker.
 const RECENT_WORKSPACES: usize = 24;
 /// Characters of the last message shown under a session's title.
@@ -137,6 +147,19 @@ pub fn remote_bridge(state: &Arc<AppState>) -> Arc<dyn RemoteBridge> {
 }
 
 impl AppRemoteBridge {
+    async fn fresh_quotas(
+        &self,
+        lang: Option<String>,
+        range: Option<String>,
+    ) -> Result<RemoteActionReply, String> {
+        let quotas = self.quotas(RemoteQuotasQuery { lang, range }).await?;
+        Ok(RemoteActionReply {
+            ok: true,
+            message: None,
+            quotas: Some(quotas),
+        })
+    }
+
     /// A handle limited to what this device's scopes allow.
     fn acting_for(&self, device: &AuthenticatedDevice) -> harness::HarnessManager {
         self.harness
@@ -180,6 +203,8 @@ fn project_recent_session(session: crate::sessions::SessionSummary) -> Option<Re
         cli_resumable: session.cli_resumable,
         message_count: u32::try_from(session.message_count).unwrap_or(u32::MAX),
         preview,
+        status: session.status,
+        live_activity: session.live_activity.map(|s| clip(&s, 96)),
     })
 }
 
@@ -299,49 +324,445 @@ fn project_transcript(
         cwd: summary.cwd,
         project: summary.project,
         cli_resumable: summary.cli_resumable,
+        status: summary.status,
+        live_activity: summary.live_activity.map(|s| clip(&s, 96)),
+        updated_at: Some(fallback_time),
         items,
     })
 }
 
-/// Size of the earlier-conversation context that seeds a continued thread.
-#[cfg(test)]
-const CONTINUE_PREAMBLE_BYTES: usize = 6 * 1024;
-/// One earlier message may take this much of it.
-#[cfg(test)]
-const CONTINUE_MESSAGE_CHARS: usize = 1_200;
+mod quota_projection {
+    use super::{map_provider, models};
+    use crate::{analytics, harness::mobile_alerts::public_text};
+    use chat_protocol::*;
+    use sha2::{Digest, Sha256};
 
-/// The first prompt of a fresh thread that picks up where `detail` left off: as many
-/// of its newest messages as fit the budget, oldest first, then the user's own prompt.
-#[cfg(test)]
-fn continuation_prompt(detail: &crate::sessions::SessionDetail, prompt: Option<&str>) -> String {
-    let mut kept = Vec::new();
-    let mut used = 0;
-    for message in detail.messages.iter().rev() {
-        let text = message.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let speaker = if message.role == "user" { "User" } else { "Assistant" };
-        let entry = format!("{speaker}: {}\n\n", clip(text, CONTINUE_MESSAGE_CHARS));
-        if used + entry.len() > CONTINUE_PREAMBLE_BYTES {
-            break;
-        }
-        used += entry.len();
-        kept.push(entry);
+    // Provider reset IDs can embed the redeemable grant ID. These IDs are display keys.
+    fn display_id(id: &str) -> String {
+        format!("{:x}", Sha256::digest(id.as_bytes()))
     }
-    let title = clip(detail.summary.title.trim(), 120);
-    let mut out = format!(
-        "[Context: this chat continues an earlier {} conversation titled \"{title}\". \
-         Its most recent messages follow, oldest first.]\n\n",
-        detail.summary.provider_name
-    );
-    out.extend(kept.into_iter().rev());
-    out.push_str("[End of the earlier conversation.]\n\n");
-    out.push_str(match prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) {
-        Some(prompt) => prompt,
-        None => "Briefly confirm you have this context, then wait for my next message.",
-    });
-    out
+
+    // Keep the advisor's scoring inputs in sync with the desktop. Its action tip
+    // quotes scheduled announcements, so substitute a quota-only description.
+    pub(super) fn dashboard_news(
+        mut news: models::NewsSnapshot,
+        lang: &str,
+    ) -> models::NewsSnapshot {
+        for reset in &mut news.upcoming_resets {
+            reset.author = reset.provider.display_name().to_owned();
+            reset.summary = if lang == "ko" {
+                "예정된 쿼터 리셋"
+            } else {
+                "Scheduled quota reset"
+            }
+            .into();
+        }
+        news
+    }
+
+    pub(super) fn project(
+        snapshot: &models::PersistedStore,
+        dash: models::DashboardResponse,
+        usage: analytics::UsageAnalytics,
+        monthly: Option<&analytics::UsageAnalytics>,
+    ) -> RemoteQuotas {
+        let baseline = monthly.unwrap_or(&usage);
+        let monthly_utilization_pct = baseline.overall_utilization_pct;
+        let monthly_utilized_usd = Some(baseline.total_utilized_usd);
+        let accounts_by_id: std::collections::HashMap<_, _> = snapshot
+            .accounts
+            .iter()
+            .map(|a| (a.id.as_str(), a))
+            .collect();
+        let accounts = dash
+            .accounts
+            .into_iter()
+            .map(|acc| {
+                let startable = accounts_by_id
+                    .get(acc.id.as_str())
+                    .map(|record| crate::startable_5h_windows(record, dash.generated_at))
+                    .unwrap_or_default();
+                account_card(acc, startable.into_iter().map(|(id, _)| id).collect())
+            })
+            .collect();
+        RemoteQuotas {
+            generated_at: dash.generated_at.to_rfc3339(),
+            range: usage.range.clone(),
+            notifications_enabled: dash.notifications.enabled,
+            auto_start_5h_enabled: dash.auto_start_5h.enabled,
+            monthly_utilization_pct,
+            monthly_utilized_usd,
+            summary: dash.summary.into(),
+            recommendations: dash.recommendations.into_iter().map(Into::into).collect(),
+            accounts,
+            timeline: dash
+                .timeline
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind.as_str(),
+                        "weekly_reset"
+                            | "banked_expiry"
+                            | "subscription_end"
+                            | "renewal"
+                            | "credit_expiry"
+                            | "perk_credit_expiry"
+                            | "global_reset"
+                            | "promo_expiry"
+                    )
+                })
+                .map(Into::into)
+                .collect(),
+            analytics: Some(usage.into()),
+        }
+    }
+
+    impl From<models::DashboardSummary> for RemoteDashboardSummary {
+        fn from(row: models::DashboardSummary) -> Self {
+            Self {
+                total_accounts: row.total_accounts,
+                total_banked_resets: row.total_banked_resets,
+                expiring_banked_resets_72h: row.expiring_banked_resets_72h,
+                expiring_banked_resets_7d: row.expiring_banked_resets_7d,
+                upcoming_renewals_7d: row.upcoming_renewals_7d,
+                ending_subscriptions_7d: row.ending_subscriptions_7d,
+                ending_subscriptions_14d: row.ending_subscriptions_14d,
+                total_remaining_tokens: row.total_remaining_tokens,
+                total_banked_tokens: row.total_banked_tokens,
+                total_available_tokens: row.total_available_tokens,
+                total_remaining_weekly_value_usd: row.total_remaining_weekly_value_usd,
+                total_available_value_usd: row.total_available_value_usd,
+                monthly_cost_krw: row.monthly_cost_krw,
+                monthly_cost_usd: row.monthly_cost_usd,
+            }
+        }
+    }
+
+    impl From<models::BurnRecommendation> for RemoteBurnRecommendation {
+        fn from(row: models::BurnRecommendation) -> Self {
+            Self {
+                rank: row.rank,
+                account_id: row.account_id,
+                provider: map_provider(row.provider),
+                provider_name: row.provider_name,
+                label: public_text(&row.label),
+                tier_label: row.tier_label,
+                score: row.score,
+                urgency: row.urgency,
+                headline: public_text(&row.headline),
+                action_tip: public_text(&row.action_tip),
+                reasons: row.reasons.iter().map(|reason| public_text(reason)).collect(),
+                session_remaining: row.session_remaining,
+                session_5h_mode: row.session_5h_mode.map(|m| m.as_str().to_owned()),
+                weekly_remaining: row.weekly_remaining,
+                remaining_weekly_tokens: row.remaining_weekly_tokens,
+                total_available_tokens: row.total_available_tokens,
+                remaining_weekly_value_usd: row.remaining_weekly_value_usd,
+                total_available_value_usd: row.total_available_value_usd,
+                banked_count: row.banked_count,
+                earliest_banked_expiry_hours: row.earliest_banked_expiry_hours,
+                renewal_days_left: row.renewal_days_left,
+                auto_renew: row.auto_renew,
+                subscription_cutoff_risk: row.subscription_cutoff_risk,
+                surviving_banked_count: row.surviving_banked_count,
+            }
+        }
+    }
+
+    fn account_card(
+        row: models::PublicAccount,
+        startable_window_ids: Vec<String>,
+    ) -> RemoteAccountCard {
+        RemoteAccountCard {
+            id: row.id,
+            provider: map_provider(row.provider),
+            provider_name: row.provider_name,
+            label: public_text(&row.label),
+            plan: row.plan,
+            tier_label: row.token_estimate.tier_label.clone(),
+            has_credentials: row.has_credentials,
+            is_active_local: row.is_active_local,
+            enabled: row.enabled,
+            burn_score: row.burn_score,
+            burn_reasons: row.burn_reasons.iter().map(|reason| public_text(reason)).collect(),
+            auto_renew: row.billing.auto_renew,
+            monthly_cost: row.billing.monthly_cost,
+            currency: row.billing.currency,
+            next_renewal_iso: row.next_renewal_iso,
+            renewal_days_left: row.renewal_days_left,
+            extra_credits_balance: row.extra_credits_balance,
+            extra_credits_is_prepaid: row.billing.extra_credits_is_prepaid,
+            manual_promo_credits_usd: row.billing.manual_promo_credits_usd,
+            manual_promo_credits_expires_at: row.billing.manual_promo_credits_expires_at,
+            windows: row.windows.into_iter().map(Into::into).collect(),
+            session_5h_mode: row.session_5h_mode.map(|m| m.as_str().to_owned()),
+            startable_window_ids,
+            banked_resets: row.banked_resets.into_iter().map(Into::into).collect(),
+            token_estimate: row.token_estimate.into(),
+            last_synced_at: row.last_synced_at.map(|at| at.to_rfc3339()),
+            sync_failed: row.last_error.is_some(),
+            perks: row
+                .perks
+                .items
+                .into_iter()
+                .filter(|perk| perk.availability != "unavailable_in_region")
+                .map(Into::into)
+                .collect(),
+        }
+    }
+
+    impl From<models::SubscriptionPerk> for RemotePerk {
+        fn from(row: models::SubscriptionPerk) -> Self {
+            Self {
+                id: row.id,
+                title: public_text(&row.title),
+                summary: public_text(&row.summary),
+                availability: row.availability,
+                resets_monthly: row.resets_monthly,
+                requires_claim: row.requires_claim,
+                claimed: row.claimed,
+                estimated_monthly_usd: row.estimated_monthly_usd,
+            }
+        }
+    }
+
+    impl From<models::QuotaWindow> for RemoteQuotaWindow {
+        fn from(row: models::QuotaWindow) -> Self {
+            Self {
+                id: row.id,
+                label: public_text(&row.label),
+                remaining_percent: row.remaining_percent,
+                used_percent: row.used_percent,
+                window_seconds: row.window_seconds,
+                resets_at: row.resets_at.map(|at| at.to_rfc3339()),
+            }
+        }
+    }
+
+    impl From<models::BankedResetCredit> for RemoteBankedReset {
+        fn from(row: models::BankedResetCredit) -> Self {
+            Self {
+                id: display_id(&row.id),
+                label: public_text(&row.label),
+                expires_at: row.expires_at.map(|at| at.to_rfc3339()),
+                effective_expires_at: row.effective_expires_at.map(|at| at.to_rfc3339()),
+                cutoff_by_subscription: row.cutoff_by_subscription.unwrap_or(false),
+                survival_policy: row.survival_policy,
+                usable_now: row.usable_now,
+                use_requires_limit: row.use_requires_limit,
+            }
+        }
+    }
+
+    impl From<models::TokenEstimate> for RemoteTokenEstimate {
+        fn from(row: models::TokenEstimate) -> Self {
+            Self {
+                tier_label: public_text(&row.tier_label),
+                effective_monthly_usd: row.effective_monthly_usd,
+                weekly_capacity_tokens: row.weekly_capacity_tokens,
+                remaining_weekly_tokens: row.remaining_weekly_tokens,
+                banked_reset_tokens: row.banked_reset_tokens,
+                total_available_tokens: row.total_available_tokens,
+                remaining_weekly_value_usd: row.remaining_weekly_value_usd,
+                banked_reset_value_usd: row.banked_reset_value_usd,
+                total_available_value_usd: row.total_available_value_usd,
+                daily_burn_target_usd: row.daily_burn_target_usd,
+                actual_7d_tokens: row.actual_7d_tokens,
+                burn_pace: row.burn_pace.map(Into::into),
+                burn_plan: row.burn_plan.map(Into::into),
+            }
+        }
+    }
+
+    impl From<models::BurnPace> for RemoteBurnPace {
+        fn from(row: models::BurnPace) -> Self {
+            Self {
+                avg_daily_tokens: row.avg_daily_tokens,
+                required_daily_tokens: row.required_daily_tokens,
+                projected_waste_tokens: row.projected_waste_tokens,
+                projected_days_to_empty: row.projected_days_to_empty,
+                status: row.status,
+                daily_history: row.daily_history.into_iter().map(Into::into).collect(),
+            }
+        }
+    }
+
+    impl From<models::DailyTokenBucket> for RemoteDailyTokenBucket {
+        fn from(row: models::DailyTokenBucket) -> Self {
+            Self {
+                date: row.date,
+                tokens: row.tokens,
+            }
+        }
+    }
+
+    impl From<models::BurnPlan> for RemoteBurnPlan {
+        fn from(row: models::BurnPlan) -> Self {
+            Self {
+                deadline_at: row.deadline_at.map(|at| at.to_rfc3339()),
+                must_burn_usd: row.must_burn_usd,
+                must_burn_tokens: row.must_burn_tokens,
+                firm_usd: row.firm_usd,
+                conditional_usd: row.conditional_usd,
+                banked_included: row.banked_included,
+                pressure_usd_per_day: row.pressure_usd_per_day,
+            }
+        }
+    }
+
+    impl From<models::TimelineEvent> for RemoteTimelineEvent {
+        fn from(row: models::TimelineEvent) -> Self {
+            Self {
+                id: display_id(&row.id),
+                kind: row.kind,
+                at: row.at.to_rfc3339(),
+                nominal_at: row.nominal_at.map(|at| at.to_rfc3339()),
+                days_from_now: row.days_from_now,
+                provider: row.provider.map(map_provider),
+                account_id: row.account_id,
+                account_label: public_text(&row.account_label),
+                title: public_text(&row.title),
+                detail: public_text(&row.detail),
+                urgent: row.urgent,
+                value_usd: row.value_usd,
+                tokens: row.tokens,
+                remaining_percent: row.remaining_percent,
+                policy_tag: row.policy_tag,
+                policy_note: row.policy_note,
+            }
+        }
+    }
+
+    impl From<analytics::UsageAnalytics> for RemoteUsageAnalytics {
+        fn from(row: analytics::UsageAnalytics) -> Self {
+            Self {
+                range: row.range,
+                billed_months: row.billed_months,
+                monthly_subscription_usd: row.monthly_subscription_usd,
+                period_subscription_usd: row.period_subscription_usd,
+                overall_utilization_pct: row.overall_utilization_pct,
+                total_utilized_usd: Some(row.total_utilized_usd),
+                total_idle_usd: Some(row.total_idle_usd),
+                api_equivalent_usd_30d: row.api_equivalent_usd_30d,
+                roi_multiplier: row.roi_multiplier,
+                total_tokens_30d: row.total_tokens_30d,
+                total_sessions_30d: row.total_sessions_30d,
+                archive_since: row.archive_since,
+                archive_days: Some(u32::try_from(row.archive_days).unwrap_or(u32::MAX)),
+                chart_buckets: if row.chart_buckets.is_empty() {
+                    row.daily_14d
+                        .into_iter()
+                        .map(|day| RemoteChartBucket {
+                            label: day.date.get(5..).unwrap_or(&day.date).to_owned(),
+                            key: day.date,
+                            tokens: day.tokens,
+                            api_usd: day.api_usd,
+                            granularity: "day".into(),
+                        })
+                        .collect()
+                } else {
+                    row.chart_buckets.into_iter().map(Into::into).collect()
+                },
+                by_account: row.by_account.into_iter().map(Into::into).collect(),
+                by_provider: row.by_provider.into_iter().map(Into::into).collect(),
+                top_models: row.top_models.into_iter().map(Into::into).collect(),
+                top_projects: row.top_projects.into_iter().map(Into::into).collect(),
+            }
+        }
+    }
+
+    impl From<analytics::AccountEfficiencyRow> for RemoteAccountEfficiency {
+        fn from(row: analytics::AccountEfficiencyRow) -> Self {
+            Self {
+                account_id: row.account_id,
+                label: public_text(&row.label),
+                provider: map_provider(row.provider),
+                provider_name: row.provider_name,
+                tier_label: row.tier_label,
+                monthly_subscription_usd: row.monthly_subscription_usd,
+                period_subscription_usd: row.period_subscription_usd,
+                utilization_pct: row.utilization_pct,
+                utilized_usd: row.utilized_usd,
+                idle_usd: row.idle_usd,
+                status: row.status,
+                tracked_days: row.tracked_days,
+                active_days: row.active_days,
+                full_burn_weeks: row.full_burn_weeks,
+                is_estimated: row.is_estimated,
+            }
+        }
+    }
+
+    impl From<analytics::ProviderSpendRow> for RemoteProviderSpend {
+        fn from(row: analytics::ProviderSpendRow) -> Self {
+            Self {
+                provider: map_provider(row.provider),
+                provider_name: public_text(&row.provider_name),
+                tokens: row.tokens,
+                local_tokens: row.local_tokens,
+                api_usd: row.api_usd,
+                monthly_subscription_usd: row.monthly_subscription_usd,
+                period_subscription_usd: row.period_subscription_usd,
+                utilization_pct: row.utilization_pct,
+                utilized_usd: row.utilized_usd,
+                idle_usd: row.idle_usd,
+                active_days: row.active_days,
+                status: row.status,
+                roi_multiplier: row.roi_multiplier,
+                sessions: row.sessions,
+                fast_tokens: row.fast_tokens,
+            }
+        }
+    }
+
+    impl From<analytics::ModelSpendRow> for RemoteModelSpend {
+        fn from(row: analytics::ModelSpendRow) -> Self {
+            Self {
+                model: public_text(&row.model),
+                provider: map_provider(row.provider),
+                speed_tier: row.speed_tier.as_deref().map(public_text),
+                tokens: row.tokens,
+                api_usd: row.api_usd,
+            }
+        }
+    }
+
+    impl From<analytics::ProjectSpendRow> for RemoteProjectSpend {
+        fn from(row: analytics::ProjectSpendRow) -> Self {
+            Self {
+                project: row.project,
+                provider: map_provider(row.provider),
+                tokens: row.tokens,
+                api_usd: row.api_usd,
+                sessions: row.sessions,
+            }
+        }
+    }
+
+    impl From<analytics::ChartSpendBucket> for RemoteChartBucket {
+        fn from(row: analytics::ChartSpendBucket) -> Self {
+            Self {
+                key: row.key,
+                label: public_text(&row.label),
+                tokens: row.tokens,
+                api_usd: row.api_usd,
+                granularity: row.granularity,
+            }
+        }
+    }
+}
+
+fn remote_start_5h_error(error: crate::Start5hError) -> Result<RemoteActionReply, String> {
+    match error {
+        crate::Start5hError::AccountNotFound => Err("account_not_found".into()),
+        // Provider diagnostics can include private details. Only expose our own messages.
+        crate::Start5hError::Provider(_) => Err("start_failed".into()),
+        _ => Ok(RemoteActionReply {
+            ok: false,
+            message: Some(error.message().into()),
+            quotas: None,
+        }),
+    }
 }
 
 impl RemoteBridge for AppRemoteBridge {
@@ -355,6 +776,141 @@ impl RemoteBridge for AppRemoteBridge {
                 Some(state) => project_cook_order(&state).await,
                 None => Vec::new(),
             }
+        })
+    }
+
+    fn alert_head(&self) -> BridgeFuture<'_, AlertCursor> {
+        Box::pin(async { self.harness.mobile_alerts().head_cursor() })
+    }
+
+    fn recent_alerts(&self) -> BridgeFuture<'_, Vec<MobileAlert>> {
+        Box::pin(async {
+            let mut alerts = self
+                .harness
+                .mobile_alerts()
+                .recent_alerts(harness::mobile_alerts::HISTORY_LIMIT);
+            alerts.retain(|alert| self.harness.alert_visible(alert));
+            alerts.drain(..alerts.len().saturating_sub(32));
+            alerts
+        })
+    }
+
+    fn quotas(&self, query: RemoteQuotasQuery) -> BridgeFuture<'_, Result<RemoteQuotas, String>> {
+        Box::pin(async move {
+            use crate::analytics::AnalyticsRange;
+            let state = self.state.upgrade().ok_or("unavailable")?;
+            let snapshot = state.store.snapshot().await;
+            let news = state.news.read().await.clone();
+            let lang = if query.lang.as_deref() == Some("ko") {
+                "ko"
+            } else {
+                "en"
+            };
+            let range = match query.range.as_deref() {
+                Some("90d") => AnalyticsRange::Days90,
+                Some("365d") => AnalyticsRange::Days365,
+                Some("all") => AnalyticsRange::All,
+                _ => AnalyticsRange::Days30,
+            };
+            tokio::task::spawn_blocking(move || {
+                let news = quota_projection::dashboard_news(news, lang);
+                let dashboard = crate::advisor::build_dashboard(&snapshot, news, lang);
+                let usage = crate::analytics_for_dashboard(&snapshot, &dashboard, range);
+                let monthly = (range != AnalyticsRange::Days30).then(|| {
+                    crate::analytics_for_dashboard(&snapshot, &dashboard, AnalyticsRange::Days30)
+                });
+                quota_projection::project(&snapshot, dashboard, usage, monthly.as_ref())
+            })
+            .await
+            .map_err(|_| "unavailable".into())
+        })
+    }
+
+    fn refresh_quotas(
+        &self,
+        req: RemoteRefreshQuotasReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("unavailable")?;
+            if let Some(id) = req.account_id {
+                crate::sync_account_serialized(&state, &id)
+                    .await
+                    .ok_or("account_not_found")?;
+            } else {
+                crate::refresh_all_accounts(&state).await;
+            }
+            crate::evaluate_notifications_now(&state).await;
+            self.fresh_quotas(req.lang, req.range).await
+        })
+    }
+
+    fn start_5h(
+        &self,
+        req: RemoteStart5hReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("unavailable")?;
+            let start = tokio::spawn(async move {
+                crate::start_manual_window(&state, &req.account_id, req.window_id.as_deref()).await?;
+                crate::evaluate_notifications_now(&state).await;
+                Ok(())
+            })
+            .await
+            .map_err(|_| "unavailable")?;
+            if let Err(error) = start {
+                return remote_start_5h_error(error);
+            }
+            self.fresh_quotas(req.lang, req.range).await
+        })
+    }
+
+    fn activate_account(
+        &self,
+        req: RemoteActivateAccountReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("unavailable")?;
+            tokio::spawn(async move {
+                match req.provider {
+                    Provider::Codex => activate_codex_internal(&state, &req.account_id).await,
+                    Provider::Claude => {
+                        crate::activate_claude_internal(&state, &req.account_id).await
+                    }
+                    Provider::Antigravity => {
+                        crate::activate_antigravity_internal(&state, &req.account_id).await
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "unavailable")?
+            .map_err(|_| "activation_failed")?;
+            Ok(RemoteActionReply {
+                ok: true,
+                message: None,
+                quotas: None,
+            })
+        })
+    }
+
+    fn toggle_notifications(
+        &self,
+        req: RemoteToggleNotificationsReq,
+    ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("unavailable")?;
+            let _guard = state.notification_settings_lock.lock().await;
+            let mut settings = state.store.snapshot().await.notifications;
+            settings.enabled = req.enabled;
+            state
+                .store
+                .update_notifications(settings)
+                .await
+                .map_err(|_| "unavailable")?;
+            Ok(RemoteActionReply {
+                ok: true,
+                message: None,
+                quotas: None,
+            })
         })
     }
 
@@ -505,7 +1061,11 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> BridgeFuture<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("gateway stopped")?;
-            let (label, _, _) = activate_codex_internal(&state, &account_id).await?;
+            let (label, _, _) = tokio::spawn(async move {
+                activate_codex_internal(&state, &account_id).await
+            })
+            .await
+            .map_err(|e| format!("Codex 전환 작업 중단: {e}"))??;
             Ok(label)
         })
     }
@@ -517,7 +1077,6 @@ impl RemoteBridge for AppRemoteBridge {
         revoke_rx: broadcast::Receiver<String>,
     ) -> BridgeFuture<'_, ()> {
         Box::pin(async move {
-            let cook = self.cook_order().await;
             let (auth, id) = (self.auth.clone(), device.device_id.clone());
             // Looked up per command, so a scope edit on the desktop applies at once.
             let scope = move || {
@@ -526,10 +1085,10 @@ impl RemoteBridge for AppRemoteBridge {
                     approvals: device.allow_approvals,
                 })
             };
-            harness::ws::handle_harness_ws(
+            harness::ws::serve_ws(
                 socket,
                 self.harness.clone(),
-                cook,
+                self.cook_order(),
                 Some(harness::ws::WsDevice {
                     id: device.device_id,
                     revocations: revoke_rx,
@@ -553,8 +1112,7 @@ pub async fn ws_chat(
     }
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let cook = project_cook_order(&state).await;
-            harness::ws::handle_harness_ws(socket, state.harness.clone(), cook, None).await;
+            harness::ws::serve_ws(socket, state.harness.clone(), project_cook_order(&state), None).await;
         })
         .into_response()
 }
@@ -828,14 +1386,17 @@ pub struct CreateThreadReq {
     pub create_worktree: bool,
 }
 
+fn cmd_id_or_new(command_id: Option<String>) -> String {
+    command_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
 pub async fn post_harness_thread(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateThreadReq>,
 ) -> impl IntoResponse {
-    let cmd_id = req
-        .command_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let cmd_id = cmd_id_or_new(req.command_id);
     match state
         .harness
         .create_thread_with_worktree(
@@ -851,8 +1412,17 @@ pub async fn post_harness_thread(
         .await
     {
         Ok(thread) => Json(thread).into_response(),
-        Err(err) => git_error(err),
+        Err(err) => stored_create_error(err),
     }
+}
+
+fn stored_create_error(err: String) -> axum::response::Response {
+    let status = if err == "worktree_not_found" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(serde_json::json!({ "error": err }))).into_response()
 }
 
 fn git_error(err: String) -> axum::response::Response {
@@ -927,18 +1497,34 @@ pub async fn delete_harness_worktree(Json(req): Json<RemoveWorktreeReq>) -> impl
     }
 }
 
+fn harness_json<T: serde::Serialize>(
+    result: Result<T, String>,
+    error_status: StatusCode,
+) -> axum::response::Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (error_status, Json(serde_json::json!({ "error": error }))).into_response(),
+    }
+}
+
+fn harness_ack(result: Result<(), String>, error_status: StatusCode) -> axum::response::Response {
+    harness_json(
+        result.map(|()| serde_json::json!({ "ok": true })),
+        error_status,
+    )
+}
+
 pub async fn get_harness_thread_snapshot(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.harness.get_snapshot(&id) {
-        Some(snapshot) => Json(snapshot).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "thread not found" })),
-        )
-            .into_response(),
-    }
+    harness_json(
+        state
+            .harness
+            .get_snapshot(&id)
+            .ok_or_else(|| "thread_not_found".into()),
+        StatusCode::NOT_FOUND,
+    )
 }
 
 /// Close a thread for good: stop its turn, release its CLI process and forget it.
@@ -946,14 +1532,7 @@ pub async fn delete_harness_thread(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.harness.close_thread(&id).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(err) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    harness_ack(state.harness.close_thread(&id).await, StatusCode::NOT_FOUND)
 }
 
 #[derive(Deserialize)]
@@ -973,27 +1552,19 @@ pub async fn post_harness_turn(
     Path(id): Path<String>,
     Json(req): Json<SendTurnReq>,
 ) -> impl IntoResponse {
-    let cmd_id = req
-        .command_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    match state
+    let cmd_id = cmd_id_or_new(req.command_id);
+    let result = state
         .harness
         .send_turn_with_attachments(&id, &req.prompt, req.settings, &req.attachments, &cmd_id)
         .await
-    {
-        Ok(receipt) => Json(serde_json::json!({
-            "ok": true,
-            "thread_id": receipt.thread_id,
-            "turn_id": receipt.turn_id,
-        }))
-        .into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+        .map(|receipt| {
+            serde_json::json!({
+                "ok": true,
+                "thread_id": receipt.thread_id,
+                "turn_id": receipt.turn_id,
+            })
+        });
+    harness_json(result, StatusCode::BAD_REQUEST)
 }
 
 /// Run a command the provider executes natively, such as Codex `/compact` or `/fork`.
@@ -1002,18 +1573,13 @@ pub async fn post_harness_thread_command(
     Path(id): Path<String>,
     Json(req): Json<ThreadCommandRequest>,
 ) -> impl IntoResponse {
-    match state
-        .harness
-        .run_thread_command(&id, &req.command, req.argument.as_deref())
-        .await
-    {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    harness_json(
+        state
+            .harness
+            .run_thread_command(&id, &req.command, req.argument.as_deref())
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 /// Ask beside the conversation. The answer is returned here and never joins the thread.
@@ -1022,18 +1588,13 @@ pub async fn post_harness_side_question(
     Path(id): Path<String>,
     Json(req): Json<SideQuestionRequest>,
 ) -> impl IntoResponse {
-    match state
-        .harness
-        .ask_side_question(&id, &req.question, &req.history)
-        .await
-    {
-        Ok(answer) => Json(answer).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    harness_json(
+        state
+            .harness
+            .ask_side_question(&id, &req.question, &req.history)
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1049,22 +1610,14 @@ pub async fn post_harness_steer(
     Path(id): Path<String>,
     Json(req): Json<SteerTurnReq>,
 ) -> impl IntoResponse {
-    let cmd_id = req
-        .command_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    match state
-        .harness
-        .steer_turn(&id, &req.expected_turn_id, &req.prompt, &cmd_id)
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    let cmd_id = cmd_id_or_new(req.command_id);
+    harness_ack(
+        state
+            .harness
+            .steer_turn(&id, &req.expected_turn_id, &req.prompt, &cmd_id)
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -1080,22 +1633,14 @@ pub async fn post_harness_interrupt(
     Path(id): Path<String>,
     Json(req): Json<InterruptTurnReq>,
 ) -> impl IntoResponse {
-    let cmd_id = req
-        .command_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    match state
-        .harness
-        .interrupt_turn(&id, req.turn_id.as_deref(), &cmd_id)
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    let cmd_id = cmd_id_or_new(req.command_id);
+    harness_ack(
+        state
+            .harness
+            .interrupt_turn(&id, req.turn_id.as_deref(), &cmd_id)
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1109,14 +1654,10 @@ pub async fn patch_harness_share(
     Path(id): Path<String>,
     Json(req): Json<ShareThreadReq>,
 ) -> impl IntoResponse {
-    match state.harness.set_remote_shared(&id, req.remote_shared) {
-        Ok(thread) => Json(thread).into_response(),
-        Err(err) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    harness_json(
+        state.harness.set_remote_shared(&id, req.remote_shared),
+        StatusCode::NOT_FOUND,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1129,14 +1670,10 @@ pub async fn patch_harness_settings(
     Path(id): Path<String>,
     Json(req): Json<UpdateSettingsReq>,
 ) -> impl IntoResponse {
-    match state.harness.update_settings(&id, req.settings).await {
-        Ok(thread) => Json(thread).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
+    harness_json(
+        state.harness.update_settings(&id, req.settings).await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 pub async fn post_harness_approval(
@@ -1144,39 +1681,10 @@ pub async fn post_harness_approval(
     Path(approval_id): Path<String>,
     Json(resolution): Json<ApprovalResolution>,
 ) -> impl IntoResponse {
-    match state.harness.resolve_approval(&approval_id, resolution) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
-}
-
-async fn enriched_remote_status(state: &AppState) -> RemoteStatus {
-    let mut status = state.remote.status();
-    if status.tunnel_mode.as_deref() != Some("cloudflare")
-        && status.tunnel_url.is_none()
-        && status.tailscale_ip.is_none()
-        && let Some(ts) = remote::detect_tailscale().await
-    {
-        status.tailscale_ip = Some(ts.ipv4.to_string());
-        status.tailscale_dns = ts.dns_name;
-        if !status.enabled && status.suggested_endpoint.is_none() {
-            status.suggested_endpoint = status
-                .tailscale_dns
-                .as_ref()
-                .map(|dns| format!("https://{dns}"))
-                .or_else(|| {
-                    status
-                        .tailscale_ip
-                        .as_ref()
-                        .map(|ip| format!("http://{ip}:{}", status.port))
-                });
-        }
-    }
-    status
+    harness_ack(
+        state.harness.resolve_approval(&approval_id, resolution),
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 /// Where the gateway settings are saved: beside the paired-devices file.
@@ -1231,7 +1739,7 @@ async fn ensure_remote(
 pub async fn post_remote_ensure(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let path = remote_config_path(&state);
     match ensure_remote(&state.remote, path.as_deref(), || remote_bridge(&state)).await {
-        Ok(_) => Json(enriched_remote_status(&state).await).into_response(),
+        Ok(status) => Json(status).into_response(),
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": err })),
@@ -1241,7 +1749,7 @@ pub async fn post_remote_ensure(State(state): State<Arc<AppState>>) -> impl Into
 }
 
 pub async fn get_remote_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(enriched_remote_status(&state).await)
+    Json(state.remote.status())
 }
 
 #[derive(Deserialize, Default)]
@@ -1378,7 +1886,7 @@ pub async fn post_remote_pairing(
         .endpoint
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let mut status = enriched_remote_status(&state).await;
+    let mut status = state.remote.status();
     let managed_tunnel = matches!(
         status.tunnel_mode.as_deref(),
         Some("cloudflare" | "tailscale_serve")
@@ -1389,7 +1897,7 @@ pub async fn post_remote_pairing(
         && status.tunnel_url.is_none()
     {
         let _ = state.remote.ensure_tunnel_ready().await;
-        status = enriched_remote_status(&state).await;
+        status = state.remote.status();
     }
     if explicit.is_none() && status.enabled && managed_tunnel && status.tunnel_url.is_none() {
         let err = status
@@ -1440,7 +1948,7 @@ pub async fn delete_remote_device(
     Path(device_id): Path<String>,
 ) -> impl IntoResponse {
     let ok = state.remote.auth.revoke_device(&device_id);
-    let status = enriched_remote_status(&state).await;
+    let status = state.remote.status();
     Json(serde_json::json!({ "ok": ok, "status": status }))
 }
 
@@ -1486,6 +1994,7 @@ mod tests {
             is_background_worker: false,
             turn_completed: true,
             cli_resumable: true,
+            live_activity: None,
         }
     }
 
@@ -1521,6 +2030,137 @@ mod tests {
     ) -> Vec<RemoteRecentSession> {
         let candidates: Vec<_> = sessions.into_iter().filter_map(project_recent_session).collect();
         balanced_recent_sessions(&candidates, may_resume)
+    }
+
+    #[test]
+    fn mobile_start_rejections_include_the_public_reason_only() {
+        use crate::Start5hError;
+        for error in [
+            Start5hError::Rejected("fixture rejection"),
+            Start5hError::Unconfirmed,
+        ] {
+            let expected = error.message().to_owned();
+            let reply = remote_start_5h_error(error).unwrap();
+            assert!(!reply.ok);
+            assert_eq!(reply.message, Some(expected));
+            assert!(reply.quotas.is_none());
+        }
+        assert_eq!(
+            remote_start_5h_error(Start5hError::AccountNotFound).unwrap_err(),
+            "account_not_found"
+        );
+        assert_eq!(
+            remote_start_5h_error(Start5hError::Provider("private fixture".into())).unwrap_err(),
+            "start_failed"
+        );
+    }
+
+    #[test]
+    fn weekly_only_card_never_advertises_a_legacy_manual_session_as_startable() {
+        use crate::{advisor, models::*};
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"weekly-only", "provider":"claude", "source":"manual", "enabled":true,
+            "label":"Fixture", "plan":"Ultra",
+            "windows":[{"id":"manual-session","label":"Session (5h)","window_seconds":18000,"remaining_percent":100.0}]
+        })).unwrap();
+        let snapshot = PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        let dash = advisor::build_dashboard(&snapshot, NewsSnapshot::default(), "en");
+        let quotas = quota_projection::project(&snapshot, dash, Default::default(), None);
+        assert!(quotas.accounts[0].startable_window_ids.is_empty());
+    }
+
+    #[test]
+    fn remote_quotas_alerts_private_fields_and_monthly_baseline() {
+        use crate::{advisor, analytics, models::*};
+        use serde_json::json;
+        let expires = chrono::Utc::now() + chrono::Duration::days(2);
+        let account: AccountRecord = serde_json::from_value(json!({
+            "id":"work-id", "provider":"claude", "source":"o_auth", "enabled":true,
+            "label":"Work Team fixture@example.invalid", "email":"fixture@example.invalid",
+            "preferred_browser":"private-browser", "last_error":"private-http-error",
+            "credentials":{"access_token":"private-access","refresh_token":"private-refresh"},
+            "windows":[{"id":"session","label":"Session (5h)","window_seconds":18000,
+                "remaining_percent":100.0,"extra_note":"private-window-note"}],
+            "api_banked_resets":[{"id":"claude-ce-private-grant-0","grant_id":"private-grant",
+                "label":"Banked Reset","expires_at":expires,"source":"claude_api"}]
+        }))
+        .unwrap();
+        let snapshot = PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        let news: NewsSnapshot = serde_json::from_value(json!({
+            "feed_items":[{"id":"news-id","source":"private-feed","author":"private-author",
+                "title":"private-feed","text":"private-feed","kind":"official","is_reset_signal":true}],
+            "upcoming_resets":[{"id":"scheduled","provider":"claude","author":"private-author",
+                "summary":"private-scheduled-copy","target_at":expires,"confidence":90,"signal_type":"official"}]
+        })).unwrap();
+        let mut dash = advisor::build_dashboard(
+            &snapshot,
+            quota_projection::dashboard_news(news, "en"),
+            "en",
+        );
+        let mut noise = dash.timeline[0].clone();
+        noise.kind = "news".into();
+        noise.title = "private-feed".into();
+        dash.timeline.push(noise);
+        let usage = analytics::UsageAnalytics {
+            range: "90d".into(),
+            overall_utilization_pct: Some(42.0),
+            total_utilized_usd: 90.0,
+            daily_14d: vec![analytics::DailySpendBucket {
+                date: "2026-10-19".into(),
+                tokens: 123,
+                api_usd: 2.0,
+            }],
+            ..Default::default()
+        };
+        let baseline = analytics::UsageAnalytics {
+            overall_utilization_pct: Some(75.0),
+            total_utilized_usd: 30.0,
+            ..Default::default()
+        };
+        let quotas = quota_projection::project(&snapshot, dash, usage, Some(&baseline));
+        let json = serde_json::to_string(&quotas).unwrap();
+        for forbidden in [
+            "private-",
+            "fixture@example.invalid",
+            "grant_id",
+            "preferred_browser",
+            "last_error",
+            "access_token",
+            "refresh_token",
+            "feed_items",
+            "\"email\"",
+            "\"credentials\"",
+        ] {
+            assert!(!json.contains(forbidden), "leaked {forbidden}");
+        }
+        assert_eq!(quotas.accounts[0].label, "Work Team fi•••");
+        assert!(quotas.accounts[0].sync_failed && quotas.accounts[0].has_credentials);
+        assert_eq!(quotas.accounts[0].banked_resets.len(), 1);
+        assert_eq!(quotas.accounts[0].startable_window_ids, ["session"]);
+        assert!(
+            quotas
+                .timeline
+                .iter()
+                .any(|event| event.kind == "banked_expiry")
+        );
+        assert!(
+            quotas
+                .timeline
+                .iter()
+                .any(|event| event.kind == "global_reset")
+        );
+        assert_eq!(quotas.monthly_utilized_usd, Some(30.0));
+        assert_eq!(quotas.monthly_utilization_pct, Some(75.0));
+        let analytics = quotas.analytics.unwrap();
+        assert_eq!(analytics.total_utilized_usd, Some(90.0));
+        assert_eq!(analytics.chart_buckets[0].label, "10-19");
+        assert_eq!(analytics.chart_buckets[0].granularity, "day");
     }
 
     #[test]
@@ -1570,6 +2210,8 @@ mod tests {
                 cli_resumable: true,
                 message_count: 3,
                 preview: Some("private assistant text".into()),
+                status: "idle".into(),
+                live_activity: None,
             }
         );
         let desktop_only = &projected[1];
@@ -1726,7 +2368,7 @@ mod tests {
     }
 
     #[test]
-    fn continue_from_seeds_a_fresh_thread_within_its_budget() {
+    fn create_thread_request_deserializes_optional_continue_from() {
         let request: CreateThreadReq = serde_json::from_value(serde_json::json!({
             "provider": "antigravity",
             "continue_from": {"provider": "antigravity", "session_id": "conv_1"},
@@ -1743,34 +2385,6 @@ mod tests {
         let plain: CreateThreadReq =
             serde_json::from_value(serde_json::json!({"provider": "codex"})).unwrap();
         assert_eq!(plain.continue_from, None);
-
-        let summary = session("conv_1", Some("conv_1"), models::ProviderKind::Antigravity);
-        let mut messages = vec![message("user", "OLDEST"), message("assistant", "  ")];
-        messages.extend((0..40).map(|i| {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            message(role, &format!("turn {i} {}", "한".repeat(900)))
-        }));
-        messages.push(message("user", "what next?"));
-        messages.push(message("assistant", "NEWEST reply"));
-        let detail = detail(summary, messages);
-
-        let prompt = continuation_prompt(&detail, Some("  keep going  "));
-        assert!(prompt.len() <= CONTINUE_PREAMBLE_BYTES + 512, "{}", prompt.len());
-        assert!(prompt.starts_with("[Context: this chat continues an earlier fixture conversation"));
-        assert!(prompt.contains("\"title conv_1\""));
-        assert!(prompt.ends_with("[End of the earlier conversation.]\n\nkeep going"));
-        // The newest turns are kept, oldest first, and the oldest fall off.
-        let (question, answer) = (
-            prompt.find("User: what next?").unwrap(),
-            prompt.find("Assistant: NEWEST reply").unwrap(),
-        );
-        assert!(question < answer);
-        assert!(!prompt.contains("OLDEST"));
-        // Without a prompt of the user's own, the model is only asked to stand by.
-        for empty in [None, Some("  ")] {
-            let prompt = continuation_prompt(&detail, empty);
-            assert!(prompt.ends_with("then wait for my next message."));
-        }
     }
 
     #[tokio::test]
@@ -1828,6 +2442,8 @@ mod tests {
             assert_eq!(git_error(code.into()).status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(git_error("worktree_create_failed".into()).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(stored_create_error("worktree_create_failed".into()).status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored_create_error("worktree_not_found".into()).status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

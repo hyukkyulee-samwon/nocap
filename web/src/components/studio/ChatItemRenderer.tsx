@@ -1,12 +1,14 @@
-import { Children, memo, useId, useMemo, useState, type ReactNode } from 'react';
+import { Children, createContext, memo, useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import {
   Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal,
-  TriangleAlert, Wrench, type LucideIcon,
+  Square, TriangleAlert, Volume2, Wrench, type LucideIcon,
 } from 'lucide-react';
 import type { ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
+import type { useVoice } from './useVoice';
+import { replySpeechId } from './voiceText';
 
 // Every provider shares one layout. Colours come from the `data-provider-skin`
 // scope the pane sets, so a provider shows only as its micro-accent; the
@@ -74,18 +76,52 @@ export function PlanCard({ steps, text, ko }: { steps: PlanStep[]; text?: string
 
 const userBubble = 'max-w-[80%] rounded-2xl border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 text-[var(--chat-user-ink)]';
 const prose = 'chat-prose text-[15px] leading-[1.72]';
+const messageAction = 'inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 enabled:cursor-pointer enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--ink)] focus-visible:outline focus-visible:outline-1 disabled:opacity-50';
+
+type ReplyAudio = Pick<ReturnType<typeof useVoice>, 'speakingId' | 'ttsSupported' | 'speak' | 'stopSpeaking'>;
+const ReplyAudioContext = createContext<(ReplyAudio & { scope: string }) | null>(null);
+
+export function ReplyAudioProvider({ scope, voice, children }: { scope: string; voice: ReplyAudio; children: ReactNode }) {
+  const { speakingId, ttsSupported, speak, stopSpeaking } = voice;
+  const audio = useMemo(() => ({ scope, speakingId, ttsSupported, speak, stopSpeaking }), [scope, speakingId, ttsSupported, speak, stopSpeaking]);
+  return <ReplyAudioContext.Provider value={audio}>{children}</ReplyAudioContext.Provider>;
+}
 
 function CopyButton({ text, ko }: { text: string; ko: boolean }) {
-  const [copied, setCopied] = useState(false);
-  const Icon = copied ? Check : Copy;
-  return <button type="button" className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-    onClick={() => {
-      navigator.clipboard.writeText(text).then(() => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
-      }).catch(() => {});
+  const [feedback, setFeedback] = useState<{ copied: boolean }>();
+  useEffect(() => {
+    if (!feedback) return;
+    const timeout = window.setTimeout(() => setFeedback(undefined), 1500);
+    return () => window.clearTimeout(timeout);
+  }, [feedback]);
+  const Icon = feedback?.copied ? Check : feedback ? TriangleAlert : Copy;
+  return <button type="button" className={messageAction}
+    onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        setFeedback({ copied: true });
+      } catch {
+        setFeedback({ copied: false });
+      }
     }}>
-    <Icon size={12} aria-hidden="true"/>{copied ? (ko ? '복사됨' : 'Copied') : (ko ? '복사' : 'Copy')}
+    <Icon size={12} aria-hidden="true"/>
+    <span aria-live="polite">{feedback?.copied ? (ko ? '복사됨' : 'Copied')
+      : feedback ? (ko ? '복사 실패' : 'Copy failed') : (ko ? '복사' : 'Copy')}</span>
+  </button>;
+}
+
+function SpeakButton({ messageId, archived, text, ko }: { messageId: string; archived?: boolean; text: string; ko: boolean }) {
+  const audio = useContext(ReplyAudioContext);
+  if (!audio) return null;
+  const id = replySpeechId(audio.scope, archived ? 'archive' : 'item', messageId);
+  const speaking = audio.speakingId === id;
+  const label = speaking ? (ko ? '중지' : 'Stop') : (ko ? '답변 듣기' : 'Speak');
+  const Icon = speaking ? Square : Volume2;
+  return <button type="button" className={messageAction + (speaking ? ' text-[var(--chat-accent-ink)]' : '')}
+    disabled={!audio.ttsSupported}
+    title={!audio.ttsSupported ? (ko ? '이 브라우저에서 음성 재생을 지원하지 않습니다.' : 'Speech playback is unavailable in this browser.') : label}
+    onClick={() => { if (speaking) audio.stopSpeaking(); else audio.speak(id, text); }}>
+    <Icon size={12} aria-hidden="true"/>{label}
   </button>;
 }
 
@@ -106,8 +142,9 @@ function AssistantRow({ provider, lead, streaming, className = '', children }: {
 
 // One message, identical whether it comes from the archive or a live thread:
 // user prompts are plain text, assistant replies are Markdown, and both carry
-// a timestamp and a copy action.
-export const ChatMessage = memo(function ChatMessage({ role, text, provider, timestamp, ko, redacted, lead = true, streaming, bare }: {
+// a timestamp and actions under the text.
+export const ChatMessage = memo(function ChatMessage({ messageId, archived, role, text, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, completed = !incomplete, bare }: {
+  messageId: string; archived?: boolean; incomplete?: boolean; completed?: boolean;
   role: ChatItem['role']; text: string; provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean;
   /** Whether this opens the assistant's reply, and so carries the mark. */
   lead?: boolean; streaming?: boolean;
@@ -120,15 +157,18 @@ export const ChatMessage = memo(function ChatMessage({ role, text, provider, tim
   const clipped = !full && text.length > limit;
   const shown = clipped ? text.slice(0, limit) + (user ? '\n…' : '\n\n…') : text;
   const time = timestamp ? formatShortDate(timestamp, ko ? 'ko' : 'en') : '';
-  const quiet = 'opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100';
+  const quiet = 'opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none';
   const expand = clipped && !redacted && <button type="button" onClick={() => setFull(true)}
     className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:underline">
     {ko ? `전체 보기 (${text.length.toLocaleString()}자)` : `Show all (${text.length.toLocaleString()} chars)`}
   </button>;
-  const footer = <footer className="flex min-h-4 items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+  const footer = <footer className="flex min-h-4 flex-wrap items-center gap-1 text-[11px] text-[var(--ink-muted)]">
     {expand}
     {time && <span className={'font-mono-num px-1 ' + quiet}>{time}</span>}
-    {!redacted && <span className={quiet}><CopyButton text={text} ko={ko}/></span>}
+    {!redacted && !incomplete && !!text.trim() && <div className={'inline-flex items-center gap-0.5 ' + quiet}>
+      {role === 'assistant' && completed && <SpeakButton messageId={messageId} archived={archived} text={text} ko={ko}/>}
+      <CopyButton text={text} ko={ko}/>
+    </div>}
   </footer>;
   if (user) {
     return <article className="group flex flex-col items-end gap-1">
@@ -155,9 +195,11 @@ export const ChatMessage = memo(function ChatMessage({ role, text, provider, tim
 export const Transcript = memo(function Transcript({ messages, provider, ko, redacted, streaming }: {
   messages: SessionMessage[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean;
 }) {
-  return <>{messages.map((m, i) => <ChatMessage key={i} role={m.role} text={m.text} timestamp={m.timestamp} provider={provider} ko={ko}
-    redacted={redacted} lead={i === 0 || messages[i - 1].role === 'user'}
-    streaming={streaming && i === messages.length - 1 && m.role === 'assistant'}/>)}</>;
+  return <>{messages.map((m, i) => {
+    const live = streaming && i === messages.length - 1 && m.role === 'assistant';
+    return <ChatMessage key={i} messageId={String(i)} archived role={m.role} text={m.text} timestamp={m.timestamp} provider={provider} ko={ko}
+      redacted={redacted} lead={i === 0 || messages[i - 1].role === 'user'} streaming={live} incomplete={live}/>;
+  })}</>;
 });
 
 export interface HistoryBoundary {
@@ -427,6 +469,18 @@ function phaseOf(status?: string): Phase | undefined {
   if (['declined', 'denied', 'cancelled', 'canceled', 'interrupted'].includes(state)) return 'stopped';
   return 'other';
 }
+
+function isWritingReply(item: ChatItem, activeTurnId?: string) {
+  if (item.role !== 'assistant' || item.kind !== 'message') return false;
+  const phase = phaseOf(item.status);
+  return phase === 'active' || (!!activeTurnId && item.turn_id === activeTurnId && (!phase || phase === 'other'));
+}
+
+export function isCompletedReply(item: ChatItem, activeTurnId?: string) {
+  const phase = phaseOf(item.status);
+  return item.kind === 'message' && item.role === 'assistant' && !!item.text.trim()
+    && phase !== 'failed' && phase !== 'stopped' && !isWritingReply(item, activeTurnId);
+}
 const phaseLabels: Record<Phase, [string, string]> = {
   active: ['In progress', '진행 중'], done: ['Done', '완료'], failed: ['Failed', '실패'], stopped: ['Stopped', '중단됨'], other: ['', ''],
 };
@@ -538,14 +592,14 @@ function WorkStep({ item, provider, ko, children }: {
   </Step>;
 }
 
-const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, children }: {
-  item: ChatItem; provider: ProviderKind; ko: boolean; bare?: boolean; lead?: boolean; streaming?: boolean; children?: ReactNode;
+const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, activeTurnId, children }: {
+  item: ChatItem; provider: ProviderKind; ko: boolean; bare?: boolean; lead?: boolean; streaming?: boolean; activeTurnId?: string; children?: ReactNode;
 }) {
   const { kind, text, title } = item;
   switch (kind) {
     case 'message':
-      return <ChatMessage role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko}
-        bare={bare} lead={lead} streaming={streaming}/>;
+      return <ChatMessage messageId={item.id} role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko}
+        bare={bare} lead={lead} streaming={streaming} incomplete={isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
     case 'reasoning':
     case 'command':
     case 'file_change':
@@ -705,10 +759,10 @@ function SubagentFold({ items, ko, children }: { items: ChatItem[]; ko: boolean;
   </Step>;
 }
 
-export default function ChatItemRenderer({ items, provider, ko, streaming }: {
+export default function ChatItemRenderer({ items, provider, ko, streaming, activeTurnId }: {
   items: ChatItem[]; provider: ProviderKind; ko: boolean;
   /** A turn is in flight, so the mark on the latest reply breathes. */
-  streaming?: boolean;
+  streaming?: boolean; activeTurnId?: string;
 }) {
   // Native tool ids can differ from timeline item ids. Group by explicit
   // correlation, including children delivered before their parent.
@@ -744,7 +798,8 @@ export default function ChatItemRenderer({ items, provider, ko, streaming }: {
   }, [items]);
   function renderItem(item: ChatItem, bare: boolean, lead?: boolean, live?: boolean): ReactNode {
     const nested = children.get(item.id);
-    return <Block key={item.id} item={item} provider={provider} ko={ko} bare={bare} lead={lead} streaming={live}>
+    return <Block key={item.id} item={item} provider={provider} ko={ko} bare={bare} lead={lead} streaming={live}
+      activeTurnId={item.turn_id === activeTurnId ? activeTurnId : undefined}>
       {nested && activityRuns(nested).map(run => renderRun(run, true))}
     </Block>;
   }

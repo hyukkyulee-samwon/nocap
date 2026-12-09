@@ -14,7 +14,10 @@ import {
   FolderOpen,
   GitBranch,
   GitFork,
+  KeyRound,
   MessageSquareDashed,
+  Mic,
+  MicOff,
   Maximize2,
   Minimize2,
   PanelLeftClose,
@@ -23,15 +26,19 @@ import {
   Search,
   Smartphone,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { api, HttpError } from '../api';
 import type { Lang } from '../i18n';
-import type { BurnRecommendation, CreateHarnessThreadRequest, GitStatusInfo, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage } from '../types';
-import { maskIdentity } from '../utils';
+import type { ApiCreditAccountSummary, BurnRecommendation, ChatItem, CreateHarnessThreadRequest, GitStatusInfo, HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage } from '../types';
+import { is5hSessionWindow, isAggregateWeeklyWindow, maskIdentity, resolveSession5hMode } from '../utils';
 import { useCommandId, useHarnessStream, type StudioSnapshot } from './studio/useHarnessStream';
-import ProviderControlsBar, { accentStyle, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle, withoutDangerousModes } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { itemDiff, reconcileHistory, PlanCard, PriorConversation, Transcript, type HistoryBoundary } from './studio/ChatItemRenderer';
+import { useVoice } from './studio/useVoice';
+import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { isCompletedReply, itemDiff, reconcileHistory, PlanCard, PriorConversation, ReplyAudioProvider, Transcript, type HistoryBoundary } from './studio/ChatItemRenderer';
+import { replySpeechId } from './studio/voiceText';
 import { ComposerToolbar, composeTurn, flattenTurn, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
 import SideChatPanel, { emptySideChat, sideChatTitle, type SideChatSession } from './studio/SideChatPanel';
 import ApprovalCard from './studio/ApprovalCard';
@@ -58,7 +65,13 @@ const metaChip = 'min-w-0 shrink items-center gap-1 rounded-[5px] border border-
 
 export type SessionsNavigation = { kind: 'new' | 'pairing' } | { kind: 'thread'; threadId: string };
 
-interface Props {
+type ApiSessionLaunch = { provider: ProviderKind; accountId: string; seq: number; commandId: string };
+
+interface SessionsViewProps {
+  apiCreditSummaries?: ApiCreditAccountSummary[];
+  apiCreditPins?: Partial<Record<ProviderKind, string>>;
+  pendingApiSessionLaunch?: ApiSessionLaunch | null;
+  onApiSessionLaunchConsumed?: (seq: number) => void;
   navigation: SessionsNavigation | null;
   onNavigated: (request: SessionsNavigation) => void;
   privacyRef: React.RefObject<boolean>;
@@ -144,16 +157,33 @@ function rememberThreadArchive(threadId: string, archiveKey: string) {
 // The daemon answers with stable codes; each gets a sentence a person can act on.
 const harnessErrors: Record<string, [string, string]> = {
   antigravity_desktop_only: ['This chat lives in the Antigravity app. Continue it in a CLI chat, or open the app.', 'Antigravity 앱 전용 대화입니다. CLI에서 이어가거나 앱에서 열어 주세요.'],
+  workspace_required: ['Select a project folder to start an API credit coding session', 'API 크레딧 코딩 세션을 시작하려면 작업 폴더를 선택해 주세요'],
   cwd_not_found: ['That workspace folder does not exist. Check the path.', '프로젝트 폴더를 찾을 수 없습니다. 경로를 확인해 주세요.'],
   not_a_git_repo: ['Choose a Git repository to run in a worktree.', 'Worktree에서 실행하려면 Git 저장소를 선택해 주세요.'],
   git_repo_has_no_commits: ['Create the first commit before starting a worktree.', 'Worktree를 만들려면 먼저 첫 커밋을 만들어 주세요.'],
   worktree_create_failed: ['Could not create the worktree. Check the repository and folder permissions.', 'Worktree를 만들 수 없습니다. 저장소와 폴더 권한을 확인해 주세요.'],
+  worktree_not_found: ['The worktree could not be found. Refresh the list.', 'Worktree를 찾을 수 없습니다. 목록을 새로고침해 주세요.'],
+  not_a_nocap_worktree: ['Choose a worktree created by nocap to remove it.', '삭제하려면 nocap에서 만든 Worktree를 선택해 주세요.'],
+  worktree_remove_failed: ['Could not remove the worktree. Check the repository and folder permissions.', 'Worktree를 삭제할 수 없습니다. 저장소와 폴더 권한을 확인해 주세요.'],
+  git_unavailable: ['Git is unavailable. Check that nocap can run Git.', 'Git을 사용할 수 없습니다. nocap에서 Git을 실행할 수 있는지 확인해 주세요.'],
   remote_cwd_not_allowed: ['That folder is not an allowed workspace.', '허용되지 않은 작업 폴더입니다.'],
   session_unavailable: ['This conversation can no longer be loaded. Refresh and try again.', '이 대화를 불러올 수 없습니다. 새로고침 후 다시 시도해 주세요.'],
   approval_scope_required: ['This device is not allowed to answer approvals.', '이 기기에는 승인 권한이 없습니다.'],
+  approval_expired: ['This approval request has expired.', '승인 요청이 만료되었습니다.'],
+  approval_not_pending: ['This request is no longer awaiting approval.', '이미 처리되었거나 종료된 승인 요청입니다.'],
   agy_login_required: ['Sign in to Antigravity first (run `agy` once, or open the app).', 'Antigravity 로그인이 필요합니다. 터미널에서 agy를 한 번 실행하거나 앱에서 로그인해 주세요.'],
   thread_already_open: ['This conversation is already open as a live chat.', '이미 라이브로 열려 있는 대화입니다.'],
   thread_not_found: ['This live chat has ended. Start it again from the conversation.', '라이브 대화가 종료되었습니다. 대화에서 다시 시작해 주세요.'],
+  thread_initializing: ['This chat is starting. Try again in a moment.', '대화를 준비하고 있습니다. 잠시 후 다시 시도해 주세요.'],
+  turn_active: ['Wait for the current reply to finish before starting another.', '현재 답변이 끝난 뒤 다음 메시지를 보내 주세요.'],
+  turn_in_progress: ['Wait for the current reply to finish, then try again.', '현재 답변이 끝난 뒤 다시 시도해 주세요.'],
+  turn_mismatch: ['The active turn has changed. Check the latest reply and try again.', '진행 중인 턴이 바뀌었습니다. 최신 답변을 확인한 뒤 다시 시도해 주세요.'],
+  native_api_runner_unavailable: ['The API runner is unavailable. Check your nocap desktop setup.', 'API 실행기를 사용할 수 없습니다. nocap 데스크톱 설정을 확인해 주세요.'],
+  missing_selector: ['Choose an API credit account and try again.', 'API 크레딧 계정을 선택한 뒤 다시 시도해 주세요.'],
+  native_resume_unsupported_in_api_mode: ['API credit mode cannot resume this CLI session. Start a new API chat or resume with subscription billing.', 'API 크레딧 모드에서는 이 CLI 세션을 재개할 수 없습니다. 새 API 대화를 시작하거나 구독 모드로 이어가 주세요.'],
+  api_credit_mode_desktop_only: ['Open nocap on the desktop to use API credits.', 'API 크레딧을 사용하려면 데스크톱에서 nocap을 열어 주세요.'],
+  claude_api_key_resolver_unconfigured: ['nocap is not configured to load a Claude API key. Check the desktop API credit setup.', 'Claude API 키를 불러올 수 있도록 데스크톱의 API 크레딧 설정을 확인해 주세요.'],
+  gif_unsupported_for_gemini: ['Gemini cannot use GIF attachments. Attach a PNG or JPEG instead.', 'Gemini는 GIF 첨부 파일을 지원하지 않습니다. PNG 또는 JPEG 파일을 첨부해 주세요.'],
   cli_missing: ['The CLI is not installed.', 'CLI가 설치되어 있지 않습니다.'],
   permission_denied: ['Permission denied.', '권한이 없습니다.'],
   local_only: ['This is only available on the Mac itself.', 'Mac 본체에서만 사용할 수 있습니다.'],
@@ -190,7 +220,7 @@ function failureText(e: unknown, ko: boolean, hidden: boolean) {
 
 /** The daemon has no such route: it predates the command. A missing thread answers 404 too, but names its code. */
 const unsupported = (e: unknown) => e instanceof HttpError &&
-  (e.status === 405 || e.status === 501 || (e.status === 404 && e.message === 'HTTP 404'));
+  (e.status === 405 || e.status === 501 || (e.status === 404 && (e.message === 'HTTP 404' || e.message === 'endpoint not found')));
 
 /** A command's reply as one toast line. */
 function toastLine(text: string) {
@@ -211,9 +241,74 @@ function downloadMarkdown(name: string, markdown: string) {
 
 const fileNameFor = (title: string) => title.replace(/[^\p{L}\p{N}\-_ ]/gu, '').trim().slice(0, 48).replace(/\s+/g, '-') || 'session';
 
+function eligibleCreditAccounts(provider: ProviderKind, accounts: PublicAccount[], summaries: ApiCreditAccountSummary[]) {
+  const byId = new Map(summaries.filter(s => s.provider === provider).map(s => [s.account_id, s]));
+  return accounts.flatMap(account => {
+    if (!account.enabled || account.provider !== provider) return [];
+    const summary = byId.get(account.id);
+    const vault = account.api_credit_vault;
+    const allowance = summary?.monthly_allowance_usd ?? account.perks?.monthly_api_credit_usd ?? 0;
+    const remaining = summary?.remaining_usd ?? Math.max(0, allowance - (vault?.spent_usd ?? 0));
+    if (!(summary?.has_key ?? vault?.has_key) || (summary?.exhausted ?? vault?.exhausted) ||
+        summary?.over_allowance || (allowance > 0 && remaining <= 0)) return [];
+    return [{ account, allowance, remaining, verified: summary?.verified_models ?? vault?.verified_models ?? [] }];
+  });
+}
+
+function buildApiCreditChoices(provider: ProviderKind, accounts: PublicAccount[], apiCreditSummaries: ApiCreditAccountSummary[],
+  apiCreditPins: Partial<Record<ProviderKind, string>>, ko: boolean, privacy: boolean) {
+  const eligible = eligibleCreditAccounts(provider, accounts, apiCreditSummaries);
+  const choices = eligible.map(({ account, remaining }) => {
+    const amount = remaining.toLocaleString(ko ? 'ko-KR' : 'en-US', { maximumFractionDigits: 2 });
+    const balance = ko ? `$${amount} 남음` : `$${amount} left`;
+    return { id: account.id, label: `API · ${maskIdentity(account.label, privacy)} · ${balance}` };
+  });
+  const free = eligible.filter(entry => entry.allowance > 0);
+  if (free.length) {
+    const pinned = free.find(({ account }) => account.id === apiCreditPins[provider]);
+    const pinnedLabel = pinned && maskIdentity(pinned.account.label, privacy);
+    choices.unshift({ id: 'auto', label: pinnedLabel
+      ? (ko ? `API 자동 · ${pinnedLabel} 우선` : `API Auto · ${pinnedLabel} first`)
+      : (ko ? 'API 자동 (만료 임박 순)' : 'API Auto (soonest expiry)') });
+  }
+  return choices;
+}
+
+function isValidProjectWorkspace(cwd?: string | null): boolean {
+  const path = cwd?.trim();
+  if (!path || !(path.startsWith('/') || path.startsWith('~/'))) return false;
+  const parts = path.split('/').filter(part => part && part !== '.');
+  if (!parts.length || parts.includes('..')) return false;
+  if (parts[0] === '~' || parts[0] === 'root') return parts.length > 1;
+  return !['users', 'home'].includes(parts[0].toLowerCase()) || parts.length > 2;
+}
+
+const usesNativeApi = (settings?: ProviderSettings) => !!settings?.api_credit_account_id && settings.provider !== 'claude';
+
+function requireApiWorkspace(settings: ProviderSettings | undefined, cwd?: string | null) {
+  if (usesNativeApi(settings) && !isValidProjectWorkspace(cwd)) throw Error('workspace_required');
+}
+
+function createSessionThread(body: CreateHarnessThreadRequest & { command_id: string }) {
+  requireApiWorkspace(body.settings, body.cwd);
+  return api.createHarnessThread(body);
+}
+
+function capForSettings(cap: ProviderCapabilities | undefined, settings?: ProviderSettings): ProviderCapabilities | undefined {
+  if (!settings || !usesNativeApi(settings)) return cap;
+  return {
+    provider: settings.provider, available: true,
+    surface: settings.provider === 'codex' ? 'openai_responses_api' : 'gemini_api',
+    supports_streaming: true, supports_interrupt: true, supports_approvals: true, supports_live_settings: true,
+    supports_steer: false, slash_commands: [], permission_modes: [], approval_policies: [], sandbox_modes: [],
+    // Retain the CLI catalog to validate the model when switching back to subscription.
+    models: cap?.models ?? [], observed_at: cap?.observed_at ?? '',
+  };
+}
+
 /** An Antigravity side question runs on its parent's model and effort. The other apps choose their own. */
 const sideSettings = (parent: ProviderSettings): ProviderSettings | undefined =>
-  parent.provider === 'antigravity' ? { provider: 'antigravity', model: parent.model, effort: parent.effort } : undefined;
+  parent.api_credit_account_id ? parent : parent.provider === 'antigravity' ? { provider: 'antigravity', model: parent.model, effort: parent.effort, mode: parent.mode ?? 'auto' } : undefined;
 
 /** Codex's `/status` as one line: model, reasoning effort, speed tier and the tokens used so far. */
 function statusLine(settings: ProviderSettings, model: string | undefined, usage: TurnTokenUsage | undefined, ko: boolean) {
@@ -233,7 +328,7 @@ function statusLine(settings: ProviderSettings, model: string | undefined, usage
 }
 
 /** One ranked account, from either the live socket or the dashboard. */
-type CookRank = Pick<BurnRecommendation, 'rank' | 'account_id' | 'provider' | 'label'> &
+type CookRank = Pick<BurnRecommendation, 'rank' | 'account_id' | 'provider' | 'label' | 'session_5h_mode'> &
   { session_remaining?: number | null; weekly_remaining?: number | null };
 
 const liveIdOf = (key: string | null | undefined) => key?.startsWith('live:') ? key.slice(5) : null;
@@ -397,11 +492,11 @@ interface PaneChrome {
  * tools (`children`), then diff, split and close. Labels and secondary chips
  * drop away as the pane narrows, so a half-width pane stays as calm as a full one.
  */
-function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey, status, diff, children, onError }: {
+function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey, status, diff, children, nativeApi, onError }: {
   chrome: PaneChrome; ko: boolean; privacy: boolean; provider?: ProviderKind; title: string;
   cwd?: string | null; project?: string | null; gitKey?: unknown; status?: React.ReactNode;
   /** The pane's turn diff. Left out, the pane has no diff toggle. */
-  diff?: string; children?: React.ReactNode; onError?: (error: unknown) => void;
+  nativeApi?: boolean; diff?: string; children?: React.ReactNode; onError?: (error: unknown) => void;
 }) {
   const folder = project?.trim() || baseName(cwd);
   const sideLabel = provider ? sideChatTitle(provider, ko) : '';
@@ -422,7 +517,7 @@ function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey
     {status}
     <div className="ml-auto flex shrink-0 items-center gap-0.5 pl-1">
       {children}
-      {provider && <>
+      {provider && !nativeApi && <>
         <button type="button" className={paneTool} onClick={chrome.toggleSide} aria-pressed={chrome.sideOpen}
           title={sideLabel + ' · ⌘⇧B'} aria-label={sideLabel}>
           <MessageSquareDashed size={14}/><span className="hidden @[680px]:inline">{sideLabel}</span>
@@ -463,8 +558,17 @@ function TranscriptTools({ chrome, ko }: { chrome: PaneChrome; ko: boolean }) {
 
 const paneSection = 'relative flex min-h-0 min-w-0 flex-col';
 
+type CreditControls = {
+  apiCreditChoices: { id: string; label: string }[];
+  apiModelChoices: string[];
+  apiModelsForAccount: (selector: string) => string[];
+};
+
 /** State the panes share, so a conversation can move between them without losing anything. */
 interface Workspace {
+  voice: ReturnType<typeof useVoice>;
+  voiceSubmit: React.RefObject<((startedTurnId: string | null) => void) | null>;
+  voiceSteerHandoff: React.RefObject<HarnessThreadSummary | null>;
   ko: boolean;
   privacy: boolean;
   onToast: (message: string) => void;
@@ -472,6 +576,7 @@ interface Workspace {
   onActivateCodex: (account: PublicAccount) => void;
   stream: ReturnType<typeof useHarnessStream>;
   observedModels: string[];
+  creditControlsFor: (settings: ProviderSettings) => CreditControls;
   archiveLinks: Record<string, HistoryBoundary & { threadId: string }>;
   setArchiveLinks: React.Dispatch<React.SetStateAction<Record<string, HistoryBoundary & { threadId: string }>>>;
   archivedSettingsByKey: Record<string, ProviderSettings>;
@@ -484,7 +589,8 @@ interface Workspace {
 }
 
 export default function SessionsView({ lang, privacy, privacyRef, accounts, recommendations, onActivateCodex,
-  onActivateClaude, onActivateAntigravity, onOpenPairing, onToast, navigation, onNavigated }: Props) {
+  onActivateClaude, onActivateAntigravity, onOpenPairing, onToast, navigation, onNavigated, apiCreditSummaries = [],
+  apiCreditPins = {}, pendingApiSessionLaunch, onApiSessionLaunchConsumed }: SessionsViewProps) {
   const ko = lang === 'ko';
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -579,9 +685,15 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   const cookRanking = useMemo<CookRank[]>(() => [...(stream.cookOrder ?? recommendations)].sort((a, b) => a.rank - b.rank),
     [stream.cookOrder, recommendations]);
   const top = cookRanking[0];
-  const remaining = top?.session_remaining ?? top?.weekly_remaining;
-  const topRemaining = remaining == null ? '—' : (top?.session_remaining != null ? '5h ' : (ko ? '주간 ' : 'Week ')) + Math.round(remaining) + '%';
   const topAccount = accounts.find(a => a.id === top?.account_id);
+  const topMode = top?.session_5h_mode ?? (topAccount && resolveSession5hMode(topAccount));
+  const showWeekly = topMode === 'weekly_only' || top?.session_remaining == null;
+  const remaining = showWeekly ? top?.weekly_remaining : top?.session_remaining;
+  const percent = remaining == null ? '—' : Math.round(remaining) + '%';
+  const topRemaining = showWeekly ? (ko ? `주간 ${percent}` : `${percent} weekly`) : `5h ${percent}`;
+  const quotaHint = showWeekly && topMode !== 'capped'
+    ? topRemaining + (ko ? ' (5h 제한 없음)' : ' (no 5h limit)')
+    : topRemaining;
   const needle = fold(query.trim());
   const searching = needle.length > 0;
 
@@ -594,6 +706,22 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     const next = typeof update === 'function' ? update(current) : update;
     return next === current ? previous : { ...previous, [key]: next };
   }), []);
+
+  const voiceSubmit = useRef<((startedTurnId: string | null) => void) | null>(null);
+  const voiceSteerHandoff = useRef<HarnessThreadSummary | null>(null);
+  const voice = useVoice({
+    ko, onError: onToast,
+    onLiveDraft: draft => { if (focusKey) setDraftFor(focusKey, draft); },
+    onFinalAutoSend: startedTurnId => voiceSubmit.current?.(startedTurnId),
+  });
+  const { commitForImmediateSend, stopSpeaking } = voice;
+  useLayoutEffect(() => () => {
+    commitForImmediateSend();
+    stopSpeaking();
+  }, [focusKey, privacy, commitForImmediateSend, stopSpeaking]);
+  useLayoutEffect(() => {
+    if (privacy || !voice.voiceMode || voiceSteerHandoff.current?.thread_id !== liveIdOf(focusKey)) voiceSteerHandoff.current = null;
+  }, [focusKey, privacy, voice.voiceMode]);
 
   useEffect(() => {
     setPrivateDrafts(prev => {
@@ -614,9 +742,23 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
 
   const newComposer = useComposerGuard();
   const [newChatOpen, setNewChatOpen] = useState(false);
-  const [newSettings, setNewSettings] = useState<ProviderSettings>({ provider: 'codex' });
+  const [newSettings, setNewSettings] = useState<ProviderSettings>(() => defaultSettingsFor('codex'));
+  const stagedFromHandoffRef = useRef(false);
   const newChatProvider = newSettings.provider;
-  const newCap = stream.capabilities.find(c => c.provider === newChatProvider);
+  const newCap = capForSettings(stream.capabilities.find(c => c.provider === newChatProvider), newSettings);
+  function apiModelChoicesFor(provider: ProviderKind, selector?: string) {
+    const eligible = eligibleCreditAccounts(provider, accounts, apiCreditSummaries);
+    const matching = eligible.filter(({ account, allowance }) => selector === 'auto' ? allowance > 0 : account.id === selector);
+    return [...new Set(matching.flatMap(entry => entry.verified))];
+  }
+  function creditControlsFor(settings: ProviderSettings) {
+    const provider = settings.provider;
+    return {
+      apiCreditChoices: buildApiCreditChoices(provider, accounts, apiCreditSummaries, apiCreditPins, ko, privacy),
+      apiModelChoices: apiModelChoicesFor(provider, settings.api_credit_account_id),
+      apiModelsForAccount: (selector: string) => apiModelChoicesFor(provider, selector),
+    };
+  }
   const [newChatCwd, setNewChatCwd] = useState('');
   const [newChatCwdError, setNewChatCwdError] = useState('');
   const [newChatPrompt, setNewChatPrompt] = useState('');
@@ -890,17 +1032,21 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     setNewChatCwdError('');
     // Isolation is chosen per chat, never carried over.
     setNewChatIsolate(false);
-    // The last chat's model and effort carry over; a mode that skips the sandbox or approvals does not.
+    // Keep settings when reopening the dialog for the same provider.
     const provider = presetProvider ?? (!providerPicked.current && cookProvider ? cookProvider : newSettings.provider);
-    setNewSettings(provider !== newSettings.provider ? { provider } : withoutDangerousModes(newSettings));
+    setNewSettings(provider !== newSettings.provider ? defaultSettingsFor(provider) : newSettings);
     setNewChatOpen(true);
   }
-  function closeNewChat() {
+  const closeNewChat = useCallback(() => {
     setNewChatOpen(false);
     setNewChatCwdError('');
+    if (stagedFromHandoffRef.current) {
+      stagedFromHandoffRef.current = false;
+      setNewSettings(current => defaultSettingsFor(current.provider));
+    }
     // A hand-picked provider holds for one dialog; the next open follows the cook order again.
     providerPicked.current = false;
-  }
+  }, []);
   useLayoutEffect(() => {
     shortcuts.current = {
       newChat: () => openNewChat(),
@@ -926,7 +1072,60 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       }
     }
     onNavigated(navigation);
-  }, [navigation, onNavigated, place, startingNewChat, stream.refresh]);
+  }, [navigation, onNavigated, closeNewChat, place, startingNewChat, stream.refresh]);
+
+  const launchCwd = newChatOpen ? typedCwd : focusKey ? sourceFor(focusKey)?.cwd?.trim() : undefined;
+  const waitingForLaunchCwd = !newChatOpen && !!focusKey && !launchCwd &&
+    (liveIdOf(focusKey) ? !stream.indexLoaded && !stream.connectionError : loading);
+  const handledApiLaunchSeqRef = useRef<number | null>(null);
+  const inFlightApiLaunch = useRef(false);
+  const [apiLaunchBusy, setApiLaunchBusy] = useState(false);
+  const [apiLaunchError, setApiLaunchError] = useState<{ request: ApiSessionLaunch; cwd?: string } | null>(null);
+  const launchApiSession = useCallback(async (request: ApiSessionLaunch, cwd?: string) => {
+    if (inFlightApiLaunch.current) return;
+    inFlightApiLaunch.current = true;
+    handledApiLaunchSeqRef.current = request.seq;
+    setApiLaunchBusy(true);
+    setApiLaunchError(null);
+    const submitPane = panes.current.focus;
+    const settings = apiCreditSettings({ provider: request.provider }, request.accountId);
+    function selectWorkspace(code: string) {
+      providerPicked.current = true;
+      stagedFromHandoffRef.current = true;
+      setNewSettings(settings);
+      setNewChatCwd('');
+      setNewChatCwdError(harnessErrorText(code, ko));
+      setNewChatIsolate(false);
+      setNewChatOpen(true);
+    }
+    try {
+      if (usesNativeApi(settings) && !isValidProjectWorkspace(cwd)) {
+        selectWorkspace('workspace_required');
+        return;
+      }
+      const thread = await createSessionThread({
+        provider: request.provider, cwd: cwd || undefined, settings,
+        command_id: request.commandId,
+      });
+      stream.remember(thread);
+      closeNewChat();
+      place(submitPane, 'live:' + thread.thread_id, undefined, false);
+    } catch (e) {
+      const message = errorMessage(e);
+      const workspaceCode = ['workspace_required', 'cwd_not_found', 'remote_cwd_not_allowed'].find(code => message.includes(code));
+      if (workspaceCode) selectWorkspace(workspaceCode);
+      else setApiLaunchError({ request, cwd });
+    } finally {
+      inFlightApiLaunch.current = false;
+      setApiLaunchBusy(false);
+      onApiSessionLaunchConsumed?.(request.seq);
+    }
+  }, [ko, closeNewChat, place, stream.remember, onApiSessionLaunchConsumed]);
+  useEffect(() => {
+    if (pendingApiSessionLaunch && !waitingForLaunchCwd && !apiLaunchBusy && handledApiLaunchSeqRef.current !== pendingApiSessionLaunch.seq) {
+      void launchApiSession(pendingApiSessionLaunch, launchCwd);
+    }
+  }, [pendingApiSessionLaunch, launchCwd, waitingForLaunchCwd, apiLaunchBusy, launchApiSession]);
 
   const handleStartNewChat = async () => {
     const prompt = newChatPrompt.trim();
@@ -941,7 +1140,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
         create_worktree: newChatIsolate || undefined,
         initial_prompt: prompt || undefined, settings: newSettings,
       };
-      const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+      const thread = await command(body, command_id => createSessionThread({ ...body, command_id }));
       stream.remember(thread);
       // A native notification may have moved focus while the launch was pending.
       place(submitPane, 'live:' + thread.thread_id, undefined, false);
@@ -950,7 +1149,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     } catch (e) {
       const raw = errorMessage(e);
       // A bad folder is fixed in the field beside it, so the message goes there.
-      if (['cwd_not_found', 'remote_cwd_not_allowed', 'not_a_git_repo', 'git_repo_has_no_commits'].some(code => raw.includes(code))) setNewChatCwdError(harnessErrorText(raw, ko));
+      if (['workspace_required', 'cwd_not_found', 'remote_cwd_not_allowed', 'not_a_git_repo', 'git_repo_has_no_commits'].some(code => raw.includes(code))) setNewChatCwdError(harnessErrorText(raw, ko));
       else onToast(failureText(e, ko, privacyRef.current));
     } finally {
       setStartingNewChat(false);
@@ -958,7 +1157,8 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   };
 
   const workspace: Workspace = {
-    ko, privacy, onToast, accounts, onActivateCodex, stream, observedModels,
+    voice, voiceSubmit, voiceSteerHandoff,
+    ko, privacy, onToast, accounts, onActivateCodex, stream, observedModels, creditControlsFor,
     archiveLinks, setArchiveLinks, archivedSettingsByKey, setArchivedSettingsByKey,
     setDraftsByKey, rememberPrior, command, privacyRef, reloadSessions: () => void loadSessions(false),
   };
@@ -984,8 +1184,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     }
     const archive = sessionByKey.get(key);
     if (archive) {
-      const settings = archivedSettingsByKey[key] ??
-        defaultSettingsFor(archive.provider, archive.model, stream.capabilities.find(c => c.provider === archive.provider));
+      const settings = archivedSettingsByKey[key] ?? defaultSettingsFor(archive.provider);
       return { provider: archive.provider, id: archive.id, liveId: undefined, cwd: archive.cwd ?? undefined,
         title: archive.title, settings, model: settings.model ?? archive.model ?? undefined };
     }
@@ -1004,6 +1203,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   const sideNotStarted = () => new Notice(ko ? '먼저 메시지를 보낸 뒤 /side를 사용해 주세요'
     : "'/side' is unavailable until the current conversation has started.");
   function toggleSide(key: string) {
+    if (usesNativeApi(sourceFor(key)?.settings)) return;
     setSideKey(current => current === key ? null : key);
     setDiffOpen(false);
   }
@@ -1021,7 +1221,9 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
     if (sideUnavailable(key, source)) throw sideNotStarted();
     const session = sideSessions[key] ?? emptySideChat;
     const { provider, liveId } = source;
-    const sendInto = async (id: string) => {
+    const sendInto = async (thread: HarnessThreadSummary) => {
+      requireApiWorkspace(thread.settings, thread.cwd);
+      const id = thread.thread_id;
       const result = await command(['side', id, prompt], command_id => api.sendHarnessTurn(id, { prompt, command_id }));
       if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
     };
@@ -1032,12 +1234,23 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       if (id) {
         const snapshot = stream.snapshotsById[id];
         // A hidden drawer has no subscription. Recheck its thread before a follow-up.
-        const thread = snapshot && stream.synchronizedById[id] ? snapshot.thread : (await api.getHarnessThread(id)).thread;
-        if (isActiveThread(thread)) throw new Notice(ko ? '사이드 답변을 기다려 주세요.' : 'Wait for the side reply.');
-        await sendInto(id);
-        return;
+        let thread = snapshot && stream.synchronizedById[id] ? snapshot.thread : undefined;
+        if (!thread) {
+          try {
+            thread = (await api.getHarnessThread(id)).thread;
+          } catch (e) {
+            if (!(e instanceof HttpError && e.status === 404) && errorMessage(e) !== 'thread_not_found') throw e;
+            patchSide(key, () => ({ threadId: undefined }));
+          }
+        }
+        if (thread) {
+          if (isActiveThread(thread)) throw new Notice(ko ? '사이드 답변을 기다려 주세요.' : 'Wait for the side reply.');
+          await sendInto(thread);
+          return;
+        }
       }
-      if (provider === 'claude' && liveId) {
+      // A missing side thread needs a replacement even when Claude also supports /btw.
+      if (!id && provider === 'claude' && liveId) {
         patchSide(key, () => ({ asking: prompt }));
         try {
           const reply = await api.askSideQuestion(liveId, prompt, session.exchanges);
@@ -1057,13 +1270,13 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
           // Kept before the question goes out, so a failed send retries in this fork.
           stream.remember(thread);
           patchSide(key, () => ({ threadId: thread.thread_id }));
-          await sendInto(thread.thread_id);
+          await sendInto(thread);
           return;
         }
       }
       const body: CreateHarnessThreadRequest = { provider, cwd: source.cwd, initial_prompt: prompt,
         continue_from: { provider, session_id: source.id }, settings: sideSettings(source.settings) };
-      const thread = await command(['side', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+      const thread = await command(['side', key, body], command_id => createSessionThread({ ...body, command_id }));
       stream.remember(thread);
       patchSide(key, () => ({ threadId: thread.thread_id }));
     } finally {
@@ -1084,8 +1297,9 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       setSideBusy(new Set(pendingSide.current));
       try {
         const body: CreateHarnessThreadRequest = { provider: source.provider, cwd: source.cwd, initial_prompt: last.question,
-          continue_from: { provider: source.provider, session_id: source.id } };
-        const thread = await command(['side-fork', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+          continue_from: { provider: source.provider, session_id: source.id },
+          settings: source.settings.api_credit_account_id ? source.settings : undefined };
+        const thread = await command(['side-fork', key, body], command_id => createSessionThread({ ...body, command_id }));
         stream.remember(thread);
         threadId = thread.thread_id;
       } finally {
@@ -1182,9 +1396,10 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       }
       if (!thread) {
         const body: CreateHarnessThreadRequest = { provider: source.provider, cwd: source.cwd,
+          settings: source.settings.api_credit_account_id ? source.settings : undefined,
           create_worktree: name === 'worktree' || undefined,
           continue_from: name === 'fork' ? { provider: source.provider, session_id: source.id } : undefined };
-        thread = await command(['branch', key, body], command_id => api.createHarnessThread({ ...body, command_id }));
+        thread = await command(['branch', key, body], command_id => createSessionThread({ ...body, command_id }));
       }
       stream.remember(thread);
       const now = panes.current;
@@ -1235,23 +1450,29 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       find: find.pane === pane ? find : { ...find, open: false },
       openFind: () => openFind(pane), closeFind,
     };
-    const navigate = (liveKey: string) => {
+    const navigate = (liveKey: string, steeredThread?: HarnessThreadSummary) => {
       if (!key) return;
       const now = panes.current;
-      if (now.primaryKey === key) place('a', liveKey, key);
-      else if (now.splitOpen && now.secondaryKey === key) place('b', liveKey, key);
+      const destination = now.primaryKey === key ? 'a' : now.splitOpen && now.secondaryKey === key ? 'b' : null;
+      if (!destination) return;
+      voiceSteerHandoff.current = steeredThread ?? null;
+      place(destination, liveKey, key);
     };
     const liveId = liveIdOf(key);
     if (key && liveId) {
-      return <LivePane key={pane + key} threadId={liveId} workspace={workspace} chrome={chrome}
-        draft={draftsByKey[key] ?? ''} setDraft={update => setDraftFor(key, update)}
-        priorMessages={priorMessagesByThreadId[liveId]}
-        boundary={Object.values(archiveLinks).find(link => link.threadId === liveId)}/>;
+      return <ReplyAudioProvider key={pane + key} scope={key} voice={voice}>
+        <LivePane threadId={liveId} workspace={workspace} chrome={chrome}
+          draft={draftsByKey[key] ?? ''} setDraft={update => setDraftFor(key, update)}
+          priorMessages={priorMessagesByThreadId[liveId]}
+          boundary={Object.values(archiveLinks).find(link => link.threadId === liveId)}/>
+      </ReplyAudioProvider>;
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
-      return <ArchivePane key={pane + key} paneKey={key} summary={summary} workspace={workspace} chrome={chrome}
-        draft={draftsByKey[key] ?? ''} setDraft={update => setDraftFor(key, update)} navigate={navigate}/>;
+      return <ReplyAudioProvider key={pane + key} scope={key} voice={voice}>
+        <ArchivePane paneKey={key} summary={summary} workspace={workspace} chrome={chrome}
+          draft={draftsByKey[key] ?? ''} setDraft={update => setDraftFor(key, update)} navigate={navigate}/>
+      </ReplyAudioProvider>;
     }
     // The saved selection resolves once the first list arrives; until then, no landing flash.
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts}
@@ -1263,12 +1484,12 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
   const barTool = 'cursor-pointer rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
   const canSwitchTop = topAccount?.has_credentials && !topAccount.is_active_local;
   const activate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity };
-  const cookHint = top ? `${ko ? '소진 순서' : 'Cook order'} #1 · ${maskIdentity(top.label, privacy)} · ${topRemaining}` : '';
+  const cookHint = top ? `${ko ? '소진 순서' : 'Cook order'} #1 · ${maskIdentity(top.label, privacy)} · ${quotaHint}` : '';
   const cookBody = top && <>
     <span aria-hidden="true" className="text-[10px] leading-none">🔥</span>
     <strong className="font-mono-num font-semibold text-[var(--ink)]">#1</strong>
     <span className="truncate text-[var(--ink)]">{top.provider === 'antigravity' ? 'AGY' : providerStyle[top.provider].short}</span>
-    <span className="shrink-0 font-mono-num">· {remaining == null ? '—' : Math.round(remaining) + '%'}</span>
+    <span className="shrink-0 font-mono-num">· {topRemaining}</span>
   </>;
 
   return (
@@ -1277,6 +1498,21 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
       className="relative flex h-[calc(100vh-53px)] w-full overflow-hidden"
       style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}
     >
+      {(apiLaunchError || apiLaunchBusy) && <div role={apiLaunchError ? 'alert' : 'status'}
+        className="absolute inset-x-3 top-2 z-30 mx-auto flex w-fit items-center gap-3 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
+        {apiLaunchError ? <>
+          {ko ? 'API 크레딧 대화를 시작하지 못했습니다.' : 'Could not start the API credit chat.'}
+          <button type="button" className="font-semibold underline" onClick={() => {
+            const commandId = globalThis.crypto?.randomUUID?.() ?? `api-retry-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            void launchApiSession({ ...apiLaunchError.request, commandId }, apiLaunchError.cwd);
+          }}>
+            {ko ? '다시 시도' : 'Retry'}
+          </button>
+          <button type="button" aria-label={ko ? '알림 닫기' : 'Dismiss notification'} onClick={() => setApiLaunchError(null)}>
+            <X size={14}/>
+          </button>
+        </> : (ko ? 'API 크레딧 대화 여는 중…' : 'Opening API credit chat…')}
+      </div>}
       {/* Zone 1 · Sidebar: folds away to nothing and drags wider from its right edge. */}
       <aside
         aria-label={ko ? '통합 세션' : 'Sessions'}
@@ -1400,7 +1636,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
 
       {/* Zone 3 · Diff inspector: beside the chat, never over it. A line comment lands in the focused pane's composer. */}
       {/* The side chat is the focused pane's own app: `/side` in Codex, `/btw` in Claude and Antigravity. */}
-      {sideVisible && sideSource && <SideChatPanel key={sideKey}
+      {sideVisible && sideSource && !usesNativeApi(sideSource.settings) && <SideChatPanel key={sideKey}
         ko={ko} privacy={privacy} mainTitle={sideSource.title} provider={sideSource.provider} session={sideSession ?? emptySideChat}
         snapshot={sideChatThreadId ? stream.snapshotsById[sideChatThreadId] : undefined}
         error={(sideChatThreadId && stream.errorsById[sideChatThreadId]) || stream.connectionError || undefined}
@@ -1448,7 +1684,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
                   aria-pressed={newChatProvider === id}
                   style={accentStyle(id)}
                   disabled={startingNewChat}
-                  onClick={() => { providerPicked.current = true; setNewSettings({ provider: id }); }}
+                  onClick={() => { providerPicked.current = true; setNewSettings(defaultSettingsFor(id)); }}
                   className="relative flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] py-2.5 text-xs font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)] aria-pressed:font-semibold aria-pressed:text-[var(--ink)]"
                 >
                   <ProviderMark provider={id} size={15} className="text-[var(--ink)]"/>
@@ -1461,7 +1697,9 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
               ))}
             </div>
 
-            <ProviderControlsBar allowModelInput observedModels={observedModels} settings={newSettings} cap={newCap} onChange={setNewSettings} disabled={startingNewChat} ko={ko} privacy={privacy}/>
+            <ProviderControlsBar settings={newSettings} cap={newCap} onChange={setNewSettings} ko={ko} privacy={privacy}
+              allowModelInput observedModels={observedModels} disabled={startingNewChat} billingDisabled={startingNewChat}
+              {...creditControlsFor(newSettings)}/>
             <AvailabilityBanner cap={newCap} ko={ko} privacy={privacy} onError={e => onToast(failureText(e, ko, privacyRef.current))}/>
             {!newCap && <p role="status" className="text-xs">{stream.connectionError
               ? (ko ? '라이브 연결을 사용할 수 없습니다. nocap이 실행 중인지 확인하세요.' : 'Live connection unavailable. Check that nocap is running.')
@@ -1469,7 +1707,8 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
             <div className="space-y-1.5">
               <label htmlFor="new-chat-cwd" className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                 <FolderOpen className="h-3.5 w-3.5" />
-                <span>{ko ? '프로젝트 폴더 (선택)' : 'Project folder (optional)'}</span>
+                <span>{usesNativeApi(newSettings) ? (ko ? '프로젝트 폴더 (필수)' : 'Project folder (required)')
+                  : (ko ? '프로젝트 폴더 (선택)' : 'Project folder (optional)')}</span>
               </label>
               <input
                 id="new-chat-cwd"
@@ -1478,7 +1717,7 @@ export default function SessionsView({ lang, privacy, privacyRef, accounts, reco
                 value={newChatCwd}
                 onChange={(e) => { setNewChatCwd(e.target.value); setNewChatCwdError(''); }}
                 placeholder="~/Documents/my-project"
-                aria-invalid={!!newChatCwdError} aria-describedby={newChatCwdError ? 'new-chat-cwd-error' : undefined}
+                aria-required={usesNativeApi(newSettings)} aria-invalid={!!newChatCwdError} aria-describedby={newChatCwdError ? 'new-chat-cwd-error' : undefined}
                 className={fieldClass + ' font-mono-num aria-invalid:border-[var(--danger-border)]'}
               />
               {newChatCwdError && <p id="new-chat-cwd-error" role="alert" className="text-[11px] text-[var(--danger-ink)]">{newChatCwdError}</p>}
@@ -1611,7 +1850,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary;
   draft: string; setDraft: (update: React.SetStateAction<string>) => void;
   /** Moves this pane to another conversation, given the one it holds now. */
-  navigate: (liveKey: string) => void;
+  navigate: (liveKey: string, steeredThread?: HarnessThreadSummary) => void;
 }) {
   const { ko, privacy, privacyRef, onToast, stream, accounts, command } = workspace;
   const provider = summary.provider;
@@ -1631,18 +1870,21 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     return () => { mounted.current = false; };
   }, []);
 
-  const cap = stream.capabilities.find(c => c.provider === provider);
+  const cliCap = stream.capabilities.find(c => c.provider === provider);
   const linkedId = workspace.archiveLinks[paneKey]?.threadId;
   const findLinked = (threads: HarnessThreadSummary[]) => threads.find(t => isThreadOf(t, summary, linkedId));
   const linkedThread = findLinked(stream.threads);
-  const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? defaultSettingsFor(provider, summary.model, cap);
+  // The archived model is display-only: a model override can reset saved reasoning and speed on resume.
+  const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? defaultSettingsFor(provider);
+  const settings = linkedThread?.settings ?? archivedSettings;
+  const cap = capForSettings(cliCap, settings);
   const linkedActive = !!linkedThread && isActiveThread(linkedThread);
-  const archiveCanSteer = linkedThread?.status === 'running' && !!linkedThread.active_turn_id && !!cap?.supports_steer;
-  const antigravityDesktopOnly = provider === 'antigravity' && summary.cli_resumable === false;
+  const archiveCanSteer = !!steerTurnId(linkedThread, cap);
+  const antigravityDesktopOnly = !usesNativeApi(settings) && provider === 'antigravity' && summary.cli_resumable === false;
   // Without the agy CLI all that is left is copying the prompt into the app.
   // With it, a desktop-only chat continues in a fresh CLI thread instead.
   const safeCopy = provider === 'antigravity' && !cap?.available;
-  const canContinueInCli = antigravityDesktopOnly && !!cap?.available;
+  const canContinueInCli = !archiveCanSteer && antigravityDesktopOnly && !!cap?.available;
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollContainerRef.current;
@@ -1718,7 +1960,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     handleThreadScroll();
   }, [detail, scrollToBottom, handleThreadScroll]);
 
-  function enterLive(thread: HarnessThreadSummary, messages: SessionMessage[], boundary?: HistoryBoundary) {
+  function enterLive(thread: HarnessThreadSummary, messages: SessionMessage[], boundary?: HistoryBoundary, steered = false) {
     const threadId = thread.thread_id;
     workspace.rememberPrior(threadId, messages);
     workspace.setArchiveLinks(prev => {
@@ -1731,7 +1973,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     const liveKey = 'live:' + threadId;
     workspace.setDraftsByKey(prev => migrateDraft(prev, paneKey, liveKey));
     stream.remember(thread);
-    navigate(liveKey);
+    navigate(liveKey, steered ? thread : undefined);
   }
 
   // An Antigravity desktop chat cannot be resumed by the CLI, so it continues in
@@ -1745,7 +1987,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
       settings,
       initial_prompt: prompt || undefined,
     };
-    const thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
+    const thread = await command(body, command_id => createSessionThread({ ...body, command_id }));
     const liveKey = 'live:' + thread.thread_id;
     stream.remember(thread);
     rememberThreadArchive(thread.thread_id, paneKey);
@@ -1766,50 +2008,61 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     }
   };
 
-  /** Sends `prompt` into this conversation, or with no prompt just opens it in the provider's app. */
-  const handleOpenApp = async (turn?: ComposedTurn, settings = archivedSettings): Promise<boolean> => {
-    // Only a turn sent into a live thread carries images as attachments; every other route here takes them as path notes.
-    const prompt = turn && flattenTurn(turn);
-    const trimmedPrompt = prompt?.trim() || '';
-    const direct = provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
+  /** Sends a turn into this conversation, or just opens it in the provider's app. */
+  const handleOpenApp = async (turn?: ComposedTurn, settings = linkedThread?.settings ?? archivedSettings): Promise<boolean> => {
+    const trimmedPrompt = turn?.prompt.trim() ?? '';
+    const hasAttachments = !!turn?.attachments?.length;
+    const hasTurn = !!trimmedPrompt || hasAttachments;
+    const direct = usesNativeApi(settings) || provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
     if (launching) return false;
     setLaunching(true);
     try {
-      if (trimmedPrompt && provider === 'antigravity' && summary.cli_resumable === false && cap?.available) {
-        await continueInCli(prompt ?? '', settings);
+      if (turn && hasTurn && canContinueInCli) {
+        await continueInCli(flattenTurn(turn), settings);
         return true;
       }
-      if (trimmedPrompt && direct) {
+      if (turn && hasTurn && (direct || (archiveCanSteer && cap?.available))) {
         const messages = detail?.messages ?? (await api.getSessionDetail(provider, sessionId)).messages;
         let thread = linkedThread;
         if (!thread) {
-          if (!summary.resume_id) throw Error(ko ? '이 기록에 원본 대화 ID가 없습니다.' : 'This transcript has no native resume ID.');
-          const body = { provider, cwd: summary.cwd ?? undefined, resume_id: summary.resume_id, settings, initial_prompt: trimmedPrompt };
+          if (!usesNativeApi(settings) && !summary.resume_id) throw Error(ko ? '이 기록에 원본 대화 ID가 없습니다.' : 'This transcript has no native resume ID.');
+          // The create route is text-only. Resume first, then send images via the turn route.
+          const body: CreateHarnessThreadRequest = { provider, cwd: summary.cwd ?? undefined,
+            ...(usesNativeApi(settings) ? { continue_from: { provider, session_id: sessionId } } : { resume_id: summary.resume_id ?? undefined }),
+            settings, initial_prompt: hasAttachments ? undefined : trimmedPrompt };
           try {
-            thread = await command(body, command_id => api.createHarnessThread({ ...body, command_id }));
-            // Cleared first: entering the live thread carries along whatever draft is left.
-            setDraft(prev => prev === draft ? '' : prev);
-            enterLive(thread, messages, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmedPrompt });
-            return true;
+            thread = await command(body, command_id => createSessionThread({ ...body, command_id }));
+            if (!hasAttachments) {
+              // Cleared first: entering the live thread carries along whatever draft is left.
+              setDraft(prev => prev === draft ? '' : prev);
+              enterLive(thread, messages, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmedPrompt });
+              return true;
+            }
+            // Keep the resumed thread linked so a failed first turn can be retried here.
+            const threadId = thread.thread_id;
+            workspace.setArchiveLinks(prev => ({ ...prev, [paneKey]: { threadId } }));
+            stream.remember(thread);
           } catch (error) {
             // Another window may have resumed it after our last thread-index update.
             if (!(error instanceof Error) || !error.message.includes('thread_already_open')) throw error;
             thread = findLinked(await api.getHarnessThreads());
-            if (!thread) throw error;
+            if (!thread || thread.settings.api_credit_account_id !== settings.api_credit_account_id) throw error;
           }
         }
-        const steerable = thread.status === 'running' && thread.active_turn_id && cap?.supports_steer;
+        const steerable = !!steerTurnId(thread, cap);
         if (isActiveThread(thread) && !steerable) {
-          setDraft(prev => prev === draft ? trimmedPrompt : prev);
+          setDraft(prev => prev === draft ? flattenTurn(turn).trim() : prev);
           enterLive(thread, messages);
           onToast(ko ? '현재 턴이 끝나면 보낼 수 있습니다. 입력한 초안은 라이브 대화에 그대로 있습니다.' : 'A turn is running. Your draft is waiting in the live chat.');
           return false;
         }
-        const firstNewTurn = await sendToThread(command, thread, turn ?? { prompt: trimmedPrompt }, ko);
+        const firstNewTurn = await sendToThread(command, thread, cap, turn, ko, true);
         setDraft(prev => prev === draft ? '' : prev);
-        enterLive(thread, messages, { firstNewTurn });
+        // The steer can finish before the live pane's first snapshot arrives.
+        enterLive(thread, messages, { firstNewTurn }, steerable);
         return true;
       }
+      const prompt = turn && flattenTurn(turn);
       const copied = await openNativeWithToast({ provider, prompt, session: summary, ko, privacyRef, onToast });
       if (copied && prompt) setDraft(prev => prev === draft ? '' : prev);
       return copied;
@@ -1894,13 +2147,16 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     }
   };
 
-  // The live 5h window of the Claude account this conversation would spend from.
+  // Show the applicable quota for the Claude account this conversation would use.
   const claudeAccount = provider === 'claude'
     ? accounts.filter(a => a.enabled && a.provider === 'claude').sort((a, b) => b.burn_score - a.burn_score)[0] : undefined;
-  const claudeWindow = claudeAccount?.windows.find(w => w.window_seconds === 18000 && w.remaining_percent != null);
+  const weeklyOnly = claudeAccount && resolveSession5hMode(claudeAccount) === 'weekly_only';
+  const matchesQuota = weeklyOnly ? isAggregateWeeklyWindow : is5hSessionWindow;
+  const claudeWindow = claudeAccount?.windows.find(w => matchesQuota(w) && w.remaining_percent != null);
+  const windowLabel = weeklyOnly ? (ko ? '주간' : 'Wk') : (ko ? '5시간 잔여' : '5h remaining');
   const archiveRate = claudeAccount && claudeWindow?.remaining_percent != null ? {
     status: maskIdentity(claudeAccount.label, privacy),
-    window_label: ko ? `5시간 잔여 ${Math.round(claudeWindow.remaining_percent)}%` : `5h remaining ${Math.round(claudeWindow.remaining_percent)}%`,
+    window_label: `${windowLabel} ${Math.round(claudeWindow.remaining_percent)}%`,
     resets_at: claudeWindow.resets_at ?? undefined,
   } : undefined;
 
@@ -1911,7 +2167,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
     : (ko ? `${summary.provider_name}에서 이 대화 열기` : `Open this thread in ${summary.provider_name}`);
 
   return <section data-provider-skin={provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className={paneSection}>
-    <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={provider} onError={e => onToast(failureText(e, ko, privacyRef.current))}
+    <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={provider} nativeApi={usesNativeApi(settings)} onError={e => onToast(failureText(e, ko, privacyRef.current))}
       title={privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title)}
       cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at}
       status={<>
@@ -1923,10 +2179,10 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
           {ko ? '라이브 보기' : 'View live'} <ArrowUpRight size={11}/>
         </button>}
       </>}>
-      <span className="hidden items-center gap-1.5 pr-1 @[820px]:flex">
+      {!settings.api_credit_account_id && <span className="hidden items-center gap-1.5 pr-1 @[820px]:flex">
         {provider === 'codex' && <CodexAccountPill accounts={accounts} privacy={privacy} ko={ko} onActivate={workspace.onActivateCodex}/>}
         {provider === 'claude' && archiveRate && <RatePill provider="claude" rate={archiveRate} ko={ko}/>}
-      </span>
+      </span>}
       <TranscriptTools chrome={chrome} ko={ko}/>
       {detail && detail.messages.length > 0 && <>
         <button type="button" onClick={handleCopySessionMarkdown} className={paneTool + ' hidden @[600px]:inline-flex'}
@@ -1942,10 +2198,9 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
         title={ko ? '이 대화 새로고침' : 'Sync this conversation'} aria-label={ko ? '이 대화 새로고침' : 'Sync this conversation'}>
         <RefreshCw size={13}/>
       </button>
-      {/* Always offered, draft or not: an Antigravity desktop chat can only be opened in its own app. */}
-      <button type="button" disabled={launching} onClick={() => void handleOpenApp()} title={nativeLabel} aria-label={nativeLabel} className={paneTool}>
+      {!settings.api_credit_account_id && <button type="button" disabled={launching} onClick={() => void handleOpenApp()} title={nativeLabel} aria-label={nativeLabel} className={paneTool}>
         <ArrowUpRight size={15}/>
-      </button>
+      </button>}
     </PaneHeader>
 
     <div className="relative min-h-0 flex-1">
@@ -1991,7 +2246,7 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
                         : 'This thread is already active in Codex Desktop (or another CLI). Open this thread in Codex Desktop to continue directly, or close it there first.'
                       : privacy ? (ko ? '실행 실패' : 'Run failed') : detail.last_run_error}
                   </span>
-                  {provider === 'codex' && activeWriter && (
+                  {!settings.api_credit_account_id && provider === 'codex' && activeWriter && (
                     <button
                       type="button"
                       onClick={async () => {
@@ -2035,8 +2290,19 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
       {chrome.find.open && <ConversationSearch scope={scrollContainerRef}
         focusNonce={chrome.find.nonce} onClose={chrome.closeFind} onReveal={() => { isNearBottomRef.current = false; }} ko={ko}/>}
     </div>
+    {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
+      <button type="button" onClick={() => enterLive(linkedThread, detail?.messages ?? [])}
+        className={'mx-auto flex w-full cursor-pointer items-center gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2.5 text-left text-sm font-semibold text-[var(--warn-ink)] hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--warn-ink)] ' + readingWidth(chrome.wide)}>
+        <span aria-hidden="true">🔐</span>
+        {ko ? '승인 대기 중 — 클릭하여 확인 및 승인' : 'Approval waiting — click to review'}
+      </button>
+    </div>}
+    {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
     <StudioComposer
-      settings={linkedThread?.settings ?? archivedSettings} cap={cap} allowModelInput={!linkedThread} observedModels={workspace.observedModels}
+      voice={workspace.voice} voiceSubmit={workspace.voiceSubmit} focused={chrome.focused} activeTurnId={linkedThread?.active_turn_id ?? null}
+      settings={settings} runningModel={linkedThread?.model ?? summary.model}
+      cap={cap} allowModelInput={!linkedThread} observedModels={workspace.observedModels}
+      creditControls={workspace.creditControlsFor(settings)} billingDisabled={linkedActive || !!detail?.active_run || launching || stopping}
       cwd={summary.cwd} projectLabel={summary.project} ko={ko} privacy={privacy} draft={draft} setDraft={setDraft} wide={chrome.wide}
       safeCopy={safeCopy} desktopOnly={antigravityDesktopOnly}
       onContinueInCli={canContinueInCli ? () => void handleContinueInCli() : undefined} continueDisabled={launching}
@@ -2055,6 +2321,34 @@ function ArchivePane({ workspace, chrome, paneKey, summary, draft, setDraft, nav
   </section>;
 }
 
+function ThreadFailoverBanner({ thread, ko, privacy }: { thread: HarnessThreadSummary; ko: boolean; privacy: boolean }) {
+  const route: (NonNullable<HarnessThreadSummary['api_credit_route']> & { failover_count?: number }) | undefined = thread.api_credit_route;
+  const failovers = route?.failover_count ?? route?.failovers ?? 0;
+  if (!route || failovers <= 0) return null;
+  const storageKey = `nocap:failover-dismissed:${thread.thread_id}:${route.turn_id}:${route.account_id}:${failovers}`;
+  return <FailoverNotice key={storageKey} storageKey={storageKey} count={failovers}
+    label={maskIdentity(route.account_label, privacy)} ko={ko}/>;
+}
+
+function FailoverNotice({ storageKey, count, label, ko }: { storageKey: string; count: number; label: string; ko: boolean }) {
+  const [dismissed, setDismissed] = useState(() => {
+    try { return sessionStorage.getItem(storageKey) === '1'; } catch { return false; }
+  });
+  if (dismissed) return null;
+  function dismiss() {
+    setDismissed(true);
+    try { sessionStorage.setItem(storageKey, '1'); } catch { /* Keep the dismissal for this mount. */ }
+  }
+  return <div role="status"
+    className="mx-4 mt-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]">
+    {ko ? `이전 계정을 사용할 수 없어 다음 무료 크레딧 계정(${label})으로 자동 전환되었습니다 (${count}회).`
+      : `Automatically failed over to the next free-credit account (${label}) (${count}x).`}
+    <button type="button" aria-label={ko ? '알림 닫기' : 'Dismiss notification'} onClick={dismiss}>
+      <X size={14}/>
+    </button>
+  </div>;
+}
+
 /** A live harness thread: streaming transcript, approvals and a composer, all this pane's own. */
 function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages, boundary }: {
   threadId: string; workspace: Workspace; chrome: PaneChrome;
@@ -2070,7 +2364,8 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   const listed = stream.threads.find(t => t.thread_id === threadId);
   const thread = listed && (!snapshot || (listed.epoch === snapshot.epoch && listed.last_seq >= snapshot.seq))
     ? listed : snapshot?.thread;
-  const cap = capabilities.find(c => c.provider === thread?.provider);
+  const cap = capForSettings(capabilities.find(c => c.provider === thread?.provider), thread?.settings);
+  const apiMode = !!thread?.settings.api_credit_account_id;
   const [busy, setBusy] = useState(false);
   const [behind, setBehind] = useState(false);
   const [far, setFar] = useState(false);
@@ -2083,6 +2378,8 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   const pendingApprovals = snapshot?.pending_approvals ?? [];
   const ready = !!(connected && synchronized && cap?.available && snapshot);
   const active = !!thread && isActiveThread(thread);
+  const speechScope = 'live:' + threadId;
+  useAutoSpeakReply(connected && synchronized ? snapshot : null, speechScope, chrome.focused && !privacy, workspace.voice, workspace.voiceSteerHandoff);
   // A thread the daemon seeded with its earlier turns (`hist:` items) already
   // reads as one conversation; laying the archive above it would show it twice.
   const timeline = useMemo(() => {
@@ -2092,7 +2389,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
       : reconcileHistory(priorMessages ?? [], live, boundary);
   }, [priorMessages, snapshot?.items, boundary]);
   const history = timeline.prior;
-  const canSteer = thread?.status === 'running' && !!thread.active_turn_id && cap?.supports_steer;
+  const canSteer = !!steerTurnId(thread, cap);
   const canSend = ready && !busy && (!active || canSteer);
   const measure = useCallback(() => {
     const el = viewport.current;
@@ -2132,7 +2429,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
   async function sendDraft(turn: ComposedTurn) {
     if (!thread || !canSend) return false;
     return perform(async () => {
-      await sendToThread(command, thread, turn, ko);
+      await sendToThread(command, thread, cap, turn, ko);
       setDraft(previous => previous === draft ? '' : previous);
     });
   }
@@ -2142,7 +2439,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
     : (ko ? '페어링된 휴대전화에서 이 대화가 숨겨져 있습니다. 눌러서 공유' : 'Hidden from paired phones. Click to share it');
   // The pane wears its provider's micro-accent, so two chats side by side are told apart at a glance.
   return <section data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className={paneSection}>
-    <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} onError={e => onToast(failureText(e, ko, privacyRef.current))}
+    <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} nativeApi={usesNativeApi(thread?.settings)} onError={e => onToast(failureText(e, ko, privacyRef.current))}
       title={!thread ? (ko ? '라이브 대화' : 'Live chat') : privacy ? (ko ? '라이브 대화' : 'Live chat') : thread.title || (ko ? '새 대화' : 'New chat')}
       cwd={thread?.cwd} gitKey={thread && thread.status + (thread.last_completed_seq ?? 0)} diff={thread ? diff : undefined}
       status={thread && <span className={'inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ' +
@@ -2153,10 +2450,11 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
         <span className="hidden @[300px]:inline">{connected ? statusLabel(thread.status, ko) : (ko ? '재연결 중' : 'Reconnecting')}</span>
       </span>}>
       {thread && <>
+        {apiMode ? <span className={headerPill + ' rounded-full'}><KeyRound size={12}/>{ko ? 'API 크레딧' : 'API credits'}</span> :
         <span className="hidden items-center gap-1.5 pr-1 @[820px]:flex">
           {thread.provider === 'codex' && <CodexAccountPill accounts={accounts} privacy={privacy} ko={ko} onActivate={workspace.onActivateCodex}/>}
           {rate && <RatePill provider={thread.provider} rate={rate} ko={ko}/>}
-        </span>
+        </span>}
         {/* 📱 Whether paired phones see this chat. */}
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected} title={shareLabel} aria-label={shareLabel}
           onClick={() => void perform(async () => {
@@ -2167,7 +2465,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
           <span className="hidden font-mono-num text-[10.5px] @[600px]:inline">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
         <TranscriptTools chrome={chrome} ko={ko}/>
-        <button type="button" className={paneTool + ' hidden @[420px]:inline-flex'} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
+        {!apiMode && <button type="button" className={paneTool + ' hidden @[420px]:inline-flex'} title={ko ? '앱 열기' : 'Open native app'} aria-label={ko ? '앱 열기' : 'Open native app'}
           onClick={() => api.openNativeApp({
             provider: thread.provider,
             resume_id: thread.native_resume_id || undefined,
@@ -2183,7 +2481,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
             } else if (res.deep_linked) {
               onToast(ko ? `${safeApp}의 해당 대화로 이동했습니다.` : `Opened thread in ${safeApp}.`);
             }
-          }).catch(e => onToast(privacyRef.current ? (ko ? '앱을 열지 못했습니다.' : 'Could not open app.') : String(e)))}><ArrowUpRight size={15}/></button>
+          }).catch(e => onToast(privacyRef.current ? (ko ? '앱을 열지 못했습니다.' : 'Could not open app.') : String(e)))}><ArrowUpRight size={15}/></button>}
       </>}
     </PaneHeader>
 
@@ -2203,7 +2501,7 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
                 <h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3>
                 <p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || (ko ? '새 대화' : 'New conversation')}</p>
               </div>}
-            <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active}/>
+            <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
             {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') &&
               <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko}/></div>}
             {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) &&
@@ -2241,13 +2539,16 @@ function LivePane({ threadId, workspace, chrome, draft, setDraft, priorMessages,
       </div>
     </div>}
 
-    {thread && <StudioComposer settings={thread.settings} cap={cap} observedModels={workspace.observedModels}
+    {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
+    {thread && <StudioComposer settings={thread.settings} runningModel={thread.model} cap={cap} observedModels={workspace.observedModels}
+      creditControls={workspace.creditControlsFor(thread.settings)} billingDisabled={active || busy || !connected || !synchronized}
+      voice={workspace.voice} voiceSubmit={workspace.voiceSubmit} focused={chrome.focused} activeTurnId={thread.active_turn_id ?? null}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} ko={ko} privacy={privacy} onError={e => onToast(failureText(e, ko, privacyRef.current))} wide={chrome.wide}
       settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)}
       onSettingsChange={async settings => {
         stream.remember(await api.updateHarnessSettings(threadId, settings));
       }} tokenUsage={snapshot?.token_usage} onNotice={onToast} privateDraft={chrome.privateDraft} onCommand={chrome.runCommand}
-      canSend={ready && !busy} active={active} steering={!!canSteer} onSend={sendDraft}
+      canSend={ready && !busy} active={active} steering={canSteer} onSend={sendDraft}
       onStop={active && cap?.supports_interrupt ? () => void perform(() => interruptThread(command, thread, ko)) : undefined}
       stopDisabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}
     />}
@@ -2323,21 +2624,75 @@ function isActiveThread(thread: HarnessThreadSummary) {
   return !!thread.active_turn_id || thread.status === 'running' || thread.status === 'needs_approval' || thread.status === 'stopping';
 }
 
-async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, turn: ComposedTurn, ko: boolean) {
+function steerTurnId(thread?: HarnessThreadSummary, cap?: ProviderCapabilities) {
+  return cap?.supports_steer && (thread?.status === 'running' || thread?.status === 'needs_approval')
+    ? thread.active_turn_id : undefined;
+}
+
+function finalVoiceReply(items: ChatItem[], turnId?: string) {
+  let reply: ChatItem | undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind !== 'message' || item.parent_tool_use_id || item.id.startsWith('hist:')) continue;
+    // A steer appends a user item to the same turn. Do not read a reply from
+    // before that prompt, even when it shares the now-completed turn ID.
+    if (item.role === 'user') return reply?.turn_id === item.turn_id ? reply : undefined;
+    if (!reply && item.turn_id && (!turnId || item.turn_id === turnId) && isCompletedReply(item)) reply = item;
+  }
+  return turnId ? reply : undefined;
+}
+
+function useAutoSpeakReply(snapshot: StudioSnapshot | null, scope: string, focused: boolean, voice: Workspace['voice'], handoff: Workspace['voiceSteerHandoff']) {
+  const previous = useRef<HarnessThreadSummary | null>(null);
+  const pending = useRef<ChatItem | undefined>(undefined);
+  const { voiceMode, ttsSupported, listening, speakingId, speak } = voice;
+  useEffect(() => {
+    if (!focused || !snapshot || !voiceMode || !ttsSupported) {
+      previous.current = null;
+      pending.current = undefined;
+      return;
+    }
+    const thread = snapshot.thread;
+    const seed = handoff.current?.thread_id === thread.thread_id ? handoff.current : null;
+    if (seed) handoff.current = null;
+    const before = previous.current ?? seed;
+    previous.current = thread;
+    if (!before || before.epoch !== snapshot.epoch || thread.status !== 'idle' || thread.active_turn_id) {
+      pending.current = undefined;
+      return;
+    }
+    if ((thread.last_completed_seq ?? 0) > (before.last_completed_seq ?? 0)) {
+      pending.current = finalVoiceReply(snapshot.items, before.active_turn_id);
+    }
+    // A completion must not cut off dictation or replace a reply picked by the user.
+    if (listening || !pending.current) return;
+    const reply = pending.current;
+    pending.current = undefined;
+    if (!speakingId) speak(replySpeechId(scope, 'item', reply.id), reply.text);
+  }, [snapshot, scope, focused, voiceMode, ttsSupported, listening, speakingId, speak, handoff]);
+}
+
+async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, cap: ProviderCapabilities | undefined,
+  turn: ComposedTurn, ko: boolean, allowAttachmentFallback = thread.provider === 'antigravity') {
+  requireApiWorkspace(thread.settings, thread.cwd);
   const id = thread.thread_id;
-  const running = thread.active_turn_id;
-  if (running && (turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt))) {
+  if (isActiveThread(thread) && (turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt))) {
+    const expectedTurnId = steerTurnId(thread, cap);
+    if (!expectedTurnId) throw Error(ko ? '현재 턴이 끝나면 보낼 수 있습니다.' : 'Wait for the current turn to finish before sending.');
     // A steer is text alone, so its images go along as path notes.
     const prompt = flattenTurn(turn);
-    const result = await command(['steer', id, running, prompt], command_id =>
-      api.steerHarnessTurn(id, { expected_turn_id: running, prompt, command_id }));
+    const result = await command(['steer', id, expectedTurnId, prompt], command_id =>
+      api.steerHarnessTurn(id, { expected_turn_id: expectedTurnId, prompt, command_id }));
     if (!result.ok) throw Error(ko ? '방향 조정 실패' : 'Steer failed');
     return;
   }
   // No settings: a tab holding a stale copy must not undo a safety downgrade made elsewhere.
-  const { prompt, attachments } = turn;
-  const result = await command(['send', id, prompt, attachments], command_id =>
+  const send = ({ prompt, attachments }: ComposedTurn) => command(['send', id, prompt, attachments], command_id =>
     api.sendHarnessTurn(id, { prompt, attachments, command_id }));
+  const result = await send(turn).catch(error => {
+    if (!allowAttachmentFallback || !turn.attachments?.length || errorMessage(error) !== 'attachments_unsupported') throw error;
+    return send({ prompt: flattenTurn(turn) });
+  });
   if (!result.ok) throw Error(ko ? '전송 실패' : 'Send failed');
   return result.turn_id ?? undefined;
 }
@@ -2400,9 +2755,40 @@ function composerCommand(text: string, provider: ProviderKind, ko: boolean): Com
   return { kind: 'local', name, argument };
 }
 
-function StudioComposer({ settings, cap, observedModels, allowModelInput, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onContinueInCli, continueDisabled, wide,
+function VoiceWaveform({ voice }: { voice: Workspace['voice'] }) {
+  const bars = useRef<HTMLSpanElement>(null);
+  const meter = useRef(voice);
+  useLayoutEffect(() => { meter.current = voice; }, [voice]);
+  useEffect(() => {
+    const elements = Array.from(bars.current!.children) as HTMLElement[];
+    const heights = elements.map(() => 0);
+    let frame = 0;
+    let previous = performance.now();
+    function draw(now: number) {
+      const elapsed = Math.min(100, now - previous);
+      previous = now;
+      const target = meter.current.level;
+      // Each bar follows the previous one with a short delay. Animate only compositor transforms.
+      for (let i = heights.length - 1; i >= 0; i--) {
+        const next = i === 0 ? target : heights[i - 1];
+        heights[i] += (next - heights[i]) * (1 - Math.exp(-elapsed / 32));
+        elements[i].style.transform = 'scaleY(' + (0.12 + 0.88 * heights[i]) + ')';
+      }
+      frame = requestAnimationFrame(draw);
+    }
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return <span aria-hidden="true" ref={bars} className="flex h-5 shrink-0 items-center gap-0.5 text-[var(--chat-accent-ink)]">
+    {[0, 1, 2, 3, 4].map(i => <span key={i} className="h-5 w-[3px] rounded-full bg-current" style={{ transform: 'scaleY(0.12)' }}/>)}
+  </span>;
+}
+
+function StudioComposer({ voice, voiceSubmit, focused, activeTurnId, settings, runningModel, cap, observedModels, allowModelInput, billingDisabled, creditControls, draft, setDraft, cwd, projectLabel, ko, privacy, safeCopy, desktopOnly, onContinueInCli, continueDisabled, wide,
   settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, onError, onCommand, privateDraft, onNotice, tokenUsage }: {
-  settings: ProviderSettings; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
+  settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities; observedModels: string[]; allowModelInput?: boolean;
+  billingDisabled: boolean; creditControls: CreditControls;
+  voice: Workspace['voice']; voiceSubmit: Workspace['voiceSubmit']; focused: boolean; activeTurnId?: string | null;
   draft: string; setDraft: (value: React.SetStateAction<string>) => void; cwd?: string | null; projectLabel?: string | null; ko: boolean; privacy: boolean;
   /** Matches the transcript's reading width. */
   wide: boolean;
@@ -2416,30 +2802,43 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   onError: (message: string) => void;
 }) {
   const provider = settings.provider;
+  const nativeApi = usesNativeApi(settings);
   const brand = providerStyle[provider];
   const guard = useComposerGuard();
   const field = useRef<HTMLTextAreaElement>(null);
   const sendingRef = useRef(false);
   const queuedInline = useRef<string | null>(null);
+  const [spokenSubmit, setSpokenSubmit] = useState<{ startedTurnId: string | null } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const hiddenDraft = privacy && (privateDraft || draft.includes('[Diff review]') || draft.includes('[Attached image:'));
   const visibleDraft = hiddenDraft ? '' : draft;
-  const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft);
+  const listening = focused && voice.listening;
+  useLayoutEffect(() => {
+    if (!focused || hiddenDraft) return;
+    voiceSubmit.current = startedTurnId => setSpokenSubmit({ startedTurnId });
+    return () => { voiceSubmit.current = null; };
+  }, [focused, hiddenDraft, voiceSubmit]);
+  useLayoutEffect(() => {
+    if (focused && hiddenDraft) voice.commitForImmediateSend();
+  }, [focused, hiddenDraft, voice.commitForImmediateSend]);
+  const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
   const images = useComposerImages(ko, privacy, onError);
   const text = draft.trim();
-  const command = composerCommand(text, provider, ko);
+  const command = nativeApi ? undefined : composerCommand(text, provider, ko);
   const plan = command?.kind === 'plan' ? command : undefined;
   const local = command?.kind === 'local' ? command : undefined;
   const hint = command?.kind === 'hint' ? command.text : undefined;
   const needsTurn = !local && !hint && (!plan || !!plan.argument || images.hasImages);
-  const inline = isInlineCommand(provider, text) && !images.hasImages;
+  const inline = !nativeApi && isInlineCommand(provider, text) && !images.hasImages;
   const disabled = hiddenDraft || images.pending || submitting || (!text && !images.hasImages) ||
     (plan && settingsDisabled) || (needsTurn && (!canSend || (active && !steering && !inline)));
-  const steer = steering && needsTurn && !inline;
+  const liveSteering = active && steering;
+  const steer = liveSteering && needsTurn && !inline;
   const action = safeCopy && needsTurn ? (ko ? '복사 후 앱 열기' : 'Copy and open app') : steer
     ? (ko ? '방향 조정' : 'Steer') : (ko ? '전송' : 'Send');
   // Each app greets its composer in its own words.
-  const placeholder = safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
+  const placeholder = liveSteering ? (ko ? '실행 중 방향 조정 (중지 없이 바로 반영)…' : 'Steer the running turn (no need to stop)…')
+    : safeCopy ? (ko ? 'Antigravity에 붙여넣을 메시지…' : 'Draft a message to paste in Antigravity…')
     : provider === 'claude' ? (ko ? 'Claude에게 답장하기...' : 'Reply to Claude...')
     : provider === 'antigravity' ? (ko ? 'Antigravity에게 물어보기...' : 'Ask Antigravity...')
     : (ko ? 'Codex에게 무엇이든 물어보세요' : 'Ask Codex anything');
@@ -2450,6 +2849,8 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
   const solid = button + ' bg-[var(--chat-send-bg)] text-[var(--chat-send-ink)] enabled:hover:bg-[var(--chat-send-hover)]';
   const outlined = button + ' border border-[var(--border-strong)] text-[var(--ink)] enabled:hover:bg-[var(--surface-hover)]';
   const sending = !onStop || steering || !disabled;
+  const micLabel = listening ? (ko ? '음성 입력 마치기' : 'Finish dictation')
+    : liveSteering ? (ko ? '음성으로 방향 조정' : 'Dictate a steer') : (ko ? '음성 입력' : 'Dictate message');
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
@@ -2457,6 +2858,12 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     el.style.height = Math.min(144, el.scrollHeight) + 'px';
   }, [visibleDraft]);
   // The backend's inline handler runs at turn start. Editing the pending draft cancels it.
+  // The final transcript and its send request commit together, including slash-command parsing.
+  useEffect(() => {
+    if (spokenSubmit === null) return;
+    setSpokenSubmit(null);
+    if (focused && voice.voiceMode && spokenSubmit.startedTurnId === (activeTurnId ?? null)) void submit();
+  }, [spokenSubmit, focused, voice.voiceMode, activeTurnId, draft]);
   useEffect(() => {
     if (queuedInline.current === null) return;
     if (!inline || draft !== queuedInline.current || hiddenDraft) queuedInline.current = null;
@@ -2466,37 +2873,50 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
     }
   });
   async function submit() {
-    if (disabled || sendingRef.current) return;
+    if (sendingRef.current) return;
+    const committed = listening ? voice.commitForImmediateSend() : null;
+    const submitDraft = committed ?? draft;
+    const submitText = submitDraft.trim();
+    const submitCommand = nativeApi ? undefined : composerCommand(submitText, provider, ko);
+    const submitPlan = submitCommand?.kind === 'plan' ? submitCommand : undefined;
+    const submitLocal = submitCommand?.kind === 'local' ? submitCommand : undefined;
+    const submitHint = submitCommand?.kind === 'hint' ? submitCommand.text : undefined;
+    const submitNeedsTurn = !submitLocal && !submitHint && (!submitPlan || !!submitPlan.argument || images.hasImages);
+    const submitInline = !nativeApi && isInlineCommand(provider, submitText) && !images.hasImages;
+    const submitDisabled = hiddenDraft || images.pending || submitting || (!submitText && !images.hasImages) ||
+      (submitPlan && settingsDisabled) || (submitNeedsTurn && (!canSend || (active && !steering && !submitInline)));
+    if (submitDisabled) return;
     picker.dismiss();
     // The draft stays: one word of it is wrong, and the rest is still the question.
-    if (hint) { onNotice(hint); return; }
-    if (active && inline) {
-      queuedInline.current = draft;
+    if (submitHint) { onNotice(submitHint); return; }
+    if (active && submitInline) {
+      if (submitDraft !== draft) setDraft(submitDraft);
+      queuedInline.current = submitDraft;
       onNotice(ko ? '현재 턴이 끝나면 명령을 실행합니다. 초안을 수정하면 취소됩니다.' : 'This command will run when the turn finishes. Edit the draft to cancel.');
       return;
     }
     sendingRef.current = true;
     setSubmitting(true);
     try {
-      if (local) {
-        const side = local.name === 'side';
+      if (submitLocal) {
+        const side = submitLocal.name === 'side';
         // A side question is asked as text, so its images go along as path notes.
-        await onCommand(local.name, side ? flattenTurn({ prompt: local.argument, attachments: images.attachments }) : local.argument);
+        await onCommand(submitLocal.name, side ? flattenTurn({ prompt: submitLocal.argument, attachments: images.attachments }) : submitLocal.argument);
         if (side) images.clearSent();
       } else {
         let nextSettings: ProviderSettings | undefined;
-        if (plan && settings.provider !== 'codex') {
+        if (submitPlan && settings.provider !== 'codex') {
           // agy's CLI calls its permission-mode field "mode".
           nextSettings = settings.provider === 'antigravity' ? { ...settings, mode: 'plan' } : { ...settings, permission_mode: 'plan' };
           await onSettingsChange(nextSettings);
           onNotice(ko ? '계획 모드로 전환했습니다.' : 'Switched to plan mode.');
         }
-        const prompt = provider === 'antigravity' && text.toLowerCase() === '/quota' ? '/usage' : text;
-        const turn = composeTurn(provider, plan ? plan.argument : prompt, images.attachments);
+        const prompt = !nativeApi && provider === 'antigravity' && submitText.toLowerCase() === '/quota' ? '/usage' : submitText;
+        const turn = composeTurn(submitPlan ? submitPlan.argument : prompt, images.attachments);
         if ((turn.prompt || turn.attachments) && !await onSend(turn, nextSettings)) return;
         images.clearSent();
       }
-      setDraft(previous => previous === draft ? '' : previous);
+      setDraft(previous => (previous === draft || previous === submitDraft) ? '' : previous);
     } catch (e) {
       if (e instanceof Notice) onNotice(e.message);
       else onError(errorMessage(e));
@@ -2524,11 +2944,21 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
         </button>
       </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
       {images.previews}
+      {listening && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-full border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-3 pr-1.5 text-xs text-[var(--ink-secondary)]">
+        <VoiceWaveform voice={voice}/>
+        <span role="status">{voice.starting ? (ko ? '마이크 준비 중…' : 'Starting microphone…') : (ko ? '듣고 있어요…' : 'Listening…')}</span>
+        <button type="button" className={paneTool + ' ml-auto rounded-full'} onClick={() => { voice.cancelListening(); field.current?.focus(); }}>
+          {ko ? '✕ 취소' : '✕ Cancel'}
+        </button>
+        <button type="button" className={paneTool + ' rounded-full font-medium text-[var(--chat-accent-ink)]'} onClick={() => { voice.finishListening(); field.current?.focus(); }}>
+          {ko ? '✓ 완료' : '✓ Done'}
+        </button>
+      </div>}
       <textarea ref={field} data-composer rows={1} value={visibleDraft} readOnly={hiddenDraft} aria-label={ko ? '메시지' : 'Message'}
         {...picker.aria}
         placeholder={hiddenDraft ? (ko ? '초안을 편집하려면 프라이버시 모드를 꺼 주세요.' : 'Turn off privacy mode to edit this draft.') : placeholder}
         className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
-        onChange={e => picker.onEdit(e.currentTarget)} onSelect={e => picker.onSelect(e.currentTarget)}
+        onChange={e => { if (listening) voice.commitForImmediateSend(); picker.onEdit(e.currentTarget); }} onSelect={e => picker.onSelect(e.currentTarget)}
         onBlur={picker.dismiss}
         onKeyDown={e => {
           if (guard.blocked() || picker.onKeyDown(e)) return;
@@ -2537,14 +2967,33 @@ function StudioComposer({ settings, cap, observedModels, allowModelInput, draft,
       {picker.popup}
       <div className="mt-1.5 flex items-end gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
-          <ComposerToolbar tools={picker.tools} attach={images.button}/>
-          <ProviderControlsBar settings={settings} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
+          {nativeApi ? images.button : <ComposerToolbar tools={picker.tools} attach={images.button}/>}
+          <ProviderControlsBar settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels}
+            billingDisabled={billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
           {cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill +
             (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}>
             <FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span>
           </span>}
         </div>
         <div className="flex shrink-0 gap-1.5">
+          <button type="button" aria-pressed={voice.voiceMode} disabled={!voice.sttSupported && !voice.ttsSupported}
+            title={ko ? '음성 모드 · 음성 입력 자동 전송 및 자동 음성 답변' : 'Voice mode · Send dictated prompts and read replies aloud'}
+            aria-label={ko ? '음성 모드 (자동 음성 답변)' : 'Voice mode (automatic spoken replies)'}
+            onClick={() => { if (voice.voiceMode) voice.stopSpeaking(); voice.setVoiceMode(!voice.voiceMode); }}
+            className={paneTool + ' size-9 rounded-full aria-pressed:bg-[var(--chat-pill-bg)] aria-pressed:text-[var(--chat-accent-ink)]'}>
+            {voice.voiceMode ? <Volume2 size={16}/> : <VolumeX size={16}/>}
+          </button>
+          <button type="button" aria-pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting}
+            title={!voice.sttSupported ? (ko ? '이 브라우저에서 음성 입력을 지원하지 않습니다.' : 'Dictation is unavailable in this browser.') : micLabel}
+            aria-label={micLabel}
+            onClick={() => {
+              if (listening) voice.finishListening();
+              else voice.startListening(draft, activeTurnId ?? null);
+              field.current?.focus();
+            }}
+            className={paneTool + ' size-9 rounded-full aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>
+            {listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}
+          </button>
           {/* While a turn runs the send button gives way to Stop; a steerable turn keeps both. */}
           {onStop && <button type="button" title={ko ? '중단' : 'Stop'} aria-label={ko ? '중단' : 'Stop'} disabled={stopDisabled}
             onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></button>}

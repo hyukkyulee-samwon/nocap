@@ -11,6 +11,8 @@ import com.nocap.mobile.ui.CreateDialogState
 import com.nocap.mobile.ui.CreateNavigation
 import com.nocap.mobile.ui.Day
 import com.nocap.mobile.ui.DrawerRules
+import com.nocap.mobile.ui.NetworkRecovery
+import com.nocap.mobile.ui.networkRecovery
 import com.nocap.mobile.ui.ThreadLink
 import com.nocap.mobile.ui.WorkspaceRules
 import com.nocap.mobile.ui.recentChatPreviewColor
@@ -56,6 +58,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CoreModelsTest {
+    @Test fun networkChangeRestartsStoppedConnectionsAndWakesRunningOnes() {
+        for (status in listOf("error", "disconnected", "repair_required")) {
+            assertEquals(status, NetworkRecovery.Restart, networkRecovery(status, manualDisconnect = false))
+        }
+        for (status in listOf("connecting", "reconnecting", "connected")) {
+            assertEquals(status, NetworkRecovery.Wake, networkRecovery(status, manualDisconnect = false))
+        }
+    }
+
+    @Test fun networkChangeRespectsManualDisconnectAndTerminalStates() {
+        for (status in listOf("auth_revoked", "update_required")) {
+            assertEquals(status, NetworkRecovery.Ignore, networkRecovery(status, manualDisconnect = false))
+        }
+        // The native disconnected snapshot can arrive after the user has pressed Disconnect.
+        for (status in listOf("connected", "reconnecting", "disconnected", "repair_required", "error")) {
+            assertEquals(status, NetworkRecovery.Ignore, networkRecovery(status, manualDisconnect = true))
+        }
+    }
+
     @Test fun parsesEncodedPairingLinkExactlyOnce() {
         val invite = PairingUriParser.parse("nocap://pair?v=1&endpoint=https%3A%2F%2Fmac.ts.net%2Fa%2520b%2F&code=a%2Bb")
         assertEquals("https://mac.ts.net/a%20b", invite.endpoint)
@@ -144,14 +165,16 @@ class CoreModelsTest {
         }
     }
 
-    @Test fun steerRequiresAnActiveRunningTurnAndProviderCapability() {
-        assertTrue(ComposerRules.canSteer(Provider.Codex, "running", "turn", true))
-        for (status in listOf("idle", "needs_approval", "stopping", "error"))
-            assertFalse(ComposerRules.canSteer(Provider.Codex, status, "turn", true))
-        assertFalse(ComposerRules.canSteer(Provider.Codex, "running", null, true))
-        assertFalse(ComposerRules.canSteer(Provider.Codex, "running", "turn", false))
-        assertTrue(ComposerRules.canSteer(Provider.Claude, "running", "turn", true))
-        assertFalse(ComposerRules.canSteer(Provider.Claude, "running", "turn", false))
+    @Test fun steerRequiresProviderCapabilityAndAnActiveRunningOrApprovalTurn() {
+        for (provider in Provider.entries) {
+            for (status in listOf("running", "needs_approval")) {
+                assertTrue("$provider / $status", ComposerRules.canSteer(provider, status, "turn", true))
+                assertFalse(ComposerRules.canSteer(provider, status, null, true))
+                assertFalse(ComposerRules.canSteer(provider, status, "turn", false))
+            }
+            for (status in listOf("stopping", "idle", "error"))
+                assertFalse("$provider / $status", ComposerRules.canSteer(provider, status, "turn", true))
+        }
     }
 
     private fun palette(
@@ -1008,6 +1031,11 @@ class CoreModelsTest {
         }
         val claude = ProviderSettings.Claude()
         assertEquals(claude, SettingsRules.forApprovalScope(claude, false))
+        assertEquals(ProviderSettings.Antigravity(mode = "auto"), Provider.Antigravity.defaultSettings())
+        assertEquals(ProviderSettings.Claude(permissionMode = "auto"), Provider.Claude.defaultSettings())
+        assertEquals(ProviderSettings.Codex(approvalPolicy = "never", sandboxMode = "danger-full-access"), Provider.Codex.defaultSettings())
+        assertEquals(ProviderSettings.Claude(permissionMode = null), SettingsRules.forApprovalScope(Provider.Claude.defaultSettings(), false))
+        assertEquals(ProviderSettings.Codex(), SettingsRules.forApprovalScope(Provider.Codex.defaultSettings(), false))
     }
 
     @Test fun everyWireErrorCodeHasASentence() {
@@ -1483,5 +1511,117 @@ class CoreModelsTest {
         assertTrue(launch.homeVisible)
         assertTrue(launch.unreadDoneIds.isEmpty())
         assertNull(launch.previewSource)
+    }
+
+    @Test fun remoteRecentSessionDecodesLiveActivityAndAcceptsLegacyPayloads() {
+        val active = WireJson.decodeFromString<RemoteRecentSession>("""{
+            "id":"recent","provider":"antigravity","title":"Mac chat","resume_id":"native-recent",
+            "status":"active","live_activity":"Checking files","updated_at":"$time"
+        }""")
+        assertEquals("active", active.status)
+        assertTrue(active.isActive)
+        assertEquals("Checking files", active.liveActivity)
+        assertEquals(time, active.updatedAt)
+
+        val legacy = WireJson.decodeFromString<RemoteRecentSession>("""{
+            "id":"recent","provider":"antigravity","title":"Mac chat","resume_id":"native-recent"
+        }""")
+        assertFalse(legacy.isActive)
+        assertNull(legacy.liveActivity)
+        assertNull(legacy.updatedAt)
+    }
+
+    @Test fun remoteSessionTranscriptDecodesLiveActivityAndAcceptsLegacyPayloads() {
+        val active = WireJson.decodeFromString<RemoteSessionTranscript>("""{
+            "id":"transcript","provider":"claude","title":"Mac chat",
+            "status":"active","live_activity":"Running tests","updated_at":"$time"
+        }""")
+        assertEquals("active", active.status)
+        assertTrue(active.isActive)
+        assertEquals("Running tests", active.liveActivity)
+        assertEquals(time, active.updatedAt)
+
+        val legacy = WireJson.decodeFromString<RemoteSessionTranscript>("""{
+            "id":"transcript","provider":"claude","title":"Mac chat"
+        }""")
+        assertFalse(legacy.isActive)
+        assertNull(legacy.liveActivity)
+        assertNull(legacy.updatedAt)
+    }
+
+    @Test fun inboxPromotesOnlyActiveSameProviderTwinsAndKeepsApprovalsFirst() {
+        val byResume = live("harness", Provider.Claude, resume = "r-native")
+        val byThread = live("native-thread", Provider.Antigravity)
+        val awaitingApproval = live("approval", Provider.Claude, approvals = 1uL)
+        val wrongProvider = live("wrong-provider", Provider.Codex)
+        val archived = live("archived", Provider.Claude)
+        val threads = listOf(byResume, byThread, awaitingApproval, wrongProvider, archived)
+        val resumeTwin = recent("native", "claude", null).copy(status = "active")
+        val threadTwin = recent("native-thread", "antigravity", null).copy(status = "active")
+        val approvalTwin = recent("approval", "claude", null).copy(status = "active")
+        val macActive = InboxRules.macActiveThreads(threads, listOf(
+            resumeTwin, threadTwin, approvalTwin,
+            recent("wrong-provider", "claude", null).copy(status = "active"),
+            recent("archived", "claude", null),
+        ))
+        assertEquals(mapOf(byResume.threadId to resumeTwin, byThread.threadId to threadTwin,
+            awaitingApproval.threadId to approvalTwin), macActive)
+
+        assertEquals(AgentInboxStatus.Working, InboxRules.statusOf(byResume, emptySet(), macActive.keys))
+        assertEquals(AgentInboxStatus.Working, InboxRules.statusOf(byThread, emptySet(), macActive.keys))
+        assertEquals(AgentInboxStatus.NeedsYou, InboxRules.statusOf(awaitingApproval, emptySet(), macActive.keys))
+        val sections = InboxRules.partition(threads, emptySet(), macActiveThreadIds = macActive.keys)
+        assertEquals(listOf(awaitingApproval), sections.needsYou)
+        assertEquals(setOf(byResume.threadId, byThread.threadId), ids(sections.working).toSet())
+        assertTrue(sections.doneUnread.isEmpty())
+        assertEquals(setOf(wrongProvider.threadId, archived.threadId), ids(sections.idleLive).toSet())
+    }
+
+    @Test fun macOnlyActiveSessionMakesItsProjectWorkAndSortAheadOfNewerIdleProjects() {
+        val active = recent("mac", "antigravity", "/work/active", resumable = false)
+            .copy(status = "active", liveActivity = "Indexing sources")
+        val newerIdle = recent("idle", "claude", "/work/idle").copy(updatedAt = time)
+        val groups = ProjectGroupRules.build(emptyList(), listOf(newerIdle, active), emptyList(), emptySet())
+
+        assertEquals(listOf("/work/active", "/work/idle"), groups.map { it.cwd })
+        assertEquals(listOf(AgentInboxStatus.Working, AgentInboxStatus.Idle), groups.map { it.status })
+        val working = groups.first()
+        assertEquals(1, working.workingCount)
+        assertEquals(Provider.Antigravity, working.activeProvider)
+        assertTrue(working.activeHeadline.orEmpty().contains("Indexing sources"))
+        assertTrue(working.liveThreads.isEmpty())
+        assertEquals(listOf(active), working.recentSessions)
+    }
+
+    @Test fun projectCountsAnIdleHarnessThreadWithAnActiveMacTwinOnce() {
+        val cwd = "/work/app"
+        val thread = live("harness", Provider.Claude, cwd = cwd, resume = "r-twin")
+        val twin = recent("twin", "claude", cwd).copy(status = "active", liveActivity = "Running tests")
+        val group = ProjectGroupRules.build(listOf(thread), listOf(twin), emptyList(), emptySet()).single()
+
+        assertEquals(AgentInboxStatus.Working, group.status)
+        assertEquals(1, group.workingCount)
+        assertEquals(mapOf(thread.threadId to twin), group.macActiveByThreadId)
+        assertEquals(listOf(thread), group.liveThreads)
+        assertTrue(group.recentSessions.isEmpty())
+    }
+
+    @Test fun liveWorkSummaryPrefersFocusThenRunningStepThenExternalActivity() {
+        val focus = chatItem("focus", "assistant", "artifact", text = " Fixing login\nFurther detail", title = "focus")
+            .copy(turnId = "current")
+        val tool = chatItem("read", "assistant", "tool_call", status = "running",
+            metadata = """{"toolSummary":"Reading session logs"}""").copy(turnId = "current")
+        val command = chatItem("check", "assistant", "command", status = "in_progress")
+            .copy(turnId = "current", command = "git status\ngit diff")
+        val completed = command.copy(id = "done", turnId = "previous", status = "completed", command = "git log")
+        val staleFocus = focus.copy(id = "old-focus", turnId = "previous", text = "Old focus")
+        val history = listOf(staleFocus, completed)
+        val external = " Checking on the Mac\nMore detail "
+
+        assertEquals("Fixing login", TranscriptRules.liveWorkSummary(history + focus + tool, "current", external))
+        assertEquals("Reading session logs", TranscriptRules.liveWorkSummary(history + tool, "current", external))
+        assertEquals("git status", TranscriptRules.liveWorkSummary(history + command, null, external))
+        assertEquals("Checking on the Mac", TranscriptRules.liveWorkSummary(history, "current", external))
+        assertNull(TranscriptRules.liveWorkSummary(history, "current"))
     }
 }

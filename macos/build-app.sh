@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/nocap.app"
-export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
 
 # Exercise packaging against a disposable project with synthetic build/signing tools.
 if [[ "${1:-}" == --self-test ]]; then
@@ -14,22 +14,30 @@ if [[ "${1:-}" == --self-test ]]; then
   echo 'version = "0.0.1"' > "$fixture/Cargo.toml"
   bun() { :; }
   cargo() { :; }
+  osascript() { :; }
   security() { return 1; }
   swiftc() {
     [[ "$1" == -target && "$2" == "$(uname -m)-apple-macos13.0" ]] || return 1
+    [[ " $* " == *" -framework Speech "* && " $* " == *" -framework AVFoundation "* ]] || return 1
     [[ "$fail_step" != compile ]] || return 1
     touch "${!#}"
   }
   codesign() {
-    case "$*" in
-      "--force --deep --sign - "*) [[ "$fail_step" != sign ]] ;;
-      "--verify --deep --strict "*) [[ "$fail_step" != verify ]] ;;
+    case "$1 $2" in
+      "--force --sign")
+        [[ $# == 4 && "$3" == - && "$4" == */Contents/Resources/nocap-server && "$fail_step" != server-sign ]] || return 1
+        touch "$4.signed" ;;
+      "--force --entitlements")
+        [[ $# == 6 && "$4" == --sign && "$5" == - && -f "$6/Contents/Resources/nocap-server.signed" && "$fail_step" != sign ]] || return 1
+        [[ "$(plutil -convert json -o - "$3")" == '{"com.apple.security.device.audio-input":true}' ]] || return 1
+        touch "$6/signed" ;;
+      "--verify --deep") [[ $# == 4 && "$3" == --strict && -f "$4/signed" && "$fail_step" != verify ]] ;;
       *) return 1 ;;
     esac
   }
-  export -f bun cargo security swiftc codesign
-  export NOCAP_CODESIGN_ID="" fail_step
-  for fail_step in compile sign verify; do
+  export -f bun cargo osascript security swiftc codesign
+  export NOCAP_CODESIGN_ID="" NOCAP_SKIP_APPLICATIONS_SYNC=1 fail_step
+  for fail_step in compile server-sign sign verify; do
     if bash "$fixture/macos/build-app.sh"; then exit 1; fi
     [[ -f "$fixture/nocap.app/original" ]]
   done
@@ -40,7 +48,11 @@ if [[ "${1:-}" == --self-test ]]; then
 fi
 
 echo "[1/3] Building web frontend..."
-(cd "$ROOT/web" && bun run build)
+if command -v bun >/dev/null 2>&1; then
+  (cd "$ROOT/web" && bun run build)
+else
+  (cd "$ROOT/web" && npm run build)
+fi
 
 echo "[2/3] Building Rust release binary..."
 (cd "$ROOT" && cargo build --release)
@@ -63,6 +75,8 @@ swiftc \
   -framework SwiftUI \
   -framework UserNotifications \
   -framework WebKit \
+  -framework Speech \
+  -framework AVFoundation \
   "$ROOT/macos/NocapApp.swift" \
   -o "$STAGED_APP/Contents/MacOS/nocap"
 
@@ -96,6 +110,10 @@ cat > "$STAGED_APP/Contents/Info.plist" << EOF
   <true/>
   <key>NSAppleEventsUsageDescription</key>
   <string>nocap uses Apple Events to focus AI desktop apps and paste drafted prompts when you press Enter in Unified Sessions.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>nocap uses the microphone when you dictate a message in Sessions.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>nocap uses speech recognition to turn your spoken words into a message in Sessions.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -111,12 +129,24 @@ SIGN_ID="${NOCAP_CODESIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ && !found {print $2; found=1}' || true)"
 fi
-codesign --force --deep --sign "${SIGN_ID:--}" "$STAGED_APP"
+cat > "$STAGING/entitlements.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>
+EOF
+codesign --force --sign "${SIGN_ID:--}" "$STAGED_APP/Contents/Resources/nocap-server"
+codesign --force --entitlements "$STAGING/entitlements.plist" --sign "${SIGN_ID:--}" "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 
 # macOS can atomically exchange two nonempty directories on the same volume.
 # After the swap the EXIT trap removes the old bundle from the staging directory.
-swift - "$STAGED_APP" "$APP" <<'SWIFT'
+install_bundle() {
+  swift - "$1" "$2" <<'SWIFT'
 import Darwin
 let source = CommandLine.arguments[1]
 let destination = CommandLine.arguments[2]
@@ -127,5 +157,20 @@ if renamex_np(source, destination, UInt32(RENAME_SWAP)) != 0 {
     }
 }
 SWIFT
+}
+
+osascript -e 'if application id "local.nocap.app" is running then tell application id "local.nocap.app" to quit' 2>/dev/null || true
+install_bundle "$STAGED_APP" "$APP"
 
 echo "Done! Built: $APP"
+
+# If an installed copy already exists in /Applications/nocap.app, keep it in sync automatically
+if [ "${NOCAP_SKIP_APPLICATIONS_SYNC:-0}" != "1" ] && [ -d "/Applications/nocap.app" ] && [ -w "/Applications" ] && [ "$APP" != "/Applications/nocap.app" ]; then
+  # Stage on the destination volume so the installed bundle stays complete during the copy.
+  install_stage="$(mktemp -d "/Applications/.nocap.app.new.XXXXXXXX")"
+  trap 'rm -rf "$STAGING" "$install_stage"' EXIT
+  ditto "$APP" "$install_stage/nocap.app"
+  codesign --verify --deep --strict "$install_stage/nocap.app"
+  install_bundle "$install_stage/nocap.app" "/Applications/nocap.app"
+  echo "Synced installed bundle: /Applications/nocap.app"
+fi

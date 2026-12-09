@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { ArrowUp, ChevronDown, ChevronUp, Maximize2, Minimize2, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronUp, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
 import type { ProviderKind } from '../../types';
 import type { AgentStatus } from './SessionTree';
 import { accentStyle, ProviderMark, providerStyle } from './ProviderControlsBar';
@@ -151,20 +151,6 @@ export function SidebarReopen({ ko, onOpen, onNewChat }: { ko: boolean; onOpen: 
     <button type="button" onClick={onOpen} title={open} aria-label={open} className={iconButton + ' cursor-pointer'}><PanelLeftOpen size={16}/></button>
     <button type="button" onClick={onNewChat} title={fresh} aria-label={fresh} className={iconButton + ' cursor-pointer'}><SquarePen size={15}/></button>
   </div>;
-}
-
-export function ChatPaneTools({ ko, wide, toggleWide, onFind }: {
-  ko: boolean; wide: boolean; toggleWide: () => void; onFind: () => void;
-}) {
-  const find = ko ? '대화에서 찾기 (⌘F)' : 'Find in conversation (⌘F)';
-  const width = wide ? (ko ? '기본 너비로 보기' : 'Normal width') : (ko ? '넓게 보기' : 'Wide view');
-  return <>
-    <button type="button" onClick={onFind} title={find} aria-label={find} className={iconButton + ' cursor-pointer'}><Search size={15}/></button>
-    <button type="button" aria-pressed={wide} onClick={toggleWide} title={width} aria-label={width}
-      className={iconButton + ' cursor-pointer aria-pressed:text-[var(--ink)]'}>
-      {wide ? <Minimize2 size={15}/> : <Maximize2 size={15}/>}
-    </button>
-  </>;
 }
 
 /** Offered once the reader is well down a long transcript. */

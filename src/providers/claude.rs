@@ -1,12 +1,14 @@
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Datelike, Local, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex as StdMutex, OnceLock},
 };
 use tokio::process::Command;
 
@@ -17,8 +19,271 @@ const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const USER_AGENT: &str = "claude-cli/2.1.282 (external, cli)";
 
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const PROFILE_CACHE_TTL_SECS: i64 = 6 * 3600;
+const MANUAL_PROFILE_CACHE_TTL_SECS: i64 = 10 * 60;
+const PROFILE_429_COOLDOWN_SECS: i64 = 10 * 60;
+const PROFILE_ERR_COOLDOWN_SECS: i64 = 2 * 60;
+const USAGE_PACE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(3000);
+const USAGE_PACE_429_EXTRA: std::time::Duration = std::time::Duration::from_millis(5000);
+
 // Serialize nocap's credential snapshots and switches, including the Keychain prompt.
 static LOCAL_AUTH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Earliest next instant a Claude `/api/oauth/usage` request may start (spaces multi-account calls).
+static USAGE_PACE_NEXT: tokio::sync::Mutex<Option<tokio::time::Instant>> =
+    tokio::sync::Mutex::const_new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateLimitState {
+    auto_retry_after: DateTime<Utc>,
+    manual_retry_after: DateTime<Utc>,
+    consecutive_429s: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ProfileCacheEntry {
+    fetched_at: DateTime<Utc>,
+    org_uuid: Option<String>,
+    email_lower: Option<String>,
+    profile: Value,
+}
+
+impl ProfileCacheEntry {
+    fn matches(&self, account: &AccountRecord) -> bool {
+        let mut verified = false;
+        let has_cached_identity = self.org_uuid.is_some() || self.email_lower.is_some();
+        if let (Some(cached_org), Some(acc_org)) =
+            (self.org_uuid.as_deref(), organization_uuid(account, None))
+        {
+            if cached_org != acc_org {
+                return false;
+            }
+            verified = true;
+        }
+        if let (Some(cached_email), Some(acc_email)) =
+            (self.email_lower.as_deref(), nonempty(account.email.as_deref()))
+        {
+            if !cached_email.eq_ignore_ascii_case(acc_email) {
+                return false;
+            }
+            verified = true;
+        }
+        !has_cached_identity || verified
+    }
+
+    fn is_fresh_within(&self, ttl_secs: i64, now: DateTime<Utc>) -> bool {
+        let age = (now - self.fetched_at).num_seconds();
+        (0..ttl_secs).contains(&age)
+    }
+}
+
+fn rate_limit_map() -> &'static StdMutex<HashMap<String, RateLimitState>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, RateLimitState>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn profile_cache_map() -> &'static StdMutex<HashMap<String, ProfileCacheEntry>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, ProfileCacheEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn profile_backoff_map() -> &'static StdMutex<HashMap<String, DateTime<Utc>>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, DateTime<Utc>>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Clears all in-memory rate-limit and profile cache state for an account (on delete or OAuth re-login).
+pub fn forget_account_state(account_id: &str) {
+    rate_limit_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
+    profile_cache_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
+    profile_backoff_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
+}
+
+/// Returns the active automatic 429 backoff deadline for a Claude account, if any.
+pub fn auto_backoff_deadline(account_id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    check_rate_limit(account_id, super::SyncMode::Auto, now)
+}
+
+fn parse_retry_after_secs(header_val: Option<&str>, now: DateTime<Utc>) -> Option<i64> {
+    let raw = header_val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<i64>() {
+        return (secs > 0).then_some(secs);
+    }
+    DateTime::parse_from_rfc2822(raw)
+        .ok()
+        .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds())
+        .filter(|&secs| secs > 0)
+}
+
+fn compute_429_backoff(
+    prev_consecutive: u32,
+    server_retry_after_secs: Option<i64>,
+    now: DateTime<Utc>,
+) -> RateLimitState {
+    let consecutive = prev_consecutive.saturating_add(1);
+    let floor_secs = match consecutive {
+        1 => 120,
+        2 => 300,
+        3 => 600,
+        _ => 900,
+    };
+    let auto_secs = server_retry_after_secs
+        .unwrap_or(0)
+        .max(floor_secs)
+        .clamp(120, 3600);
+    let manual_secs = match server_retry_after_secs {
+        Some(server) => server.clamp(15, 300),
+        None => 15,
+    };
+    RateLimitState {
+        auto_retry_after: now + chrono::Duration::seconds(auto_secs),
+        manual_retry_after: now + chrono::Duration::seconds(manual_secs),
+        consecutive_429s: consecutive,
+    }
+}
+
+fn record_429(
+    account_id: &str,
+    retry_after_header: Option<&str>,
+    now: DateTime<Utc>,
+) -> RateLimitState {
+    let mut map = rate_limit_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, st| now < st.auto_retry_after);
+    }
+    let prev = map.get(account_id).map(|s| s.consecutive_429s).unwrap_or(0);
+    let server_secs = parse_retry_after_secs(retry_after_header, now);
+    let next = compute_429_backoff(prev, server_secs, now);
+    map.insert(account_id.to_owned(), next);
+    next
+}
+
+fn clear_429(account_id: &str) {
+    let mut map = rate_limit_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(account_id);
+}
+
+fn check_rate_limit(
+    account_id: &str,
+    mode: super::SyncMode,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let map = rate_limit_map().lock().unwrap_or_else(|e| e.into_inner());
+    let state = map.get(account_id)?;
+    let deadline = match mode {
+        super::SyncMode::Auto | super::SyncMode::Reset => state.auto_retry_after,
+        super::SyncMode::Manual => state.manual_retry_after,
+    };
+    (now < deadline).then_some(deadline)
+}
+
+fn cached_profile_within(
+    account: &AccountRecord,
+    ttl_secs: i64,
+    now: DateTime<Utc>,
+) -> Option<Value> {
+    let map = profile_cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get(&account.id)?;
+    (entry.matches(account) && entry.is_fresh_within(ttl_secs, now)).then(|| entry.profile.clone())
+}
+
+fn store_cached_profile(account: &AccountRecord, profile: &Value, now: DateTime<Utc>) {
+    let mut map = profile_cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, entry| entry.is_fresh_within(PROFILE_CACHE_TTL_SECS, now));
+    }
+    map.insert(
+        account.id.clone(),
+        ProfileCacheEntry {
+            fetched_at: now,
+            org_uuid: organization_uuid(account, Some(profile))
+                .or_else(|| string_at(Some(profile), "/organization/id"))
+                .map(str::to_owned),
+            email_lower: string_at(Some(profile), "/account/email")
+                .or_else(|| string_at(Some(profile), "/account/email_address"))
+                .or_else(|| nonempty(account.email.as_deref()))
+                .map(str::to_ascii_lowercase),
+            profile: profile.clone(),
+        },
+    );
+}
+
+fn is_profile_backed_off(account_id: &str, now: DateTime<Utc>) -> bool {
+    let map = profile_backoff_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(account_id).is_some_and(|&until| now < until)
+}
+
+fn record_profile_backoff(account_id: &str, cooldown_secs: i64, now: DateTime<Utc>) {
+    let mut map = profile_backoff_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, &mut until| now < until);
+    }
+    map.insert(
+        account_id.to_owned(),
+        now + chrono::Duration::seconds(cooldown_secs),
+    );
+}
+
+fn profile_ttl_for_sync_mode(mode: super::SyncMode) -> i64 {
+    match mode {
+        super::SyncMode::Manual => MANUAL_PROFILE_CACHE_TTL_SECS,
+        super::SyncMode::Auto | super::SyncMode::Reset => PROFILE_CACHE_TTL_SECS,
+    }
+}
+
+fn should_fetch_profile_during_sync(
+    account: &AccountRecord,
+    has_fresh_cache: bool,
+    in_profile_backoff: bool,
+) -> bool {
+    if in_profile_backoff {
+        return false;
+    }
+    let missing_metadata = nonempty(account.email.as_deref()).is_none()
+        || nonempty(account.plan.as_deref()).is_none()
+        || organization_uuid(account, None).is_none();
+    if missing_metadata {
+        return true;
+    }
+    !has_fresh_cache
+}
+
+async fn pace_usage_request() {
+    if cfg!(test) {
+        return;
+    }
+    let mut next_allowed = USAGE_PACE_NEXT.lock().await;
+    if let Some(until) = *next_allowed {
+        let now = tokio::time::Instant::now();
+        if now < until {
+            tokio::time::sleep(until - now).await;
+        }
+    }
+    *next_allowed = Some(tokio::time::Instant::now() + USAGE_PACE_INTERVAL);
+}
+
+async fn bump_usage_pace_after_429() {
+    if cfg!(test) {
+        return;
+    }
+    let mut next_allowed = USAGE_PACE_NEXT.lock().await;
+    let target = tokio::time::Instant::now() + USAGE_PACE_429_EXTRA;
+    *next_allowed = Some(match *next_allowed {
+        Some(prev) if prev > target => prev,
+        _ => target,
+    });
+}
 
 fn decode_security_hex(bytes: &[u8]) -> Vec<u8> {
     let raw = bytes.trim_ascii();
@@ -778,10 +1043,6 @@ pub async fn read_local_auth_credentials_checked()
         .map(|(creds, email, _)| (creds, email)))
 }
 
-pub async fn read_local_auth_credentials() -> Option<(AccountCredentials, Option<String>)> {
-    read_local_auth_credentials_checked().await.ok().flatten()
-}
-
 pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
     let (credentials, email, plan) = local_login(include_keychain).await.ok()??;
     let label = email
@@ -808,6 +1069,7 @@ pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
         last_error: None,
         enabled: true,
         credentials: Some(credentials),
+        claimed_perks: vec![],
     })
 }
 
@@ -830,9 +1092,38 @@ async fn find_keychain_item(args: &[&str]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Optional profile enrichment for the login being activated.
+/// Optional profile enrichment for the login being activated (reuses fresh 6h in-memory cache).
 pub async fn fetch_profile_for_account(client: &Client, account: &AccountRecord) -> Option<Value> {
-    fetch_profile(client, access_token(account).ok()?).await.ok()
+    fetch_profile_for_account_with_ttl(client, account, PROFILE_CACHE_TTL_SECS).await
+}
+
+async fn fetch_profile_for_account_with_ttl(
+    client: &Client,
+    account: &AccountRecord,
+    ttl_secs: i64,
+) -> Option<Value> {
+    let now = Utc::now();
+    if let Some(cached) = cached_profile_within(account, ttl_secs, now) {
+        return Some(cached);
+    }
+    if is_profile_backed_off(&account.id, now) {
+        return None;
+    }
+    match fetch_profile(client, access_token(account).ok()?).await {
+        Ok(profile) => {
+            store_cached_profile(account, &profile, now);
+            Some(profile)
+        }
+        Err(err) => {
+            let cooldown = if err.contains("429") {
+                PROFILE_429_COOLDOWN_SECS
+            } else {
+                PROFILE_ERR_COOLDOWN_SECS
+            };
+            record_profile_backoff(&account.id, cooldown, now);
+            None
+        }
+    }
 }
 
 fn infer_claude_subscription_and_tier(
@@ -1303,15 +1594,6 @@ async fn home_lock(home: &Path, exclusive: bool) -> Result<fs::File, String> {
 }
 
 /// Switch the CLI login, backing up each existing file and publishing its identity last.
-pub async fn activate_local_account(
-    account: &AccountRecord,
-    profile: Option<&Value>,
-) -> Result<Option<String>, String> {
-    activate_local_account_with_previous(account, profile)
-        .await
-        .map(|(note, _)| note)
-}
-
 pub async fn activate_local_account_with_previous(
     account: &AccountRecord,
     profile: Option<&Value>,
@@ -1765,28 +2047,60 @@ fn access_token(account: &AccountRecord) -> Result<&str, String> {
     .ok_or_else(|| "Claude OAuth 토큰이 없습니다".into())
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub async fn sync_with_mode(
+    client: &Client,
+    account: &mut AccountRecord,
+    mode: super::SyncMode,
+) -> Result<bool, String> {
+    let now = Utc::now();
+    if let Some(deadline) = check_rate_limit(&account.id, mode, now) {
+        let wait_secs = (deadline - now).num_seconds().max(1);
+        return match mode {
+            super::SyncMode::Auto | super::SyncMode::Reset => {
+                tracing::debug!(
+                    "Skipping Claude {:?} sync for {} (429 backoff active, {}s remaining)",
+                    mode,
+                    account.id,
+                    wait_secs
+                );
+                Ok(false)
+            }
+            super::SyncMode::Manual => Err("Claude API HTTP 429 Too Many Requests".to_owned()),
+        };
+    }
+
     if account.source == AccountSource::LocalAuto {
         pull_active_local_credentials(account).await;
     }
     if refresh_due(account, Utc::now().timestamp()) {
-        refresh_oauth_token_with_local_sync(client, account).await?;
+        if let Err(err) = refresh_oauth_token_with_local_sync(client, account).await {
+            if err.contains("429") {
+                record_429(&account.id, None, Utc::now());
+            }
+            return Err(err);
+        }
     }
 
+    let account_id = account.id.clone();
     let token = access_token(account)?.to_owned();
-    let mut usage = fetch_usage(client, &token).await?;
+    let mut usage = fetch_usage_checked(client, &account_id, &token).await?;
     if usage.is_none() {
         // The CLI may have rotated the selected account while the usage request was in flight.
         if let Some(fresh) = pull_active_local_credentials(account)
             .await
             .filter(|t| t != &token)
         {
-            usage = fetch_usage(client, &fresh).await?;
+            usage = fetch_usage_checked(client, &account_id, &fresh).await?;
         }
     }
     if usage.is_none() && can_refresh_account(account) {
-        refresh_oauth_token_with_local_sync(client, account).await?;
-        usage = fetch_usage(client, access_token(account)?).await?;
+        if let Err(err) = refresh_oauth_token_with_local_sync(client, account).await {
+            if err.contains("429") {
+                record_429(&account.id, None, Utc::now());
+            }
+            return Err(err);
+        }
+        usage = fetch_usage_checked(client, &account_id, access_token(account)?).await?;
     }
     let usage_val = usage.ok_or_else(|| "Claude API HTTP 401 Unauthorized".to_owned())?;
 
@@ -1824,8 +2138,16 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         }
     }
 
-    // Optional profile enrichment
-    if let Some(profile) = fetch_profile_for_account(client, account).await {
+    // Optional profile enrichment (throttled to 6h for Auto/Reset and 10m for Manual so
+    // routine usage syncs never double-hit Anthropic's OAuth endpoints while plan/billing updates stay fresh).
+    let profile_now = Utc::now();
+    let profile_ttl = profile_ttl_for_sync_mode(mode);
+    let has_fresh_cache = cached_profile_within(account, profile_ttl, profile_now).is_some();
+    let in_profile_backoff = is_profile_backed_off(&account.id, profile_now);
+    if should_fetch_profile_during_sync(account, has_fresh_cache, in_profile_backoff)
+        && let Some(profile) =
+            fetch_profile_for_account_with_ttl(client, account, profile_ttl).await
+    {
         if let Some(email) = profile
             .pointer("/account/email")
             .or_else(|| profile.pointer("/account/email_address"))
@@ -1867,39 +2189,123 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         apply_profile_billing(&profile, account);
     }
 
-    Ok(())
+    Ok(true)
 }
 
-/// Infers Claude's monthly Stripe billing anchor day and active status from `/api/oauth/profile`
-/// (`organization.current_period_end` / `subscription_created_at` & `subscription_status`).
-/// Never overwrites manual edits, and avoids misclassifying an initial free-account signup stub
-/// (`subscription_created_at` within 120s of `account.created_at`) as a paid upgrade renewal day.
+const RENEWAL_KEYS: &[&str] = &[
+    "current_period_end",
+    "next_billing_date",
+    "billing_period_end",
+    "subscription_renews_at",
+    "renews_at",
+];
+const END_KEYS: &[&str] = &["cancels_at", "cancel_at", "subscription_ends_at", "ends_at"];
+
+fn billing_fields<'a>(
+    sections: &'a [Option<&'a Value>],
+    keys: &'a [&'a str],
+) -> impl Iterator<Item = &'a Value> {
+    keys.iter().flat_map(move |key| {
+        sections
+            .iter()
+            .flatten()
+            .filter_map(move |section| section.get(*key))
+    })
+}
+
+fn billing_date(value: &Value) -> Option<NaiveDate> {
+    let instant = if let Some(text) = value.as_str().map(str::trim) {
+        if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+            return (text.len() == 10).then_some(date);
+        }
+        DateTime::parse_from_rfc3339(text).ok()?.to_utc()
+    } else {
+        let seconds = value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|n| n.floor() as i64))?;
+        DateTime::from_timestamp(seconds, 0)?
+    };
+    // Reject out-of-range epochs (including contemporary millisecond timestamps).
+    if !(0..=9999).contains(&instant.year()) {
+        return None;
+    }
+    let date = instant.with_timezone(&Local).date_naive();
+    (0..=9999).contains(&date.year()).then_some(date)
+}
+
+fn billing_auto_renew(sections: &[Option<&Value>]) -> Option<bool> {
+    let cancel_flags = || {
+        billing_fields(
+            sections,
+            &["cancel_at_period_end", "subscription_cancel_at_period_end"],
+        )
+        .filter_map(Value::as_bool)
+    };
+    let renew_flags =
+        || billing_fields(sections, &["will_renew", "auto_renew"]).filter_map(Value::as_bool);
+    let statuses = || {
+        billing_fields(sections, &["subscription_status", "status"])
+            .filter_map(|value| nonempty(value.as_str()))
+    };
+    if cancel_flags().any(|v| v)
+        || renew_flags().any(|v| !v)
+        || billing_fields(sections, &["cancels_at", "cancel_at", "ends_at"])
+            .any(|v| billing_date(v).is_some())
+        || statuses().any(|s| {
+            ["canceled", "cancelled", "expired"]
+                .iter()
+                .any(|end| s.eq_ignore_ascii_case(end))
+        })
+    {
+        return Some(false);
+    }
+    if statuses().any(|s| s.eq_ignore_ascii_case("active") || s.eq_ignore_ascii_case("trialing")) {
+        return Some(true);
+    }
+    (renew_flags().next().is_some() || cancel_flags().next().is_some()).then_some(true)
+}
+
+fn exact_billing_date(sections: &[Option<&Value>], auto_renew: bool) -> Option<NaiveDate> {
+    let (first, second) = if auto_renew {
+        (RENEWAL_KEYS, END_KEYS)
+    } else {
+        (END_KEYS, RENEWAL_KEYS)
+    };
+    billing_fields(sections, first)
+        .chain(billing_fields(sections, second))
+        .find_map(billing_date)
+}
+
+/// Prefer exact OAuth dates. Claude web auto-sync can also supply an exact date
+/// when the profile contains only a monthly anchor or a free-account signup stub.
 fn apply_profile_billing(profile: &Value, account: &mut AccountRecord) {
     if account.billing.renewal_source.as_deref() == Some("manual") {
         return;
     }
-    let Some(org) = profile.get("organization").and_then(Value::as_object) else {
+    let Some(org) = profile.get("organization") else {
         return;
     };
-    let status = org
-        .get("subscription_status")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if let Some(ref st) = status {
-        account.billing.auto_renew = st == "active" || st == "trialing";
+    let sections = [Some(org), org.get("subscription"), org.get("billing")];
+    let auto_renew = billing_auto_renew(&sections).unwrap_or_else(|| {
+        // Preserve OAuth's inactive status for other reported subscription states.
+        let has_status = billing_fields(&sections, &["subscription_status", "status"])
+            .any(|v| nonempty(v.as_str()).is_some());
+        !has_status && account.billing.auto_renew
+    });
+    if let Some(date) = exact_billing_date(&sections, auto_renew) {
+        account.billing.renewal_day = Some(date.day() as u8);
+        account.billing.next_renewal_date = Some(date.to_string());
+        account.billing.auto_renew = auto_renew;
+        account.billing.renewal_source = Some("api".into());
+        return;
     }
-    for renew_key in ["current_period_end", "subscription_renews_at", "renews_at"] {
-        if let Some(renew_str) = org.get(renew_key).and_then(Value::as_str) {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(renew_str) {
-                let local_dt = dt.with_timezone(&Local);
-                account.billing.renewal_day = Some(local_dt.day() as u8);
-                account.billing.next_renewal_date =
-                    Some(local_dt.format("%Y-%m-%d").to_string());
-                account.billing.renewal_source = Some("api".into());
-                return;
-            }
-        }
+    if !matches!(
+        account.billing.renewal_source.as_deref(),
+        None | Some("api_anchor")
+    ) {
+        return;
     }
+    account.billing.auto_renew = auto_renew;
     if let Some(created_str) = org.get("subscription_created_at").and_then(Value::as_str) {
         if let Ok(dt) = DateTime::parse_from_rfc3339(created_str) {
             let is_signup_stub = profile
@@ -1921,6 +2327,259 @@ fn apply_profile_billing(profile: &Value, account: &mut AccountRecord) {
             account.billing.renewal_source = Some("api_anchor".into());
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeWebBillingMatch {
+    pub next_renewal_date: String,
+    pub renewal_day: u8,
+    pub auto_renew: bool,
+    pub plan_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ClaudeWebBillingParseOutcome {
+    #[serde(skip)]
+    Matched(ClaudeWebBillingMatch),
+    EmailMismatch {
+        expected_email: String,
+        detected_email: String,
+    },
+    AccountMismatch {
+        expected_org_uuid: String,
+        detected_org_uuid: String,
+    },
+    NotFound,
+}
+
+fn subscription_billing(json: &Value) -> Option<ClaudeWebBillingMatch> {
+    let sections = [
+        Some(json),
+        json.get("subscription"),
+        json.get("billing"),
+        json.get("active_subscription"),
+        json.get("stripe_subscription"),
+    ];
+    let auto_renew = billing_auto_renew(&sections).unwrap_or(true);
+    let date = exact_billing_date(&sections, auto_renew)?;
+    let plan_title = billing_fields(
+        &sections,
+        &[
+            "plan_display_name",
+            "plan_name",
+            "product_name",
+            "plan",
+            "tier",
+        ],
+    )
+    .find_map(|value| nonempty(value.as_str()));
+    Some(ClaudeWebBillingMatch {
+        next_renewal_date: date.to_string(),
+        renewal_day: date.day() as u8,
+        auto_renew,
+        plan_title: plan_title.map(str::to_owned),
+    })
+}
+
+fn billing_cue(text: &str) -> Option<(usize, bool)> {
+    const END: &[&str] = &[
+        "will end",
+        "ends on",
+        "cancels on",
+        "cancel on",
+        "expires on",
+        "will not renew",
+        "won't renew",
+        "won’t renew",
+        "canceled",
+        "cancelled",
+        "auto-renew off",
+        "종료 예정",
+        "구독이 종료",
+        "구독 종료",
+        "해지 예정",
+        "취소 예정",
+        "갱신 취소",
+        "만료",
+    ];
+    const RENEW: &[&str] = &[
+        "will renew",
+        "renews",
+        "next billing",
+        "next payment",
+        "billing date",
+        "auto-renew",
+        "다음 결제",
+        "결제 예정",
+        "자동 갱신",
+        "갱신 예정",
+        "갱신일",
+        "결제일",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let first = |cues: &[&str]| cues.iter().filter_map(|cue| lower.find(cue)).min();
+    first(END)
+        .map(|i| (i, false))
+        .or_else(|| first(RENEW).map(|i| (i, true)))
+}
+
+fn dom_plan_title(text: &str) -> Option<String> {
+    let mut after_claude = false;
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if let Some(plan) = ["Ultra", "Max", "Pro"]
+            .into_iter()
+            .find(|p| p.eq_ignore_ascii_case(word))
+        {
+            return Some(if after_claude {
+                format!("Claude {plan}")
+            } else {
+                plan.to_owned()
+            });
+        }
+        after_claude = word.eq_ignore_ascii_case("Claude");
+    }
+    None
+}
+
+/// Parse one date at a word boundary and keep the remainder for date-only DOM labels.
+fn dom_date_at(text: &str, today: NaiveDate) -> Option<(NaiveDate, &str)> {
+    use chrono::format::{Parsed, StrftimeItems, parse_and_remainder};
+
+    let formats: &[&str] = if text
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+    {
+        &["%Y-%m-%d", "%Y. %m. %d", "%Y/%m/%d", "%Y년 %m월 %d일"]
+    } else if text.starts_with(|c: char| c.is_ascii_digit()) {
+        &["%d %B %Y", "%m월 %d일"]
+    } else {
+        &["%B %d, %Y", "%B %d"]
+    };
+    for fmt in formats {
+        let mut parsed = Parsed::new();
+        let Ok(rest) = parse_and_remainder(&mut parsed, text, StrftimeItems::new(fmt)) else {
+            continue;
+        };
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if parsed.year().is_none() {
+            let yesterday = today.pred_opt()?;
+            let already_passed = (today.year(), parsed.month()?, parsed.day()?)
+                < (yesterday.year(), yesterday.month(), yesterday.day());
+            parsed
+                .set_year(i64::from(today.year()) + i64::from(already_passed))
+                .ok()?;
+        }
+        return Some((parsed.to_naive_date().ok()?, rest));
+    }
+    None
+}
+
+fn dom_billing_dates(text: &str, today: NaiveDate) -> impl DoubleEndedIterator<Item = NaiveDate> {
+    text.char_indices().filter_map(move |(i, c)| {
+        if !c.is_ascii_alphanumeric()
+            || i > 0 && text.as_bytes()[i - 1].is_ascii_alphanumeric()
+            || text[..i].trim_end().ends_with('년')
+        {
+            return None;
+        }
+        dom_date_at(&text[i..], today).map(|(date, _)| date)
+    })
+}
+
+fn billing_statements(text: &str) -> impl Iterator<Item = &str> {
+    // Keep the periods inside a Korean numeric date (e.g. "2027. 1. 5.").
+    text.match_indices(['\n', '.', '!', '?', ';'])
+        .filter(|&(i, sep)| {
+            !(sep == "."
+                && text[..i].ends_with(|c: char| c.is_ascii_digit())
+                && text[i + 1..].trim_start_matches([' ', '\t']).starts_with(|c: char| {
+                    c.is_ascii_digit() || c == '에'
+                }))
+        })
+        .chain(std::iter::once((text.len(), "")))
+        .scan(0, |start, (end, sep)| {
+            let statement = text[*start..end].trim();
+            *start = end + sep.len();
+            Some(statement)
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn dom_billing(text: &str, today: NaiveDate) -> Option<ClaudeWebBillingMatch> {
+    let mut statements = billing_statements(text).peekable();
+    let mut candidate = None;
+    while let Some(statement) = statements.next() {
+        let Some((cue, auto_renew)) = billing_cue(statement) else {
+            continue;
+        };
+        let (before, after) = statement.split_at(cue);
+        let date = dom_billing_dates(after, today)
+            .next()
+            .or_else(|| dom_billing_dates(before, today).next_back())
+            .or_else(|| {
+                // The WebView can put the label and its value on adjacent lines.
+                let (date, rest) = dom_date_at(statements.peek()?, today)?;
+                rest.trim().is_empty().then_some(date)
+            });
+        if let Some(date) = date {
+            if candidate.is_none() || !auto_renew {
+                candidate = Some((statement, date, auto_renew));
+            }
+            if !auto_renew {
+                break;
+            }
+        }
+    }
+    let (statement, date, auto_renew) = candidate?;
+    Some(ClaudeWebBillingMatch {
+        next_renewal_date: date.to_string(),
+        renewal_day: date.day() as u8,
+        auto_renew,
+        plan_title: dom_plan_title(statement).or_else(|| dom_plan_title(text)),
+    })
+}
+
+pub fn parse_claude_web_billing(
+    expected_email: Option<&str>,
+    expected_org_uuid: Option<&str>,
+    detected_email: Option<&str>,
+    detected_org_uuid: Option<&str>,
+    subscription_json: Option<&Value>,
+    body_text: Option<&str>,
+) -> ClaudeWebBillingParseOutcome {
+    use ClaudeWebBillingParseOutcome::*;
+    let org_pair = nonempty(expected_org_uuid).zip(nonempty(detected_org_uuid));
+    if let Some((expected, detected)) = org_pair {
+        if !expected.eq_ignore_ascii_case(detected) {
+            return AccountMismatch {
+                expected_org_uuid: expected.to_owned(),
+                detected_org_uuid: detected.to_owned(),
+            };
+        }
+    }
+    if let Some(expected) = nonempty(expected_email) {
+        match nonempty(detected_email) {
+            Some(detected) if !expected.eq_ignore_ascii_case(detected) => {
+                return EmailMismatch {
+                    expected_email: expected.to_owned(),
+                    detected_email: detected.to_owned(),
+                };
+            }
+            None if org_pair.is_none() => return NotFound,
+            _ => {}
+        }
+    }
+    subscription_json
+        .and_then(subscription_billing)
+        .or_else(|| dom_billing(body_text?, Local::now().date_naive()))
+        .map_or(NotFound, Matched)
 }
 
 /// Redeem a Claude `cedar_ember` Banked Reset credit via Anthropic's reset_rate_limits endpoint.
@@ -1945,9 +2604,9 @@ pub async fn consume_reset_credit(
     let org_uuid = match organization_uuid(account, None) {
         Some(uuid) => uuid.to_owned(),
         None => {
-            let profile = fetch_profile(client, &token)
+            let profile = fetch_profile_for_account(client, account)
                 .await
-                .map_err(|e| format!("Claude Organization UUID 조회 실패: {e}"))?;
+                .ok_or("Claude Organization UUID 조회 실패. 계정을 한 번 새로고침한 뒤 다시 시도해 주세요.")?;
             let uuid = string_at(Some(&profile), "/organization/uuid")
                 .or_else(|| string_at(Some(&profile), "/organization/id"))
                 .ok_or("Claude Organization UUID를 확인하지 못했습니다. 계정을 한 번 새로고침한 뒤 다시 시도해 주세요.")?
@@ -1999,6 +2658,10 @@ pub async fn consume_reset_credit(
 
     match outcome {
         "reset" => Ok("Claude Banked Reset 발동 완료! 한도가 초기화되었습니다.".into()),
+        "not_limited" if account.is_weekly_only() => Err(
+            "현재 주간 한도에 도달하지 않아 발동할 수 없습니다 (주간 한도가 0%일 때 사용 가능)."
+                .into(),
+        ),
         "not_limited" => Err(
             "현재 한도에 도달하지 않아 발동할 수 없습니다 (5h 또는 주간 한도가 0%일 때 사용 가능)."
                 .into(),
@@ -2228,8 +2891,48 @@ where
     .await
 }
 
+enum UsageFetch {
+    Ok(Value),
+    Unauthorized,
+    RateLimited {
+        status: reqwest::StatusCode,
+        retry_after_header: Option<String>,
+    },
+}
+
+/// Paces usage calls and tracks per-account 429 backoff while letting 401 recover credentials.
+async fn fetch_usage_checked(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+) -> Result<Option<Value>, String> {
+    pace_usage_request().await;
+    match fetch_usage(client, token).await? {
+        UsageFetch::Ok(val) => {
+            clear_429(account_id);
+            Ok(Some(val))
+        }
+        UsageFetch::Unauthorized => Ok(None),
+        UsageFetch::RateLimited {
+            status,
+            retry_after_header,
+        } => {
+            let now = Utc::now();
+            let state = record_429(account_id, retry_after_header.as_deref(), now);
+            bump_usage_pace_after_429().await;
+            let wait_secs = (state.auto_retry_after - now).num_seconds().max(0);
+            tracing::warn!(
+                "Claude usage API returned {status} for {account_id} (streak={}, auto backoff={}s)",
+                state.consecutive_429s,
+                wait_secs
+            );
+            Err(format!("Claude API HTTP {status}"))
+        }
+    }
+}
+
 /// A 401 permits credential recovery. Propagate other errors without retrying.
-async fn fetch_usage(client: &Client, token: &str) -> Result<Option<Value>, String> {
+async fn fetch_usage(client: &Client, token: &str) -> Result<UsageFetch, String> {
     let resp = client
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -2241,14 +2944,25 @@ async fn fetch_usage(client: &Client, token: &str) -> Result<Option<Value>, Stri
         .map_err(|e| super::format_network_error("Claude", &e))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Ok(None);
+        return Ok(UsageFetch::Unauthorized);
+    }
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_header = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        return Ok(UsageFetch::RateLimited {
+            status: resp.status(),
+            retry_after_header,
+        });
     }
     if !resp.status().is_success() {
         return Err(format!("Claude API HTTP {}", resp.status()));
     }
     resp.json::<Value>()
         .await
-        .map(Some)
+        .map(UsageFetch::Ok)
         .map_err(|e| format!("Claude 응답 파싱 실패: {e}"))
 }
 
@@ -2270,10 +2984,15 @@ async fn fetch_profile(client: &Client, token: &str) -> Result<Value, String> {
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
-fn parse_one_window(v: &Value, id: &str, label: &str, secs: u64) -> Option<QuotaWindow> {
-    let obj = v.as_object()?;
-    let used = obj.get("utilization").and_then(Value::as_f64)?;
-    let resets_at = obj
+fn parse_one_window(
+    v: &Value,
+    usage_key: &str,
+    id: &str,
+    label: &str,
+    secs: u64,
+) -> Option<QuotaWindow> {
+    let used = v.get(usage_key).and_then(Value::as_f64)?;
+    let resets_at = v
         .get("resets_at")
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -2306,39 +3025,49 @@ fn parse_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
         ("seven_day_oauth_apps", "OAuth Apps Weekly", SEVEN_D),
     ] {
         if let Some(v) = obj.get(key) {
-            if let Some(w) = parse_one_window(v, key, label, secs) {
+            if let Some(w) = parse_one_window(v, "utilization", key, label, secs) {
                 windows.push(w);
             }
         }
     }
 
     if let Some(limits) = obj.get("limits").and_then(Value::as_array) {
-        for (i, lim) in limits.iter().enumerate() {
+        for lim in limits {
             if lim.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
                 continue;
             }
-            let Some(model) = lim.pointer("/scope/model/display_name").and_then(Value::as_str)
+            let Some(model) = lim
+                .pointer("/scope/model/display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
             else {
                 continue;
             };
-            let Some(used) = lim.get("percent").and_then(Value::as_f64) else {
+            let slug = model
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-")
+                .to_lowercase();
+            let id = format!("claude-{slug}-weekly");
+            if slug.is_empty() || windows.iter().any(|w| w.id == id) {
                 continue;
-            };
-            let resets_at = lim
-                .get("resets_at")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc));
-            windows.push(QuotaWindow {
-                id: format!("claude-limit-{i}"),
-                label: format!("{model} Weekly"),
-                remaining_percent: Some((100.0 - used).clamp(0.0, 100.0)),
-                used_percent: Some(used.clamp(0.0, 100.0)),
-                window_seconds: Some(SEVEN_D),
-                resets_at,
-                extra_note: None,
-            });
+            }
+            if let Some(w) = parse_one_window(lim, "percent", &id, &format!("{model} Weekly"), SEVEN_D)
+            {
+                windows.push(w);
+            }
         }
+    }
+
+    // A scoped Fable limit may include a model version in its slug.
+    let has_fable = windows.iter().any(|w| w.id.split('-').any(|part| part == "fable"));
+    if !has_fable
+        && let Some(w) = obj.get("seven_day_overage_included").and_then(|v| {
+            parse_one_window(v, "utilization", "claude-fable-weekly", "Fable Weekly", SEVEN_D)
+        })
+    {
+        windows.push(w);
     }
 
     Ok(windows)
@@ -2434,6 +3163,9 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
                 grant_id: Some(grant_id.to_owned()),
                 usable_now,
                 use_requires_limit,
+                effective_expires_at: None,
+                cutoff_by_subscription: None,
+                survival_policy: None,
             });
         }
     }
@@ -2492,6 +3224,9 @@ fn five_hour_command(bin: &Path, enriched_path: &str, token: &str) -> Command {
 /// `--disable-slash-commands`, `--tools ""`, and `--model haiku` in `/tmp` so ZERO chat
 /// history or project hooks are touched. Falls back to the OAuth Messages API if CLI is absent.
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
+    if account.is_weekly_only() {
+        return Err(super::WEEKLY_ONLY_START_ERROR.into());
+    }
     if refresh_due(account, Utc::now().timestamp()) {
         // A token near expiry can still be used if proactive refresh is unavailable.
         let _ = refresh_oauth_token_with_local_sync(client, account).await;
@@ -2533,6 +3268,14 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
         .await
         .map_err(|e| super::format_network_error("Claude 5h 시동", &e))?;
 
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        record_429(&account.id, retry_after.as_deref(), Utc::now());
+    }
     if !resp.status().is_success() {
         return Err(format!("Claude 5h 시동 거부 (HTTP {})", resp.status()));
     }
@@ -2542,6 +3285,8 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Session5hMode;
+    use crate::providers::find_idle_5h_windows;
     use chrono::Duration;
     use std::{cell::Cell, future::ready};
 
@@ -2570,6 +3315,108 @@ mod tests {
                 "expires_at": 1796412821, "external_account_id": "org-a"
             }
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ultra_weekly_only_payload_rejects_both_timer_entry_points() {
+        let mut account = fixture_account();
+        account.plan = Some("Claude Ultra".into());
+        account.billing.monthly_cost = Some(200.0);
+        // Empty credentials keep the fixture connected and make token lookup fail if reached.
+        account.credentials = Some(serde_json::from_value(json!({})).unwrap());
+        account.windows = parse_windows(&json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 25},
+            "seven_day_overage_included": {"utilization": 60}
+        })).unwrap();
+        assert_eq!(account.windows.len(), 2);
+        assert_eq!(account.windows[0].id, "seven_day");
+        let fable = &account.windows[1];
+        assert_eq!(fable.id, "claude-fable-weekly");
+        assert_eq!(fable.label, "Fable Weekly");
+        assert_eq!(fable.remaining_percent, Some(40.0));
+        assert_eq!(account.session_5h_mode(), Session5hMode::WeeklyOnly);
+        account.windows.push(QuotaWindow {
+            id: "manual-session".into(),
+            label: "Session (5h)".into(),
+            used_percent: Some(0.0),
+            remaining_percent: Some(100.0),
+            resets_at: None,
+            window_seconds: Some(18_000),
+            extra_note: None,
+        });
+        assert_eq!(account.session_5h_mode(), Session5hMode::WeeklyOnly);
+        assert!(find_idle_5h_windows(&account, Utc::now()).is_empty());
+        let client = Client::new();
+        let expected = Err(crate::providers::WEEKLY_ONLY_START_ERROR.to_owned());
+        assert_eq!(
+            crate::providers::start_5h_window(&client, &mut account, None).await,
+            expected
+        );
+        assert_eq!(start_5h_window(&client, &mut account).await, expected);
+    }
+
+    #[test]
+    fn max_5x_needs_a_reported_idle_five_hour_window() {
+        let mut account = fixture_account();
+        account.plan = Some("Max 5x".into());
+        let mut payload = json!({"seven_day": {"utilization": 10}});
+        account.windows = parse_windows(&payload).unwrap();
+        assert_eq!(account.session_5h_mode(), Session5hMode::Capped);
+        assert!(find_idle_5h_windows(&account, Utc::now()).is_empty());
+
+        payload["five_hour"] = json!({"utilization": 0, "resets_at": null});
+        account.windows = parse_windows(&payload).unwrap();
+        assert_eq!(account.session_5h_mode(), Session5hMode::Capped);
+        assert_eq!(
+            find_idle_5h_windows(&account, Utc::now()),
+            vec![("five_hour".into(), "Session (5h)".into())]
+        );
+    }
+
+    #[test]
+    fn reordered_scoped_limits_keep_their_ids_and_take_precedence_over_legacy_fable() {
+        let fable = json!({
+            "kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable"}}, "percent": 30
+        });
+        let sonnet = json!({
+            "kind": "weekly_scoped", "scope": {"model": {"display_name": "Sonnet 4.5"}}, "percent": 10
+        });
+        for limits in [json!([fable, sonnet]), json!([sonnet, fable])] {
+            let windows = parse_windows(&json!({
+                "seven_day_overage_included": {"utilization": 90},
+                "limits": limits
+            })).unwrap();
+            assert_eq!(windows.len(), 2);
+            for (id, remaining) in [
+                ("claude-fable-weekly", 70.0),
+                ("claude-sonnet-4-5-weekly", 90.0),
+            ] {
+                let w = windows.iter().find(|w| w.id == id).unwrap();
+                assert_eq!(w.remaining_percent, Some(remaining));
+                assert_eq!(w.window_seconds, Some(604_800));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_fable_is_used_only_when_scoped_fable_is_missing_or_unusable() {
+        let mut payload = json!({
+            "seven_day_overage_included": {"utilization": 90},
+            "limits": [{
+                "kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable 5.2"}},
+                "percent": null
+            }]
+        });
+        let fallback = parse_windows(&payload).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "claude-fable-weekly");
+        assert_eq!(fallback[0].used_percent, Some(90.0));
+        payload["limits"][0]["percent"] = json!(0);
+        let scoped = parse_windows(&payload).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, "claude-fable-5-2-weekly");
+        assert_eq!(scoped[0].used_percent, Some(0.0));
     }
 
     #[test]
@@ -3933,6 +4780,298 @@ mod tests {
         assert!(resets[1].label.contains("#2"));
     }
 
+    fn expected_web_bill(
+        date: &str,
+        auto_renew: bool,
+        plan: Option<&str>,
+    ) -> ClaudeWebBillingParseOutcome {
+        ClaudeWebBillingParseOutcome::Matched(ClaudeWebBillingMatch {
+            next_renewal_date: date.into(),
+            renewal_day: date.parse::<NaiveDate>().unwrap().day() as u8,
+            auto_renew,
+            plan_title: plan.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn web_subscription_prefers_structured_dates_and_converts_instants_to_local_time() {
+        let instant = DateTime::from_timestamp(1797552000, 0).unwrap();
+        let local = instant.with_timezone(&Local).date_naive().to_string();
+        for (section, key, value) in [
+            (None, "current_period_end", json!(instant.to_rfc3339())),
+            (Some("subscription"), "next_billing_date", json!(1797552000)),
+            (Some("billing"), "billing_period_end", json!(1797552000.75)),
+            (
+                Some("active_subscription"),
+                "subscription_renews_at",
+                json!(instant.to_rfc3339()),
+            ),
+            (Some("stripe_subscription"), "renews_at", json!(1797552000)),
+        ] {
+            let fields = json!({key: value, "plan_name": "Synthetic tier", "status": "trialing"});
+            let payload = section.map_or_else(|| fields.clone(), |name| json!({name: fields}));
+            let body = "Your subscription will end on Dec 28, 2026";
+            assert_eq!(
+                parse_claude_web_billing(None, None, None, None, Some(&payload), Some(body)),
+                expected_web_bill(&local, true, Some("Synthetic tier")),
+                "{key} in {section:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_subscription_cancellation_wins_across_sections_and_prefers_end_date() {
+        for signal in [
+            json!({"cancel_at_period_end": true}),
+            json!({"will_renew": false}),
+            json!({"auto_renew": false}),
+            json!({"status": "CANCELED"}),
+            json!({"status": "cancelled"}),
+            json!({"status": "expired"}),
+            json!({"cancels_at": "2026-12-28"}),
+            json!({"cancel_at": "2026-12-28"}),
+            json!({"ends_at": "2026-12-28"}),
+        ] {
+            let payload = json!({
+                "status": "active", "will_renew": true, "current_period_end": "2027-01-05",
+                "stripe_subscription": signal,
+                "billing": {"subscription_ends_at": "2026-12-28", "plan_display_name": "Claude Pro"}
+            });
+            assert_eq!(
+                parse_claude_web_billing(None, None, None, None, Some(&payload), None),
+                expected_web_bill("2026-12-28", false, Some("Claude Pro")),
+                "{signal}"
+            );
+        }
+        let payload = json!({
+            "current_period_end": "invalid", "ends_at": null, "cancels_at": false,
+            "subscription": {"current_period_end": "2027-01-05", "subscription_ends_at": "2026-12-28"}
+        });
+        assert_eq!(
+            parse_claude_web_billing(None, None, None, None, Some(&payload), None),
+            expected_web_bill("2027-01-05", true, None)
+        );
+    }
+
+    #[test]
+    fn web_dom_parses_english_and_korean_billing_statements() {
+        for (body, date, renew, title) in [
+            (
+                "Your Claude Ultra plan will renew on Jan 5, 2027",
+                "2027-01-05",
+                true,
+                Some("Claude Ultra"),
+            ),
+            (
+                "Your subscription will end on Dec 28, 2026",
+                "2026-12-28",
+                false,
+                None,
+            ),
+            ("다음 결제일: 2027년 1월 5일", "2027-01-05", true, None),
+            (
+                "2026년 12월 28일에 구독이 종료됩니다",
+                "2026-12-28",
+                false,
+                None,
+            ),
+            ("2026. 12. 28.에 구독이 종료됩니다", "2026-12-28", false, None),
+            (
+                "Max\nNext payment: January 5, 2027",
+                "2027-01-05",
+                true,
+                Some("Max"),
+            ),
+            (
+                "Your Pro plan renews on 15 Dec 2026.",
+                "2026-12-15",
+                true,
+                Some("Pro"),
+            ),
+            (
+                "Claude Max\nBilling date\n2027-01-05",
+                "2027-01-05",
+                true,
+                Some("Claude Max"),
+            ),
+            (
+                "Ultra 자동 갱신 취소 예정: 2026. 12. 28.",
+                "2026-12-28",
+                false,
+                Some("Ultra"),
+            ),
+            (
+                "Claude Pro will not renew on 2026/12/28",
+                "2026-12-28",
+                false,
+                Some("Claude Pro"),
+            ),
+            (
+                "Invoice 2025-11-30. Next billing: 2026.12.15",
+                "2026-12-15",
+                true,
+                None,
+            ),
+            (
+                "Paid Dec 5, 2026, renews on Jan 5, 2027",
+                "2027-01-05",
+                true,
+                None,
+            ),
+            (
+                "Next payment Jan 5, 2027. Plan ends on Dec 28, 2026.",
+                "2026-12-28",
+                false,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                parse_claude_web_billing(None, None, None, None, Some(&json!({})), Some(body)),
+                expected_web_bill(date, renew, title),
+                "{body}"
+            );
+        }
+        for body in [
+            "Invoice 2027-01-05",
+            "Profile created Jan 5, 2027. Next billing date pending.",
+            "Next payment\nInvoice issued Jan 5, 2027",
+            "Next billing: 2027-02-30",
+        ] {
+            assert_eq!(
+                parse_claude_web_billing(None, None, None, None, None, Some(body)),
+                ClaudeWebBillingParseOutcome::NotFound,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn yearless_web_dates_allow_yesterday_and_roll_older_dates_forward() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        for (body, date) in [
+            ("Next billing Jan 5", "2027-01-05"),
+            ("Next billing Dec 14", "2027-12-14"),
+            ("12월 15일 결제 예정", "2026-12-15"),
+            ("12월 16일 자동 갱신", "2026-12-16"),
+        ] {
+            assert_eq!(
+                dom_billing(body, today).unwrap().next_renewal_date,
+                date,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_identity_requires_confirmation_and_either_mismatch_vetoes_both_paths() {
+        use ClaudeWebBillingParseOutcome::*;
+        let payload = json!({"next_billing_date": "2027-01-05"});
+        for json in [None, Some(&payload)] {
+            let parse = |email, org| {
+                parse_claude_web_billing(
+                    Some("test@example.test"),
+                    Some("org-a"),
+                    email,
+                    org,
+                    json,
+                    Some("Next payment: Jan 5, 2027"),
+                )
+            };
+            for identity in [(None, None), (Some(" "), Some(""))] {
+                assert_eq!(parse(identity.0, identity.1), NotFound);
+            }
+            for identity in [(Some(" TEST@example.test "), None), (None, Some(" ORG-A "))] {
+                assert_eq!(
+                    parse(identity.0, identity.1),
+                    expected_web_bill("2027-01-05", true, None)
+                );
+            }
+            assert_eq!(
+                parse(Some("other@example.test"), Some("org-a")),
+                EmailMismatch {
+                    expected_email: "test@example.test".into(),
+                    detected_email: "other@example.test".into()
+                }
+            );
+            for email in [Some("test@example.test"), Some("other@example.test")] {
+                assert_eq!(
+                    parse(email, Some("org-b")),
+                    AccountMismatch {
+                        expected_org_uuid: "org-a".into(),
+                        detected_org_uuid: "org-b".into()
+                    }
+                );
+            }
+            assert_eq!(
+                parse_claude_web_billing(
+                    Some("test@example.test"),
+                    None,
+                    None,
+                    Some("org-a"),
+                    json,
+                    Some("Next payment: Jan 5, 2027")
+                ),
+                NotFound
+            );
+        }
+    }
+
+    #[test]
+    fn profile_uses_the_nested_cancel_epoch_before_the_organization_period_end() {
+        let epoch = 1_797_552_000;
+        let local = DateTime::from_timestamp(epoch, 0).unwrap().with_timezone(&Local);
+        let profile = json!({"organization": {
+            "current_period_end": "2027-01-05",
+            "subscription_status": "active",
+            "subscription": {"cancel_at": epoch as f64 + 0.75}
+        }});
+        let mut account = fixture_account();
+        apply_profile_billing(&profile, &mut account);
+        assert_eq!(account.billing.next_renewal_date, Some(local.date_naive().to_string()));
+        assert_eq!(account.billing.renewal_day, Some(local.day() as u8));
+        assert_eq!(account.billing.renewal_source.as_deref(), Some("api"));
+        assert!(!account.billing.auto_renew);
+    }
+
+    #[test]
+    fn profile_preserves_exact_and_manual_billing_until_an_exact_oauth_date_arrives() {
+        let mut profile = json!({"organization": {
+            "subscription_created_at": "2024-08-15T11:00:00Z", "subscription_status": "active"
+        }});
+        for source in ["claude_web", "play_store", "api", "manual"] {
+            let mut acc = fixture_account();
+            acc.billing.renewal_source = Some(source.into());
+            acc.billing.renewal_day = Some(5);
+            acc.billing.next_renewal_date = Some("2027-01-05".into());
+            acc.billing.auto_renew = false;
+            apply_profile_billing(&profile, &mut acc);
+            assert_eq!(acc.billing.renewal_source.as_deref(), Some(source));
+            assert_eq!(acc.billing.renewal_day, Some(5));
+            assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2027-01-05"));
+            assert!(!acc.billing.auto_renew);
+
+            let mut exact = profile.clone();
+            exact["organization"]["billing"] = json!({"next_billing_date": "2027-01-07"});
+            apply_profile_billing(&exact, &mut acc);
+            if source == "manual" {
+                assert_eq!(acc.billing.renewal_source.as_deref(), Some("manual"));
+                assert_eq!(acc.billing.renewal_day, Some(5));
+            } else {
+                assert_eq!(acc.billing.renewal_source.as_deref(), Some("api"));
+                assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2027-01-07"));
+                assert!(acc.billing.auto_renew);
+            }
+        }
+        let mut acc = fixture_account();
+        apply_profile_billing(&profile, &mut acc);
+        assert_eq!(acc.billing.renewal_source.as_deref(), Some("api_anchor"));
+        profile["account"] = json!({"created_at": "2024-08-15T10:58:00Z"});
+        apply_profile_billing(&profile, &mut acc);
+        assert_eq!(acc.billing.renewal_source, None);
+        assert_eq!(acc.billing.renewal_day, None);
+        assert_eq!(acc.billing.next_renewal_date, None);
+    }
+
     #[test]
     fn applies_claude_profile_billing_anchor_and_respects_manual_override() {
         let mut acc = AccountRecord {
@@ -3955,6 +5094,7 @@ mod tests {
             last_error: None,
             enabled: true,
             credentials: None,
+            claimed_perks: vec![],
         };
         let profile = json!({
             "organization": {
@@ -3972,5 +5112,149 @@ mod tests {
         acc.billing.renewal_source = Some("manual".into());
         apply_profile_billing(&profile, &mut acc);
         assert_eq!(acc.billing.renewal_day, Some(22));
+
+        // Detect cancel_at_period_end even while subscription_status is still "active"
+        acc.billing.renewal_source = None;
+        let canceling_profile = json!({
+            "organization": {
+                "subscription_status": "active",
+                "cancel_at_period_end": true,
+                "current_period_end": "2026-12-18T12:00:00Z"
+            }
+        });
+        apply_profile_billing(&canceling_profile, &mut acc);
+        assert!(!acc.billing.auto_renew);
+        assert_eq!(acc.billing.next_renewal_date.as_deref(), Some("2026-12-18"));
+        assert_eq!(acc.billing.renewal_source.as_deref(), Some("api"));
+    }
+
+    #[test]
+    fn retry_after_parser_and_429_backoff_enforce_exponential_floors() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after_secs(None, now), None);
+        assert_eq!(parse_retry_after_secs(Some("0"), now), None);
+        assert_eq!(parse_retry_after_secs(Some("-5"), now), None);
+        assert_eq!(parse_retry_after_secs(Some("180"), now), Some(180));
+        assert_eq!(
+            parse_retry_after_secs(Some("Wed, 09 Dec 2026 02:05:00 GMT"), now),
+            Some(300)
+        );
+        assert_eq!(
+            parse_retry_after_secs(Some("Wed, 09 Dec 2026 01:59:00 GMT"), now),
+            None
+        );
+
+        // Retry-After: 0 (or None) still applies 2m -> 5m -> 10m -> 15m auto floor
+        let s1 = compute_429_backoff(0, None, now);
+        assert_eq!((s1.auto_retry_after - now).num_seconds(), 120);
+        assert_eq!((s1.manual_retry_after - now).num_seconds(), 15);
+        assert_eq!(s1.consecutive_429s, 1);
+
+        let s2 = compute_429_backoff(s1.consecutive_429s, None, now);
+        assert_eq!((s2.auto_retry_after - now).num_seconds(), 300);
+
+        let s3 = compute_429_backoff(s2.consecutive_429s, None, now);
+        assert_eq!((s3.auto_retry_after - now).num_seconds(), 600);
+
+        let s4 = compute_429_backoff(s3.consecutive_429s, None, now);
+        assert_eq!((s4.auto_retry_after - now).num_seconds(), 900);
+
+        // Explicit larger Retry-After overrides auto floor (up to 1h) and manual wait (up to 5m)
+        let server_long = compute_429_backoff(0, Some(420), now);
+        assert_eq!((server_long.auto_retry_after - now).num_seconds(), 420);
+        assert_eq!((server_long.manual_retry_after - now).num_seconds(), 300);
+
+        let server_short = compute_429_backoff(0, Some(90), now);
+        assert_eq!((server_short.auto_retry_after - now).num_seconds(), 120);
+        assert_eq!((server_short.manual_retry_after - now).num_seconds(), 90);
+
+        let server_huge = compute_429_backoff(0, Some(99_999), now);
+        assert_eq!((server_huge.auto_retry_after - now).num_seconds(), 3600);
+        assert_eq!((server_huge.manual_retry_after - now).num_seconds(), 300);
+    }
+
+    #[test]
+    fn rate_limit_tracker_separates_auto_and_manual_deadlines_and_clears_on_success() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = format!("claude-rl-test-{}", uuid::Uuid::new_v4());
+        record_429(&id, Some("0"), now);
+        assert!(auto_backoff_deadline(&id, now + Duration::seconds(60)).is_some());
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Reset, now + Duration::seconds(60)).is_some());
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Manual, now + Duration::seconds(10)).is_some());
+        // Manual retry is allowed again after 15s while auto still backs off for 120s
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Manual, now + Duration::seconds(20)).is_none());
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Auto, now + Duration::seconds(119)).is_some());
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Auto, now + Duration::seconds(120)).is_none());
+        clear_429(&id);
+        assert!(check_rate_limit(&id, crate::providers::SyncMode::Auto, now + Duration::seconds(1)).is_none());
+    }
+
+    #[test]
+    fn profile_enrichment_refreshes_on_cache_expiry_and_rejects_anonymous_aliasing() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut acc = fixture_account();
+        acc.id = format!("claude-prof-test-{}", uuid::Uuid::new_v4());
+        acc.last_synced_at = Some(now - Duration::minutes(10));
+
+        // Cold/expired cache MUST refresh even when last_synced_at is recent (fixes infinite staleness!)
+        assert!(should_fetch_profile_during_sync(&acc, false, false));
+        // Fresh cache -> skip
+        assert!(!should_fetch_profile_during_sync(&acc, true, false));
+        // Missing org_uuid -> must fetch unless backed off
+        acc.credentials.as_mut().unwrap().external_account_id = None;
+        assert!(should_fetch_profile_during_sync(&acc, true, false));
+        assert!(!should_fetch_profile_during_sync(&acc, true, true));
+
+        // Manual mode uses 10m TTL while Auto/Reset use 6h TTL
+        assert_eq!(profile_ttl_for_sync_mode(crate::providers::SyncMode::Manual), 600);
+        assert_eq!(profile_ttl_for_sync_mode(crate::providers::SyncMode::Auto), 6 * 3600);
+        assert_eq!(profile_ttl_for_sync_mode(crate::providers::SyncMode::Reset), 6 * 3600);
+
+        // Cache entry matches same owner, misses on owner change, and NEVER matches an anonymous account
+        let mut owner = fixture_account();
+        let entry = ProfileCacheEntry {
+            fetched_at: now - Duration::minutes(30),
+            org_uuid: Some("org-a".into()),
+            email_lower: Some("a@example.test".into()),
+            profile: json!({"account": {"email": "a@example.test"}, "organization": {"uuid": "org-a"}}),
+        };
+        assert!(entry.matches(&owner));
+        assert!(entry.is_fresh_within(PROFILE_CACHE_TTL_SECS, now));
+        assert!(!entry.is_fresh_within(MANUAL_PROFILE_CACHE_TTL_SECS, now));
+        assert!(!entry.is_fresh_within(PROFILE_CACHE_TTL_SECS, now + Duration::hours(6)));
+
+        owner.email = Some("other@example.test".into());
+        assert!(!entry.matches(&owner));
+        owner.email = Some("a@example.test".into());
+        owner.credentials.as_mut().unwrap().external_account_id = Some("org-b".into());
+        assert!(!entry.matches(&owner));
+
+        // Anonymous account (no email, no org) must NOT alias a cached identity
+        let mut anon = fixture_account();
+        anon.email = None;
+        anon.credentials.as_mut().unwrap().external_account_id = None;
+        assert!(!entry.matches(&anon));
+
+        // forget_account_state wipes cache, profile backoff, and 429 rate-limit state together
+        let fresh = fixture_account();
+        let mut tracked = fresh.clone();
+        tracked.id = format!("claude-forget-test-{}", uuid::Uuid::new_v4());
+        store_cached_profile(&tracked, &entry.profile, now);
+        record_profile_backoff(&tracked.id, 600, now);
+        record_429(&tracked.id, None, now);
+        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_some());
+        assert!(is_profile_backed_off(&tracked.id, now));
+        assert!(auto_backoff_deadline(&tracked.id, now).is_some());
+
+        forget_account_state(&tracked.id);
+        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_none());
+        assert!(!is_profile_backed_off(&tracked.id, now));
+        assert!(auto_backoff_deadline(&tracked.id, now).is_none());
     }
 }

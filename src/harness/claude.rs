@@ -138,12 +138,65 @@ impl ClaudeManager {
         if !s.allowed_tools.is_empty() {
             cmd.arg(format!("--allowedTools={}", s.allowed_tools.join(",")));
         }
+        // Always scrub inherited Anthropic auth/proxy/provider overrides in BOTH subscription and
+        // API credit modes so `eval "$(nocap api env)"` in the parent shell never pollutes sessions.
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            cmd.env_remove(var);
+        }
+        let token = if let Some(selector) = s.api_credit_account_id.as_deref() {
+            let env = m.resolve_claude_api_key(id, selector).await?;
+            cmd.env("ANTHROPIC_API_KEY", &env.api_key_or_token);
+            if let Some(base_url) = env.base_url {
+                cmd.env("ANTHROPIC_BASE_URL", base_url);
+            }
+            // When routed via nocap's local proxy, the proxy tracks exact spend/tokens directly;
+            // skip harness result spend hook to prevent double-counting.
+            m.reset_thread_claude_api_account(
+                id,
+                if env.tracked_by_proxy {
+                    None
+                } else {
+                    Some(env.account_id)
+                },
+            );
+            Some(ClaudeApiToken {
+                token: env.api_key_or_token,
+                revoke: lock(&m.inner.claude_token_revoke).clone(),
+            })
+        } else {
+            m.revoke_claude_api_session(id);
+            None
+        };
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
+        let revoke_session_on_error = token.as_ref().is_some_and(|token| token.revoke.is_none());
+        let result = self.start(m, id, cmd, s, token).await;
+        if result.is_err() && revoke_session_on_error {
+            m.revoke_claude_api_session(id);
+        }
+        result
+    }
+
+    async fn start(
+        &self,
+        m: &HarnessManager,
+        id: &str,
+        cmd: Command,
+        s: &ClaudeSettings,
+        token: Option<ClaudeApiToken>,
+    ) -> Result<()> {
         let tid = id.to_owned();
         let mut stream = Stream::default();
-        let pipe = Pipe::spawn(cmd, m, Some(id), move |m, p, msg| {
+        let pipe = Pipe::spawn(cmd, m, PipeOwner::Claude(id, token), move |m, p, msg| {
             stream.frame(m, p, &tid, &msg)
         })?;
         let response = match control(&pipe, json!({"subtype":"initialize","hooks":null})).await {
@@ -157,7 +210,7 @@ impl ClaudeManager {
         self.learn(m, &response);
         // Without the flag the CLI starts in the mode it is configured for, which may
         // never ask. A thread that asked for `default` must not run a turn in that.
-        if default_mode
+        if s.permission_mode.as_deref() == Some("default")
             && string(&response, "current_permission_mode").as_deref() != Some("default")
             && let Err(e) =
                 control(&pipe, json!({"subtype":"set_permission_mode","mode":"default"})).await
@@ -165,16 +218,17 @@ impl ClaudeManager {
             pipe.close().await;
             return Err(e);
         }
-        // An unset mode is whatever the CLI is configured for, which may never ask.
-        if s.permission_mode.is_none()
-            && let Some(mode) =
-                string(&response, "current_permission_mode").filter(|mode| valid_cli_value(mode))
+        // Sync the CLI's reported mode on unset launch or when policy/model downgrades an unattended mode.
+        if let Some(mode) = response["current_permission_mode"].as_str()
+            && (s.permission_mode.is_none() && valid_cli_value(mode)
+                || matches!(s.permission_mode.as_deref(), Some("auto" | "bypassPermissions" | "dontAsk"))
+                    && matches!(mode, "default" | "manual"))
         {
             m.modify_summary(id, |thread| {
                 if let ProviderSettings::Claude(settings) = &mut thread.settings
-                    && settings.permission_mode.is_none()
+                    && settings.permission_mode == s.permission_mode
                 {
-                    settings.permission_mode = Some(mode);
+                    settings.permission_mode = Some(mode.to_owned());
                 }
             });
         }
@@ -339,6 +393,18 @@ pub(super) async fn live_settings(
         return Err("restart_required".into());
     }
     let idle = m.summary(id)?.active_turn_id.is_none();
+    if old.api_credit_account_id != new.api_credit_account_id {
+        if !idle {
+            return Err("turn_active".into());
+        }
+        // Close the idle CLI process & revoke any prior session proxy token so the next turn
+        // relaunches cleanly under the newly selected billing mode (Subscription vs API Credits).
+        m.revoke_claude_api_session(id);
+        if let Ok(p) = m.pipe(id) {
+            p.close().await;
+        }
+        return Ok(None);
+    }
     let p = match m.pipe(id) {
         Ok(p) => p,
         Err(_) if idle => return Ok(None), // All settings will be applied on launch.
@@ -421,6 +487,24 @@ impl Blocks {
             .clone()
     }
 }
+fn parse_rate_limit(info: &Value, previous: Option<&LiveRateLimit>) -> Option<LiveRateLimit> {
+    let window_label = string(info, "rateLimitType").filter(|label| !label.trim().is_empty());
+    // The snapshot has a single rate limit. An unscoped event cannot update a known weekly limit.
+    if window_label.is_none()
+        && previous.and_then(|r| r.window_label.as_deref()) == Some("seven_day")
+    {
+        return None;
+    }
+    Some(LiveRateLimit {
+        status: string(info, "status")?,
+        window_label,
+        utilization: info["utilization"].as_f64(),
+        resets_at: string(info, "resetsAt").or_else(|| {
+            chrono::DateTime::from_timestamp(info["resetsAt"].as_i64()?, 0).map(|d| d.to_rfc3339())
+        }),
+    })
+}
+
 #[derive(Default)]
 struct Stream {
     streams: HashMap<Option<String>, Blocks>,
@@ -559,33 +643,23 @@ impl Stream {
             }
             Some("control_request") => tool_request(m, p, id, turn, v),
             Some("control_cancel_request") => m.cancel_native(p, &v["request_id"], Some(id)),
-            Some("rate_limit_event") => {
-                let r = &v["rate_limit_info"];
-                if let Some(status) = string(r, "status") {
-                    m.publish_event(
-                        id,
-                        turn,
-                        Payload::RateLimitUpdated {
-                            rate_limit: LiveRateLimit {
-                                status,
-                                window_label: string(r, "rateLimitType"),
-                                utilization: r["utilization"].as_f64(),
-                                resets_at: string(r, "resetsAt").or_else(|| {
-                                    r["resetsAt"]
-                                        .as_i64()
-                                        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                                        .map(|d| d.to_rfc3339())
-                                }),
-                            },
-                        },
-                    );
-                }
-            }
+            Some("rate_limit_event") => m.publish(id, turn, |runtime| {
+                let previous = runtime.state.snapshot.rate_limit.as_ref();
+                let rate_limit = parse_rate_limit(&v["rate_limit_info"], previous)?;
+                Some(Payload::RateLimitUpdated { rate_limit })
+            }),
             Some("result") => {
                 if let Some(turn) = turn {
                     // Usage and cost are the whole of a result. It is not a transcript item.
                     let mut u = usage(&v["usage"]);
                     u.total_cost_usd = v["total_cost_usd"].as_f64();
+                    m.record_claude_api_turn_spend(
+                        id,
+                        t.model.as_deref().unwrap_or("claude"),
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.total_cost_usd,
+                    );
                     m.publish_event(id, Some(turn), Payload::TokenUsageUpdated { usage: u });
                     let error = v["is_error"] == true
                         || v["subtype"]
@@ -832,6 +906,18 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
     }
     let name = r["tool_name"].as_str().unwrap_or("Tool");
     let is_question = name == "AskUserQuestion";
+    if !is_question && m.summary(id).is_ok_and(|t| {
+        matches!(t.settings, ProviderSettings::Claude(ref s)
+            if s.permission_mode.as_deref() == Some("bypassPermissions"))
+    }) {
+        let msg = json!({"type":"control_response","response":{"subtype":"success","request_id":key,
+            "response":{"behavior":"allow","updatedInput":r["input"]}}});
+        let p = p.clone();
+        tokio::spawn(async move {
+            let _ = p.send(msg).await;
+        });
+        return;
+    }
     let mut a = request(
         id,
         turn.map(str::to_owned),
@@ -1001,6 +1087,124 @@ mod tests {
                 {"subtype":"success","request_id":"c1","response":response}}))
         )
     }
+
+    fn fixture_tokens(m: &HarnessManager) -> mpsc::UnboundedReceiver<String> {
+        m.set_claude_api_hooks(
+            Arc::new(|_, selector| Box::pin(async move {
+                Ok(ClaudeApiLaunchEnv {
+                    api_key_or_token: format!("fixture-{selector}"),
+                    account_id: selector,
+                    base_url: None,
+                    tracked_by_proxy: true,
+                })
+            })),
+            Arc::new(|_, _, _, _, _| {}),
+            Arc::new(|_| {}),
+        );
+        let (tx, revoked) = mpsc::unbounded_channel();
+        m.set_claude_token_revoke_hook(Arc::new(move |token| { let _ = tx.send(token); }));
+        revoked
+    }
+
+    #[tokio::test]
+    async fn failed_api_launch_revokes_its_token_before_returning() {
+        let cli = Cli::new("fixture", "exit 1");
+        let m = cli.manager();
+        let mut revoked = fixture_tokens(&m);
+        for step in ["initialize", "permission", "spawn"] {
+            match step {
+                "permission" => fs::write(cli.0.join("claude"), format!(
+                    "#!/bin/sh\n{}read -r _\nexit 1\n", initialized(json!({}))
+                )).unwrap(),
+                "spawn" => fs::remove_file(cli.0.join("claude")).unwrap(),
+                _ => {}
+            }
+            let settings = ClaudeSettings {
+                permission_mode: Some("default".into()),
+                api_credit_account_id: Some(step.into()),
+                ..Default::default()
+            };
+            assert!(m.create_thread(
+                Provider::Claude, Some(cli.0.display().to_string()), None,
+                Some(ProviderSettings::Claude(settings)), None, step,
+            ).await.is_err());
+            assert_eq!(revoked.try_recv().unwrap(), format!("fixture-{step}"));
+            assert!(revoked.try_recv().is_err());
+        }
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn old_claude_exit_reaps_inherited_pipes_and_revokes_only_its_token() {
+        // The background process inherits stdout. EOF requires the group to exit.
+        let cli = Cli::new("fixture", &format!("{}sleep 60 &\nread -r _\n", initialized(json!({}))));
+        let m = cli.manager();
+        let mut revoked = fixture_tokens(&m);
+        let mut settings = ClaudeSettings {
+            api_credit_account_id: Some("old".into()),
+            ..Default::default()
+        };
+        let cwd = cli.0.to_str().unwrap();
+        let thread = m.create_thread(
+            Provider::Claude, Some(cwd.into()), None, Some(ProviderSettings::Claude(settings.clone())),
+            None, "create",
+        ).await.unwrap();
+        let id = &thread.thread_id;
+        let old = m.pipe(id).unwrap();
+        settings.api_credit_account_id = Some("new".into());
+        m.inner.claude.launch(&m, id, Some(cwd), None, &settings).await.unwrap();
+        old.send(json!({"fixture":"exit"})).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(5), revoked.recv()).await.unwrap().as_deref(), Some("fixture-old"));
+        assert!(m.pipe(id).unwrap().alive());
+        m.shutdown().await;
+        assert_eq!(revoked.try_recv().unwrap(), "fixture-new");
+        assert!(revoked.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_api_thread_masks_routes_and_allows_declining_tools() {
+        let body = [
+            initialized(json!({})),
+            "read -r _\n".into(),
+            emit(json!({"type":"control_request","request_id":"ask","request":{
+                "subtype":"can_use_tool","tool_name":"Read","input":{}}})),
+            "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let _revoked = fixture_tokens(&m);
+        let settings = ClaudeSettings { api_credit_account_id: Some("account".into()), ..Default::default() };
+        let thread = m.create_thread(
+            Provider::Claude, Some(cli.0.display().to_string()), None,
+            Some(ProviderSettings::Claude(settings)), Some("hello".into()), "create",
+        ).await.unwrap();
+        let id = &thread.thread_id;
+        m.set_remote_shared(id, true).unwrap();
+        let device = m.with_remote_scope(true, true);
+        let snapshot = until(&m, id, |s| !s.pending_approvals.is_empty()).await;
+        let mut live = device.subscribe_thread(id).unwrap();
+        m.record_claude_api_route(id, "account".into(), "user@example.invalid".into(), 1);
+        let route = m.get_snapshot(id).unwrap().thread.api_credit_route.unwrap();
+        assert_eq!(route.turn_id, snapshot.thread.active_turn_id.unwrap());
+        assert_eq!(route.account_label, "user@example.invalid");
+        let public = device.get_snapshot(id).unwrap().thread;
+        assert_eq!(public.api_credit_route.as_ref().unwrap().account_label, "us•••");
+        assert_eq!(device.list_threads(), [public]);
+        let event = live.try_recv().unwrap();
+        let Payload::ThreadUpdated { thread } = &event.payload else { panic!("expected route update") };
+        assert_eq!(thread.api_credit_route.as_ref().unwrap().account_label, "us•••");
+        let ReplayResult::Events(events) = device.replay_since(id, Some(&event.epoch), event.seq - 1)
+            else { panic!("expected replay") };
+        assert_eq!(events, [event]);
+
+        let approval = &snapshot.pending_approvals[0];
+        let resolve = |decision: &str| device.resolve_approval(&approval.approval_id, ApprovalResolution {
+            decision: decision.into(), revision: Some(approval.revision), answers: None, updated_input: None,
+        });
+        assert_eq!(resolve("accept").unwrap_err(), "api_credit_mode_desktop_only");
+        resolve("decline").unwrap();
+        m.shutdown().await;
+    }
     async fn until(
         m: &HarnessManager,
         id: &str,
@@ -1022,6 +1226,32 @@ mod tests {
         let mut a = request("thread", None, Provider::Claude, ApprovalKind::ToolUse, name);
         describe_tool(&mut a, name, &input);
         a
+    }
+
+    #[test]
+    fn unlabeled_rate_limit_events_preserve_the_known_weekly_window() {
+        let week = parse_rate_limit(
+            &json!({
+                "rateLimitType": "seven_day", "resetsAt": 1_800_000_000, "status": "allowed_warning",
+                "utilization": 0.9
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(week.window_label.as_deref(), Some("seven_day"));
+        assert_eq!(week.resets_at.as_deref(), Some("2027-01-15T08:00:00+00:00"));
+        let unscoped = json!({"status": "allowed", "utilization": 0.0});
+        assert!(parse_rate_limit(&unscoped, Some(&week)).is_none());
+        assert!(parse_rate_limit(&unscoped, None).is_some());
+        let session = parse_rate_limit(
+            &json!({
+                "rateLimitType": "five_hour", "resetsAt": "2026-12-07T15:00:00Z", "status": "allowed"
+            }),
+            Some(&week),
+        )
+        .unwrap();
+        assert_eq!(session.window_label.as_deref(), Some("five_hour"));
+        assert_eq!(session.resets_at.as_deref(), Some("2026-12-07T15:00:00Z"));
     }
 
     #[test]
@@ -1415,6 +1645,52 @@ mod tests {
         assert_eq!(cap.models, fallback_models());
         assert!(!cap.permission_modes.iter().any(|mode| mode == "manual"));
         m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_records_a_downgrade_from_auto() {
+        for mode in ["default", "manual"] {
+            let cli = Cli::new("fixture 1.0", &(initialized(json!({"current_permission_mode":mode}))
+                + "cat > /dev/null\n"));
+            let m = cli.manager();
+            let settings = ClaudeSettings { permission_mode: Some("auto".into()), ..Default::default() };
+            let thread = m.create_thread(Provider::Claude, Some(cli.0.display().to_string()), None,
+                Some(ProviderSettings::Claude(settings)), None, "create").await.unwrap();
+            assert!(matches!(&thread.settings, ProviderSettings::Claude(s)
+                if s.permission_mode.as_deref() == Some(mode)));
+            m.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_desktop_tool_is_allowed_and_user_question_still_waits() {
+        let input = json!({"path":"fixture.txt"});
+        for mode in ["bypassPermissions"] {
+            let body = [
+                initialized(json!({"current_permission_mode":mode})),
+                "read -r _\n".into(),
+                emit(json!({"type":"control_request","request_id":"mcp","request":{
+                    "subtype":"can_use_tool","tool_name":"mcp__desktop__read","input":input}})),
+                "IFS= read -r reply\nprintf '%s\\n' \"$reply\" > \"$0.reply\"\n".into(),
+                emit(json!({"type":"control_request","request_id":"question","request":{
+                    "subtype":"can_use_tool","tool_name":"AskUserQuestion",
+                    "input":{"questions":[{"question":"Which file?"}]}}})),
+                "cat > /dev/null\n".into(),
+            ].concat();
+            let cli = Cli::new("fixture 1.0", &body);
+            let m = cli.manager();
+            let settings = ClaudeSettings { permission_mode: Some(mode.into()), ..Default::default() };
+            let thread = m.create_thread(Provider::Claude, Some(cli.0.display().to_string()), None,
+                Some(ProviderSettings::Claude(settings)), Some("read".into()), "create").await.unwrap();
+            let waiting = until(&m, &thread.thread_id, |s| !s.pending_approvals.is_empty()).await;
+            assert_eq!(waiting.pending_approvals.len(), 1);
+            assert_eq!(waiting.pending_approvals[0].tool_name.as_deref(), Some("AskUserQuestion"));
+            let reply: Value = serde_json::from_str(
+                &fs::read_to_string(cli.0.join("claude.reply")).unwrap()).unwrap();
+            assert_eq!(reply, json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":"mcp","response":{"behavior":"allow","updatedInput":input}}}));
+            m.shutdown().await;
+        }
     }
 
     #[tokio::test]

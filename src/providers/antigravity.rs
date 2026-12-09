@@ -221,6 +221,7 @@ async fn probe_local_rpc(
         last_error: None,
         enabled: true,
         credentials: None,
+        claimed_perks: vec![],
     })
 }
 
@@ -371,6 +372,7 @@ fn keychain_account(credentials: AccountCredentials, email: Option<String>) -> A
         last_error: None,
         enabled: true,
         credentials: Some(credentials),
+        claimed_perks: vec![],
     }
 }
 
@@ -1298,6 +1300,23 @@ fn score_google_ai_subscription_block(block: &str) -> u32 {
 
 fn infer_auto_renew_from_block(block: &str) -> bool {
     let low = block.to_ascii_lowercase();
+    // Check explicit cancellation/expiry cues FIRST so phrases like "자동 갱신 취소됨"
+    // or "Will not renew" are never misclassified as renewing.
+    if low.contains("will not renew")
+        || low.contains("won't renew")
+        || low.contains("auto-renew off")
+        || low.contains("canceled")
+        || low.contains("cancelled")
+        || low.contains("expires")
+        || low.contains("ends on")
+        || block.contains("취소됨")
+        || block.contains("갱신 취소")
+        || block.contains("해지 예정")
+        || block.contains("구독 해지")
+        || block.contains("만료")
+    {
+        return false;
+    }
     if low.contains("next payment")
         || low.contains("next billing")
         || low.contains("renews")
@@ -1306,15 +1325,6 @@ fn infer_auto_renew_from_block(block: &str) -> bool {
         || block.contains("자동 갱신")
     {
         return true;
-    }
-    if low.contains("expires")
-        || low.contains("canceled")
-        || low.contains("cancelled")
-        || low.contains("ends on")
-        || block.contains("만료")
-        || block.contains("취소됨")
-    {
-        return false;
     }
     true
 }
@@ -1826,5 +1836,10 @@ mod tests {
                 plan_title: Some("Google AI Ultra (30 TB)".into()),
             })
         );
+
+        // Explicit cancellation phrasing must beat positive renewal substrings
+        assert!(!infer_auto_renew_from_block("자동 갱신 취소됨 · 2027년 1월 5일 만료"));
+        assert!(!infer_auto_renew_from_block("Will not renew · Ends on Jan 5, 2027"));
+        assert!(infer_auto_renew_from_block("다음 결제: 2027년 1월 5일 · 자동 갱신"));
     }
 }

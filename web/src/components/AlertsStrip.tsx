@@ -23,6 +23,19 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
   const avgUtilPct = analytics?.overall_utilization_pct ?? null;
   const usedUsd = analytics?.total_utilized_usd ?? null;
 
+  const ending7d = summary.ending_subscriptions_7d ?? 0;
+  const ending14d = summary.ending_subscriptions_14d ?? 0;
+  const endingCount = ending7d > 0 ? ending7d : ending14d;
+  const endingDays = ending7d > 0 ? 7 : 14;
+  let endingSub = lang === 'ko'
+    ? `${endingDays}일 내 구독 종료 ${endingCount}건`
+    : `${endingCount} ending within ${endingDays} days`;
+  if (ending7d > 0 && summary.upcoming_renewals_7d > 0) {
+    endingSub += lang === 'ko'
+      ? ` · 재결제 ${summary.upcoming_renewals_7d}건`
+      : ` · ${summary.upcoming_renewals_7d} renewing`;
+  }
+
   const cells = [
     {
       label:
@@ -89,7 +102,15 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
       positive: false,
       clickable: false,
     },
-    {
+    endingCount > 0 ? {
+      label: lang === 'ko' ? '해지 예정 · 재결제' : 'Ending · Renewals',
+      value: `${endingCount}`,
+      unit: lang === 'ko' ? '건' : 'ending',
+      sub: endingSub,
+      alert: true,
+      positive: false,
+      clickable: false,
+    } : {
       label: t.renewals7d,
       value: `${summary.upcoming_renewals_7d}`,
       unit: lang === 'ko' ? '건' : '',

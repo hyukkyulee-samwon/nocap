@@ -1,5 +1,8 @@
 #[path = "../src/remote/mod.rs"]
 mod remote;
+#[allow(dead_code)]
+#[path = "../src/harness/mod.rs"]
+mod harness;
 
 use axum::{
     Extension,
@@ -7,7 +10,7 @@ use axum::{
     serve::Listener,
 };
 use chat_protocol::*;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use remote::{
     AuthenticatedDevice, BridgeFuture, REMOTE_CONFIG_FILE, RemoteAuthStore, RemoteBridge,
     RemoteConfig, RemoteGateway,
@@ -33,8 +36,26 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const PRIVATE: &str = "fixture-private-field-canary";
+
+struct Fixture(std::path::PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("nocap-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn thread(id: &str) -> HarnessThreadSummary {
     HarnessThreadSummary {
@@ -54,6 +75,7 @@ fn thread(id: &str) -> HarnessThreadSummary {
         model: None,
         last_error: None,
         remote_shared: id == "shared",
+        api_credit_route: None,
     }
 }
 
@@ -99,6 +121,7 @@ impl RemoteBridge for Spy {
                 tier_label: "tier".into(),
                 urgency: "normal".into(),
                 session_remaining: Some(44.0),
+                session_5h_mode: None,
                 weekly_remaining: None,
                 headline: "Ready".into(),
                 is_active_local: true,
@@ -140,6 +163,8 @@ impl RemoteBridge for Spy {
                 cli_resumable: true,
                 message_count: 4,
                 preview: None,
+                status: "idle".into(),
+                live_activity: None,
             }]
         })
     }
@@ -171,6 +196,9 @@ impl RemoteBridge for Spy {
                 cwd: Some("/work/app".into()),
                 project: Some("app".into()),
                 cli_resumable: false,
+                status: "idle".into(),
+                live_activity: None,
+                updated_at: Some("2026-12-05T00:00:00+00:00".into()),
                 items: vec![ChatItem {
                     id: "native-1-0".into(),
                     turn_id: None,
@@ -391,6 +419,16 @@ impl App {
         client
     }
 
+    async fn open_ws(&self, device: &PairedCredentials) -> WebSocketStream<DuplexStream> {
+        let mut request = "ws://fixture.invalid/ws/chat".into_client_request().unwrap();
+        let value = format!("Bearer {}", device.bearer_token).parse().unwrap();
+        request.headers_mut().insert("Authorization", value);
+        let (mut ws, _) = client_async(request, self.connect().await).await.unwrap();
+        let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(first.as_str(), device.device_id);
+        ws
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -498,6 +536,161 @@ async fn same_client_can_retry_a_lost_pairing_response() {
     assert_eq!(app.auth.devices().len(), 1);
     assert!(app.auth.revoke_device(first.json()["device_id"].as_str().unwrap()));
     assert_eq!(pair("phone", nonce).await.status, 401);
+}
+
+fn replacement_proof(code: &str, old_id: &str, bearer: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut bytes = b"nocap pairing replace v1".to_vec();
+    bytes.extend(Sha256::digest(code.as_bytes()));
+    bytes.extend(old_id.as_bytes());
+    bytes.extend(Sha256::digest(bearer.as_bytes()));
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn replacing_a_device_rotates_the_grant_closes_its_socket_and_allows_a_retry() {
+    let app = App::new();
+    app.spy.announces_revocation.store(true, Ordering::SeqCst);
+    let old = app.pair(true, false);
+    let mut ws = app.open_ws(&old).await;
+    let mut revoked = app.auth.subscribe_revocations();
+    let invite = app.auth.create_invite("https://rotated.invalid", 60, false, true);
+    let request = json!({
+        "code": invite.code, "device_name": "fixture device", "client_nonce": "synthetic-nonce-1",
+        "replace_device_id": old.device_id,
+        "replace_proof": replacement_proof(&invite.code, &old.device_id, &old.bearer_token),
+    }).to_string();
+    let first = app.request("POST", "/api/remote/pair", &[], &request).await;
+    assert_eq!(first.status, 200);
+    assert!(!first.body.contains(&old.bearer_token));
+    let issued = first.json();
+    let header = format!("Bearer {}", issued["bearer_token"].as_str().unwrap());
+    let new = app.auth.verify_bearer(&[&header]).unwrap();
+    assert_eq!(issued["device_id"], new.device_id);
+    assert_ne!(old.device_id, new.device_id);
+    assert!(!new.allow_write && new.allow_approvals);
+    assert_eq!(
+        app.auth.verify_bearer(&[&format!("Bearer {}", old.bearer_token)]),
+        Err(AuthError::Unauthorized)
+    );
+    assert_eq!(revoked.try_recv().unwrap(), old.device_id);
+    let close = timeout(Duration::from_secs(1), ws.next()).await.unwrap();
+    assert!(matches!(close, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 4401));
+    let retry = app.request("POST", "/api/remote/pair", &[], &request).await;
+    assert_eq!(retry.status, 200);
+    assert!(issued == retry.json());
+    assert!(matches!(revoked.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    let devices = app.auth.devices();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, new.device_id);
+    assert!(!devices[0].connected);
+}
+
+#[test]
+fn unproven_replacements_pair_independently_and_leave_the_old_grant_active() {
+    let auth = RemoteAuthStore::new();
+    let invite = auth.create_invite("https://fixture.invalid", 60, true, false);
+    let old = auth.redeem_invite(&invite.code, "same name").unwrap();
+    let mut revoked = auth.subscribe_revocations();
+    for id in [old.device_id.as_str(), "unknown"] {
+        let invite = auth.create_invite("https://fixture.invalid", 60, false, true);
+        let proof = replacement_proof(&invite.code, id, "unrelated fixture bearer");
+        let new = auth.redeem_invite_with_options(&invite.code, "same name", None, Some((id, &proof))).unwrap();
+        assert_ne!(new.device_id, old.device_id);
+        assert!(!auth.verify_bearer(&[&format!("Bearer {}", new.bearer_token)]).unwrap().allow_write);
+    }
+    assert_eq!(auth.devices().len(), 3);
+    assert!(auth.verify_bearer(&[&format!("Bearer {}", old.bearer_token)]).unwrap().allow_write);
+    assert!(matches!(revoked.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+}
+
+#[test]
+fn connection_guards_count_each_socket_independently() {
+    let auth = RemoteAuthStore::new();
+    let invite = auth.create_invite("https://fixture.invalid", 60, false, false);
+    let id = auth.redeem_invite(&invite.code, "device").unwrap().device_id;
+    assert!(!auth.devices()[0].connected);
+    let a = auth.track_ws_connection(&id);
+    assert!(auth.devices()[0].connected);
+    let b = auth.track_ws_connection(&id);
+    assert!(auth.update_device_scopes(&id, Some(true), None).unwrap().connected);
+    drop(a);
+    assert!(auth.devices()[0].connected);
+    drop(b);
+    assert!(!auth.devices()[0].connected);
+}
+
+#[tokio::test]
+async fn a_remote_upgrade_tracks_presence_until_the_peer_disconnects() {
+    let app = App::new();
+    let device = app.pair(false, false);
+    assert!(!app.auth.devices()[0].connected);
+    let ws = app.open_ws(&device).await;
+    assert!(app.auth.devices()[0].connected);
+    drop(ws);
+    eventually("the disconnected peer is offline", || !app.auth.devices()[0].connected).await;
+}
+
+#[tokio::test]
+async fn slow_cook_order_allows_hello_and_pong_preempts_stream_replay() {
+    use axum::{Router, extract::WebSocketUpgrade, routing::get};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = Fixture::new();
+    let cli = fixture.0.join("agy");
+    fs::write(&cli, "#!/bin/sh\n[ \"$1\" = models ] && exit 0\necho '{\"event\":\"init\"}'\nexec cat >/dev/null\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let missing = fixture.0.join("missing");
+    let manager = harness::HarnessManager::with_binaries(&missing, &missing, cli)
+        .with_workspace_home(fixture.0.clone());
+    manager.probe_capabilities().await;
+    let thread = manager.create_thread(Provider::Antigravity, None, None, None, None, "create").await.unwrap();
+    let (ready, cook) = watch::channel(None);
+    let m = manager.clone();
+    let app = App::serving(move |_, _| {
+        Router::new().route("/", get(move |upgrade: WebSocketUpgrade| {
+            let (m, mut cook) = (m.clone(), cook.clone());
+            async move {
+                upgrade.on_upgrade(move |socket| harness::ws::serve_ws(socket, m, async move {
+                    cook.wait_for(Option::is_some).await.unwrap().clone().unwrap()
+                }, None))
+            }
+        }))
+    });
+    let (mut ws, _) = client_async("ws://fixture.invalid/", app.connect().await).await.unwrap();
+    async fn recv(ws: &mut WebSocketStream<DuplexStream>) -> WsServerMsg {
+        let frame = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    let hello = timeout(Duration::from_secs(2), recv(&mut ws)).await.unwrap();
+    assert!(matches!(hello, WsServerMsg::Hello { cook_order, .. } if cook_order.is_empty()));
+    let order = app.spy.cook_order().await;
+    ready.send(Some(order.clone())).unwrap();
+    assert_eq!(timeout(Duration::from_secs(2), recv(&mut ws)).await.unwrap(), WsServerMsg::CookOrderUpdated { cook_order: order });
+
+    // A 64 KiB duplex transport holds only a few of these frames. Leave the
+    // writer backpressured with hundreds more events ready behind them.
+    for _ in 0..512 {
+        manager.publish_event(&thread.thread_id, None, HarnessEventPayload::DiffUpdated { diff: "x".repeat(8192) });
+    }
+    let subscribe = json!({"op":"subscribe","targets":[{
+        "thread_id":thread.thread_id, "epoch":thread.epoch, "after_seq":thread.last_seq
+    }]});
+    ws.send(Message::Text(subscribe.to_string().into())).await.unwrap();
+    assert!(matches!(recv(&mut ws).await, WsServerMsg::Event { .. }));
+    ws.send(Message::Text(r#"{"op":"ping","ts":42}"#.into())).await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        for _ in 0..16 {
+            match recv(&mut ws).await {
+                WsServerMsg::Pong { ts: 42 } => return,
+                WsServerMsg::Event { .. } => {}
+                other => panic!("unexpected frame during replay: {other:?}"),
+            }
+        }
+        panic!("pong queued behind streaming events");
+    }).await.unwrap();
+    drop(ws);
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -948,22 +1141,8 @@ async fn default_status_and_errors_never_expose_the_issued_secret() {
 #[test]
 fn private_persistence_round_trip_contains_only_the_digest_and_public_metadata() {
     use sha2::{Digest, Sha256};
-    use std::{
-        fs,
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
-    };
-    let directory = std::env::temp_dir().join(format!("nocap-fixture-{}", uuid::Uuid::new_v4()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
-    struct Fixture(std::path::PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let fixture = Fixture(directory);
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let fixture = Fixture::new();
     let active_dir = fixture.0.join("active");
     let path = active_dir.join("devices.json");
     let auth = RemoteAuthStore::with_persistence(&path).unwrap();
@@ -1003,6 +1182,64 @@ fn private_persistence_round_trip_contains_only_the_digest_and_public_metadata()
     assert_eq!(auth.verify_bearer(&[&header]), Err(AuthError::Unauthorized));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(RemoteAuthStore::with_persistence(&path).is_err());
+}
+
+#[test]
+fn legacy_and_stale_presence_load_offline_and_live_scopes_persist_offline() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("devices.json");
+    let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    let invite = auth.create_invite("https://fixture.invalid", 60, false, false);
+    let id = auth.redeem_invite(&invite.code, "device").unwrap().device_id;
+    drop(auth);
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let mut saved = read();
+    for connected in [None, Some(true)] {
+        let info = saved[&id]["info"].as_object_mut().unwrap();
+        if let Some(value) = connected {
+            info.insert("connected".into(), json!(value));
+        } else {
+            info.remove("connected");
+        }
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+        assert!(!auth.devices()[0].connected);
+        let _guard = auth.track_ws_connection(&id);
+        assert!(auth.update_device_scopes(&id, Some(true), None).unwrap().connected);
+        assert_eq!(read()[&id]["info"]["connected"], false);
+    }
+}
+
+#[test]
+fn failed_replacement_restores_the_grant_and_leaves_the_invite_redeemable() {
+    let fixture = Fixture::new();
+    let active = fixture.0.join("active");
+    let offline = fixture.0.join("offline");
+    std::fs::create_dir(&active).unwrap();
+    let path = active.join("devices.json");
+    let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    let invite = auth.create_invite("https://fixture.invalid", 60, true, true);
+    let old = auth.redeem_invite(&invite.code, "device").unwrap();
+    let invite = auth.create_invite("https://rotated.invalid", 60, false, false);
+    let proof = replacement_proof(&invite.code, &old.device_id, &old.bearer_token);
+    let redeem = || auth.redeem_invite_with_options(
+        &invite.code, "device", Some("synthetic-nonce-1"), Some((&old.device_id, &proof))
+    );
+    let mut revoked = auth.subscribe_revocations();
+    std::fs::rename(&active, &offline).unwrap();
+    assert!(matches!(redeem(), Err(AuthError::StorageUnavailable)));
+    assert_eq!(auth.devices().len(), 1);
+    assert_eq!(auth.devices()[0].device_id, old.device_id);
+    assert!(matches!(revoked.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    std::fs::rename(&offline, &active).unwrap();
+    let old_header = format!("Bearer {}", old.bearer_token);
+    assert!(auth.verify_bearer(&[&old_header]).is_ok());
+    let new = redeem().unwrap();
+    assert_eq!(revoked.try_recv().unwrap(), old.device_id);
+    let reopened = RemoteAuthStore::with_persistence(&path).unwrap();
+    assert_eq!(reopened.verify_bearer(&[&old_header]), Err(AuthError::Unauthorized));
+    assert_eq!(reopened.devices().len(), 1);
+    assert_eq!(reopened.devices()[0].device_id, new.device_id);
 }
 
 #[tokio::test]
@@ -1067,7 +1304,7 @@ async fn bootstrap_and_sessions_list_recent_desktop_sessions_for_any_paired_devi
         "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
         "cwd": "/work/app", "project": "app", "model": "opus",
         "updated_at": "2026-12-05T00:00:00+00:00", "resume_id": "session-1",
-        "cli_resumable": true, "message_count": 4
+        "cli_resumable": true, "message_count": 4, "status": "idle"
     }]);
     let bootstrap = app
         .request("GET", "/api/remote/bootstrap", &headers, "")
@@ -1116,7 +1353,8 @@ async fn patch_devices_edits_scopes_in_place_on_the_desktop_router() {
     assert_eq!(device.device_id, paired.device_id);
     assert_eq!(device.name, "fixture device");
     assert!(device.allow_write && !device.allow_approvals);
-    assert_eq!(reply.json().as_object().unwrap().len(), 5);
+    assert_eq!(reply.json()["connected"], false);
+    assert_eq!(reply.json().as_object().unwrap().len(), 6);
     assert!(!reply.body.contains(paired.bearer_token.split_once('.').unwrap().1));
     // The same token now carries the new scopes. No new pairing is needed.
     let now = app.auth.verify_bearer(&[&bearer]).unwrap();
@@ -1229,16 +1467,8 @@ async fn a_scope_edit_reaches_the_device_with_its_next_remote_request() {
 #[cfg(unix)]
 #[test]
 fn scope_edits_and_last_seen_persist_and_a_failed_write_never_widens_a_grant() {
-    use std::{fs, os::unix::fs::DirBuilderExt};
-    let root = std::env::temp_dir().join(format!("nocap-fixture-{}", uuid::Uuid::new_v4()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    struct Fixture(std::path::PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let fixture = Fixture(root);
+    use std::fs;
+    let fixture = Fixture::new();
     let active = fixture.0.join("active");
     fs::create_dir(&active).unwrap();
     let path = active.join("devices.json");
@@ -1288,25 +1518,12 @@ fn scope_edits_and_last_seen_persist_and_a_failed_write_never_widens_a_grant() {
 
 #[tokio::test]
 async fn a_revoked_socket_is_closed_with_4401_through_the_production_router() {
-    use tokio_tungstenite::tungstenite::Message;
     let app = App::new();
     app.spy.announces_revocation.store(true, Ordering::SeqCst);
     let kept = app.pair(true, true);
     let revoked = app.pair(true, true);
-    let open = |device: &PairedCredentials| {
-        let mut request = "ws://fixture.invalid/ws/chat"
-            .into_client_request()
-            .unwrap();
-        let value = format!("Bearer {}", device.bearer_token).parse().unwrap();
-        request.headers_mut().insert("Authorization", value);
-        async {
-            let (mut ws, _) = client_async(request, app.connect().await).await.unwrap();
-            ws.next().await.unwrap().unwrap();
-            ws
-        }
-    };
-    let mut other = open(&kept).await;
-    let mut ws = open(&revoked).await;
+    let mut other = app.open_ws(&kept).await;
+    let mut ws = app.open_ws(&revoked).await;
     assert!(app.auth.revoke_device(&revoked.device_id));
     // The gateway cancels the socket itself, but first lets the bridge say why. The
     // phone tells "pair again" from "reconnect" by this close code.
@@ -1406,6 +1623,7 @@ async fn a_paired_device_reads_a_session_transcript_and_nothing_else_can() {
         json!({
             "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
             "cwd": "/work/app", "project": "app", "cli_resumable": false,
+            "status": "idle", "updated_at": "2026-12-05T00:00:00+00:00",
             "items": [{
                 "id": "native-1-0", "role": "user", "kind": "message",
                 "text": "why does it flake?", "timestamp": "2026-12-05T00:00:00+00:00"
@@ -1620,4 +1838,217 @@ async fn the_supervisor_leaves_a_disabled_gateway_alone_and_ends_with_the_app() 
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert!(!gateway.is_enabled());
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloudflare_unix_socket_sidecar_survives_app_restart_locks_port_and_reaps_on_disable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::path::PathBuf::from(format!(
+        "/tmp/ncp-u-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Write fake `cloudflared` via a short-lived child so no write FD leaks across exec.
+    let fake_cf = root.join("fake-cloudflared");
+    let bridge_file = root.join("bridge_origin.txt");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import http.server, json, sys
+args = sys.argv[1:]
+metrics = args[args.index("--metrics") + 1]
+origin = args[args.index("--url") + 1]
+open({bridge_file:?}, "w").write(origin)
+host, port = metrics.split(":")
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = json.dumps({{"hostname": "unit-unix-persist.trycloudflare.com"}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+srv = http.server.HTTPServer((host, int(port)), H)
+sys.stderr.write("INF | https://unit-unix-persist.trycloudflare.com |\n")
+sys.stderr.write("INF Registered tunnel connection connIndex=0\n")
+sys.stderr.flush()
+srv.serve_forever()
+"#
+    );
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$0" && chmod 700 "$0""#])
+        .arg(&fake_cf)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+    }
+    assert!(writer.wait().unwrap().success());
+
+    // Occupy port 4748 equivalent (`occupied_port`) to prove Cloudflare mode never touches TCP!
+    let occupied_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = occupied_tcp.local_addr().unwrap().port();
+
+    let grants_path = root.join("remote_devices.json");
+    let sidecar_path = root.join("quick_tunnel.json");
+    let expected_sock = root.join("run").join("remote.sock");
+
+    let make_gateway = || {
+        let auth = RemoteAuthStore::with_persistence(&grants_path).unwrap();
+        let mut gw = RemoteGateway::new(auth);
+        gw.sidecar_binary = Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_nocap")));
+        gw.cloudflared_binary = Some(fake_cf.clone());
+        gw.skip_external_cloudflare_probe = true;
+        gw
+    };
+
+    let gw1 = make_gateway();
+    let spy1 = Arc::new(Spy::default());
+    let status1 = gw1
+        .start_with_tunnel(
+            "127.0.0.1".into(),
+            occupied_port,
+            spy1.clone(),
+            remote::TunnelMode::Cloudflare,
+        )
+        .await
+        .expect("unix-socket cloudflare start failed");
+    assert!(status1.enabled && status1.listening);
+    assert_eq!(status1.bind_address, "unix:remote.sock");
+    assert_eq!(
+        status1.tunnel_url.as_deref(),
+        Some("https://unit-unix-persist.trycloudflare.com")
+    );
+
+    // Socket directory is 0700 and socket file is 0600.
+    let dir_mode = std::fs::symlink_metadata(root.join("run"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let sock_mode = std::fs::symlink_metadata(&expected_sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(sock_mode, 0o600);
+
+    let bridge_origin = std::fs::read_to_string(&bridge_file).unwrap();
+    let bridge_addr: SocketAddr = bridge_origin
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Pair a device and verify BOTH HTTP (with CF-Connecting-IP) and WebSocket upgrade
+    // round-trip through `--tunnel-sidecar` -> `remote.sock` -> Axum router!
+    let invite = gw1.auth.create_invite(
+        "https://unit-unix-persist.trycloudflare.com",
+        120,
+        true,
+        true,
+    );
+    let creds = gw1.auth.redeem_invite(&invite.code, "Phone").unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let boot = client
+        .get(format!("http://{bridge_addr}/api/remote/bootstrap"))
+        .header("Authorization", format!("Bearer {}", creds.bearer_token))
+        .header("CF-Connecting-IP", "198.51.100.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(boot.status(), 200);
+
+    // Verify WebSocket 101 Switching Protocols over `--tunnel-sidecar` -> `remote.sock`!
+    let mut ws_req = format!("ws://{bridge_addr}/ws/chat")
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", creds.bearer_token).parse().unwrap(),
+    );
+    let tcp_ws = tokio::net::TcpStream::connect(bridge_addr).await.unwrap();
+    let (mut ws_stream, ws_resp) = client_async(ws_req, tcp_ws).await.unwrap();
+    assert_eq!(ws_resp.status(), 101);
+    let _ = ws_stream.close(None).await;
+
+    // Record sidecar & cloudflared PIDs from quick_tunnel.json.
+    let saved_meta: Value =
+        serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+    let sidecar_pid = saved_meta["pid"].as_u64().unwrap() as u32;
+    let cf_pid = saved_meta["cloudflared_pid"].as_u64().unwrap() as u32;
+    assert!(sidecar_pid > 1 && cf_pid > 1);
+
+    // Simulate Cmd+Q app exit (`shutdown_for_process_exit`):
+    // 1) `remote.sock` is unlinked!
+    // 2) Sidecar + cloudflared stay alive AND hold `bridge_addr` locked (`EADDRINUSE`)!
+    // 3) Requests while closed get clean 503 `nocap_app_is_closed`!
+    gw1.shutdown_for_process_exit().await;
+    drop(gw1);
+    assert!(!expected_sock.exists(), "remote.sock should be unlinked while app is closed");
+    assert!(
+        tokio::net::TcpListener::bind(bridge_addr).await.is_err(),
+        "sidecar bridge port must remain locked against other local servers while app is closed"
+    );
+    let while_closed = client
+        .get(format!("http://{bridge_addr}/api/remote/bootstrap"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(while_closed.status(), 503);
+
+    // Simulate app relaunch: adopts the exact same running sidecar & URL in 0ms without respawning!
+    let gw2 = make_gateway();
+    let spy2 = Arc::new(Spy::default());
+    let status2 = gw2
+        .start_with_tunnel(
+            "127.0.0.1".into(),
+            occupied_port,
+            spy2.clone(),
+            remote::TunnelMode::Cloudflare,
+        )
+        .await
+        .expect("relaunch adopt failed");
+    assert_eq!(
+        status2.tunnel_url.as_deref(),
+        Some("https://unit-unix-persist.trycloudflare.com")
+    );
+    let saved_meta2: Value =
+        serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(saved_meta2["pid"].as_u64().unwrap() as u32, sidecar_pid);
+    assert_eq!(saved_meta2["cloudflared_pid"].as_u64().unwrap() as u32, cf_pid);
+
+    //Previously paired phone works immediately on relaunch without re-pairing!
+    let boot2 = client
+        .get(format!("http://{bridge_addr}/api/remote/bootstrap"))
+        .header("Authorization", format!("Bearer {}", creds.bearer_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(boot2.status(), 200);
+
+    // Explicit disable (`stop()`) reaps BOTH sidecar and cloudflared and removes quick_tunnel.json!
+    gw2.stop().await;
+    assert!(!sidecar_path.exists());
+    assert!(!expected_sock.exists());
+    for pid in [sidecar_pid, cf_pid] {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "pid {pid} survived explicit disable");
+    }
+
+    drop(occupied_tcp);
+    let _ = std::fs::remove_dir_all(&root);
 }

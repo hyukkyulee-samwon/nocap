@@ -51,8 +51,11 @@ impl CodexSupervisor {
         };
         cell.get_or_init(|| async {
             let mut cmd = cli_command(&self.bin);
-            cmd.args(["app-server", "--listen", "stdio://"]);
-            let p = Pipe::spawn(cmd, m, None, frame)?;
+            cmd.args(["app-server", "--listen", "stdio://"])
+                .env_remove("OPENAI_BASE_URL")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("CODEX_API_KEY");
+            let p = Pipe::spawn(cmd, m, PipeOwner::Codex, frame)?;
             let mut handshake = Handshake {
                 pipe: &p,
                 complete: false,
@@ -254,6 +257,33 @@ fn setting(known: &[&'static str], v: Option<&Value>) -> Option<&'static str> {
     let value = fold(v?.as_str()?);
     known.iter().copied().find(|k| fold(k) == value)
 }
+
+fn reported_effort(result: &Value) -> Option<&str> {
+    let keys = &["reasoningEffort", "reasoning_effort"];
+    field(result, keys)
+        .or_else(|| field(&result["thread"], keys))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn reported_tier(result: &Value) -> Option<&'static str> {
+    let keys = &["serviceTier", "service_tier"];
+    setting(
+        &["priority", "fast", "ultrafast", "flex"],
+        field(result, keys).or_else(|| field(&result["thread"], keys)),
+    )
+}
+
+pub(super) fn hydrate_started(result: &Value, s: &mut CodexSettings) {
+    if s.effort.is_none() && let Some(effort) = reported_effort(result) {
+        s.effort = Some(effort.to_owned());
+    }
+    if s.service_tier.is_none() && let Some(tier) = reported_tier(result) {
+        s.service_tier = Some(tier.to_owned());
+    }
+}
+
 /// What a `thread/resume` reply says the thread is running with. A value this client
 /// could not send back on the next turn (a granular policy, an external sandbox) is
 /// left out.
@@ -271,11 +301,8 @@ fn resumed(result: &Value) -> Value {
             .filter(|s| !s.trim().is_empty()),
         "name": title(field(thread, &["name", "threadName", "thread_name"])),
         "preview": title(field(thread, &["preview"])),
-        "effort": field(result, &["reasoningEffort", "reasoning_effort"])
-            .or_else(|| field(thread, &["reasoningEffort", "reasoning_effort"]))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        "effort": reported_effort(result),
+        "serviceTier": reported_tier(result),
         "approvalPolicy": setting(
             &["untrusted", "on-request", "on-failure", "never"],
             field(result, &["approvalPolicy", "approval_policy"]),
@@ -319,6 +346,7 @@ fn hydrate(m: &HarnessManager, id: &str, meta: &Value) {
             let applied = r.codex_applied.get_or_insert_with(Default::default);
             for (slot, running, key) in [
                 (&mut s.effort, &mut applied.effort, "effort"),
+                (&mut s.service_tier, &mut applied.service_tier, "serviceTier"),
                 (
                     &mut s.approval_policy,
                     &mut applied.approval_policy,
@@ -1225,12 +1253,29 @@ mod tests {
             model: None,
             last_error: None,
             remote_shared: true,
+            api_credit_route: None,
         };
         m.insert(thread, String::new()).unwrap();
         id
     }
     fn manager() -> HarnessManager {
         HarnessManager::with_binaries("no-codex", "no-claude", "no-agy")
+    }
+
+    #[tokio::test]
+    async fn switching_a_home_thread_to_native_api_preserves_subscription_settings() {
+        let m = manager();
+        let id = open_thread(&m, CodexSettings::default());
+        m.modify_summary(&id, |thread| thread.cwd = Some("~".into()));
+        m.threads_mut().get_mut(&id).unwrap().ready = true;
+        let before = m.get_snapshot(&id).unwrap();
+        let api = CodexSettings {
+            api_credit_account_id: Some("auto".into()),
+            ..Default::default()
+        };
+        let error = m.update_settings(&id, ProviderSettings::Codex(api)).await.unwrap_err();
+        assert_eq!(error, "workspace_required");
+        assert_eq!(m.get_snapshot(&id).unwrap(), before);
     }
 
     #[test]
@@ -1731,6 +1776,7 @@ mod tests {
             service_tier: Some("fast".into()),
             approval_policy: Some("on-request".into()),
             sandbox_mode: Some("workspace-write".into()),
+            api_credit_account_id: None,
         };
         assert_eq!(
             fork_params("t", true, Some("/w"), &settings).unwrap(),
@@ -1841,24 +1887,37 @@ mod tests {
     }
 
     #[test]
+    fn started_settings_use_only_reported_values_and_keep_overrides() {
+        let mut s = CodexSettings::default();
+        hydrate_started(&json!({"thread":{}, "reasoningEffort":null, "serviceTier":null}), &mut s);
+        assert_eq!(s, CodexSettings::default());
+        hydrate_started(&json!({"reasoning_effort":"ultra", "thread":{"serviceTier":"priority"}}), &mut s);
+        assert_eq!(s.effort.as_deref(), Some("ultra"));
+        assert_eq!(s.service_tier.as_deref(), Some("priority"));
+        let chosen = s.clone();
+        hydrate_started(&json!({"reasoningEffort":"low", "service_tier":"flex"}), &mut s);
+        assert_eq!(s, chosen);
+    }
+
+    #[test]
     fn resume_reply_metadata_accepts_both_spellings() {
         let camel = resumed(&json!({
             "thread":{"id":"t","name":null,"preview":"\n  로그인 버그를 고쳐줘\n자세히","cwd":"/thread/cwd"},
-            "cwd":"/프로젝트/앱","model":"m","reasoningEffort":"high","approvalPolicy":"on-request",
+            "cwd":"/프로젝트/앱","model":"m","reasoningEffort":"ultra","serviceTier":"priority","approvalPolicy":"on-request",
             "sandbox":{"type":"workspaceWrite","writableRoots":["/x"],"networkAccess":true}
         }));
         assert_eq!(
             camel,
-            json!({"cwd":"/프로젝트/앱","name":null,"preview":"로그인 버그를 고쳐줘","effort":"high",
+            json!({"cwd":"/프로젝트/앱","name":null,"preview":"로그인 버그를 고쳐줘","effort":"ultra","serviceTier":"priority",
                 "approvalPolicy":"on-request","sandboxMode":"workspace-write"})
         );
         let snake = resumed(&json!({
-            "thread":{"id":"t","name":"Fix login","preview":"p","cwd":"/thread/cwd","reasoning_effort":"low"},
+            "thread":{"id":"t","name":"Fix login","preview":"p","cwd":"/thread/cwd","reasoning_effort":"low","service_tier":"ultrafast"},
             "approval_policy":"on_request","sandbox_policy":{"mode":"danger_full_access"}
         }));
         assert_eq!(
             snake,
-            json!({"cwd":"/thread/cwd","name":"Fix login","preview":"p","effort":"low",
+            json!({"cwd":"/thread/cwd","name":"Fix login","preview":"p","effort":"low","serviceTier":"ultrafast",
                 "approvalPolicy":"on-request","sandboxMode":"danger-full-access"})
         );
         assert_eq!(
@@ -1867,7 +1926,7 @@ mod tests {
         );
         // Values a later turn could not send back are not adopted.
         let foreign = resumed(&json!({
-            "thread":{"id":"t"},"reasoningEffort":null,
+            "thread":{"id":"t"},"reasoningEffort":null,"serviceTier":"unknown",
             "approvalPolicy":{"granular":{"rules":true}},"sandbox":{"type":"externalSandbox"}
         }));
         assert!(
@@ -1906,7 +1965,7 @@ mod tests {
     #[tokio::test]
     async fn restore_hydrates_what_the_caller_left_unset() {
         let m = manager();
-        let meta = json!({"cwd":"/work","name":null,"preview":"first prompt","effort":"high",
+        let meta = json!({"cwd":"/work","name":null,"preview":"first prompt","effort":"ultra","serviceTier":"priority",
             "approvalPolicy":"on-request","sandboxMode":"workspace-write"});
         let turns = json!([
             { RESUMED: meta },
@@ -1922,7 +1981,8 @@ mod tests {
         assert_eq!(snap.thread.title, "first prompt");
         assert_eq!(snap.thread.cwd.as_deref(), Some("/work"));
         let running = CodexSettings {
-            effort: Some("high".into()),
+            effort: Some("ultra".into()),
+            service_tier: Some("priority".into()),
             approval_policy: Some("on-request".into()),
             sandbox_mode: Some("workspace-write".into()),
             ..Default::default()
@@ -1939,6 +1999,7 @@ mod tests {
 
         let asked = CodexSettings {
             effort: Some("low".into()),
+            service_tier: Some("ultrafast".into()),
             sandbox_mode: Some("read-only".into()),
             ..Default::default()
         };

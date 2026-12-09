@@ -4,8 +4,9 @@ pub mod reconnect;
 pub mod state;
 
 pub use client::{
-    MobileCoreEngine, NormalizedEndpoints, fetch_session_transcript, pair_device,
-    validate_endpoint_url,
+    MobileCoreEngine, NormalizedEndpoints, activate_remote_account, fetch_remote_quotas,
+    fetch_session_transcript, pair_device, refresh_remote_quotas, start_remote_5h,
+    toggle_remote_notifications, validate_endpoint_url,
 };
 pub use state::{
     ConnectionStatus, MobileStateStore, MobileUiState, RecentWorkspace, RemoteBootstrap,
@@ -14,6 +15,162 @@ pub use state::{
 
 pub fn mobile_core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+mod pairing_proof {
+    // FIPS 180-4, sections 5.1.1 and 6.2.2. Pairing inputs are small enough to pad in memory.
+    fn sha256(input: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut hash = [
+            0x6a09e667u32,
+            0xbb67ae85,
+            0x3c6ef372,
+            0xa54ff53a,
+            0x510e527f,
+            0x9b05688c,
+            0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut padded = input.to_vec();
+        padded.push(0x80);
+        padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
+        padded.extend_from_slice(&(input.len() as u64 * 8).to_be_bytes());
+        for block in padded.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_be_bytes(*bytes);
+            }
+            for i in 16..64 {
+                let x = w[i - 15];
+                let y = w[i - 2];
+                let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = hash;
+            for (k, word) in K.into_iter().zip(w) {
+                let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let choose = (e & f) ^ (!e & g);
+                let t1 = h
+                    .wrapping_add(sum1)
+                    .wrapping_add(choose)
+                    .wrapping_add(k)
+                    .wrapping_add(word);
+                let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let majority = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = sum0.wrapping_add(majority);
+                [a, b, c, d, e, f, g, h] =
+                    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+            }
+            for (word, delta) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                *word = word.wrapping_add(delta);
+            }
+        }
+        let mut digest = [0; 32];
+        for (bytes, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(hash) {
+            bytes.copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
+
+    pub(super) fn pairing_replace_proof<'a>(
+        code: &str,
+        bearer: Option<&'a str>,
+    ) -> Option<(&'a str, String)> {
+        let bearer = bearer?.trim();
+        let (id, secret) = bearer.strip_prefix("ncp_")?.split_once('.')?;
+        if id.is_empty() || secret.is_empty() {
+            return None;
+        }
+        let mut input = b"nocap pairing replace v1".to_vec();
+        input.extend_from_slice(&sha256(code.trim().as_bytes()));
+        input.extend_from_slice(id.as_bytes());
+        input.extend_from_slice(&sha256(bearer.as_bytes()));
+        Some((id, hex_lower(&sha256(&input))))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sha256_known_answers() {
+            for (input, expected) in [
+                (
+                    "",
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ),
+                (
+                    "abc",
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                ),
+                (
+                    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                ),
+            ] {
+                assert_eq!(hex_lower(&sha256(input.as_bytes())), expected);
+            }
+        }
+
+        #[test]
+        fn proof_binds_domain_invite_and_previous_device() {
+            let proof = pairing_replace_proof("invite", Some("ncp_device.test-secret")).unwrap();
+            assert_eq!(proof.0, "device");
+            // Independent SHA-256 reference over the specified domain and binary digests.
+            assert_eq!(
+                proof.1,
+                "1d7a7338fe6b1e31c31ce0d6000d235c083f4a9ccaa9cbd25ca82d40744cf865"
+            );
+            assert_eq!(
+                Some(proof.clone()),
+                pairing_replace_proof(" invite ", Some(" ncp_device.test-secret "))
+            );
+            for (code, bearer) in [
+                ("other", "ncp_device.test-secret"),
+                ("invite", "ncp_device.other"),
+                ("invite", "ncp_other.test-secret"),
+            ] {
+                assert_ne!(
+                    pairing_replace_proof(code, Some(bearer)).unwrap().1,
+                    proof.1
+                );
+            }
+            for invalid in [
+                None,
+                Some(" "),
+                Some("other.secret"),
+                Some("ncp_device"),
+                Some("ncp_.secret"),
+                Some("ncp_device."),
+            ] {
+                assert!(pairing_replace_proof("invite", invalid).is_none());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

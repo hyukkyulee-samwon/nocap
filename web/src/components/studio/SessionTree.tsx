@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useState, type MouseEvent } from 'react';
-import { Archive, ArrowUpRight, ChevronRight, Columns2, Folder, FolderGit2, FolderOpen, Plus, Trash2 } from 'lucide-react';
+import { Archive, ArrowUpRight, ChevronRight, Columns2, FolderGit2, Plus, Trash2 } from 'lucide-react';
 import type { HarnessThreadSummary, ProviderKind, SessionSummary } from '../../types';
 import { ProviderMark, providerStyle } from './ProviderControlsBar';
 import { formatRelativeTime, StatusDot, useStoredState } from './sessionChrome';
 
-// The sidebar's conversation list. `OrcaHerdrSidebar` is the project-first
-// view: a status inbox on top, then Project → Conversations with all three
-// providers side by side. `SessionTree` is the older Provider → Project →
-// Conversations view. Live harness threads and archived sessions are the same
-// kind of row in both.
+// The project-first sidebar: a status inbox on top, then Project →
+// Conversations with all three providers side by side. Live harness threads
+// and archived sessions share the same row model.
 
 /** The order providers appear in throughout the sessions view. */
 export const providerOrder: ProviderKind[] = ['antigravity', 'claude', 'codex'];
@@ -34,30 +32,6 @@ export interface ChatRow {
   thread?: HarnessThreadSummary;
 }
 
-export interface ProjectNode {
-  pathHint?: string;
-  id: string;
-  name: string;
-  /** A real directory to start a new chat in, when the project has one. */
-  cwd: string | null;
-  rows: ChatRow[];
-  latest: number;
-  active: boolean;
-  approvals: number;
-  selected: boolean;
-  /** Open until the reader says otherwise: recent, busy, or holding the open chat. */
-  defaultOpen: boolean;
-}
-
-export interface ProviderNode {
-  provider: ProviderKind;
-  projects: ProjectNode[];
-  count: number;
-  active: boolean;
-  approvals: number;
-  selected: boolean;
-}
-
 export function stripMarkdownPreview(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, ' [code] ')
@@ -72,7 +46,6 @@ export function stripMarkdownPreview(raw: string): string {
 export const projectName = (raw?: string | null) => (raw ?? '').normalize('NFC').trim();
 const baseName = (cwd?: string | null) => cwd?.split('/').filter(Boolean).pop() ?? '';
 const isScratch = (cwd?: string | null) => !!cwd && cwd.includes('/scratch-workspaces/');
-const isBusy = (state: RowState) => state === 'approval' || state === 'streaming' || state === 'running';
 
 function threadState(thread: HarnessThreadSummary): { state: RowState; approvals: number } {
   const approvals = thread.pending_approval_count || (thread.status === 'needs_approval' ? 1 : 0);
@@ -164,12 +137,6 @@ const WORKTREE_PATH = /^(.*?)\/(?:\.nocap-worktrees|\.claude\/worktrees)\/([^/]+
 export function detectWorktree(cwd?: string | null): WorktreeRef | null {
   const match = cwd ? WORKTREE_PATH.exec(cwd.normalize('NFC')) : null;
   return match ? { slug: match[2], repoRoot: match[1] } : null;
-}
-
-/** The sidebar pill for a worktree chat: `🌿 <slug>`. */
-export function worktreeBadge(cwd?: string | null): string | null {
-  const worktree = detectWorktree(cwd);
-  return worktree ? '🌿 ' + worktree.slug : null;
 }
 
 /** Default label for conversations with no workspace directory. */
@@ -296,110 +263,15 @@ export function splitArchive(group: ProjectWorkspaceGroup, unreadDoneIds?: Set<s
   return recent.length ? { recent, archived } : { recent: group.rows, archived: [] as ChatRow[] };
 }
 
-/** How many of a provider's most recent projects start out open. */
-const OPEN_BY_DEFAULT = 3;
-
-export function buildTree(rows: ChatRow[], order: ProviderKind[], isSelected: (row: ChatRow) => boolean): ProviderNode[] {
-  const labels = projectLabels(rows);
-  return order.map(provider => {
-    const byRoot = new Map<string, ProjectNode>();
-    for (const row of rows) {
-      if (row.provider !== provider) continue;
-      const root = repoRoot(row.cwd);
-      let node = byRoot.get(root ?? '');
-      if (!node) {
-        node = { id: provider + '/' + (root ?? ''), ...labels.get(root)!, cwd: isScratch(root) ? null : root, rows: [], latest: row.time,
-          active: false, approvals: 0, selected: false, defaultOpen: false };
-        byRoot.set(root ?? '', node);
-      }
-      node.rows.push(row);
-      node.active ||= isBusy(row.state);
-      node.approvals += row.approvals;
-      node.selected ||= isSelected(row);
-    }
-    // Busy projects lead; General trails the named ones; otherwise newest first.
-    const projects = Array.from(byRoot.values()).sort((a, b) =>
-      Number(b.active) - Number(a.active) || Number(!a.cwd) - Number(!b.cwd) || b.latest - a.latest);
-    projects.forEach((node, rank) => { node.defaultOpen = rank < OPEN_BY_DEFAULT || node.active || node.selected; });
-    return {
-      provider, projects,
-      count: projects.reduce((sum, node) => sum + node.rows.length, 0),
-      active: projects.some(node => node.active),
-      approvals: projects.reduce((sum, node) => sum + node.approvals, 0),
-      selected: projects.some(node => node.selected),
-    };
-  });
-}
-
-export interface RecentGroup { label: string; running: boolean; rows: ChatRow[]; }
-
-function dayBucket(time: number, ko: boolean): string {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (time >= today) return ko ? '오늘' : 'Today';
-  if (time >= today - 86_400_000) return ko ? '어제' : 'Yesterday';
-  if (time >= today - 7 * 86_400_000) return ko ? '지난 7일' : 'Previous 7 days';
-  return ko ? '이전' : 'Earlier';
-}
-
-/** The flat view: what is running now, then everything else by day. `rows` arrive newest first. */
-export function buildRecent(rows: ChatRow[], ko: boolean): RecentGroup[] {
-  const running = rows.filter(row => isBusy(row.state));
-  const groups: RecentGroup[] = running.length ? [{ label: ko ? '실행 중' : 'Running', running: true, rows: running }] : [];
-  for (const row of rows) {
-    if (isBusy(row.state)) continue;
-    const label = dayBucket(row.time, ko);
-    const last = groups[groups.length - 1];
-    if (last && !last.running && last.label === label) last.rows.push(row);
-    else groups.push({ label, running: false, rows: [row] });
-  }
-  return groups;
-}
-
 // ── Collapse state ─────────────────────────────────────────────────────────
 
 const isProvider = (value: unknown): value is ProviderKind => value === 'antigravity' || value === 'claude' || value === 'codex';
-
-function readProviders(raw: string | null): ProviderKind[] {
-  const parsed: unknown = raw ? JSON.parse(raw) : [];
-  return Array.isArray(parsed) ? parsed.filter(isProvider) : [];
-}
 
 function readProjects(raw: string | null): Record<string, boolean> {
   const parsed: unknown = raw ? JSON.parse(raw) : {};
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
   return Object.fromEntries(Object.entries(parsed).filter(([, collapsed]) => typeof collapsed === 'boolean'));
 }
-
-/**
- * Which providers and projects are folded. A project is stored only once the
- * reader has clicked it (true = folded, false = opened); until then it follows
- * its smart default.
- */
-export function useTreeCollapse() {
-  const [providers, setProviders] = useStoredState('nocap-sessions-collapsed-providers', readProviders, JSON.stringify);
-  const [projects, setProjects] = useStoredState('nocap-sessions-collapsed-projects', readProjects, JSON.stringify);
-  // Projects whose "show more" was used. Held here, above the tree, so the
-  // list stays unfolded while the Recent view takes the tree's place.
-  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
-  return {
-    providers, projects, unfolded,
-    showAll: (id: string) => setUnfolded(prev => prev.has(id) ? prev : new Set(prev).add(id)),
-    toggleProvider: (provider: ProviderKind) =>
-      setProviders(prev => prev.includes(provider) ? prev.filter(p => p !== provider) : [...prev, provider]),
-    setProject: (id: string, collapsed: boolean) => setProjects(prev => ({ ...prev, [id]: collapsed })),
-    /** Fold or unfold every listed project. Unfolding opens the providers too. */
-    setAll: (ids: string[], collapsed: boolean) => {
-      setProjects(prev => ({ ...prev, ...Object.fromEntries(ids.map(id => [id, collapsed])) }));
-      if (!collapsed) setProviders([]);
-    },
-  };
-}
-
-export type TreeCollapse = ReturnType<typeof useTreeCollapse>;
-
-export const isProjectOpen = (node: ProjectNode, collapse: TreeCollapse, searching: boolean) =>
-  searching || !(collapse.projects[node.id] ?? !node.defaultOpen);
 
 // Collapsing a search result or the selected chat is local to that search/selection.
 function useAutoExpansion(searching: boolean, selectedKey?: string) {
@@ -428,127 +300,7 @@ export interface RowActions {
   onOpenNative: (session: SessionSummary) => void;
 }
 
-const stateLabel: Record<RowState, [string, string]> = {
-  approval: ['Needs approval', '승인 필요'], streaming: ['Streaming', '스트리밍 중'], running: ['Running', '실행 중'],
-  live: ['Live chat', '라이브 대화'], idle: ['', ''],
-};
-
 const revealOnHover = 'opacity-0 transition-opacity focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ';
-
-function ConversationRow({ row, showProvider, ko, privacy, isSelected, onOpen, onOpenNative }: RowActions & {
-  row: ChatRow; showProvider?: boolean;
-}) {
-  const name = providerStyle[row.provider].short;
-  const title = privacy ? (ko ? `${name} 대화` : `${name} chat`) : row.title || (ko ? '새 대화' : 'New chat');
-  const state = stateLabel[row.state][ko ? 1 : 0];
-  const session = row.session;
-  return <li className="group/row relative">
-    <button type="button" aria-current={isSelected(row) ? 'true' : undefined} onClick={() => onOpen(row)} title={privacy ? undefined : title}
-      className="flex w-full cursor-pointer items-center gap-1.5 rounded-lg py-[5px] pl-1.5 pr-1.5 text-left text-[12.5px] leading-snug text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] aria-[current=true]:bg-[color-mix(in_srgb,var(--ink)_9%,transparent)] aria-[current=true]:font-medium aria-[current=true]:text-[var(--ink)]">
-      {showProvider && <ProviderMark provider={row.provider} size={13} className="text-[var(--ink)]"/>}
-      {/* A fixed slot, so titles line up whether or not a chat is busy. */}
-      <span className="flex w-1.5 shrink-0 justify-center" title={state || undefined} role={state ? 'img' : undefined} aria-label={state || undefined}>
-        {isBusy(row.state) ? <StatusDot status={classifyRowStatus(row)} decorative/>
-          : row.state === 'live' ? <span className="size-1.5 rounded-full border border-[var(--ink-muted)]"/> : null}
-      </span>
-      <span className="min-w-0 flex-1 truncate">{title}</span>
-      {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row"/>}
-      {row.state === 'approval' && <span className="shrink-0 rounded-full bg-[var(--warn-bg)] px-1.5 text-[9.5px] font-semibold leading-4 text-[var(--warn-ink)]">
-        {ko ? '승인' : 'Approve'}{row.approvals > 1 ? ` ${row.approvals}` : ''}
-      </span>}
-      <time dateTime={row.updatedAt} className={'shrink-0 font-mono-num text-[10.5px] font-normal text-[var(--ink-muted)] ' +
-        (session ? 'group-focus-within/row:invisible group-hover/row:invisible' : '')}>{formatRelativeTime(row.updatedAt, ko)}</time>
-    </button>
-    {/* Takes the timestamp's place on hover. */}
-    {session && <button type="button" onClick={() => onOpenNative(session)}
-      title={ko ? `${name} 앱에서 열기` : `Open in ${name}`} aria-label={ko ? `${name} 앱에서 열기` : `Open in ${name}`}
-      className={revealOnHover + 'absolute right-1 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] group-hover/row:opacity-100'}>
-      <ArrowUpRight size={14}/>
-    </button>}
-  </li>;
-}
-
-/** Conversations a project shows before "show more". */
-const ROWS_SHOWN = 8;
-const quickAdd = revealOnHover + 'mr-0.5 shrink-0 cursor-pointer rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] ';
-
-export function SessionTree({ tree, collapse, searching, onNewChat, ...row }: RowActions & {
-  tree: ProviderNode[]; collapse: TreeCollapse;
-  /** A query is typed: every match is unfolded and shown in full. */
-  searching: boolean;
-  onNewChat: (provider: ProviderKind, cwd?: string | null) => void;
-}) {
-  const { ko, privacy, isSelected } = row;
-  const selectedProject = tree.find(node => node.selected)?.projects.find(project => project.selected);
-  const auto = useAutoExpansion(searching, selectedProject?.rows.find(isSelected)?.key);
-  return <div className="space-y-1.5">
-    {tree.map(node => {
-      if (searching && !node.count) return null;
-      const name = providerStyle[node.provider].short;
-      const revealProvider = searching || node.selected;
-      const open = revealProvider ? !auto.folded.has(node.provider) : !collapse.providers.includes(node.provider);
-      const fresh = ko ? `${name} 새 대화` : `New ${name} chat`;
-      return <section key={node.provider} aria-label={name}>
-        <div className="group/prov sticky top-0 z-10 flex items-center rounded-lg bg-[var(--bg)] transition-colors hover:bg-[var(--surface-hover)]">
-          <button type="button" aria-expanded={open} onClick={() => revealProvider ? auto.toggle(node.provider) : collapse.toggleProvider(node.provider)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pl-1 pr-1.5 text-left">
-            <ChevronRight size={13} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform ' + (open ? 'rotate-90' : '')}/>
-            <ProviderMark provider={node.provider} size={15} className="text-[var(--ink)]"/>
-            <span className={'truncate text-[12.5px] text-[var(--ink)] ' + (node.selected && !open ? 'font-bold' : 'font-semibold')}>{name}</span>
-            {node.active && <StatusDot status="working" ko={ko}/>}
-            {node.approvals > 0 && <span title={ko ? '승인 필요' : 'Needs approval'}
-              className="shrink-0 rounded-full bg-[var(--warn-bg)] px-1.5 text-[9.5px] font-semibold leading-4 text-[var(--warn-ink)]">
-              {ko ? '승인' : 'Approve'} {node.approvals}
-            </span>}
-            <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{node.count}</span>
-          </button>
-          <button type="button" onClick={() => onNewChat(node.provider)} title={fresh} aria-label={fresh}
-            className={quickAdd + 'group-hover/prov:opacity-100'}><Plus size={14}/></button>
-        </div>
-
-        {open && <div className="pb-1">
-          {!node.count && <p className="py-1.5 pl-[26px] text-[11.5px] text-[var(--ink-muted)]">{ko ? '대화 없음' : 'No chats yet'}</p>}
-          {node.projects.map(project => {
-            const revealProject = searching || project.selected;
-            const shown = revealProject ? !auto.folded.has(project.id) : isProjectOpen(project, collapse, false);
-            const general = project.id === node.provider + '/';
-            const label = general ? (ko ? GENERAL_PROJECT : 'No workspace') : privacy ? 'workspace' : project.name;
-            const all = searching || collapse.unfolded.has(project.id) || project.rows.length <= ROWS_SHOWN + 1;
-            // The open chat stays in view even when it sits below the fold.
-            const rows = all ? project.rows : project.rows.filter((r, i) => i < ROWS_SHOWN || isSelected(r));
-            const location = (!privacy && project.pathHint) || label;
-            const add = ko ? `${location}에서 ${name} 새 대화` : `New ${name} chat in ${location}`;
-            const Icon = shown ? FolderOpen : Folder;
-            return <div key={project.id}>
-              <div className="group/proj flex items-center rounded-lg transition-colors hover:bg-[var(--surface-hover)]">
-                <button type="button" aria-expanded={shown} onClick={() => revealProject ? auto.toggle(project.id) : collapse.setProject(project.id, shown)}
-                  title={general || privacy ? undefined : project.cwd ?? project.name}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-1 pl-[22px] pr-1.5 text-left">
-                  <Icon size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-                  <span className={'truncate text-[12px] ' + (project.selected && !shown ? 'font-semibold text-[var(--ink)]' : 'font-medium text-[var(--ink-secondary)]')}>{label}</span>
-                  {!privacy && project.pathHint && <span className="truncate text-[10px] text-[var(--ink-secondary)]">{project.pathHint}</span>}
-                  {project.active && <StatusDot status="working" ko={ko}/>}
-                  <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{project.rows.length}</span>
-                </button>
-                <button type="button" onClick={() => onNewChat(node.provider, project.cwd)} title={add} aria-label={add}
-                  className={quickAdd + 'group-hover/proj:opacity-100'}><Plus size={13}/></button>
-              </div>
-              {shown && <ul className="mb-1 ml-[28px] border-l border-[var(--border)] pl-1">
-                {rows.map(r => <ConversationRow key={r.key} row={r} {...row}/>)}
-                {!all && <li>
-                  <button type="button" onClick={() => collapse.showAll(project.id)}
-                    className="w-full cursor-pointer rounded-lg py-1 pl-[18px] pr-1.5 text-left text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
-                    {ko ? `${project.rows.length - rows.length}개 더 보기` : `Show ${project.rows.length - rows.length} more`}
-                  </button>
-                </li>}
-              </ul>}
-            </div>;
-          })}
-        </div>}
-      </section>;
-    })}
-  </div>;
-}
 
 // ── Project-first sidebar ──────────────────────────────────────────────────
 
@@ -798,18 +550,5 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
         })}
       </div>
     </section>
-  </div>;
-}
-
-export function RecentList({ groups, ...row }: RowActions & { groups: RecentGroup[] }) {
-  return <div className="space-y-3">
-    {groups.map(group => <section key={group.label}>
-      <h3 className={'flex items-center gap-1.5 px-2 pb-1 text-[11px] font-semibold ' + (group.running ? 'text-[var(--ink)]' : 'text-[var(--ink-muted)]')}>
-        {group.running && <StatusDot status="working" decorative/>}
-        {group.label}
-        <span className="font-mono-num text-[10px] font-normal opacity-70">{group.rows.length}</span>
-      </h3>
-      <ul>{group.rows.map(r => <ConversationRow key={r.key} row={r} showProvider {...row}/>)}</ul>
-    </section>)}
   </div>;
 }

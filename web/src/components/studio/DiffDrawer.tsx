@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Copy, MessageSquarePlus, Plus, X } from 'lucide-react';
 
 export type DiffLineComment = {
@@ -121,12 +121,6 @@ function parseDiff(diff: string): ParsedFile[] {
   return Array.from(files.values());
 }
 
-export function parseDiffFiles(diff: string): DiffFile[] {
-  return parseDiff(diff).map(({ file, added, removed, rows }) => ({
-    file, added, removed, diff: rows.map(row => row.line).join('\n'),
-  }));
-}
-
 function totalStat(files: ParsedFile[]) {
   return files.reduce((sum, file) => ({
     added: sum.added + file.added, removed: sum.removed + file.removed, lines: sum.lines + file.rows.length,
@@ -240,7 +234,7 @@ export function UnifiedDiff({ diff, file, ko = false, onCommentLine }: {
 
 const iconButton = 'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40 disabled:hover:bg-transparent';
 
-// Header, file chips and per-file sections, shared by the panel and the drawer.
+// Header, file chips and per-file sections for the diff panel.
 function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
   const [feedback, setFeedback] = useState('');
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -300,17 +294,4 @@ export function DiffPanel({ diff, threadKey, ko, onClose, onCommentLine }: DiffI
     className="flex h-full min-h-0 w-[clamp(280px,23.5vw,440px)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
     <DiffInspector key={threadKey} diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
   </aside>;
-}
-
-/** The same inspector as a modal side drawer. */
-export default function DiffDrawer({ diff, threadKey, ko, onClose, onCommentLine }: DiffInspectorProps) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { dialog.current?.showModal(); }, []);
-  return <dialog ref={dialog} onClose={onClose} aria-labelledby="turn-diff-title"
-    onClick={e => { if (e.target === dialog.current && e.clientX < dialog.current.getBoundingClientRect().left) onClose(); }}
-    className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-[min(44rem,96vw)] max-w-full border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] p-0 text-[var(--ink)] shadow-xl backdrop:bg-black/35">
-    <div className="flex h-full min-h-0 flex-col">
-      <DiffInspector key={threadKey} diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-title"/>
-    </div>
-  </dialog>;
 }

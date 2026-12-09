@@ -121,6 +121,8 @@ pub enum HarnessSurface {
     ClaudeStreamJson,
     AgyStreamJson,
     AgyAcp,
+    OpenAiResponsesApi,
+    GeminiApi,
     NativeFocusOnly,
 }
 
@@ -136,6 +138,10 @@ pub struct CodexSettings {
     pub approval_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
+    /// When set ("auto" or a specific nocap account ID), runs the official OpenAI Responses API
+    /// coding agent using Keychain `OPENAI_API_KEY` (never invokes `codex` CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +154,11 @@ pub struct ClaudeSettings {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    /// When set ("auto" or a specific nocap account ID), launches `claude -p` using
+    /// the account's Keychain `ANTHROPIC_API_KEY` so turns draw from monthly API credits
+    /// instead of Claude subscription quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +169,10 @@ pub struct AntigravitySettings {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// When set ("auto" or a specific nocap account ID), runs the official Gemini API
+    /// coding agent using Keychain `GEMINI_API_KEY` (never invokes `agy` CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +205,14 @@ impl ProviderSettings {
             Self::Codex(s) => s.model.as_deref(),
             Self::Claude(s) => s.model.as_deref(),
             Self::Antigravity(s) => s.model.as_deref(),
+        }
+    }
+
+    pub fn api_credit_account_id(&self) -> Option<&str> {
+        match self {
+            Self::Codex(s) => s.api_credit_account_id.as_deref(),
+            Self::Claude(s) => s.api_credit_account_id.as_deref(),
+            Self::Antigravity(s) => s.api_credit_account_id.as_deref(),
         }
     }
 }
@@ -260,6 +283,16 @@ pub enum ThreadRunStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiCreditRouteInfo {
+    pub turn_id: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub account_label: String,
+    #[serde(default)]
+    pub failovers: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessThreadSummary {
     pub thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +318,8 @@ pub struct HarnessThreadSummary {
     pub last_error: Option<String>,
     #[serde(default)]
     pub remote_shared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit_route: Option<ApiCreditRouteInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +592,8 @@ pub struct CookOrderProjection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_remaining: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_5h_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_remaining: Option<f64>,
     pub headline: String,
     #[serde(default)]
@@ -568,6 +605,8 @@ pub struct RemoteDeviceInfo {
     pub device_id: String,
     pub name: String,
     pub created_at: String,
+    #[serde(default)]
+    pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     #[serde(default)]
@@ -660,6 +699,10 @@ pub struct RemoteRecentSession {
     pub message_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_activity: Option<String>,
 }
 
 /// A Mac workspace folder offered in the mobile new-chat picker.
@@ -690,6 +733,12 @@ pub struct RemoteSessionTranscript {
     pub project: Option<String>,
     #[serde(default = "default_true")]
     pub cli_resumable: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     #[serde(default)]
     pub items: Vec<ChatItem>,
 }
@@ -811,6 +860,9 @@ pub enum WsServerMsg {
     CookOrderUpdated {
         cook_order: Vec<CookOrderProjection>,
     },
+    MobileAlert {
+        alert: MobileAlert,
+    },
     Pong {
         ts: u64,
     },
@@ -820,6 +872,458 @@ pub enum WsServerMsg {
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertCursor {
+    pub stream_id: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileAlertCategory {
+    SessionDone,
+    ApprovalNeeded,
+    QuotaReset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MobileAlertTarget {
+    Thread {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_epoch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
+    },
+    Inbox,
+    Quotas,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAlert {
+    pub stream_id: String,
+    pub seq: u64,
+    pub id: String,
+    pub created_at_ms: i64,
+    pub category: MobileAlertCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    pub title: String,
+    pub body: String,
+    pub target: MobileAlertTarget,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteQuotasQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRefreshQuotasReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStart5hReq {
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteActivateAccountReq {
+    pub provider: Provider,
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteToggleNotificationsReq {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteActionReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotas: Option<RemoteQuotas>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteDashboardSummary {
+    pub total_accounts: usize,
+    pub total_banked_resets: usize,
+    pub expiring_banked_resets_72h: usize,
+    pub expiring_banked_resets_7d: usize,
+    pub upcoming_renewals_7d: usize,
+    pub ending_subscriptions_7d: usize,
+    pub ending_subscriptions_14d: usize,
+    pub total_remaining_tokens: u64,
+    pub total_banked_tokens: u64,
+    pub total_available_tokens: u64,
+    pub total_remaining_weekly_value_usd: f64,
+    pub total_available_value_usd: f64,
+    pub monthly_cost_krw: f64,
+    pub monthly_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBurnRecommendation {
+    pub rank: usize,
+    pub account_id: String,
+    pub provider: Provider,
+    pub provider_name: String,
+    pub label: String,
+    pub tier_label: String,
+    pub score: f64,
+    pub urgency: String,
+    pub headline: String,
+    pub action_tip: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_5h_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_weekly_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_available_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_weekly_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_available_value_usd: Option<f64>,
+    pub banked_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_banked_expiry_hours: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_days_left: Option<i64>,
+    pub auto_renew: bool,
+    pub subscription_cutoff_risk: bool,
+    pub surviving_banked_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteQuotaWindow {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBankedReset {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_expires_at: Option<String>,
+    #[serde(default)]
+    pub cutoff_by_subscription: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survival_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_now: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_requires_limit: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDailyTokenBucket {
+    pub date: String,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBurnPace {
+    pub avg_daily_tokens: u64,
+    pub required_daily_tokens: u64,
+    pub projected_waste_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_days_to_empty: Option<f64>,
+    pub status: String,
+    #[serde(default)]
+    pub daily_history: Vec<RemoteDailyTokenBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBurnPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<String>,
+    pub must_burn_usd: f64,
+    pub must_burn_tokens: u64,
+    pub firm_usd: f64,
+    pub conditional_usd: f64,
+    pub banked_included: usize,
+    pub pressure_usd_per_day: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteTokenEstimate {
+    pub tier_label: String,
+    pub effective_monthly_usd: f64,
+    pub weekly_capacity_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_weekly_tokens: Option<u64>,
+    pub banked_reset_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_available_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_weekly_value_usd: Option<f64>,
+    pub banked_reset_value_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_available_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_burn_target_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_7d_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_pace: Option<RemoteBurnPace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_plan: Option<RemoteBurnPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAccountCard {
+    pub id: String,
+    pub provider: Provider,
+    pub provider_name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub tier_label: String,
+    pub has_credentials: bool,
+    pub is_active_local: bool,
+    pub enabled: bool,
+    pub burn_score: f64,
+    #[serde(default)]
+    pub burn_reasons: Vec<String>,
+    pub auto_renew: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_renewal_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_days_left: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_credits_balance: Option<f64>,
+    #[serde(default)]
+    pub extra_credits_is_prepaid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_promo_credits_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_promo_credits_expires_at: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<RemoteQuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_5h_mode: Option<String>,
+    #[serde(default)]
+    pub startable_window_ids: Vec<String>,
+    #[serde(default)]
+    pub banked_resets: Vec<RemoteBankedReset>,
+    pub token_estimate: RemoteTokenEstimate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub sync_failed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perks: Vec<RemotePerk>,
+}
+
+/// Read-only, identity-free subscription perk projection for remote clients.
+/// Deliberately omits action URLs, browser hints, country, and any account identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemotePerk {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub availability: String,
+    #[serde(default)]
+    pub resets_monthly: bool,
+    #[serde(default)]
+    pub requires_claim: bool,
+    #[serde(default)]
+    pub claimed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_monthly_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteTimelineEvent {
+    pub id: String,
+    pub kind: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_at: Option<String>,
+    pub days_from_now: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub account_label: String,
+    pub title: String,
+    pub detail: String,
+    pub urgent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteChartBucket {
+    pub key: String,
+    pub label: String,
+    pub tokens: u64,
+    pub api_usd: f64,
+    pub granularity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAccountEfficiency {
+    pub account_id: String,
+    pub label: String,
+    pub provider: Provider,
+    pub provider_name: String,
+    pub tier_label: String,
+    pub monthly_subscription_usd: f64,
+    pub period_subscription_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<f64>,
+    pub utilized_usd: f64,
+    pub idle_usd: f64,
+    pub status: String,
+    pub tracked_days: u32,
+    pub active_days: u32,
+    pub full_burn_weeks: u32,
+    pub is_estimated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteProviderSpend {
+    pub provider: Provider,
+    pub provider_name: String,
+    pub tokens: u64,
+    pub local_tokens: u64,
+    pub api_usd: f64,
+    pub monthly_subscription_usd: f64,
+    pub period_subscription_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<f64>,
+    pub utilized_usd: f64,
+    pub idle_usd: f64,
+    pub active_days: u32,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi_multiplier: Option<f64>,
+    pub sessions: usize,
+    pub fast_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteModelSpend {
+    pub model: String,
+    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_tier: Option<String>,
+    pub tokens: u64,
+    pub api_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteProjectSpend {
+    pub project: String,
+    pub provider: Provider,
+    pub tokens: u64,
+    pub api_usd: f64,
+    pub sessions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteUsageAnalytics {
+    pub range: String,
+    pub billed_months: f64,
+    pub monthly_subscription_usd: f64,
+    pub period_subscription_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_utilization_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_utilized_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_idle_usd: Option<f64>,
+    pub api_equivalent_usd_30d: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi_multiplier: Option<f64>,
+    pub total_tokens_30d: u64,
+    pub total_sessions_30d: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_days: Option<u32>,
+    #[serde(default)]
+    pub chart_buckets: Vec<RemoteChartBucket>,
+    #[serde(default)]
+    pub by_account: Vec<RemoteAccountEfficiency>,
+    #[serde(default)]
+    pub by_provider: Vec<RemoteProviderSpend>,
+    #[serde(default)]
+    pub top_models: Vec<RemoteModelSpend>,
+    #[serde(default)]
+    pub top_projects: Vec<RemoteProjectSpend>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteQuotas {
+    pub generated_at: String,
+    pub range: String,
+    pub notifications_enabled: bool,
+    pub auto_start_5h_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_utilization_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_utilized_usd: Option<f64>,
+    pub summary: RemoteDashboardSummary,
+    #[serde(default)]
+    pub recommendations: Vec<RemoteBurnRecommendation>,
+    #[serde(default)]
+    pub accounts: Vec<RemoteAccountCard>,
+    #[serde(default)]
+    pub timeline: Vec<RemoteTimelineEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<RemoteUsageAnalytics>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1281,6 +1785,8 @@ mod tests {
             cli_resumable: true,
             message_count: 12,
             preview: Some("Last reply".into()),
+            status: "active".into(),
+            live_activity: Some("Running cargo test".into()),
         };
         let wire = serde_json::to_value(&full).unwrap();
         assert_eq!(wire["provider"], "codex");
@@ -1317,6 +1823,7 @@ mod tests {
                 model: None,
                 last_error: None,
                 remote_shared: false,
+                api_credit_route: None,
             },
             items: Vec::new(),
             pending_approvals: Vec::new(),

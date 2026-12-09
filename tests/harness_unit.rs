@@ -514,6 +514,7 @@ async fn codex_stream_controls_approval_and_wire_settings() {
     let caps = m.probe_capabilities().await;
     assert_eq!(caps[0].models.len(), 2);
     let model = &caps[0].models[0];
+    assert!(caps[0].supports_steer);
     assert!(model.is_default);
     assert_eq!(model.id, "m");
     assert_eq!(caps[0].models[1].id, "m2");
@@ -527,6 +528,7 @@ async fn codex_stream_controls_approval_and_wire_settings() {
         effort: Some("high".into()),
         approval_policy: Some("on-request".into()),
         sandbox_mode: Some("workspace-write".into()),
+        api_credit_account_id: None,
     });
     let t = m
         .create_thread(
@@ -791,6 +793,7 @@ async fn claude_native_blocks_and_permissions() {
         effort: Some("low".into()),
         permission_mode: Some("plan".into()),
         allowed_tools: vec!["Read".into()],
+        api_credit_account_id: None,
     };
     let t = m
         .create_thread(
@@ -916,7 +919,7 @@ async fn agy_official_pipe_and_missing_cli() {
     let f = Fixture::new();
     let m = f.manager();
     let caps = m.probe_capabilities().await;
-    assert!(!caps[2].available);
+    assert!(!caps[2].available && !caps[2].supports_steer);
     assert_eq!(caps[2].surface, HarnessSurface::NativeFocusOnly);
     assert_eq!(caps[2].unavailable_reason.as_deref(), Some("cli_missing"));
     assert_eq!(
@@ -925,7 +928,8 @@ async fn agy_official_pipe_and_missing_cli() {
     );
     f.install("agy", AGY);
     assert_eq!(m.probe_capabilities().await, caps);
-    assert!(m.probe_capabilities_fresh().await[2].available);
+    let agy = &m.probe_capabilities_fresh().await[2];
+    assert!(agy.available && agy.supports_steer);
     let t = m
         .create_thread(
             Provider::Antigravity,
@@ -1814,6 +1818,7 @@ async fn resume_ids_and_settings_cannot_become_cli_flags() {
         effort: Some("low".into()),
         permission_mode: Some("plan".into()),
         allowed_tools: vec!["Bash(git diff:*)".into(), "Read".into()],
+        api_credit_account_id: None,
     };
     let t = m
         .create_thread(
@@ -1985,6 +1990,125 @@ async fn concurrent_resumes_share_one_writer_per_provider() {
 }
 
 #[tokio::test]
+async fn codex_steer_withdraws_every_pending_approval_before_the_native_steer() {
+    let f = Fixture::new();
+    let script = CODEX.replace("if prompt=='hold': continue", r#"
+        if prompt=='hold':
+            ask('first','item/commandExecution/requestApproval',command='first')
+            ask('second','item/commandExecution/requestApproval',command='second')
+            continue"#).replace("if r['id']=='opaque-77':", r#"
+        if r['id'] in ('first','second'):
+            assert result == dict(decision='decline')
+        elif r['id']=='opaque-77':"#);
+    f.install("codex", &script);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let turn = m.send_turn(&id, "hold", None, "send").await.unwrap().turn_id;
+    let paused = until(&m, &id, |s| s.pending_approvals.len() == 2).await;
+    assert_eq!(m.steer_turn(&id, "stale", "wrong", "stale").await.unwrap_err(), "turn_mismatch");
+    assert_eq!(m.get_snapshot(&id).unwrap().pending_approvals.len(), 2);
+    m.steer_turn(&id, &turn, "redirect", "steer").await.unwrap();
+    let running = m.get_snapshot(&id).unwrap();
+    assert_eq!(running.thread.active_turn_id.as_ref(), Some(&turn));
+    assert_eq!(running.thread.status, ThreadRunStatus::Running);
+    assert!(running.pending_approvals.is_empty());
+    let wire = log(&f, "codex");
+    let steer = wire.iter().position(|v| v["method"] == "turn/steer").unwrap();
+    for key in ["first", "second"] {
+        assert!(wire[..steer].iter().any(|v| v["id"] == key && v["result"]["decision"] == "decline"));
+    }
+    let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else { panic!() };
+    for a in paused.pending_approvals {
+        assert!(events.iter().any(|e| matches!(&e.payload, HarnessEventPayload::ApprovalResolved { approval_id, decision }
+            if approval_id == &a.approval_id && decision == "cancel")));
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn antigravity_stream_steer_resumes_each_generation_and_stop_ends_the_turn() {
+    let f = Fixture::new();
+    f.install("agy", r#"
+record(dict(argv=sys.argv[1:], pid=os.getpid()))
+emit(dict(event='init',conversation_id='native'))
+for r in frames():
+    text = r['message']['content']
+    emit(dict(event='step_update',step_update=dict(step_type='agent_response',step_index=0,text_delta='answer')))
+    emit(dict(event='step_update',step_update=dict(step_type='tool',step_index=1,
+        tool_info=dict(name='read_file',output=text))))
+    if text=='complete':
+        emit(dict(event='result',result=dict(status='success',response='answer')))
+"#);
+    let m = f.manager();
+    let settings = ProviderSettings::Antigravity(AntigravitySettings { effort: Some("low".into()), ..Default::default() });
+    let id = m.create_thread(Provider::Antigravity, f.cwd(), None, Some(settings), None, "create").await.unwrap().thread_id;
+    for last in ["complete", "stop"] {
+        let turn = m.send_turn(&id, "first", None, last).await.unwrap().turn_id;
+        let wait = |text: &'static str| {
+            let turn = turn.clone();
+            until(&m, &id, move |s| s.items.iter().any(|i| i.turn_id.as_ref() == Some(&turn)
+                && i.kind == ChatItemKind::ToolCall && i.text == text))
+        };
+        wait("first").await;
+        m.steer_turn(&id, &turn, last, &format!("redirect-{last}")).await.unwrap();
+        wait(last).await;
+        if last == "stop" {
+            m.interrupt_turn(&id, Some(&turn), "interrupt").await.unwrap();
+        }
+        let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        let items: Vec<_> = done.items.iter().filter(|i| i.turn_id.as_ref() == Some(&turn)).collect();
+        assert_eq!(items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["first", "answer", "first", last, "answer", last]);
+        assert_eq!(items[3].role, ChatRole::User);
+        assert_ne!(items[1].id, items[4].id);
+        assert_ne!(items[2].id, items[5].id);
+        assert_eq!(completion(&m, &id, &turn).0, if last == "stop" { "interrupted" } else { "completed" });
+    }
+    let wire = log(&f, "agy");
+    let launches: Vec<_> = wire.iter().filter(|v| v.get("argv").is_some()).collect();
+    assert_eq!(launches.len(), 3);
+    for pair in launches.windows(2) {
+        assert_ne!(pair[0]["pid"], pair[1]["pid"]);
+        for arg in ["--conversation=native", "--effort=low"] {
+            assert!(pair[1]["argv"].as_array().unwrap().iter().any(|v| v == arg));
+        }
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn antigravity_stream_steers_before_native_id_keep_one_turn_until_the_last_result() {
+    let f = Fixture::new();
+    f.install("agy", r#"
+emit(dict(event='init'))
+for r in frames():
+    text = r['message']['content']
+    if text=='first':
+        emit(dict(event='step_update',step_update=dict(step_index=0,text_delta='one')))
+    if text=='third':
+        emit(dict(event='init',conversation_id='late'))
+        for answer, following in [('one','two'),('two','three'),('three',None)]:
+            emit(dict(event='result',result=dict(status='success',response=answer)))
+            if following:
+                emit(dict(event='step_update',step_update=dict(step_index=0,text_delta=following)))
+"#);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Antigravity).await;
+    let turn = m.send_turn(&id, "first", None, "send").await.unwrap().turn_id;
+    until(&m, &id, |s| s.items.iter().any(|i| i.text == "one")).await;
+    for input in ["second", "third"] {
+        m.steer_turn(&id, &turn, input, input).await.unwrap();
+    }
+    let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(done.thread.native_resume_id.as_deref(), Some("late"));
+    assert_eq!(done.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+        ["first", "one", "second", "third", "two", "three"]);
+    let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else { panic!() };
+    assert_eq!(events.iter().filter(|e| matches!(e.payload, HarnessEventPayload::TurnCompleted { .. })).count(), 1);
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn agy_settings_relaunch_in_place_and_enforce_remote_approvals() {
     let f = Fixture::new();
     f.install("agy", AGY_LOOSE);
@@ -2001,6 +2125,7 @@ async fn agy_settings_relaunch_in_place_and_enforce_remote_approvals() {
             model: Some("fixture-v2".into()),
             effort: Some(effort.into()),
             mode: Some(mode.into()),
+            api_credit_account_id: None,
         })
     };
     let remote = m.with_remote_scope(true, false);
@@ -2279,6 +2404,9 @@ for r in frames():
         emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
     elif r['type']=='user':
         if r['message']['content'][0]['text']=='go': ask('a1','git status')
+        else:
+            assert denied
+            emit(dict(type='result',subtype='success',is_error=False,result='done',usage=dict(input_tokens=1,output_tokens=1)))
     elif r['type']=='control_response':
         resp=r['response']
         if resp['request_id']=='a1':
@@ -2290,7 +2418,7 @@ for r in frames():
             ask('a3','git log | head')
         else:
             assert resp['response']==dict(behavior='deny',message='User declined',interrupt=False), resp
-            emit(dict(type='result',subtype='success',is_error=False,result='done',usage=dict(input_tokens=1,output_tokens=1)))
+            denied = True
 "#;
 
 #[tokio::test]
@@ -2354,11 +2482,12 @@ async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
     assert!(snapshot.items.iter().any(|i| {
         i.role == ChatRole::User && i.text == "그리고 이것도" && i.turn_id.as_deref() == Some(&*turn)
     }));
-    assert_eq!(snapshot.thread.active_turn_id.as_deref(), Some(&*turn));
-
-    m.resolve_approval(&piped.approval_id, decision(&piped, "decline"))
-        .unwrap();
-    until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    let idle = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert!(idle.pending_approvals.is_empty());
+    assert_eq!(m.resolve_approval(&piped.approval_id, decision(&piped, "accept")).unwrap_err(), "approval_not_pending");
+    let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else { panic!() };
+    assert!(events.iter().any(|e| matches!(&e.payload, HarnessEventPayload::ApprovalResolved { approval_id, decision }
+        if approval_id == &piped.approval_id && decision == "cancel")));
     assert_eq!(completion(&m, &id, &turn).0, "completed");
     m.shutdown().await;
 }
@@ -3764,5 +3893,108 @@ async fn inline_slash_codex_rpc_errors_and_native_compaction() {
     assert_eq!(local_items[0].id, format!("{}:reply", receipt.turn_id));
     assert_eq!(local_items[0].role, ChatRole::Assistant);
     assert!(local_items[0].turn_id.is_none());
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_device_cannot_enable_claude_api_credit_mode() {
+    let f = Fixture::new();
+    f.install("claude", &claude_fixture());
+    let m = f.manager();
+    let api_settings = ProviderSettings::Claude(ClaudeSettings {
+        permission_mode: Some("default".into()),
+        api_credit_account_id: Some("auto".into()),
+        ..Default::default()
+    });
+    // Even a remote device with write + approvals scopes is blocked from creating an API-credit Claude thread.
+    let remote = m.with_remote_scope(true, true);
+    let err = remote
+        .create_thread(
+            Provider::Claude,
+            Some(f.0.display().to_string()),
+            None,
+            Some(api_settings.clone()),
+            None,
+            "remote-api-create",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, "api_credit_mode_desktop_only");
+
+    // And a remote device cannot switch an existing shared subscription thread into API-credit mode.
+    let id = create(&m, &f, Provider::Claude).await;
+    m.set_remote_shared(&id, true).unwrap();
+    let err = remote
+        .update_settings(&id, api_settings)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "api_credit_mode_desktop_only");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_api_credit_mode_switches_cleanly_on_idle_and_revokes_session() {
+    let f = Fixture::new();
+    f.install(
+        "claude",
+        &claude_fixture().replace(
+            "            emit(dict(type='system'",
+            "            (root/'claude.env').write_text(json.dumps({k: os.environ.get(k) for k in ['ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN']}))\n            emit(dict(type='system'",
+        ),
+    );
+    let m = f.manager();
+    let revoked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let revoked_c = Arc::clone(&revoked);
+    m.set_claude_api_hooks(
+        Arc::new(|_tid, selector| {
+            Box::pin(async move {
+                Ok(harness::ClaudeApiLaunchEnv {
+                    account_id: if selector == "auto" {
+                        "claude-1".into()
+                    } else {
+                        selector
+                    },
+                    api_key_or_token: "nocap_sess_ephemeral_test_token".into(),
+                    base_url: Some("http://127.0.0.1:4747/v1/anthropic".into()),
+                    tracked_by_proxy: true,
+                })
+            })
+        }),
+        Arc::new(|_, _, _, _, _| {}),
+        Arc::new(move |tid| {
+            revoked_c.lock().unwrap().push(tid);
+        }),
+    );
+
+    // Start in subscription mode, then switch to API Credit Mode while idle (no restart_required error!).
+    let id = create(&m, &f, Provider::Claude).await;
+    let first_pid = fs::read_to_string(f.0.join("claude.pid")).unwrap();
+    m.update_settings(
+        &id,
+        ProviderSettings::Claude(ClaudeSettings {
+            api_credit_account_id: Some("auto".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    exited(&first_pid).await;
+    // Next turn relaunches `claude` cleanly with ONLY the ephemeral session proxy token + local base URL.
+    m.send_turn(&id, "hold", None, "api-turn").await.unwrap();
+    let env_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.0.join("claude.env")).unwrap()).unwrap();
+    assert_eq!(
+        env_json["ANTHROPIC_API_KEY"].as_str(),
+        Some("nocap_sess_ephemeral_test_token")
+    );
+    assert_eq!(
+        env_json["ANTHROPIC_BASE_URL"].as_str(),
+        Some("http://127.0.0.1:4747/v1/anthropic")
+    );
+    assert!(env_json["CLAUDE_CODE_OAUTH_TOKEN"].is_null());
+
+    // Closing the thread revokes its ephemeral session proxy token.
+    m.close_thread(&id).await.unwrap();
+    assert!(revoked.lock().unwrap().contains(&id));
     m.shutdown().await;
 }
