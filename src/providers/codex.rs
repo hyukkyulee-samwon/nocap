@@ -259,19 +259,49 @@ pub async fn consume_reset_credit(
     account: &mut AccountRecord,
     credit_id: &str,
 ) -> Result<String, String> {
-    if account.source == AccountSource::OAuth {
-        let needs_refresh = account
+    let mut is_active_in_local_file = false;
+    if let Some(live) = read_local_auth_credentials() {
+        if live.external_account_id.is_some()
+            && live.external_account_id.as_deref()
+                == account
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.external_account_id.as_deref())
+        {
+            is_active_in_local_file = true;
+            let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
+            if live.access_token.is_some() {
+                merged.access_token = live.access_token;
+            }
+            if live.refresh_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.refresh_token = live.refresh_token;
+            }
+            if live.id_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                merged.id_token = live.id_token;
+            }
+            account.credentials = Some(merged);
+        }
+    }
+
+    let can_self_refresh = (account.source == AccountSource::OAuth || !is_active_in_local_file)
+        && account
             .credentials
             .as_ref()
-            .and_then(|c| c.expires_at)
-            .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
-        if needs_refresh {
+            .and_then(|c| c.refresh_token.as_deref())
+            .is_some_and(|s| !s.is_empty());
+
+    if can_self_refresh {
+        let exp = account.credentials.as_ref().and_then(|c| {
+            c.expires_at
+                .or_else(|| c.access_token.as_deref().and_then(jwt_exp))
+        });
+        if exp.is_some_and(|e| e <= Utc::now().timestamp() + 120) {
             refresh_oauth_token(client, account).await?;
         }
     }
 
-    let (access_token, account_id) = {
-        let creds = account
+    let extract_creds = |acc: &AccountRecord| -> Result<(String, String), String> {
+        let creds = acc
             .credentials
             .as_ref()
             .ok_or_else(|| "Codex 인증 정보가 없습니다".to_owned())?;
@@ -283,8 +313,10 @@ pub async fn consume_reset_credit(
             .external_account_id
             .clone()
             .ok_or_else(|| "ChatGPT Account ID 없음".to_owned())?;
-        (at, aid)
+        Ok((at, aid))
     };
+
+    let (access_token, account_id) = extract_creds(account)?;
 
     let redeem_request_id = uuid::Uuid::new_v4().to_string();
     let body = serde_json::json!({
@@ -292,18 +324,28 @@ pub async fn consume_reset_credit(
         "credit_id": credit_id,
     });
 
-    let resp = client
-        .post(RESET_CREDITS_CONSUME_URL)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("ChatGPT-Account-Id", &account_id)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .header("Originator", "Codex Desktop")
-        .header("OpenAI-Beta", "codex-1")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| super::format_network_error("Codex 리셋권 적용", &e))?;
+    let send_consume = async |token: &str, aid: &str| {
+        client
+            .post(RESET_CREDITS_CONSUME_URL)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("ChatGPT-Account-Id", aid)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Originator", "Codex Desktop")
+            .header("OpenAI-Beta", "codex-1")
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| super::format_network_error("Codex 리셋권 적용", &e))
+    };
+
+    let mut resp = send_consume(&access_token, &account_id).await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_self_refresh {
+        refresh_oauth_token(client, account).await?;
+        let (t2, a2) = extract_creds(account)?;
+        resp = send_consume(&t2, &a2).await?;
+    }
 
     if !resp.status().is_success() {
         return Err(format!("Codex 리셋권 적용 거부 (HTTP {})", resp.status()));
@@ -951,6 +993,7 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
             effective_expires_at: None,
             cutoff_by_subscription: None,
             survival_policy: None,
+            clears: vec![],
         });
     }
     out.sort_by_key(|c| c.expires_at);

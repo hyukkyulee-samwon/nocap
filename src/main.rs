@@ -59,6 +59,8 @@ struct AppState {
     antigravity_switch_lock: Arc<Mutex<()>>,
     auto_start_pass_lock: tokio::sync::Mutex<()>,
     auto_start_last: tokio::sync::Mutex<HashMap<String, (DateTime<Utc>, u32)>>,
+    auto_redeem_pass_lock: tokio::sync::Mutex<()>,
+    auto_redeem_state: tokio::sync::Mutex<HashMap<String, AutoRedeemAttempt>>,
     last_full_refresh: tokio::sync::Mutex<(tokio::time::Instant, DateTime<Utc>)>,
     last_codex_failover: tokio::sync::Mutex<Option<DateTime<Utc>>>,
     telegram_last_error: RwLock<Option<String>>,
@@ -537,6 +539,8 @@ async fn main() {
         antigravity_switch_lock: Arc::new(Mutex::new(())),
         auto_start_pass_lock: tokio::sync::Mutex::new(()),
         auto_start_last: tokio::sync::Mutex::new(HashMap::new()),
+        auto_redeem_pass_lock: tokio::sync::Mutex::new(()),
+        auto_redeem_state: tokio::sync::Mutex::new(HashMap::new()),
         last_full_refresh: tokio::sync::Mutex::new((tokio::time::Instant::now(), Utc::now())),
         last_codex_failover: tokio::sync::Mutex::new(None),
         telegram_last_error: RwLock::new(None),
@@ -711,7 +715,12 @@ async fn main() {
                     }
                 }
 
-                if !to_refresh.is_empty() || has_ready_idle_5h {
+                let has_due_auto_redeem = {
+                    let states = st.auto_redeem_state.lock().await;
+                    has_any_due_auto_redeem(&persisted, &states, now)
+                };
+
+                if !to_refresh.is_empty() || has_ready_idle_5h || has_due_auto_redeem {
                     let st_ref = Arc::clone(&st);
                     let snapshot_read_at = now;
                     tokio::spawn(async move {
@@ -738,6 +747,9 @@ async fn main() {
                             if any_synced {
                                 evaluate_notifications_now(&st_ref).await;
                             }
+                        }
+                        if has_due_auto_redeem {
+                            run_auto_redeem_banked_pass(&st_ref).await;
                         }
                         run_auto_start_5h_pass(&st_ref).await;
                     });
@@ -783,8 +795,10 @@ async fn main() {
             // Refresh all existing accounts once (skipping accounts just synced by local discovery),
             // then evaluate alerts, Codex auto-failover & idle 5h auto-start.
             refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto).await;
+            let _ = st.api_credits.sync_all_admin_costs(&st.store).await;
             evaluate_notifications_now(&st).await;
             run_codex_auto_failover(&st).await;
+            run_auto_redeem_banked_pass(&st).await;
             run_auto_start_5h_pass(&st).await;
         });
     }
@@ -822,8 +836,9 @@ async fn main() {
                             "open_dashboard",
                         );
                     }
-                    let (_, latest_news, latest_status) = tokio::join!(
+                    let (_, _, latest_news, latest_status) = tokio::join!(
                         refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto),
+                        st.api_credits.sync_all_admin_costs(&st.store),
                         news::fetch_news(&st.http),
                         status::fetch_service_statuses(&st.http),
                     );
@@ -879,6 +894,7 @@ async fn main() {
         .route_layer(axum::middleware::map_response(sanitize_perks_rejection))
         .route("/api-credits/status", get(get_api_credits_status))
         .route("/api-credits/discover-keys", post(post_discover_api_keys))
+        .route("/api-credits/sync", post(post_sync_all_api_credits))
         .route(
             "/api-credits/run",
             post(post_api_credits_run).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -886,6 +902,18 @@ async fn main() {
         .route(
             "/accounts/{id}/api-key",
             post(post_account_api_key).delete(delete_account_api_key),
+        )
+        .route(
+            "/accounts/{id}/admin-api-key",
+            post(post_account_admin_api_key).delete(delete_account_admin_api_key),
+        )
+        .route(
+            "/accounts/{id}/api-credits/sync",
+            post(post_sync_account_api_credits),
+        )
+        .route(
+            "/accounts/{id}/api-credits/web-balance-parse",
+            post(post_api_credit_web_balance_parse),
         )
         .route(
             "/accounts/{id}/api-key/open-keys",
@@ -934,6 +962,7 @@ async fn main() {
         .route("/status", get(get_service_status))
         .route("/prefs", patch(patch_prefs))
         .route("/auto-start-5h", patch(patch_auto_start_5h))
+        .route("/auto-redeem-banked", patch(patch_auto_redeem_banked))
         .route("/news/refresh", post(post_refresh_news))
         .route("/promos", post(post_promo))
         .route("/promos/{id}", delete(delete_promo))
@@ -2226,6 +2255,201 @@ async fn post_reset_account_api_key_exhausted(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct SaveAdminApiKeyReq {
+    admin_key: String,
+}
+
+async fn post_account_admin_api_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+    Json(req): Json<SaveAdminApiKeyReq>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    match state
+        .api_credits
+        .persist_verified_admin_key(&state.store, &id, &req.admin_key)
+        .await
+    {
+        Ok((hint, spent_usd)) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "admin_key_hint": hint,
+                "live_spent_usd": spent_usd,
+                "status": status,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_account_admin_api_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    match state.api_credits.remove_admin_key(&state.store, &id).await {
+        Ok(()) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "status": status,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_sync_account_api_credits(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    match state
+        .api_credits
+        .sync_account_admin_costs(&state.store, &id)
+        .await
+    {
+        Ok(spent_usd) => {
+            let dashboard = build_dashboard_full(&state, lang).await;
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "live_spent_usd": spent_usd,
+                "status": status,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_sync_all_api_credits(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let (synced, errors) = state.api_credits.sync_all_admin_costs(&state.store).await;
+    let dashboard = build_dashboard_full(&state, lang).await;
+    let status = build_api_credits_status(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "synced": synced,
+        "errors": errors,
+        "status": status,
+        "dashboard": dashboard,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ApiCreditWebBalanceParseReq {
+    #[serde(default)]
+    detected_email: Option<String>,
+    #[serde(default)]
+    json_payload: Option<serde_json::Value>,
+    #[serde(default)]
+    body_text: Option<String>,
+}
+
+async fn post_api_credit_web_balance_parse(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+    Json(req): Json<ApiCreditWebBalanceParseReq>,
+) -> axum::response::Response {
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let snapshot = state.store.snapshot().await;
+    let Some(acc) = snapshot.accounts.iter().find(|a| a.id == id).cloned() else {
+        return api_credit_pin_error(store::ActivateApiCreditError::NotFound, lang);
+    };
+    let tz = perks::detect_host_iana_tz();
+    let perks_summary = perks::resolve_account_perks(
+        &acc,
+        snapshot.default_country.as_deref(),
+        tz.as_deref(),
+        None,
+        true,
+    );
+    let allowance = perks_summary
+        .items
+        .iter()
+        .find(|p| p.category == "api_credits")
+        .and_then(|p| p.estimated_monthly_usd)
+        .unwrap_or(0.0);
+
+    match api_credits::parse_web_credit_balance(
+        acc.provider,
+        acc.email.as_deref(),
+        req.detected_email.as_deref(),
+        req.json_payload.as_ref(),
+        req.body_text.as_deref(),
+        allowance,
+    ) {
+        api_credits::WebCreditBalanceOutcome::Matched(matched) => {
+            if let Err(err) =
+                api_credits::apply_web_credit_balance(&state.store, &id, &matched).await
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "status": "error", "error": err })),
+                )
+                    .into_response();
+            }
+            let dashboard = build_dashboard_full(&state, lang).await;
+            let status = build_api_credits_status(&state).await;
+            Json(serde_json::json!({
+                "status": "matched",
+                "account_id": id,
+                "remaining_usd": matched.remaining_usd,
+                "total_usd": matched.total_usd,
+                "spent_usd": matched.spent_usd,
+                "status_snapshot": status,
+                "dashboard": dashboard,
+            }))
+            .into_response()
+        }
+        api_credits::WebCreditBalanceOutcome::EmailMismatch {
+            expected_email,
+            detected_email,
+        } => Json(serde_json::json!({
+            "status": "email_mismatch",
+            "account_id": id,
+            "expected_email": expected_email,
+            "detected_email": detected_email,
+        }))
+        .into_response(),
+        api_credits::WebCreditBalanceOutcome::NotFound => Json(serde_json::json!({
+            "status": "not_found",
+            "account_id": id,
+        }))
+        .into_response(),
+    }
+}
+
 async fn post_api_credits_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<api_credits::StudioRunRequest>,
@@ -2430,6 +2654,9 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardResponse
     let news_snap = state.news.read().await.clone();
     let mut dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
     dashboard.service_status = state.service_status.read().await.clone();
+    let redeem_states = state.auto_redeem_state.lock().await;
+    dashboard.keep_awake_for_banked_redeem =
+        should_keep_awake_for_banked_redeem(&persisted, &redeem_states, Utc::now());
     dashboard
 }
 
@@ -2491,7 +2718,8 @@ async fn post_refresh_all(
         let started = (tokio::time::Instant::now(), Utc::now());
         refresh_all_accounts_with_mode(&worker, mode).await;
         *worker.last_full_refresh.lock().await = started;
-        let (latest_news, latest_status) = tokio::join!(
+        let (_, latest_news, latest_status) = tokio::join!(
+            worker.api_credits.sync_all_admin_costs(&worker.store),
             news::fetch_news(&worker.http),
             status::fetch_service_statuses(&worker.http),
         );
@@ -3167,6 +3395,9 @@ async fn delete_account(
             providers::claude::forget_account_state(&id);
             if let Err(err) = state.api_credits.delete_key(&id).await {
                 tracing::warn!("Failed to clean up Keychain API key for deleted account: {err}");
+            }
+            if let Err(err) = state.api_credits.delete_admin_key(&id).await {
+                tracing::warn!("Failed to clean up Keychain Admin API key for deleted account: {err}");
             }
             StatusCode::OK.into_response()
         }
@@ -4733,6 +4964,676 @@ async fn patch_auto_start_5h(
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     run_auto_start_5h_pass(&st).await;
+                });
+            }
+            (StatusCode::OK, Json(saved)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+const AUTO_REDEEM_KEEP_AWAKE_BUFFER_MINS: i64 = 30;
+const AUTO_REDEEM_MIN_REMAINING_SECS: i64 = 5;
+const AUTO_REDEEM_MIN_USED_PERCENT: f64 = 1.0;
+
+#[derive(Debug, Clone)]
+enum AutoRedeemAttempt {
+    /// Permanently completed for this expiring credit (redeemed, already gone, final skip, or
+    /// non-retryable provider rejection). Retained until 1h past expiry to prevent duplicate calls.
+    Finalized { expires_at: DateTime<Utc> },
+    /// Retryable state (transient network/429/5xx/cooldown or early 0%/limit re-check).
+    RetryAfter {
+        retry_after: DateTime<Utc>,
+        attempts: u32,
+        expires_at: DateTime<Utc>,
+    },
+}
+
+impl AutoRedeemAttempt {
+    fn expires_at(&self) -> DateTime<Utc> {
+        match *self {
+            Self::Finalized { expires_at } | Self::RetryAfter { expires_at, .. } => expires_at,
+        }
+    }
+
+    fn is_finalized(&self) -> bool {
+        matches!(self, Self::Finalized { .. })
+    }
+
+    fn ready_at(&self, now: DateTime<Utc>) -> bool {
+        match *self {
+            Self::Finalized { .. } => false,
+            Self::RetryAfter { retry_after, .. } => now >= retry_after,
+        }
+    }
+}
+
+fn auto_redeem_credit_key(account: &AccountRecord, credit: &BankedResetCredit) -> Option<String> {
+    let exp_ts = credit.expires_at?.timestamp();
+    match account.provider {
+        ProviderKind::Claude => {
+            if credit.source != "claude_api" {
+                return None;
+            }
+            let grant = credit
+                .grant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(format!("claude:{}:{}:{}", account.id, grant, exp_ts))
+        }
+        ProviderKind::Codex => {
+            if credit.source != "codex_api" {
+                return None;
+            }
+            let cid = credit.id.trim();
+            if cid.is_empty() {
+                return None;
+            }
+            Some(format!("codex:{}:{}:{}", account.id, cid, exp_ts))
+        }
+        ProviderKind::Antigravity => None,
+    }
+}
+
+fn credit_requires_limit_unmet(provider: ProviderKind, credit: &BankedResetCredit) -> bool {
+    provider == ProviderKind::Claude
+        && credit.usable_now == Some(false)
+        && credit.use_requires_limit != Some(false)
+}
+
+fn window_used_percent(w: &QuotaWindow) -> Option<f64> {
+    w.used_percent
+        .or_else(|| w.remaining_percent.map(|r| (100.0 - r).clamp(0.0, 100.0)))
+        .map(|u| u.clamp(0.0, 100.0))
+}
+
+fn is_non_resettable_overage_window(w: &QuotaWindow) -> bool {
+    let id = w.id.to_ascii_lowercase();
+    let label = w.label.to_ascii_lowercase();
+    id == "claude-extra-usage" || label.contains("extra usage")
+}
+
+fn window_matches_claude_clear_key(w: &QuotaWindow, clear_key: &str) -> bool {
+    if is_non_resettable_overage_window(w) {
+        return false;
+    }
+    let id = w.id.to_ascii_lowercase();
+    let label = w.label.to_ascii_lowercase();
+    match clear_key {
+        "five_hour" => id == "five_hour" || is_primary_5h_window(w),
+        "seven_day" => id == "seven_day" || is_aggregate_weekly_window(w),
+        "seven_day_opus" => id == "seven_day_opus" || id.contains("opus") || label.contains("opus"),
+        "seven_day_sonnet" => {
+            id == "seven_day_sonnet" || id.contains("sonnet") || label.contains("sonnet")
+        }
+        "seven_day_overage_included" => {
+            id.contains("fable")
+                || id.contains("overage_included")
+                || label.contains("fable")
+        }
+        "seven_day_cowork" => {
+            id == "seven_day_cowork" || id.contains("cowork") || label.contains("cowork")
+        }
+        "seven_day_oauth_apps" => {
+            id == "seven_day_oauth_apps" || id.contains("oauth") || label.contains("oauth")
+        }
+        other => {
+            let norm = other.to_ascii_lowercase();
+            id == norm || id.contains(&norm) || label.contains(&norm)
+        }
+    }
+}
+
+/// Returns covered windows that currently have `>= 1%` usage and would benefit from redeeming `credit`.
+/// Returns an empty vector when all covered windows are at 0% (or no telemetry is available).
+fn credit_redeemable_usage_windows(
+    account: &AccountRecord,
+    credit: &BankedResetCredit,
+) -> Vec<(String, f64)> {
+    let candidate_windows: Vec<&QuotaWindow> = match account.provider {
+        ProviderKind::Claude if !credit.clears.is_empty() => {
+            let known_keys = [
+                "five_hour",
+                "seven_day",
+                "seven_day_opus",
+                "seven_day_sonnet",
+                "seven_day_overage_included",
+                "seven_day_cowork",
+                "seven_day_oauth_apps",
+            ];
+            let has_unknown_key = credit
+                .clears
+                .iter()
+                .any(|k| !known_keys.contains(&k.as_str()));
+            let matched: Vec<&QuotaWindow> = account
+                .windows
+                .iter()
+                .filter(|w| {
+                    credit
+                        .clears
+                        .iter()
+                        .any(|key| window_matches_claude_clear_key(w, key))
+                })
+                .collect();
+            if matched.is_empty() && has_unknown_key {
+                account
+                    .windows
+                    .iter()
+                    .filter(|w| !is_non_resettable_overage_window(w))
+                    .collect()
+            } else {
+                matched
+            }
+        }
+        ProviderKind::Claude | ProviderKind::Codex => account
+            .windows
+            .iter()
+            .filter(|w| !is_non_resettable_overage_window(w))
+            .collect(),
+        ProviderKind::Antigravity => Vec::new(),
+    };
+
+    candidate_windows
+        .into_iter()
+        .filter_map(|w| {
+            let used = window_used_percent(w)?;
+            (used >= AUTO_REDEEM_MIN_USED_PERCENT).then(|| (w.label.clone(), used))
+        })
+        .collect()
+}
+
+fn format_usage_summary(used_windows: &[(String, f64)]) -> String {
+    used_windows
+        .iter()
+        .map(|(label, used)| format!("{label} {:.0}% 사용", used.round()))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn is_permanent_auto_redeem_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("nothing_to_reset")
+        || low.contains("no_credit")
+        || low.contains("not_limited")
+        || low.contains("already_used")
+        || low.contains("already_redeemed")
+        || low.contains("ineligible")
+        || low.contains("http 400")
+        || low.contains("http 401")
+        || low.contains("http 403")
+        || low.contains("http 404")
+        || low.contains("grant_id")
+        || err.contains("한도에 도달하지 않아")
+        || err.contains("이미 사용된")
+        || err.contains("이미 만료되었거나 소진")
+        || err.contains("사용할 수 없습니다")
+        || err.contains("인증 정보가 없습니다")
+        || err.contains("재로그인이 필요")
+}
+
+fn next_recheck_before_expiry(
+    now: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let secs_left = (expires_at - now).num_seconds();
+    if secs_left <= 60 {
+        return None;
+    }
+    let final_check = expires_at - chrono::Duration::seconds(45);
+    let periodic = now + chrono::Duration::seconds(180);
+    let next = periodic.min(final_check);
+    (next > now).then_some(next)
+}
+
+fn is_credit_due_for_auto_redeem(
+    account: &AccountRecord,
+    credit: &BankedResetCredit,
+    cfg: &AutoRedeemBankedSettings,
+    states: &HashMap<String, AutoRedeemAttempt>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !account.enabled
+        || account.source == AccountSource::Manual
+        || !cfg.provider_enabled(account.provider)
+    {
+        return false;
+    }
+    let Some(key) = auto_redeem_credit_key(account, credit) else {
+        return false;
+    };
+    let Some(exp) = credit.expires_at else {
+        return false;
+    };
+    let secs_left = (exp - now).num_seconds();
+    let lead_secs = i64::from(cfg.normalized_lead_minutes()) * 60;
+    if secs_left <= AUTO_REDEEM_MIN_REMAINING_SECS || secs_left > lead_secs {
+        return false;
+    }
+    states.get(&key).is_none_or(|st| st.ready_at(now))
+}
+
+fn has_any_due_auto_redeem(
+    store: &PersistedStore,
+    states: &HashMap<String, AutoRedeemAttempt>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !store.auto_redeem_banked.enabled {
+        return false;
+    }
+    store.accounts.iter().any(|acc| {
+        acc.api_banked_resets.iter().any(|credit| {
+            is_credit_due_for_auto_redeem(acc, credit, &store.auto_redeem_banked, states, now)
+        })
+    })
+}
+
+/// Returns true when macOS should prevent idle sleep because an eligible auto-redeem banked reset
+/// will trigger within 30 minutes (from `expires_at - lead_minutes - 30m` until `expires_at` or
+/// until that credit is finalized/consumed).
+fn should_keep_awake_for_banked_redeem(
+    store: &PersistedStore,
+    states: &HashMap<String, AutoRedeemAttempt>,
+    now: DateTime<Utc>,
+) -> bool {
+    let cfg = &store.auto_redeem_banked;
+    if !cfg.enabled {
+        return false;
+    }
+    let keep_awake_secs =
+        (i64::from(cfg.normalized_lead_minutes()) + AUTO_REDEEM_KEEP_AWAKE_BUFFER_MINS) * 60;
+    store.accounts.iter().any(|acc| {
+        if !acc.enabled
+            || acc.source == AccountSource::Manual
+            || !cfg.provider_enabled(acc.provider)
+        {
+            return false;
+        }
+        acc.api_banked_resets.iter().any(|credit| {
+            let Some(key) = auto_redeem_credit_key(acc, credit) else {
+                return false;
+            };
+            if states.get(&key).is_some_and(AutoRedeemAttempt::is_finalized) {
+                return false;
+            }
+            if credit_requires_limit_unmet(acc.provider, credit) {
+                return false;
+            }
+            let Some(exp) = credit.expires_at else {
+                return false;
+            };
+            let secs_left = (exp - now).num_seconds();
+            secs_left > AUTO_REDEEM_MIN_REMAINING_SECS && secs_left <= keep_awake_secs
+        })
+    })
+}
+
+fn prune_expired_auto_redeem_states(
+    states: &mut HashMap<String, AutoRedeemAttempt>,
+    now: DateTime<Utc>,
+) {
+    let cutoff = now - chrono::Duration::hours(1);
+    states.retain(|_, st| st.expires_at() > cutoff);
+}
+
+async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
+    let _pass_guard = state.auto_redeem_pass_lock.lock().await;
+    let persisted = state.store.snapshot().await;
+    let cfg = persisted.auto_redeem_banked.clone();
+    if !cfg.enabled {
+        return;
+    }
+
+    let now = Utc::now();
+    let due_account_ids: Vec<String> = {
+        let mut states = state.auto_redeem_state.lock().await;
+        prune_expired_auto_redeem_states(&mut states, now);
+        persisted
+            .accounts
+            .iter()
+            .filter(|acc| {
+                acc.api_banked_resets
+                    .iter()
+                    .any(|c| is_credit_due_for_auto_redeem(acc, c, &cfg, &states, now))
+            })
+            .map(|acc| acc.id.clone())
+            .collect()
+    };
+
+    if due_account_ids.is_empty() {
+        return;
+    }
+
+    let mut redeemed_any = false;
+    let mut synced_any = false;
+
+    for acc_id in due_account_ids {
+        let acc_lock = state.account_locks.lock_for_account(&acc_id).await;
+        let _guard = acc_lock.lock().await;
+
+        let Some(mut target) = state.store.account_by_id(&acc_id).await else {
+            continue;
+        };
+        let check_now = Utc::now();
+        let initial_due_keys: Vec<(String, DateTime<Utc>)> = {
+            let states = state.auto_redeem_state.lock().await;
+            target
+                .api_banked_resets
+                .iter()
+                .filter(|c| is_credit_due_for_auto_redeem(&target, c, &cfg, &states, check_now))
+                .filter_map(|c| Some((auto_redeem_credit_key(&target, c)?, c.expires_at?)))
+                .collect()
+        };
+        if initial_due_keys.is_empty() {
+            continue;
+        }
+
+        // Step 1: Fresh live sync before redeeming so we never double-redeem manually used credits
+        // or act on stale 0% usage data.
+        let pre_creds = target.credentials.clone();
+        let synced = providers::sync_account_with_mode(
+            &state.http,
+            &mut target,
+            providers::SyncMode::Manual,
+        )
+        .await;
+        let sync_ok = synced && target.last_error.is_none();
+        if synced {
+            let _ = state
+                .store
+                .merge_sync_result_guarded(&target, pre_creds.as_ref(), true)
+                .await;
+            synced_any = true;
+        }
+
+        let after_sync_now = Utc::now();
+        if !sync_ok {
+            let soonest_secs = initial_due_keys
+                .iter()
+                .map(|(_, exp)| (*exp - after_sync_now).num_seconds())
+                .min()
+                .unwrap_or(0);
+            if soonest_secs > 75 {
+                let mut states = state.auto_redeem_state.lock().await;
+                for (key, exp) in initial_due_keys {
+                    let prev = match states.get(&key) {
+                        Some(AutoRedeemAttempt::RetryAfter { attempts, .. }) => *attempts,
+                        _ => 0,
+                    };
+                    states.insert(
+                        key,
+                        AutoRedeemAttempt::RetryAfter {
+                            retry_after: after_sync_now + chrono::Duration::seconds(30),
+                            attempts: prev.saturating_add(1),
+                            expires_at: exp,
+                        },
+                    );
+                }
+                tracing::warn!(
+                    "Auto-redeem pre-sync failed for {} ({}s left); will retry in 30s",
+                    target.label,
+                    soonest_secs
+                );
+                continue;
+            }
+            tracing::warn!(
+                "Auto-redeem pre-sync failed for {} with {}s left; falling back to cached state",
+                target.label,
+                soonest_secs
+            );
+        }
+
+        // Re-collect due credits from refreshed state, earliest expiry first.
+        let mut due_credits: Vec<(String, BankedResetCredit)> = {
+            let states = state.auto_redeem_state.lock().await;
+            target
+                .api_banked_resets
+                .iter()
+                .filter(|c| is_credit_due_for_auto_redeem(&target, c, &cfg, &states, after_sync_now))
+                .filter_map(|c| Some((auto_redeem_credit_key(&target, c)?, c.clone())))
+                .collect()
+        };
+        due_credits.sort_by_key(|(_, c)| c.expires_at);
+
+        // Any previously-due key that disappeared after fresh sync was already redeemed or expired.
+        if sync_ok {
+            let mut states = state.auto_redeem_state.lock().await;
+            for (old_key, old_exp) in &initial_due_keys {
+                if !due_credits.iter().any(|(k, _)| k == old_key) {
+                    states.insert(
+                        old_key.clone(),
+                        AutoRedeemAttempt::Finalized {
+                            expires_at: *old_exp,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Deduplicate by stable key (e.g. a Claude grant with resets_left > 1 shares one key).
+        let mut seen_keys = std::collections::HashSet::new();
+        due_credits.retain(|(k, _)| seen_keys.insert(k.clone()));
+
+        let notify_on = persisted.notifications.enabled;
+
+        for (credit_key, credit) in due_credits {
+            let Some(exp) = credit.expires_at else {
+                continue;
+            };
+            let now_step = Utc::now();
+            let secs_left = (exp - now_step).num_seconds();
+            if secs_left <= AUTO_REDEEM_MIN_REMAINING_SECS {
+                continue;
+            }
+
+            if credit_requires_limit_unmet(target.provider, &credit) {
+                let mut states = state.auto_redeem_state.lock().await;
+                if let Some(next_at) = next_recheck_before_expiry(now_step, exp) {
+                    states.insert(
+                        credit_key,
+                        AutoRedeemAttempt::RetryAfter {
+                            retry_after: next_at,
+                            attempts: 0,
+                            expires_at: exp,
+                        },
+                    );
+                } else {
+                    states.insert(
+                        credit_key,
+                        AutoRedeemAttempt::Finalized { expires_at: exp },
+                    );
+                    drop(states);
+                    if notify_on {
+                        notifier::enqueue_notification(
+                            &format!("⏭️ 리셋권 자동 사용 건너뜀 · {}", target.provider.display_name()),
+                            &format!(
+                                "{} — {} 만료 직전이나 한도 도달 필수 조건(0% 미도달)으로 자동 발동할 수 없습니다.",
+                                target.label, credit.label
+                            ),
+                            "open_dashboard",
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let used_windows = credit_redeemable_usage_windows(&target, &credit);
+            if used_windows.is_empty() {
+                let mut states = state.auto_redeem_state.lock().await;
+                if let Some(next_at) = next_recheck_before_expiry(now_step, exp) {
+                    states.insert(
+                        credit_key,
+                        AutoRedeemAttempt::RetryAfter {
+                            retry_after: next_at,
+                            attempts: 0,
+                            expires_at: exp,
+                        },
+                    );
+                } else {
+                    states.insert(
+                        credit_key,
+                        AutoRedeemAttempt::Finalized { expires_at: exp },
+                    );
+                    drop(states);
+                    if notify_on {
+                        notifier::enqueue_notification(
+                            &format!("⏭️ 리셋권 자동 사용 건너뜀 · {}", target.provider.display_name()),
+                            &format!(
+                                "{} — {} 만료 직전 확인 결과 초기화할 사용량이 0%여서 건너뛰었습니다.",
+                                target.label, credit.label
+                            ),
+                            "open_dashboard",
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // Step 2: Redeem the expiring banked reset credit!
+            let usage_before = format_usage_summary(&used_windows);
+            let mins_left_display = ((secs_left + 59) / 60).max(1);
+            let pre_redeem_creds = target.credentials.clone();
+            let redeem_res = match target.provider {
+                ProviderKind::Codex => {
+                    providers::codex::consume_reset_credit(&state.http, &mut target, &credit.id)
+                        .await
+                }
+                ProviderKind::Claude => {
+                    providers::claude::consume_reset_credit(&state.http, &mut target, &credit.id)
+                        .await
+                }
+                ProviderKind::Antigravity => continue,
+            };
+
+            match redeem_res {
+                Ok(outcome) => {
+                    tracing::info!(
+                        "Auto-redeemed expiring banked reset for {} ({}, outcome={}, usage_before={})",
+                        target.label,
+                        credit.label,
+                        outcome,
+                        usage_before
+                    );
+                    {
+                        let mut states = state.auto_redeem_state.lock().await;
+                        states.insert(
+                            credit_key,
+                            AutoRedeemAttempt::Finalized { expires_at: exp },
+                        );
+                    }
+                    providers::sync_account(&state.http, &mut target).await;
+                    let _ = state
+                        .store
+                        .merge_sync_result_guarded(&target, pre_redeem_creds.as_ref(), true)
+                        .await;
+                    redeemed_any = true;
+                    synced_any = true;
+
+                    if notify_on {
+                        notifier::enqueue_notification(
+                            &format!(
+                                "🎟️ 리셋권 만료 직전 자동 사용 · {}",
+                                target.provider.display_name()
+                            ),
+                            &format!(
+                                "{} — {} 만료 약 {}분 전 자동 적용 완료! ({} → 초기화됨)",
+                                target.label, credit.label, mins_left_display, usage_before
+                            ),
+                            "open_dashboard",
+                        );
+                    }
+                    // At most 1 automatic redemption per account per pass so co-expiring tickets
+                    // don't immediately fire back-to-back on freshly-cleared 0% usage.
+                    break;
+                }
+                Err(err) => {
+                    state
+                        .store
+                        .persist_rotated_credentials(
+                            &acc_id,
+                            pre_redeem_creds.as_ref(),
+                            target.credentials.as_ref(),
+                        )
+                        .await;
+                    let permanent = is_permanent_auto_redeem_error(&err);
+                    let (finalized_now, attempts) = {
+                        let mut states = state.auto_redeem_state.lock().await;
+                        let prev = match states.get(&credit_key) {
+                            Some(AutoRedeemAttempt::RetryAfter { attempts, .. }) => *attempts,
+                            _ => 0,
+                        };
+                        let next_attempts = prev.saturating_add(1);
+                        let retry_at = Utc::now() + chrono::Duration::seconds(30);
+                        let can_retry = !permanent
+                            && next_attempts < 3
+                            && (exp - retry_at).num_seconds() > AUTO_REDEEM_MIN_REMAINING_SECS;
+                        if can_retry {
+                            states.insert(
+                                credit_key,
+                                AutoRedeemAttempt::RetryAfter {
+                                    retry_after: retry_at,
+                                    attempts: next_attempts,
+                                    expires_at: exp,
+                                },
+                            );
+                            (false, next_attempts)
+                        } else {
+                            states.insert(
+                                credit_key,
+                                AutoRedeemAttempt::Finalized { expires_at: exp },
+                            );
+                            (true, next_attempts)
+                        }
+                    };
+                    tracing::warn!(
+                        "Auto-redeem failed for {} ({}, attempt={}, finalized={}): {}",
+                        target.label,
+                        credit.label,
+                        attempts,
+                        finalized_now,
+                        err
+                    );
+                    let already_spent = err.to_ascii_lowercase().contains("already_used")
+                        || err.to_ascii_lowercase().contains("no_credit")
+                        || err.contains("이미 사용된")
+                        || err.contains("이미 만료되었거나 소진");
+                    if finalized_now && !already_spent && notify_on {
+                        notifier::enqueue_notification(
+                            &format!(
+                                "⚠️ 리셋권 자동 사용 실패 · {}",
+                                target.provider.display_name()
+                            ),
+                            &format!("{} — {}: {}", target.label, credit.label, err),
+                            "open_dashboard",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if synced_any {
+        evaluate_notifications_now(state).await;
+    }
+    if redeemed_any {
+        run_auto_start_5h_pass(state).await;
+    }
+}
+
+async fn patch_auto_redeem_banked(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutoRedeemBankedSettings>,
+) -> impl IntoResponse {
+    match state.store.update_auto_redeem_banked(req).await {
+        Ok(saved) => {
+            if saved.enabled {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    run_auto_redeem_banked_pass(&st).await;
                 });
             }
             (StatusCode::OK, Json(saved)).into_response()
@@ -6897,5 +7798,189 @@ mod account_switch_tests {
             inflight.acquire_or_join("acc-1"),
             InflightSlot::Leader(_, _)
         ));
+    }
+
+    #[test]
+    fn auto_redeem_banked_eligibility_clears_usage_and_keep_awake_rules() {
+        let now = Utc::now();
+        let mut store = PersistedStore::default();
+        assert!(store.auto_redeem_banked.enabled);
+        assert_eq!(store.auto_redeem_banked.lead_minutes, 3);
+        assert!(store.auto_redeem_banked.claude);
+        assert!(store.auto_redeem_banked.codex);
+
+        // Claude account with a [5h + Fable] ticket and a [5h + Weekly + Fable] ticket
+        let mut claude = account("claude-a", ProviderKind::Claude);
+        claude.windows = vec![
+            QuotaWindow {
+                id: "five_hour".into(),
+                label: "Session (5h)".into(),
+                remaining_percent: Some(100.0),
+                used_percent: Some(0.0),
+                window_seconds: Some(18_000),
+                resets_at: Some(now + chrono::Duration::hours(4)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "seven_day".into(),
+                label: "Weekly (7d)".into(),
+                remaining_percent: Some(65.0),
+                used_percent: Some(35.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + chrono::Duration::days(5)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "claude-fable-weekly".into(),
+                label: "Fable Weekly".into(),
+                remaining_percent: Some(100.0),
+                used_percent: Some(0.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + chrono::Duration::days(5)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "claude-extra-usage".into(),
+                label: "Extra Usage ($10.00 left)".into(),
+                remaining_percent: Some(50.0),
+                used_percent: Some(50.0),
+                window_seconds: None,
+                resets_at: None,
+                extra_note: None,
+            },
+        ];
+
+        let fable_only = BankedResetCredit {
+            id: "claude-ce-fable-0-0".into(),
+            label: "[5h + Fable] Fable reset".into(),
+            expires_at: Some(now + chrono::Duration::seconds(120)),
+            source: "claude_api".into(),
+            grant_id: Some("fable-grant".into()),
+            usable_now: Some(true),
+            use_requires_limit: Some(false),
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
+            clears: vec!["five_hour".into(), "seven_day_overage_included".into()],
+        };
+        // Neither five_hour (0%) nor Fable (0%) is used -> skip even though seven_day is 35% and extra_usage is 50%!
+        assert!(credit_redeemable_usage_windows(&claude, &fable_only).is_empty());
+
+        let full_reset = BankedResetCredit {
+            id: "claude-ce-full-0-0".into(),
+            label: "[5h + Weekly + Fable] One full limit reset".into(),
+            expires_at: Some(now + chrono::Duration::seconds(120)),
+            source: "claude_api".into(),
+            grant_id: Some("full-reset-2611".into()),
+            usable_now: Some(true),
+            use_requires_limit: Some(false),
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
+            clears: vec![
+                "five_hour".into(),
+                "seven_day".into(),
+                "seven_day_overage_included".into(),
+            ],
+        };
+        let used = credit_redeemable_usage_windows(&claude, &full_reset);
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].0, "Weekly (7d)");
+        assert!((used[0].1 - 35.0).abs() < 0.01);
+
+        // Stable key ignores synthetic index shifts (`claude-ce-full-0-0` vs `claude-ce-full-3-1`)
+        let mut shifted = full_reset.clone();
+        shifted.id = "claude-ce-full-3-1".into();
+        assert_eq!(
+            auto_redeem_credit_key(&claude, &full_reset),
+            auto_redeem_credit_key(&claude, &shifted)
+        );
+
+        // Trigger timing & 30-minute keep-awake window
+        let mut states = HashMap::new();
+        let mut soon = full_reset.clone();
+        soon.expires_at = Some(now + chrono::Duration::minutes(20)); // 20m left (> 3m trigger, <= 33m keep-awake)
+        claude.api_banked_resets = vec![soon.clone()];
+        store.accounts = vec![claude.clone()];
+        assert!(!has_any_due_auto_redeem(&store, &states, now));
+        assert!(should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // 40m left (> 33m keep-awake) -> keep-awake is false
+        store.accounts[0].api_banked_resets[0].expires_at = Some(now + chrono::Duration::minutes(40));
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // 2m left (<= 3m trigger) -> due AND keep-awake true
+        let exp_2m = now + chrono::Duration::seconds(120);
+        store.accounts[0].api_banked_resets[0].expires_at = Some(exp_2m);
+        assert!(has_any_due_auto_redeem(&store, &states, now));
+        assert!(should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // Once finalized -> neither due nor keep-awake
+        let key = auto_redeem_credit_key(&store.accounts[0], &store.accounts[0].api_banked_resets[0]).unwrap();
+        states.insert(key.clone(), AutoRedeemAttempt::Finalized { expires_at: exp_2m });
+        assert!(!has_any_due_auto_redeem(&store, &states, now));
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // Requires-limit unmet ticket does not hold keep-awake
+        states.clear();
+        store.accounts[0].api_banked_resets[0].usable_now = Some(false);
+        store.accounts[0].api_banked_resets[0].use_requires_limit = Some(true);
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // Provider toggle respected
+        store.accounts[0].api_banked_resets[0].usable_now = Some(true);
+        store.accounts[0].api_banked_resets[0].use_requires_limit = Some(false);
+        store.auto_redeem_banked.claude = false;
+        assert!(!has_any_due_auto_redeem(&store, &states, now));
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // Codex banked reset works when codex=true and skips at 0% usage
+        let mut codex = account("codex-a", ProviderKind::Codex);
+        codex.windows = vec![QuotaWindow {
+            id: "codex-primary".into(),
+            label: "Weekly".into(),
+            remaining_percent: Some(100.0),
+            used_percent: Some(0.0),
+            window_seconds: Some(604_800),
+            resets_at: Some(now + chrono::Duration::days(3)),
+            extra_note: None,
+        }];
+        let codex_credit = BankedResetCredit {
+            id: "RateLimitResetCredit_abc".into(),
+            label: "Codex Banked Reset #1".into(),
+            expires_at: Some(now + chrono::Duration::seconds(150)),
+            source: "codex_api".into(),
+            grant_id: None,
+            usable_now: None,
+            use_requires_limit: None,
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
+            clears: vec![],
+        };
+        assert!(credit_redeemable_usage_windows(&codex, &codex_credit).is_empty());
+        codex.windows[0].remaining_percent = Some(98.5);
+        codex.windows[0].used_percent = Some(1.5);
+        assert_eq!(credit_redeemable_usage_windows(&codex, &codex_credit).len(), 1);
+        codex.api_banked_resets = vec![codex_credit];
+        store.accounts = vec![codex];
+        assert!(has_any_due_auto_redeem(&store, &states, now));
+        assert!(should_keep_awake_for_banked_redeem(&store, &states, now));
+
+        // Permanent vs transient error classification
+        assert!(is_permanent_auto_redeem_error("현재 사용량이 0% (nothing_to_reset)"));
+        assert!(is_permanent_auto_redeem_error("이미 사용된 리셋권입니다."));
+        assert!(is_permanent_auto_redeem_error("Claude 리셋권 발동 거부 (HTTP 401)"));
+        assert!(!is_permanent_auto_redeem_error("리셋 쿨다운 중입니다. 잠시 후 다시 시도해 주세요."));
+        assert!(!is_permanent_auto_redeem_error("Codex 리셋권 적용 거부 (HTTP 503)"));
+
+        // Early 0% check schedules one final re-check at T-45s, then finalizes at <= 60s
+        let recheck = next_recheck_before_expiry(now, now + chrono::Duration::seconds(180)).unwrap();
+        assert_eq!((now + chrono::Duration::seconds(180) - recheck).num_seconds(), 45);
+        assert!(next_recheck_before_expiry(now, now + chrono::Duration::seconds(45)).is_none());
+
+        // Legacy store JSON without auto_redeem_banked defaults cleanly
+        let legacy: PersistedStore = serde_json::from_str(r#"{"accounts":[],"promo_events":[]}"#).unwrap();
+        assert_eq!(legacy.auto_redeem_banked, AutoRedeemBankedSettings::default());
     }
 }

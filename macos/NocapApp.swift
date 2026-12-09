@@ -42,6 +42,7 @@ struct TRDashboard: Decodable {
     let accounts: [TRAccount]
     let menu_bar_mode: String?
     let service_status: [TRServiceStatus]?
+    let keep_awake_for_banked_redeem: Bool?
 }
 
 struct TRSummary: Decodable {
@@ -521,10 +522,12 @@ final class RadarStore: ObservableObject {
     private var inFlightForceRefresh = false
     private var pendingRegularRefresh = false
     private var hasActiveTurn = false
+    private var keepAwakeForBankedRedeem = false
     private var remotePollSeq = PollSequence()
     private var activityPollSeq = PollSequence()
     private var remoteStatusFailures = 0
     private var activityFailures = 0
+    private var dashboardKeepAwakeFailures = 0
     /// A poll that fails this many times in a row stops counting as "still enabled / still running".
     private let keepAwakeFailureLimit = 4
 
@@ -545,14 +548,14 @@ final class RadarStore: ObservableObject {
         timer = nil
     }
 
-    /// Remote gateway state plus live-turn state: the two inputs to the idle-sleep assertion.
+    /// Remote gateway state, live-turn state, and imminent banked-reset auto-redeem keep-awake signal.
     func refreshKeepAwakeSignals() {
         fetchRemoteStatus()
         fetchThreadActivity()
     }
 
     private func publishKeepAwake() {
-        onKeepAwakeChange?((remote?.enabled ?? false) || hasActiveTurn)
+        onKeepAwakeChange?((remote?.enabled ?? false) || hasActiveTurn || keepAwakeForBankedRedeem)
     }
 
     func fetchRemoteStatus() {
@@ -804,8 +807,16 @@ final class RadarStore: ObservableObject {
                         case .success(let decoded):
                             self.dashboard = decoded
                             self.errorText = nil
+                            self.dashboardKeepAwakeFailures = 0
+                            self.keepAwakeForBankedRedeem = decoded.keep_awake_for_banked_redeem ?? false
+                            self.publishKeepAwake()
                             self.onStatusChange?(formatMenuBarTitle(decoded))
                         case .failure(let error):
+                            self.dashboardKeepAwakeFailures += 1
+                            if self.dashboardKeepAwakeFailures >= self.keepAwakeFailureLimit {
+                                self.keepAwakeForBankedRedeem = false
+                                self.publishKeepAwake()
+                            }
                             if let nsErr = err as NSError? {
                                 self.errorText = error.localizedDescription
                                 if !forceBackend || nsErr.code != NSURLErrorTimedOut {
@@ -1348,7 +1359,13 @@ class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWin
         email.flatMap { $0.isEmpty ? nil : $0 } ?? accountId
     }
 
-    fileprivate func start(provider: String, storeKey: String, initialURLString: String, banner: String) {
+    fileprivate func start(
+        provider: String,
+        storeKey: String,
+        initialURLString: String,
+        banner: String,
+        windowTitle: String? = nil
+    ) {
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         if #available(macOS 14.0, *) {
@@ -1392,7 +1409,7 @@ class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWin
             )
             win.minSize = NSSize(width: 440, height: 520)
             let emailSuffix = (email?.isEmpty == false) ? " — \(email!)" : ""
-            win.title = "\(provider) 구독 결제일 자동 인식\(emailSuffix)"
+            win.title = windowTitle ?? "\(provider) 구독 결제일 자동 인식\(emailSuffix)"
             win.center()
             win.isReleasedWhenClosed = false
             win.delegate = self
@@ -1833,6 +1850,252 @@ final class ClaudeBillingSyncController: BillingSyncController {
             if notFoundChecks >= 5 {
                 guard interactive else { finish(result: obj); return }
                 statusLabel?.stringValue = "ℹ️ Claude 결제 설정에서 재결제일을 찾지 못했습니다. 구독 정보를 확인해 주세요"
+            }
+        default:
+            break
+        }
+    }
+}
+
+final class ApiCreditBalanceSyncController: BillingSyncController {
+    let provider: String
+    private var matchedResult: [String: Any]?
+    private var redirectedToTarget = false
+
+    init(accountId: String, provider: String, email: String?, interactive: Bool) {
+        self.provider = provider
+        super.init(accountId: accountId, email: email, interactive: interactive)
+    }
+
+    private var targetURLString: String {
+        switch provider {
+        case "codex":
+            return "https://platform.openai.com/settings/organization/billing/credit-grants"
+        case "claude":
+            return "https://platform.claude.com/spending/billing"
+        default:
+            if interactive, let em = email, !em.isEmpty,
+               let enc = em.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                return "https://console.cloud.google.com/billing?authuser=\(enc)"
+            }
+            return "https://console.cloud.google.com/billing"
+        }
+    }
+
+    private var providerDisplayName: String {
+        switch provider {
+        case "codex": return "OpenAI Platform"
+        case "claude": return "Claude Console"
+        default: return "Google Cloud Billing"
+        }
+    }
+
+    private var initialBanner: String {
+        if let email, !email.isEmpty {
+            return "🔐 \(email) 계정으로 \(providerDisplayName)에 로그인하면 실제 크레딧 잔액을 자동으로 읽어 창이 닫힙니다"
+        }
+        return "🔐 \(providerDisplayName)에 로그인하면 실제 크레딧 잔액을 자동으로 읽어 창이 닫힙니다"
+    }
+
+    func start() {
+        let emailSuffix = (email?.isEmpty == false) ? " — \(email!)" : ""
+        start(
+            provider: providerDisplayName,
+            storeKey: "nocap-api-credits-\(provider):\(accountKey.lowercased())",
+            initialURLString: targetURLString,
+            banner: initialBanner,
+            windowTitle: "\(providerDisplayName) API 크레딧 잔액 자동 동기화\(emailSuffix)"
+        )
+    }
+
+    override fileprivate func finish(result: [String: Any]?) {
+        super.finish(result: matchedResult ?? result)
+    }
+
+    override fileprivate func shouldAbortSilentNavigation(to url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        return host == "auth.openai.com"
+            || host == "auth0.openai.com"
+            || host == "accounts.google.com"
+            || host == "auth.claude.ai"
+            || host == "challenges.cloudflare.com"
+            || path.hasPrefix("/login")
+            || path.hasPrefix("/signin")
+            || path.hasPrefix("/u/login")
+            || path.hasPrefix("/oauth")
+    }
+
+    private func isTargetHost(_ host: String) -> Bool {
+        switch provider {
+        case "codex":
+            return host == "platform.openai.com" || host.hasSuffix(".openai.com")
+        case "claude":
+            return host == "platform.claude.com" || host == "console.anthropic.com" || host.hasSuffix(".claude.com")
+        default:
+            return host == "console.cloud.google.com"
+        }
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if !interactive, let url = webView.url, shouldAbortSilentNavigation(to: url) {
+            finish(result: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard matchedResult == nil else { return }
+        notFoundChecks = 0
+        if let url = webView.url, isTargetHost(url.host?.lowercased() ?? "") {
+            statusLabel?.stringValue = "🔎 \(providerDisplayName)에서 실제 API 크레딧 잔액을 읽는 중..."
+        } else {
+            statusLabel?.stringValue = initialBanner
+        }
+        inspectCurrentPageIfReady()
+    }
+
+    override fileprivate func inspectCurrentPageIfReady() {
+        guard !isCompleted, !inFlightParse, let wv = webView, let url = wv.url else { return }
+        if shouldAbortSilentNavigation(to: url) {
+            if !interactive { finish(result: nil) }
+            return
+        }
+        let host = url.host?.lowercased() ?? ""
+        guard url.scheme == "https", isTargetHost(host), notFoundChecks < 8 else { return }
+
+        let script = #"""
+        const { protocol, hostname, pathname } = location;
+        if (protocol !== 'https:' || /^\/(login|signin|oauth|auth)/i.test(pathname)) return null;
+        const ready = document.readyState;
+        const inputs = document.querySelectorAll('input[type="email"], input[name="email"], input[type="password"]');
+        const isLoginPage = Array.from(inputs).some(el => el.getClientRects().length > 0);
+        if (isLoginPage) return { ready, isLoginPage: true };
+
+        async function fetchJSON(path) {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 2200);
+          try {
+            const response = await fetch(path, {
+              credentials: 'include', mode: 'same-origin', redirect: 'error', signal: controller.signal
+            });
+            return response.ok ? await response.json() : null;
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+
+        let jsonPayload = null;
+        let detectedEmail = '';
+        if (provider === 'claude') {
+          const [account, orgs] = await Promise.all([fetchJSON('/api/account'), fetchJSON('/api/organizations')]);
+          detectedEmail = account?.email_address || account?.email || '';
+          const orgList = Array.isArray(orgs) ? orgs.filter(o => typeof o?.uuid === 'string' && o.uuid) : [];
+          const org = orgList.find(o => Array.isArray(o.capabilities) && o.capabilities.includes('api')) || orgList[0];
+          if (org?.uuid) {
+            const prefix = '/api/organizations/' + encodeURIComponent(org.uuid);
+            for (const suffix of ['/prepaid/credits', '/credits', '/billing/credits']) {
+              const data = await fetchJSON(prefix + suffix);
+              if (data && typeof data === 'object' && Object.keys(data).length) {
+                jsonPayload = data;
+                break;
+              }
+            }
+          }
+        }
+
+        const bodyText = document.body ? (document.body.innerText || '').slice(0, 16000) : '';
+        if (!detectedEmail) {
+          detectedEmail = bodyText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || '';
+        }
+        return { ready, isLoginPage: false, pathname, detectedEmail, jsonPayload, bodyText };
+        """#
+
+        inFlightParse = true
+        wv.callAsyncJavaScript(
+            script,
+            arguments: ["provider": provider],
+            in: nil,
+            in: .defaultClient
+        ) { [weak self] result in
+            guard let self, !self.isCompleted else { return }
+            self.inFlightParse = false
+            guard wv.url == url, case .success(let value) = result, let page = value as? [String: Any] else { return }
+            if page["isLoginPage"] as? Bool == true {
+                self.statusLabel?.stringValue = self.initialBanner
+                if !self.interactive { self.finish(result: nil) }
+                return
+            }
+            let pathname = (page["pathname"] as? String ?? "").lowercased()
+            let onBillingRoute: Bool = {
+                switch self.provider {
+                case "codex": return pathname.contains("/billing")
+                case "claude": return pathname.contains("/billing") || pathname.contains("/spending")
+                default: return pathname.contains("/billing")
+                }
+            }()
+            if !onBillingRoute, page["ready"] as? String == "complete", !self.redirectedToTarget, !wv.isLoading {
+                self.redirectedToTarget = true
+                if let targetURL = URL(string: self.targetURLString) {
+                    wv.load(URLRequest(url: targetURL))
+                }
+                return
+            }
+            guard let bodyText = page["bodyText"] as? String else { return }
+            var payload: [String: Any] = [
+                "detected_email": page["detectedEmail"] as? String ?? "",
+                "body_text": bodyText,
+            ]
+            if let jp = page["jsonPayload"], !(jp is NSNull) {
+                payload["json_payload"] = jp
+            }
+            self.submit(payload, complete: page["ready"] as? String == "complete")
+        }
+    }
+
+    private func submit(_ payload: [String: Any], complete: Bool) {
+        guard let encodedId = accountId.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: "http://127.0.0.1:4747/api/accounts/\(encodedId)/api-credits/web-balance-parse"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        inFlightParse = true
+        parseTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isCompleted else { return }
+                self.parseTask = nil
+                self.inFlightParse = false
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                self.handleParseResult(obj, complete: complete)
+            }
+        }
+        parseTask?.resume()
+    }
+
+    private func handleParseResult(_ obj: [String: Any], complete: Bool) {
+        switch obj["status"] as? String {
+        case "matched":
+            matchedResult = obj
+            guard interactive else { finish(result: obj); return }
+            inFlightParse = true
+            let rem = obj["remaining_usd"] as? Double ?? 0
+            statusLabel?.stringValue = String(format: "✅ 실제 API 크레딧 잔액 동기화 완료! ($%.2f 남음)", rem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.finish(result: obj) }
+        case "email_mismatch":
+            guard interactive else { finish(result: obj); return }
+            notFoundChecks = 0
+            let expected = obj["expected_email"] as? String ?? email ?? accountId
+            let detected = obj["detected_email"] as? String ?? "?"
+            statusLabel?.stringValue = "⚠️ 다른 계정(\(detected))으로 로그인되어 있습니다 — \(expected) 계정으로 전환해 주세요"
+        case "not_found" where complete:
+            notFoundChecks += 1
+            if notFoundChecks >= 8 {
+                guard interactive else { finish(result: obj); return }
+                statusLabel?.stringValue = "ℹ️ 크레딧 잔액을 찾지 못했습니다 — Credit Grants / Billing 화면을 열어두면 자동 인식합니다"
             }
         default:
             break
@@ -2428,6 +2691,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     var onSyncRequested: (() -> Void)?
     var onClaudeBillingRequested: ((String, String?, Bool, String?) -> Void)?
     var onGoogleBillingRequested: ((String, String?, Bool) -> Void)?
+    var onApiCreditBalanceRequested: ((String, String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
     /// Asked (rate-limited by the owner) to make sure the server is up while the page keeps failing to load.
     var onBackendUnreachable: (() -> Void)?
@@ -2483,6 +2747,17 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             let interactive = (body["interactive"] as? Bool) ?? true
             DispatchQueue.main.async { [weak self] in
                 self?.onGoogleBillingRequested?(accountId, email, interactive)
+            }
+        } else if message.name == "nocapApiCreditBalance" {
+            guard message.frameInfo.isMainFrame,
+                  let originURL = message.frameInfo.request.url, Self.isLocalNocapURL(originURL),
+                  let body = message.body as? [String: Any],
+                  let accountId = body["accountId"] as? String, !accountId.isEmpty,
+                  let provider = body["provider"] as? String, !provider.isEmpty else { return }
+            let email = body["email"] as? String
+            let interactive = (body["interactive"] as? Bool) ?? true
+            DispatchQueue.main.async { [weak self] in
+                self?.onApiCreditBalanceRequested?(accountId, provider, email, interactive)
             }
         }
     }
@@ -2921,12 +3196,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var lastSilentClaudeBillingSync: [String: Date] = [:]
     private var activeGoogleBillingSyncs: [String: GoogleBillingSyncController] = [:]
     private var lastSilentGoogleBillingSync: [String: Date] = [:]
+    private var activeApiCreditBalanceSyncs: [String: ApiCreditBalanceSyncController] = [:]
+    private var lastSilentApiCreditBalanceSync: [String: Date] = [:]
+    private static let apiCreditWebSyncPairedKey = "nocap.apiCreditWebSyncPairedAccounts"
     private var suppressReopenUntil = Date.distantPast
     private var pendingActions = WebActionQueue()
     private var pendingReopenWorkItem: DispatchWorkItem?
     private var pendingFocusWorkItems: [DispatchWorkItem] = []
     private var isDrainingNotifications = false
-    /// Held while remote mobile access is on or a turn is running, so the Mac does not idle to sleep.
+    /// Held while remote mobile access is on, a turn is running, or an auto-redeem banked reset is imminent
+    /// (within 30m of trigger), so the Mac does not idle to sleep.
     private var sleepAssertion: NSObjectProtocol?
     private var lastUnreachableRecovery = Date.distantPast
     private static let pageZoomDefaultsKey = "nocap.pageZoom"
@@ -2986,9 +3265,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self?.maybeRunSilentGoogleBillingSync()
             self?.maybeRunSilentClaudeBillingSync()
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+            self?.maybeRunSilentApiCreditBalanceSync()
+        }
         Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
             self?.maybeRunSilentGoogleBillingSync()
             self?.maybeRunSilentClaudeBillingSync()
+        }
+        Timer.scheduledTimer(withTimeInterval: 1800.0, repeats: true) { [weak self] _ in
+            self?.maybeRunSilentApiCreditBalanceSync()
         }
     }
 
@@ -2999,7 +3284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             guard sleepAssertion == nil else { return }
             sleepAssertion = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled],
-                reason: "nocap remote mobile gateway active"
+                reason: "nocap active background task (remote gateway, live turn, or expiring banked reset)"
             )
         } else if let assertion = sleepAssertion {
             ProcessInfo.processInfo.endActivity(assertion)
@@ -3137,6 +3422,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             if let last = lastSilentClaudeBillingSync[acc.id], now.timeIntervalSince(last) < 12 * 3600 { continue }
             lastSilentClaudeBillingSync[acc.id] = now
             startClaudeBillingSync(accountId: acc.id, email: acc.email, interactive: false)
+        }
+    }
+
+    private func markApiCreditWebSyncPaired(_ accountId: String) {
+        var set = Set(UserDefaults.standard.stringArray(forKey: Self.apiCreditWebSyncPairedKey) ?? [])
+        if set.insert(accountId).inserted {
+            UserDefaults.standard.set(Array(set), forKey: Self.apiCreditWebSyncPairedKey)
+        }
+    }
+
+    private func isApiCreditWebSyncPaired(_ accountId: String) -> Bool {
+        let arr = UserDefaults.standard.stringArray(forKey: Self.apiCreditWebSyncPairedKey) ?? []
+        return arr.contains(accountId)
+    }
+
+    private func startApiCreditBalanceSync(accountId: String, provider: String, email: String?, interactive: Bool) {
+        if let existing = activeApiCreditBalanceSyncs[accountId] {
+            guard interactive else { return }
+            existing.onFinished = nil
+            existing.cancel()
+        }
+
+        let account = store.dashboard?.accounts.first { $0.id == accountId }
+        let controller = ApiCreditBalanceSyncController(
+            accountId: accountId,
+            provider: provider,
+            email: email ?? account?.email,
+            interactive: interactive
+        )
+        activeApiCreditBalanceSyncs[accountId] = controller
+        controller.onFinished = { [weak self, weak controller] result in
+            guard let self, let controller, self.activeApiCreditBalanceSyncs[accountId] === controller else { return }
+            self.activeApiCreditBalanceSyncs.removeValue(forKey: accountId)
+            var payload = result ?? ["status": "cancelled"]
+            payload["account_id"] = accountId
+            if payload["status"] as? String == "matched" {
+                self.markApiCreditWebSyncPaired(accountId)
+                self.lastSilentApiCreditBalanceSync[accountId] = Date()
+                self.store.refresh(forceBackend: false)
+            }
+            // Strip large nested snapshots before injecting callback payload into WebView JS
+            payload.removeValue(forKey: "dashboard")
+            payload.removeValue(forKey: "status_snapshot")
+            if let data = try? JSONSerialization.data(withJSONObject: payload),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                let js = "typeof window.__nocapOnApiCreditBalanceSynced === 'function' && window.__nocapOnApiCreditBalanceSynced(\(jsonStr));"
+                self.webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+        controller.start()
+    }
+
+    private func maybeRunSilentApiCreditBalanceSync() {
+        guard let dash = store.dashboard else { return }
+        let now = Date()
+        for acc in dash.accounts where acc.enabled && isApiCreditWebSyncPaired(acc.id) {
+            guard activeApiCreditBalanceSyncs[acc.id] == nil else { continue }
+            if let last = lastSilentApiCreditBalanceSync[acc.id], now.timeIntervalSince(last) < 25 * 60 { continue }
+            lastSilentApiCreditBalanceSync[acc.id] = now
+            startApiCreditBalanceSync(accountId: acc.id, provider: acc.provider, email: acc.email, interactive: false)
         }
     }
 
@@ -3617,11 +3962,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapSync")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapGoogleBilling")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapClaudeBilling")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapApiCreditBalance")
         for controller in activeClaudeBillingSyncs.values {
             controller.onFinished = nil
             controller.cancel()
         }
         activeClaudeBillingSyncs.removeAll()
+        for controller in activeApiCreditBalanceSyncs.values {
+            controller.onFinished = nil
+            controller.cancel()
+        }
+        activeApiCreditBalanceSyncs.removeAll()
         backendQueue.sync {
             if let proc = backendProcess, proc.isRunning {
                 proc.terminate()
@@ -3821,7 +4172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         let config = WKWebViewConfiguration()
         let bridgeScript = WKUserScript(
-            source: "window.__nocapNativeGoogleBilling = true; window.__nocapNativeClaudeBilling = true;",
+            source: "window.__nocapNativeGoogleBilling = true; window.__nocapNativeClaudeBilling = true; window.__nocapNativeApiCreditBalance = true;",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -3833,6 +4184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         config.userContentController.add(webDelegate, name: "nocapSync")
         config.userContentController.add(webDelegate, name: "nocapGoogleBilling")
         config.userContentController.add(webDelegate, name: "nocapClaudeBilling")
+        config.userContentController.add(webDelegate, name: "nocapApiCreditBalance")
         webDelegate.checkBackend = { [weak self] completion in
             guard let self = self else { completion(.down); return }
             self.backendQueue.async {
@@ -3851,6 +4203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         webDelegate.onGoogleBillingRequested = { [weak self] accountId, email, interactive in
             self?.startGoogleBillingSync(accountId: accountId, email: email, interactive: interactive)
+        }
+        webDelegate.onApiCreditBalanceRequested = { [weak self] accountId, provider, email, interactive in
+            self?.startApiCreditBalanceSync(accountId: accountId, provider: provider, email: email, interactive: interactive)
         }
         webDelegate.onBackendBroken = { [weak self] done in
             guard let self = self else { done(); return }

@@ -52,6 +52,7 @@ interface Props {
   redeemingCreditId?: string | null;
   isStarting5hWindow?: (windowId: string) => boolean;
   autoStart5hEnabled?: boolean;
+  autoRedeemLeadMins?: number | null;
   onRefresh: () => void;
   onEdit: () => void;
   onToggleAutoRenew?: () => void;
@@ -167,6 +168,7 @@ export function AccountCard({
   redeemingCreditId = null,
   isStarting5hWindow,
   autoStart5hEnabled = false,
+  autoRedeemLeadMins = null,
   onRefresh,
   onEdit,
   onToggleAutoRenew,
@@ -259,10 +261,29 @@ export function AccountCard({
   const primaryCodexAtZero = account.provider === 'codex' && account.windows.some(w =>
     isAggregateWeeklyWindow(w) && w.remaining_percent !== null && w.remaining_percent <= 1);
 
-  const resets = account.banked_resets.map((br) => ({
-    ...br,
-    expiresAt: br.effective_expires_at ?? br.expires_at,
-  }));
+  const resets = account.banked_resets.map((br) => {
+    const canAutoRedeem =
+      autoRedeemLeadMins != null &&
+      autoRedeemLeadMins > 0 &&
+      account.enabled &&
+      account.source !== 'manual' &&
+      Boolean(br.expires_at) &&
+      ((account.provider === 'codex' && br.source === 'codex_api') ||
+        (account.provider === 'claude' &&
+          br.source === 'claude_api' &&
+          !(br.usable_now === false && br.use_requires_limit !== false)));
+    const triggerIso =
+      canAutoRedeem && br.expires_at
+        ? new Date(Date.parse(br.expires_at) - autoRedeemLeadMins * 60 * 1000).toISOString()
+        : null;
+    return {
+      ...br,
+      expiresAt: br.effective_expires_at ?? br.expires_at,
+      canAutoRedeem,
+      triggerIso,
+    };
+  });
+  const hasAutoRedeemCredit = resets.some((br) => br.canAutoRedeem);
   let earliestTime = Infinity;
   let earliestExpiry: string | null = null;
   for (const { expiresAt } of resets) {
@@ -952,6 +973,19 @@ export function AccountCard({
                         account.banked_resets.length === 1 ? 'Banked Reset' : 'Banked Resets'
                       }`}
                 </span>
+                {hasAutoRedeemCredit && autoRedeemLeadMins != null && (
+                  <span
+                    className="rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                    style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                    title={
+                      ko
+                        ? `미사용 리셋권 만료 ${autoRedeemLeadMins}분 전 자동 발동 켜짐 (해당 창 사용량 1% 이상 시)`
+                        : `Auto-redeem armed ${autoRedeemLeadMins}m before expiry (when covered usage ≥ 1%)`
+                    }
+                  >
+                    {ko ? `${autoRedeemLeadMins}분 전 자동` : `Auto -${autoRedeemLeadMins}m`}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-1 font-mono-num text-[11px]">
                 <span
@@ -1012,6 +1046,19 @@ export function AccountCard({
                           ? `${formatCountdown(br.expiresAt, lang)} · ${formatShortDate(br.expiresAt, lang, true)}`
                           : '—'}
                       </span>
+                      {br.canAutoRedeem && autoRedeemLeadMins != null && (
+                        <span
+                          className="rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold"
+                          style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                          title={
+                            ko
+                              ? `만료 ${autoRedeemLeadMins}분 전(${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''})에도 미사용이고 해당 창 사용량이 1% 이상이면 자동 발동됩니다 (30분 전부터 Mac 유휴 절전 방지)`
+                              : `Auto-redeems ${autoRedeemLeadMins}m before expiry (${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''}) if covered usage ≥ 1% (Mac idle sleep prevented 30m prior)`
+                          }
+                        >
+                          {ko ? `자동 -${autoRedeemLeadMins}분` : `Auto -${autoRedeemLeadMins}m`}
+                        </span>
+                      )}
                       {((account.provider === 'codex' && br.source === 'codex_api') ||
                         (account.provider === 'claude' &&
                           br.source === 'claude_api' &&
@@ -1102,12 +1149,33 @@ export function AccountCard({
               <span
                 className="font-mono-num font-medium"
                 style={{ color: apiCreditExhausted ? 'var(--warn-ink)' : 'var(--ink)' }}
-                title={ko ? '추정 잔여 크레딧' : 'Estimated remaining credits'}
+                title={
+                  apiCredit.balance_source === 'web_console'
+                    ? (ko ? '웹 콘솔에서 동기화된 실제 잔여 크레딧' : 'Actual remaining credits synced from billing console')
+                    : apiCredit.balance_source === 'admin_api'
+                      ? (ko ? '공식 Admin Costs API 기준 잔여 크레딧' : 'Remaining credits synced via official Admin Costs API')
+                      : (ko ? '추정 잔여 크레딧 (API Studio에서 실제 잔액 동기화 가능)' : 'Estimated remaining credits (sync live balance in API Studio)')
+                }
               >
                 {apiCreditExhausted
                   ? (ko ? '소진됨' : 'Exhausted')
                   : `${ko ? '잔여' : 'Remaining'} ${fmtUsd(apiCredit.remaining_usd)} / ${fmtUsd(apiCredit.monthly_allowance_usd)}`}
               </span>
+              {(apiCredit.balance_source === 'web_console' || apiCredit.balance_source === 'admin_api') && (
+                <span
+                  className="whitespace-nowrap rounded-full border px-1.5 text-[9.5px] font-semibold"
+                  style={okPillStyle}
+                  title={
+                    apiCredit.live_synced_at
+                      ? `${ko ? '마지막 동기화' : 'Last synced'}: ${formatRelativeTime(apiCredit.live_synced_at, lang)}`
+                      : undefined
+                  }
+                >
+                  {apiCredit.balance_source === 'web_console'
+                    ? (ko ? '실제' : 'Live')
+                    : 'API'}
+                </span>
+              )}
               {(!apiCredit.resets_monthly || apiExpiryDays != null) && (
                 <span
                   className="whitespace-nowrap rounded-full border px-1.5 text-[10px] font-semibold"

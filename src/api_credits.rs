@@ -34,6 +34,7 @@ use tokio::sync::{Mutex, RwLock, mpsc::UnboundedSender};
 use uuid::Uuid;
 
 pub const KEYCHAIN_SERVICE: &str = "nocap-api-credit-key";
+pub const ADMIN_KEYCHAIN_SERVICE: &str = "nocap-api-credit-admin-key";
 const MAX_RECENT_CALLS: usize = 40;
 const MAX_SSE_LINE_BUF_BYTES: usize = 8 * 1024 * 1024;
 const NEGATIVE_KEYCHAIN_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -66,6 +67,9 @@ pub struct ApiCreditsManager {
     cache: Arc<RwLock<HashMap<String, String>>>,
     /// Short negative cache when macOS Keychain access fails/is denied, preventing prompt storms.
     keychain_fail_cache: Arc<RwLock<HashMap<String, Instant>>>,
+    /// In-memory cache of optional organization Admin API Keys (never persisted outside macOS Keychain).
+    admin_cache: Arc<RwLock<HashMap<String, String>>>,
+    admin_keychain_fail_cache: Arc<RwLock<HashMap<String, Instant>>>,
     /// Temporary per-account rate-limit / transient auth cooldowns (in-memory, never permanently marks cycle exhausted).
     cooldowns: Arc<RwLock<HashMap<String, Instant>>>,
     /// Ephemeral session-scoped tokens for Claude Unified Sessions (`token -> grant`).
@@ -115,6 +119,8 @@ impl ApiCreditsManager {
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
             keychain_fail_cache: Arc::new(RwLock::new(HashMap::new())),
+            admin_cache: Arc::new(RwLock::new(HashMap::new())),
+            admin_keychain_fail_cache: Arc::new(RwLock::new(HashMap::new())),
             cooldowns: Arc::new(RwLock::new(HashMap::new())),
             session_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             claude_route_hook: Arc::new(std::sync::Mutex::new(None)),
@@ -595,6 +601,253 @@ impl ApiCreditsManager {
         self.keychain_fail_cache.write().await.remove(account_id);
         self.cooldowns.write().await.remove(account_id);
         Ok(())
+    }
+
+    pub async fn save_admin_key(&self, account_id: &str, raw_key: &str) -> Result<String, String> {
+        let trimmed = raw_key.trim();
+        validate_account_key_id(account_id)?;
+        validate_raw_key_shape(trimmed)?;
+        let line = build_keychain_add_line_for_service(ADMIN_KEYCHAIN_SERVICE, account_id, trimmed)?;
+        #[cfg(target_os = "macos")]
+        {
+            let _guard = self.keychain_lock.lock().await;
+            write_keychain_line(&line).await?;
+            let stored = read_keychain_secret_for_service(ADMIN_KEYCHAIN_SERVICE, account_id).await?;
+            if stored.as_deref() != Some(trimmed) {
+                return Err(
+                    "macOS Keychain Admin 키 저장 후 검증에 실패했습니다. Keychain 접근 권한을 확인해 주세요."
+                        .into(),
+                );
+            }
+            self.admin_cache
+                .write()
+                .await
+                .insert(account_id.to_owned(), trimmed.to_owned());
+            self.admin_keychain_fail_cache.write().await.remove(account_id);
+            Ok(mask_api_key(trimmed))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = line;
+            Err("Admin API 키 안전 저장소는 현재 macOS Keychain에서만 지원됩니다.".into())
+        }
+    }
+
+    pub async fn load_admin_key(&self, account_id: &str) -> Result<Option<String>, String> {
+        validate_account_key_id(account_id)?;
+        #[cfg(test)]
+        if self.native_fixture.is_some() {
+            return Ok(self.admin_cache.read().await.get(account_id).cloned());
+        }
+        if let Some(hit) = self.admin_cache.read().await.get(account_id).cloned() {
+            return Ok(Some(hit));
+        }
+        if self
+            .admin_keychain_fail_cache
+            .read()
+            .await
+            .get(account_id)
+            .is_some_and(|until| *until > Instant::now())
+        {
+            return Err("최근 macOS Keychain 접근이 거부되었거나 실패했습니다. 잠시 후 다시 시도해 주세요.".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _guard = self.keychain_lock.lock().await;
+            if let Some(hit) = self.admin_cache.read().await.get(account_id).cloned() {
+                return Ok(Some(hit));
+            }
+            match read_keychain_secret_for_service(ADMIN_KEYCHAIN_SERVICE, account_id).await {
+                Ok(Some(secret)) => {
+                    self.admin_cache
+                        .write()
+                        .await
+                        .insert(account_id.to_owned(), secret.clone());
+                    self.admin_keychain_fail_cache.write().await.remove(account_id);
+                    return Ok(Some(secret));
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.admin_keychain_fail_cache
+                        .write()
+                        .await
+                        .insert(account_id.to_owned(), Instant::now() + NEGATIVE_KEYCHAIN_CACHE_TTL);
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(None)
+    }
+
+    pub async fn delete_admin_key(&self, account_id: &str) -> Result<(), String> {
+        if validate_account_key_id(account_id).is_err() {
+            self.admin_cache.write().await.remove(account_id);
+            return Ok(());
+        }
+        let _guard = self.keychain_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        {
+            delete_keychain_secret_for_service(ADMIN_KEYCHAIN_SERVICE, account_id).await?;
+        }
+        self.admin_cache.write().await.remove(account_id);
+        self.admin_keychain_fail_cache.write().await.remove(account_id);
+        Ok(())
+    }
+
+    /// Live-verifies an OpenAI (`sk-admin-...`) or Anthropic (`sk-ant-admin...`) Admin API Key
+    /// against the provider's official Costs API, saves it to macOS Keychain, and records live spend.
+    pub async fn persist_verified_admin_key(
+        &self,
+        store: &Store,
+        account_id: &str,
+        raw_key: &str,
+    ) -> Result<(String, f64), String> {
+        let snapshot = store.snapshot().await;
+        let acc = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "계정을 찾을 수 없습니다.".to_owned())?;
+        let trimmed = validate_admin_key_for_provider(acc.provider, raw_key)?;
+        let now = Utc::now();
+        let (cycle, start_utc, end_utc) = active_cycle_bounds(&acc, &snapshot, now);
+        let live_spent = self
+            .fetch_admin_cycle_costs(acc.provider, trimmed, start_utc, end_utc)
+            .await?;
+        let hint = self.save_admin_key(account_id, trimmed).await?;
+        store
+            .update_api_credit_vault(account_id, |slot| {
+                let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
+                meta.has_admin_key = true;
+                meta.admin_key_hint = Some(hint.clone());
+                apply_admin_spend_to_meta(meta, live_spent, &cycle, now);
+            })
+            .await?;
+        Ok((hint, live_spent))
+    }
+
+    /// Removes the account's Admin API Key from Keychain and clears admin-sourced live metadata.
+    pub async fn remove_admin_key(&self, store: &Store, account_id: &str) -> Result<(), String> {
+        self.delete_admin_key(account_id).await?;
+        store
+            .update_api_credit_vault(account_id, |slot| {
+                if let Some(meta) = slot.as_mut() {
+                    meta.has_admin_key = false;
+                    meta.admin_key_hint = None;
+                    meta.live_sync_error = None;
+                    if meta.live_balance_source.as_deref() == Some("admin_api") {
+                        meta.live_spent_usd = None;
+                        meta.live_balance_source = None;
+                        meta.live_synced_at = None;
+                        meta.live_cycle_key = None;
+                        meta.live_baseline_local_spent_usd = 0.0;
+                    }
+                }
+            })
+            .await
+    }
+
+    /// Queries the official OpenAI / Anthropic Costs API for a single account with a stored Admin Key.
+    pub async fn sync_account_admin_costs(
+        &self,
+        store: &Store,
+        account_id: &str,
+    ) -> Result<f64, String> {
+        let snapshot = store.snapshot().await;
+        let acc = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id && a.enabled)
+            .cloned()
+            .ok_or_else(|| "계정을 찾을 수 없습니다.".to_owned())?;
+        if !matches!(acc.provider, ProviderKind::Codex | ProviderKind::Claude) {
+            return Err(
+                "이 서비스는 공식 Admin API 비용 조회를 지원하지 않습니다. 웹 콘솔 잔액 동기화를 사용해 주세요."
+                    .into(),
+            );
+        }
+        let Some(admin_key) = self.load_admin_key(account_id).await? else {
+            return Err("등록된 Admin API 키가 없습니다.".into());
+        };
+        let now = Utc::now();
+        let (cycle, start_utc, end_utc) = active_cycle_bounds(&acc, &snapshot, now);
+        match self
+            .fetch_admin_cycle_costs(acc.provider, &admin_key, start_utc, end_utc)
+            .await
+        {
+            Ok(live_spent) => {
+                let _ = store
+                    .update_api_credit_vault(account_id, |slot| {
+                        let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
+                        apply_admin_spend_to_meta(meta, live_spent, &cycle, now);
+                    })
+                    .await;
+                Ok(live_spent)
+            }
+            Err(err) => {
+                let _ = store
+                    .update_api_credit_vault(account_id, |slot| {
+                        if let Some(meta) = slot.as_mut() {
+                            meta.live_sync_error = Some(err.clone());
+                        }
+                    })
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Background/manual batch refresh of all enabled OpenAI & Claude accounts with an Admin Key.
+    /// Returns `(synced_count, error_count)`.
+    pub async fn sync_all_admin_costs(&self, store: &Store) -> (usize, usize) {
+        let snapshot = store.snapshot().await;
+        let targets: Vec<String> = snapshot
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
+                    && snapshot
+                        .api_credit_vaults
+                        .get(&a.id)
+                        .is_some_and(|m| m.has_admin_key)
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for id in targets {
+            match self.sync_account_admin_costs(store, &id).await {
+                Ok(_) => ok_count += 1,
+                Err(err) => {
+                    tracing::warn!("Admin API costs sync failed for {id}: {err}");
+                    err_count += 1;
+                }
+            }
+        }
+        (ok_count, err_count)
+    }
+
+    async fn fetch_admin_cycle_costs(
+        &self,
+        provider: ProviderKind,
+        admin_key: &str,
+        start_utc: DateTime<Utc>,
+        end_utc: DateTime<Utc>,
+    ) -> Result<f64, String> {
+        match provider {
+            ProviderKind::Codex => {
+                fetch_openai_admin_costs(&self.http, admin_key, start_utc, end_utc).await
+            }
+            ProviderKind::Claude => {
+                fetch_anthropic_admin_costs(&self.http, admin_key, start_utc, end_utc).await
+            }
+            ProviderKind::Antigravity => {
+                Err("Google AI Studio는 Admin API 비용 조회를 지원하지 않습니다.".into())
+            }
+        }
     }
 
     pub async fn record_recent_call(&self, call: RecentApiCall) {
@@ -3346,9 +3599,14 @@ pub struct ApiCreditPoolAccount {
     pub provider: ProviderKind,
     pub provider_name: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     pub tier_label: String,
     pub preferred_browser: Option<String>,
     pub keys_url: String,
+    pub balance_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_keys_url: Option<String>,
     pub monthly_allowance_usd: f64,
     pub resets_monthly: bool,
     pub next_expiry_iso: Option<String>,
@@ -3356,11 +3614,20 @@ pub struct ApiCreditPoolAccount {
     pub claimed: bool,
     pub has_key: bool,
     pub key_hint: Option<String>,
+    pub has_admin_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_key_hint: Option<String>,
     pub verified_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub cycle_key: String,
     pub spent_usd: f64,
     pub remaining_usd: f64,
+    /// `"web_console"` | `"admin_api"` | `"local_estimate"`
+    pub balance_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_synced_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_sync_error: Option<String>,
     pub request_count: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -3579,6 +3846,120 @@ pub fn api_keys_url_for_account(
         .unwrap_or(fallback_url)
 }
 
+pub fn api_balance_url_for_account(
+    acc: &AccountRecord,
+    default_country: Option<&str>,
+    tz: Option<&str>,
+) -> &'static str {
+    let perk_id = match acc.provider {
+        ProviderKind::Codex => "openai_api_credits",
+        ProviderKind::Claude => "claude_api_credits",
+        ProviderKind::Antigravity => "google_api_credits",
+    };
+    let fallback_url = match acc.provider {
+        ProviderKind::Codex => "https://platform.openai.com/settings/organization/billing/credit-grants",
+        ProviderKind::Claude => "https://platform.claude.com/spending/billing",
+        ProviderKind::Antigravity => "https://console.cloud.google.com/billing",
+    };
+    perks::lookup_account_perk_target_action(acc, perk_id, Some("balance"), default_country, tz)
+        .map(|(_, u)| u)
+        .unwrap_or(fallback_url)
+}
+
+pub fn admin_keys_url_for_provider(provider: ProviderKind) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Codex => Some("https://platform.openai.com/settings/organization/admin-keys"),
+        ProviderKind::Claude => Some("https://platform.claude.com/settings/admin-keys"),
+        ProviderKind::Antigravity => None,
+    }
+}
+
+struct EffectiveCreditFigures {
+    allowance_usd: f64,
+    spent_usd: f64,
+    remaining_usd: f64,
+    balance_source: &'static str,
+    live_synced_at: Option<DateTime<Utc>>,
+    live_sync_error: Option<String>,
+}
+
+fn effective_credit_figures(
+    meta: Option<&ApiCreditVaultMeta>,
+    allowance: f64,
+    cycle: &str,
+    resets_monthly: bool,
+) -> EffectiveCreditFigures {
+    let Some(m) = meta else {
+        return EffectiveCreditFigures {
+            allowance_usd: allowance,
+            spent_usd: 0.0,
+            remaining_usd: allowance.max(0.0),
+            balance_source: "local_estimate",
+            live_synced_at: None,
+            live_sync_error: None,
+        };
+    };
+    let same_cycle = m.cycle_key.as_deref() == Some(cycle);
+    let local_spent = if same_cycle { m.spent_usd.max(0.0) } else { 0.0 };
+    let delta_since_sync = if same_cycle {
+        (local_spent - m.live_baseline_local_spent_usd.max(0.0)).max(0.0)
+    } else {
+        0.0
+    };
+    let live_cycle_matches = m.live_cycle_key.as_deref() == Some(cycle)
+        || (!resets_monthly && m.live_cycle_key.is_some());
+
+    if live_cycle_matches
+        && m.live_balance_source.as_deref() == Some("web_console")
+        && let Some(live_rem) = m.live_remaining_usd.filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        let eff_allowance = m
+            .live_total_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(allowance)
+            .max(live_rem);
+        let eff_remaining = (live_rem - delta_since_sync).max(0.0);
+        let eff_spent = m
+            .live_spent_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|s| s + delta_since_sync)
+            .unwrap_or_else(|| (eff_allowance - eff_remaining).max(0.0));
+        return EffectiveCreditFigures {
+            allowance_usd: eff_allowance,
+            spent_usd: (eff_spent * 100.0).round() / 100.0,
+            remaining_usd: (eff_remaining * 100.0).round() / 100.0,
+            balance_source: "web_console",
+            live_synced_at: m.live_synced_at,
+            live_sync_error: m.live_sync_error.clone(),
+        };
+    }
+
+    if live_cycle_matches
+        && m.live_balance_source.as_deref() == Some("admin_api")
+        && let Some(live_spent) = m.live_spent_usd.filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        let eff_spent = (live_spent + delta_since_sync).max(local_spent);
+        let eff_remaining = (allowance - eff_spent).max(0.0);
+        return EffectiveCreditFigures {
+            allowance_usd: allowance,
+            spent_usd: (eff_spent * 100.0).round() / 100.0,
+            remaining_usd: (eff_remaining * 100.0).round() / 100.0,
+            balance_source: "admin_api",
+            live_synced_at: m.live_synced_at,
+            live_sync_error: m.live_sync_error.clone(),
+        };
+    }
+
+    EffectiveCreditFigures {
+        allowance_usd: allowance,
+        spent_usd: local_spent,
+        remaining_usd: (allowance - local_spent).max(0.0),
+        balance_source: "local_estimate",
+        live_synced_at: m.live_synced_at,
+        live_sync_error: m.live_sync_error.clone(),
+    }
+}
+
 /// Live exhaustion check for `PublicAccount.api_credit_vault.exhausted` (used by `advisor.rs`).
 pub fn is_vault_exhausted_for_account(
     acc: &AccountRecord,
@@ -3619,11 +4000,10 @@ pub(crate) fn account_credit_limits(
         .and_then(|p| p.estimated_monthly_usd)
         .unwrap_or(0.0);
     let cycle = cycle_key_from_perk(acc, resets_monthly, today);
-    let same_cycle = meta.cycle_key.as_deref() == Some(cycle.as_str());
-    let spent = if same_cycle { meta.spent_usd } else { 0.0 };
+    let figures = effective_credit_figures(Some(meta), allowance, &cycle, resets_monthly);
     let hard_exhausted = meta.exhausted_cycle_key.as_deref() == Some(cycle.as_str());
-    let over_allowance = allowance > 0.0 && spent >= allowance;
-    (allowance, hard_exhausted || over_allowance)
+    let over_allowance = figures.allowance_usd > 0.0 && figures.remaining_usd <= 0.0001;
+    (figures.allowance_usd, hard_exhausted || over_allowance)
 }
 
 pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiCreditPoolAccount> {
@@ -3657,7 +4037,7 @@ pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiC
             // Expired non-auto-renew subscription has no remaining monthly credit.
             let expired_non_renew =
                 resets_monthly && !acc.billing.auto_renew && days_until_expiry.is_some_and(|d| d < 0);
-            let allowance = if expired_non_renew {
+            let base_allowance = if expired_non_renew {
                 0.0
             } else {
                 api_perk
@@ -3665,23 +4045,37 @@ pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiC
                     .unwrap_or(0.0)
             };
             let cycle = cycle_key_from_perk(acc, resets_monthly, today);
-            let (spent_usd, request_count, input_tokens, output_tokens, hard_exhausted) = match meta {
+            let (request_count, input_tokens, output_tokens, hard_exhausted) = match meta {
                 Some(m) => {
                     let same_cycle = m.cycle_key.as_deref() == Some(cycle.as_str());
                     let ex = m.exhausted_cycle_key.as_deref() == Some(cycle.as_str());
                     if same_cycle {
-                        (m.spent_usd, m.request_count, m.input_tokens, m.output_tokens, ex)
+                        (m.request_count, m.input_tokens, m.output_tokens, ex)
                     } else {
-                        (0.0, 0, 0, 0, ex)
+                        (0, 0, 0, ex)
                     }
                 }
-                None => (0.0, 0, 0, 0, false),
+                None => (0, 0, 0, false),
             };
-            let over_allowance = allowance > 0.0 && spent_usd >= allowance;
+            let figures = if expired_non_renew {
+                EffectiveCreditFigures {
+                    allowance_usd: 0.0,
+                    spent_usd: 0.0,
+                    remaining_usd: 0.0,
+                    balance_source: "local_estimate",
+                    live_synced_at: meta.and_then(|m| m.live_synced_at),
+                    live_sync_error: meta.and_then(|m| m.live_sync_error.clone()),
+                }
+            } else {
+                effective_credit_figures(meta, base_allowance, &cycle, resets_monthly)
+            };
+            let allowance = figures.allowance_usd;
+            let spent_usd = figures.spent_usd;
+            let remaining_usd = figures.remaining_usd;
+            let over_allowance = allowance > 0.0 && remaining_usd <= 0.0001;
             // Budget guardrail: exclude over-allowance or expired non-renew accounts from auto routing
             // so cards on file aren't silently charged beyond free credits.
             let exhausted = hard_exhausted || over_allowance || expired_non_renew;
-            let remaining_usd = (allowance - spent_usd).max(0.0);
             let tier_label = acc
                 .plan
                 .clone()
@@ -3690,6 +4084,9 @@ pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiC
             let keys_url =
                 api_keys_url_for_account(acc, store.default_country.as_deref(), tz.as_deref())
                     .to_owned();
+            let balance_url =
+                api_balance_url_for_account(acc, store.default_country.as_deref(), tz.as_deref())
+                    .to_owned();
             Some(ApiCreditPoolAccount {
                 is_active_api_credit: store.active_api_accounts.get(&acc.provider).map(String::as_str)
                     == Some(acc.id.as_str()),
@@ -3697,9 +4094,12 @@ pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiC
                 provider: acc.provider,
                 provider_name: acc.provider.display_name().to_owned(),
                 label: acc.label.clone(),
+                email: acc.email.clone(),
                 tier_label,
                 preferred_browser: acc.preferred_browser.clone(),
                 keys_url,
+                balance_url,
+                admin_keys_url: admin_keys_url_for_provider(acc.provider).map(str::to_owned),
                 monthly_allowance_usd: allowance,
                 resets_monthly,
                 next_expiry_iso,
@@ -3707,11 +4107,16 @@ pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiC
                 claimed,
                 has_key,
                 key_hint: meta.and_then(|m| m.key_hint.clone()),
+                has_admin_key: meta.is_some_and(|m| m.has_admin_key),
+                admin_key_hint: meta.and_then(|m| m.admin_key_hint.clone()),
                 verified_at: meta.and_then(|m| m.verified_at),
                 last_error: meta.and_then(|m| m.last_error.clone()),
                 cycle_key: cycle,
                 spent_usd,
                 remaining_usd,
+                balance_source: figures.balance_source.into(),
+                live_synced_at: figures.live_synced_at,
+                live_sync_error: figures.live_sync_error,
                 request_count,
                 input_tokens,
                 output_tokens,
@@ -4186,12 +4591,18 @@ pub fn mask_api_key(raw: &str) -> String {
 }
 
 pub fn build_keychain_add_line(account_id: &str, raw_key: &str) -> Result<String, String> {
+    build_keychain_add_line_for_service(KEYCHAIN_SERVICE, account_id, raw_key)
+}
+
+pub fn build_keychain_add_line_for_service(
+    service: &str,
+    account_id: &str,
+    raw_key: &str,
+) -> Result<String, String> {
     validate_account_key_id(account_id)?;
     validate_raw_key_shape(raw_key)?;
     let hex = encode_hex(raw_key.as_bytes());
-    let line = format!(
-        "add-generic-password -U -a \"{account_id}\" -s \"{KEYCHAIN_SERVICE}\" -X {hex}\n"
-    );
+    let line = format!("add-generic-password -U -a \"{account_id}\" -s \"{service}\" -X {hex}\n");
     if line.len() >= 4096 {
         return Err("Keychain 입력 한도를 초과했습니다.".into());
     }
@@ -4313,11 +4724,19 @@ async fn write_keychain_line(line: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 async fn read_keychain_secret(account_id: &str) -> Result<Option<String>, String> {
+    read_keychain_secret_for_service(KEYCHAIN_SERVICE, account_id).await
+}
+
+#[cfg(target_os = "macos")]
+async fn read_keychain_secret_for_service(
+    service: &str,
+    account_id: &str,
+) -> Result<Option<String>, String> {
     let mut cmd = tokio::process::Command::new("/usr/bin/security");
     cmd.args([
         "find-generic-password",
         "-s",
-        KEYCHAIN_SERVICE,
+        service,
         "-a",
         account_id,
         "-w",
@@ -4348,11 +4767,19 @@ async fn read_keychain_secret(account_id: &str) -> Result<Option<String>, String
 
 #[cfg(target_os = "macos")]
 async fn delete_keychain_secret(account_id: &str) -> Result<(), String> {
+    delete_keychain_secret_for_service(KEYCHAIN_SERVICE, account_id).await
+}
+
+#[cfg(target_os = "macos")]
+async fn delete_keychain_secret_for_service(
+    service: &str,
+    account_id: &str,
+) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new("/usr/bin/security");
     cmd.args([
         "delete-generic-password",
         "-s",
-        KEYCHAIN_SERVICE,
+        service,
         "-a",
         account_id,
     ])
@@ -4932,6 +5359,800 @@ pub fn build_openai_models_list(store: &PersistedStore) -> Value {
         }
     }
     json!({ "object": "list", "data": data })
+}
+
+// ============================================================================
+// Live API Credit Balance & Official Admin Costs API Sync
+// ============================================================================
+
+const KRW_PER_USD_ESTIMATE: f64 = 1450.0;
+
+pub fn validate_admin_key_for_provider<'a>(
+    provider: ProviderKind,
+    raw_key: &'a str,
+) -> Result<&'a str, String> {
+    let trimmed = raw_key.trim();
+    validate_raw_key_shape(trimmed)?;
+    match provider {
+        ProviderKind::Codex => {
+            if !trimmed.starts_with("sk-admin-") {
+                return Err(
+                    "OpenAI 공식 비용 조회에는 일반 키(sk-proj-)가 아닌 조직 Admin Key(sk-admin-...)가 필요합니다. platform.openai.com/settings/organization/admin-keys에서 발급해 주세요."
+                        .into(),
+                );
+            }
+            Ok(trimmed)
+        }
+        ProviderKind::Claude => {
+            if !trimmed.starts_with("sk-ant-admin") {
+                return Err(
+                    "Anthropic 공식 비용 조회에는 일반 키(sk-ant-api03-)가 아닌 Admin Key(sk-ant-admin...)가 필요합니다. platform.claude.com/settings/admin-keys에서 발급해 주세요."
+                        .into(),
+                );
+            }
+            Ok(trimmed)
+        }
+        ProviderKind::Antigravity => Err(
+            "Google AI Studio는 Admin API Key 비용 조회를 지원하지 않습니다. '웹 콘솔 잔액 동기화'를 사용해 주세요."
+                .into(),
+        ),
+    }
+}
+
+fn subtract_one_month_clamped(date: NaiveDate) -> NaiveDate {
+    let (year, month) = if date.month() == 1 {
+        (date.year() - 1, 12)
+    } else {
+        (date.year(), date.month() - 1)
+    };
+    let mut day = date.day().min(31);
+    while day >= 1 {
+        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+            return d;
+        }
+        day -= 1;
+    }
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date)
+}
+
+pub(crate) fn active_cycle_bounds(
+    acc: &AccountRecord,
+    store: &PersistedStore,
+    now: DateTime<Utc>,
+) -> (String, DateTime<Utc>, DateTime<Utc>) {
+    let tz = perks::detect_host_iana_tz();
+    let today = now.with_timezone(&Local).date_naive();
+    let summary = perks::resolve_account_perks(
+        acc,
+        store.default_country.as_deref(),
+        tz.as_deref(),
+        None,
+        true,
+    );
+    let resets_monthly = summary
+        .items
+        .iter()
+        .find(|p| p.category == "api_credits")
+        .is_some_and(|p| p.resets_monthly);
+    let cycle = cycle_key_from_perk(acc, resets_monthly, today);
+
+    let start_date = if resets_monthly {
+        let (next_iso, _) = next_renewal_for_billing(&acc.billing, today);
+        next_iso
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .map(subtract_one_month_clamped)
+            .filter(|d| *d <= today)
+            .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today))
+    } else {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today)
+    };
+
+    let start_utc = start_date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc())
+        .unwrap_or(now - chrono::Duration::days(30));
+    let end_utc = now + chrono::Duration::days(1);
+    (cycle, start_utc.min(now), end_utc)
+}
+
+fn apply_admin_spend_to_meta(
+    meta: &mut ApiCreditVaultMeta,
+    live_spent_usd: f64,
+    cycle: &str,
+    now: DateTime<Utc>,
+) {
+    let rounded = (live_spent_usd.max(0.0) * 100.0).round() / 100.0;
+    let local_spent = if meta.cycle_key.as_deref() == Some(cycle) {
+        meta.spent_usd.max(0.0)
+    } else {
+        0.0
+    };
+    let prev_synced_at = meta.live_synced_at;
+    let prev_cycle_matches = meta.live_cycle_key.as_deref() == Some(cycle);
+    let prev_web_spent = meta.live_spent_usd;
+    let keep_web_remaining = prev_cycle_matches
+        && meta.live_balance_source.as_deref() == Some("web_console")
+        && meta.live_remaining_usd.is_some()
+        && prev_synced_at.is_some_and(|t| (now - t).num_hours() < 6);
+
+    meta.live_sync_error = None;
+    meta.live_synced_at = Some(now);
+    meta.live_cycle_key = Some(cycle.to_owned());
+    meta.live_baseline_local_spent_usd = local_spent;
+    if keep_web_remaining {
+        if let (Some(prev_rem), Some(prev_spent)) = (meta.live_remaining_usd, prev_web_spent)
+            && rounded > prev_spent
+        {
+            let delta = rounded - prev_spent;
+            meta.live_remaining_usd = Some(round_usd_cents((prev_rem - delta).max(0.0)));
+            meta.live_spent_usd = Some(rounded);
+        }
+    } else {
+        meta.live_spent_usd = Some(rounded);
+        meta.live_remaining_usd = None;
+        meta.live_balance_source = Some("admin_api".into());
+    }
+}
+
+fn parse_json_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().replace(',', "").parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+pub fn parse_openai_costs_response(val: &Value) -> (f64, Option<String>) {
+    let mut sum = 0.0f64;
+    if let Some(buckets) = val.get("data").and_then(Value::as_array) {
+        for bucket in buckets {
+            if let Some(results) = bucket.get("results").and_then(Value::as_array) {
+                for r in results {
+                    let currency = r
+                        .pointer("/amount/currency")
+                        .and_then(Value::as_str)
+                        .unwrap_or("usd");
+                    if !currency.eq_ignore_ascii_case("usd") {
+                        continue;
+                    }
+                    if let Some(v) = r.pointer("/amount/value").and_then(parse_json_f64)
+                        && v >= 0.0
+                    {
+                        sum += v;
+                    }
+                }
+            }
+        }
+    }
+    let next_page = if val.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
+        val.get("next_page")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    (sum, next_page)
+}
+
+/// Parses Anthropic `/v1/organizations/cost_report` OR `/v1/organizations/analytics/cost` JSON.
+/// Both Anthropic endpoints report `amount` in **USD cents** (lowest currency units) -> divide by 100.
+pub fn parse_anthropic_costs_response(val: &Value) -> (f64, Option<String>) {
+    let mut cents_sum = 0.0f64;
+    if let Some(buckets) = val.get("data").and_then(Value::as_array) {
+        for bucket in buckets {
+            if let Some(results) = bucket.get("results").and_then(Value::as_array) {
+                for r in results {
+                    let currency = r
+                        .get("currency")
+                        .or_else(|| r.pointer("/cost/currency"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("USD");
+                    if !currency.eq_ignore_ascii_case("usd") {
+                        continue;
+                    }
+                    if let Some(cents) = r
+                        .get("amount")
+                        .or_else(|| r.pointer("/cost/amount"))
+                        .and_then(parse_json_f64)
+                        && cents >= 0.0
+                    {
+                        cents_sum += cents;
+                    }
+                }
+            } else if let Some(cents) = bucket
+                .get("amount")
+                .or_else(|| bucket.pointer("/cost/amount"))
+                .and_then(parse_json_f64)
+                && cents >= 0.0
+            {
+                cents_sum += cents;
+            }
+        }
+    }
+    let next_page = if val.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
+        val.get("next_page")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    (cents_sum / 100.0, next_page)
+}
+
+async fn fetch_openai_admin_costs(
+    http: &reqwest::Client,
+    admin_key: &str,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+) -> Result<f64, String> {
+    let mut total = 0.0f64;
+    let mut page: Option<String> = None;
+    let start_ts = start_utc.timestamp();
+    let end_ts = end_utc.timestamp();
+
+    for _ in 0..10 {
+        let mut params: Vec<(&str, String)> = vec![
+            ("start_time", start_ts.to_string()),
+            ("end_time", end_ts.to_string()),
+            ("bucket_width", "1d".into()),
+            ("limit", "31".into()),
+        ];
+        if let Some(ref p) = page {
+            params.push(("page", p.clone()));
+        }
+        let resp = http
+            .get(format!("{OPENAI_API_BASE}/v1/organization/costs"))
+            .bearer_auth(admin_key)
+            .query(&params)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| scrub_secret(&format!("OpenAI Costs API 네트워크 오류: {e}"), admin_key))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = scrub_secret(&extract_error_message(&body), admin_key);
+            return Err(format!("OpenAI Costs API 오류 (HTTP {}): {msg}", status.as_u16()));
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("OpenAI Costs API 응답 파싱 실패: {e}"))?;
+        let (page_sum, next_page) = parse_openai_costs_response(&val);
+        total += page_sum;
+        match next_page {
+            Some(next) => page = Some(next),
+            None => break,
+        }
+    }
+    Ok((total * 100.0).round() / 100.0)
+}
+
+async fn fetch_anthropic_admin_costs(
+    http: &reqwest::Client,
+    admin_key: &str,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+) -> Result<f64, String> {
+    async fn fetch_path(
+        http: &reqwest::Client,
+        admin_key: &str,
+        path: &str,
+        beta_header: Option<&str>,
+        start_iso: &str,
+        end_iso: &str,
+    ) -> Result<f64, (u16, String)> {
+        let mut total = 0.0f64;
+        let mut page: Option<String> = None;
+        for _ in 0..10 {
+            let mut params: Vec<(&str, String)> = vec![
+                ("starting_at", start_iso.to_owned()),
+                ("ending_at", end_iso.to_owned()),
+                ("bucket_width", "1d".into()),
+                ("limit", "31".into()),
+            ];
+            if let Some(ref p) = page {
+                params.push(("page", p.clone()));
+            }
+            let mut req = http
+                .get(format!("{ANTHROPIC_API_BASE}{path}"))
+                .header("x-api-key", admin_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .query(&params)
+                .timeout(Duration::from_secs(15));
+            if let Some(beta) = beta_header {
+                req = req.header("anthropic-beta", beta);
+            }
+            let resp = req.send().await.map_err(|e| {
+                (
+                    0,
+                    scrub_secret(&format!("Anthropic Costs API 네트워크 오류: {e}"), admin_key),
+                )
+            })?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let msg = scrub_secret(&extract_error_message(&body), admin_key);
+                return Err((
+                    status.as_u16(),
+                    format!("Anthropic Costs API 오류 (HTTP {}): {msg}", status.as_u16()),
+                ));
+            }
+            let val: Value = serde_json::from_str(&body)
+                .map_err(|e| (0, format!("Anthropic Costs API 응답 파싱 실패: {e}")))?;
+            let (page_sum, next_page) = parse_anthropic_costs_response(&val);
+            total += page_sum;
+            match next_page {
+                Some(next) => page = Some(next),
+                None => break,
+            }
+        }
+        Ok((total * 100.0).round() / 100.0)
+    }
+
+    let start_iso = start_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let end_iso = end_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match fetch_path(
+        http,
+        admin_key,
+        "/v1/organizations/cost_report",
+        None,
+        &start_iso,
+        &end_iso,
+    )
+    .await
+    {
+        Ok(total) => Ok(total),
+        Err((404 | 410, _)) => fetch_path(
+            http,
+            admin_key,
+            "/v1/organizations/analytics/cost",
+            Some("analytics-usage-cost-2026-08-24"),
+            &start_iso,
+            &end_iso,
+        )
+        .await
+        .map_err(|(_, msg)| msg),
+        Err((_, msg)) => Err(msg),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebCreditBalanceMatch {
+    pub remaining_usd: f64,
+    pub total_usd: Option<f64>,
+    pub spent_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebCreditBalanceOutcome {
+    Matched(WebCreditBalanceMatch),
+    EmailMismatch {
+        expected_email: String,
+        detected_email: String,
+    },
+    NotFound,
+}
+
+fn round_usd_cents(v: f64) -> f64 {
+    (v.max(0.0) * 100.0).round() / 100.0
+}
+
+fn is_plausible_balance_usd(v: f64) -> bool {
+    v.is_finite() && (0.0..=100_000.0).contains(&v)
+}
+
+/// Extracts the first USD (or KRW->USD when `allow_krw` is true) currency figure in `segment`,
+/// rejecting pricing rates like `$200/mo`, `$5 / 1M tokens`, `$20/seat`.
+fn extract_currency_usd(segment: &str, allow_krw: bool) -> Option<f64> {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (is_krw, start_num) = if segment[i..].starts_with("US$") {
+            (false, i + 3)
+        } else if segment[i..].starts_with("USD") && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace() || *b == b'$') {
+            let mut j = i + 3;
+            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'$') {
+                j += 1;
+            }
+            (false, j)
+        } else if bytes[i] == b'$' {
+            (false, i + 1)
+        } else if allow_krw && segment[i..].starts_with('₩') {
+            (true, i + '₩'.len_utf8())
+        } else if allow_krw && segment[i..].starts_with("KRW") {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            (true, j)
+        } else {
+            let ch = segment[i..].chars().next()?;
+            i += ch.len_utf8();
+            continue;
+        };
+
+        let mut j = start_num;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let num_start = j;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                j += 1;
+            } else if b == b',' && saw_digit && !saw_dot {
+                j += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if saw_digit {
+            let suffix = segment[j..].trim_start().to_ascii_lowercase();
+            let is_rate_or_unit = suffix.starts_with("/mo")
+                || suffix.starts_with("/month")
+                || suffix.starts_with("/yr")
+                || suffix.starts_with("/year")
+                || suffix.starts_with("/seat")
+                || suffix.starts_with("/1m")
+                || suffix.starts_with("/m ")
+                || suffix.starts_with("per ")
+                || suffix.starts_with("/월")
+                || suffix.starts_with("tokens");
+            if !is_rate_or_unit {
+                let cleaned = segment[num_start..j].replace(',', "");
+                if let Ok(raw) = cleaned.parse::<f64>() {
+                    let usd = if is_krw {
+                        raw / KRW_PER_USD_ESTIMATE
+                    } else {
+                        raw
+                    };
+                    if is_plausible_balance_usd(usd) {
+                        return Some(round_usd_cents(usd));
+                    }
+                }
+            }
+        }
+        let ch = segment[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn extract_labeled_usd(lines: &[&str], labels: &[&str], allow_krw: bool) -> Option<f64> {
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        for label in labels {
+            if let Some(pos) = low.find(label) {
+                // First try the remainder of the same line after the matched label
+                let after = &line[pos + label.len()..];
+                if let Some(v) = extract_currency_usd(after, allow_krw) {
+                    return Some(v);
+                }
+                // Then check the immediately following 1..=2 lines (SPA stat card layout: Label\n$487.25)
+                for offset in 1..=2 {
+                    if let Some(next_line) = lines.get(idx + offset) {
+                        if next_line.len() <= 80
+                            && let Some(v) = extract_currency_usd(next_line, allow_krw)
+                        {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_structured_credit_json(
+    provider: ProviderKind,
+    payload: &Value,
+    now_ts: i64,
+) -> Option<WebCreditBalanceMatch> {
+    match provider {
+        ProviderKind::Codex => {
+            // OpenAI credit_grants shape: { total_granted, total_used, total_available, grants: { data: [...] } }
+            if let Some(avail) = payload.get("total_available").and_then(parse_json_f64)
+                && is_plausible_balance_usd(avail)
+            {
+                let total = payload
+                    .get("total_granted")
+                    .and_then(parse_json_f64)
+                    .filter(|v| is_plausible_balance_usd(*v) && *v > 0.0)
+                    .map(round_usd_cents);
+                let spent = payload
+                    .get("total_used")
+                    .and_then(parse_json_f64)
+                    .filter(|v| is_plausible_balance_usd(*v))
+                    .map(round_usd_cents);
+                return Some(WebCreditBalanceMatch {
+                    remaining_usd: round_usd_cents(avail),
+                    total_usd: total,
+                    spent_usd: spent,
+                });
+            }
+            if let Some(grants) = payload
+                .pointer("/grants/data")
+                .or_else(|| payload.get("data"))
+                .and_then(Value::as_array)
+            {
+                let mut total = 0.0;
+                let mut used = 0.0;
+                let mut matched = false;
+                for g in grants {
+                    let expired = g
+                        .get("expires_at")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|exp| exp > 0 && exp <= now_ts);
+                    if expired {
+                        continue;
+                    }
+                    if let Some(ga) = g.get("grant_amount").and_then(parse_json_f64) {
+                        let ua = g
+                            .get("used_amount")
+                            .and_then(parse_json_f64)
+                            .unwrap_or(0.0);
+                        total += ga.max(0.0);
+                        used += ua.max(0.0);
+                        matched = true;
+                    }
+                }
+                if matched && is_plausible_balance_usd(total) {
+                    return Some(WebCreditBalanceMatch {
+                        remaining_usd: round_usd_cents((total - used).max(0.0)),
+                        total_usd: Some(round_usd_cents(total)),
+                        spent_usd: Some(round_usd_cents(used)),
+                    });
+                }
+            }
+            None
+        }
+        ProviderKind::Claude => {
+            // Anthropic Console prepaid/credits JSON typically stores `amount` in cents (`currency: "USD"`).
+            if let Some(cents) = payload
+                .get("amount")
+                .or_else(|| payload.get("amount_cents"))
+                .or_else(|| payload.get("remaining_cents"))
+                .or_else(|| payload.get("balance_cents"))
+                .or_else(|| payload.pointer("/credit_balance/amount"))
+                .and_then(parse_json_f64)
+            {
+                let usd = cents / 100.0;
+                if is_plausible_balance_usd(usd) {
+                    return Some(WebCreditBalanceMatch {
+                        remaining_usd: round_usd_cents(usd),
+                        total_usd: None,
+                        spent_usd: None,
+                    });
+                }
+            }
+            if let Some(usd) = payload
+                .get("remaining_usd")
+                .or_else(|| payload.get("credit_balance_usd"))
+                .and_then(parse_json_f64)
+                && is_plausible_balance_usd(usd)
+            {
+                return Some(WebCreditBalanceMatch {
+                    remaining_usd: round_usd_cents(usd),
+                    total_usd: None,
+                    spent_usd: None,
+                });
+            }
+            None
+        }
+        ProviderKind::Antigravity => None,
+    }
+}
+
+/// Pure, deterministic parser for Web Console API Credit balance captures across OpenAI Platform,
+/// Claude Console, and Google Cloud Billing. Enforces strict email identity verification.
+pub fn parse_web_credit_balance(
+    provider: ProviderKind,
+    expected_email: Option<&str>,
+    detected_email: Option<&str>,
+    json_payload: Option<&Value>,
+    body_text: Option<&str>,
+    monthly_allowance: f64,
+) -> WebCreditBalanceOutcome {
+    fn norm(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    if let (Some(expected), Some(detected)) = (norm(expected_email), norm(detected_email))
+        && !expected.eq_ignore_ascii_case(detected)
+    {
+        return WebCreditBalanceOutcome::EmailMismatch {
+            expected_email: expected.to_owned(),
+            detected_email: detected.to_owned(),
+        };
+    }
+
+    let now_ts = Utc::now().timestamp();
+    if let Some(mut m) = json_payload.and_then(|v| parse_structured_credit_json(provider, v, now_ts))
+    {
+        if m.total_usd.is_none() && monthly_allowance > 0.0 {
+            m.total_usd = Some(round_usd_cents(monthly_allowance.max(m.remaining_usd)));
+        }
+        if m.spent_usd.is_none()
+            && let Some(total) = m.total_usd
+        {
+            m.spent_usd = Some(round_usd_cents((total - m.remaining_usd).max(0.0)));
+        }
+        return WebCreditBalanceOutcome::Matched(m);
+    }
+
+    let Some(text) = body_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WebCreditBalanceOutcome::NotFound;
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let (remaining_labels, spent_labels, total_labels, allow_krw): (&[&str], &[&str], &[&str], bool) =
+        match provider {
+            ProviderKind::Codex => (
+                &[
+                    "credit balance",
+                    "available credit",
+                    "available credits",
+                    "remaining balance",
+                    "remaining credit",
+                    "remaining credits",
+                    "크레딧 잔액",
+                    "남은 크레딧",
+                ],
+                &[
+                    "total used",
+                    "current spend",
+                    "month-to-date",
+                    "spent this month",
+                    "이번 달 사용",
+                    "사용 금액",
+                ],
+                &["total granted", "granted", "credit grant", "총 지급"],
+                false,
+            ),
+            ProviderKind::Claude => (
+                &[
+                    "credit balance",
+                    "remaining balance",
+                    "remaining credit",
+                    "remaining credits",
+                    "available credits",
+                    "promotional credits",
+                    "promo credits",
+                    "크레딧 잔액",
+                    "남은 크레딧",
+                ],
+                &[
+                    "current spend",
+                    "month-to-date",
+                    "mtd spend",
+                    "total spend",
+                    "이번 달 사용",
+                    "사용 금액",
+                ],
+                &["total granted", "monthly credit", "지급 크레딧"],
+                false,
+            ),
+            ProviderKind::Antigravity => (
+                &[
+                    "promotional credits",
+                    "remaining credits",
+                    "remaining credit",
+                    "credits remaining",
+                    "credit balance",
+                    "available credits",
+                    "프로모션 크레딧",
+                    "남은 크레딧",
+                    "크레딧 잔액",
+                    "잔여 크레딧",
+                ],
+                &["total cost", "current cost", "month-to-date", "현재 비용"],
+                &["total credits", "original value", "원래 금액"],
+                true,
+            ),
+        };
+
+    let mut parsed_remaining = extract_labeled_usd(&lines, remaining_labels, allow_krw);
+    let mut parsed_spent = extract_labeled_usd(&lines, spent_labels, allow_krw);
+    let mut parsed_total = extract_labeled_usd(&lines, total_labels, allow_krw);
+
+    // OpenAI Credit Grants table row pattern: e.g. "$12.50 / $500.00" (Used / Granted) on an Active row
+    if provider == ProviderKind::Codex && parsed_remaining.is_none() {
+        for line in &lines {
+            let low = line.to_ascii_lowercase();
+            if (low.contains("active") || low.contains("available") || low.contains("granted"))
+                && let Some((lhs, rhs)) = line.split_once('/')
+                && let (Some(used), Some(granted)) = (
+                    extract_currency_usd(lhs, false),
+                    extract_currency_usd(rhs, false),
+                )
+                && granted > 0.0
+                && used <= granted * 1.05
+            {
+                parsed_spent = Some(used);
+                parsed_total = Some(granted);
+                parsed_remaining = Some(round_usd_cents((granted - used).max(0.0)));
+                break;
+            }
+        }
+    }
+
+    if let Some(rem) = parsed_remaining {
+        let total = parsed_total
+            .filter(|v| *v > 0.0)
+            .or_else(|| (monthly_allowance > 0.0).then_some(round_usd_cents(monthly_allowance.max(rem))));
+        let spent = parsed_spent.or_else(|| total.map(|t| round_usd_cents((t - rem).max(0.0))));
+        return WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+            remaining_usd: rem,
+            total_usd: total,
+            spent_usd: spent,
+        });
+    }
+
+    if let Some(spent) = parsed_spent
+        && monthly_allowance > 0.0
+    {
+        let total = round_usd_cents(monthly_allowance);
+        let rem = round_usd_cents((total - spent).max(0.0));
+        return WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+            remaining_usd: rem,
+            total_usd: Some(total),
+            spent_usd: Some(spent),
+        });
+    }
+
+    WebCreditBalanceOutcome::NotFound
+}
+
+pub async fn apply_web_credit_balance(
+    store: &Store,
+    account_id: &str,
+    matched: &WebCreditBalanceMatch,
+) -> Result<(), String> {
+    let snapshot = store.snapshot().await;
+    let now = Utc::now();
+    let cycle = snapshot
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .map(|a| current_cycle_key(a, &snapshot, now))
+        .unwrap_or_else(|| now.format("%Y-%m").to_string());
+    store
+        .update_api_credit_vault(account_id, |slot| {
+            let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
+            let local_spent = if meta.cycle_key.as_deref() == Some(cycle.as_str()) {
+                meta.spent_usd.max(0.0)
+            } else {
+                0.0
+            };
+            meta.live_remaining_usd = Some(round_usd_cents(matched.remaining_usd));
+            meta.live_total_usd = matched.total_usd.map(round_usd_cents);
+            meta.live_spent_usd = matched.spent_usd.map(round_usd_cents);
+            meta.live_cycle_key = Some(cycle.clone());
+            meta.live_balance_source = Some("web_console".into());
+            meta.live_synced_at = Some(now);
+            meta.live_sync_error = None;
+            meta.live_baseline_local_spent_usd = local_spent;
+            if matched.remaining_usd > 0.01
+                && meta.exhausted_cycle_key.as_deref() == Some(cycle.as_str())
+            {
+                meta.exhausted_cycle_key = None;
+            }
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -5626,9 +6847,12 @@ mod tests {
                 provider,
                 provider_name: provider.display_name().into(),
                 label: id.into(),
+                email: None,
                 tier_label: "Pro".into(),
                 preferred_browser: None,
                 keys_url: "https://platform.openai.com/api-keys".into(),
+                balance_url: "https://platform.openai.com/settings/organization/billing/credit-grants".into(),
+                admin_keys_url: Some("https://platform.openai.com/settings/organization/admin-keys".into()),
                 monthly_allowance_usd: allowance,
                 resets_monthly: true,
                 next_expiry_iso: None,
@@ -5636,11 +6860,16 @@ mod tests {
                 claimed: true,
                 has_key,
                 key_hint: None,
+                has_admin_key: false,
+                admin_key_hint: None,
                 verified_at: None,
                 last_error: None,
                 cycle_key: "2026-12".into(),
                 spent_usd: 0.0,
                 remaining_usd: allowance,
+                balance_source: "local_estimate".into(),
+                live_synced_at: None,
+                live_sync_error: None,
                 request_count: 0,
                 input_tokens: 0,
                 output_tokens: 0,
@@ -5680,5 +6909,134 @@ mod tests {
             pick_discovery_target(&already, 1, ProviderKind::Codex, 1),
             DiscoveryTarget::NoTarget
         ));
+    }
+
+    #[test]
+    fn admin_key_validation_and_official_costs_api_parsers_handle_units_and_pagination() {
+        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-proj-12345678901234567890").is_err());
+        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-admin-12345678901234567890").is_ok());
+        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-api03-12345678901234567890").is_err());
+        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-admin01-12345678901234567890").is_ok());
+        assert!(validate_admin_key_for_provider(ProviderKind::Antigravity, "AIzaSy12345678901234567890").is_err());
+
+        // OpenAI Costs API reports USD dollars (numeric or string)
+        let oai = json!({
+            "data": [
+                { "results": [
+                    { "amount": { "value": 12.50, "currency": "usd" } },
+                    { "amount": { "value": "3.25", "currency": "USD" } }
+                ]},
+                { "results": [
+                    { "amount": { "value": 1.00, "currency": "eur" } }
+                ]}
+            ],
+            "has_more": true,
+            "next_page": "page_2"
+        });
+        let (oai_usd, oai_next) = parse_openai_costs_response(&oai);
+        assert!((oai_usd - 15.75).abs() < 0.001);
+        assert_eq!(oai_next.as_deref(), Some("page_2"));
+
+        // Anthropic Cost Report & Analytics Cost API report USD cents -> divide by 100
+        let ant = json!({
+            "data": [
+                { "results": [
+                    { "amount": "41280.000000", "currency": "USD" },
+                    { "cost": { "amount": "125.50", "currency": "USD" } }
+                ]}
+            ],
+            "has_more": false,
+            "next_page": null
+        });
+        let (ant_usd, ant_next) = parse_anthropic_costs_response(&ant);
+        assert!((ant_usd - 414.055).abs() < 0.001);
+        assert!(ant_next.is_none());
+    }
+
+    #[test]
+    fn web_credit_balance_parser_handles_all_three_providers_and_rejects_mismatched_emails() {
+        // Email mismatch blocked
+        assert!(matches!(
+            parse_web_credit_balance(
+                ProviderKind::Codex,
+                Some("alice@example.com"),
+                Some("bob@example.com"),
+                None,
+                Some("Credit balance\n$450.00"),
+                500.0,
+            ),
+            WebCreditBalanceOutcome::EmailMismatch { .. }
+        ));
+
+        // OpenAI Credit Grants JSON
+        let oai_json = json!({ "total_granted": 500.0, "total_used": 37.25, "total_available": 462.75 });
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Codex, None, None, Some(&oai_json), None, 500.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+                remaining_usd: 462.75,
+                total_usd: Some(500.0),
+                spent_usd: Some(37.25),
+            })
+        );
+
+        // OpenAI DOM text (ignores /mo subscription prices!)
+        let oai_dom = "Pro plan $500/mo\nCredit balance\n$412.40\nTotal granted\n$500.00";
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Codex, Some("a@b.com"), Some("A@B.COM"), None, Some(oai_dom), 500.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+                remaining_usd: 412.40,
+                total_usd: Some(500.0),
+                spent_usd: Some(87.60),
+            })
+        );
+
+        // Claude Console prepaid/credits JSON (cents -> USD)
+        let claude_json = json!({ "amount": 18550, "currency": "USD" });
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Claude, None, None, Some(&claude_json), None, 200.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+                remaining_usd: 185.50,
+                total_usd: Some(200.0),
+                spent_usd: Some(14.50),
+            })
+        );
+
+        // Google Cloud Billing Korean DOM text (KRW -> USD)
+        let google_dom = "Google Cloud Billing\n프로모션 크레딧\n₩145,000";
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Antigravity, None, None, None, Some(google_dom), 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch {
+                remaining_usd: 100.0,
+                total_usd: Some(100.0),
+                spent_usd: Some(0.0),
+            })
+        );
+    }
+
+    #[test]
+    fn effective_credit_figures_combines_live_sync_with_post_sync_local_delta_without_double_counting() {
+        let now = Utc::now();
+        let meta = ApiCreditVaultMeta {
+            has_key: true,
+            cycle_key: Some("2026-12-11".into()),
+            spent_usd: 7.50, // $5.00 before sync + $2.50 spent locally after sync
+            live_balance_source: Some("web_console".into()),
+            live_cycle_key: Some("2026-12-11".into()),
+            live_remaining_usd: Some(460.0),
+            live_total_usd: Some(500.0),
+            live_spent_usd: Some(40.0),
+            live_baseline_local_spent_usd: 5.0,
+            live_synced_at: Some(now),
+            ..Default::default()
+        };
+        let fig = effective_credit_figures(Some(&meta), 500.0, "2026-12-11", true);
+        assert_eq!(fig.balance_source, "web_console");
+        assert!((fig.remaining_usd - 457.50).abs() < 0.01);
+        assert!((fig.spent_usd - 42.50).abs() < 0.01);
+
+        // Next billing cycle automatically ignores stale previous cycle web balance for monthly-resetting credits
+        let rolled = effective_credit_figures(Some(&meta), 500.0, "2027-01-11", true);
+        assert_eq!(rolled.balance_source, "local_estimate");
+        assert!((rolled.remaining_usd - 500.0).abs() < 0.01);
     }
 }

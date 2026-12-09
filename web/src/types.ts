@@ -13,6 +13,7 @@ export interface BankedResetCredit {
   effective_expires_at?: string | null;
   cutoff_by_subscription?: boolean | null;
   survival_policy?: 'forfeited_on_cancel' | 'survives_on_resubscribe' | 'locked_on_cancel' | string | null;
+  clears?: string[];
 }
 
 export interface QuotaWindow {
@@ -84,6 +85,13 @@ export interface AutoStart5hSettings {
   active_end_hour: number;
   claude: boolean;
   antigravity: boolean;
+  codex: boolean;
+}
+
+export interface AutoRedeemBankedSettings {
+  enabled: boolean;
+  lead_minutes: number;
+  claude: boolean;
   codex: boolean;
 }
 
@@ -223,14 +231,27 @@ export interface ApiCreditVaultMeta {
   verified_models?: string[];
 }
 
+export interface ApiCreditBalanceSyncPayload {
+  status?: 'matched' | 'email_mismatch' | 'not_found' | 'cancelled' | 'error' | string;
+  account_id?: string;
+  remaining_usd?: number;
+  total_usd?: number | null;
+  spent_usd?: number | null;
+  expected_email?: string;
+  detected_email?: string;
+}
+
 export interface ApiCreditAccountSummary {
   account_id: string;
   provider: ProviderKind;
   has_key: boolean;
+  has_admin_key?: boolean;
   is_active_api_credit: boolean;
   monthly_allowance_usd: number;
   spent_usd: number;
   remaining_usd: number;
+  balance_source?: 'web_console' | 'admin_api' | 'local_estimate' | string;
+  live_synced_at?: string | null;
   resets_monthly: boolean;
   next_expiry_iso?: string | null;
   days_until_expiry?: number | null;
@@ -244,9 +265,12 @@ export interface ApiCreditPoolAccount {
   provider: ProviderKind;
   provider_name: string;
   label: string;
+  email?: string | null;
   tier_label: string;
   preferred_browser?: string | null;
   keys_url: string;
+  balance_url?: string;
+  admin_keys_url?: string | null;
   is_active_api_credit?: boolean;
   monthly_allowance_usd: number;
   resets_monthly: boolean;
@@ -255,11 +279,16 @@ export interface ApiCreditPoolAccount {
   claimed: boolean;
   has_key: boolean;
   key_hint?: string | null;
+  has_admin_key?: boolean;
+  admin_key_hint?: string | null;
   verified_at?: string | null;
   last_error?: string | null;
   cycle_key: string;
   spent_usd: number;
   remaining_usd: number;
+  balance_source?: 'web_console' | 'admin_api' | 'local_estimate' | string;
+  live_synced_at?: string | null;
+  live_sync_error?: string | null;
   request_count: number;
   input_tokens: number;
   output_tokens: number;
@@ -639,6 +668,8 @@ export interface DashboardResponse {
   promo_events: PromoEvent[];
   notifications: NotificationSettings;
   auto_start_5h?: AutoStart5hSettings;
+  auto_redeem_banked?: AutoRedeemBankedSettings;
+  keep_awake_for_banked_redeem?: boolean;
   auto_failover_codex?: boolean;
   menu_bar_mode: MenuBarMode;
   sync_interval_mins: number;

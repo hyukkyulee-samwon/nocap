@@ -2426,6 +2426,8 @@ fn build_dashboard_at(
         promo_events: store.promo_events.clone(),
         notifications: store.notifications.clone(),
         auto_start_5h: store.auto_start_5h.clone(),
+        auto_redeem_banked: store.auto_redeem_banked.clone(),
+        keep_awake_for_banked_redeem: false,
         auto_failover_codex: store.auto_failover_codex,
         menu_bar_mode: if store.menu_bar_mode.is_empty() {
             "overall".into()
@@ -2455,9 +2457,12 @@ fn build_dashboard_at(
                 account_id: p.account_id,
                 provider: p.provider,
                 has_key: p.has_key,
+                has_admin_key: p.has_admin_key,
                 monthly_allowance_usd: p.monthly_allowance_usd,
                 spent_usd: p.spent_usd,
                 remaining_usd: p.remaining_usd,
+                balance_source: p.balance_source,
+                live_synced_at: p.live_synced_at,
                 resets_monthly: p.resets_monthly,
                 next_expiry_iso: p.next_expiry_iso,
                 days_until_expiry: p.days_until_expiry,
@@ -2528,6 +2533,7 @@ mod tests {
                     effective_expires_at: None,
                     cutoff_by_subscription: None,
                     survival_policy: None,
+                    clears: vec![],
                 })
                 .collect(),
             windows: vec![QuotaWindow {

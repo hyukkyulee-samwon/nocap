@@ -1,7 +1,7 @@
 use crate::models::{
-    AccountCredentials, AccountRecord, AccountSource, AccountUsageLedger, AutoStart5hSettings,
-    DailyQuotaDelta, NotificationSettings, PersistedStore, PromoEvent, ProviderKind,
-    TelegramSettings,
+    AccountCredentials, AccountRecord, AccountSource, AccountUsageLedger, AutoRedeemBankedSettings,
+    AutoStart5hSettings, DailyQuotaDelta, NotificationSettings, PersistedStore, PromoEvent,
+    ProviderKind, TelegramSettings,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::{
@@ -548,6 +548,17 @@ impl Store {
         settings.active_end_hour = settings.active_end_hour.min(23);
         let mut guard = self.data.write().await;
         guard.auto_start_5h = settings.clone();
+        self.persist_locked(&guard).await?;
+        Ok(settings)
+    }
+
+    pub async fn update_auto_redeem_banked(
+        &self,
+        mut settings: AutoRedeemBankedSettings,
+    ) -> Result<AutoRedeemBankedSettings, String> {
+        settings.lead_minutes = settings.normalized_lead_minutes();
+        let mut guard = self.data.write().await;
+        guard.auto_redeem_banked = settings.clone();
         self.persist_locked(&guard).await?;
         Ok(settings)
     }

@@ -18,6 +18,7 @@ import type {
   LocalIsolationReport,
   ThreadSnapshot,
   WsClientMsg,
+  AutoRedeemBankedSettings,
   AutoStart5hSettings,
   BankedResetCredit,
   BillingInfo,
@@ -268,6 +269,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(settings),
     }),
+  updateAutoRedeemBanked: (settings: AutoRedeemBankedSettings) =>
+    request<AutoRedeemBankedSettings>('/api/auto-redeem-banked', {
+      method: 'PATCH',
+      body: JSON.stringify(settings),
+    }),
   start5hWindow: (accountId: string, windowId: string | undefined, lang: 'en' | 'ko' = 'en') =>
     request<{
       ok: boolean;
@@ -460,6 +466,39 @@ export const api = {
       { method: 'POST' },
       slow,
     ),
+  saveAccountAdminApiKey: (accountId: string, admin_key: string, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      admin_key_hint: string;
+      live_spent_usd: number;
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/admin-api-key?lang=${lang}`,
+      post({ admin_key }),
+      slow,
+    ),
+  deleteAccountAdminApiKey: (accountId: string, lang: Lang = 'en') =>
+    request<{ ok: boolean; status: ApiCreditsStatusResponse; dashboard: DashboardResponse }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/admin-api-key?lang=${lang}`,
+      { method: 'DELETE' },
+      slow,
+    ),
+  syncAccountApiCredits: (accountId: string, lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      live_spent_usd: number;
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/api-credits/sync?lang=${lang}`, { method: 'POST' }, slow),
+  syncAllApiCredits: (lang: Lang = 'en') =>
+    request<{
+      ok: boolean;
+      synced: number;
+      errors: number;
+      status: ApiCreditsStatusResponse;
+      dashboard: DashboardResponse;
+    }>(`/api/api-credits/sync?lang=${lang}`, { method: 'POST' }, slow),
   runApiStudio: (payload: StudioRunRequest, signal?: AbortSignal) =>
     request<StudioRunResponse>('/api/api-credits/run', { ...post(payload), signal }, slow),
   getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') =>

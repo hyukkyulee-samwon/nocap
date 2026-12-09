@@ -1100,6 +1100,7 @@ mod tests {
             survival_policy: None,
             usable_now: None,
             use_requires_limit: None,
+            clears: vec![],
         });
         dash
     }
@@ -1814,6 +1815,7 @@ mod tests {
             effective_expires_at: None,
             cutoff_by_subscription: None,
             survival_policy: None,
+            clears: vec![],
         });
 
         // Account 3: Claude Weekly at 20%, scheduled reset in 10m -> normal scheduled reset!
