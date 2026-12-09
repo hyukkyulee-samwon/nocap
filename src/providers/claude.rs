@@ -3117,27 +3117,35 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let clears_summary: Option<String> = grant
+        let clears_keys: Vec<String> = grant
             .get("clears")
             .and_then(Value::as_array)
             .map(|arr| {
-                let names: Vec<&str> = arr
-                    .iter()
+                arr.iter()
                     .filter_map(Value::as_str)
-                    .map(|k| match k {
-                        "five_hour" => "5h",
-                        "seven_day" => "Weekly",
-                        "seven_day_opus" => "Opus",
-                        "seven_day_sonnet" => "Sonnet",
-                        "seven_day_overage_included" => "Fable",
-                        "seven_day_cowork" => "Cowork",
-                        "seven_day_oauth_apps" => "OAuth",
-                        other => other,
-                    })
-                    .collect();
-                names.join(" + ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
             })
-            .filter(|s| !s.is_empty());
+            .unwrap_or_default();
+
+        let clears_summary: Option<String> = (!clears_keys.is_empty()).then(|| {
+            let names: Vec<&str> = clears_keys
+                .iter()
+                .map(|k| match k.as_str() {
+                    "five_hour" => "5h",
+                    "seven_day" => "Weekly",
+                    "seven_day_opus" => "Opus",
+                    "seven_day_sonnet" => "Sonnet",
+                    "seven_day_overage_included" => "Fable",
+                    "seven_day_cowork" => "Cowork",
+                    "seven_day_oauth_apps" => "OAuth",
+                    other => other,
+                })
+                .collect();
+            names.join(" + ")
+        });
 
         let base_label = match (raw_label, clears_summary) {
             (Some(lbl), Some(cl)) => format!("[{cl}] {lbl}"),
@@ -3166,6 +3174,7 @@ fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
                 effective_expires_at: None,
                 cutoff_by_subscription: None,
                 survival_policy: None,
+                clears: clears_keys.clone(),
             });
         }
     }

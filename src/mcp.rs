@@ -1705,6 +1705,7 @@ mod tests {
             effective_expires_at: cutoff.then(|| timestamp(3)),
             cutoff_by_subscription: Some(cutoff),
             survival_policy: Some(if cutoff { "forfeited_on_cancel" } else { "survives_on_resubscribe" }.into()),
+            clears: vec![],
         };
         let account = PublicAccount {
             id: id.into(),
@@ -1832,6 +1833,8 @@ mod tests {
             promo_events: vec![],
             notifications: NotificationSettings::default(),
             auto_start_5h: AutoStart5hSettings::default(),
+            auto_redeem_banked: AutoRedeemBankedSettings::default(),
+            keep_awake_for_banked_redeem: false,
             auto_failover_codex: false,
             menu_bar_mode: String::new(),
             sync_interval_mins: 5,

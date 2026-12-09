@@ -5,7 +5,7 @@ import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, 
 import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, type Lang } from './i18n';
 import { countryLabel, type PerkActionTarget } from './perksMeta';
-import type { AnalyticsRange, ApiCreditAccountSummary, AutoStart5hSettings, BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
+import type { AnalyticsRange, ApiCreditAccountSummary, ApiCreditBalanceSyncPayload, AutoRedeemBankedSettings, AutoStart5hSettings, BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
@@ -70,6 +70,7 @@ declare global {
   interface Window {
     __nocapNativeGoogleBilling?: boolean;
     __nocapNativeClaudeBilling?: boolean;
+    __nocapNativeApiCreditBalance?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
     __nocapOpenThread?: (threadId: string) => void;
@@ -77,6 +78,7 @@ declare global {
     __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
     __nocapOnClaudeBillingSynced?: (payload: BillingSyncPayload) => void;
+    __nocapOnApiCreditBalanceSynced?: (payload: ApiCreditBalanceSyncPayload) => void;
     webkit?: {
       messageHandlers?: {
         nocapSync?: { postMessage: (msg: string) => void };
@@ -93,6 +95,14 @@ declare global {
             email?: string | null;
             interactive?: boolean;
             expectedOrgUuid?: string | null;
+          }) => void;
+        };
+        nocapApiCreditBalance?: {
+          postMessage: (msg: {
+            accountId: string;
+            provider: ProviderKind;
+            email?: string | null;
+            interactive?: boolean;
           }) => void;
         };
       };
@@ -495,6 +505,12 @@ export default function App() {
         loadDashboard();
       }
     };
+    window.__nocapOnApiCreditBalanceSynced = (payload) => {
+      window.dispatchEvent(new CustomEvent('nocap-api-credit-balance-synced', { detail: payload }));
+      if (payload?.status === 'matched') {
+        loadDashboard();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -510,6 +526,7 @@ export default function App() {
       delete window.__nocapOpenPairing;
       delete window.__nocapOnGoogleBillingSynced;
       delete window.__nocapOnClaudeBillingSynced;
+      delete window.__nocapOnApiCreditBalanceSynced;
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [openSettings, loadDashboard]);
@@ -1167,6 +1184,31 @@ export default function App() {
       }
     } catch (e) {
       showToast(e instanceof Error ? e.message : lang === 'ko' ? '설정 저장 실패' : 'Failed to save 5h auto-start');
+    }
+  };
+
+  const handleUpdateAutoRedeemBanked = async (next: AutoRedeemBankedSettings) => {
+    ++dashboardSeqRef.current;
+    try {
+      const saved = await api.updateAutoRedeemBanked(next);
+      setData((prev) => (prev ? { ...prev, auto_redeem_banked: saved } : prev));
+      showToast(
+        lang === 'ko'
+          ? saved.enabled
+            ? `만료 ${saved.lead_minutes}분 전 리셋권 자동 사용 설정을 저장했습니다.`
+            : '만료 직전 리셋권 자동 사용을 껐습니다 (수동 사용은 언제든 가능).'
+          : saved.enabled
+            ? `Auto-redeem set to ${saved.lead_minutes}m before expiry.`
+            : 'Auto-redeem disabled (manual redeem still available).',
+      );
+    } catch (e) {
+      showToast(
+        e instanceof Error
+          ? e.message
+          : lang === 'ko'
+            ? '리셋권 자동 사용 설정 저장 실패'
+            : 'Failed to save auto-redeem settings',
+      );
     }
   };
 
@@ -1925,6 +1967,13 @@ export default function App() {
                               autoStart5hEnabled={Boolean(
                                 data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
                               )}
+                              autoRedeemLeadMins={
+                                data.auto_redeem_banked?.enabled &&
+                                ((acc.provider === 'claude' && data.auto_redeem_banked.claude) ||
+                                  (acc.provider === 'codex' && data.auto_redeem_banked.codex))
+                                  ? data.auto_redeem_banked.lead_minutes
+                                  : null
+                              }
                               onRefresh={() => handleRefreshOne(acc.id)}
                               onToggleAutoRenew={() => handleToggleAutoRenew(acc)}
                               onEdit={() => setEditing(acc)}
@@ -1970,6 +2019,13 @@ export default function App() {
                         autoStart5hEnabled={Boolean(
                           data.auto_start_5h?.enabled && data.auto_start_5h[acc.provider],
                         )}
+                        autoRedeemLeadMins={
+                          data.auto_redeem_banked?.enabled &&
+                          ((acc.provider === 'claude' && data.auto_redeem_banked.claude) ||
+                            (acc.provider === 'codex' && data.auto_redeem_banked.codex))
+                            ? data.auto_redeem_banked.lead_minutes
+                            : null
+                        }
                         onRefresh={() => handleRefreshOne(acc.id)}
                         onToggleAutoRenew={() => handleToggleAutoRenew(acc)}
                         onEdit={() => setEditing(acc)}
@@ -2128,6 +2184,7 @@ export default function App() {
             serviceStatus={data?.service_status ?? []}
             notifications={data?.notifications ?? null}
             autoStart5h={data?.auto_start_5h ?? null}
+            autoRedeemBanked={data?.auto_redeem_banked ?? null}
             autoFailoverCodex={data?.auto_failover_codex ?? true}
             updateStatus={updateStatus}
             onUpdateStatusChange={setUpdateStatus}
@@ -2138,6 +2195,7 @@ export default function App() {
             onChangeSyncInterval={handleChangeSyncInterval}
             onUpdateNotifications={handleUpdateNotifications}
             onUpdateAutoStart5h={handleUpdateAutoStart5h}
+            onUpdateAutoRedeemBanked={handleUpdateAutoRedeemBanked}
             onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex}
             defaultCountry={data?.default_country ?? null}
             resolvedDefaultCountry={data?.resolved_default_country}

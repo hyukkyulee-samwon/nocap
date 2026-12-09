@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Sun,
   Terminal,
+  Ticket,
   Trash2,
   UserPlus,
   X,
@@ -28,6 +29,7 @@ import { api } from '../api';
 import { TEXT, type Lang } from '../i18n';
 import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import type {
+  AutoRedeemBankedSettings,
   AutoStart5hSettings,
   MenuBarMode,
   NotificationSettings,
@@ -54,6 +56,7 @@ interface Props {
   serviceStatus: ServiceStatusItem[];
   notifications: NotificationSettings | null;
   autoStart5h: AutoStart5hSettings | null;
+  autoRedeemBanked: AutoRedeemBankedSettings | null;
   autoFailoverCodex: boolean;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
@@ -64,6 +67,7 @@ interface Props {
   onChangeSyncInterval: (mins: number) => Promise<void>;
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
+  onUpdateAutoRedeemBanked: (next: AutoRedeemBankedSettings) => Promise<void>;
   onToggleAutoFailoverCodex: (enabled: boolean) => Promise<void>;
   defaultCountry?: string | null;
   resolvedDefaultCountry?: string;
@@ -87,6 +91,7 @@ export default function SetupGuideModal({
   serviceStatus,
   notifications,
   autoStart5h,
+  autoRedeemBanked,
   autoFailoverCodex,
   updateStatus,
   onUpdateStatusChange,
@@ -97,6 +102,7 @@ export default function SetupGuideModal({
   onChangeSyncInterval,
   onUpdateNotifications,
   onUpdateAutoStart5h,
+  onUpdateAutoRedeemBanked,
   onToggleAutoFailoverCodex,
   defaultCountry,
   resolvedDefaultCountry,
@@ -121,6 +127,7 @@ export default function SetupGuideModal({
   const [savingNotif, setSavingNotif] = useState(false);
   const [savingRegion, setSavingRegion] = useState(false);
   const [savingAuto5h, setSavingAuto5h] = useState(false);
+  const [savingAutoRedeem, setSavingAutoRedeem] = useState(false);
   const [savingFailover, setSavingFailover] = useState(false);
   const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
   const [tgTokenInput, setTgTokenInput] = useState('');
@@ -563,6 +570,24 @@ export default function SetupGuideModal({
       onToast(ko ? '5h 자동 시동 설정 저장 실패' : 'Failed to save 5h auto-start settings');
     } finally {
       setSavingAuto5h(false);
+    }
+  };
+
+  const autoRedeemState: AutoRedeemBankedSettings = {
+    enabled: autoRedeemBanked?.enabled ?? true,
+    lead_minutes: autoRedeemBanked?.lead_minutes ?? 3,
+    claude: autoRedeemBanked?.claude ?? true,
+    codex: autoRedeemBanked?.codex ?? true,
+  };
+
+  const handleSaveAutoRedeem = async (patch: Partial<AutoRedeemBankedSettings>) => {
+    setSavingAutoRedeem(true);
+    try {
+      await onUpdateAutoRedeemBanked({ ...autoRedeemState, ...patch });
+    } catch {
+      onToast(ko ? '리셋권 자동 사용 설정 저장 실패' : 'Failed to save auto-redeem settings');
+    } finally {
+      setSavingAutoRedeem(false);
     }
   };
 
@@ -1244,6 +1269,140 @@ export default function SetupGuideModal({
                               type="button"
                               disabled={savingAuto5h}
                               onClick={() => handleSaveAuto5h({ [p.key]: !on })}
+                              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
+                              style={
+                                on
+                                  ? {
+                                      backgroundColor: 'var(--btn-primary-bg)',
+                                      borderColor: 'var(--btn-primary-bg)',
+                                      color: 'var(--btn-primary-ink)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--surface)',
+                                      borderColor: 'var(--border)',
+                                      color: 'var(--ink-muted)',
+                                    }
+                              }
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ backgroundColor: on ? 'currentColor' : p.dot }}
+                              />
+                              {p.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Expiring Banked Reset Auto-Redeem (Claude + Codex) */}
+              <div
+                className="rounded-xl border p-4"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <Ticket className="h-3.5 w-3.5" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold">
+                          {ko ? '만료 직전 리셋권 자동 사용' : 'Auto-Redeem Expiring Banked Resets'}
+                        </span>
+                        <StatusPill
+                          ok={autoRedeemState.enabled}
+                          okLabel={ko ? `${autoRedeemState.lead_minutes}분 전 자동` : `Auto -${autoRedeemState.lead_minutes}m`}
+                          todoLabel={ko ? '수동만' : 'Manual only'}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                        {ko
+                          ? `미사용 API 리셋권이 만료 ${autoRedeemState.lead_minutes}분 전에도 남아 있으면 최신 상태를 다시 조회해, 해당 리셋권이 초기화하는 창에 사용량이 1% 이상 있을 때만 자동으로 발동합니다(0%면 스킵 · 결과는 macOS/텔레그램 알림).`
+                          : `When an unused Claude/Codex API banked reset is within ${autoRedeemState.lead_minutes}m of expiry, performs a fresh sync and redeems it automatically if any covered window has ≥1% usage (skips at 0%).`}
+                      </p>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+                        {ko
+                          ? '발동 30분 전부터 Mac 유휴 절전을 자동 방지합니다 (단, 노트북 덮개 닫힘 등 완전 잠자기 상태에서는 실행 불가)'
+                          : 'Automatically prevents Mac idle sleep 30m before scheduled auto-redeem (cannot wake a closed-lid sleeping laptop)'}
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={autoRedeemState.enabled}
+                    disabled={savingAutoRedeem}
+                    onChange={() => handleSaveAutoRedeem({ enabled: !autoRedeemState.enabled })}
+                    ariaLabel={ko ? '만료 직전 리셋권 자동 사용' : 'Auto-Redeem Expiring Banked Resets'}
+                  />
+                </div>
+
+                {autoRedeemState.enabled && (
+                  <div
+                    className="mt-3.5 space-y-2.5 border-t pt-3"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    {/* Lead Minutes Selector */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">
+                        {ko ? '자동 발동 시점' : 'Trigger Before Expiry'}
+                      </span>
+                      <div
+                        className="inline-flex rounded-lg border p-0.5 text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          borderColor: 'var(--border)',
+                        }}
+                      >
+                        {([3, 5, 10, 15, 30] as const).map((mins) => (
+                          <button
+                            key={mins}
+                            type="button"
+                            disabled={savingAutoRedeem}
+                            onClick={() => handleSaveAutoRedeem({ lead_minutes: mins })}
+                            className="rounded-md px-2 py-1 font-mono-num font-semibold transition cursor-pointer disabled:opacity-50"
+                            style={
+                              autoRedeemState.lead_minutes === mins
+                                ? {
+                                    backgroundColor: 'var(--btn-primary-bg)',
+                                    color: 'var(--btn-primary-ink)',
+                                  }
+                                : { color: 'var(--ink-secondary)' }
+                            }
+                          >
+                            {ko ? `${mins}분 전` : `-${mins}m`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Per-Provider Toggles */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">
+                        {ko ? '대상 서비스' : 'Providers'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { key: 'claude', label: 'Claude', dot: '#d97706' },
+                            { key: 'codex', label: 'Codex', dot: '#10b981' },
+                          ] as const
+                        ).map((p) => {
+                          const on = autoRedeemState[p.key];
+                          return (
+                            <button
+                              key={p.key}
+                              type="button"
+                              disabled={savingAutoRedeem}
+                              onClick={() => handleSaveAutoRedeem({ [p.key]: !on })}
                               className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
                               style={
                                 on

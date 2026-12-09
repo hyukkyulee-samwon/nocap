@@ -25,6 +25,7 @@ import {
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type {
+  ApiCreditBalanceSyncPayload,
   ApiCreditPoolAccount,
   ApiCreditsStatusResponse,
   DashboardResponse,
@@ -33,7 +34,7 @@ import type {
   StudioMessage,
   StudioResultItem,
 } from '../types';
-import { maskIdentity, providerMeta } from '../utils';
+import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import MarkdownContent from './MarkdownContent';
 
 type StudioMode = 'chat' | 'compare' | 'image';
@@ -121,6 +122,13 @@ export default function ApiStudioView({
   const [resettingKeyId, setResettingKeyId] = useState<string | null>(null);
   const [discoveringKeys, setDiscoveringKeys] = useState(false);
   const [keyErrors, setKeyErrors] = useState<Record<string, string>>({});
+  const [syncingBalanceIds, setSyncingBalanceIds] = useState<Set<string>>(() => new Set());
+  const [syncingAllBalances, setSyncingAllBalances] = useState(false);
+  const [adminKeyOpenId, setAdminKeyOpenId] = useState<string | null>(null);
+  const [adminKeyInputs, setAdminKeyInputs] = useState<Record<string, string>>({});
+  const [savingAdminKeyId, setSavingAdminKeyId] = useState<string | null>(null);
+  const [deletingAdminKeyId, setDeletingAdminKeyId] = useState<string | null>(null);
+  const [adminKeyErrors, setAdminKeyErrors] = useState<Record<string, string>>({});
   const [localPinBusyIds, setLocalPinBusyIds] = useState<Set<string>>(() => new Set());
   const accountCardRefs = useRef(new Map<string, HTMLDivElement>());
   const keyInputRefs = useRef(new Map<string, HTMLInputElement>());
@@ -233,6 +241,38 @@ export default function ApiStudioView({
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [active, apiCreditRevision, loadStatus]);
+
+  // Listen for native WKWebView console balance sync completions
+  useEffect(() => {
+    const onWebBalanceSynced = (ev: Event) => {
+      const detail = (ev as CustomEvent<ApiCreditBalanceSyncPayload>).detail;
+      if (detail?.account_id) {
+        setSyncingBalanceIds((prev) => {
+          if (!prev.has(detail.account_id!)) return prev;
+          const next = new Set(prev);
+          next.delete(detail.account_id!);
+          return next;
+        });
+      }
+      if (detail?.status === 'matched') {
+        void loadStatus(true);
+        const rem = typeof detail.remaining_usd === 'number' ? fmtUsd(detail.remaining_usd, true) : '';
+        onToastRef.current(
+          koRef.current
+            ? `실제 API 크레딧 잔액을 동기화했습니다${rem ? ` (${rem} 남음)` : ''}. 이후 30분마다 자동 갱신됩니다.`
+            : `Synced live API credit balance${rem ? ` (${rem} left)` : ''}. Auto-refreshes every 30m.`,
+        );
+      } else if (detail?.status === 'email_mismatch') {
+        onToastRef.current(
+          koRef.current
+            ? '다른 계정으로 로그인되어 잔액 동기화를 건너뛰었습니다.'
+            : 'Logged into a different account — skipped balance sync.',
+        );
+      }
+    };
+    window.addEventListener('nocap-api-credit-balance-synced', onWebBalanceSynced);
+    return () => window.removeEventListener('nocap-api-credit-balance-synced', onWebBalanceSynced);
+  }, [loadStatus]);
 
   useEffect(() => {
     if (!active || !status || !apiKeySetupTarget) return;
@@ -565,6 +605,125 @@ export default function ApiStudioView({
       );
     } finally {
       setDiscoveringKeys(false);
+    }
+  };
+
+  const canNativeWebBalanceSync =
+    typeof window !== 'undefined' &&
+    Boolean(window.__nocapNativeApiCreditBalance && window.webkit?.messageHandlers?.nocapApiCreditBalance);
+
+  const handleRefreshAllCredits = async () => {
+    if (refreshing || syncingAllBalances) return;
+    const hasAnyAdminKey = accounts.some((a) => a.has_admin_key);
+    if (!hasAnyAdminKey) {
+      void loadStatus(true);
+      return;
+    }
+    setSyncingAllBalances(true);
+    setRefreshing(true);
+    try {
+      const res = await api.syncAllApiCredits(lang);
+      applyStatus(res.status);
+      onDashboardUpdated(res.dashboard);
+      onToastRef.current(
+        ko
+          ? `Admin API 실사용액 ${res.synced}개 동기화 완료${res.errors > 0 ? ` (실패 ${res.errors}개)` : ''}.`
+          : `Synced ${res.synced} Admin API account(s)${res.errors > 0 ? ` (${res.errors} failed)` : ''}.`,
+      );
+    } catch (e) {
+      onToastRef.current(safeErr(e, '잔액 새로고침 실패', 'Balance refresh failed'));
+      void loadStatus(true);
+    } finally {
+      setSyncingAllBalances(false);
+      setRefreshing(false);
+    }
+  };
+
+  const handleSyncAccountAdminCosts = async (acc: ApiCreditPoolAccount) => {
+    if (syncingBalanceIds.has(acc.account_id)) return;
+    setSyncingBalanceIds((prev) => new Set(prev).add(acc.account_id));
+    try {
+      const res = await api.syncAccountApiCredits(acc.account_id, lang);
+      applyStatus(res.status);
+      onDashboardUpdated(res.dashboard);
+      onToastRef.current(
+        ko
+          ? `공식 Costs API 동기화 완료 (이번 주기 실사용 ${fmtUsd(res.live_spent_usd, true)}).`
+          : `Synced official Costs API (${fmtUsd(res.live_spent_usd, true)} spent this cycle).`,
+      );
+    } catch (e) {
+      onToastRef.current(safeErr(e, 'Admin API 동기화 실패', 'Admin API sync failed'));
+      void loadStatus(true);
+    } finally {
+      setSyncingBalanceIds((prev) => {
+        const next = new Set(prev);
+        next.delete(acc.account_id);
+        return next;
+      });
+    }
+  };
+
+  const handleWebConsoleBalanceSync = (acc: ApiCreditPoolAccount) => {
+    const handler = window.webkit?.messageHandlers?.nocapApiCreditBalance;
+    if (canNativeWebBalanceSync && handler) {
+      setSyncingBalanceIds((prev) => new Set(prev).add(acc.account_id));
+      handler.postMessage({
+        accountId: acc.account_id,
+        provider: acc.provider,
+        email: acc.email ?? null,
+        interactive: true,
+      });
+      return;
+    }
+    if (acc.balance_url) {
+      window.open(acc.balance_url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const handleSaveAdminKey = async (acc: ApiCreditPoolAccount) => {
+    const raw = (adminKeyInputs[acc.account_id] ?? '').trim();
+    if (!raw || savingAdminKeyId === acc.account_id) return;
+    setSavingAdminKeyId(acc.account_id);
+    setAdminKeyErrors((prev) => {
+      const next = { ...prev };
+      delete next[acc.account_id];
+      return next;
+    });
+    try {
+      const res = await api.saveAccountAdminApiKey(acc.account_id, raw, lang);
+      applyStatus(res.status);
+      onDashboardUpdated(res.dashboard);
+      setAdminKeyInputs((prev) => {
+        const next = { ...prev };
+        delete next[acc.account_id];
+        return next;
+      });
+      setAdminKeyOpenId(null);
+      onToastRef.current(
+        ko
+          ? `Admin 키를 Keychain에 저장하고 실사용액(${fmtUsd(res.live_spent_usd, true)})을 동기화했습니다. 앞으로 쿼터와 함께 자동 갱신됩니다.`
+          : `Saved Admin key to Keychain & synced spend (${fmtUsd(res.live_spent_usd, true)}). Auto-refreshes with quotas.`,
+      );
+    } catch (e) {
+      const msg = safeErr(e, 'Admin 키 검증/저장 실패', 'Failed to verify or save Admin key');
+      setAdminKeyErrors((prev) => ({ ...prev, [acc.account_id]: msg }));
+    } finally {
+      setSavingAdminKeyId(null);
+    }
+  };
+
+  const handleDeleteAdminKey = async (acc: ApiCreditPoolAccount) => {
+    if (deletingAdminKeyId === acc.account_id) return;
+    setDeletingAdminKeyId(acc.account_id);
+    try {
+      const res = await api.deleteAccountAdminApiKey(acc.account_id, lang);
+      applyStatus(res.status);
+      onDashboardUpdated(res.dashboard);
+      onToastRef.current(ko ? 'Admin 키를 Keychain에서 삭제했습니다.' : 'Removed Admin key from Keychain.');
+    } catch (e) {
+      onToastRef.current(safeErr(e, 'Admin 키 삭제 실패', 'Failed to remove Admin key'));
+    } finally {
+      setDeletingAdminKeyId(null);
     }
   };
 
@@ -967,13 +1126,13 @@ curl ${anthropicProxyUrl}/v1/messages \\
             )}
             <button
               type="button"
-              onClick={() => void loadStatus(true)}
-              disabled={refreshing}
+              onClick={() => void handleRefreshAllCredits()}
+              disabled={refreshing || syncingAllBalances}
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden />
-              {ko ? '새로고침' : 'Refresh'}
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing || syncingAllBalances ? 'animate-spin' : ''}`} aria-hidden />
+              {ko ? '잔액 새로고침' : 'Refresh'}
             </button>
           </div>
         </div>
@@ -1022,15 +1181,26 @@ curl ${anthropicProxyUrl}/v1/messages \\
             style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
           >
             <div className="text-[10.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
-              {ko ? '이번 주기 추정 소진' : 'Est. burned this cycle'}
+              {accounts.some((a) => a.balance_source === 'web_console' || a.balance_source === 'admin_api')
+                ? ko ? '이번 주기 소진 (실제+추정)' : 'Burned this cycle (live+est.)'
+                : ko ? '이번 주기 추정 소진' : 'Est. burned this cycle'}
             </div>
             <div className="mt-0.5 font-mono-num text-lg font-semibold">
               {status ? fmtUsd(status.total_spent_usd, true) : '—'}
             </div>
             <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
-              {ko
-                ? `호출 ${accounts.reduce((s, a) => s + a.request_count, 0)}건 집계`
-                : `${accounts.reduce((s, a) => s + a.request_count, 0)} tracked calls`}
+              {(() => {
+                const liveCount = accounts.filter(
+                  (a) => a.balance_source === 'web_console' || a.balance_source === 'admin_api',
+                ).length;
+                const callCount = accounts.reduce((s, a) => s + a.request_count, 0);
+                if (liveCount > 0) {
+                  return ko
+                    ? `실제 동기화 ${liveCount}개 · 로컬 ${callCount}건`
+                    : `${liveCount} live synced · ${callCount} local calls`;
+                }
+                return ko ? `호출 ${callCount}건 집계` : `${callCount} tracked calls`;
+              })()}
             </div>
           </div>
 
@@ -1292,16 +1462,37 @@ curl ${anthropicProxyUrl}/v1/messages \\
                     </div>
 
                     {/* Spend bar */}
-                    <div className="mt-2.5 space-y-1">
-                      <div className="flex items-center justify-between text-[10.5px]">
-                        <span style={{ color: 'var(--ink-muted)' }}>
-                          {ko ? '추정 소진' : 'Est. spent'}:{' '}
+                    <div className="mt-2.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1" style={{ color: 'var(--ink-muted)' }}>
+                          {acc.balance_source === 'web_console'
+                            ? ko ? '실제 소진' : 'Actual spent'
+                            : acc.balance_source === 'admin_api'
+                              ? ko ? 'API 실사용' : 'API spend'
+                              : ko ? '추정 소진' : 'Est. spent'}
+                          :{' '}
                           <span className="font-mono-num font-semibold" style={{ color: 'var(--ink)' }}>
                             {fmtUsd(acc.spent_usd, true)}
                           </span>
+                          {(acc.balance_source === 'web_console' || acc.balance_source === 'admin_api') && (
+                            <span
+                              className="rounded-full border px-1.5 py-0 text-[9px] font-semibold"
+                              style={okPill}
+                              title={
+                                acc.live_synced_at
+                                  ? `${ko ? '마지막 동기화' : 'Last synced'}: ${formatRelativeTime(acc.live_synced_at, lang)}`
+                                  : undefined
+                              }
+                            >
+                              {acc.balance_source === 'web_console'
+                                ? ko ? '웹 잔액' : 'Live web'
+                                : 'Admin API'}
+                              {acc.live_synced_at ? ` · ${formatRelativeTime(acc.live_synced_at, lang)}` : ''}
+                            </span>
+                          )}
                         </span>
-                        <span className="font-mono-num" style={{ color: 'var(--ink-secondary)' }}>
-                          {fmtUsd(acc.remaining_usd)} {ko ? '남음' : 'left'}
+                        <span className="font-mono-num font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                          {fmtUsd(acc.remaining_usd, acc.remaining_usd % 1 !== 0)} {ko ? '남음' : 'left'}
                         </span>
                       </div>
                       <div
@@ -1316,6 +1507,162 @@ curl ${anthropicProxyUrl}/v1/messages \\
                           }}
                         />
                       </div>
+
+                      {/* Live balance sync bar (Web Console 30m auto-sync + optional OpenAI/Claude Admin Key 10m auto-sync) */}
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          disabled={syncingBalanceIds.has(acc.account_id)}
+                          onClick={() => handleWebConsoleBalanceSync(acc)}
+                          title={
+                            canNativeWebBalanceSync
+                              ? ko
+                                ? '콘솔에 1회 로그인하면 실제 남은 크레딧 잔액을 바로 읽어오고 이후 30분마다 백그라운드 자동 갱신합니다'
+                                : 'Sign in once to read actual credit balance; auto-refreshes silently every 30m afterwards'
+                              : ko
+                                ? '결제 콘솔에서 실제 잔액 확인'
+                                : 'Open billing console to check actual balance'
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition hover:opacity-80 disabled:opacity-50"
+                          style={{ borderColor: 'var(--border)', color: 'var(--ink-secondary)', backgroundColor: 'var(--surface-subtle)' }}
+                        >
+                          <RefreshCw
+                            className={`h-2.5 w-2.5 ${syncingBalanceIds.has(acc.account_id) ? 'animate-spin' : ''}`}
+                            aria-hidden
+                          />
+                          {canNativeWebBalanceSync
+                            ? ko ? '실제 잔액 동기화' : 'Sync live balance'
+                            : ko ? '콘솔 잔액 보기' : 'View balance'}
+                        </button>
+
+                        {acc.has_admin_key ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={syncingBalanceIds.has(acc.account_id)}
+                              onClick={() => void handleSyncAccountAdminCosts(acc)}
+                              title={ko ? '공식 Costs API로 이번 주기 실사용액 즉시 동기화 (평소엔 10분마다 자동 갱신)' : 'Sync cycle spend via official Costs API (auto-refreshes every 10m)'}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono font-medium transition hover:opacity-80 disabled:opacity-50"
+                              style={okPill}
+                            >
+                              <RefreshCw
+                                className={`h-2.5 w-2.5 ${syncingBalanceIds.has(acc.account_id) ? 'animate-spin' : ''}`}
+                                aria-hidden
+                              />
+                              {privacy ? 'Admin ✓' : (acc.admin_key_hint ?? 'Admin API')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingAdminKeyId === acc.account_id}
+                              onClick={() => void handleDeleteAdminKey(acc)}
+                              title={ko ? 'Admin 키 삭제' : 'Remove Admin key'}
+                              aria-label={ko ? 'Admin 키 삭제' : 'Remove Admin key'}
+                              className="inline-flex cursor-pointer items-center rounded-md border px-1 py-0.5 hover:opacity-80 disabled:opacity-50"
+                              style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+                            >
+                              {deletingAdminKeyId === acc.account_id ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-2.5 w-2.5" />
+                              )}
+                            </button>
+                          </>
+                        ) : (
+                          (acc.provider === 'codex' || acc.provider === 'claude') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAdminKeyOpenId((cur) => (cur === acc.account_id ? null : acc.account_id))
+                              }
+                              title={
+                                ko
+                                  ? '조직 Admin 키를 등록하면 웹 로그인 없이 공식 Costs API로 10분마다 자동 갱신합니다'
+                                  : 'Add an org Admin key to auto-refresh actual API spend every 10m without browser cookies'
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition hover:opacity-80"
+                              style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+                            >
+                              <ShieldCheck className="h-2.5 w-2.5" aria-hidden />
+                              {ko ? 'Admin 키 자동' : 'Admin key'}
+                            </button>
+                          )
+                        )}
+                      </div>
+
+                      {adminKeyOpenId === acc.account_id && !acc.has_admin_key && (
+                        <div
+                          className="mt-1.5 space-y-1.5 rounded-lg border p-2"
+                          style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span style={{ color: 'var(--ink-secondary)' }}>
+                              {ko
+                                ? '공식 Costs API 자동 동기화 (Keychain 보관 · 일반 키와 별도)'
+                                : 'Official Costs API auto-sync (Keychain · separate from inference key)'}
+                            </span>
+                            {acc.admin_keys_url && (
+                              <a
+                                href={acc.admin_keys_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex shrink-0 items-center gap-0.5 font-semibold underline hover:opacity-80"
+                                style={{ color: 'var(--ink)' }}
+                              >
+                                {ko ? '발급' : 'Create'}
+                                <ExternalLink className="h-2.5 w-2.5" />
+                              </a>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              spellCheck={false}
+                              value={adminKeyInputs[acc.account_id] ?? ''}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setAdminKeyInputs((prev) => ({ ...prev, [acc.account_id]: v }));
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleSaveAdminKey(acc);
+                                if (e.key === 'Escape') setAdminKeyOpenId(null);
+                              }}
+                              placeholder={acc.provider === 'codex' ? 'sk-admin-...' : 'sk-ant-admin...'}
+                              className="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-[10.5px] outline-none"
+                              style={{
+                                backgroundColor: 'var(--surface)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--ink)',
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                savingAdminKeyId === acc.account_id ||
+                                !(adminKeyInputs[acc.account_id] ?? '').trim()
+                              }
+                              onClick={() => void handleSaveAdminKey(acc)}
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold disabled:opacity-45"
+                              style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+                            >
+                              {savingAdminKeyId === acc.account_id && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                              {ko ? '연동' : 'Link'}
+                            </button>
+                          </div>
+                          {adminKeyErrors[acc.account_id] && (
+                            <p className="rounded-md px-1.5 py-1 text-[10px]" style={warnPill}>
+                              {adminKeyErrors[acc.account_id]}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {acc.live_sync_error && (
+                        <p className="rounded-md px-2 py-1 text-[10px]" style={warnPill}>
+                          {ko ? '자동 잔액 동기화 오류: ' : 'Balance sync error: '}
+                          {privacy ? (ko ? '프라이버시 모드 해제 시 확인' : 'disable privacy mode for details') : acc.live_sync_error}
+                        </p>
+                      )}
                     </div>
 
                     {acc.last_error && (

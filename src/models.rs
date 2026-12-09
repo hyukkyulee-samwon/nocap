@@ -88,6 +88,10 @@ pub struct BankedResetCredit {
     /// Provider survival policy on cancel: "forfeited_on_cancel" | "survives_on_resubscribe" | "locked_on_cancel"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survival_policy: Option<String>,
+    /// Optional raw window keys cleared by this reset credit (e.g. Claude `cedar_ember.grants[].clears`:
+    /// `["five_hour", "seven_day", "seven_day_overage_included"]`). Empty means all primary quota windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clears: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +355,53 @@ impl Default for AutoStart5hSettings {
             active_end_hour: default_auto_end_hour(),
             claude: true,
             antigravity: true,
+            codex: true,
+        }
+    }
+}
+
+fn default_auto_redeem_lead_minutes() -> u32 {
+    3
+}
+
+/// Automatically redeems an expiring Claude/Codex API Banked Reset right before its exact expiry
+/// when at least one covered quota window has usage >= 1%.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRedeemBankedSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Minutes before exact API expiry to auto-redeem (clamped 1..=60, default 3).
+    #[serde(default = "default_auto_redeem_lead_minutes")]
+    pub lead_minutes: u32,
+    #[serde(default = "default_true")]
+    pub claude: bool,
+    #[serde(default = "default_true")]
+    pub codex: bool,
+}
+
+impl AutoRedeemBankedSettings {
+    pub fn normalized_lead_minutes(&self) -> u32 {
+        self.lead_minutes.clamp(1, 60)
+    }
+
+    pub fn provider_enabled(&self, provider: ProviderKind) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match provider {
+            ProviderKind::Claude => self.claude,
+            ProviderKind::Codex => self.codex,
+            ProviderKind::Antigravity => false,
+        }
+    }
+}
+
+impl Default for AutoRedeemBankedSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lead_minutes: default_auto_redeem_lead_minutes(),
+            claude: true,
             codex: true,
         }
     }
@@ -709,6 +760,33 @@ pub struct ApiCreditVaultMeta {
     pub exhausted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_models: Vec<String>,
+    /// Whether an optional organization Admin API Key (`sk-admin-...` / `sk-ant-admin...`) is stored in Keychain.
+    #[serde(default)]
+    pub has_admin_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_key_hint: Option<String>,
+    /// Live-synced cycle spend in USD (from Admin Costs API or Web Console).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_spent_usd: Option<f64>,
+    /// Live-synced remaining credit balance in USD (from Web Console Credit Grants / Billing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_remaining_usd: Option<f64>,
+    /// Optional total granted credit pool observed on Web Console (e.g. $500 or Google 12-mo rollover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_total_usd: Option<f64>,
+    /// Cycle key for which `live_*` values were synced (prevents stale numbers leaking into next cycle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_cycle_key: Option<String>,
+    /// Source of live balance/spend: `"web_console"` | `"admin_api"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_balance_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_synced_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_sync_error: Option<String>,
+    /// Snapshot of local `spent_usd` when `live_*` was recorded, so subsequent local calls add delta without double-counting.
+    #[serde(default)]
+    pub live_baseline_local_spent_usd: f64,
 }
 
 /// Safe, token-free API credit summary projected into `DashboardResponse` for the Quotas and Sessions UI.
@@ -717,10 +795,15 @@ pub struct ApiCreditAccountSummary {
     pub account_id: String,
     pub provider: ProviderKind,
     pub has_key: bool,
+    pub has_admin_key: bool,
     pub is_active_api_credit: bool,
     pub monthly_allowance_usd: f64,
     pub spent_usd: f64,
     pub remaining_usd: f64,
+    /// `"web_console"` | `"admin_api"` | `"local_estimate"`
+    pub balance_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_synced_at: Option<DateTime<Utc>>,
     pub resets_monthly: bool,
     pub next_expiry_iso: Option<String>,
     pub days_until_expiry: Option<i64>,
@@ -957,6 +1040,9 @@ pub struct DashboardResponse {
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
     pub auto_start_5h: AutoStart5hSettings,
+    pub auto_redeem_banked: AutoRedeemBankedSettings,
+    #[serde(default)]
+    pub keep_awake_for_banked_redeem: bool,
     pub auto_failover_codex: bool,
     pub menu_bar_mode: String,
     pub sync_interval_mins: u32,
@@ -1001,6 +1087,8 @@ pub struct PersistedStore {
     pub notifications: NotificationSettings,
     #[serde(default)]
     pub auto_start_5h: AutoStart5hSettings,
+    #[serde(default)]
+    pub auto_redeem_banked: AutoRedeemBankedSettings,
     #[serde(default = "default_true")]
     pub auto_failover_codex: bool,
     #[serde(default)]
