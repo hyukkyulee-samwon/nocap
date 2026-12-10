@@ -1,7 +1,7 @@
 mod advisor; mod analytics; mod api_credits; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
-mod oauth; mod perks; mod providers; mod remote; mod sessions;
-mod setup; mod status; mod store; mod telegram; mod updater;
+mod oauth; mod perks; mod providers; mod recap; mod remote; mod sessions;
+mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
 
 use axum::{
     Json, Router, body::Bytes,
@@ -271,6 +271,100 @@ fn main() {
                 Err(e) => { eprintln!("{e}"); std::process::exit(2); }
             },
             "api" => return run_cli_async(mcp::run_cli_api(args.get(1).map(String::as_str).unwrap_or("status"))),
+            "recap" => {
+                let (mut range_arg, mut as_json, mut url_only, mut i) = (None::<String>, false, false, 1);
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--range" | "-r" if i + 1 < args.len() => { range_arg = Some(args[i + 1].clone()); i += 2; }
+                        "--json" => { as_json = true; i += 1; }
+                        "--url" => { url_only = true; i += 1; }
+                        "--help" | "-h" => return println!("Usage: nocap recap [--range year|30d|90d|365d|all] [--json] [--url]"),
+                        _ => i += 1,
+                    }
+                }
+                let range = recap::RecapRange::from_str_lossy(range_arg.as_deref());
+                let resp = recap::compute_local_recap(range, &recap::RecapAccountContext::default());
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
+                } else if url_only {
+                    println!("{}", resp.meta.share_url);
+                } else {
+                    let p = &resp.payload;
+                    println!("nocap 로컬 AI 통합 결산 ({} ~ {}, {}일 · 파일 {}개 스캔 / {}ms)", p.from, p.to, p.days, resp.meta.files_scanned.total, resp.meta.scan_ms);
+                    println!("  메시지 {}개 · 대화 {}회 · 통합 토큰 {} · 출력 토큰 {} · 도구 {}회", p.messages, p.sessions, p.tokens, p.out_tokens, p.tools);
+                    for (prov, tok, sess, msgs, _tools, anger) in &p.providers {
+                        println!("  - {:11}: {:>14} tok | {:>4}회 대화 | {:>5}개 메시지 | 화냄 {}회", prov, tok, sess, msgs, anger);
+                    }
+                    println!("  공유 링크 (GitHub Pages): {}", resp.meta.share_url);
+                }
+                return;
+            }
+            "vault" => {
+                let sub = args.get(1).map(String::as_str).unwrap_or("status");
+                match sub {
+                    "sync" => {
+                        let force = args.iter().any(|a| a == "--force" || a == "-f");
+                        let as_json = args.iter().any(|a| a == "--json");
+                        match vault::sync_vault(force) {
+                            Ok(res) => if as_json {
+                                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
+                            } else {
+                                println!("nocap AI 볼트 동기화 완료 ({}ms · 스캔 {}개 / 파싱 {}개 / 스킵 {}개)", res.sync_ms, res.scanned_files, res.parsed_files, res.skipped_unchanged);
+                                println!(
+                                    "  신규 {}세션 · 갱신 {}세션 · 총 {}세션 ({}턴) · 디스크 {:.2} MB (원본 {:.2} GB, {:.1}× 압축)",
+                                    res.new_sessions, res.updated_sessions, res.status.total_sessions, res.status.total_turns,
+                                    res.status.compressed_disk_bytes as f64 / (1024.0 * 1024.0),
+                                    res.status.raw_source_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                    res.status.compression_ratio
+                                );
+                                println!("  저장 위치: {}", res.status.vault_dir);
+                            },
+                            Err(e) => { eprintln!("vault sync failed: {e}"); std::process::exit(1); }
+                        }
+                    }
+                    "export" => {
+                        let (mut fmt, mut i) = ("sft_jsonl", 2);
+                        while i < args.len() {
+                            if (args[i] == "--format" || args[i] == "-f") && i + 1 < args.len() { fmt = args[i + 1].as_str(); i += 2; } else { i += 1; }
+                        }
+                        match vault::export_vault_to_downloads(vault::VaultExportFormat::parse(Some(fmt))) {
+                            Ok(res) => println!("내보내기 완료 ({}, {}ms): {} ({}세션 · {}턴 · {:.2} MB)", res.format, res.export_ms, res.file_path, res.sessions_exported, res.turns_exported, res.file_bytes as f64 / (1024.0 * 1024.0)),
+                            Err(e) => { eprintln!("vault export failed: {e}"); std::process::exit(1); }
+                        }
+                    }
+                    "search" => {
+                        let query = args[2..].join(" ");
+                        match vault::search_vault(&query, None, 20) {
+                            Ok(res) => {
+                                println!("검색 결과 \"{}\" — {}건 ({}개월 검색 / {}ms)", res.query, res.total_hits, res.searched_months, res.search_ms);
+                                for h in &res.hits {
+                                    println!("  [{}] {} · {} · {}", h.provider, h.turn_ts.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"), h.role, h.snippet);
+                                }
+                            }
+                            Err(e) => { eprintln!("vault search failed: {e}"); std::process::exit(1); }
+                        }
+                    }
+                    "--help" | "-h" => println!("Usage: nocap vault [status [--json] | sync [--force] [--json] | export [--format sft|archive] | search <query>]"),
+                    _ => {
+                        let as_json = args.iter().any(|a| a == "--json");
+                        let st = vault::get_vault_status();
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+                        } else {
+                            println!("nocap 개인 AI 볼트 ({} ~ {})", st.since.as_deref().unwrap_or("-"), st.until.as_deref().unwrap_or("-"));
+                            println!(
+                                "  세션 {}개 (원본 삭제 후 보존 {}개) · 질문 {} · 답변 {} · 압축 {:.2} MB (원본 {:.2} GB, {:.1}×)",
+                                st.total_sessions, st.preserved_after_deletion, st.total_user_turns, st.total_assistant_turns,
+                                st.compressed_disk_bytes as f64 / (1024.0 * 1024.0),
+                                st.raw_source_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                st.compression_ratio
+                            );
+                            println!("  위치: {}", st.vault_dir);
+                        }
+                    }
+                }
+                return;
+            }
             "cook" | "status" | "refresh" => {
                 let (mut task, mut refresh, full, mut bar) = (None, first == "refresh", first == "status", false);
                 let mut lang = std::env::var("NOCAP_LANG").unwrap_or_else(|_| "en".to_owned());
@@ -430,6 +524,9 @@ async fn run_server() {
     let shutdown_state = Arc::clone(&state);
     let mut app = Router::new()
         .route("/ws/chat", axum::routing::any(chat_api::ws_chat))
+        .route("/recap", get(get_recap_viewer))
+        .route("/recap/", get(get_recap_viewer))
+        .route("/recap/art/{name}", get(get_recap_art))
         .nest("/api", build_api_router())
         .nest("/v1", build_v1_router(Arc::clone(&state)))
         .nest("/v1beta", build_v1beta_router(Arc::clone(&state)))
@@ -518,6 +615,31 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
             while has_active_work(&st) { tokio::time::sleep(Duration::from_secs(60)).await; }
             st.updater.run_background_check(&st.http, st.store.notifications_enabled().await).await;
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+
+    // 2b. Personal AI Vault local auto-archiver (100% local, zero API calls)
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            let manifest = vault::load_manifest_at(&vault::default_vault_dir());
+            let interval_mins = manifest.sync_interval_mins.clamp(5, 1440) as i64;
+            let due = manifest.auto_sync
+                && manifest.last_sync_at.is_none_or(|last| (Utc::now() - last).num_minutes() >= interval_mins);
+            if due {
+                match tokio::task::spawn_blocking(|| vault::sync_vault(false)).await {
+                    Ok(Ok(res)) if res.new_sessions > 0 || res.updated_sessions > 0 => {
+                        tracing::info!(
+                            "Personal AI Vault auto-sync: +{} new, {} updated, {} total sessions ({}ms)",
+                            res.new_sessions, res.updated_sessions, res.status.total_sessions, res.sync_ms
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!("Personal AI Vault auto-sync error: {e}"),
+                    Err(e) => tracing::warn!("Personal AI Vault task join error: {e}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 
@@ -695,6 +817,15 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/browsers", get(get_browsers))
         .route("/analytics", get(get_analytics))
         .route("/analytics/export", get(get_analytics_export).post(post_analytics_export_file))
+        .route("/recap", get(get_recap))
+        .route("/recap/save-images", post(post_recap_save_images).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/vault/status", get(get_vault_status))
+        .route("/vault/sync", post(post_vault_sync))
+        .route("/vault/settings", patch(patch_vault_settings))
+        .route("/vault/search", get(get_vault_search))
+        .route("/vault/session", get(get_vault_session))
+        .route("/vault/export", post(post_vault_export))
+        .route("/vault/open-folder", post(post_vault_open_folder))
         .route("/status", get(get_service_status))
         .route("/prefs", patch(patch_prefs))
         .route("/auto-start-5h", patch(patch_auto_start_5h))
@@ -2037,6 +2168,204 @@ async fn post_analytics_export_file(State(state): State<Arc<AppState>>, Query(q)
     }
     let _ = tokio::process::Command::new("/usr/bin/open").args(["-R", &dest.to_string_lossy()]).status().await;
     Json(serde_json::json!({ "ok": true, "path": dest.to_string_lossy(), "filename": filename })).into_response()
+}
+
+// ---- Unified Local AI Recap & Personal AI Vault ----
+
+#[derive(Deserialize)]
+struct RecapQuery { range: Option<String> }
+
+async fn get_recap(State(state): State<Arc<AppState>>, Query(q): Query<RecapQuery>) -> Resp {
+    let range = recap::RecapRange::from_str_lossy(q.range.as_deref());
+    let persisted = state.store.snapshot_arc().await;
+    let news_snap = state.news.read().await.clone();
+    let dash = advisor::build_dashboard(&persisted, news_snap, "en");
+    let monthly_usd = dash.summary.monthly_cost_usd + (dash.summary.monthly_cost_krw / 1400.0);
+    let mut connected_accounts = 0u32;
+    let mut sensitive_terms: Vec<String> = Vec::new();
+    for acc in &dash.accounts {
+        if acc.enabled { connected_accounts += 1; }
+        if let Some(email) = &acc.email { sensitive_terms.push(email.clone()); }
+        if !acc.label.trim().is_empty() { sensitive_terms.push(acc.label.clone()); }
+    }
+    let ctx = recap::RecapAccountContext { monthly_subscription_usd: monthly_usd, connected_accounts, sensitive_terms };
+    match tokio::task::spawn_blocking(move || recap::compute_local_recap(range, &ctx)).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("결산 집계 실패: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecapImageItem { name: String, data_url: String }
+
+#[derive(Deserialize)]
+struct SaveRecapImagesReq {
+    #[serde(default)] folder: Option<String>,
+    #[serde(default)] reveal: bool,
+    images: Vec<RecapImageItem>,
+}
+
+fn sanitize_single_segment(raw: &str, allow_dot_png: bool) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 80 || s.contains('/') || s.contains('\\') || s.contains("..") {
+        return None;
+    }
+    if allow_dot_png {
+        let stem = s.strip_suffix(".png")?;
+        if stem.is_empty() || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return None;
+        }
+        Some(format!("{stem}.png"))
+    } else if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+async fn post_recap_save_images(Json(req): Json<SaveRecapImagesReq>) -> Resp {
+    use base64::Engine as _;
+    if req.images.is_empty() || req.images.len() > 20 {
+        return err(StatusCode::BAD_REQUEST, "저장할 이미지 개수가 올바르지 않습니다 (1~20장)");
+    }
+    let default_folder = format!("nocap-recap-{}", chrono::Local::now().format("%Y-%m-%d"));
+    let folder_name = req.folder.as_deref().and_then(|f| sanitize_single_segment(f, false)).unwrap_or(default_folder);
+    let downloads = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let target_dir = downloads.join(&folder_name);
+    if let Err(e) = std::fs::create_dir_all(&target_dir) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {e}"));
+    }
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let mut saved_files = Vec::with_capacity(req.images.len());
+    for (idx, item) in req.images.iter().enumerate() {
+        let filename = sanitize_single_segment(&item.name, true).unwrap_or_else(|| format!("nocap-recap-{:02}.png", idx + 1));
+        let Some(b64) = item.data_url.strip_prefix("data:image/png;base64,") else {
+            return err(StatusCode::BAD_REQUEST, "PNG 데이터 형식이 아닙니다");
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            return err(StatusCode::BAD_REQUEST, "PNG base64 디코딩 실패");
+        };
+        if bytes.len() < 8 || bytes.len() > 12 * 1024 * 1024 || &bytes[..8] != PNG_MAGIC {
+            return err(StatusCode::BAD_REQUEST, "유효하지 않은 PNG 이미지입니다");
+        }
+        let dest = target_dir.join(&filename);
+        if let Err(e) = std::fs::write(&dest, &bytes) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {e}"));
+        }
+        saved_files.push(filename);
+    }
+    if req.reveal {
+        #[cfg(target_os = "macos")]
+        { let _ = tokio::process::Command::new("/usr/bin/open").arg(&target_dir).status().await; }
+    }
+    Json(serde_json::json!({
+        "ok": true, "folder": folder_name, "path": target_dir.to_string_lossy(),
+        "saved_count": saved_files.len(), "files": saved_files,
+    })).into_response()
+}
+
+async fn get_recap_viewer() -> Resp {
+    const HTML: &str = include_str!("../docs/recap/index.html");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache, must-revalidate")),
+        ],
+        Html(HTML),
+    ).into_response()
+}
+
+async fn get_recap_art(Path(name): Path<String>) -> Resp {
+    let bytes: Option<&'static [u8]> = match name.as_str() {
+        "prism.webp" => Some(include_bytes!("../docs/recap/art/prism.webp")),
+        "ember.webp" => Some(include_bytes!("../docs/recap/art/ember.webp")),
+        "cobalt.webp" => Some(include_bytes!("../docs/recap/art/cobalt.webp")),
+        "holo.webp" => Some(include_bytes!("../docs/recap/art/holo.webp")),
+        _ => None,
+    };
+    match bytes {
+        Some(data) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/webp")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400")),
+            ],
+            data,
+        ).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct VaultSyncReq { #[serde(default)] force: bool }
+#[derive(Deserialize, Default)]
+struct VaultSettingsReq { auto_sync: Option<bool>, redact_secrets: Option<bool>, sync_interval_mins: Option<u32> }
+#[derive(Deserialize, Default)]
+struct VaultSearchQuery { q: Option<String>, provider: Option<String>, limit: Option<usize> }
+#[derive(Deserialize)]
+struct VaultSessionQuery { key: String }
+#[derive(Deserialize, Default)]
+struct VaultExportReq { format: Option<String>, #[serde(default)] reveal_in_finder: bool }
+
+async fn get_vault_status() -> Resp {
+    match tokio::task::spawn_blocking(vault::get_vault_status).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault status failed: {e}")),
+    }
+}
+async fn post_vault_sync(req: Option<Json<VaultSyncReq>>) -> Resp {
+    let force = req.map(|Json(r)| r.force).unwrap_or(false);
+    match tokio::task::spawn_blocking(move || vault::sync_vault(force)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault sync failed: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault sync task failed: {e}")),
+    }
+}
+async fn patch_vault_settings(Json(req): Json<VaultSettingsReq>) -> Resp {
+    match tokio::task::spawn_blocking(move || vault::update_vault_settings(req.auto_sync, req.redact_secrets, req.sync_interval_mins)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault settings failed: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault settings task failed: {e}")),
+    }
+}
+async fn get_vault_search(Query(q): Query<VaultSearchQuery>) -> Resp {
+    let (query, provider, limit) = (q.q.unwrap_or_default(), q.provider, q.limit.unwrap_or(30));
+    match tokio::task::spawn_blocking(move || vault::search_vault(&query, provider.as_deref(), limit)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault search failed: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault search task failed: {e}")),
+    }
+}
+async fn get_vault_session(Query(q): Query<VaultSessionQuery>) -> Resp {
+    let key = q.key;
+    match tokio::task::spawn_blocking(move || vault::get_vault_session(&key)).await {
+        Ok(Ok(Some(rec))) => Json(rec).into_response(),
+        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, "session not found in vault"),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault session failed: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault session task failed: {e}")),
+    }
+}
+async fn post_vault_export(Json(req): Json<VaultExportReq>) -> Resp {
+    let (fmt, reveal) = (vault::VaultExportFormat::parse(req.format.as_deref()), req.reveal_in_finder);
+    match tokio::task::spawn_blocking(move || vault::export_vault_to_downloads(fmt)).await {
+        Ok(Ok(res)) => {
+            if reveal {
+                #[cfg(target_os = "macos")]
+                { let _ = tokio::process::Command::new("/usr/bin/open").args(["-R", &res.file_path]).status().await; }
+            }
+            Json(res).into_response()
+        }
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault export failed: {e}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("vault export task failed: {e}")),
+    }
+}
+async fn post_vault_open_folder() -> Resp {
+    let dir = vault::default_vault_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    { let _ = tokio::process::Command::new("/usr/bin/open").arg(&dir).status().await; }
+    Json(serde_json::json!({ "ok": true, "path": dir.to_string_lossy() })).into_response()
 }
 
 // ---- Activation & Banked Reset ----

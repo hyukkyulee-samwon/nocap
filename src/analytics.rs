@@ -245,13 +245,13 @@ pub fn claude_speed_multiplier(speed: Option<&str>, service_tier: Option<&str>, 
     (mult, label)
 }
 
-fn estimate_cost_usd(provider: ProviderKind, model: &str, [i, o, cr, cw]: [u64; 4], speed: f64, long_ctx: bool) -> f64 {
+pub(crate) fn estimate_cost_usd(provider: ProviderKind, model: &str, [i, o, cr, cw]: [u64; 4], speed: f64, long_ctx: bool) -> f64 {
     let (ip, op, crp, cwp) = model_pricing_per_million(provider, model);
     let (ilc, olc) = if long_ctx { (2.0, 1.5) } else { (1.0, 1.0) };
     (i as f64 * ip * ilc + o as f64 * op * olc + cr as f64 * crp * ilc + cw as f64 * cwp * ilc) / 1_000_000.0 * speed
 }
 
-fn clean_model_name(raw: &str) -> String {
+pub(crate) fn clean_model_name(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() { return "unknown".into(); }
     if let Some((prefix, tail)) = s.rsplit_once('-') && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) {

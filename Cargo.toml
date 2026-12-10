@@ -32,6 +32,7 @@ futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 icu_normalizer = "2.4"
+ruzstd = "0.9"
 chat-protocol = { path = "crates/chat-protocol" }
 
 [dev-dependencies]

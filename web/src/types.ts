@@ -366,3 +366,199 @@ export type WsServerMsg =
   | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string }
   | { op: 'cook_order_updated'; cook_order: CookOrderProjection[] } | { op: 'mobile_alert'; alert: MobileAlert }
   | { op: 'pong'; ts: number } | { op: 'error'; code: string; message: string; thread_id?: string };
+
+export type RecapRange = 'year' | '30d' | '90d' | '365d' | 'all';
+
+export interface RecapPayload {
+  v: number;
+  scope: string;
+  year?: number;
+  range: string;
+  from: string;
+  to: string;
+  days: number;
+  sessions: number;
+  messages: number;
+  tokens: number;
+  out_tokens: number;
+  tools: number;
+  longest: number;
+  avg_len: number;
+  hours: number[];
+  weekdays: number[];
+  streak: number;
+  /** [provider_id, tokens, sessions, messages, tools, anger] */
+  providers: [string, number, number, number, number, number][];
+  /** [label, claude_tokens, codex_tokens, antigravity_tokens] */
+  timeline?: [string, number, number, number][];
+  /** [clean_model_name, tokens] */
+  models: [string, number][];
+  sub_usd?: number;
+  api_usd?: number;
+  accounts?: number;
+  tasks: [string, number][];
+  anger: number;
+  angry_msgs: number;
+  anger_words: [string, number][];
+  anger_day?: string;
+  most_scolded?: string;
+  thanks: number;
+  say?: string;
+  words: [string, number][];
+  shortest?: string;
+  quote?: string;
+}
+
+export interface RecapFilesScanned {
+  claude: number;
+  codex: number;
+  codex_archived: number;
+  antigravity: number;
+  antigravity_cli: number;
+  total: number;
+}
+
+export interface RecapMeta {
+  files_scanned: RecapFilesScanned;
+  scan_ms: number;
+  default_share_base_url: string;
+  encoded: string;
+  share_url: string;
+  local_viewer_url: string;
+  generated_at: string;
+}
+
+export interface RecapResponse {
+  payload: RecapPayload;
+  meta: RecapMeta;
+}
+
+export interface VaultTurn {
+  role: 'user' | 'assistant' | string;
+  ts: string;
+  text: string;
+  model?: string | null;
+  tools?: string[];
+}
+
+export interface VaultSessionRecord {
+  v: number;
+  session_key: string;
+  provider: string;
+  month: string;
+  started_at: string;
+  ended_at: string;
+  project?: string | null;
+  models: string[];
+  user_turns: number;
+  assistant_turns: number;
+  tool_calls: number;
+  turns: VaultTurn[];
+}
+
+export interface VaultSessionMeta {
+  session_key: string;
+  provider: string;
+  month: string;
+  started_at: string;
+  ended_at: string;
+  project?: string | null;
+  models: string[];
+  user_turns: number;
+  assistant_turns: number;
+  tool_calls: number;
+  raw_bytes: number;
+  clean_bytes: number;
+  first_prompt: string;
+  source_deleted: boolean;
+  source_paths: string[];
+}
+
+export interface VaultProviderStats {
+  provider: string;
+  sessions: number;
+  user_turns: number;
+  assistant_turns: number;
+  raw_bytes: number;
+  clean_bytes: number;
+  preserved_after_deletion: number;
+}
+
+export interface VaultMonthShardInfo {
+  month: string;
+  sessions: number;
+  user_turns: number;
+  assistant_turns: number;
+  compressed_bytes: number;
+  clean_bytes: number;
+}
+
+export interface VaultStatusResponse {
+  vault_dir: string;
+  auto_sync: boolean;
+  sync_interval_mins: number;
+  redact_secrets: boolean;
+  last_sync_at: string | null;
+  last_sync_ms: number;
+  total_sessions: number;
+  total_user_turns: number;
+  total_assistant_turns: number;
+  total_turns: number;
+  total_tool_calls: number;
+  preserved_after_deletion: number;
+  total_redactions: number;
+  raw_source_bytes: number;
+  clean_uncompressed_bytes: number;
+  compressed_disk_bytes: number;
+  compression_ratio: number;
+  since: string | null;
+  until: string | null;
+  providers: VaultProviderStats[];
+  months: VaultMonthShardInfo[];
+  recent_sessions: VaultSessionMeta[];
+}
+
+export interface VaultSyncResult {
+  scanned_files: number;
+  parsed_files: number;
+  skipped_unchanged: number;
+  new_sessions: number;
+  updated_sessions: number;
+  months_written: number;
+  redactions_applied: number;
+  sync_ms: number;
+  status: VaultStatusResponse;
+}
+
+export interface VaultSearchHit {
+  session_key: string;
+  provider: string;
+  month: string;
+  started_at: string;
+  ended_at: string;
+  project?: string | null;
+  models: string[];
+  source_deleted: boolean;
+  role: string;
+  turn_ts: string;
+  snippet: string;
+  user_turns: number;
+  assistant_turns: number;
+}
+
+export interface VaultSearchResponse {
+  query: string;
+  total_hits: number;
+  searched_months: number;
+  search_ms: number;
+  hits: VaultSearchHit[];
+}
+
+export interface VaultExportResult {
+  format: string;
+  file_path: string;
+  sessions_exported: number;
+  turns_exported: number;
+  file_bytes: number;
+  export_ms: number;
+}

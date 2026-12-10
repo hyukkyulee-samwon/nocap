@@ -1,5 +1,5 @@
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { BarChart3, ChevronDown, ChevronUp, Database, Download, Flame, Zap } from 'lucide-react';
+import { BarChart3, Brain, ChevronDown, ChevronUp, Database, Download, Flame, Sparkles, Zap } from 'lucide-react';
 import { api } from '../api';
 import type { AccountEfficiencyRow, AnalyticsRange, ProviderSpendRow, UsageAnalytics } from '../types';
 import { tr, type Lang } from '../i18n';
@@ -9,6 +9,8 @@ interface Props {
   analytics: UsageAnalytics | null;
   range: AnalyticsRange;
   onChangeRange: (range: AnalyticsRange) => void;
+  onOpenRecap?: () => void;
+  onOpenVault?: () => void;
   onToast?: (msg: string) => void;
   lang: Lang;
   privacy: boolean;
@@ -171,7 +173,7 @@ function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
   );
 }
 
-export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, onToast, lang, privacy }: Props) {
+export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, onOpenRecap, onOpenVault, onToast, lang, privacy }: Props) {
   const t = tr(lang);
   const ko = lang === 'ko';
   const [expanded, setExpanded] = useState(true);
@@ -250,6 +252,17 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
               </h2>
               <ReportSelector label={t('리포트 기간', 'Report period')} value={range} onChange={onChangeRange}
                 options={RANGE_OPTIONS.map(o => ({ id: o.id, label: ko ? o.ko : o.en }))} />
+              {onOpenRecap && (
+                <button
+                  type="button"
+                  onClick={onOpenRecap}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition hover:opacity-90"
+                  style={{ background: 'linear-gradient(135deg, #ff7a2e, #e05a2b)' }}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {t('AI 결산 카드', 'AI Recap')}
+                </button>
+              )}
             </div>
 
             <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
@@ -366,6 +379,17 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                   : t('로컬 영구 보관 활성 (history.json)', 'Permanent local archive active (history.json)')}
               </span>
               <div className="flex items-center gap-1.5">
+                {onOpenVault && (
+                  <button
+                    type="button"
+                    onClick={onOpenVault}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] px-2 py-0.5 font-semibold transition hover:opacity-80"
+                    style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                  >
+                    <Brain className="h-2.5 w-2.5" />
+                    {t('개인 AI 볼트', 'AI Vault')}
+                  </button>
+                )}
                 {(['csv', 'json'] as const).map(fmt => (
                   <button key={fmt} type="button" disabled={exporting !== null} onClick={() => handleExport(fmt)}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 font-medium text-[var(--ink-secondary)] transition hover:opacity-80 disabled:opacity-45">

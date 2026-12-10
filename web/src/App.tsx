@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Eye, EyeOff, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Brain, Eye, EyeOff, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun } from 'lucide-react';
 import { api } from './api';
 import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
@@ -26,6 +26,8 @@ const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
 const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
 const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel'));
 const PerksModal = lazy(() => import('./components/PerksModal'));
+const RecapModal = lazy(() => import('./components/RecapModal'));
+const VaultModal = lazy(() => import('./components/VaultModal'));
 
 const scopedKey = (accountId: string, itemId: string) => `${accountId}:${itemId}`;
 const scopedId = (key: string | null, accountId: string) => {
@@ -153,6 +155,8 @@ function PaceMarkerPopover({ lang }: { lang: Lang }) {
 interface ConfirmState { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
 
 export default function App() {
+  const [recapOpen, setRecapOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
   const [view, setView] = useStoredState<'quotas' | 'sessions' | 'api'>('nocap-view', s => (s === 'sessions' || s === 'api' ? s : 'quotas'), idStr);
   const [apiStudioVisited, setApiStudioVisited] = useState(() => localStorage.getItem('nocap-view') === 'api');
   useEffect(() => { if (view === 'api') setApiStudioVisited(true); }, [view]);
@@ -899,6 +903,25 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setVaultOpen(true)}
+              title={t('개인 AI 볼트 — Claude · Codex · Antigravity 대화를 로컬 Zstd로 자동 영구 보관', 'Personal AI Vault — Local auto-archiving & search across Claude, Codex & Antigravity')}
+              className={topBtn}
+            >
+              <Brain className="h-3.5 w-3.5 text-emerald-500" />
+              <span className="hidden sm:inline">{t('AI 볼트', 'Vault')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecapOpen(true)}
+              title={t('이 컴퓨터의 Claude · Codex · Antigravity 통합 AI 결산 보기', 'View unified local AI recap across Claude, Codex & Antigravity')}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white shadow-xs transition hover:opacity-90"
+              style={{ background: 'linear-gradient(135deg, #ff7a2e, #e05a2b)' }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t('AI 결산', 'Recap')}</span>
+            </button>
             {activeIncidents.length > 0 && (
               <a href={activeIncidents[0].url} target="_blank" rel="noreferrer"
                 title={activeIncidents.map(i => `${i.name}: ${i.description}`).join('\n')}
@@ -1121,7 +1144,7 @@ export default function App() {
                   {analytics && (
                     <div id="nocap-analytics-anchor" className="scroll-mt-16">
                       <LazySlot lang={lang}>
-                        <AnalyticsPanel analytics={analytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onToast={showToast} lang={lang} privacy={privacy} />
+                        <AnalyticsPanel analytics={analytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onOpenRecap={() => setRecapOpen(true)} onOpenVault={() => setVaultOpen(true)} onToast={showToast} lang={lang} privacy={privacy} />
                       </LazySlot>
                     </div>
                   )}
@@ -1219,6 +1242,16 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {recapOpen && (
+        <LazySlot lang={lang}>
+          <RecapModal open={recapOpen} onClose={() => setRecapOpen(false)} onToast={showToast} lang={lang} />
+        </LazySlot>
+      )}
+      {vaultOpen && (
+        <LazySlot lang={lang}>
+          <VaultModal open={vaultOpen} onClose={() => setVaultOpen(false)} onToast={showToast} lang={lang} />
+        </LazySlot>
       )}
     </div>
   );
