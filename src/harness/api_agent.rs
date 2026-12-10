@@ -140,6 +140,12 @@ pub(super) fn workspace(cwd: Option<&str>) -> Result<PathBuf> {
     Ok(root)
 }
 
+pub(super) async fn workspace_async(cwd: Option<String>) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || workspace(cwd.as_deref()))
+        .await
+        .map_err(|_| "workspace_required")?
+}
+
 #[derive(Default)]
 pub(crate) struct NativeThreadHistory {
     responses: Vec<Value>,
@@ -228,18 +234,29 @@ struct Turn {
 }
 
 impl HarnessManager {
-    pub(super) fn start_native_turn(&self, thread: HarnessThreadSummary, prompt: &str, images: &[Image]) -> Result<String> {
-        self.start_native_turn_with_approval_timeout(thread, prompt, images, APPROVAL_TIMEOUT)
+    pub(super) async fn start_native_turn(&self, thread: HarnessThreadSummary, prompt: &str, images: &[Image]) -> Result<String> {
+        let (cwd, provider, prompt_owned, images_owned) = (thread.cwd.clone(), thread.provider, prompt.to_owned(), images.to_vec());
+        let (root, input) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Value)> {
+            Ok((workspace(cwd.as_deref())?, user_message(provider, &prompt_owned, &images_owned)?))
+        })
+        .await
+        .map_err(|_| "attachment_not_found")??;
+        self.launch_native_turn(thread, root, input, prompt, images, APPROVAL_TIMEOUT)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start_native_turn_with_approval_timeout(
         &self, thread: HarnessThreadSummary, prompt: &str, images: &[Image], approval_timeout: Duration,
     ) -> Result<String> {
-        let (root, input, generation) = (
-            workspace(thread.cwd.as_deref())?,
-            user_message(thread.provider, prompt, images)?,
-            self.generation(&thread.thread_id)?,
-        );
+        let root = workspace(thread.cwd.as_deref())?;
+        let input = user_message(thread.provider, prompt, images)?;
+        self.launch_native_turn(thread, root, input, prompt, images, approval_timeout)
+    }
+
+    fn launch_native_turn(
+        &self, thread: HarnessThreadSummary, root: PathBuf, input: Value, prompt: &str, images: &[Image], approval_timeout: Duration,
+    ) -> Result<String> {
+        let generation = self.generation(&thread.thread_id)?;
         let turn = Turn { manager: self.clone(), thread, generation, id: uid(), root, approval_timeout };
         let (cancel, mut stopped) = watch::channel(false);
         let (mut history, mut history_owner, mut started) = (Vec::new(), None, false);

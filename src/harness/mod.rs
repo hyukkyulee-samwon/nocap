@@ -9,6 +9,8 @@ pub mod commands;
 #[path = "../mobile_alerts.rs"]
 pub mod mobile_alerts;
 pub mod worktree;
+#[allow(unused_imports)]
+pub use worktree::{ManagedWorktreeInfo, WorktreeMergeOutcome};
 pub mod ws;
 
 use antigravity::AntigravityManager;
@@ -61,6 +63,11 @@ const NOTIFY_APPROVAL_MIN: Duration = Duration::from_secs(10);
 const ATTACHMENT_DIR: &str = "nocap-attachments";
 const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
+const PERSIST_VERSION: u32 = 1;
+const PERSIST_MAX_THREADS: usize = 64;
+const PERSIST_MAX_ITEMS: usize = 200;
+const PERSIST_MAX_TEXT_BYTES: usize = 64 * 1024;
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
@@ -943,7 +950,7 @@ struct ThreadRuntime {
     epoch_arc: Arc<str>,
     thread_id_arc: Arc<str>,
     commands: Commands,
-    jobs: mpsc::Sender<Job>,
+    jobs: OnceLock<mpsc::Sender<Job>>,
     generation: String,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
@@ -953,6 +960,116 @@ struct ThreadRuntime {
     sent_preamble: Option<String>,
     turn_clock: Option<(String, Instant)>,
     alerted_turns: HashSet<String>,
+}
+impl ThreadRuntime {
+    fn job_tx(&self) -> &mpsc::Sender<Job> {
+        self.jobs.get_or_init(|| {
+            let (tx, mut rx) = mpsc::channel::<Job>(RECEIPTS);
+            tokio::spawn(async move { while let Some(job) = rx.recv().await { job.await; } });
+            tx
+        })
+    }
+}
+
+struct Persistence {
+    path: PathBuf,
+    dirty: AtomicBool,
+    scheduled: AtomicBool,
+    write_lock: Mutex<()>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedThreadsFile {
+    version: u32,
+    threads: Vec<ThreadSnapshot>,
+}
+
+#[cfg(not(test))]
+fn default_persistence_path() -> Option<PathBuf> {
+    let dir = std::env::var_os("NOCAP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|d| d.join("nocap")))?;
+    Some(dir.join("harness-threads.json"))
+}
+
+fn cap_bytes(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+}
+
+fn prepare_snapshot_for_disk(mut snap: ThreadSnapshot) -> ThreadSnapshot {
+    if snap.items.len() > PERSIST_MAX_ITEMS {
+        let drop_n = snap.items.len() - PERSIST_MAX_ITEMS;
+        snap.items.drain(..drop_n);
+    }
+    for item in &mut snap.items {
+        cap_bytes(&mut item.text, PERSIST_MAX_TEXT_BYTES);
+        if let Some(d) = &mut item.diff { cap_bytes(d, PERSIST_MAX_TEXT_BYTES); }
+    }
+    if let Some(d) = &mut snap.latest_diff { cap_bytes(d, PERSIST_MAX_TEXT_BYTES); }
+    snap
+}
+
+fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
+    let epoch = uid();
+    snap.epoch = epoch.clone();
+    snap.thread.epoch = epoch;
+    snap.thread.last_seq = snap.seq;
+    let was_active = snap.thread.active_turn_id.is_some()
+        || matches!(snap.thread.status, ThreadRunStatus::Running | ThreadRunStatus::Stopping | ThreadRunStatus::NeedsApproval)
+        || !snap.pending_approvals.is_empty();
+    if was_active {
+        snap.thread.active_turn_id = None;
+        snap.thread.status = ThreadRunStatus::Idle;
+        snap.thread.pending_approval_count = 0;
+        snap.pending_approvals.clear();
+        if snap.thread.last_error.is_none() {
+            snap.thread.last_error = Some("interrupted_by_restart".into());
+        }
+        for item in &mut snap.items {
+            if item.status.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("in_progress")
+                    || s.eq_ignore_ascii_case("inprogress")
+                    || s.eq_ignore_ascii_case("running")
+                    || s.eq_ignore_ascii_case("active")
+            }) {
+                item.status = Some("interrupted".into());
+            }
+        }
+    }
+    snap
+}
+
+fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) else { return Vec::new() };
+    file.threads.into_iter().take(PERSIST_MAX_THREADS).collect()
+}
+
+fn write_persisted_threads(path: &Path, file: &PersistedThreadsFile) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("persist_mkdir: {e}"))?;
+    }
+    let bytes = serde_json::to_vec(file).map_err(|e| format!("persist_encode: {e}"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("harness-threads.json");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uid()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("persist_write: {e}"));
+    }
+    Ok(())
 }
 
 fn mask_account_label(thread: &mut HarnessThreadSummary) {
@@ -1036,6 +1153,7 @@ struct Inner {
     claude_api_revoke_hook: Mutex<Option<ClaudeApiRevokeHook>>,
     claude_token_revoke: Mutex<Option<ClaudeApiRevokeHook>>,
     claude_api_accounts: Mutex<HashMap<String, (String, f64)>>,
+    persistence: OnceLock<Persistence>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -1056,7 +1174,24 @@ impl HarnessManager {
 
     pub fn new() -> Self {
         let resolve = |n: &str| cli_binary(Path::new(n)).unwrap_or_else(|| PathBuf::from(n));
-        Self::with_binaries(resolve("codex"), resolve("claude"), resolve("agy"))
+        let mgr = Self::with_binaries(resolve("codex"), resolve("claude"), resolve("agy"));
+        #[cfg(not(test))]
+        if let Some(path) = default_persistence_path() {
+            mgr.configure_persistence(path);
+        }
+        mgr
+    }
+
+    #[allow(dead_code)]
+    pub fn with_persistence_path(path: impl Into<PathBuf>) -> Self {
+        let resolve = |n: &str| cli_binary(Path::new(n)).unwrap_or_else(|| PathBuf::from(n));
+        Self::with_binaries(resolve("codex"), resolve("claude"), resolve("agy")).with_persistence(path)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_persistence(self, path: impl Into<PathBuf>) -> Self {
+        self.configure_persistence(path.into());
+        self
     }
 
     pub fn with_binaries(codex_bin: impl Into<PathBuf>, claude_bin: impl Into<PathBuf>, agy_bin: impl Into<PathBuf>) -> Self {
@@ -1085,7 +1220,162 @@ impl HarnessManager {
             claude_api_revoke_hook: Mutex::default(),
             claude_token_revoke: Mutex::default(),
             claude_api_accounts: Mutex::default(),
+            persistence: OnceLock::new(),
         }))
+    }
+
+    fn configure_persistence(&self, path: PathBuf) {
+        let _ = self.inner.persistence.set(Persistence {
+            path: path.clone(),
+            dirty: AtomicBool::new(false),
+            scheduled: AtomicBool::new(false),
+            write_lock: Mutex::new(()),
+        });
+        self.restore_persisted_threads(&path);
+    }
+
+    fn restore_persisted_threads(&self, path: &Path) {
+        let loaded = read_persisted_threads(path);
+        if loaded.is_empty() { return; }
+        let mut threads = self.threads_mut();
+        for raw in loaded {
+            let id = raw.thread.thread_id.clone();
+            if id.is_empty() || threads.contains_key(&id) { continue; }
+            let snap = sanitize_restored_snapshot(raw);
+            let mut native_history = api_agent::NativeThreadHistory::default();
+            let mut preamble = None;
+            if api_agent::enabled(&snap.thread.settings) {
+                native_history.seed(snap.thread.provider, snapshot_messages(&snap));
+            } else if snap.thread.native_resume_id.is_none() {
+                let prior = prior_from_snapshot(&snap);
+                if !prior.messages.is_empty() {
+                    preamble = Some(continuation_preamble(snap.thread.provider, &prior));
+                }
+            }
+            let codex_applied = match &snap.thread.settings { ProviderSettings::Codex(s) => Some(s.clone()), _ => None };
+            let epoch_arc: Arc<str> = Arc::from(snap.epoch.as_str());
+            let thread_id_arc: Arc<str> = Arc::from(id.as_str());
+            threads.insert(id, ThreadRuntime {
+                native_history,
+                native_cancel: None,
+                ready: true,
+                closing: false,
+                state: OrderedThreadState::from_snapshot(snap),
+                history: VecDeque::new(),
+                events: broadcast::channel(HISTORY).0,
+                remote_events: OnceLock::new(),
+                ws_events: OnceLock::new(),
+                remote_ws_events: OnceLock::new(),
+                epoch_arc,
+                thread_id_arc,
+                commands: Commands::default(),
+                jobs: OnceLock::new(),
+                generation: uid(),
+                last_started: None,
+                codex_applied,
+                agy_stream: Default::default(),
+                last_activity: Instant::now(),
+                preamble,
+                sent_preamble: None,
+                turn_clock: None,
+                alerted_turns: HashSet::new(),
+            });
+        }
+    }
+
+    fn collect_persisted_file(&self) -> PersistedThreadsFile {
+        let mut snaps: Vec<ThreadSnapshot> = self.threads().values()
+            .filter(|r| r.ready && !r.closing)
+            .map(|r| r.state.snapshot.clone())
+            .collect();
+        snaps.sort_by(|a, b| b.thread.updated_at.cmp(&a.thread.updated_at));
+        snaps.truncate(PERSIST_MAX_THREADS);
+        let threads = snaps.into_iter().map(prepare_snapshot_for_disk).collect();
+        PersistedThreadsFile { version: PERSIST_VERSION, threads }
+    }
+
+    fn persist_blocking(&self) -> Result<()> {
+        let Some(p) = self.inner.persistence.get() else { return Ok(()) };
+        let _guard = lock(&p.write_lock);
+        let file = self.collect_persisted_file();
+        write_persisted_threads(&p.path, &file)
+    }
+
+    #[allow(dead_code)]
+    pub async fn flush_persistence(&self) -> Result<()> {
+        let Some(p) = self.inner.persistence.get() else { return Ok(()) };
+        p.dirty.store(false, Ordering::Release);
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || HarnessManager::local(inner).persist_blocking())
+            .await
+            .map_err(|_| "persist_task_failed")?
+    }
+
+    fn schedule_persist(&self) {
+        let Some(p) = self.inner.persistence.get() else { return };
+        p.dirty.store(true, Ordering::Release);
+        if p.scheduled.swap(true, Ordering::AcqRel) { return; }
+        let weak = Arc::downgrade(&self.inner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(PERSIST_DEBOUNCE).await;
+                    let Some(inner) = weak.upgrade() else { return };
+                    let Some(p) = inner.persistence.get() else { return };
+                    p.dirty.store(false, Ordering::Release);
+                    let _ = HarnessManager::local(inner.clone()).flush_persistence().await;
+                    if !p.dirty.load(Ordering::Acquire) {
+                        p.scheduled.store(false, Ordering::Release);
+                        if !p.dirty.load(Ordering::Acquire) || p.scheduled.swap(true, Ordering::AcqRel) {
+                            return;
+                        }
+                    }
+                }
+            });
+        } else {
+            p.dirty.store(false, Ordering::Release);
+            p.scheduled.store(false, Ordering::Release);
+            let _ = self.persist_blocking();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_turn_count(&self) -> usize {
+        self.threads().values().filter(|r| {
+            !r.closing && (r.state.snapshot.thread.active_turn_id.is_some()
+                || matches!(r.state.snapshot.thread.status, ThreadRunStatus::Running | ThreadRunStatus::Stopping | ThreadRunStatus::NeedsApproval))
+        }).count()
+    }
+
+    fn active_worktree_map(&self) -> HashMap<PathBuf, String> {
+        self.threads().values()
+            .filter(|r| !r.closing)
+            .filter_map(|r| r.state.snapshot.thread.cwd.as_deref().map(|c| (PathBuf::from(c), r.state.snapshot.thread.thread_id.clone())))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_managed_worktrees(&self, repo_root: &Path) -> Result<Vec<worktree::ManagedWorktreeInfo>> {
+        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
+        tokio::task::spawn_blocking(move || worktree::list_managed_worktrees(&root, &active))
+            .await
+            .map_err(|_| "worktree_task_failed")?
+    }
+
+    #[allow(dead_code)]
+    pub async fn merge_worktree_into_base(&self, worktree_path: &Path, base_branch: Option<&str>) -> Result<worktree::WorktreeMergeOutcome> {
+        let (path, base) = (worktree_path.to_path_buf(), base_branch.map(str::to_owned));
+        tokio::task::spawn_blocking(move || worktree::merge_worktree_into_base(&path, base.as_deref()))
+            .await
+            .map_err(|_| "worktree_task_failed")?
+    }
+
+    #[allow(dead_code)]
+    pub async fn prune_orphan_worktrees(&self, repo_root: &Path) -> Result<Vec<String>> {
+        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
+        tokio::task::spawn_blocking(move || worktree::prune_orphan_worktrees(&root, &active))
+            .await
+            .map_err(|_| "worktree_task_failed")?
     }
 
     #[allow(dead_code)]
@@ -1388,7 +1678,7 @@ impl HarnessManager {
     pub fn replay_since(&self, id: &str, epoch: Option<&str>, after_seq: u64) -> ReplayResult {
         let threads = self.threads();
         let Some(r) = threads.get(id).filter(|r| self.visible(r)) else { return ReplayResult::NotFound };
-        let earliest = r.history.front().map_or(1, |e| e.seq);
+        let earliest = r.history.front().map_or(r.state.last_seq().saturating_add(1), |e| e.seq);
         if epoch.is_some_and(|ep| ep != r.state.snapshot.epoch)
             || after_seq.saturating_add(1) < earliest
             || after_seq > r.state.last_seq()
@@ -1410,7 +1700,7 @@ impl HarnessManager {
     fn publish(&self, id: &str, turn: Option<&str>, make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>) {
         let _order = lock(&self.inner.publication);
         let mut finished = None;
-        let (local_tx, remote_tx, ws_tx, remote_ws_tx, epoch_arc, tid_arc, event) = {
+        let (local_tx, remote_tx, ws_tx, remote_ws_tx, epoch_arc, tid_arc, event, should_persist) = {
             let mut threads = self.threads_mut();
             let Some(r) = threads.get_mut(id) else { return };
             let Some(mut payload) = make(r) else { return };
@@ -1468,6 +1758,7 @@ impl HarnessManager {
             }
             r.state.apply_event(event.clone());
             r.last_activity = Instant::now();
+            let should_persist = r.ready && !r.closing;
             if r.history.len() == HISTORY { r.history.pop_front(); }
             let local_tx = (r.events.receiver_count() > 0).then(|| r.events.clone());
             let remote_tx = r.remote_events.get().filter(|t| t.receiver_count() > 0).cloned();
@@ -1476,10 +1767,10 @@ impl HarnessManager {
             let need_event = local_tx.is_some() || remote_tx.is_some() || ws_tx.is_some() || remote_ws_tx.is_some();
             if need_event {
                 r.history.push_back(event.clone());
-                (local_tx, remote_tx, ws_tx, remote_ws_tx, r.epoch_arc.clone(), r.thread_id_arc.clone(), Some(event))
+                (local_tx, remote_tx, ws_tx, remote_ws_tx, r.epoch_arc.clone(), r.thread_id_arc.clone(), Some(event), should_persist)
             } else {
                 r.history.push_back(event);
-                (None, None, None, None, r.epoch_arc.clone(), r.thread_id_arc.clone(), None)
+                (None, None, None, None, r.epoch_arc.clone(), r.thread_id_arc.clone(), None, should_persist)
             }
         };
         if let Some(event) = event {
@@ -1522,6 +1813,9 @@ impl HarnessManager {
             }
         }
         drop(_order);
+        if should_persist {
+            self.schedule_persist();
+        }
         if let Some((provider, title)) = finished {
             host::notify(&completion_title(provider), &clip(&title, 120), &format!("open_thread:{id}"));
         }
@@ -1545,8 +1839,6 @@ impl HarnessManager {
         }) {
             return Err("thread_already_open".into());
         }
-        let (jobs, mut rx) = mpsc::channel::<Job>(RECEIPTS);
-        tokio::spawn(async move { while let Some(job) = rx.recv().await { job.await; } });
         let codex_applied = match &thread.settings { ProviderSettings::Codex(s) => Some(s.clone()), _ => None };
         let epoch_arc: Arc<str> = Arc::from(thread.epoch.as_str());
         let thread_id_arc: Arc<str> = Arc::from(thread.thread_id.as_str());
@@ -1567,7 +1859,7 @@ impl HarnessManager {
             epoch_arc,
             thread_id_arc,
             commands: Commands::default(),
-            jobs,
+            jobs: OnceLock::new(),
             generation,
             last_started: None,
             codex_applied,
@@ -1594,7 +1886,7 @@ impl HarnessManager {
             let (rx, tx) = r.commands.reserve(cmd, args.to_string())?;
             if let Some(tx) = tx {
                 let (m, tid, epoch) = (self.clone(), id.to_owned(), r.state.snapshot.epoch.clone());
-                if r.jobs.try_send(Box::pin(async move {
+                if r.job_tx().try_send(Box::pin(async move {
                     let res = match m.summary(&tid) {
                         Ok(t) if t.epoch == epoch => job.await,
                         Ok(_) => Err("thread_not_found".into()),
@@ -1657,7 +1949,7 @@ impl HarnessManager {
             return Err("thread_not_found".into());
         }
         let cwd = if api_agent::enabled(&settings) {
-            Some(api_agent::workspace(cwd.as_deref())?.into_os_string().into_string().map_err(|_| "workspace_required")?)
+            Some(api_agent::workspace_async(cwd).await?.into_os_string().into_string().map_err(|_| "workspace_required")?)
         } else {
             cwd.filter(|d| !d.trim().is_empty())
         };
@@ -1827,6 +2119,7 @@ impl HarnessManager {
             r.preamble = preamble;
             r.ready = true;
         }
+        self.schedule_persist();
         drop(codex_guard);
         if let Some(prompt) = prompt && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await {
             let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
@@ -1865,6 +2158,7 @@ impl HarnessManager {
         } else {
             self.threads_mut().remove(id);
         }
+        self.schedule_persist();
         Ok(())
     }
 
@@ -1886,7 +2180,7 @@ impl HarnessManager {
                     return Err("thread_initializing".into());
                 }
                 let (m, tid, epoch) = (self.clone(), id.to_owned(), thread.state.snapshot.epoch.clone());
-                if thread.jobs.try_send(Box::pin(async move {
+                if thread.job_tx().try_send(Box::pin(async move {
                     let res = m.close_runtime(&tid, &epoch).await;
                     tx.send_replace(Some(res.map(|()| Receipt::Done)));
                 })).is_err() {
@@ -1910,9 +2204,10 @@ impl HarnessManager {
     }
 
     fn start_reaper(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
         if self.inner.reaping.swap(true, Ordering::AcqRel) { return; }
         let owner = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
+        handle.spawn(async move {
             loop {
                 tokio::time::sleep(REAP_INTERVAL).await;
                 let Some(inner) = owner.upgrade() else { return };
@@ -1945,7 +2240,7 @@ impl HarnessManager {
                     pipe.close().await;
                 }
             });
-            queued += usize::from(t.jobs.try_send(job).is_ok());
+            queued += usize::from(t.job_tx().try_send(job).is_ok());
         }
         queued
     }
@@ -1978,13 +2273,13 @@ impl HarnessManager {
         }
         if thread.active_turn_id.is_some() { return Err("turn_active".into()); }
         if api_agent::enabled(next) {
-            api_agent::workspace(thread.cwd.as_deref())?;
+            api_agent::workspace_async(thread.cwd.clone()).await?;
             let images = validate_attachments(attachments)?;
             if let Some(settings) = settings {
                 self.apply_settings(id, settings).await?;
                 thread = self.summary(id)?;
             }
-            return self.start_native_turn(thread, prompt, &images);
+            return self.start_native_turn(thread, prompt, &images).await;
         }
         if !attachments.is_empty() {
             self.try_handle_inline_slash(id, &thread, prompt, true, false).await?;
@@ -2480,7 +2775,7 @@ impl HarnessManager {
         if billing_changed && t.active_turn_id.is_some() { return Err("turn_active".into()); }
         if settings.provider() != t.provider { return Err("settings_provider_mismatch".into()); }
         let transport_changed = api_agent::enabled(&t.settings) != api_agent::enabled(&settings);
-        if transport_changed && api_agent::enabled(&settings) { api_agent::workspace(t.cwd.as_deref())?; }
+        if transport_changed && api_agent::enabled(&settings) { api_agent::workspace_async(t.cwd.clone()).await?; }
         let mut resolved = None;
         match (&t.settings, &settings) {
             (ProviderSettings::Claude(o), ProviderSettings::Claude(n)) => resolved = claude::live_settings(self, id, o, n).await?,
@@ -2729,6 +3024,7 @@ impl HarnessManager {
         let pipes: Vec<_> = lock(&self.inner.children).values().cloned().collect();
         for p in &pipes { p.stop.send_replace(true); }
         for p in pipes { p.close().await; }
+        let _ = self.flush_persistence().await;
     }
 
     #[cfg(test)]
@@ -2818,5 +3114,109 @@ mod tests {
         assert_eq!(acp_image_blocks("", &[]).unwrap(), [json!({"type":"text","text":""})]);
         std::fs::remove_file(path).unwrap();
         assert_eq!(acp_image_blocks("", &images).unwrap_err(), "attachment_not_found");
+    }
+
+    #[tokio::test]
+    async fn persistence_round_trip_restores_and_sanitizes_interrupted_turns() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-persist-{}", uid()));
+        let path = dir.join("harness-threads.json");
+
+        // Corrupt file degrades gracefully to empty.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(HarnessManager::with_persistence_path(&path).list_threads().is_empty());
+
+        let m1 = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+        assert_eq!(m1.active_turn_count(), 0);
+
+        let running_id = "thread-running".to_owned();
+        let approval_id = "thread-approval".to_owned();
+        for (tid, title) in [(&running_id, "Running Thread"), (&approval_id, "Approval Thread")] {
+            let s = HarnessManager::new_summary(
+                tid.clone(), None, Provider::Claude, title.into(), None,
+                ProviderSettings::default_for(Provider::Claude), Some("claude-sonnet".into()), true,
+            );
+            m1.insert(s.clone(), uid()).unwrap();
+            m1.publish_event(tid, None, Payload::ThreadUpdated { thread: s });
+            m1.threads_mut().get_mut(tid).unwrap().ready = true;
+        }
+
+        // Thread 1: one completed message + one in-progress turn/item
+        let mut done_item = item("done-1".into(), Some("t0"), ChatItemKind::Message, Value::Null);
+        done_item.role = ChatRole::User;
+        done_item.text = "hello".into();
+        done_item.status = Some("completed".into());
+        m1.publish_event(&running_id, Some("t0"), Payload::ItemUpserted { item: done_item });
+        m1.publish_event(&running_id, Some("t1"), Payload::TurnStarted { turn_id: "t1".into(), model: None });
+        let mut live_item = item("live-1".into(), Some("t1"), ChatItemKind::Message, Value::Null);
+        live_item.text = "partial output".into();
+        live_item.status = Some("in_progress".into());
+        m1.publish_event(&running_id, Some("t1"), Payload::ItemUpserted { item: live_item });
+
+        // Thread 2: active turn waiting for approval
+        m1.publish_event(&approval_id, Some("t2"), Payload::TurnStarted { turn_id: "t2".into(), model: None });
+        let req = request(&approval_id, Some("t2".into()), Provider::Claude, ApprovalKind::CommandExecution, "Run cmd");
+        m1.publish_event(&approval_id, Some("t2"), Payload::ApprovalOpened { approval: req });
+
+        assert_eq!(m1.active_turn_count(), 2);
+        let old_epoch = m1.get_snapshot(&running_id).unwrap().epoch;
+        m1.flush_persistence().await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Simulate abrupt server restart without calling shutdown()
+        let m2 = HarnessManager::with_persistence_path(&path);
+        assert_eq!(m2.active_turn_count(), 0);
+        assert_eq!(m2.list_threads().len(), 2);
+
+        let r1 = m2.get_snapshot(&running_id).unwrap();
+        assert_eq!(r1.thread.status, ThreadRunStatus::Idle);
+        assert_eq!(r1.thread.active_turn_id, None);
+        assert_eq!(r1.thread.last_error.as_deref(), Some("interrupted_by_restart"));
+        assert_ne!(r1.epoch, old_epoch);
+        assert_eq!(r1.items.iter().find(|i| i.id == "done-1").unwrap().status.as_deref(), Some("completed"));
+        assert_eq!(r1.items.iter().find(|i| i.id == "live-1").unwrap().status.as_deref(), Some("interrupted"));
+        assert!(matches!(m2.replay_since(&running_id, Some(&old_epoch), 0), ReplayResult::HistoryExpired { .. }));
+        assert!(matches!(m2.replay_since(&running_id, Some(&r1.epoch), r1.seq), ReplayResult::Events(ev) if ev.is_empty()));
+
+        let r2 = m2.get_snapshot(&approval_id).unwrap();
+        assert_eq!(r2.thread.status, ThreadRunStatus::Idle);
+        assert_eq!(r2.thread.pending_approval_count, 0);
+        assert!(r2.pending_approvals.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_caps_items_and_threads() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-cap-{}", uid()));
+        let path = dir.join("harness-threads.json");
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+        for idx in 0..(PERSIST_MAX_THREADS + 5) {
+            let tid = format!("t-{idx:03}");
+            let mut s = HarnessManager::new_summary(
+                tid.clone(), None, Provider::Codex, format!("Thread {idx}"), None,
+                ProviderSettings::default_for(Provider::Codex), None, true,
+            );
+            s.updated_at = format!("2026-12-10T00:{:02}:{:02}Z", idx / 60, idx % 60);
+            m.insert(s.clone(), uid()).unwrap();
+            let mut threads = m.threads_mut();
+            let r = threads.get_mut(&tid).unwrap();
+            r.state.snapshot.thread = s;
+            if idx == PERSIST_MAX_THREADS + 4 {
+                for n in 0..(PERSIST_MAX_ITEMS + 25) {
+                    r.state.snapshot.items.push(item(format!("item-{n}"), None, ChatItemKind::Message, Value::Null));
+                }
+            }
+            r.ready = true;
+        }
+        m.persist_blocking().unwrap();
+        let restored = HarnessManager::with_persistence_path(&path);
+        assert_eq!(restored.list_threads().len(), PERSIST_MAX_THREADS);
+        let newest = restored.get_snapshot(&format!("t-{:03}", PERSIST_MAX_THREADS + 4)).unwrap();
+        assert_eq!(newest.items.len(), PERSIST_MAX_ITEMS);
+        assert_eq!(newest.items.first().unwrap().id, "item-25");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
