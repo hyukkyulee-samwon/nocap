@@ -1,38 +1,29 @@
 use crate::models::PersistedStore;
 use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-};
-use tokio::process::Command;
+use std::{path::{Path, PathBuf}, sync::atomic::{AtomicBool, Ordering}};
 
 static PARENT_APP_AX_TRUSTED: AtomicBool = AtomicBool::new(false);
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/nocap/SKILL.md");
+const SKILL_TARGETS: &[(&str, &str, &str)] = &[
+    ("Claude Code", ".claude", ".claude/skills/nocap/SKILL.md"),
+    ("OpenAI Codex", ".codex", ".codex/skills/nocap/SKILL.md"),
+    ("Antigravity", ".gemini/config/skills", ".gemini/config/skills/nocap/SKILL.md"),
+];
 
-pub fn set_parent_app_accessibility(trusted: bool) {
-    PARENT_APP_AX_TRUSTED.store(trusted, Ordering::Relaxed);
-}
+pub fn set_parent_app_accessibility(trusted: bool) { PARENT_APP_AX_TRUSTED.store(trusted, Ordering::Relaxed); }
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-}
+unsafe extern "C" { fn AXIsProcessTrusted() -> bool; }
 
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if PARENT_APP_AX_TRUSTED.load(Ordering::Relaxed) {
-            return true;
-        }
-        if std::env::var("NOCAP_PARENT_AX").as_deref() == Ok("1") {
-            return true;
-        }
-        unsafe { AXIsProcessTrusted() }
+        PARENT_APP_AX_TRUSTED.load(Ordering::Relaxed)
+            || std::env::var("NOCAP_PARENT_AX").as_deref() == Ok("1")
+            || unsafe { AXIsProcessTrusted() }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
+    #[cfg(not(target_os = "macos"))] { true }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,291 +40,125 @@ pub struct SetupStatus {
     pub total_steps: usize,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct OpenSettingsReq {
-    pub pane: String, // "accessibility" | "notifications"
-}
-
-#[derive(Debug, Deserialize)]
-pub struct LaunchAtLoginReq {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ParentAxReq {
-    pub trusted: bool,
-}
+#[derive(Debug, Deserialize)] pub struct OpenSettingsReq { pub pane: String }
+#[derive(Debug, Deserialize)] pub struct LaunchAtLoginReq { pub enabled: bool }
+#[derive(Debug, Deserialize)] pub struct ParentAxReq { pub trusted: bool }
 
 fn launch_agent_plist_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join("Library/LaunchAgents/com.nocap.app.plist"))
 }
 
 pub fn is_launch_at_login_enabled() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        launch_agent_plist_path().is_some_and(|p| p.exists())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    cfg!(target_os = "macos") && launch_agent_plist_path().is_some_and(|p| p.exists())
 }
 
+#[cfg(target_os = "macos")]
+fn is_app_bundle(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(p: &Path) -> String {
+    p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+#[cfg(target_os = "macos")]
 fn resolve_app_bundle_for_autostart() -> Option<PathBuf> {
-    let applications = PathBuf::from("/Applications/nocap.app");
-    if applications.is_dir() {
-        return Some(applications);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if anc
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-            {
-                return Some(anc.to_path_buf());
-            }
-        }
-        // Fallback: check sibling nocap.app next to target/release/nocap
-        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            let local_app = root.join("nocap.app");
-            if local_app.is_dir() {
-                return Some(local_app);
-            }
-        }
-        return Some(exe);
-    }
-    None
+    let apps = PathBuf::from("/Applications/nocap.app");
+    if apps.is_dir() { return Some(apps); }
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().find(|a| is_app_bundle(a)).map(Path::to_path_buf)
+        .or_else(|| exe.ancestors().nth(3).map(|r| r.join("nocap.app")).filter(|p| p.is_dir()))
+        .or(Some(exe))
 }
 
 pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    #[cfg(not(target_os = "macos"))] { let _ = enabled; return Ok(false); }
     #[cfg(target_os = "macos")]
     {
-        let plist_path = launch_agent_plist_path()
-            .ok_or_else(|| "cannot resolve home directory".to_owned())?;
+        let plist_path = launch_agent_plist_path().ok_or("cannot resolve home directory")?;
         if !enabled {
-            if plist_path.exists() {
-                std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
-            }
+            if plist_path.exists() { std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?; }
             return Ok(false);
         }
-
-        let target = resolve_app_bundle_for_autostart()
-            .ok_or_else(|| "cannot resolve nocap.app path".to_owned())?;
-        let target_str = target
-            .display()
-            .to_string()
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-
-        let program_args = if target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        {
-            let bin = target.join("Contents/MacOS/nocap");
-            let bin_str = bin
-                .display()
-                .to_string()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            format!(
-                "        <string>{bin_str}</string>\n        <string>--background</string>"
-            )
+        let target = resolve_app_bundle_for_autostart().ok_or("cannot resolve nocap.app path")?;
+        let args = if is_app_bundle(&target) {
+            format!("        <string>{}</string>\n        <string>--background</string>", xml_escape(&target.join("Contents/MacOS/nocap")))
         } else {
-            format!("        <string>{target_str}</string>")
+            format!("        <string>{}</string>", xml_escape(&target))
         };
-
         let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.nocap.app</string>
-    <key>ProgramArguments</key>
-    <array>
-{program_args}
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>
-"#
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.nocap.app</string>\n\
+                 <key>ProgramArguments</key>\n    <array>\n{args}\n    </array>\n\
+                 <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <false/>\n</dict>\n</plist>\n"
         );
-
-        if let Some(parent) = plist_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+        if let Some(p) = plist_path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
         std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
         Ok(true)
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = enabled;
-        Ok(false)
-    }
 }
 
-const EMBEDDED_SKILL_MD: &str = include_str!("../skills/nocap/SKILL.md");
-
 fn detect_cli_path() -> Option<String> {
-    let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/nocap")];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/bin/nocap"));
-    }
-    candidates.push(PathBuf::from("/usr/local/bin/nocap"));
-
-    for p in candidates {
-        if p.exists() {
-            return Some(p.display().to_string());
-        }
-    }
-    None
+    [Some(PathBuf::from("/opt/homebrew/bin/nocap")), dirs::home_dir().map(|h| h.join(".local/bin/nocap")), Some(PathBuf::from("/usr/local/bin/nocap"))]
+        .into_iter().flatten().find(|p| p.exists()).map(|p| p.display().to_string())
 }
 
 fn detect_installed_skills() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let checks = [
-        ("Claude Code", home.join(".claude/skills/nocap/SKILL.md")),
-        ("OpenAI Codex", home.join(".codex/skills/nocap/SKILL.md")),
-        ("Antigravity", home.join(".gemini/config/skills/nocap/SKILL.md")),
-    ];
-    checks
-        .into_iter()
-        .filter(|(_, p)| p.exists())
-        .map(|(name, _)| name.to_owned())
-        .collect()
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    SKILL_TARGETS.iter().filter(|(_, _, s)| home.join(s).exists()).map(|(n, _, _)| (*n).to_owned()).collect()
 }
 
 pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
-    let accessibility_granted = is_accessibility_trusted();
-    let accounts_count = store.accounts.iter().filter(|a| a.enabled).count();
-    let cli_path = detect_cli_path();
+    let (accessibility_granted, accounts_count) = (is_accessibility_trusted(), store.accounts.iter().filter(|a| a.enabled).count());
+    let (cli_path, skills_installed, notifications_enabled) = (detect_cli_path(), detect_installed_skills(), store.notifications.enabled);
     let cli_installed = cli_path.is_some();
-    let skills_installed = detect_installed_skills();
-    let notifications_enabled = store.notifications.enabled;
-
-    let mut ready_count = 0usize;
-    if accounts_count > 0 {
-        ready_count += 1;
-    }
-    if accessibility_granted {
-        ready_count += 1;
-    }
-    if cli_installed && !skills_installed.is_empty() {
-        ready_count += 1;
-    }
-    if notifications_enabled {
-        ready_count += 1;
-    }
-
+    let ready_count = [accounts_count > 0, accessibility_granted, cli_installed && !skills_installed.is_empty(), notifications_enabled]
+        .into_iter().filter(|&b| b).count();
     SetupStatus {
-        is_macos: cfg!(target_os = "macos"),
-        accessibility_granted,
-        accounts_count,
-        cli_installed,
-        cli_path,
-        skills_installed,
-        notifications_enabled,
-        launch_at_login: is_launch_at_login_enabled(),
-        ready_count,
-        total_steps: 4,
+        is_macos: cfg!(target_os = "macos"), accessibility_granted, accounts_count, cli_installed, cli_path,
+        skills_installed, notifications_enabled, launch_at_login: is_launch_at_login_enabled(), ready_count, total_steps: 4,
     }
 }
 
 pub async fn open_macos_settings(pane: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))] { let _ = pane; return Ok(()); }
     #[cfg(target_os = "macos")]
     {
         let url = match pane {
-            "accessibility" => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-            }
+            "accessibility" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
             "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
             _ => "x-apple.systempreferences:com.apple.preference.security",
         };
-        let status = Command::new("/usr/bin/open")
-            .arg(url)
-            .status()
-            .await
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("Failed to open System Settings".into())
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = pane;
-        Ok(())
+        let st = tokio::process::Command::new("/usr/bin/open").arg(url).status().await.map_err(|e| e.to_string())?;
+        st.success().then_some(()).ok_or_else(|| "Failed to open System Settings".into())
     }
 }
 
 pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
-    let home = dirs::home_dir().ok_or_else(|| "cannot resolve home directory".to_owned())?;
-
-    // 1. Symlink CLI to ~/.local/bin/nocap and /opt/homebrew/bin/nocap (if writable)
+    let home = dirs::home_dir().ok_or("cannot resolve home directory")?;
     let local_bin = home.join(".local/bin");
     std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
     let local_link = local_bin.join("nocap");
     replace_symlink(&exe, &local_link)?;
-
     let mut primary_link = local_link.display().to_string();
-    let brew_bin = Path::new("/opt/homebrew/bin");
-    if brew_bin.is_dir() {
-        let brew_link = brew_bin.join("nocap");
-        if replace_symlink(&exe, &brew_link).is_ok() {
-            primary_link = brew_link.display().to_string();
-        }
+    let brew = Path::new("/opt/homebrew/bin");
+    if brew.is_dir() && replace_symlink(&exe, &brew.join("nocap")).is_ok() {
+        primary_link = brew.join("nocap").display().to_string();
     }
-
-    // 2. Install thin SKILL.md for detected coding agents
-    let targets = [
-        ("Claude Code", home.join(".claude"), home.join(".claude/skills/nocap/SKILL.md")),
-        ("OpenAI Codex", home.join(".codex"), home.join(".codex/skills/nocap/SKILL.md")),
-        (
-            "Antigravity",
-            home.join(".gemini/config/skills"),
-            home.join(".gemini/config/skills/nocap/SKILL.md"),
-        ),
-    ];
-
     let mut installed = Vec::new();
-    for (name, root, dest) in targets {
-        if root.exists() {
-            if let Some(parent) = dest.parent() {
-                if std::fs::create_dir_all(parent).is_ok()
-                    && std::fs::write(&dest, EMBEDDED_SKILL_MD).is_ok()
-                {
-                    installed.push(name.to_owned());
-                }
-            }
+    for (name, root, dest) in SKILL_TARGETS {
+        let dest = home.join(dest);
+        if home.join(root).exists() && dest.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(&dest, EMBEDDED_SKILL_MD).is_ok() {
+            installed.push((*name).to_owned());
         }
     }
-
     Ok((primary_link, installed))
 }
 
 fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
-    if link.exists() || link.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(link);
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::copy(target, link)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+    if link.exists() || link.symlink_metadata().is_ok() { let _ = std::fs::remove_file(link); }
+    #[cfg(unix)] { std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string()) }
+    #[cfg(not(unix))] { std::fs::copy(target, link).map(|_| ()).map_err(|e| e.to_string()) }
 }
