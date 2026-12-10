@@ -793,13 +793,10 @@ impl Pipe {
         Ok(pipe)
     }
 
-    async fn send(&self, msg: Value) -> Result<()> {
-        timeout(self.patience(), self.write_frame(msg)).await.map_err(|_| {
-            self.stop.send_replace(true);
-            "write_timeout"
-        })?
+    async fn with_patience(&self, fut: impl Future<Output = Result<()>>) -> Result<()> {
+        timeout(self.patience(), fut).await.map_err(|_| { self.stop.send_replace(true); "write_timeout" })?
     }
-
+    async fn send(&self, msg: Value) -> Result<()> { self.with_patience(self.write_frame(msg)).await }
     fn enqueue(&self, msg: Value) -> Result<oneshot::Receiver<Result<()>>> {
         let (tx, rx) = oneshot::channel();
         self.writer.try_send((msg, tx)).map_err(|e| match e {
@@ -808,12 +805,8 @@ impl Pipe {
         })?;
         Ok(rx)
     }
-
     async fn written(&self, rx: oneshot::Receiver<Result<()>>) -> Result<()> {
-        timeout(self.patience(), rx).await.map_err(|_| {
-            self.stop.send_replace(true);
-            "write_timeout"
-        })?.map_err(|_| "transport_closed")?
+        self.with_patience(async { rx.await.map_err(|_| "transport_closed")? }).await
     }
 
     async fn write_frame(&self, msg: Value) -> Result<()> {
@@ -1740,6 +1733,26 @@ impl HarnessManager {
         }
     }
 
+    async fn launch_cli(&self, id: &str, cwd: Option<&str>, resume: Option<&str>, settings: &ProviderSettings) -> Result<()> {
+        match settings {
+            ProviderSettings::Claude(s) => self.inner.claude.launch(self, id, cwd, resume, s).await,
+            ProviderSettings::Antigravity(s) => self.inner.antigravity.launch(self, id, cwd, resume, s).await,
+            ProviderSettings::Codex(_) => Err("unsupported_provider".into()),
+        }
+    }
+
+    fn new_summary(
+        thread_id: String, native_resume_id: Option<String>, provider: Provider, title: String,
+        cwd: Option<String>, settings: ProviderSettings, model: Option<String>, remote_shared: bool,
+    ) -> HarnessThreadSummary {
+        HarnessThreadSummary {
+            thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
+            active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
+            last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
+            api_credit_route: None,
+        }
+    }
+
     async fn create(&self, new: NewThread) -> Result<HarnessThreadSummary> {
         if self.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
         let NewThread { mut cwd, resume, mut moved, continue_from, mut settings, prompt } = new;
@@ -1776,13 +1789,10 @@ impl HarnessManager {
             generation = p.generation.clone();
         }
         let titled = |p: Option<&host::PriorSession>| p.map(|p| clip(&p.title, 80)).filter(|t| !t.is_empty());
-        let thread = HarnessThreadSummary {
-            thread_id: id.clone(), native_resume_id: native, provider,
-            title: titled(prior.as_ref()).or_else(|| prompt.as_deref().map(|s| s.chars().take(80).collect())).unwrap_or_else(|| provider.display_name().into()),
-            cwd: cwd.clone(), status: ThreadRunStatus::Idle, active_turn_id: None, settings: settings.clone(),
-            pending_approval_count: 0, epoch: uid(), last_seq: 0, last_completed_seq: None, updated_at: now(),
-            model, last_error: None, remote_shared: true, api_credit_route: None,
-        };
+        let title = titled(prior.as_ref())
+            .or_else(|| prompt.as_deref().map(|s| s.chars().take(80).collect()))
+            .unwrap_or_else(|| provider.display_name().into());
+        let thread = Self::new_summary(id.clone(), native, provider, title, cwd.clone(), settings.clone(), model, true);
         let epoch = thread.epoch.clone();
         self.insert(thread.clone(), generation)?;
         drop(create_guard);
@@ -1792,18 +1802,11 @@ impl HarnessManager {
             _ if native_api => Ok(()),
             ProviderSettings::Codex(_) => { codex::restore(self, &id, &history); Ok(()) }
             _ => {
-                let launch = async |res: Option<&str>| match &settings {
-                    ProviderSettings::Claude(s) => self.inner.claude.launch(self, &id, cwd, res, s).await,
-                    ProviderSettings::Antigravity(s) => self.inner.antigravity.launch(self, &id, cwd, res, s).await,
-                    ProviderSettings::Codex(_) => Err("unsupported_provider".into()),
-                };
-                let fetch = async {
-                    match &resume { Some(n) if !recover_cwd => Self::archived(provider, n).await, _ => reopened }
-                };
-                let (mut launched, reopened) = tokio::join!(launch(resume.as_deref()), fetch);
+                let fetch = async { match &resume { Some(n) if !recover_cwd => Self::archived(provider, n).await, _ => reopened } };
+                let (mut launched, reopened) = tokio::join!(self.launch_cli(&id, cwd, resume.as_deref(), &settings), fetch);
                 if launched.is_err() && moved && provider == Provider::Claude && reopened.is_some() {
                     self.modify_summary(&id, |t| t.native_resume_id = None);
-                    launched = launch(None).await;
+                    launched = self.launch_cli(&id, cwd, None, &settings).await;
                     preamble = reopened.as_ref().map(|e| continuation_preamble(provider, e));
                 }
                 if prompt.is_none() && let Some(title) = titled(reopened.as_ref()) {
@@ -2039,11 +2042,7 @@ impl HarnessManager {
                 if resume.is_none() && self.threads().get(id).is_some_and(|r| r.last_started.is_some()) {
                     return Err("session_unavailable".into());
                 }
-                match &thread.settings {
-                    ProviderSettings::Claude(s) => self.inner.claude.launch(self, id, cwd, resume.as_deref(), s).await?,
-                    ProviderSettings::Antigravity(s) => self.inner.antigravity.launch(self, id, cwd, resume.as_deref(), s).await?,
-                    _ => return Err("unsupported_provider".into()),
-                }
+                self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await?;
                 thread = self.summary(id)?;
                 self.pipe(id)?
             }
@@ -2334,13 +2333,10 @@ impl HarnessManager {
             }
         };
         let child_id = string(&forked["thread"], "id").ok_or("missing thread.id")?;
-        let child = HarnessThreadSummary {
-            thread_id: child_id.clone(), native_resume_id: Some(child_id.clone()), provider: Provider::Codex,
-            title: parent.title.clone(), cwd: parent.cwd.clone(), status: ThreadRunStatus::Idle, active_turn_id: None,
-            settings: parent.settings.clone(), pending_approval_count: 0, epoch: uid(), last_seq: 0, last_completed_seq: None,
-            updated_at: now(), model: string(&forked, "model").or_else(|| parent.model.clone()), last_error: None,
-            remote_shared: !ephemeral && parent.remote_shared, api_credit_route: None,
-        };
+        let child = Self::new_summary(
+            child_id.clone(), Some(child_id.clone()), Provider::Codex, parent.title.clone(), parent.cwd.clone(),
+            parent.settings.clone(), string(&forked, "model").or_else(|| parent.model.clone()), !ephemeral && parent.remote_shared,
+        );
         self.insert(child.clone(), pipe.generation.clone())?;
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
         if !ephemeral { codex::restore_forked(self, &child_id, &forked["thread"]["turns"]); }
