@@ -217,7 +217,7 @@ impl AppState {
 
 /// Updater safety gate: true while a harness turn or a `/v1/*` proxy request is in flight.
 fn has_active_work(state: &AppState) -> bool {
-    state.active_proxy_requests.load(Ordering::Relaxed) > 0 || state.harness.list_threads().iter().any(|t| t.active_turn_id.is_some())
+    state.active_proxy_requests.load(Ordering::Relaxed) > 0 || state.harness.active_turn_count() > 0
 }
 
 struct ActiveRequestGuard(Arc<AtomicUsize>);
@@ -385,7 +385,10 @@ async fn run_server() {
         }
         None => (remote::RemoteAuthStore::new(), None),
     };
-    let harness_mgr = harness::HarnessManager::new();
+    let harness_mgr = match store.store_path().parent() {
+        Some(dir) => harness::HarnessManager::with_persistence_path(dir.join("harness-threads.json")),
+        None => harness::HarnessManager::new(),
+    };
     let api_credits = Arc::new(api_credits::ApiCreditsManager::new());
     wire_harness_api_hooks(&harness_mgr, &api_credits, &store);
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
@@ -411,6 +414,10 @@ async fn run_server() {
         telegram_pairing: Mutex::new(false), telegram_pairing_nonce: RwLock::new(None),
         web_dist: web_dist.clone(), read_cache: ReadCache::default(),
     });
+    {
+        let st = Arc::clone(&state);
+        state.updater.set_busy_check(Arc::new(move || has_active_work(&st)));
+    }
 
     let remote_supervisor = chat_api::spawn_remote_supervisor(&state);
     spawn_background_tasks(&state);
@@ -425,6 +432,7 @@ async fn run_server() {
         .route("/ws/chat", axum::routing::any(chat_api::ws_chat))
         .nest("/api", build_api_router())
         .nest("/v1", build_v1_router(Arc::clone(&state)))
+        .nest("/v1beta", build_v1beta_router(Arc::clone(&state)))
         .layer(cors)
         .with_state(state);
 
@@ -452,6 +460,7 @@ async fn run_server() {
             #[cfg(not(unix))]
             let parent_exited = { let _ = tokio::signal::ctrl_c().await; false };
             if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
+            shutdown_state.harness.shutdown().await;
             if parent_exited { shutdown_state.remote.stop().await; } else { shutdown_state.remote.shutdown_for_process_exit().await; }
             shutdown_state.harness.shutdown().await;
         })
@@ -723,7 +732,9 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/harness/threads", get(chat_api::get_harness_threads).post(chat_api::post_harness_thread))
         .route("/harness/threads/{id}", get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread))
         .route("/harness/git-status", get(chat_api::get_harness_git_status))
-        .route("/harness/worktrees", post(chat_api::post_harness_worktree).delete(chat_api::delete_harness_worktree))
+        .route("/harness/worktrees", get(chat_api::get_harness_worktrees).post(chat_api::post_harness_worktree).delete(chat_api::delete_harness_worktree))
+        .route("/harness/worktrees/merge", post(chat_api::post_harness_worktree_merge))
+        .route("/harness/worktrees/prune", post(chat_api::post_harness_worktrees_prune))
         .route("/harness/threads/{id}/share", patch(chat_api::patch_harness_share))
         .route("/harness/threads/{id}/turns", post(chat_api::post_harness_turn))
         .route("/harness/threads/{id}/steer", post(chat_api::post_harness_steer))
@@ -758,11 +769,20 @@ fn build_v1_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/models", get(proxy_v1_models))
         .route("/chat/completions", proxy_v1(OpenAiChat))
         .route("/responses", proxy_v1(OpenAiResponses))
+        .route("/embeddings", post(proxy_v1_embeddings))
         .route("/images/generations", proxy_v1(OpenAiImages))
         .route("/messages", proxy_v1(AnthropicMessages))
         .route("/messages/count_tokens", proxy_v1(AnthropicCountTokens))
         .route("/anthropic/v1/messages", proxy_v1(AnthropicMessages))
         .route("/anthropic/v1/messages/count_tokens", proxy_v1(AnthropicCountTokens))
+        .fallback(proxy_v1_not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .route_layer(axum::middleware::from_fn_with_state(state, require_v1_proxy_auth))
+}
+
+fn build_v1beta_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/models/{*rest}", post(proxy_v1beta_gemini_native))
         .fallback(proxy_v1_not_found)
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .route_layer(axum::middleware::from_fn_with_state(state, require_v1_proxy_auth))
@@ -815,7 +835,7 @@ async fn local_security_middleware(req: axum::http::Request<axum::body::Body>, n
     if let Err(msg) = check_local_headers(req.headers()) { return (StatusCode::FORBIDDEN, msg).into_response(); }
     let (path, method) = (req.uri().path(), req.method());
     let is_oauth_cb = method == Method::GET && path == "/api/oauth/google/callback";
-    if path.starts_with("/api/") || path.starts_with("/ws/") || path.starts_with("/v1/") {
+    if path.starts_with("/api/") || path.starts_with("/ws/") || path.starts_with("/v1/") || path.starts_with("/v1beta/") {
         if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             let allowed = matches!(sfs, "same-origin" | "none")
                 || (is_oauth_cb && req.headers().get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate"));
@@ -1247,8 +1267,13 @@ async fn require_v1_proxy_auth(State(state): State<Arc<AppState>>, mut req: axum
     if req.method() == Method::POST && !h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json")) {
         return v1_err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json", "nocap_unsupported_media_type");
     }
+    let query_key = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "key").map(|(_, v)| v.into_owned())
+    });
     let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .or_else(|| h.get("x-api-key").and_then(|v| v.to_str().ok()));
+        .or_else(|| h.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .or_else(|| h.get("x-goog-api-key").and_then(|v| v.to_str().ok()))
+        .or(query_key.as_deref());
     let Some(token) = token else { return v1_err(StatusCode::UNAUTHORIZED, "Missing local proxy token. Run `eval \"$(nocap api env)\"` or copy the token from API Studio.", "nocap_unauthorized"); };
     let Some(auth) = state.api_credits.authenticate_proxy_token(token) else { return v1_err(StatusCode::UNAUTHORIZED, "Invalid local proxy token. Run `eval \"$(nocap api env)\"` or copy the token from API Studio.", "nocap_unauthorized"); };
     req.extensions_mut().insert(auth);
@@ -1260,6 +1285,12 @@ async fn require_v1_proxy_auth(State(state): State<Arc<AppState>>, mut req: axum
 }
 async fn proxy_v1_not_found() -> Resp { v1_err(StatusCode::NOT_FOUND, "Endpoint not supported by nocap local proxy", "nocap_unsupported_endpoint") }
 async fn proxy_v1_models(State(state): State<Arc<AppState>>) -> impl IntoResponse { Json(api_credits::build_openai_models_list(&*state.store.snapshot_arc().await)) }
+async fn proxy_v1_embeddings(State(state): State<Arc<AppState>>, axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>, headers: HeaderMap, body: Bytes) -> Resp {
+    state.api_credits.proxy_embeddings(Arc::clone(&state.store), auth, headers, body).await
+}
+async fn proxy_v1beta_gemini_native(State(state): State<Arc<AppState>>, axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>, Path(rest): Path<String>, headers: HeaderMap, body: Bytes) -> Resp {
+    state.api_credits.proxy_gemini_native(Arc::clone(&state.store), auth, headers, &rest, body).await
+}
 fn proxy_v1(kind: api_credits::ProxyKind) -> axum::routing::MethodRouter<Arc<AppState>> {
     post(move |State(state): State<Arc<AppState>>, axum::Extension(auth): axum::Extension<api_credits::ProxyAuth>, headers: HeaderMap, body: Bytes| async move {
         state.api_credits.proxy_request(Arc::clone(&state.store), kind, auth, headers, body).await
@@ -2964,7 +2995,37 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
             }
             return;
         }
-        let mapped = match data { "cb:cook" => "/cook", "cb:start5h" => "/start5h", "cb:switch_menu" => "/switch", "cb:sessions" => "/sessions", _ => "/help" };
+        if let Some(rest) = data.strip_prefix("cb:redeem:")
+            && let Some((acc_id, credit_id)) = rest.split_once(':')
+        {
+            let acc_lock = state.account_locks.lock_for_account(acc_id).await;
+            let _guard = acc_lock.lock().await;
+            let res = match state.store.account_by_id(acc_id).await.filter(|a| matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)) {
+                Some(mut target) => {
+                    let pre = target.credentials.clone();
+                    let r = match target.provider {
+                        ProviderKind::Codex => providers::codex::consume_reset_credit(&state.http, &mut target, credit_id).await,
+                        ProviderKind::Claude => providers::claude::consume_reset_credit(&state.http, &mut target, credit_id).await,
+                        ProviderKind::Antigravity => Err("Antigravity는 리셋권 발동을 지원하지 않습니다".into()),
+                    };
+                    if r.is_ok() {
+                        providers::sync_account(&state.http, &mut target).await;
+                        let _ = state.store.merge_sync_result_guarded(&target, pre.as_ref(), true).await;
+                    } else {
+                        state.store.persist_rotated_credentials(acc_id, pre.as_ref(), target.credentials.as_ref()).await;
+                    }
+                    r.map(|outcome| (target.label, outcome))
+                }
+                None => Err("대상 계정을 찾을 수 없습니다.".into()),
+            };
+            let msg = match res {
+                Ok((label, outcome)) => format!("🎟️ <b>리셋권 발동 완료</b>\n대상: <code>{}</code>\n{}", telegram::escape_html(&label), telegram::escape_html(&outcome)),
+                Err(e) => format!("❌ 리셋권 발동 실패: {}", telegram::escape_html(&e)),
+            };
+            tg_send(state, token, chat_id, &msg, Some(telegram::quick_actions_keyboard())).await;
+            return;
+        }
+        let mapped = match data { "cb:cook" => "/cook", "cb:start5h" => "/start5h", "cb:switch_menu" => "/switch", "cb:sessions" => "/sessions", "cb:credits" => "/credits", "cb:redeem" => "/redeem", _ => "/help" };
         handle_telegram_command(state, token, chat_id, mapped).await;
         return;
     }
@@ -3057,6 +3118,15 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
             }).collect();
             tg_send(state, token, chat_id, "⚡ <b>전환할 Codex · Claude · Antigravity 계정을 선택하세요</b>", Some(serde_json::json!({ "inline_keyboard": rows }))).await;
         }
+        "/credits" => {
+            let dash = build_dashboard_full(state, "ko").await;
+            tg_send(state, token, chat_id, &telegram::format_credits_html(&dash), kb).await;
+        }
+        "/redeem" => {
+            let dash = build_dashboard_full(state, "ko").await;
+            let (html, redeem_kb) = telegram::format_redeem_html_and_keyboard(&dash);
+            tg_send(state, token, chat_id, &html, redeem_kb.or(kb)).await;
+        }
         "/sessions" => {
             let list = tokio::task::spawn_blocking(|| sessions::list_unified_sessions_with_options(20, false)).await.unwrap_or_default();
             let (active, recent): (Vec<_>, Vec<_>) = (list.iter().filter(|s| s.status == "active").collect(), list.iter().filter(|s| s.status == "recent").take(5).collect());
@@ -3074,7 +3144,8 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
         _ => {
             let help = "📖 <b>nocap 텔레그램 원격 명령어</b>\n\
                 /cook — 🔥 지금 먼저 태울 1순위 & 잔여량\n/status — 📊 전체 계정 상세 현황\n\
-                /perks [CODE] — 구독별 Usage 외 혜택 및 국가별 지원 조회\n/start5h — ⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)\n\
+                /perks [CODE] — 구독별 Usage 외 혜택 및 국가별 지원 조회\n/credits — 💳 API 크레딧 잔액 현황\n\
+                /redeem — 🎟️ 만료 예정 리셋권 조회 및 즉시 발동\n/start5h — ⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)\n\
                 /switch — ⚡ Codex · Claude · Antigravity 계정 원격 전환\n/sessions — 💻 실행 중/최근 코딩 세션\n\
                 /refresh — 🔄 전체 쿼터·리셋 뉴스 강제 새로고침";
             let _ = telegram::send_message(&state.http, token, chat_id, help, kb).await;
