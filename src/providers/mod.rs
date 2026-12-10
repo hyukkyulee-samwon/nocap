@@ -15,6 +15,8 @@ use std::{
 };
 
 pub(crate) const KEYRING_PREFIX: &str = "go-keyring-base64:";
+/// Single Claude Code CLI User-Agent shared by OAuth login, token refresh, usage and profile calls.
+pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.333 (external, cli)";
 const PS_ARGS: [&str; 3] = ["-xww", "-o", "pid=,command="];
 const WEEKLY_ONLY_START_ERROR: &str =
     "이 계정은 5시간 세션 한도가 없는 주간 전용 플랜이라 5h 타이머를 시동할 수 없습니다.";
@@ -196,56 +198,206 @@ pub(crate) fn decode_keyring_json(bytes: &[u8]) -> Option<Value> {
     }
 }
 
-pub(crate) fn keychain_status(out: std::process::Output, what: &str) -> Result<Option<Vec<u8>>, String> {
-    match out.status.code() {
-        Some(0) => Ok(Some(out.stdout)),
-        Some(44) => Ok(None),
-        _ => Err(format!("{what} Keychain 읽기 실패 ({})", out.status)),
-    }
+/// Rejects Keychain account names that are empty or contain control characters.
+pub(crate) fn valid_keychain_account(acct: &str) -> Result<&str, String> {
+    if acct.is_empty() || acct.chars().any(char::is_control) { Err("Keychain 계정 이름 형식 오류".into()) } else { Ok(acct) }
 }
 
+/// Runs a blocking native Keychain call off the async runtime (a first-access ACL prompt may block).
 #[cfg(target_os = "macos")]
-pub(crate) async fn keychain_find(args: &[&str], what: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut cmd = tokio::process::Command::new("/usr/bin/security");
-    cmd.arg("find-generic-password").args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+pub(crate) async fn keychain_io<T: Send + 'static>(
+    what: &str, op: &str, f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(f))
         .await
-        .map_err(|_| format!("{what} Keychain 읽기 실패 (시간 초과)"))?
-        .map_err(|e| format!("{what} Keychain 읽기 실패 ({e})"))?;
-    keychain_status(out, what)
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn keychain_write_command() -> tokio::process::Command {
-    use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new("/usr/bin/security");
-    cmd.arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-    cmd
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn keychain_add_hex_line(service: &str, acct: &str, raw: &[u8], too_long_err: &str) -> Result<String, String> {
-    if acct.is_empty() || acct.chars().any(char::is_control) {
-        return Err("Keychain 계정 이름 형식 오류".into());
-    }
-    let escaped = acct.replace('\\', "\\\\").replace('"', "\\\"");
-    let line = format!("add-generic-password -U -a \"{escaped}\" -s \"{service}\" -X {}\n", encode_hex(raw));
-    if line.len() >= 4096 { return Err(too_long_err.into()); }
-    Ok(line)
+        .map_err(|_| format!("{what} Keychain {op} 실패 (시간 초과)"))?
+        .map_err(|e| format!("{what} Keychain {op} 실패 ({e})"))?
+        .map_err(|e| format!("{what} Keychain {op} 실패 ({e})"))
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn keychain_exec_stdin(line: String, what: &str) -> Result<std::process::Output, String> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = keychain_write_command().spawn().map_err(|e| format!("{what} Keychain 쓰기 실패 ({e})"))?;
-    tokio::time::timeout(Duration::from_secs(20), async move {
-        let mut stdin = child.stdin.take().ok_or("Keychain stdin 오류")?;
-        stdin.write_all(line.as_bytes()).await.map_err(|e| format!("{what} Keychain 쓰기 실패 ({e})"))?;
-        drop(stdin);
-        child.wait_with_output().await.map_err(|e| format!("{what} Keychain 쓰기 실패 ({e})"))
-    })
-    .await
-    .map_err(|_| format!("{what} Keychain 쓰기 시간 초과"))?
+pub(crate) use keychain::{keychain_delete_generic, keychain_find_generic, keychain_read_generic, keychain_write_generic};
+
+/// Native `Security.framework` generic-password access: no `/usr/bin/security` forks, no 4096B `security -i` line cap.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use std::{ffi::c_void, ptr};
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type OSStatus = i32;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFBooleanTrue: CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, len: CFIndex) -> CFTypeRef;
+        fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+        fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+        fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, len: CFIndex, enc: u32, external: u8) -> CFTypeRef;
+        fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
+        fn CFStringGetCString(s: CFTypeRef, buf: *mut u8, size: CFIndex, enc: u32) -> u8;
+        fn CFDictionaryCreate(alloc: CFTypeRef, keys: *const CFTypeRef, values: *const CFTypeRef, n: CFIndex, kcb: *const c_void, vcb: *const c_void) -> CFTypeRef;
+        fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecValueData: CFTypeRef;
+        static kSecReturnData: CFTypeRef;
+        static kSecReturnAttributes: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
+        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFTypeRef, attrs: CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attrs: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFTypeRef) -> OSStatus;
+    }
+
+    /// Owned (+1) CoreFoundation reference, released exactly once on drop.
+    struct Cf(CFTypeRef);
+    impl Drop for Cf {
+        fn drop(&mut self) { if !self.0.is_null() { unsafe { CFRelease(self.0) } } }
+    }
+    impl Cf {
+        fn owned(r: CFTypeRef) -> Result<Self, String> { if r.is_null() { Err("CoreFoundation 할당 실패".into()) } else { Ok(Self(r)) } }
+        fn data(bytes: &[u8]) -> Result<Self, String> {
+            Self::owned(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) })
+        }
+        fn string(s: &str) -> Result<Self, String> {
+            Self::owned(unsafe { CFStringCreateWithBytes(ptr::null(), s.as_ptr(), s.len() as CFIndex, UTF8, 0) })
+        }
+        fn dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<Self, String> {
+            let (keys, vals): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+            Self::owned(unsafe {
+                CFDictionaryCreate(ptr::null(), keys.as_ptr(), vals.as_ptr(), pairs.len() as CFIndex,
+                    &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks)
+            })
+        }
+        fn get(&self, key: CFTypeRef) -> CFTypeRef { unsafe { CFDictionaryGetValue(self.0, key) } }
+    }
+
+    fn has_type(r: CFTypeRef, id: unsafe extern "C" fn() -> usize) -> bool { !r.is_null() && unsafe { CFGetTypeID(r) == id() } }
+
+    /// Copies a borrowed CFData into an owned buffer (None for null / non-CFData).
+    fn data_bytes(r: CFTypeRef) -> Option<Vec<u8>> {
+        if !has_type(r, CFDataGetTypeID) { return None; }
+        let len = usize::try_from(unsafe { CFDataGetLength(r) }).ok()?;
+        if len == 0 { return Some(Vec::new()); }
+        Some(unsafe { std::slice::from_raw_parts(CFDataGetBytePtr(r), len) }.to_vec())
+    }
+
+    /// Reads a borrowed CFString (or UTF-8 CFData) attribute.
+    fn string_value(r: CFTypeRef) -> Option<String> {
+        if !has_type(r, CFStringGetTypeID) { return data_bytes(r).and_then(|b| String::from_utf8(b).ok()); }
+        let cap = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(r), UTF8) }.checked_add(1)?;
+        let mut buf = vec![0u8; usize::try_from(cap).ok()?];
+        if unsafe { CFStringGetCString(r, buf.as_mut_ptr(), cap, UTF8) } == 0 { return None; }
+        buf.truncate(buf.iter().position(|&b| b == 0)?);
+        String::from_utf8(buf).ok()
+    }
+
+    /// Generic-password query: `kSecClassGenericPassword` + `kSecAttrService` (+ optional `kSecAttrAccount`) + extras.
+    fn query(svc: &Cf, acct: Option<&Cf>, extra: &[(CFTypeRef, CFTypeRef)]) -> Result<Cf, String> {
+        let mut pairs = unsafe { vec![(kSecClass, kSecClassGenericPassword), (kSecAttrService, svc.0)] };
+        if let Some(a) = acct { pairs.push((unsafe { kSecAttrAccount }, a.0)); }
+        pairs.extend_from_slice(extra);
+        Cf::dict(&pairs)
+    }
+
+    fn status(st: OSStatus) -> Result<(), String> { if st == 0 { Ok(()) } else { Err(format!("OSStatus {st}")) } }
+
+    #[derive(Debug)]
+    pub(crate) struct KeychainEntry { pub account: Option<String>, pub data: Vec<u8> }
+
+    /// `SecItemCopyMatching` (data + attributes, `kSecMatchLimitOne`). `Ok(None)` when the item is absent.
+    pub(crate) fn keychain_find_generic(service: &str, account: Option<&str>) -> Result<Option<KeychainEntry>, String> {
+        let (svc, acct) = (Cf::string(service)?, account.map(Cf::string).transpose()?);
+        let q = unsafe {
+            query(&svc, acct.as_ref(), &[(kSecReturnData, kCFBooleanTrue), (kSecReturnAttributes, kCFBooleanTrue), (kSecMatchLimit, kSecMatchLimitOne)])?
+        };
+        let mut out: CFTypeRef = ptr::null();
+        let st = unsafe { SecItemCopyMatching(q.0, &mut out) };
+        let out = Cf(out);
+        if st == ERR_SEC_ITEM_NOT_FOUND { return Ok(None); }
+        status(st)?;
+        if !has_type(out.0, CFDictionaryGetTypeID) { return Err("예상치 못한 Keychain 응답 형식".into()); }
+        let data = data_bytes(out.get(unsafe { kSecValueData })).ok_or("Keychain 항목에 데이터가 없습니다")?;
+        Ok(Some(KeychainEntry { account: string_value(out.get(unsafe { kSecAttrAccount })), data }))
+    }
+
+    pub(crate) fn keychain_read_generic(service: &str, account: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+        Ok(keychain_find_generic(service, account)?.map(|e| e.data))
+    }
+
+    /// `SecItemUpdate`, falling back to `SecItemAdd` on `errSecItemNotFound` (same as `add-generic-password -U`).
+    pub(crate) fn keychain_write_generic(service: &str, account: &str, data: &[u8]) -> Result<(), String> {
+        let (svc, acct, val) = (Cf::string(service)?, Cf::string(super::valid_keychain_account(account)?)?, Cf::data(data)?);
+        let value_key = unsafe { kSecValueData };
+        let (q, attrs) = (query(&svc, Some(&acct), &[])?, Cf::dict(&[(value_key, val.0)])?);
+        match unsafe { SecItemUpdate(q.0, attrs.0) } {
+            ERR_SEC_ITEM_NOT_FOUND => status(unsafe { SecItemAdd(query(&svc, Some(&acct), &[(value_key, val.0)])?.0, ptr::null_mut()) }),
+            st => status(st),
+        }
+    }
+
+    /// `SecItemDelete`; an already-absent item counts as success.
+    pub(crate) fn keychain_delete_generic(service: &str, account: &str) -> Result<(), String> {
+        let (svc, acct) = (Cf::string(service)?, Cf::string(account)?);
+        match unsafe { SecItemDelete(query(&svc, Some(&acct), &[])?.0) } { ERR_SEC_ITEM_NOT_FOUND => Ok(()), st => status(st) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cf_data_round_trips_arbitrary_sizes_without_truncation() {
+            for len in [0usize, 1, 4095, 4096, 8 * 1024, 32 * 1024 + 7, 256 * 1024] {
+                let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+                assert_eq!(data_bytes(Cf::data(&bytes).unwrap().0).as_deref(), Some(bytes.as_slice()), "{len}");
+            }
+        }
+
+        #[test]
+        fn cf_string_round_trips_unicode_and_rejects_wrong_types() {
+            for s in ["", "lee", "계정 \"A\"\\dev", "Claude Code-credentials"] {
+                assert_eq!(string_value(Cf::string(s).unwrap().0).as_deref(), Some(s));
+            }
+            let s = Cf::string("not data").unwrap();
+            assert!(data_bytes(s.0).is_none() && data_bytes(ptr::null()).is_none() && string_value(ptr::null()).is_none());
+            assert_eq!(string_value(Cf::data(b"acct").unwrap().0).as_deref(), Some("acct"));
+        }
+
+        #[test]
+        fn generic_password_query_has_exact_keys_and_optional_account() {
+            let (svc, acct, val) = (Cf::string("gemini").unwrap(), Cf::string("antigravity").unwrap(), Cf::data(&[7; 9000]).unwrap());
+            let q = query(&svc, Some(&acct), &[(unsafe { kSecValueData }, val.0)]).unwrap();
+            assert_eq!(q.get(unsafe { kSecClass }), unsafe { kSecClassGenericPassword });
+            assert_eq!(string_value(q.get(unsafe { kSecAttrService })).as_deref(), Some("gemini"));
+            assert_eq!(string_value(q.get(unsafe { kSecAttrAccount })).as_deref(), Some("antigravity"));
+            assert_eq!(data_bytes(q.get(unsafe { kSecValueData })).map(|d| d.len()), Some(9000));
+            drop((svc, acct, val));
+            assert_eq!(string_value(q.get(unsafe { kSecAttrService })).as_deref(), Some("gemini"), "dictionary retains its values");
+            let svc = Cf::string("Claude Code-credentials").unwrap();
+            let q = query(&svc, None, &[]).unwrap();
+            assert!(q.get(unsafe { kSecAttrAccount }).is_null() && q.get(unsafe { kSecReturnData }).is_null());
+            assert!(super::super::valid_keychain_account("").is_err() && super::super::valid_keychain_account("a\nb").is_err());
+        }
+    }
 }
 
 static PS_CACHE: StdMutex<Option<(Instant, Arc<str>)>> = StdMutex::new(None);

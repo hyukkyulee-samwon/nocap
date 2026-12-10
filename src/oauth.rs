@@ -322,7 +322,7 @@ impl OAuthManager {
             }
             let resp = http.post(CLAUDE_TOKEN_URL)
                 .header("Accept", "application/json")
-                .header("User-Agent", "claude-cli/2.1.333 (external, cli)")
+                .header("User-Agent", providers::CLAUDE_USER_AGENT)
                 .json(&json!({ "grant_type": "authorization_code", "client_id": CLAUDE_CLIENT_ID, "code": code, "state": p.state, "redirect_uri": p.redirect_uri, "code_verifier": p.verifier }))
                 .send().await.map_err(|e| format!("Claude 토큰 교환 실패: {e}"))?;
             if !resp.status().is_success() {
