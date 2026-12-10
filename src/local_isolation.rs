@@ -10,7 +10,8 @@ use std::{
 use tokio::process::Command;
 
 const REPORT_CACHE_TTL: Duration = Duration::from_secs(2);
-static STALE_CLAUDE_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Claude Desktop PIDs that predate a lockdown, keyed by their backing file (`None` until lazily loaded).
+static STALE_CLAUDE_PIDS: Mutex<Option<(PathBuf, Vec<u32>)>> = Mutex::new(None);
 static REPORT_CACHE: Mutex<Option<(Instant, LocalIsolationReport)>> = Mutex::new(None);
 
 fn invalidate_report_cache() { *REPORT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None; }
@@ -44,13 +45,14 @@ struct ParsedRemotePids {
 fn is_real_dir(p: &Path) -> bool { fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()) }
 fn read_json_value(p: &Path) -> Option<Value> { serde_json::from_slice(&fs::read(p).ok()?).ok() }
 
-fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, mutate: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<bool, String> {
+fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, backup: bool, mutate: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<bool, String> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("Refusing to modify symlinked config: {}", path.display()));
     }
-    let mut root = match fs::read_to_string(path) {
+    let prev = fs::read_to_string(path);
+    let mut root = match &prev {
         Ok(raw) if raw.trim().is_empty() => Map::new(),
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+        Ok(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(Value::Object(map)) => map,
             Ok(_) => return Err(format!("Expected JSON object in {} — leaving untouched", path.display())),
             Err(e) => return Err(format!("Malformed JSON in {} ({e}) — leaving untouched", path.display())),
@@ -63,13 +65,13 @@ fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, mutate: imp
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
-    providers::atomic_write_private(path, &bytes).map_err(|e| format!("atomic write failed: {e}"))?;
+    providers::write_with_backup(path, prev.as_deref().ok().filter(|_| backup).map(str::as_bytes), &bytes)?;
     Ok(true)
 }
 
 pub fn enforce_claude_profile_dir_lockdown(profile_dir: &Path) -> Result<bool, String> {
     if !is_real_dir(profile_dir) { return Ok(false); }
-    let mut changed = patch_json_object_if_needed(&profile_dir.join("claude_desktop_config.json"), true, |root| {
+    let mut changed = patch_json_object_if_needed(&profile_dir.join("claude_desktop_config.json"), true, false, |root| {
         let mut dirty = false;
         let prefs = root.entry("preferences".to_owned()).or_insert_with(|| Value::Object(Map::new()));
         if !prefs.is_object() { *prefs = Value::Object(Map::new()); dirty = true; }
@@ -81,7 +83,7 @@ pub fn enforce_claude_profile_dir_lockdown(profile_dir: &Path) -> Result<bool, S
     })?;
     let rc_state = profile_dir.join("remote-control-state.json");
     if rc_state.exists() {
-        changed |= patch_json_object_if_needed(&rc_state, false, |root| {
+        changed |= patch_json_object_if_needed(&rc_state, false, false, |root| {
             let mut dirty = false;
             if let Some(Value::Object(ids)) = root.get_mut("identities") {
                 for entry in ids.values_mut() {
@@ -109,7 +111,7 @@ fn claude_profile_dirs(support: &Path) -> Vec<PathBuf> {
 
 pub fn enforce_claude_local_only_lockdown_under(home: &Path, support: &Path) -> ClaudeLockdownOutcome {
     let mut out = ClaudeLockdownOutcome::default();
-    match patch_json_object_if_needed(&home.join(".claude/settings.json"), true, |root| {
+    match patch_json_object_if_needed(&home.join(".claude/settings.json"), true, false, |root| {
         let mut dirty = false;
         for (k, v) in [("disableRemoteControl", true), ("remoteControlAtStartup", false)] {
             if root.get(k) != Some(&Value::Bool(v)) { root.insert(k.into(), Value::Bool(v)); dirty = true; }
@@ -142,9 +144,39 @@ pub fn enforce_claude_local_only_lockdown() -> ClaudeLockdownOutcome {
     let out = enforce_claude_local_only_lockdown_under(&home, &support);
     if out.desktop_config_flipped {
         let ps = providers::ps_output_sync(Duration::from_secs(1)).unwrap_or_default();
-        *STALE_CLAUDE_PIDS.lock().unwrap_or_else(|e| e.into_inner()) = parse_remote_pids_from_ps(&ps).claude_desktop_pids;
+        record_stale_claude_pids(&stale_pids_path(), parse_remote_pids_from_ps(&ps).claude_desktop_pids);
     }
     out
+}
+
+/// Persisted next to the store (honors `NOCAP_DATA_DIR`) so restart-needed warnings survive nocap restarts.
+fn stale_pids_path() -> PathBuf { crate::store::history_archive_path().with_file_name("stale-claude-pids.json") }
+
+fn save_stale_claude_pids(path: &Path, pids: &[u32]) {
+    let res = if pids.is_empty() {
+        fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    } else {
+        path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| providers::atomic_write_private(path, &serde_json::to_vec(pids).unwrap_or_default()))
+    };
+    if let Err(e) = res { tracing::warn!("stale Claude PID 저장 실패 ({}): {e}", path.display()); }
+}
+
+fn record_stale_claude_pids(path: &Path, pids: Vec<u32>) {
+    save_stale_claude_pids(path, &pids);
+    *STALE_CLAUDE_PIDS.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), pids));
+}
+
+/// Loads (once) and prunes stale PIDs against the live Claude Desktop PIDs; true while any pre-lockdown PID still runs.
+fn prune_stale_claude_pids(path: &Path, live: &[u32]) -> bool {
+    let mut g = STALE_CLAUDE_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*g, Some((p, _)) if p == path) {
+        *g = Some((path.to_path_buf(), read_json_value(path).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()));
+    }
+    let Some((_, pids)) = g.as_mut() else { return false };
+    let before = pids.len();
+    pids.retain(|p| live.contains(p));
+    if pids.len() != before { save_stale_claude_pids(path, pids); }
+    !pids.is_empty()
 }
 
 fn is_claude_cli_locked(home: &Path) -> bool {
@@ -188,12 +220,32 @@ fn count_claude_bridged_sessions(profile_dirs: &[PathBuf]) -> usize {
     count
 }
 
-fn inspect_codex_global_state(home: &Path) -> (usize, bool) {
-    let Some(v) = read_json_value(&home.join(".codex/.codex-global-state.json")) else { return (0, false) };
+const CODEX_REMOTE_PROJECTS: &str = "remote-projects";
+const CODEX_REMOTE_ENV_ID: &str = "electron-local-remote-control-environment-id";
+
+fn codex_global_state_path(home: &Path) -> PathBuf { home.join(".codex/.codex-global-state.json") }
+
+fn codex_remote_flags(v: &Map<String, Value>) -> (usize, bool) {
     (
-        v.get("remote-projects").and_then(Value::as_array).map_or(0, Vec::len),
-        v.get("electron-local-remote-control-environment-id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+        v.get(CODEX_REMOTE_PROJECTS).and_then(Value::as_array).map_or(0, Vec::len),
+        v.get(CODEX_REMOTE_ENV_ID).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
     )
+}
+
+fn inspect_codex_global_state(home: &Path) -> (usize, bool) {
+    read_json_value(&codex_global_state_path(home)).and_then(|v| v.as_object().map(codex_remote_flags)).unwrap_or_default()
+}
+
+/// Clears Codex cloud-remote registrations (atomic write, `.nocap.bak` backup, other keys untouched).
+fn remediate_codex_global_state(home: &Path) -> Result<bool, String> {
+    let changed = patch_json_object_if_needed(&codex_global_state_path(home), false, true, |root| {
+        let (projects, env) = codex_remote_flags(root);
+        if projects > 0 { root.insert(CODEX_REMOTE_PROJECTS.into(), json!([])); }
+        if env { root.remove(CODEX_REMOTE_ENV_ID); }
+        projects > 0 || env
+    })?;
+    if changed { invalidate_report_cache(); }
+    Ok(changed)
 }
 
 fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
@@ -229,7 +281,7 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
     parsed
 }
 
-fn inspect_under(home: &Path, support: &Path, ps_out: &str) -> LocalIsolationReport {
+fn inspect_under(home: &Path, support: &Path, ps_out: &str, stale_path: &Path) -> LocalIsolationReport {
     let pids = parse_remote_pids_from_ps(ps_out);
     let cli_locked = is_claude_cli_locked(home);
     let profile_dirs = claude_profile_dirs(support);
@@ -237,7 +289,7 @@ fn inspect_under(home: &Path, support: &Path, ps_out: &str) -> LocalIsolationRep
     let desktop_configs_locked = unlocked == 0;
     let bridged = count_claude_bridged_sessions(&profile_dirs);
     let desktop_app_running = !pids.claude_desktop_pids.is_empty();
-    let needs_desktop_restart = STALE_CLAUDE_PIDS.lock().map(|mut g| { g.retain(|p| pids.claude_desktop_pids.contains(p)); !g.is_empty() }).unwrap_or(false);
+    let needs_desktop_restart = prune_stale_claude_pids(stale_path, &pids.claude_desktop_pids);
     let (remote_projects_count, cloud_env_registered) = inspect_codex_global_state(home);
     let any_cloud_bridge_active = !cli_locked || !desktop_configs_locked || needs_desktop_restart
         || !pids.claude_remote.is_empty() || !pids.codex_remote.is_empty() || !pids.antigravity_remote.is_empty();
@@ -261,7 +313,7 @@ pub async fn inspect_local_isolation() -> LocalIsolationReport {
     if let Some(hit) = cached_report() { return hit; }
     let Some((home, support)) = default_home_and_support() else { return LocalIsolationReport::default() };
     let ps_out = providers::ps_output(REPORT_CACHE_TTL).await.unwrap_or_default();
-    let report = tokio::task::spawn_blocking(move || inspect_under(&home, &support, &ps_out)).await.unwrap_or_default();
+    let report = tokio::task::spawn_blocking(move || inspect_under(&home, &support, &ps_out, &stale_pids_path())).await.unwrap_or_default();
     *REPORT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), report.clone()));
     report
 }
@@ -286,7 +338,11 @@ pub async fn stop_provider_remote(provider: &str) -> Result<LocalIsolationReport
             if !outcome.errors.is_empty() { return Err(outcome.errors.join("; ")); }
             terminate_pids(&before.claude.active_remote_pids, 250).await;
         }
-        "codex" => terminate_pids(&before.codex.active_remote_pids, 300).await,
+        "codex" => {
+            let home = dirs::home_dir().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
+            tokio::task::spawn_blocking(move || remediate_codex_global_state(&home)).await.map_err(|e| e.to_string())??;
+            terminate_pids(&before.codex.active_remote_pids, 300).await;
+        }
         "antigravity" => {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
             let path = format!("{}/.local/bin:{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home.display(), home.display());
@@ -335,7 +391,7 @@ mod tests {
 
         let second = enforce_claude_local_only_lockdown_under(&home, &support);
         assert!(second.errors.is_empty() && second.files_updated == 0 && !second.desktop_config_flipped);
-        let r = inspect_under(&home, &support, "");
+        let r = inspect_under(&home, &support, "", &root.join("stale.json"));
         assert!(r.claude.cli_locked && r.claude.desktop_configs_locked && r.claude.unlocked_config_count == 0 && !r.any_cloud_bridge_active);
         let _ = fs::remove_dir_all(&root);
     }
@@ -372,16 +428,42 @@ mod tests {
     }
 
     #[test]
-    fn restart_needed_clears_as_soon_as_pre_lockdown_claude_pids_are_replaced() {
+    fn restart_needed_survives_restarts_and_clears_once_pre_lockdown_pids_are_replaced() {
         let root = temp_root("restart-pids");
-        let (home, support) = (root.join("home"), root.join("support"));
+        let (home, support, stale) = (root.join("home"), root.join("support"), root.join("data/stale-claude-pids.json"));
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::create_dir_all(support.join("Claude")).unwrap();
         enforce_claude_local_only_lockdown_under(&home, &support);
-        *STALE_CLAUDE_PIDS.lock().unwrap() = vec![79895];
-        assert!(inspect_under(&home, &support, "  79895 /Applications/Claude.app/Contents/MacOS/Claude\n").claude.needs_desktop_restart);
-        let r = inspect_under(&home, &support, "  99999 /Applications/Claude.app/Contents/MacOS/Claude\n");
-        assert!(r.claude.desktop_app_running && !r.claude.needs_desktop_restart);
+        let (old, new) = ("  79895 /Applications/Claude.app/Contents/MacOS/Claude\n", "  99999 /Applications/Claude.app/Contents/MacOS/Claude\n");
+        record_stale_claude_pids(&stale, vec![79895, 4242]);
+        assert_eq!(read_json_value(&stale), Some(json!([79895, 4242])));
+        *STALE_CLAUDE_PIDS.lock().unwrap() = None; // simulate a nocap restart: reload from disk
+        assert!(inspect_under(&home, &support, old, &stale).claude.needs_desktop_restart);
+        assert_eq!(read_json_value(&stale), Some(json!([79895])), "dead PIDs pruned on load");
+        let r = inspect_under(&home, &support, new, &stale);
+        assert!(r.claude.desktop_app_running && !r.claude.needs_desktop_restart && !stale.exists());
+        *STALE_CLAUDE_PIDS.lock().unwrap() = None;
+        assert!(!inspect_under(&home, &support, old, &stale).claude.needs_desktop_restart);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_remote_stop_clears_cloud_flags_with_backup_and_preserves_other_keys() {
+        let root = temp_root("codex-remote");
+        let state = codex_global_state_path(&root);
+        assert_eq!(remediate_codex_global_state(&root), Ok(false), "missing state is left absent");
+        assert!(!state.exists());
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let original = r#"{"remote-projects":[{"id":"p1"},{"id":"p2"}],"electron-local-remote-control-environment-id":"env-123","theme":"dark","projects":["/x"]}"#;
+        fs::write(&state, original).unwrap();
+        assert_eq!(inspect_codex_global_state(&root), (2, true));
+        assert_eq!(remediate_codex_global_state(&root), Ok(true));
+        assert_eq!(read_json_value(&state), Some(json!({"remote-projects": [], "theme": "dark", "projects": ["/x"]})));
+        assert_eq!(fs::read_to_string(root.join(".codex/.codex-global-state.json.nocap.bak")).unwrap(), original);
+        assert_eq!((inspect_codex_global_state(&root), remediate_codex_global_state(&root)), ((0, false), Ok(false)));
+        fs::write(&state, "{not json").unwrap();
+        assert!(remediate_codex_global_state(&root).is_err());
+        assert_eq!(fs::read_to_string(&state).unwrap(), "{not json");
         let _ = fs::remove_dir_all(&root);
     }
 }
