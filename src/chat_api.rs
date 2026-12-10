@@ -460,6 +460,23 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> Bf<'_, Result<Option<String>, String>> {
         Box::pin(async move { Ok(Some(self.acting_for(&dev).send_turn(&tid, &prompt, s, &cmd).await?.turn_id)) })
     }
+    fn send_turn_with_attachments(
+        &self, dev: AuthenticatedDevice, tid: String, prompt: String, s: Option<ProviderSettings>, ids: Vec<String>, cmd: String,
+    ) -> Bf<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let root = desktop_harness::attachments_dir();
+            let refs: Vec<AttachmentRef> = ids.into_iter().map(|id| AttachmentRef {
+                path: root.join(id).to_string_lossy().into_owned(), mime: None,
+            }).collect();
+            Ok(Some(self.acting_for(&dev).send_turn_with_attachments(&tid, &prompt, s, &refs, &cmd).await?.turn_id))
+        })
+    }
+    fn upload_attachment(&self, _dev: AuthenticatedDevice, upload: remote::router::AttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || desktop_harness::store_remote_upload(upload))
+                .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))
+        })
+    }
     fn steer_turn(&self, dev: AuthenticatedDevice, tid: String, exp: String, prompt: String, cmd: String) -> Bf<'_, Result<(), String>> {
         Box::pin(async move { self.acting_for(&dev).steer_turn(&tid, &exp, &prompt, &cmd).await })
     }
@@ -507,6 +524,63 @@ pub mod desktop_harness {
     const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
     const MAX_ENCODED_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
     pub const REQUEST_LIMIT: usize = MAX_ENCODED_BYTES + 4096;
+    const ATTACHMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+    const SWEEP_INTERVAL_SECS: u64 = 15 * 60;
+
+    pub(super) fn attachments_dir() -> PathBuf { std::env::temp_dir().join("nocap-attachments") }
+
+    fn mime_ext(mime: &str) -> Option<(&'static str, &'static str)> {
+        let base = mime.split(';').next().unwrap_or("").trim();
+        Some(match base.to_ascii_lowercase().as_str() {
+            "image/png" => ("image/png", "png"),
+            "image/jpeg" => ("image/jpeg", "jpg"),
+            "image/webp" => ("image/webp", "webp"),
+            "image/gif" => ("image/gif", "gif"),
+            "application/pdf" => ("application/pdf", "pdf"),
+            "text/plain" => ("text/plain", "txt"),
+            _ => return None,
+        })
+    }
+
+    fn matches_magic_bytes(canonical_mime: &str, bytes: &[u8]) -> bool {
+        match canonical_mime {
+            "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+            "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "application/pdf" => bytes.starts_with(b"%PDF-"),
+            "text/plain" => !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Removes private regular files in `dir` whose modification time is older than `max_age`.
+    fn sweep_expired_attachments(dir: &FsPath, max_age: Duration) -> usize {
+        use std::{os::unix::fs::MetadataExt, time::SystemTime};
+        let Ok(meta) = dir.symlink_metadata() else { return 0 };
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 { return 0; }
+        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+        let (now, mut removed) = (SystemTime::now(), 0usize);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(m) = path.symlink_metadata() && m.is_file() && m.uid() == meta.uid()
+                && let Ok(modified) = m.modified()
+                && now.duration_since(modified).is_ok_and(|age| age >= max_age)
+                && fs::remove_file(&path).is_ok()
+            { removed += 1; }
+        }
+        removed
+    }
+
+    fn maybe_sweep_attachments(dir: &FsPath) {
+        use std::{sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+        static LAST_SWEEP: AtomicU64 = AtomicU64::new(0);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let prev = LAST_SWEEP.load(Ordering::Relaxed);
+        if (prev == 0 || now.saturating_sub(prev) >= SWEEP_INTERVAL_SECS)
+            && LAST_SWEEP.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        { let _ = sweep_expired_attachments(dir, ATTACHMENT_TTL); }
+    }
 
     #[derive(Deserialize)]
     pub struct CommandsQuery { provider: Provider, cwd: Option<String> }
@@ -563,23 +637,29 @@ pub mod desktop_harness {
     }
 
     fn store_upload(dir: &FsPath, upload: Upload) -> Result<AttachmentUploadResponse, (StatusCode, &'static str)> {
-        let ext = match upload.mime.as_str() {
-            "image/png" => "png", "image/jpeg" => "jpg", "image/webp" => "webp", "image/gif" => "gif",
-            _ => return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type")),
-        };
+        let (canonical_mime, ext) = mime_ext(&upload.mime).ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"))?;
         let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large");
         if upload.data_base64.len() > MAX_ENCODED_BYTES { return Err(too_large); }
         let bytes = STANDARD.decode(upload.data_base64).map_err(|_| (StatusCode::BAD_REQUEST, "invalid_base64"))?;
         if bytes.len() > MAX_IMAGE_BYTES { return Err(too_large); }
         if bytes.is_empty() { return Err((StatusCode::BAD_REQUEST, "empty_attachment")); }
+        if !matches_magic_bytes(canonical_mime, &bytes) {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"));
+        }
         let name = filename(&upload.name, ext);
         let path = save_private(dir, &name, &bytes).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"))?;
         Ok(AttachmentUploadResponse { path: path.to_string_lossy().into_owned(), name, size: bytes.len() as u64 })
     }
 
+    pub(super) fn store_remote_upload(upload: remote::router::AttachmentUpload) -> Result<AttachmentUploadResponse, String> {
+        let dir = attachments_dir();
+        maybe_sweep_attachments(&dir);
+        store_upload(&dir, Upload { name: upload.name, mime: upload.mime, data_base64: upload.data_base64 }).map_err(|(_, code)| code.to_owned())
+    }
+
     pub async fn attachments(Json(upload): Json<Upload>) -> Response {
-        let dir = std::env::temp_dir().join("nocap-attachments");
-        match tokio::task::spawn_blocking(move || store_upload(&dir, upload)).await {
+        let dir = attachments_dir();
+        match tokio::task::spawn_blocking(move || { maybe_sweep_attachments(&dir); store_upload(&dir, upload) }).await {
             Ok(Ok(file)) => Json(file).into_response(),
             Ok(Err((status, code))) => err_json(status, code),
             Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
@@ -595,39 +675,62 @@ pub mod desktop_harness {
             Upload { name: "../../folder\\my screen.exe".into(), mime: mime.into(), data_base64: data }
         }
 
+        const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        const JPEG_BYTES: &[u8] = b"\xFF\xD8\xFF\xE0fixture";
+        const WEBP_BYTES: &[u8] = b"RIFF\x10\0\0\0WEBPfixture";
+        const GIF_BYTES: &[u8] = b"GIF89afixture";
+        const PDF_BYTES: &[u8] = b"%PDF-1.7\nfixture";
+        const TXT_BYTES: &[u8] = b"hello utf-8 \xF0\x9F\x94\xA5";
+
         #[test]
         fn images_have_unique_private_paths_and_mime_extensions() {
             let dir = std::env::temp_dir().join(format!("nocap-upload-test-{}", Uuid::new_v4()));
-            for (mime, ext) in [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif")] {
-                let write = || store_upload(&dir, upload(mime, STANDARD.encode(b"fixture"))).unwrap();
+            for (mime, ext, raw) in [
+                ("image/png", "png", PNG_BYTES), ("image/jpeg", "jpg", JPEG_BYTES), ("image/webp", "webp", WEBP_BYTES),
+                ("image/gif", "gif", GIF_BYTES), ("application/pdf", "pdf", PDF_BYTES), ("text/plain; charset=utf-8", "txt", TXT_BYTES),
+            ] {
+                let write = || store_upload(&dir, upload(mime, STANDARD.encode(raw))).unwrap();
                 let (first, second) = (write(), write());
                 assert_ne!(first.path, second.path);
-                assert_eq!((first.name, first.size), (format!("my_screen.{ext}"), 7));
+                assert_eq!((first.name, first.size), (format!("my_screen.{ext}"), raw.len() as u64));
                 let path = FsPath::new(&first.path);
                 assert_eq!((path.parent(), fs::metadata(path).unwrap().mode() & 0o777, fs::read(path).unwrap()),
-                    (Some(dir.as_path()), 0o600, b"fixture".to_vec()));
+                    (Some(dir.as_path()), 0o600, raw.to_vec()));
             }
             let alias = dir.with_extension("link");
             symlink(&dir, &alias).unwrap();
-            assert!(store_upload(&alias, upload("image/png", STANDARD.encode(b"x"))).is_err());
+            assert!(store_upload(&alias, upload("image/png", STANDARD.encode(PNG_BYTES))).is_err());
             fs::remove_file(alias).unwrap();
             fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
-        fn validates_encoded_and_decoded_size_before_writing() {
+        fn validates_encoded_decoded_size_and_magic_bytes_before_writing() {
             let dir = std::env::temp_dir().join(format!("nocap-upload-test-{}", Uuid::new_v4()));
-            for (mime, data, status) in [
-                ("image/svg+xml", "AAAA".into(), StatusCode::UNSUPPORTED_MEDIA_TYPE),
-                ("image/png", "%%%".into(), StatusCode::BAD_REQUEST),
-                ("image/png", String::new(), StatusCode::BAD_REQUEST),
-                ("image/png", "A".repeat(MAX_ENCODED_BYTES + 1), StatusCode::PAYLOAD_TOO_LARGE),
-                ("image/png", STANDARD.encode(vec![0; MAX_IMAGE_BYTES + 1]), StatusCode::PAYLOAD_TOO_LARGE),
+            for (mime, data, status, code) in [
+                ("image/svg+xml", "AAAA".into(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"),
+                ("image/png", "%%%".into(), StatusCode::BAD_REQUEST, "invalid_base64"),
+                ("image/png", String::new(), StatusCode::BAD_REQUEST, "empty_attachment"),
+                ("image/png", "A".repeat(MAX_ENCODED_BYTES + 1), StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large"),
+                ("image/png", STANDARD.encode(vec![0; MAX_IMAGE_BYTES + 1]), StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large"),
+                ("image/png", STANDARD.encode(b"not a png"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("image/jpeg", STANDARD.encode(PNG_BYTES), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("image/webp", STANDARD.encode(b"RIFF1234AVI "), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("image/gif", STANDARD.encode(b"GIF99a"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("application/pdf", STANDARD.encode(b"<html>fake</html>"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("text/plain", STANDARD.encode([0xFF, 0xFE, 0x00]), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
+                ("text/plain", STANDARD.encode(b"has\0nul"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
             ] {
-                assert_eq!(store_upload(&dir, upload(mime, data)).unwrap_err().0, status);
+                assert_eq!(store_upload(&dir, upload(mime, data)).unwrap_err(), (status, code), "{mime}/{code}");
                 assert!(!dir.exists());
             }
-            assert_eq!(store_upload(&dir, upload("image/png", STANDARD.encode(vec![0; MAX_IMAGE_BYTES]))).unwrap().size, MAX_IMAGE_BYTES as u64);
+            let mut max_png = vec![0u8; MAX_IMAGE_BYTES];
+            max_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            assert_eq!(store_upload(&dir, upload("image/png", STANDARD.encode(&max_png))).unwrap().size, MAX_IMAGE_BYTES as u64);
+            // TTL sweep removes expired regular files and spares fresh ones.
+            assert_eq!(sweep_expired_attachments(&dir, Duration::from_secs(60)), 0);
+            assert_eq!(sweep_expired_attachments(&dir, Duration::ZERO), 1);
+            assert!(fs::read_dir(&dir).unwrap().next().is_none());
             fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -839,6 +942,7 @@ pub struct CreatePairingReq {
     pub allow_loopback: bool,
     pub allow_write: Option<bool>,
     pub allow_approvals: Option<bool>,
+    pub keep_existing: bool,
 }
 
 pub async fn post_remote_pairing(State(state): App, Json(req): Json<CreatePairingReq>) -> impl IntoResponse {
@@ -857,9 +961,9 @@ pub async fn post_remote_pairing(State(state): App, Json(req): Json<CreatePairin
         if h.contains(':') { format!("http://[{h}]:{}", status.port) } else { format!("http://{h}:{}", status.port) }
     });
     harness_json(
-        state.remote.create_pairing(
+        state.remote.create_pairing_with(
             &endpoint, req.allow_loopback, req.ttl_secs.unwrap_or(300).clamp(30, 900),
-            req.allow_write.unwrap_or(false), req.allow_approvals.unwrap_or(false),
+            req.allow_write.unwrap_or(false), req.allow_approvals.unwrap_or(false), req.keep_existing,
         ).await,
         StatusCode::BAD_REQUEST,
     )
@@ -1179,6 +1283,26 @@ mod tests {
                 assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"error": "attachments_unsupported"}));
             }
         }
+        // >64 KiB prompts are accepted up to 512 KiB; traversal attachment ids are refused at the router.
+        let large_prompt = serde_json::json!({"prompt": "x".repeat(120 * 1024), "command_id": "big"}).to_string();
+        let req = Request::post("/api/remote/threads/fixture/turns")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header("content-type", "application/json")
+            .body(Body::from(large_prompt)).unwrap();
+        assert_eq!(dispatch(router.clone(), req).await.status(), StatusCode::CONFLICT);
+        let bad_id = serde_json::json!({"prompt": "hi", "command_id": "bad", "attachments": [{"id": "../secret.png"}]}).to_string();
+        let req = Request::post("/api/remote/threads/fixture/turns")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header("content-type", "application/json")
+            .body(Body::from(bad_id)).unwrap();
+        let reply = dispatch(router.clone(), req).await;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&to_bytes(reply.into_body(), 1024).await.unwrap()).unwrap(), serde_json::json!({"error": "attachment_not_allowed"}));
+        let upload = Request::post("/api/remote/attachments")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"a.png","mime":"image/png","data_base64":"AAAA"}"#)).unwrap();
+        assert_eq!(dispatch(router, upload).await.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

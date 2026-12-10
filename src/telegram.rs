@@ -1,7 +1,8 @@
-use crate::models::{PublicTelegramStatus, TelegramSettings};
+use crate::models::{DashboardResponse, ProviderKind, PublicTelegramStatus, TelegramSettings};
+use chrono::Utc;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::{sync::{Mutex as StdMutex, OnceLock}, time::Duration};
+use std::{fmt::Write as _, sync::{Mutex as StdMutex, OnceLock}, time::Duration};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -92,9 +93,11 @@ async fn post_json(client: &Client, token: &str, method: &str, body: &Value, sec
 
 const BOT_COMMANDS: &[(&str, &str)] = &[
     ("cook", "🔥 지금 먼저 태울 1순위 & 전체 쿼터"),
+    ("credits", "💳 월간 API 크레딧 잔여량 및 만료 임박 순위"),
+    ("redeem", "🎁 만료 임박 리셋권(Banked Reset) 조회 및 발동"),
     ("perks", "구독별 Usage 외 혜택 & 국가별 지원 조회"),
     ("start5h", "⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)"),
-    ("switch", "⚡ Codex CLI 계정 원격 전환"),
+    ("switch", "⚡ 계정 전환 (Codex · Claude · Antigravity)"),
     ("sessions", "💻 실행 중인 AI 코딩 세션 확인"),
     ("refresh", "🔄 전체 쿼터 & 리셋 피드 강제 새로고침"),
     ("help", "📖 명령어 안내"),
@@ -194,8 +197,64 @@ pub async fn answer_callback_query(client: &Client, token: &str, callback_id: &s
 pub fn quick_actions_keyboard() -> Value {
     json!({ "inline_keyboard": [
         [{ "text": "🔥 1순위 조회", "callback_data": "cb:cook" }, { "text": "⏱️ 5h 시동", "callback_data": "cb:start5h" }],
-        [{ "text": "⚡ Codex 전환", "callback_data": "cb:switch_menu" }, { "text": "💻 세션 상태", "callback_data": "cb:sessions" }]
+        [{ "text": "⚡ 계정 전환", "callback_data": "cb:switch_menu" }, { "text": "💻 세션 상태", "callback_data": "cb:sessions" }]
     ]})
+}
+
+#[allow(dead_code)]
+pub fn format_credits_html(dash: &DashboardResponse) -> String {
+    if dash.api_credit_summaries.is_empty() {
+        return "💳 <b>월간 API 크레딧</b>\n연동된 API 크레딧 풀이 없습니다. 앱의 API Studio에서 키를 등록해 주세요.".into();
+    }
+    let ready_cnt = dash.api_credit_summaries.iter().filter(|c| c.has_key && !c.exhausted).count();
+    let total_rem: f64 = dash.api_credit_summaries.iter().filter(|c| c.has_key && !c.exhausted).map(|c| c.remaining_usd).sum();
+    let total_allow: f64 = dash.api_credit_summaries.iter().map(|c| c.monthly_allowance_usd).sum();
+    let mut rows = dash.api_credit_summaries.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|c| (c.exhausted, !c.has_key, c.days_until_expiry.unwrap_or(i64::MAX)));
+    let mut out = format!("💳 <b>월간 API 크레딧</b> · 준비 키 {ready_cnt}개 · 잔여 <b>${total_rem:.2}</b> / ${total_allow:.0}\n");
+    for c in rows {
+        let label = dash.accounts.iter().find(|a| a.id == c.account_id).map_or(c.account_id.as_str(), |a| a.label.as_str());
+        let exp = c.days_until_expiry.map(|d| format!("D-{d}")).unwrap_or_else(|| "12mo".into());
+        let state = if c.exhausted { "소진" } else if c.has_key { "준비됨" } else { "키 미등록" };
+        let _ = writeln!(out, "• [{}] {} — <b>${:.2}</b> / ${:.0} ({exp} · {state})",
+            escape_html(c.provider.display_name()), escape_html(label), c.remaining_usd, c.monthly_allowance_usd);
+    }
+    out.trim_end().to_owned()
+}
+
+#[allow(dead_code)]
+pub fn format_redeem_html_and_keyboard(dash: &DashboardResponse) -> (String, Option<Value>) {
+    let now = Utc::now();
+    let mut grants = Vec::new();
+    for acc in dash.accounts.iter().filter(|a| a.enabled && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)) {
+        for br in &acc.banked_resets {
+            let eff = br.effective_expires_at.or(br.expires_at);
+            grants.push((eff.map_or(i64::MAX, |t| t.timestamp()), acc, br, eff));
+        }
+    }
+    if grants.is_empty() {
+        return ("🎁 <b>보유 리셋권(Banked Reset)</b>\n현재 만료 대기 중인 리셋권이 없습니다.".into(), None);
+    }
+    grants.sort_by_key(|(ts, ..)| *ts);
+    let mut out = format!("🎁 <b>보유 리셋권 ({}개)</b>\n", grants.len());
+    let mut kb_rows = Vec::new();
+    for (_, acc, br, eff) in grants {
+        let rem = eff.map(|at| {
+            let hrs = (at - now).num_hours();
+            if hrs <= 0 { "만료 임박".into() } else if hrs < 48 { format!("{hrs}시간 남음") } else { format!("{}일 남음", hrs / 24) }
+        }).unwrap_or_else(|| "만료 없음".into());
+        let cutoff = if br.cutoff_by_subscription == Some(true) { " 🚨구독종료 소멸" } else { "" };
+        let _ = writeln!(out, "• [{}] {} — {} ({rem}{cutoff})",
+            escape_html(acc.provider.display_name()), escape_html(&acc.label), escape_html(&br.label));
+        if br.source != "manual" && br.usable_now != Some(false) {
+            let cb = format!("cb:redeem:{}:{}", acc.id, br.id);
+            if cb.len() <= 64 {
+                kb_rows.push(json!([{ "text": format!("🎁 발동 · {} ({})", acc.label, br.label), "callback_data": cb }]));
+            }
+        }
+    }
+    let kb = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
+    (out.trim_end().to_owned(), kb)
 }
 
 pub async fn get_updates(client: &Client, token: &str, offset: i64, timeout_secs: u64) -> Result<Vec<Value>, String> {
@@ -224,5 +283,43 @@ mod tests {
         let raw = format!("<pre><b>{}&amp;</b></pre>{}", "a".repeat(3944), "x".repeat(200));
         let truncated = truncate_html_safe(&raw);
         assert!(truncated.ends_with("</b></pre>") && !truncated.contains("&am\n"));
+    }
+
+    #[test]
+    fn bot_commands_keyboard_and_credits_redeem_helpers_work() {
+        let cmds: Vec<&str> = BOT_COMMANDS.iter().map(|(c, _)| *c).collect();
+        assert!(cmds.contains(&"credits") && cmds.contains(&"redeem"));
+        assert!(BOT_COMMANDS.iter().all(|(_, d)| !d.contains("Codex CLI")));
+        let kb = quick_actions_keyboard().to_string();
+        assert!(kb.contains("계정 전환") && !kb.contains("Codex 전환"));
+
+        let mut dash = crate::advisor::build_dashboard(&crate::models::PersistedStore::default(), crate::models::NewsSnapshot::default(), "ko");
+        assert!(format_credits_html(&dash).contains("연동된 API 크레딧 풀이 없습니다"));
+        assert!(format_redeem_html_and_keyboard(&dash).0.contains("리셋권이 없습니다"));
+
+        dash.api_credit_summaries.push(crate::models::ApiCreditAccountSummary {
+            account_id: "a1".into(), provider: ProviderKind::Antigravity, has_key: true, has_admin_key: false,
+            is_active_api_credit: true, monthly_allowance_usd: 100.0, spent_usd: 25.0, remaining_usd: 75.0,
+            balance_source: "estimated".into(), live_synced_at: None, resets_monthly: true,
+            next_expiry_iso: None, days_until_expiry: Some(3), exhausted: false, over_allowance: false, verified_models: vec![],
+        });
+        let credits_html = format_credits_html(&dash);
+        assert!(credits_html.contains("$75.00") && credits_html.contains("D-3") && credits_html.contains("준비됨"));
+
+        let mut acc: crate::models::AccountRecord = serde_json::from_value(json!({
+            "id": "cld-1", "provider": "claude", "source": "o_auth", "label": "Work <1>", "enabled": true
+        })).unwrap();
+        acc.api_banked_resets.push(crate::models::BankedResetCredit {
+            id: "g1".into(), label: "Weekly Reset".into(), expires_at: Some(Utc::now() + chrono::Duration::hours(10)),
+            source: "api".into(), grant_id: Some("g1".into()), usable_now: Some(true), use_requires_limit: None,
+            effective_expires_at: None, cutoff_by_subscription: Some(true), clears: vec![], survival_policy: None,
+        });
+        let dash_with_grant = crate::advisor::build_dashboard(
+            &crate::models::PersistedStore { accounts: vec![acc], ..Default::default() },
+            crate::models::NewsSnapshot::default(), "ko",
+        );
+        let (redeem_html, redeem_kb) = format_redeem_html_and_keyboard(&dash_with_grant);
+        assert!(redeem_html.contains("Work &lt;1&gt;") && redeem_html.contains("Weekly Reset"));
+        assert_eq!(redeem_kb.unwrap()["inline_keyboard"][0][0]["callback_data"], "cb:redeem:cld-1:g1");
     }
 }

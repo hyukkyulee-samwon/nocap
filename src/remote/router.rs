@@ -41,6 +41,12 @@ pub trait RemoteBridge: Send + Sync + 'static {
         self.create_thread(device, r.provider, r.cwd, r.resume_id, r.settings, r.initial_prompt, r.command_id)
     }
     fn send_turn(&self, device: AuthenticatedDevice, thread_id: String, prompt: String, settings: Option<ProviderSettings>, command_id: String) -> BridgeFuture<'_, Result<Option<String>, String>>;
+    /// `attachment_ids` are opaque ids returned by [`RemoteBridge::upload_attachment`] (never local paths).
+    fn send_turn_with_attachments(&self, device: AuthenticatedDevice, thread_id: String, prompt: String, settings: Option<ProviderSettings>, attachment_ids: Vec<String>, command_id: String) -> BridgeFuture<'_, Result<Option<String>, String>> {
+        if !attachment_ids.is_empty() { return ready!(Err("attachments_unsupported".into())); }
+        self.send_turn(device, thread_id, prompt, settings, command_id)
+    }
+    fn upload_attachment(&self, _device: AuthenticatedDevice, _upload: AttachmentUpload) -> BridgeFuture<'_, Result<AttachmentUploadResponse, String>> { ready!(Err("attachments_unsupported".into())) }
     fn steer_turn(&self, device: AuthenticatedDevice, thread_id: String, expected_turn_id: String, prompt: String, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn interrupt_turn(&self, device: AuthenticatedDevice, thread_id: String, turn_id: Option<String>, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn resolve_approval(&self, device: AuthenticatedDevice, approval_id: String, resolution: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>>;
@@ -49,7 +55,13 @@ pub trait RemoteBridge: Send + Sync + 'static {
 }
 
 const REVOCATION_GRACE: Duration = Duration::from_millis(250);
-const BODY_LIMIT: usize = 64 * 1024;
+const BODY_LIMIT: usize = 512 * 1024;
+/// Base64 of a 10 MiB attachment plus JSON framing; only the upload route accepts it.
+const ATTACHMENT_BODY_LIMIT: usize = (10usize << 20).div_ceil(3) * 4 + 8192;
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+pub struct AttachmentUpload { pub name: String, pub mime: String, pub data_base64: String }
 
 #[derive(Clone)]
 struct GatewayState { auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, pairing: Arc<RateLimiter> }
@@ -61,6 +73,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
     let writes = Router::new()
         .route("/api/remote/threads", post(create_thread))
         .route("/api/remote/threads/{id}/turns", post(send_turn))
+        .route("/api/remote/attachments", post(upload_attachment).layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT)))
         .route("/api/remote/threads/{id}/steer", post(steer_turn))
         .route("/api/remote/threads/{id}/interrupt", post(interrupt_turn))
         .route("/api/remote/threads/{id}", delete(close_thread))
@@ -281,8 +294,14 @@ async fn snapshot(State(s): S, Path(id): Path<String>) -> Response {
     }
 }
 
+const ATTACHMENT_ERRORS: &[&str] = &[
+    "attachments_unsupported", "slash_attachments_unsupported", "attachment_not_found", "attachment_not_allowed", "too_many_attachments",
+    "unsupported_image_type", "attachment_content_mismatch", "attachment_too_large", "invalid_base64", "empty_attachment",
+];
+
 fn command_failed(reason: &str) -> Response {
     use StatusCode as C;
+    if let Some(&code) = ATTACHMENT_ERRORS.iter().find(|c| **c == reason) { return error(C::BAD_REQUEST, code); }
     match reason {
         "forbidden" | "thread_not_found" | "approval_not_pending" => error(C::NOT_FOUND, "not found"),
         "permission_denied" => error(C::FORBIDDEN, "access denied"),
@@ -315,16 +334,35 @@ async fn create_thread(State(s): S, Extension(d): Device, Payload(p): Payload<Cr
     }
 }
 
-#[derive(Deserialize)] struct Turn { attachments: Option<Vec<serde::de::IgnoredAny>>, prompt: String, settings: Option<ProviderSettings>, command_id: String }
+#[derive(Deserialize)] struct AttachmentId { id: String }
+#[derive(Deserialize)] struct Turn { #[serde(default)] attachments: Option<Vec<AttachmentId>>, prompt: String, settings: Option<ProviderSettings>, command_id: String }
 #[derive(Deserialize)] struct Steer { expected_turn_id: String, prompt: String, command_id: String }
 #[derive(Deserialize)] struct Interrupt { turn_id: Option<String>, command_id: String }
 #[derive(Deserialize)] struct Activate { account_id: String }
 
+/// Upload ids are bare file names inside the private attachment directory; anything path-like is refused.
+fn valid_attachment_id(id: &str) -> bool {
+    (1..=160).contains(&id.len()) && !id.starts_with('.') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 async fn send_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Turn>) -> Response {
-    if p.attachments.is_some_and(|items| !items.is_empty()) { return error(StatusCode::BAD_REQUEST, "attachments_unsupported"); }
-    match s.bridge.send_turn(d, id, p.prompt, p.settings, p.command_id).await {
+    let ids: Vec<String> = p.attachments.unwrap_or_default().into_iter().map(|a| a.id).collect();
+    if !ids.iter().all(|i| valid_attachment_id(i)) { return error(StatusCode::BAD_REQUEST, "attachment_not_allowed"); }
+    match s.bridge.send_turn_with_attachments(d, id, p.prompt, p.settings, ids, p.command_id).await {
         Ok(turn_id) => json(json!({"turn_id": turn_id})),
         Err(e) => command_failed(&e),
+    }
+}
+async fn upload_attachment(State(s): S, Extension(d): Device, Payload(p): Payload<AttachmentUpload>) -> Response {
+    use StatusCode as C;
+    match s.bridge.upload_attachment(d, p).await {
+        Ok(f) => json(json!({"id": f.path.rsplit('/').next().unwrap_or_default(), "name": f.name, "size": f.size})),
+        Err(e) => match ATTACHMENT_ERRORS.iter().find(|c| **c == e) {
+            Some(&c @ ("unsupported_image_type" | "attachment_content_mismatch")) => error(C::UNSUPPORTED_MEDIA_TYPE, c),
+            Some(&c @ "attachment_too_large") => error(C::PAYLOAD_TOO_LARGE, c),
+            Some(&c) => error(C::BAD_REQUEST, c),
+            None => error(C::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
+        },
     }
 }
 async fn steer_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Steer>) -> Response {
