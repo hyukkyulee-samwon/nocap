@@ -145,7 +145,8 @@ fn run_git(mut cmd: Command, limit: Duration) -> Option<String> {
             return None;
         }
         let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
-        let rc = unsafe { poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let rc = unsafe { poll(&mut pfd, 1, ms) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -547,7 +548,10 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             continue;
         }
         if git(&repo.root, &["branch", "--no-track", &branch, &head], QUERY_TIMEOUT).is_none() {
-            if git(&repo.root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], QUERY_TIMEOUT).is_some() {
+            let ref_path = format!("refs/heads/{branch}");
+            if repo.common_dir.join(format!("{ref_path}.lock")).exists()
+                || git(&repo.root, &["show-ref", "--verify", "--quiet", &ref_path], QUERY_TIMEOUT).is_some()
+            {
                 continue;
             }
             return Err(failed.into());

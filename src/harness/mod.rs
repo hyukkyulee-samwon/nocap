@@ -1371,6 +1371,7 @@ impl HarnessManager {
         self.threads().get(id).is_some_and(|r| r.generation == p.generation)
     }
 
+    #[allow(dead_code)]
     pub fn subscribe_thread(&self, id: &str) -> Option<broadcast::Receiver<HarnessEvent>> {
         self.threads().get(id).filter(|r| self.visible(r)).map(|r| {
             if self.is_remote() {
