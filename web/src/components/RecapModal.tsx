@@ -100,7 +100,6 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
 
   const shareBase = data?.meta.default_share_base_url || 'https://hyukkyulee-samwon.github.io/nocap/recap/';
   const shareUrl = encoded ? `${shareBase}#d=${encoded}` : '';
-  const localUrl = encoded ? `/recap#d=${encoded}` : '/recap';
 
   const pushToIframe = useCallback(() => {
     if (!effectivePayload || !iframeRef.current?.contentWindow) return;
@@ -507,14 +506,14 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
             </button>
 
             <a
-              href={localUrl}
+              href={shareUrl || shareBase}
               target="_blank"
               rel="noreferrer"
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:opacity-85"
               style={{ borderColor: 'var(--border)' }}
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              <span>{ko ? '브라우저 새 탭에서 크게 보기' : 'Open Fullscreen in Browser'}</span>
+              <span>{ko ? 'GitHub Pages 새 탭에서 열기 (바로 공유)' : 'Open Public Share Page in New Tab'}</span>
             </a>
           </div>
         </aside>
