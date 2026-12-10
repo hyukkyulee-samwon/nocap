@@ -1,13 +1,4 @@
-interface Props {
-  size?: number;
-  className?: string;
-}
-
-/**
- * nocap brand mark: Teenage Engineering / Dieter Rams inspired Analog VU Meter
- * with the needle pushed past the orange redline ("no cap").
- */
-export function LogoMark({ size = 24, className = '' }: Props) {
+export function LogoMark({ size = 24, className = '' }: { size?: number; className?: string }) {
   return (
     <img
       src="/app-icon.png?v=1.2.4"
