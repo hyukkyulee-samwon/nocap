@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from '
 import type { CSSProperties, ReactNode } from 'react';
 import {
   ArrowRight, Ban, CalendarClock, Check, ChevronDown, ChevronRight, CircleCheck, Copy, ExternalLink,
-  Eye, Gift, Info, KeyRound, Loader2, Play, Repeat, Save, ShieldCheck, Terminal, Trash2, TriangleAlert, Users, Wallet, X,
+  Eye, EyeOff, Gift, Info, KeyRound, Loader2, Play, Repeat, Save, ShieldCheck, Terminal, Trash2, TriangleAlert, Users, Wallet, X,
 } from 'lucide-react';
 import type { Lang } from '../i18n';
 import type { AccountPerksSummary, ApiCreditVaultMeta, InstalledBrowser, PublicAccount, SubscriptionPerk } from '../types';
@@ -14,7 +14,6 @@ import { maskIdentity, providerMeta } from '../utils';
 import { fmtUsd, okPillStyle as okPill, perMonth, perkGroup, type PerkGroup, warnPillStyle as warnPill } from './AccountPerksStrip';
 import { inputStyle, ModalShell, Notice, primaryStyle, tr, useEscape, useLatest } from './modalShared';
 
-const QUICK_PREVIEW_OPTS = (['KR', 'US', 'JP', 'UK', 'DE'] as const).map((c) => countryOption(c));
 const EMPTY_PREVIEW = { country: null as string | null, summary: null as AccountPerksSummary | null, loading: false, error: null as string | null };
 
 const S_INK: CSSProperties = { color: 'var(--ink)' };
@@ -126,10 +125,14 @@ function PerksModalInner({
   const [actionError, setActionError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [guideOverrides, setGuideOverrides] = useState<Record<string, boolean>>({});
+  const [unlinkedOnly, setUnlinkedOnly] = useState(false);
+  const [vaultOps, setVaultOps] = useState(0);
   const previewReq = useRef(0);
 
   const busy = saving !== null;
-  useEscape(true, onClose, () => busy);
+  const closeLocked = busy || vaultOps > 0; // never close mid Keychain save/delete
+  useEscape(true, onClose, () => closeLocked);
+  const trackVault = useCallback((p: Promise<void>) => { setVaultOps((n) => n + 1); return p.finally(() => setVaultOps((n) => n - 1)); }, []);
 
   const selectedBrowser = browserDraft && browserDraft.base === account.preferred_browser ? browserDraft.val : (account.preferred_browser ?? 'default');
   const browserRef = useLatest(selectedBrowser);
@@ -193,18 +196,21 @@ function PerksModalInner({
 
   const rowCtx = useMemo<PerkRowCtx>(() => ({
     lang, privacy, apiVault: account.api_credit_vault, onOpenApiStudio,
-    onSaveApiKey: onSaveApiKey ? (key: string) => onSaveApiKey(account.id, key) : undefined,
-    onDeleteApiKey: onDeleteApiKey ? () => onDeleteApiKey(account.id) : undefined,
+    onSaveApiKey: onSaveApiKey ? (key: string) => trackVault(onSaveApiKey(account.id, key)) : undefined,
+    onDeleteApiKey: onDeleteApiKey ? () => trackVault(onDeleteApiKey(account.id)) : undefined,
     onToggleExpanded: toggleExpanded, onToggleGuide: toggleGuide, onToggleClaim: toggleClaim, onOpen: openPerk,
-  }), [lang, privacy, account.api_credit_vault, account.id, onOpenApiStudio, onSaveApiKey, onDeleteApiKey, toggleExpanded, toggleGuide, toggleClaim, openPerk]);
+  }), [lang, privacy, account.api_credit_vault, account.id, onOpenApiStudio, onSaveApiKey, onDeleteApiKey, trackVault, toggleExpanded, toggleGuide, toggleClaim, openPerk]);
 
   const installedBrowsers = useMemo(() => (browsers ?? []).filter((b) => b.installed), [browsers]);
 
   const groups = useMemo(() => {
     const out: Record<PerkGroup, SubscriptionPerk[]> = { available: [], caveat: [], unavailable: [] };
-    for (const p of summary?.items ?? []) out[perkGroup(p)].push(p);
+    for (const p of summary?.items ?? []) {
+      const g = perkGroup(p);
+      if (!unlinkedOnly || (p.requires_claim && !p.claimed && g !== 'unavailable')) out[g].push(p);
+    }
     return { available: sortPerks(out.available), caveat: sortPerks(out.caveat), unavailable: out.unavailable };
-  }, [summary]);
+  }, [summary, unlinkedOnly]);
 
   const diff = useMemo<PreviewDiff | null>(() => {
     if (!previewActive || !preview.summary || !saved) return null;
@@ -245,7 +251,7 @@ function PerksModalInner({
   const spin = <Loader2 className="h-3.5 w-3.5 animate-spin" style={S_MUTED} aria-hidden />;
 
   return (
-    <ModalShell onClose={onClose} canClose={() => !busy} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border shadow-xl text-[var(--ink)]">
+    <ModalShell onClose={onClose} canClose={() => !closeLocked} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border shadow-xl text-[var(--ink)]">
       <div className="flex items-start justify-between gap-3 border-b px-5 pb-3.5 pt-4" style={S_BORDER}>
         <div className="min-w-0">
           <div className="flex items-center gap-2">
@@ -270,7 +276,7 @@ function PerksModalInner({
             )}
           </div>
         </div>
-        <button type="button" disabled={busy} onClick={() => !busy && onClose()} aria-label={t('닫기', 'Close')} className="cursor-pointer rounded-md p-1 transition hover:opacity-70 disabled:cursor-default disabled:opacity-40" style={S_MUTED}>
+        <button type="button" disabled={closeLocked} onClick={() => !closeLocked && onClose()} aria-label={t('닫기', 'Close')} className="cursor-pointer rounded-md p-1 transition hover:opacity-70 disabled:cursor-default disabled:opacity-40" style={S_MUTED}>
           <X className="h-4 w-4" />
         </button>
       </div>
@@ -282,7 +288,7 @@ function PerksModalInner({
               <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold" style={S_SEC}>
                 <Eye className="h-3 w-3" aria-hidden />{t('다른 국가 미리보기', 'Preview country')}
               </span>
-              {QUICK_PREVIEW_OPTS.map((opt) => {
+              {COUNTRY_OPTIONS.map((opt) => {
                 const isCurrent = opt.code === effectiveCode;
                 const isSelected = preview.country ? opt.code === preview.country : isCurrent;
                 return (
@@ -367,10 +373,23 @@ function PerksModalInner({
               ))}
             </div>
 
+            {(summary.unclaimed_action_count > 0 || unlinkedOnly) && (
+              <button type="button" aria-pressed={unlinkedOnly} onClick={() => setUnlinkedOnly((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85" style={unlinkedOnly ? primaryPill : outlineBtn}>
+                {t('미연동만 보기', 'Unlinked only')}<span className="font-mono-num">{summary.unclaimed_action_count}</span>
+              </button>
+            )}
+
             {actionsLocked && previewActive && (
               <p className="flex items-center gap-1.5 text-[11px]" style={S_MUTED}>
                 <Eye className="h-3 w-3 shrink-0" aria-hidden />
                 {t('미리보기 중에는 연동 표시·페이지 열기가 비활성화됩니다. 이 국가로 저장하면 사용할 수 있습니다.', 'Linking and opening pages are disabled while previewing. Save this country to act on these perks.')}
+              </p>
+            )}
+
+            {unlinkedOnly && groups.available.length === 0 && groups.caveat.length === 0 && (
+              <p className="rounded-xl border px-4 py-6 text-center text-xs" style={{ ...S_BORDER, ...S_MUTED }}>
+                {t('모든 연동 필요 혜택이 연결되었습니다.', 'All action-required perks are linked.')}
               </p>
             )}
 
@@ -411,7 +430,7 @@ function PerksModalInner({
           )}
           {t('· 지역별 제공 정책은 예고 없이 바뀔 수 있으니 실제 적용 여부는 각 서비스에서 확인하세요.', '· Regional availability can change without notice — confirm on each provider’s page.')}
         </p>
-        <button type="button" disabled={busy} onClick={() => !busy && onClose()} className="shrink-0 cursor-pointer rounded-lg border px-4 py-2 text-xs font-medium transition hover:opacity-80 disabled:cursor-default disabled:opacity-40" style={{ borderColor: 'var(--border-strong)', ...S_SEC }}>
+        <button type="button" disabled={closeLocked} onClick={() => !closeLocked && onClose()} className="shrink-0 cursor-pointer rounded-lg border px-4 py-2 text-xs font-medium transition hover:opacity-80 disabled:cursor-default disabled:opacity-40" style={{ borderColor: 'var(--border-strong)', ...S_SEC }}>
           {t('닫기', 'Close')}
         </button>
       </div>
@@ -593,6 +612,8 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
   const t = tr(ko);
   const { apiVault, privacy, onOpenApiStudio, onSaveApiKey, onDeleteApiKey } = ctx;
   const [copied, armCopied] = useTransientFlag(1800);
+  const [copyFailed, armCopyFailed] = useTransientFlag(3500);
+  const [reveal, setReveal] = useState(false);
   const [confirmDelete, armConfirmDelete, clearConfirmDelete] = useTransientFlag(3500);
   const [keyDraft, setKeyDraft] = useState('');
   const [keyOp, setKeyOp] = useState<'save' | 'del' | null>(null);
@@ -617,7 +638,7 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
     await runVaultOp('del', onDeleteApiKey, 'API 키를 삭제하지 못했습니다.', 'Could not remove API key.');
   };
 
-  const handleCopy = async () => { try { await navigator.clipboard.writeText(guide.snippet); armCopied(); } catch { /* clipboard unavailable */ } };
+  const handleCopy = async () => { try { await navigator.clipboard.writeText(guide.snippet); armCopied(); } catch { armCopyFailed(); } };
 
   const scopeLists = [
     { key: 'covers', Icon: Check, color: 'var(--ok-ink)', textStyle: S_SEC, title: t('사용 가능', 'Covered'), items: guide.covers },
@@ -685,12 +706,18 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
                 {onSaveApiKey && (
                   <>
                     <input
-                      type="password" aria-label={t('API 키 입력', 'API key input')} value={keyDraft}
+                      type={reveal && !privacy ? 'text' : 'password'} aria-label={t('API 키 입력', 'API key input')} value={keyDraft}
                       onChange={(e) => { setKeyDraft(e.target.value); if (vaultError) setVaultError(null); }}
                       onKeyDown={(e) => { if (e.key === 'Enter' && keyDraft.trim() && keyOp !== 'save') { e.preventDefault(); void handleSaveKey(); } }}
                       autoComplete="off" spellCheck={false} placeholder={KEY_PLACEHOLDER[perk.id] ?? 'AIzaSy...'}
                       className="min-w-[12rem] flex-1 rounded-lg border px-2.5 py-1 font-mono text-[11px]" style={inputStyle}
                     />
+                    {!privacy && (
+                      <button type="button" onClick={() => setReveal((v) => !v)} aria-pressed={reveal} aria-label={reveal ? t('키 숨기기', 'Hide key') : t('키 보기', 'Show key')}
+                        className="cursor-pointer rounded-md p-1 transition hover:opacity-70" style={S_MUTED}>
+                        {reveal ? <EyeOff className="h-3.5 w-3.5" aria-hidden /> : <Eye className="h-3.5 w-3.5" aria-hidden />}
+                      </button>
+                    )}
                     <ActionBtn variant="primary" busy={keyOp === 'save'} disabled={!keyDraft.trim()} onClick={() => void handleSaveKey()} icon={<KeyRound className="h-3 w-3" aria-hidden />}>{t('Keychain 저장 · 테스트', 'Save & verify')}</ActionBtn>
                   </>
                 )}
@@ -723,9 +750,9 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
       <div className="overflow-hidden rounded-lg border" style={S_CARD_SURFACE}>
         <div className="flex items-center justify-between gap-2 border-b px-2.5 py-1 text-[10px] font-medium" style={{ ...S_BORDER, ...S_MUTED }}>
           <span className="truncate">{guide.snippetLabel}</span>
-          <button type="button" onClick={() => void handleCopy()} className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition hover:opacity-80" style={{ color: copied ? 'var(--ok-ink)' : 'var(--ink-secondary)' }}>
+          <button type="button" onClick={() => void handleCopy()} className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition hover:opacity-80" style={{ color: copied ? 'var(--ok-ink)' : copyFailed ? 'var(--danger-ink)' : 'var(--ink-secondary)' }}>
             {copied ? <Check className="h-2.5 w-2.5" aria-hidden /> : <Copy className="h-2.5 w-2.5" aria-hidden />}
-            {copied ? t('복사됨', 'Copied') : t('복사', 'Copy')}
+            {copied ? t('복사됨', 'Copied') : copyFailed ? t('복사 실패 — 직접 선택해 복사하세요', 'Copy failed — select & copy manually') : t('복사', 'Copy')}
           </button>
         </div>
         <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[10.5px] leading-relaxed" style={S_INK}><code>{guide.snippet}</code></pre>

@@ -8,7 +8,7 @@ import { api, HttpError } from '../api';
 import type { Lang } from '../i18n';
 import type {
   ApiCreditAccountSummary, BurnRecommendation, ChatItem, CreateHarnessThreadRequest, GitStatusInfo,
-  HarnessThreadSummary, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount,
+  HarnessThreadSummary, ManagedWorktreeInfo, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount,
   SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage,
 } from '../types';
 import { is5hSessionWindow, isAggregateWeeklyWindow, maskIdentity, resolveSession5hMode } from '../utils';
@@ -40,7 +40,8 @@ const barTool = 'cursor-pointer rounded-md p-1 text-[var(--ink-secondary)] trans
 const warnBox = 'rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]';
 const dangerBox = 'rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-xs text-[var(--danger-ink)]';
 const primaryBtn = 'cursor-pointer rounded-lg bg-[var(--btn-primary-bg)] text-[var(--btn-primary-ink)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:cursor-default disabled:opacity-40';
-const metaChip = 'hidden min-w-0 shrink items-center gap-1 rounded-[5px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
+const chipBase = 'min-w-0 shrink items-center gap-1 rounded-[5px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
+const metaChip = 'hidden ' + chipBase;
 
 export type SessionsNavigation = { kind: 'new' | 'pairing' } | { kind: 'thread'; threadId: string };
 type ApiSessionLaunch = { provider: ProviderKind; accountId: string; seq: number; commandId: string };
@@ -207,14 +208,45 @@ function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown) {
   return cwd && loaded?.cwd === cwd ? loaded.git : undefined;
 }
 
+type WtMenu = { list?: ManagedWorktreeInfo[] | null; busy?: boolean; msg?: string };
 const GitBadge = memo(function GitBadge({ cwd, refreshKey, privacy, ko }: { cwd?: string | null; refreshKey?: unknown; privacy: boolean; ko: boolean }) {
   const git = useGitStatus(cwd, refreshKey), wt = detectWorktree(cwd);
+  const [menu, setMenu] = useState<WtMenu | null>(null), box = useRef<HTMLSpanElement>(null), open = menu !== null;
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setMenu(null); };
+    document.addEventListener('pointerdown', away); return () => document.removeEventListener('pointerdown', away);
+  }, [open]);
   if (!git?.is_git_repo && !wt) return null;
   const iso = !!wt || !!git?.is_worktree, branch = git?.is_git_repo ? git.branch || L(ko, 'detached HEAD', '분리된 HEAD') : wt?.slug, dirty = git?.dirty_files ?? 0;
-  return <span title={(iso ? L(ko, 'Isolated Git worktree', '격리된 Git Worktree') : L(ko, 'Git branch', 'Git 브랜치')) + (privacy ? '' : ' · ' + branch) + (dirty ? L(ko, ` · ${dirty} uncommitted`, ` · 미커밋 ${dirty}개`) : '')} className={`${metaChip} max-w-44 @[440px]:inline-flex`}>
-    {iso ? <span aria-hidden="true" className="text-[10px]">🌿</span> : <GitBranch size={11} aria-hidden="true" className="shrink-0"/>}
-    <span className="truncate font-mono-num">{privacy ? (iso ? 'worktree' : 'branch') : branch}</span>
-    {dirty > 0 && <span className="shrink-0 font-mono-num text-[var(--warn-ink)]">±{dirty}</span>}
+  const root = git?.repo_root ?? wt?.repoRoot, wtPath = wt ? `${wt.repoRoot}/.nocap-worktrees/${wt.slug}` : null;
+  const load = (msg?: string) => root ? api.listManagedWorktrees(root).then(list => setMenu(m => m && { list, msg }), () => setMenu(m => m && { list: null, msg })) : setMenu(m => m && { list: null, msg });
+  const act = (fn: () => Promise<string>) => {
+    setMenu(m => m && { ...m, busy: true, msg: undefined });
+    fn().then(msg => { gitCache.clear(); void load(msg); },
+      e => setMenu(m => m && { ...m, busy: false, msg: e instanceof HttpError && e.status === 404 ? L(ko, 'Needs a newer nocap backend.', '최신 nocap 백엔드가 필요합니다.') : failText(e, ko, privacy) }));
+  };
+  const orphans = menu?.list?.filter(w => w.orphan).length ?? 0, off = !!menu?.busy || menu?.list === null;
+  const item = 'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--surface-hover)] disabled:cursor-default disabled:opacity-45';
+  return <span ref={box} className="relative hidden min-w-0 shrink @[440px]:inline-flex" onKeyDown={e => { if (e.key === 'Escape') setMenu(null); }}>
+    <button type="button" aria-haspopup="menu" aria-expanded={open} onClick={() => { if (open) setMenu(null); else { setMenu({}); void load(); } }}
+      title={(iso ? L(ko, 'Isolated Git worktree', '격리된 Git Worktree') : L(ko, 'Git branch', 'Git 브랜치')) + (privacy ? '' : ' · ' + branch) + (dirty ? L(ko, ` · ${dirty} uncommitted`, ` · 미커밋 ${dirty}개`) : '')}
+      className={`${chipBase} inline-flex max-w-44 cursor-pointer hover:bg-[var(--surface-hover)]`}>
+      {iso ? <span aria-hidden="true" className="text-[10px]">🌿</span> : <GitBranch size={11} aria-hidden="true" className="shrink-0"/>}
+      <span className="truncate font-mono-num">{privacy ? (iso ? 'worktree' : 'branch') : branch}</span>
+      {dirty > 0 && <span className="shrink-0 font-mono-num text-[var(--warn-ink)]">±{dirty}</span>}
+    </button>
+    {menu && <div role="menu" className="absolute left-0 top-full z-30 mt-1 w-60 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 text-[11px] text-[var(--ink)] shadow-lg">
+      {wtPath && <button type="button" role="menuitem" disabled={off || dirty > 0} className={item} title={dirty > 0 ? L(ko, 'Commit changes first', '먼저 변경 사항을 커밋하세요') : undefined}
+        onClick={() => act(async () => { const r = await api.mergeWorktree(wtPath); return privacy ? L(ko, 'Merged into base branch.', '기준 브랜치에 병합했습니다.') : r.message || `${r.merged_branch} → ${r.base_branch}`; })}>
+        {L(ko, 'Merge worktree into base', 'Worktree를 기준 브랜치에 병합')}<GitFork size={12} aria-hidden="true" className="shrink-0 rotate-180"/>
+      </button>}
+      <button type="button" role="menuitem" disabled={off || !root || (menu.list !== undefined && orphans === 0)} className={item}
+        onClick={() => act(async () => { const r = await api.pruneOrphanWorktrees(root!); return L(ko, `Pruned ${r.removed.length} orphan worktree(s).`, `고아 Worktree ${r.removed.length}개를 정리했습니다.`); })}>
+        {L(ko, 'Prune orphan worktrees', '고아 Worktree 정리')}<span className="font-mono-num text-[var(--ink-muted)]">{menu.list === undefined ? '…' : orphans}</span>
+      </button>
+      {(menu.list === null || menu.msg) && <p role="status" className="px-2 pt-1 text-[10.5px] text-[var(--ink-secondary)]">{menu.msg ?? L(ko, 'Worktree tools need a newer nocap backend.', 'Worktree 도구는 최신 nocap 백엔드가 필요합니다.')}</p>}
+    </div>}
   </span>;
 });
 

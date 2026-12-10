@@ -1,14 +1,14 @@
 import { memo, useCallback, useId, useMemo, useState, type ButtonHTMLAttributes } from 'react';
-import { ArrowLeftRight, CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List, LoaderCircle } from 'lucide-react';
-import type { ProviderKind, PublicAccount, TimelineEvent } from '../types';
+import { ArrowLeftRight, CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List, LoaderCircle, Zap } from 'lucide-react';
+import type { AutoRedeemStatusSummary, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 import { TEXT, pick, tr, type Lang } from '../i18n';
 import {
-  computeHeatLevel, formatBurnDeadlineReason, formatCalendarDate, formatMoney, formatShortDate,
-  formatTokens, getLocalTimeZoneShort, maskIdentity, providerMeta, TIMELINE_HEAT_STEPS, useNow,
+  computeHeatLevel, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney, formatShortDate,
+  formatTokens, getLocalTimeZoneShort, maskIdentity, providerMeta, RelativeTime, TIMELINE_HEAT_STEPS, useNow,
 } from '../utils';
 
 interface Props {
-  events: TimelineEvent[]; accounts: PublicAccount[]; lang: Lang; privacy: boolean;
+  events: TimelineEvent[]; accounts: PublicAccount[]; lang: Lang; privacy: boolean; autoRedeem?: AutoRedeemStatusSummary | null;
   onSelectAccount: (id: string) => void; onToggleAutoRenew?: (acc: PublicAccount) => void;
   activatingId?: string | null; onActivateAccount?: (acc: PublicAccount) => void;
 }
@@ -650,7 +650,28 @@ const Agenda = memo(function Agenda({ items, lang, onSelectAccount }: { items: I
   );
 });
 
-export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount }: Props) {
+/** Armed auto-redeem status: next trigger, target, Mac sleep caveat, and last attempt / skip reason. */
+export const AutoRedeemStatusPill = memo(function AutoRedeemStatusPill({ status: s, lang, privacy }: { status?: AutoRedeemStatusSummary | null; lang: Lang; privacy: boolean }) {
+  if (!s || s.armed_count <= 0) return null;
+  const t = tr(lang);
+  const who = [s.next_provider && providerMeta(s.next_provider).name, maskIdentity(s.next_account_label, privacy)].filter(Boolean).join(' · ');
+  const last = [s.last_attempt_outcome, s.last_attempt_error].filter(Boolean).join(': ');
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-lg border border-(--border) bg-(--surface-subtle) px-2.5 py-1.5 text-[11px] text-(--ink-secondary)">
+      <Zap aria-hidden="true" className="size-3.5" style={{ color: WARN }} />
+      <span className="font-semibold text-(--ink)">{t(`리셋권 자동 사용 대기 ${s.armed_count}건`, `Auto-redeem armed ×${s.armed_count}`)}</span>
+      {s.next_trigger_at && <span className="tabular-nums">· <Countdown iso={s.next_trigger_at} lang={lang} /> ({formatShortDate(s.next_trigger_at, lang, true)})</span>}
+      {who && <span className="wrap-anywhere">· {who}</span>}
+      <span className="font-medium" style={{ color: s.keep_awake_active ? WARN : DANGER }}>
+        · {s.keep_awake_active ? t('Mac 깨우기 유지 중 (뚜껑 닫기/전원 종료 주의)', 'Keeping Mac awake (lid close / shutdown cancels)') : t('만료 전 Mac 켜짐·잠자기 해제 필요', 'Keep Mac on & awake until expiry')}
+      </span>
+      {s.next_skip_reason && <span className="wrap-anywhere" style={{ color: WARN }}>· {t('건너뜀', 'Skipped')}: {s.next_skip_reason}</span>}
+      {last && <span className="wrap-anywhere text-(--ink-muted)">· {t('최근 시도', 'Last attempt')} {s.last_attempt_at && <RelativeTime iso={s.last_attempt_at} lang={lang} />}: {last}</span>}
+    </div>
+  );
+});
+
+export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, autoRedeem, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
   const [horizon, setHorizon] = useState<Horizon>(() => readStored(STORAGE_KEY, v => horizons.find(d => d === Number(v)) ?? 14, 14));
@@ -699,6 +720,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
           </div>
         </div>
         <Legend lang={lang} hasFinalCycle={hasFinalCycle} />
+        <AutoRedeemStatusPill status={autoRedeem} lang={lang} privacy={privacy} />
       </header>
 
       {items.length === 0 ? (
