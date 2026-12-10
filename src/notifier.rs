@@ -107,6 +107,7 @@ pub fn drain_pending_notifications() -> Vec<PendingNotification> {
 #[derive(Default)]
 struct NotifierState {
     sent: HashMap<String, DateTime<Utc>>,
+    known_accounts: HashSet<String>,
     prev_session: HashMap<(String, String), f64>,
     prev_weekly: HashMap<String, (f64, Option<DateTime<Utc>>)>,
     seen_official_resets: Option<HashSet<String>>,
@@ -116,7 +117,41 @@ struct NotifierState {
     prev_extra_credits: HashMap<String, f64>,
 }
 
+fn sent_key_belongs_to_account(key: &str, id: &str) -> bool {
+    let matches_sep = |prefix: &str, sep: &str| {
+        key.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(id)).is_some_and(|tail| tail.starts_with(sep))
+    };
+    key.strip_prefix("extra-credits-burn-") == Some(id)
+        || key.strip_prefix("priority-top-") == Some(id)
+        || matches_sep("recovery-", "::")
+        || matches_sep("banked-grant-", "-")
+        || matches_sep("banked-24h-", "-")
+        || matches_sep("sub-end-", "-")
+        || matches_sep("renewal-", "-")
+        || matches_sep("perk-credit-", "-")
+        || matches_sep("countdown-", "-")
+        || matches_sep("evap-5h-", "-")
+        || matches_sep("evap-7d-", "-")
+}
+
 impl NotifierState {
+    fn prune_deleted_accounts(&mut self, live: &HashSet<&str>) {
+        let deleted: Vec<String> = self.known_accounts.iter().filter(|id| !live.contains(id.as_str())).cloned().collect();
+        for &id in live {
+            if !self.known_accounts.contains(id) { self.known_accounts.insert(id.to_owned()); }
+        }
+        if deleted.is_empty() { return; }
+        for id in &deleted { self.known_accounts.remove(id); }
+        self.prev_session.retain(|(aid, _), _| live.contains(aid.as_str()));
+        self.prev_weekly.retain(|k, _| k.split_once("::").is_some_and(|(aid, _)| live.contains(aid)));
+        self.prev_banked_counts.retain(|aid, _| live.contains(aid.as_str()));
+        self.prev_extra_credits.retain(|aid, _| live.contains(aid.as_str()));
+        if self.prev_top_rec.as_ref().is_some_and(|(id, _)| !live.contains(id.as_str())) {
+            self.prev_top_rec = None;
+        }
+        self.sent.retain(|k, _| !deleted.iter().any(|id| sent_key_belongs_to_account(k, id)));
+    }
+
     fn should_fire(&mut self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
         if self.sent.len() > 256 {
             self.sent.retain(|_, ts| (now - *ts).num_hours() < 72);
@@ -175,6 +210,8 @@ impl Notifier {
             return Vec::new();
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live: HashSet<&str> = dashboard.accounts.iter().map(|a| a.id.as_str()).collect();
+        st.prune_deleted_accounts(&live);
         let mut fired = Vec::new();
         for acc in &dashboard.accounts {
             self.eval_account(&mut st, acc, settings, now, &mut fired);
@@ -400,6 +437,8 @@ impl Notifier {
             return (Vec::new(), Vec::new());
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live: HashSet<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+        st.prune_deleted_accounts(&live);
         let (mut fired, mut refresh_ids, mut refresh_seen) = (Vec::new(), Vec::new(), HashSet::new());
 
         for acc in accounts.iter().filter(|a| a.enabled) {
@@ -751,5 +790,42 @@ mod tests {
 
         let c = coalesce_alerts((1..=5).map(|i| (format!("T{i}"), format!("B{i}"))).collect());
         assert!(c.len() == 3 && c[2].0.contains("3건") && c[2].1.contains("T5"));
+    }
+
+    #[test]
+    fn prunes_stale_baseline_and_cooldown_keys_for_deleted_accounts() {
+        let s = NotificationSettings::default();
+        let n = Notifier::new();
+        let now = Utc::now();
+        let mut a1 = make_acc(10.0, 18_000, "Session (5h)", 3600);
+        (a1.id, a1.extra_credits_balance) = ("acc-del".into(), Some(20.0));
+        a1.windows.push(QuotaWindow { id: "w7".into(), label: "Weekly (7d)".into(), remaining_percent: Some(50.0), used_percent: Some(50.0), window_seconds: Some(604_800), resets_at: Some(now + Duration::days(3)), extra_note: None });
+        let mut a2 = make_acc(50.0, 18_000, "Session (5h)", 3600);
+        (a2.id, a2.extra_credits_balance) = ("acc-keep".into(), Some(15.0));
+
+        let d1 = build_dashboard(&PersistedStore { accounts: vec![a1, a2.clone()], ..Default::default() }, NewsSnapshot::default(), "ko");
+        n.evaluate_at(&d1, &s, now);
+        {
+            let mut st = n.state.lock().unwrap();
+            st.sent.insert("recovery-acc-del::w1".into(), now);
+            st.sent.insert("extra-credits-burn-acc-del".into(), now);
+            st.sent.insert("countdown-acc-del-w1-1-5".into(), now);
+            st.sent.insert("recovery-acc-keep::w1".into(), now);
+            st.sent.insert("codex-prob-50".into(), now);
+            st.prev_top_rec = Some(("acc-del".into(), 90.0));
+        }
+
+        // Delete acc-del; keep only acc-keep.
+        let d2 = build_dashboard(&PersistedStore { accounts: vec![a2], ..Default::default() }, NewsSnapshot::default(), "ko");
+        n.evaluate_at(&d2, &s, now + Duration::minutes(1));
+
+        let st = n.state.lock().unwrap();
+        assert!(!st.prev_session.keys().any(|(id, _)| id == "acc-del") && st.prev_session.keys().any(|(id, _)| id == "acc-keep"));
+        assert!(!st.prev_weekly.keys().any(|k| k.starts_with("acc-del::")));
+        assert!(!st.prev_banked_counts.contains_key("acc-del") && st.prev_banked_counts.contains_key("acc-keep"));
+        assert!(!st.prev_extra_credits.contains_key("acc-del") && st.prev_extra_credits.contains_key("acc-keep"));
+        assert_ne!(st.prev_top_rec.as_ref().map(|(id, _)| id.as_str()), Some("acc-del"));
+        assert!(!st.sent.contains_key("recovery-acc-del::w1") && !st.sent.contains_key("extra-credits-burn-acc-del") && !st.sent.contains_key("countdown-acc-del-w1-1-5"));
+        assert!(st.sent.contains_key("recovery-acc-keep::w1") && st.sent.contains_key("codex-prob-50"));
     }
 }

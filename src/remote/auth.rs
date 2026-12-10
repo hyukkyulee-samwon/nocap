@@ -77,6 +77,7 @@ struct Records {
 }
 
 const LAST_SEEN_FLUSH_SECS: u64 = 60;
+const MAX_INVITES: usize = 8;
 
 struct Inner {
     persist_lock: Mutex<()>,
@@ -169,12 +170,22 @@ impl RemoteAuthStore {
 
     pub fn clear_invites(&self) { self.0.records.write().unwrap().invites.clear(); }
 
+    #[allow(dead_code)]
     pub fn create_invite(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool) -> RemotePairingInvite {
+        self.create_invite_with(endpoint, ttl_secs, allow_write, allow_approvals, false)
+    }
+
+    /// `keep_existing` pairs several phones at once: earlier unexpired invites stay valid (oldest evicted past [`MAX_INVITES`]).
+    pub fn create_invite_with(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool, keep_existing: bool) -> RemotePairingInvite {
         let (code, ttl) = (random_id::<16>(), Duration::from_secs(ttl_secs));
         let expires_at = TimeDelta::from_std(ttl).ok().and_then(|d| Utc::now().checked_add_signed(d)).unwrap_or(DateTime::<Utc>::MAX_UTC);
         {
             let mut r = self.0.records.write().unwrap();
-            r.invites.clear();
+            if keep_existing { r.invites.retain(|_, i| i.created.elapsed() < i.ttl); } else { r.invites.clear(); }
+            while r.invites.len() >= MAX_INVITES {
+                let Some(oldest) = r.invites.iter().min_by_key(|(_, i)| i.created).map(|(k, _)| *k) else { break };
+                r.invites.remove(&oldest);
+            }
             r.invites.insert(digest(&code), Invite { redeemed_device: None, created: Instant::now(), ttl, allow_write, allow_approvals });
         }
         let query = url::form_urlencoded::Serializer::new(String::new())
@@ -358,4 +369,24 @@ impl RateLimiter {
         true
     }
     #[cfg(test)] #[allow(dead_code)] pub fn source_count(&self) -> usize { self.buckets.lock().unwrap().1.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_invites_are_retained_up_to_cap_and_evict_oldest() {
+        let auth = RemoteAuthStore::new();
+        let invites: Vec<_> = (0..=MAX_INVITES)
+            .map(|_| auth.create_invite_with("https://fixture.invalid", 60, true, false, true))
+            .collect();
+        // Oldest invite (index 0) was evicted when the (MAX_INVITES + 1)-th arrived.
+        assert!(matches!(auth.redeem_invite(&invites[0].code, "Old"), Err(AuthError::Unauthorized)));
+        // Remaining MAX_INVITES are all concurrently redeemable.
+        for (i, inv) in invites[1..].iter().enumerate() {
+            assert!(auth.redeem_invite(&inv.code, &format!("Phone-{i}")).is_ok());
+        }
+        assert_eq!(auth.devices().len(), MAX_INVITES);
+    }
 }

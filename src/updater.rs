@@ -3,7 +3,8 @@ use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex, OnceLock}, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{cmp::Ordering, collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex, OnceLock}, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::RwLock};
 
 pub const GITHUB_REPO: &str = "hyukkyulee-samwon/nocap";
@@ -99,7 +100,13 @@ pub struct UpdatePrefsReq {
     pub auto_install_releases: Option<bool>,
 }
 
-pub struct UpdateManager { inner: RwLock<UpdateStatus> }
+type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub struct UpdateManager {
+    inner: RwLock<UpdateStatus>,
+    busy_check: StdMutex<Option<BusyCheck>>,
+    checksums_url: RwLock<Option<String>>,
+}
 
 fn prefs_path() -> Option<PathBuf> { dirs::data_local_dir().or_else(dirs::home_dir).map(|d| d.join("nocap/updater.json")) }
 
@@ -132,13 +139,103 @@ fn detect_app_bundle() -> Option<PathBuf> {
     apps.is_dir().then_some(apps)
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = raw.trim().trim_start_matches(['v', 'V']).split('-').next()?.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next().unwrap_or("0").parse().ok()?, parts.next().unwrap_or("0").parse().ok()?))
+#[derive(Debug, PartialEq, Eq)]
+enum PreId { Num(u64), Str(String) }
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Str(_)) => Ordering::Less,
+            (Self::Str(_), Self::Num(_)) => Ordering::Greater,
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+        }
+    }
+}
+impl PartialOrd for PreId { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+
+#[derive(Debug, PartialEq, Eq)]
+struct SemVer { major: u64, minor: u64, patch: u64, pre: Vec<PreId> }
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+impl PartialOrd for SemVer { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']).split('+').next()?;
+    let (core, pre_raw) = match clean.split_once('-') { Some((c, p)) => (c, Some(p)), None => (clean, None) };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() { return None; }
+    let mut pre = Vec::new();
+    if let Some(p) = pre_raw {
+        for id in p.split('.') {
+            if id.is_empty() { return None; }
+            pre.push(if id.bytes().all(|b| b.is_ascii_digit()) { PreId::Num(id.parse().ok()?) } else { PreId::Str(id.to_owned()) });
+        }
+    }
+    Some(SemVer { major, minor, patch, pre })
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     matches!((parse_semver(latest), parse_semver(current)), (Some(l), Some(c)) if l > c)
+}
+
+fn select_checksums_asset_url(assets: &[Value]) -> Option<String> {
+    assets.iter().find_map(|a| {
+        let name = a.get("name").and_then(Value::as_str)?;
+        (name.eq_ignore_ascii_case("SHA256SUMS") || name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+            .then(|| a.get("browser_download_url").and_then(Value::as_str).map(str::to_owned))
+            .flatten()
+    })
+}
+
+fn verify_sha256sums(sums_text: &str, asset_name: &str, actual_hex: &str) -> Result<(), String> {
+    let mut expected: Option<&str> = None;
+    for line in sums_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else { continue };
+        let clean = raw_name.trim_start_matches('*').trim_start_matches("./").rsplit('/').next().unwrap_or(raw_name);
+        if clean.eq_ignore_ascii_case(asset_name) {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Invalid SHA256SUMS entry for {asset_name}"));
+            }
+            expected = Some(hash);
+            break;
+        }
+    }
+    let Some(exp) = expected else {
+        return Err(format!("SHA256SUMS does not contain an entry for {asset_name}"));
+    };
+    if !exp.eq_ignore_ascii_case(actual_hex) {
+        return Err(format!("SHA-256 mismatch for {asset_name} (expected {exp}, got {actual_hex})"));
+    }
+    Ok(())
+}
+
+async fn fetch_and_verify_checksums(http: &Client, sums_url: &str, asset_name: &str, actual_hex: &str) -> Result<(), String> {
+    if !sums_url.starts_with(&format!("https://github.com/{GITHUB_REPO}/releases/download/")) {
+        return Err("Refusing SHA256SUMS from untrusted URL".into());
+    }
+    let resp = http.get(sums_url).header(header::USER_AGENT, format!("nocap/{CURRENT_VERSION}"))
+        .timeout(Duration::from_secs(15)).send().await.map_err(|e| format!("SHA256SUMS download failed: {e}"))?;
+    if !resp.status().is_success() { return Err(format!("SHA256SUMS HTTP {}", resp.status())); }
+    let bytes = resp.bytes().await.map_err(|e| format!("SHA256SUMS read failed: {e}"))?;
+    if bytes.len() > 64 * 1024 { return Err("SHA256SUMS exceeds 64 KiB safety limit".into()); }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "SHA256SUMS is not valid UTF-8".to_owned())?;
+    verify_sha256sums(text, asset_name, actual_hex)
 }
 
 fn default_macos_asset_name() -> &'static str {
@@ -211,7 +308,27 @@ impl UpdateManager {
                 repo_dir: repo.map(|p| p.display().to_string()), prefs: load_prefs(),
                 updating: false, progress: None, last_error: None, checked_at: None,
             }),
+            busy_check: StdMutex::new(None),
+            checksums_url: RwLock::new(None),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_busy_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.busy_check.lock().unwrap_or_else(|e| e.into_inner()) = Some(check);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f())
+    }
+
+    fn should_auto_install(&self, st: &UpdateStatus) -> bool {
+        st.update_available
+            && st.prefs.auto_install_releases
+            && st.update_kind.as_deref() == Some("release")
+            && st.download_url.is_some()
+            && st.repo_dir.is_none()
+            && !self.is_busy()
     }
 
     pub async fn status(&self) -> UpdateStatus { self.inner.read().await.clone() }
@@ -235,7 +352,7 @@ impl UpdateManager {
             }
         }
         let ua = format!("nocap/{CURRENT_VERSION}");
-        let (mut latest_version, mut release_notes, mut download_url, mut last_error, mut rate_limited) = (None, None, None, None, false);
+        let (mut latest_version, mut release_notes, mut download_url, mut checksums_url, mut last_error, mut rate_limited) = (None, None, None, None, None, false);
         let mut release_url = Some(format!("https://github.com/{GITHUB_REPO}/releases"));
 
         match fetch_github_json_cached(http, &format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"), &ua, 8).await {
@@ -243,7 +360,10 @@ impl UpdateManager {
                 latest_version = val.get("tag_name").and_then(Value::as_str).map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned());
                 release_notes = val.get("body").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 if let Some(u) = val.get("html_url").and_then(Value::as_str) { release_url = Some(u.to_owned()); }
-                if let Some(a) = val.get("assets").and_then(Value::as_array) { download_url = select_macos_asset_url(a); }
+                if let Some(a) = val.get("assets").and_then(Value::as_array) {
+                    download_url = select_macos_asset_url(a);
+                    checksums_url = select_checksums_asset_url(a);
+                }
             }
             Err((rl, err_msg)) => {
                 rate_limited = rl;
@@ -279,6 +399,7 @@ impl UpdateManager {
         let can_apply_rel = download_url.is_some() || repo_dir.is_some();
         let update_available = (has_rel && can_apply_rel) || has_commit;
         let update_kind = if has_rel && can_apply_rel { Some("release".into()) } else if has_commit { Some("commit".into()) } else { None };
+        *self.checksums_url.write().await = checksums_url;
         let mut g = self.inner.write().await;
         (g.latest_version, g.latest_commit, g.update_available, g.update_kind) = (latest_version, latest_commit, update_available, update_kind);
         (g.release_notes, g.release_url, g.download_url, g.last_error, g.checked_at) = (release_notes, release_url, download_url, last_error, Some(Utc::now()));
@@ -289,7 +410,12 @@ impl UpdateManager {
         if !self.inner.read().await.prefs.auto_check { return; }
         let st = self.check_for_updates(http, true).await;
         if !st.update_available { return; }
-        if st.prefs.auto_install_releases && st.update_kind.as_deref() == Some("release") && st.download_url.is_some() && st.repo_dir.is_none() {
+        let wants_auto = st.prefs.auto_install_releases && st.update_kind.as_deref() == Some("release") && st.download_url.is_some() && st.repo_dir.is_none();
+        if wants_auto {
+            if !self.should_auto_install(&st) {
+                tracing::info!("Deferring auto-update v{} while active Harness turns or /v1 proxy streams are running", st.latest_version.as_deref().unwrap_or("latest"));
+                return;
+            }
             tracing::info!("Auto-installing new nocap release v{}...", st.latest_version.as_deref().unwrap_or("latest"));
             let _ = self.apply_update(http).await;
             return;
@@ -357,14 +483,22 @@ impl UpdateManager {
             .send().await.map_err(|e| format!("Download failed: {e}"))?;
         if !resp.status().is_success() { return Err(format!("Download HTTP {}", resp.status())); }
         if resp.content_length().is_some_and(|n| n > MAX_ZIP_BYTES) { return Err("Release archive exceeds 150 MB safety limit".into()); }
-        let (mut file, mut total) = (tokio::fs::File::create(&zip_path).await.map_err(|e| e.to_string())?, 0u64);
+        let (mut file, mut total, mut hasher) = (tokio::fs::File::create(&zip_path).await.map_err(|e| e.to_string())?, 0u64, Sha256::new());
         while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Read download failed: {e}"))? {
             total += chunk.len() as u64;
             if total > MAX_ZIP_BYTES { return Err("Release archive exceeds 150 MB safety limit".into()); }
+            hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         }
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);
+
+        let actual_hex = format!("{:x}", hasher.finalize());
+        if let Some(sums_url) = self.checksums_url.read().await.clone() {
+            self.set_progress("Verifying release SHA-256 checksum...").await;
+            let asset_name = url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or("");
+            fetch_and_verify_checksums(http, &sums_url, asset_name, &actual_hex).await?;
+        }
 
         self.set_progress("Extracting & verifying update...").await;
         let extract_dir = tmp_dir.join("extracted");
@@ -633,5 +767,54 @@ mod tests {
         let (url, client) = (format!("http://{addr}/rel"), Client::new());
         assert_eq!(fetch_github_json_cached(&client, &url, "nocap/test", 5).await.unwrap()["tag_name"], "v9.0");
         assert_eq!(fetch_github_json_cached(&client, &url, "nocap/test", 5).await.unwrap()["tag_name"], "v9.0");
+    }
+
+    #[test]
+    fn semver_prerelease_ordering_and_sha256sums_verification_work() {
+        let ordered = ["1.7.0-alpha", "1.7.0-alpha.1", "1.7.0-alpha.2", "1.7.0-alpha.10", "1.7.0-beta.1", "1.7.0-rc.1", "1.7.0", "1.7.1"];
+        for pair in ordered.windows(2) {
+            assert!(is_newer_version(pair[1], pair[0]), "expected {} > {}", pair[1], pair[0]);
+            assert!(!is_newer_version(pair[0], pair[1]), "expected !({} > {})", pair[0], pair[1]);
+        }
+        assert!(!is_newer_version("1.7.0+build.2", "1.7.0+build.1"));
+        assert!(parse_semver("1.7.0-").is_none() && parse_semver("1.7.0-rc..1").is_none());
+
+        let assets = vec![
+            serde_json::json!({"name": "nocap-macos-arm64.zip", "browser_download_url": "https://ex/a.zip"}),
+            serde_json::json!({"name": "SHA256SUMS", "browser_download_url": "https://ex/SHA256SUMS"}),
+        ];
+        assert_eq!(select_checksums_asset_url(&assets).as_deref(), Some("https://ex/SHA256SUMS"));
+
+        let good = format!("{:x}", Sha256::digest(b"release-zip-bytes"));
+        let sums = format!("# comment\n{}  ./nocap-macos-arm64.zip\n{} *nocap-macos-x86_64.zip\n", good.to_uppercase(), "0".repeat(64));
+        assert!(verify_sha256sums(&sums, "nocap-macos-arm64.zip", &good).is_ok());
+        assert!(verify_sha256sums(&sums, "nocap-macos-arm64.zip", &"f".repeat(64)).unwrap_err().contains("mismatch"));
+        assert!(verify_sha256sums(&sums, "missing.zip", &good).unwrap_err().contains("does not contain"));
+        assert!(verify_sha256sums("nothex  nocap-macos-arm64.zip\n", "nocap-macos-arm64.zip", &good).unwrap_err().contains("Invalid"));
+    }
+
+    #[tokio::test]
+    async fn busy_check_defers_auto_install_until_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mgr = UpdateManager::new();
+        let mut st = mgr.status().await;
+        st.update_available = true;
+        st.prefs.auto_install_releases = true;
+        st.update_kind = Some("release".into());
+        st.download_url = Some(format!("https://github.com/{GITHUB_REPO}/releases/download/v9.0.0/nocap-macos-arm64.zip"));
+        st.repo_dir = None;
+
+        // Default (no busy hook): allowed.
+        assert!(!mgr.is_busy() && mgr.should_auto_install(&st));
+
+        // Active Harness turn / proxy stream: deferred cleanly.
+        let busy = Arc::new(AtomicBool::new(true));
+        let b2 = Arc::clone(&busy);
+        mgr.set_busy_check(Arc::new(move || b2.load(Ordering::Relaxed)));
+        assert!(mgr.is_busy() && !mgr.should_auto_install(&st));
+
+        // Once idle: allowed again.
+        busy.store(false, Ordering::Relaxed);
+        assert!(!mgr.is_busy() && mgr.should_auto_install(&st));
     }
 }
