@@ -74,10 +74,19 @@ private struct NocapHealth: Decodable {
 }
 
 enum NocapEndpoint {
-    static let base = URL(string: "http://127.0.0.1:4747")!, port = 4747
+    static let base = URL(string: "http://127.0.0.1:4747/")!, port = 4747
     private static let pathAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
     static func api(_ path: String) -> URL { URL(string: "http://127.0.0.1:4747/api/\(path)") ?? base }
     static func pathSegment(_ v: String) -> String? { v.addingPercentEncoding(withAllowedCharacters: pathAllowed) }
+    static func matches(_ responseURL: URL?, requested: URL) -> Bool {
+        guard let r = responseURL else { return false }
+        let normPath: (URL) -> String = { $0.path.isEmpty ? "/" : $0.path }
+        return r.scheme?.lowercased() == requested.scheme?.lowercased()
+            && r.host?.lowercased() == requested.host?.lowercased()
+            && r.port == requested.port
+            && normPath(r) == normPath(requested)
+            && r.query == requested.query
+    }
     static func isLocalURL(_ url: URL) -> Bool {
         let h = url.host?.lowercased() ?? ""
         return url.scheme?.lowercased() == "http" && (h == "127.0.0.1" || h == "localhost") && url.port == port
@@ -2110,7 +2119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         var status = 0, outData: Data?, refused = false
         let task = URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)) { data, resp, err in
             lock.lock()
-            if let http = resp as? HTTPURLResponse { status = (http.url == url) ? http.statusCode : -1 }
+            if let http = resp as? HTTPURLResponse { status = NocapEndpoint.matches(http.url, requested: url) ? http.statusCode : -1 }
             outData = data
             if let e = err as NSError?, e.domain == NSURLErrorDomain, e.code == NSURLErrorCannotConnectToHost { refused = true }
             lock.unlock(); sem.signal()
@@ -2223,6 +2232,12 @@ private func testNativeShell() throws {
     guard case .unchanged = cache.process(TRSetupStatus.self, key: "setup", data: body, response: r200, error: nil) else { preconditionFailure() }
     guard case .unchanged = cache.process(TRSetupStatus.self, key: "setup", data: nil, response: r304, error: nil) else { preconditionFailure() }
     precondition(NocapEndpoint.pathSegment("acct/1?x=2") == "acct%2F1%3Fx%3D2")
+    precondition(NocapEndpoint.base.absoluteString == "http://127.0.0.1:4747/")
+    precondition(NocapEndpoint.matches(URL(string: "http://127.0.0.1:4747/"), requested: URL(string: "http://127.0.0.1:4747")!))
+    precondition(NocapEndpoint.matches(URL(string: "http://127.0.0.1:4747/api/health"), requested: NocapEndpoint.api("health")))
+    precondition(!NocapEndpoint.matches(URL(string: "http://127.0.0.1:4747/other"), requested: NocapEndpoint.base))
+    precondition(!NocapEndpoint.matches(URL(string: "http://127.0.0.1:4748/"), requested: NocapEndpoint.base))
+    precondition(!NocapEndpoint.matches(nil, requested: NocapEndpoint.base))
 
     var actions = WebActionQueue(); actions.append(.openThread("fixture")); actions.append(.newChat)
     for _ in 0..<30 {

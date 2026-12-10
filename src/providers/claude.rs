@@ -557,7 +557,7 @@ fn oauth_access_token(oauth: &Value) -> Option<&str> {
 
 async fn local_keychain_credentials(include_keychain: bool) -> Result<Option<Vec<u8>>, String> {
     #[cfg(target_os = "macos")]
-    if include_keychain { return super::keychain_io("Claude", "읽기", || super::keychain_read_generic(KEYCHAIN_SERVICE, None)).await; }
+    if include_keychain { return super::keychain_read_generic("Claude", KEYCHAIN_SERVICE, None).await; }
     let _ = include_keychain;
     Ok(None)
 }
@@ -739,14 +739,14 @@ impl KeychainUndo {
     async fn apply(self) -> Result<(), String> {
         match self {
             Self::Restore(w) => write_keychain(w).await,
-            Self::RemoveCreatedItem(acct) => super::keychain_io("Claude", "복구", move || super::keychain_delete_generic(KEYCHAIN_SERVICE, &acct)).await,
+            Self::RemoveCreatedItem(acct) => super::keychain_delete_generic("Claude", KEYCHAIN_SERVICE, &acct).await,
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 async fn existing_keychain_item() -> Result<(String, Option<Value>), String> {
-    match super::keychain_io("Claude", "읽기", || super::keychain_find_generic(KEYCHAIN_SERVICE, None)).await? {
+    match super::keychain_find_generic("Claude", KEYCHAIN_SERVICE, None).await? {
         Some(e) => Ok((
             e.account.filter(|a| !a.is_empty()).ok_or("기존 Claude Keychain 계정을 확인할 수 없습니다")?,
             existing_credentials(Some(&e.data))?,
@@ -766,7 +766,7 @@ async fn prepare_keychain_write(home: &Path, oauth: &Value) -> Result<(KeychainW
 
 #[cfg(target_os = "macos")]
 async fn write_keychain((acct, data): KeychainWrite) -> Result<(), String> {
-    super::keychain_io("Claude", "쓰기", move || super::keychain_write_generic(KEYCHAIN_SERVICE, &acct, &data)).await
+    super::keychain_write_generic("Claude", KEYCHAIN_SERVICE, &acct, &data).await
 }
 
 fn restore_file(path: &Path, original: Option<&[u8]>, installed: &Value) -> Result<(), String> {
