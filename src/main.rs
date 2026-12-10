@@ -123,6 +123,30 @@ impl InflightSyncs {
     }
 }
 
+type Resp = axum::response::Response;
+
+/// `(status, {"error": msg})` JSON error response.
+fn err(status: StatusCode, msg: impl serde::Serialize) -> Resp {
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// Picks the Korean or English string for `lang`.
+fn tr<'a>(lang: &str, en: &'a str, ko: &'a str) -> &'a str {
+    if lang == "ko" { ko } else { en }
+}
+
+impl LangQuery {
+    fn lang(&self) -> &str {
+        self.lang.as_deref().unwrap_or("en")
+    }
+}
+
+/// Merges `"dashboard": <fresh dashboard>` into a JSON object payload and responds 200.
+async fn with_dashboard(state: &AppState, lang: &str, mut body: serde_json::Value) -> Resp {
+    body["dashboard"] = serde_json::json!(build_dashboard_full(state, lang).await);
+    Json(body).into_response()
+}
+
 impl AppState {
     async fn current_pairing_nonce(&self) -> Option<String> {
         let now = Utc::now();
