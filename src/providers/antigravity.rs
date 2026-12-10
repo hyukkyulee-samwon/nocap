@@ -130,7 +130,7 @@ async fn probe_local_rpc(client: &Client, scheme: &str, port: u16, csrf: &str) -
 
 #[cfg(target_os = "macos")]
 async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
-    super::keychain_io("Antigravity", "읽기", || super::keychain_read_generic(KEYCHAIN_SERVICE, Some(KEYCHAIN_ACCOUNT))).await
+    super::keychain_read_generic("Antigravity", KEYCHAIN_SERVICE, Some(KEYCHAIN_ACCOUNT)).await
 }
 #[cfg(not(target_os = "macos"))]
 async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
@@ -246,7 +246,7 @@ pub async fn activate_local_account(account: &AccountRecord) -> Result<Option<St
     let _guard = KEYCHAIN_IO.lock().await;
     let existing = match read_keychain_raw_checked().await? { Some(raw) => Some(decode_keychain_payload(&raw)?.2), None => None };
     let payload = build_keychain_payload(existing.as_ref(), account, Utc::now())?.into_bytes();
-    let res = super::keychain_io("Antigravity", "쓰기", move || super::keychain_write_generic(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &payload)).await;
+    let res = super::keychain_write_generic("Antigravity", KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &payload).await;
     finish_keychain_write(res, account)
 }
 
