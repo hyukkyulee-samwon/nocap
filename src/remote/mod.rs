@@ -79,7 +79,7 @@ async fn detect_tailscale(binary: Option<PathBuf>) -> Option<TailscaleInfo> {
             out.status.success().then_some(out.stdout)
         }
     };
-    timeout(Duration::from_secs(2), async {
+    timeout(TAILSCALE_TIMEOUT, async {
         let (ip, status) = tokio::join!(run(&["ip", "-4"]), run(&["status", "--json", "--peers=false"]));
         parse_tailscale(&ip?, &status?)
     }).await.ok().flatten()
@@ -603,14 +603,43 @@ async fn kill_persisted_cloudflare(sidecar_path: Option<&Path>) {
 async fn forward_tcp_to_private_unix(tcp: &mut tokio::net::TcpStream, sock_path: &Path, expected_uid: u32) {
     use std::os::unix::fs::MetadataExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if tokio::fs::symlink_metadata(sock_path).await.is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == expected_uid)
-        && let Ok(Ok(mut unix)) = timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(sock_path)).await
-        && unix.peer_cred().is_ok_and(|c| c.uid() == expected_uid)
-    {
-        let _ = tokio::io::copy_bidirectional(tcp, &mut unix).await;
-        return;
+    let (mut buf, mut pending) = (vec![0u8; 16 * 1024], 0usize);
+    // Keep the TCP socket open across app-side EOF so pooled HTTP/1.1 keep-alive requests are
+    // replayed on a fresh unix connection or answered with a clean `503 Connection: close`.
+    loop {
+        let app = async {
+            if !tokio::fs::symlink_metadata(sock_path).await.is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == expected_uid) { return None; }
+            let unix = timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(sock_path)).await.ok()?.ok()?;
+            unix.peer_cred().is_ok_and(|c| c.uid() == expected_uid).then_some(unix)
+        };
+        let Some(mut unix) = app.await else { break };
+        if pending > 0 && unix.write_all(&buf[..pending]).await.is_err() { break; }
+        let next = {
+            let ((mut tr, mut tw), (mut ur, mut uw)) = (tcp.split(), unix.split());
+            let mut down = std::pin::pin!(tokio::io::copy(&mut ur, &mut tw));
+            let mut up = std::pin::pin!(async {
+                loop {
+                    match tr.read(&mut buf).await {
+                        Ok(0) | Err(_) => { let _ = uw.shutdown().await; return None; }
+                        Ok(n) => if uw.write_all(&buf[..n]).await.is_err() { return Some(n); },
+                    }
+                }
+            });
+            tokio::select! {
+                r = &mut up => { if r.is_none() { let _ = down.await; } r.map(Some) }
+                _ = &mut down => Some(None),
+            }
+        };
+        match next {
+            None => { let _ = tcp.shutdown().await; return; }
+            Some(Some(n)) => pending = n,
+            Some(None) => match timeout(Duration::from_secs(60), tcp.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => pending = n,
+                _ => { let _ = tcp.shutdown().await; return; }
+            },
+        }
     }
-    let _ = timeout(Duration::from_millis(100), tcp.read(&mut [0u8; 1024])).await;
+    if pending == 0 { let _ = timeout(Duration::from_millis(100), tcp.read(&mut buf)).await; }
     let _ = tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"error\":\"nocap_app_is_closed\"}").await;
     let _ = tcp.shutdown().await;
 }
@@ -1028,7 +1057,13 @@ impl RemoteGateway {
         if ready { Ok(()) } else { Err(TUNNEL_NOT_READY.into()) }
     }
 
+    #[allow(dead_code)]
     pub async fn create_pairing(&self, endpoint: &str, allow_loopback: bool, ttl: u64, write: bool, approvals: bool) -> Result<chat_protocol::RemotePairingInvite, String> {
+        self.create_pairing_with(endpoint, allow_loopback, ttl, write, approvals, false).await
+    }
+
+    /// `keep_existing` leaves earlier unexpired invites redeemable so several devices can pair concurrently.
+    pub async fn create_pairing_with(&self, endpoint: &str, allow_loopback: bool, ttl: u64, write: bool, approvals: bool, keep_existing: bool) -> Result<chat_protocol::RemotePairingInvite, String> {
         let running = self.running.lock().await;
         if !running.as_ref().is_some_and(|r| !r.server.is_finished() && !*r.shutdown.borrow()) {
             return Err("remote listener is disabled".into());
@@ -1044,7 +1079,7 @@ impl RemoteGateway {
             None => false,
         };
         if loopback && !allow_loopback { return Err("loopback pairing requires allow_loopback".into()); }
-        Ok(self.auth.create_invite(endpoint, ttl, write, approvals))
+        Ok(self.auth.create_invite_with(endpoint, ttl, write, approvals, keep_existing))
     }
 
     pub async fn stop(&self) -> RemoteStatus { self.stop_after(|| {}).await }

@@ -407,6 +407,53 @@ async fn fetch_api_credits_status(timeout_secs: u64) -> Option<Value> {
     r.status().is_success().then_some(r)?.json::<Value>().await.ok()
 }
 
+fn format_api_env_exports(tok: &str) -> String {
+    format!(
+        "export OPENAI_BASE_URL=\"{SERVER_URL}/v1\"\n\
+         export OPENAI_API_KEY=\"{tok}\"\n\
+         export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\"\n\
+         export ANTHROPIC_API_KEY=\"{tok}\"\n\
+         export GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
+         export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
+         export GEMINI_API_KEY=\"{tok}\""
+    )
+}
+
+fn format_api_credits_text(v: &Value, lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "{} · {}: {} · {}: ${:.2} / ${:.0}/mo\nProxy: OpenAI={} | Anthropic={} | Gemini={SERVER_URL}",
+        pick(ko, "nocap API 크레딧", "nocap API Credits"),
+        pick(ko, "준비된 키", "Ready keys"),
+        v["ready_key_count"].as_u64().unwrap_or(0),
+        pick(ko, "잔여", "Remaining"),
+        v["total_remaining_ready_usd"].as_f64().unwrap_or(0.0),
+        v["total_monthly_allowance_usd"].as_f64().unwrap_or(0.0),
+        v["proxy_openai_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1"),
+        v["proxy_anthropic_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1/anthropic"),
+    );
+    if let Some(arr) = v["accounts"].as_array() {
+        for acc in arr {
+            let rank = acc["cook_rank"].as_u64().map(|r| format!("#{r}")).unwrap_or_else(|| " -".into());
+            let exp = acc["days_until_expiry"].as_i64().map(|d| format!("D-{d}")).unwrap_or_else(|| "12mo".into());
+            let key_state = if acc["exhausted"].as_bool().unwrap_or(false) { "EXHAUSTED" }
+                else if acc["has_key"].as_bool().unwrap_or(false) { acc["key_hint"].as_str().unwrap_or("keychain") }
+                else { "no-key" };
+            let _ = writeln!(
+                out,
+                "  {rank}  {:<11} {:<16} ${:>6.2}/${:<4.0}  {exp:<5}  [{key_state}]",
+                acc["provider_name"].as_str().unwrap_or(""),
+                acc["tier_label"].as_str().unwrap_or(""),
+                acc["spent_usd"].as_f64().unwrap_or(0.0),
+                acc["monthly_allowance_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    out.trim_end().to_owned()
+}
+
 pub async fn run_cli_api(sub: &str) {
     match sub {
         "env" => {
@@ -416,28 +463,13 @@ pub async fn run_cli_api(sub: &str) {
                 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) else {
                 die("nocap daemon has not initialized its local proxy token yet. Start nocap.app first.");
             };
-            println!("export OPENAI_BASE_URL=\"http://127.0.0.1:4747/v1\"\nexport OPENAI_API_KEY=\"{tok}\"\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:4747/v1/anthropic\"\nexport ANTHROPIC_API_KEY=\"{tok}\"");
-            eprintln!("# Run: eval \"$(nocap api env)\"\n# Note: Setting ANTHROPIC_BASE_URL also routes standalone `claude` CLI calls through nocap's local proxy.");
+            println!("{}", format_api_env_exports(&tok));
+            eprintln!("# Run: eval \"$(nocap api env)\"\n# Note: Routes OpenAI, Anthropic (`claude`), and Gemini SDK/CLI calls through nocap's local proxy.");
         }
-        "help" | "-h" | "--help" => println!("Usage: nocap api [status|env]\n  status  Show expiry-ordered monthly API credit pools and Keychain key status\n  env     Print shell exports to route OpenAI/Anthropic SDKs through nocap's local proxy"),
+        "help" | "-h" | "--help" => println!("Usage: nocap api [status|env]\n  status  Show expiry-ordered monthly API credit pools and Keychain key status\n  env     Print shell exports to route OpenAI/Anthropic/Gemini SDKs through nocap's local proxy"),
         _ => {
             let Some(v) = fetch_api_credits_status(5).await else { die(format!("nocap daemon is not reachable at {SERVER_URL}. Start nocap.app first.")); };
-            println!("nocap API Credits · Ready keys: {} · Remaining: ${:.2} / ${:.0}/mo\nProxy: OpenAI={} | Anthropic={}",
-                v["ready_key_count"].as_u64().unwrap_or(0), v["total_remaining_ready_usd"].as_f64().unwrap_or(0.0),
-                v["total_monthly_allowance_usd"].as_f64().unwrap_or(0.0),
-                v["proxy_openai_base_url"].as_str().unwrap_or(""), v["proxy_anthropic_base_url"].as_str().unwrap_or(""));
-            if let Some(arr) = v["accounts"].as_array() {
-                for acc in arr {
-                    let rank = acc["cook_rank"].as_u64().map(|r| format!("#{r}")).unwrap_or_else(|| " -".into());
-                    let exp = acc["days_until_expiry"].as_i64().map(|d| format!("D-{d}")).unwrap_or_else(|| "12mo".into());
-                    let key_state = if acc["exhausted"].as_bool().unwrap_or(false) { "EXHAUSTED" }
-                        else if acc["has_key"].as_bool().unwrap_or(false) { acc["key_hint"].as_str().unwrap_or("keychain") }
-                        else { "no-key" };
-                    println!("  {rank}  {:<11} {:<16} ${:>6.2}/${:<4.0}  {exp:<5}  [{key_state}]",
-                        acc["provider_name"].as_str().unwrap_or(""), acc["tier_label"].as_str().unwrap_or(""),
-                        acc["spent_usd"].as_f64().unwrap_or(0.0), acc["monthly_allowance_usd"].as_f64().unwrap_or(0.0));
-                }
-            }
+            println!("{}", format_api_credits_text(&v, "en"));
         }
     }
 }
@@ -445,6 +477,162 @@ pub async fn run_cli_api(sub: &str) {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PerksToolArgs { country: Option<String>, lang: Option<String>, #[serde(default)] json: bool }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchToolArgs { provider: String, account_id: Option<String>, lang: Option<String> }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start5hToolArgs { account_id: Option<String>, lang: Option<String> }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionsToolArgs { limit: Option<usize>, lang: Option<String> }
+
+fn parse_provider_arg(raw: &str) -> Result<ProviderKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(ProviderKind::Codex),
+        "claude" => Ok(ProviderKind::Claude),
+        "antigravity" | "agy" => Ok(ProviderKind::Antigravity),
+        other => Err(format!("Unsupported provider '{other}'. Expected codex, claude, or antigravity.")),
+    }
+}
+
+fn start_5h_url(id: &str, lang: &str) -> reqwest::Url {
+    let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
+    url.path_segments_mut().expect("HTTP URL").extend(["api", "accounts", id, "start-5h"]);
+    url.set_query(Some(&format!("lang={lang}")));
+    url
+}
+
+fn format_sessions_text(sessions: &[Value], lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
+    if sessions.is_empty() {
+        return pick(ko, "최근 실행된 AI 코딩 세션이 없습니다.", "No recent AI coding sessions found.").into();
+    }
+    let mut out = String::with_capacity(512);
+    let active = sessions.iter().filter(|s| s["status"].as_str() == Some("active")).count();
+    let _ = writeln!(out, "{} ({}: {active}, {}: {})",
+        pick(ko, "nocap AI 코딩 세션", "nocap AI Coding Sessions"),
+        pick(ko, "실행 중", "active"), pick(ko, "표시", "shown"), sessions.len());
+    for s in sessions {
+        let status = s["status"].as_str().unwrap_or("idle");
+        let prov = s["provider_name"].as_str().or_else(|| s["provider"].as_str()).unwrap_or("?");
+        let proj = s["project"].as_str().unwrap_or(prov);
+        let title: String = s["title"].as_str().unwrap_or("").chars().take(60).collect();
+        let _ = writeln!(out, "• [{status}] {prov} · {proj} — {title}");
+    }
+    out.trim_end().to_owned()
+}
+
+async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Dash { accounts: Vec<SwitchAccount>, #[serde(default)] recommendations: Vec<Value> }
+    let provider = parse_provider_arg(&args.provider)?;
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    let ko = lang == "ko";
+    let client = http();
+    let dash: Dash = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    let target = if let Some(q) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        find_switch_account(&dash.accounts, &format!("{}:{q}", provider.as_str()))?
+    } else {
+        let top_id = dash.recommendations.iter()
+            .filter(|r| r["provider"].as_str() == Some(provider.as_str()))
+            .find_map(|r| r["account_id"].as_str());
+        top_id.and_then(|id| dash.accounts.iter().find(|a| a.id == id && a.provider == provider && a.is_switchable()))
+            .or_else(|| dash.accounts.iter().find(|a| a.provider == provider && a.is_switchable() && !a.is_active_local))
+            .or_else(|| dash.accounts.iter().find(|a| a.provider == provider && a.is_switchable()))
+            .ok_or_else(|| pick(ko, "전환 가능한 계정이 없습니다.", "No switchable account found for that provider.").to_owned())?
+    };
+    let res = request_switch(client, target.provider, &target.id).await.map_err(|e| e.to_string())?;
+    let mut msg = if ko { format!("✅ {} 계정 전환 완료: {}", target.provider.display_name(), res.activated_label) }
+        else { format!("Switched {} active account to {}", target.provider.display_name(), res.activated_label) };
+    if let Some(note) = res.daemon_note { let _ = write!(msg, "\n{note}"); }
+    Ok(msg)
+}
+
+async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    let ko = lang == "ko";
+    let client = http();
+    let post_one = |id: String| async move {
+        let resp = client.post(start_5h_url(&id, lang)).timeout(Duration::from_secs(20)).send().await
+            .map_err(|e| SwitchError::from(e).to_string())?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(val["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {status}")));
+        }
+        Ok((val["window_label"].as_str().unwrap_or("5h").to_owned(), val["via"].as_str().unwrap_or("api").to_owned()))
+    };
+    if let Some(id) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (wl, via) = post_one(id.to_owned()).await?;
+        return Ok(if ko { format!("⏱️ 5h 타이머 시동 완료: {id} ({wl} · {via})") }
+            else { format!("Started 5h timer for {id} ({wl} via {via})") });
+    }
+    let dash: Value = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    let targets: Vec<(String, String)> = dash["accounts"].as_array().into_iter().flatten().filter_map(|a| {
+        if a["enabled"].as_bool() == Some(false) || a["session_5h_mode"].as_str() == Some("weekly_only") { return None; }
+        let idle = a["windows"].as_array()?.iter().any(|w| {
+            serde_json::from_value::<QuotaWindow>(w.clone()).ok()
+                .is_some_and(|qw| is_primary_5h_window(&qw) && qw.resets_at.is_none() && qw.remaining_percent.is_some_and(|p| p >= 99.9))
+        });
+        idle.then(|| Some((a["id"].as_str()?.to_owned(), a["label"].as_str().unwrap_or("").to_owned()))).flatten()
+    }).collect();
+    if targets.is_empty() {
+        return Ok(pick(ko, "현재 멈춰있는 100% 유휴 5h 창이 없습니다.", "No idle 100% 5h windows found to start.").into());
+    }
+    let (mut ok_lines, mut err_lines) = (Vec::new(), Vec::new());
+    for (id, label) in targets {
+        match post_one(id).await {
+            Ok((wl, via)) => ok_lines.push(format!("• {label} ({wl} · {via})")),
+            Err(e) => err_lines.push(format!("• {label}: {e}")),
+        }
+    }
+    let mut out = String::new();
+    if !ok_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⏱️ 5h 타이머 시동 완료", "Started 5h timers:"), ok_lines.join("\n")); }
+    if !err_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⚠️ 실패", "Failed:"), err_lines.join("\n")); }
+    Ok(out.trim_end().to_owned())
+}
+
+async fn mcp_api_credits(lang: &str) -> Result<String, String> {
+    let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
+    if let Some(v) = fetch_api_credits_status(5).await {
+        return Ok(format_api_credits_text(&v, norm_lang));
+    }
+    let snap = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load()).snapshot().await;
+    let pool = crate::api_credits::build_credit_pool(&snap, Utc::now());
+    let total_allowance: f64 = pool.iter().map(|a| a.monthly_allowance_usd).sum();
+    let val = json!({
+        "ready_key_count": 0, "total_remaining_ready_usd": 0.0, "total_monthly_allowance_usd": total_allowance,
+        "accounts": pool.iter().map(|a| json!({
+            "cook_rank": a.cook_rank, "provider_name": a.provider_name, "tier_label": a.tier_label,
+            "spent_usd": a.spent_usd, "monthly_allowance_usd": a.monthly_allowance_usd,
+            "days_until_expiry": a.days_until_expiry, "exhausted": a.exhausted, "has_key": a.has_key, "key_hint": a.key_hint,
+        })).collect::<Vec<_>>(),
+    });
+    Ok(format_api_credits_text(&val, norm_lang))
+}
+
+async fn mcp_sessions(args: SessionsToolArgs) -> Result<String, String> {
+    let limit = args.limit.unwrap_or(15).clamp(1, 50);
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    if let Ok(resp) = http().get(format!("{SERVER_URL}/api/sessions")).query(&[("limit", limit)]).timeout(Duration::from_secs(5)).send().await
+        && resp.status().is_success()
+        && let Ok(arr) = resp.json::<Vec<Value>>().await
+    {
+        return Ok(format_sessions_text(&arr, lang));
+    }
+    let list = tokio::task::spawn_blocking(move || crate::sessions::list_unified_sessions_with_options(limit, false))
+        .await.unwrap_or_default();
+    let arr: Vec<Value> = list.into_iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+    Ok(format_sessions_text(&arr, lang))
+}
 
 #[derive(serde::Deserialize)]
 struct SwitchAccount {
@@ -678,8 +866,9 @@ fn mcp_tools() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {
         let lang = || json!({ "type": "string", "enum": ["ko", "en"] });
-        let tool = |name: &str, desc: &str, props: Value, strict: bool| {
+        let tool = |name: &str, desc: &str, props: Value, required: &[&str], strict: bool| {
             let mut schema = json!({ "type": "object", "properties": props });
+            if !required.is_empty() { schema["required"] = json!(required); }
             if strict { schema["additionalProperties"] = json!(false); }
             json!({ "name": name, "description": desc, "inputSchema": schema })
         };
@@ -690,16 +879,32 @@ fn mcp_tools() -> &'static Value {
                     "task": { "type": "string", "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"], "description": "Optional task type to filter the cook order." },
                     "refresh": { "type": "boolean", "description": "Force-refresh live provider quotas before ranking." },
                     "lang": lang()
-                }), false),
+                }), &[], false),
             tool("nocap_status",
                 "Get the full multi-account quota snapshot, Banked Reset effective expiry dates and subscription-end policies, 30-day local-timezone deadlines, and codex-reset.com global reset probability.",
-                json!({ "refresh": { "type": "boolean", "description": "Force-refresh all connected accounts first." }, "lang": lang() }), false),
+                json!({ "refresh": { "type": "boolean", "description": "Force-refresh all connected accounts first." }, "lang": lang() }), &[], false),
             tool("nocap_perks",
                 "List subscription perks, claim status, and regional availability.",
-                json!({ "country": { "type": "string", "description": "Optional country code to preview." }, "lang": lang(), "json": { "type": "boolean", "default": false } }), true),
+                json!({ "country": { "type": "string", "description": "Optional country code to preview." }, "lang": lang(), "json": { "type": "boolean", "default": false } }), &[], true),
             tool("nocap_refresh",
                 "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
-                json!({ "lang": lang() }), false),
+                json!({ "lang": lang() }), &[], false),
+            tool("nocap_switch",
+                "Switch the active local account for Codex, Claude, or Antigravity (auto-selects top Cook Order account for that provider if account_id is omitted).",
+                json!({
+                    "provider": { "type": "string", "enum": ["codex", "claude", "antigravity"], "description": "Provider to switch." },
+                    "account_id": { "type": "string", "description": "Optional account ID, label, or email." },
+                    "lang": lang()
+                }), &["provider"], true),
+            tool("nocap_start_5h",
+                "Start an idle 5-hour quota window timer for a specific account or all eligible idle accounts.",
+                json!({ "account_id": { "type": "string", "description": "Optional account ID; omits to start all idle 5h windows." }, "lang": lang() }), &[], true),
+            tool("nocap_api_credits",
+                "Show monthly subscription API credit pools, remaining balances, expiry order, and local proxy URLs.",
+                json!({ "lang": lang() }), &[], false),
+            tool("nocap_sessions",
+                "List active and recent Codex, Claude, and Antigravity coding sessions.",
+                json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum sessions to return (default 15)." }, "lang": lang() }), &[], true),
         ])
     })
 }
@@ -714,12 +919,12 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return id.map(|id| rpc_err(id, -32600, "Invalid Request"));
     };
-    if id.is_none() || method.starts_with("notifications/") { return None; }
+    if id.is_none() || method == "notifications/cancelled" || method.starts_with("notifications/") { return None; }
     let id = id.unwrap();
     Some(match method {
         "initialize" => rpc_ok(id, json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "nocap", "version": env!("CARGO_PKG_VERSION") }
         })),
         "ping" => rpc_ok(id, json!({})),
@@ -728,16 +933,30 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
             let params = req.get("params").unwrap_or(&Value::Null);
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
+            let args_obj = || params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("en");
             let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
             let res = match tool_name {
-                "nocap_perks" => match serde_json::from_value::<PerksToolArgs>(params.get("arguments").cloned().unwrap_or_else(|| json!({}))) {
+                "nocap_perks" => match serde_json::from_value::<PerksToolArgs>(args_obj()) {
                     Ok(a) => get_perks_output(a.country.as_deref(), a.json, a.lang.as_deref().unwrap_or("en")).await,
                     Err(_) => Err("Invalid nocap_perks arguments".into()),
                 },
                 "nocap_cook_order" => fetch_text_for_client(args.get("task").and_then(Value::as_str), false, refresh, lang).await,
                 "nocap_status" => fetch_text_for_client(None, true, refresh, lang).await,
                 "nocap_refresh" => fetch_text_for_client(None, false, true, lang).await,
+                "nocap_switch" => match serde_json::from_value::<SwitchToolArgs>(args_obj()) {
+                    Ok(a) => mcp_switch(a).await,
+                    Err(_) => Err("Invalid nocap_switch arguments".into()),
+                },
+                "nocap_start_5h" => match serde_json::from_value::<Start5hToolArgs>(args_obj()) {
+                    Ok(a) => mcp_start_5h(a).await,
+                    Err(_) => Err("Invalid nocap_start_5h arguments".into()),
+                },
+                "nocap_api_credits" => mcp_api_credits(lang).await,
+                "nocap_sessions" => match serde_json::from_value::<SessionsToolArgs>(args_obj()) {
+                    Ok(a) => mcp_sessions(a).await,
+                    Err(_) => Err("Invalid nocap_sessions arguments".into()),
+                },
                 other => Err(format!("Unknown tool: {other}")),
             };
             let (text, is_error) = match res { Ok(t) => (t, false), Err(e) => (e, true) };
@@ -857,18 +1076,62 @@ mod tests {
     #[tokio::test]
     async fn mcp_jsonrpc_dispatch_handles_core_methods_and_errors() {
         let init = handle_mcp_request(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await.unwrap();
-        assert_eq!((&init["id"], &init["result"]["protocolVersion"], &init["result"]["serverInfo"]["name"]),
-            (&json!(1), &json!("2024-11-05"), &json!("nocap")));
+        assert_eq!((&init["id"], &init["result"]["protocolVersion"], &init["result"]["serverInfo"]["name"], &init["result"]["capabilities"]["tools"]["listChanged"]),
+            (&json!(1), &json!("2024-11-05"), &json!("nocap"), &json!(false)));
         assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).await.unwrap()["result"], json!({}));
         let tools = handle_mcp_request(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await.unwrap();
         let arr = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(arr.len(), 4);
+        assert_eq!(arr.len(), 8);
+        let names: Vec<_> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in ["nocap_switch", "nocap_start_5h", "nocap_api_credits", "nocap_sessions"] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        }
         assert!(arr.iter().all(|t| t["inputSchema"]["properties"]["lang"]["enum"] == json!(["ko", "en"])));
         assert!(handle_mcp_request(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.is_none());
+        assert!(handle_mcp_request(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})).await.is_none());
+        assert!(handle_mcp_request(json!({"jsonrpc":"2.0","id":99,"method":"notifications/cancelled"})).await.is_none());
         assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":4,"method":"nope"})).await.unwrap()["error"]["code"], -32601);
         assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":5})).await.unwrap()["error"]["code"], -32600);
         assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"missing"}})).await.unwrap()["result"]["isError"], true);
-        assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nocap_perks","arguments":{"extra":1}}})).await.unwrap()["result"]["isError"], true);
+        for (name, args) in [
+            ("nocap_perks", json!({"extra":1})),
+            ("nocap_switch", json!({})),
+            ("nocap_switch", json!({"provider":"invalid"})),
+            ("nocap_start_5h", json!({"unknown":true})),
+            ("nocap_sessions", json!({"limit":"bad"})),
+        ] {
+            let r = handle_mcp_request(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})).await.unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn api_env_exports_include_gemini_and_formatters_work() {
+        let tok = "nocap_local_0123456789abcdef0123456789abcdef";
+        let env_out = format_api_env_exports(tok);
+        for line in [
+            format!("export OPENAI_BASE_URL=\"{SERVER_URL}/v1\""),
+            format!("export OPENAI_API_KEY=\"{tok}\""),
+            format!("export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\""),
+            format!("export ANTHROPIC_API_KEY=\"{tok}\""),
+            format!("export GEMINI_BASE_URL=\"{SERVER_URL}\""),
+            format!("export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\""),
+            format!("export GEMINI_API_KEY=\"{tok}\""),
+        ] { assert!(env_out.lines().any(|l| l == line), "missing: {line}"); }
+
+        assert_eq!(parse_provider_arg("AGY").unwrap(), ProviderKind::Antigravity);
+        assert!(parse_provider_arg("unknown").is_err());
+        assert_eq!(start_5h_url("acc/1", "ko").path(), "/api/accounts/acc%2F1/start-5h");
+
+        let credits = format_api_credits_text(&json!({
+            "ready_key_count": 2, "total_remaining_ready_usd": 42.5, "total_monthly_allowance_usd": 100.0,
+            "accounts": [{"cook_rank": 1, "provider_name": "Gemini", "tier_label": "Ultra", "spent_usd": 7.5, "monthly_allowance_usd": 50.0, "days_until_expiry": 4, "has_key": true, "key_hint": "AIza...9"}]
+        }), "en");
+        assert!(credits.contains("Ready keys: 2") && credits.contains("$42.50") && credits.contains("Gemini") && credits.contains("[AIza...9]"));
+
+        let sessions = format_sessions_text(&[json!({"status": "active", "provider_name": "Claude", "project": "nocap", "title": "Fix bug"})], "en");
+        assert!(sessions.contains("active: 1") && sessions.contains("Claude · nocap — Fix bug"));
+        assert!(format_sessions_text(&[], "ko").contains("없습니다"));
     }
 
     #[test]
