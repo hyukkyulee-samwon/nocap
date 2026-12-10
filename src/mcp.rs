@@ -1,445 +1,221 @@
 use crate::{PerksReport, advisor, models::*, news, perks, providers, store::Store};
 use chrono::{DateTime, Datelike, Local, Utc, Weekday};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::{fmt::Write as _, sync::OnceLock, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const SERVER_URL: &str = "http://127.0.0.1:4747";
 
+fn http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(providers::build_http_client)
+}
+
+fn pick<'a>(ko: bool, k: &'a str, e: &'a str) -> &'a str { if ko { k } else { e } }
+fn die(msg: impl std::fmt::Display) -> ! { eprintln!("{msg}"); std::process::exit(1); }
+fn clean_task(task: Option<&str>) -> Option<String> {
+    task.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all")
+}
+fn fmt_tok_val(tok: Option<u64>, val: Option<f64>, parens: bool) -> String {
+    let t = tok.map(|n| format!("~{} tok", fmt_tokens(n))).unwrap_or_else(|| "—".into());
+    match val.filter(|v| *v > 0.0) {
+        Some(v) if parens => format!("{t} (≈ ${v:.0})"),
+        Some(v) => format!("{t} ≈ ${v:.0}"),
+        None => t,
+    }
+}
+
 fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.0}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.0}K", n as f64 / 1_000.0)
-    } else {
-        format!("{n}")
-    }
+    if n >= 1_000_000_000 { format!("{:.1}B", n as f64 / 1e9) } else if n >= 1_000_000 { format!("{:.0}M", n as f64 / 1e6) }
+    else if n >= 1_000 { format!("{:.0}K", n as f64 / 1e3) } else { format!("{n}") }
 }
-
 fn ko_weekday(wd: Weekday) -> &'static str {
-    match wd {
-        Weekday::Mon => "월",
-        Weekday::Tue => "화",
-        Weekday::Wed => "수",
-        Weekday::Thu => "목",
-        Weekday::Fri => "금",
-        Weekday::Sat => "토",
-        Weekday::Sun => "일",
-    }
+    match wd { Weekday::Mon => "월", Weekday::Tue => "화", Weekday::Wed => "수", Weekday::Thu => "목", Weekday::Fri => "금", Weekday::Sat => "토", Weekday::Sun => "일" }
 }
-
 fn fmt_local_time(dt: DateTime<Utc>, ko: bool) -> String {
-    let local: DateTime<Local> = dt.with_timezone(&Local);
-    let tz = advisor::local_tz_short();
-    if ko {
-        format!(
-            "{}. {}. ({}) {} {}",
-            local.month(),
-            local.day(),
-            ko_weekday(local.weekday()),
-            local.format("%H:%M"),
-            tz
-        )
-    } else {
-        format!("{} {}", local.format("%a, %b %d, %H:%M"), tz)
-    }
+    let (local, tz): (DateTime<Local>, _) = (dt.with_timezone(&Local), advisor::local_tz_short());
+    if ko { format!("{}. {}. ({}) {} {tz}", local.month(), local.day(), ko_weekday(local.weekday()), local.format("%H:%M")) }
+    else { format!("{} {tz}", local.format("%a, %b %d, %H:%M")) }
 }
-
 fn fmt_local_date(dt: DateTime<Utc>, ko: bool) -> String {
     let local: DateTime<Local> = dt.with_timezone(&Local);
-    if ko {
-        format!(
-            "{}. {}. ({})",
-            local.month(),
-            local.day(),
-            ko_weekday(local.weekday())
-        )
-    } else {
-        local.format("%a, %b %d").to_string()
-    }
+    if ko { format!("{}. {}. ({})", local.month(), local.day(), ko_weekday(local.weekday())) } else { local.format("%a, %b %d").to_string() }
 }
-
 fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
     let mins = (dt - Utc::now()).num_minutes();
-    if mins <= 0 {
-        return if ko { "초기화 중".into() } else { "resetting".into() };
-    }
-    let days = mins / 1440;
-    let hours = (mins % 1440) / 60;
-    let rem_mins = mins % 60;
-    if ko {
-        if days > 0 {
-            format!("{days}일 {hours}시간")
-        } else if hours > 0 {
-            format!("{hours}시간 {rem_mins}분")
-        } else {
-            format!("{rem_mins}분")
-        }
-    } else if days > 0 {
-        format!("{days}d {hours}h")
-    } else if hours > 0 {
-        format!("{hours}h {rem_mins}m")
-    } else {
-        format!("{rem_mins}m")
+    if mins <= 0 { return pick(ko, "초기화 중", "resetting").into(); }
+    let (d, h, m) = (mins / 1440, (mins % 1440) / 60, mins % 60);
+    match (ko, d > 0, h > 0) {
+        (true, true, _) => format!("{d}일 {h}시간"), (true, false, true) => format!("{h}시간 {m}분"), (true, false, false) => format!("{m}분"),
+        (false, true, _) => format!("{d}d {h}h"), (false, false, true) => format!("{h}h {m}m"), (false, false, false) => format!("{m}m"),
     }
 }
-
 fn subscription_end_tag(auto_renew: bool, days: Option<i64>, ko: bool) -> String {
-    match (auto_renew, days) {
-        (false, Some(d)) if ko => format!(" [구독 종료 D-{d}]"),
-        (false, Some(d)) => format!(" [Ends D-{d}]"),
-        _ => String::new(),
-    }
+    match (auto_renew, days) { (false, Some(d)) if ko => format!(" [구독 종료 D-{d}]"), (false, Some(d)) => format!(" [Ends D-{d}]"), _ => String::new() }
 }
-
 fn banked_policy_tag(br: &BankedResetCredit, billing: &BillingInfo, ko: bool) -> String {
     if br.cutoff_by_subscription == Some(true) {
-        let label = if ko { "구독 종료로 강제 소멸" } else { "forfeited at sub end" };
+        let label = pick(ko, "구독 종료로 강제 소멸", "forfeited at sub end");
         return match br.expires_at {
-            Some(at) => {
-                let nominal = if ko { "원래 만료" } else { "nominal expiry" };
-                format!(" [{label} · {nominal} {}]", fmt_local_time(at, ko))
-            }
+            Some(at) => format!(" [{label} · {} {}]", pick(ko, "원래 만료", "nominal expiry"), fmt_local_time(at, ko)),
             None => format!(" [{label}]"),
         };
     }
     if !billing.auto_renew && br.survival_policy.as_deref() == Some("survives_on_resubscribe") {
-        return if ko { " [재구독 시 유지]" } else { " [survives on resubscribe]" }.into();
+        return pick(ko, " [재구독 시 유지]", " [survives on resubscribe]").into();
     }
     String::new()
 }
 
 pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
     let ko = lang.eq_ignore_ascii_case("ko");
-    let tz_label = advisor::local_tz_short();
-    let task_clean = task
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
-
+    let tz = advisor::local_tz_short();
+    let task_clean = clean_task(task);
     let recs: Vec<&BurnRecommendation> = match &task_clean {
-        Some(t) => dash
-            .recommendations
-            .iter()
-            .filter(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(t)))
-            .collect(),
+        Some(t) => dash.recommendations.iter().filter(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(t))).collect(),
         None => dash.recommendations.iter().collect(),
     };
-
     if recs.is_empty() {
         if dash.accounts.is_empty() {
-            return if ko {
-                "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.".into()
-            } else {
-                "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.".into()
-            };
+            return pick(ko,
+                "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.",
+                "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.",
+            ).into();
         }
-        if let Some(task) = task_clean {
-            return if ko {
-                format!("‘{task}’ 작업에 맞는 사용 가능한 계정이 없습니다.")
-            } else {
-                format!("No available accounts match the task ‘{task}’.")
-            };
+        if let Some(t) = task_clean {
+            return if ko { format!("‘{t}’ 작업에 맞는 사용 가능한 계정이 없습니다.") }
+                else { format!("No available accounts match the task ‘{t}’.") };
         }
-        return if ko {
-            "현재 즉시 사용 가능한 계정이 없습니다. `nocap status`로 계정별 한도와 리셋 시각을 확인하세요.".into()
-        } else {
-            "No accounts are available immediately. Run `nocap status` to check account quotas and reset times.".into()
-        };
+        return pick(ko,
+            "현재 즉시 사용 가능한 계정이 없습니다. `nocap status`로 계정별 한도와 리셋 시각을 확인하세요.",
+            "No accounts are available immediately. Run `nocap status` to check account quotas and reset times.",
+        ).into();
     }
 
-    let mut out = String::new();
-    let header_task = task_clean
-        .as_deref()
+    let mut out = String::with_capacity(1024);
+    let header_task = task_clean.as_deref()
         .map(|t| if ko { format!(" (작업: {t})") } else { format!(" (task: {t})") })
         .unwrap_or_default();
-    let monthly_spend_str = if dash.summary.monthly_cost_krw > 0.0 && dash.summary.monthly_cost_usd > 0.0 {
-        format!(
-            "${:.0} + ₩{:.0}",
-            dash.summary.monthly_cost_usd, dash.summary.monthly_cost_krw
-        )
-    } else if dash.summary.monthly_cost_krw > 0.0 {
-        format!("₩{:.0}", dash.summary.monthly_cost_krw)
-    } else {
-        format!("${:.0}", dash.summary.monthly_cost_usd)
+    let s = &dash.summary;
+    let spend = match (s.monthly_cost_usd > 0.0, s.monthly_cost_krw > 0.0) {
+        (true, true) => format!("${:.0} + ₩{:.0}", s.monthly_cost_usd, s.monthly_cost_krw),
+        (false, true) => format!("₩{:.0}", s.monthly_cost_krw),
+        _ => format!("${:.0}", s.monthly_cost_usd),
     };
-
-    let ending = dash.summary.ending_subscriptions_14d
-        .max(dash.summary.ending_subscriptions_7d);
-    let ending_segment = match ending {
+    let ending = match s.ending_subscriptions_14d.max(s.ending_subscriptions_7d) {
         0 => String::new(),
         n if ko => format!(" · 구독 종료 임박 {n}건"),
         n => format!(" · {n} ending soon"),
     };
     if ko {
-        out.push_str(&format!(
-            "nocap 소진 우선순위{header_task} · 시간대: {tz_label}\n"
-        ));
-        out.push_str(&format!(
-            "전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개){ending_segment} · 월 {monthly_spend_str}\n\n",
-            fmt_tokens(dash.summary.total_available_tokens),
-            dash.summary.total_available_value_usd,
-            dash.summary.total_banked_resets,
-            dash.summary.expiring_banked_resets_7d,
-        ));
+        let _ = writeln!(out, "nocap 소진 우선순위{header_task} · 시간대: {tz}\n전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개){ending} · 월 {spend}\n",
+            fmt_tokens(s.total_available_tokens), s.total_available_value_usd, s.total_banked_resets, s.expiring_banked_resets_7d);
     } else {
-        out.push_str(&format!(
-            "nocap Cook Order{header_task} · Local TZ: {tz_label}\n"
-        ));
-        out.push_str(&format!(
-            "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d){ending_segment} · {monthly_spend_str}/mo\n\n",
-            fmt_tokens(dash.summary.total_available_tokens),
-            dash.summary.total_available_value_usd,
-            dash.summary.total_banked_resets,
-            dash.summary.expiring_banked_resets_7d,
-        ));
+        let _ = writeln!(out, "nocap Cook Order{header_task} · Local TZ: {tz}\nPortfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d){ending} · {spend}/mo\n",
+            fmt_tokens(s.total_available_tokens), s.total_available_value_usd, s.total_banked_resets, s.expiring_banked_resets_7d);
     }
 
     for (idx, rec) in recs.iter().take(3).enumerate() {
-        let rank_tag = if ko {
-            if idx == 0 {
-                "지금 먼저 소진 (#1)".to_owned()
-            } else {
-                format!("다음 순위 (#{})", idx + 1)
-            }
-        } else if idx == 0 {
-            "COOK FIRST (#1)".to_owned()
-        } else {
-            format!("NEXT (#{})", idx + 1)
+        let rank_tag = match (ko, idx == 0) {
+            (true, true) => "지금 먼저 소진 (#1)".into(), (true, false) => format!("다음 순위 (#{})", idx + 1),
+            (false, true) => "COOK FIRST (#1)".into(), (false, false) => format!("NEXT (#{})", idx + 1),
         };
-        let tok_str = rec
-            .total_available_tokens
-            .map(|n| format!("~{} tok", fmt_tokens(n)))
-            .unwrap_or_else(|| "—".into());
-        let val_str = rec
-            .total_available_value_usd
-            .filter(|v| *v > 0.0)
-            .map(|v| format!(" (≈ ${:.0})", v))
-            .unwrap_or_default();
-        let wk_str = rec
-            .weekly_remaining
-            .map(|w| if ko { format!(" · 주간 {:.0}%", w) } else { format!(" · Wk {:.0}%", w) })
-            .unwrap_or_default();
-        let mode_tag = if rec.provider == ProviderKind::Claude && rec.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
+        let tv = fmt_tok_val(rec.total_available_tokens, rec.total_available_value_usd, true);
+        let wk = rec.weekly_remaining.map(|w| if ko { format!(" · 주간 {w:.0}%") } else { format!(" · Wk {w:.0}%") }).unwrap_or_default();
+        let mode = if rec.provider == ProviderKind::Claude && rec.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
             format!(" · {}", advisor::claude_weekly_only_reason(ko))
-        } else {
-            String::new()
-        };
+        } else { String::new() };
         let end_tag = subscription_end_tag(rec.auto_renew, rec.renewal_days_left, ko);
         let mut br_str = if rec.banked_count > 0 {
-            if ko {
-                format!(" · 리셋권 {}개", rec.banked_count)
-            } else {
-                format!(
-                    " · {} {}",
-                    rec.banked_count,
-                    if rec.banked_count == 1 {
-                        "Banked Reset"
-                    } else {
-                        "Banked Resets"
-                    }
-                )
-            }
-        } else {
-            String::new()
-        };
-
-        let surviving = rec.surviving_banked_count;
-        if surviving > 0 {
-            br_str.push_str(&if ko {
-                format!(" (리셋권 {surviving}장 재구독 시 유지)")
-            } else {
-                format!(" ({surviving} banked survive resubscribe)")
-            });
+            if ko { format!(" · 리셋권 {}개", rec.banked_count) }
+            else { format!(" · {} {}", rec.banked_count, if rec.banked_count == 1 { "Banked Reset" } else { "Banked Resets" }) }
+        } else { String::new() };
+        if rec.surviving_banked_count > 0 {
+            let n = rec.surviving_banked_count;
+            let _ = if ko { write!(br_str, " (리셋권 {n}장 재구독 시 유지)") } else { write!(br_str, " ({n} banked survive resubscribe)") };
         }
-        if ko {
-            out.push_str(&format!(
-                "{rank_tag}: {} [{} · {}]{end_tag} — 점수 {:.0}\n",
-                rec.label, rec.provider_name, rec.tier_label, rec.score
-            ));
-            out.push_str(&format!(
-                "  실행 앱: {} · {}{}{}{}{mode_tag}\n",
-                rec.native_app_note, tok_str, val_str, wk_str, br_str
-            ));
-            if idx == 0 {
-                out.push_str(&format!("  이유: {}\n", rec.headline));
-                out.push_str(&format!("  팁: {}\n", rec.action_tip));
-            }
-        } else {
-            out.push_str(&format!(
-                "{rank_tag}: {} [{} · {}]{end_tag} — Score {:.0}\n",
-                rec.label, rec.provider_name, rec.tier_label, rec.score
-            ));
-            out.push_str(&format!(
-                "  Open in: {} · {}{}{}{}{mode_tag}\n",
-                rec.native_app_note, tok_str, val_str, wk_str, br_str
-            ));
-            if idx == 0 {
-                out.push_str(&format!("  Why: {}\n", rec.headline));
-                out.push_str(&format!("  Tip: {}\n", rec.action_tip));
-            }
+        let _ = writeln!(out, "{rank_tag}: {} [{} · {}]{end_tag} — {} {:.0}\n  {}: {} · {tv}{wk}{br_str}{mode}",
+            rec.label, rec.provider_name, rec.tier_label, pick(ko, "점수", "Score"), rec.score, pick(ko, "실행 앱", "Open in"), rec.native_app_note);
+        if idx == 0 {
+            let _ = writeln!(out, "  {}: {}\n  {}: {}", pick(ko, "이유", "Why"), rec.headline, pick(ko, "팁", "Tip"), rec.action_tip);
         }
-
-        if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id) {
-            if let Some((exp, first_br)) = acc.banked_resets.iter()
+        if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id)
+            && let Some((exp, br)) = acc.banked_resets.iter()
                 .filter_map(|br| br.effective_expires_at.or(br.expires_at).map(|at| (at, br)))
                 .min_by_key(|(at, _)| *at)
-            {
-                let policy = banked_policy_tag(first_br, &acc.billing, ko);
-                let time = fmt_local_time(exp, ko);
-                let countdown = fmt_countdown(exp, ko);
-                let label = &first_br.label;
-                if ko {
-                    out.push_str(&format!("  최단 만료: {label} · {countdown} 남음 ({time}){policy}\n"));
-                } else {
-                    out.push_str(&format!("  Soonest expiry: {label} in {countdown} ({time}){policy}\n"));
-                }
-            }
+        {
+            let (pol, tm, cd) = (banked_policy_tag(br, &acc.billing, ko), fmt_local_time(exp, ko), fmt_countdown(exp, ko));
+            let _ = if ko { writeln!(out, "  최단 만료: {} · {cd} 남음 ({tm}){pol}", br.label) }
+                else { writeln!(out, "  Soonest expiry: {} in {cd} ({tm}){pol}", br.label) };
         }
         out.push('\n');
     }
 
-    if let Some(fc) = &dash.news.codex_forecast {
-        if let (Some(p24), Some(p48)) = (fc.prob_24h, fc.prob_48h) {
-            if ko {
-                out.push_str(&format!(
-                    "Codex 리셋 레이더 (codex-reset.com): 24시간 {p24}% · 48시간 {p48}%\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "Codex Reset Radar (codex-reset.com): 24h {p24}% · 48h {p48}%\n"
-                ));
-            }
-        }
+    if let Some(fc) = &dash.news.codex_forecast && let (Some(p24), Some(p48)) = (fc.prob_24h, fc.prob_48h) {
+        let _ = if ko { writeln!(out, "Codex 리셋 레이더 (codex-reset.com): 24시간 {p24}% · 48시간 {p48}%") }
+            else { writeln!(out, "Codex Reset Radar (codex-reset.com): 24h {p24}% · 48h {p48}%") };
     }
-
     out.trim_end().to_owned()
 }
 
 pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
     let ko = lang.eq_ignore_ascii_case("ko");
-    let tz_label = advisor::local_tz_short();
+    let tz = advisor::local_tz_short();
     let mut out = format_cook_order_text(dash, None, lang);
-    if ko {
-        out.push_str(&format!("\n\n--- 전체 계정 현황 (시간대: {tz_label}) ---\n"));
-    } else {
-        out.push_str(&format!("\n\n--- All Accounts (Local TZ: {tz_label}) ---\n"));
-    }
-
+    let _ = if ko { writeln!(out, "\n\n--- 전체 계정 현황 (시간대: {tz}) ---") }
+        else { writeln!(out, "\n\n--- All Accounts (Local TZ: {tz}) ---") };
     for acc in &dash.accounts {
-        let tok = acc
-            .token_estimate
-            .total_available_tokens
-            .map(|n| format!("~{} tok", fmt_tokens(n)))
-            .unwrap_or_else(|| "—".into());
-        let val = acc
-            .token_estimate
-            .total_available_value_usd
-            .filter(|v| *v > 0.0)
-            .map(|v| format!(" ≈ ${:.0}", v))
-            .unwrap_or_default();
-        let mode_tag = if acc.provider == ProviderKind::Claude && acc.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
-            if ko { " · 5h 제한 없음" } else { " · No 5h cap" }
-        } else {
-            ""
-        };
-        let score_lbl = if ko { "점수" } else { "Score" };
+        let tv = fmt_tok_val(acc.token_estimate.total_available_tokens, acc.token_estimate.total_available_value_usd, false);
+        let mode = if acc.provider == ProviderKind::Claude && acc.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
+            pick(ko, " · 5h 제한 없음", " · No 5h cap")
+        } else { "" };
         let end_tag = subscription_end_tag(acc.billing.auto_renew, acc.renewal_days_left, ko);
-        out.push_str(&format!(
-            "\n• {} ({} · {}{mode_tag}){end_tag} — {score_lbl} {:.0} · {}{}\n",
-            acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score, tok, val
-        ));
+        let _ = writeln!(out, "\n• {} ({} · {}{mode}){end_tag} — {} {:.0} · {tv}",
+            acc.label, acc.provider_name, acc.token_estimate.tier_label, pick(ko, "점수", "Score"), acc.burn_score);
         for w in &acc.windows {
-            let pct = w
-                .remaining_percent
-                .map(|p| format!("{:.0}%", p))
-                .unwrap_or_else(|| "—".into());
-            let rst = w
-                .resets_at
-                .map(|dt| {
-                    if ko {
-                        format!(" ({} 후 초기화 · {})", fmt_countdown(dt, true), fmt_local_time(dt, true))
-                    } else {
-                        format!(" (resets in {} · {})", fmt_countdown(dt, false), fmt_local_time(dt, false))
-                    }
-                })
-                .unwrap_or_default();
-            out.push_str(&format!("    - {}: {pct}{rst}\n", w.label));
+            let pct = w.remaining_percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into());
+            let rst = w.resets_at.map(|dt| {
+                let (cd, tm) = (fmt_countdown(dt, ko), fmt_local_time(dt, ko));
+                if ko { format!(" ({cd} 후 초기화 · {tm})") } else { format!(" (resets in {cd} · {tm})") }
+            }).unwrap_or_default();
+            let _ = writeln!(out, "    - {}: {pct}{rst}", w.label);
         }
         for br in &acc.banked_resets {
-            let exp = br
-                .effective_expires_at
-                .or(br.expires_at)
-                .map(|dt| {
-                    if ko {
-                        format!("{} 후 만료 ({})", fmt_countdown(dt, true), fmt_local_time(dt, true))
-                    } else {
-                        format!("expires in {} ({})", fmt_countdown(dt, false), fmt_local_time(dt, false))
-                    }
-                })
-                .unwrap_or_else(|| if ko { "만료 없음".into() } else { "no expiry".into() });
-            let policy = banked_policy_tag(br, &acc.billing, ko);
-            out.push_str(&format!("    - {}: {exp}{policy}\n", br.label));
+            let exp = br.effective_expires_at.or(br.expires_at).map(|dt| {
+                let (cd, tm) = (fmt_countdown(dt, ko), fmt_local_time(dt, ko));
+                if ko { format!("{cd} 후 만료 ({tm})") } else { format!("expires in {cd} ({tm})") }
+            }).unwrap_or_else(|| pick(ko, "만료 없음", "no expiry").into());
+            let _ = writeln!(out, "    - {}: {exp}{}", br.label, banked_policy_tag(br, &acc.billing, ko));
         }
         if !acc.billing.auto_renew {
-            let extra = acc.extra_credits_balance.is_some_and(|v| v > 0.0);
-            let promo = acc.billing.manual_promo_credits_usd.is_some_and(|v| v > 0.0);
+            let (extra, promo) = (acc.extra_credits_balance.is_some_and(|v| v > 0.0), acc.billing.manual_promo_credits_usd.is_some_and(|v| v > 0.0));
             let mut notes = Vec::new();
             if promo || (extra && acc.billing.extra_credits_is_prepaid) {
-                notes.push(if ko {
-                    "선불/프로모션 크레딧은 종료 전 사용 권장"
-                } else {
-                    "Use prepaid/promo credits before subscription end"
-                });
+                notes.push(pick(ko, "선불/프로모션 크레딧은 종료 전 사용 권장", "Use prepaid/promo credits before subscription end"));
             }
             if extra && !acc.billing.extra_credits_is_prepaid {
-                notes.push(if ko {
-                    "추가 크레딧은 종료 시 동결될 수 있음"
-                } else {
-                    "Extra credits may be frozen at subscription end"
-                });
+                notes.push(pick(ko, "추가 크레딧은 종료 시 동결될 수 있음", "Extra credits may be frozen at subscription end"));
             }
-            if !notes.is_empty() {
-                out.push_str(&format!("    - {}\n", notes.join(" · ")));
-            }
+            if !notes.is_empty() { let _ = writeln!(out, "    - {}", notes.join(" · ")); }
         }
     }
 
-    let mut deadlines = dash.timeline.iter()
-        .filter(|ev| (0.0..=30.0).contains(&ev.days_from_now))
-        .take(12)
-        .peekable();
+    let mut deadlines = dash.timeline.iter().filter(|ev| (0.0..=30.0).contains(&ev.days_from_now)).take(12).peekable();
     if deadlines.peek().is_some() {
-        if ko {
-            out.push_str(&format!("\n--- 임박한 30일 마감 ({tz_label}) ---\n"));
-        } else {
-            out.push_str(&format!("\n--- Upcoming 30d Deadlines ({tz_label}) ---\n"));
-        }
+        let _ = writeln!(out, "\n--- {} ({tz}) ---", pick(ko, "임박한 30일 마감", "Upcoming 30d Deadlines"));
         for ev in deadlines {
-            let d_str = if ev.days_from_now < 1.0 {
-                "D-0".into()
-            } else {
-                format!("D-{:.0}", ev.days_from_now.ceil())
-            };
-            let when = if matches!(ev.kind.as_str(), "renewal" | "subscription_end") {
-                fmt_local_date(ev.at, ko)
-            } else {
-                fmt_local_time(ev.at, ko)
-            };
+            let d = if ev.days_from_now < 1.0 { "D-0".into() } else { format!("D-{:.0}", ev.days_from_now.ceil()) };
+            let when = if matches!(ev.kind.as_str(), "renewal" | "subscription_end") { fmt_local_date(ev.at, ko) } else { fmt_local_time(ev.at, ko) };
             let policy = match ev.policy_tag.as_deref() {
-                Some("forfeit_on_cancel") => if ko { " [종료 시 소멸]" } else { " [forfeited at sub end]" },
-                Some("survives_on_resubscribe") => if ko { " [재구독 시 유지]" } else { " [survives on resubscribe]" },
-                Some("credits_locked") => if ko { " [크레딧 동결]" } else { " [credits locked]" },
-                Some("prepaid_at_risk") => if ko { " [선불 크레딧 소멸 위험]" } else { " [prepaid credits at risk]" },
+                Some("forfeit_on_cancel") => pick(ko, " [종료 시 소멸]", " [forfeited at sub end]"),
+                Some("survives_on_resubscribe") => pick(ko, " [재구독 시 유지]", " [survives on resubscribe]"),
+                Some("credits_locked") => pick(ko, " [크레딧 동결]", " [credits locked]"),
+                Some("prepaid_at_risk") => pick(ko, " [선불 크레딧 소멸 위험]", " [prepaid credits at risk]"),
                 _ => "",
             };
-            out.push_str(&format!(
-                "• [{d_str}] {} — {} ({when}) · {}{policy}\n",
-                ev.account_label, ev.title, ev.detail
-            ));
+            let _ = writeln!(out, "• [{d}] {} — {} ({when}) · {}{policy}", ev.account_label, ev.title, ev.detail);
         }
     }
-
     out.trim_end().to_owned()
 }
 
@@ -467,294 +243,154 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
     );
 }
 
-async fn fetch_text_for_client(
-    task: Option<&str>,
-    full: bool,
-    force_refresh: bool,
-    lang: &str,
-) -> Result<String, String> {
-    let http = providers::build_http_client();
-    let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
-
-    // Fast path: talk to local running nocap daemon (5ms response, warm cache)
+async fn load_offline_dashboard(lang: &str, with_news: bool, force_refresh: bool) -> DashboardResponse {
+    let store = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load());
     if force_refresh {
-        let _ = http
-            .post(format!("{SERVER_URL}/api/refresh?lang={norm_lang}"))
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await;
-    }
-
-    let mut query_params: Vec<(&str, &str)> = vec![("lang", norm_lang)];
-    if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
-        query_params.push(("task", t.trim()));
-    }
-    if full {
-        query_params.push(("full", "1"));
-    }
-
-    if let Ok(resp) = http
-        .get(format!("{SERVER_URL}/api/cook"))
-        .query(&query_params)
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(text) = resp.text().await {
-                if !text.trim().is_empty() {
-                    return Ok(text);
-                }
-            }
-        }
-    }
-
-    // Offline fallback: compute directly from local vault even if daemon isn't running
-    let store = Store::load();
-    if force_refresh {
-        let snapshot = store.snapshot().await;
-        for mut acc in snapshot.accounts {
-            if !acc.enabled {
-                continue;
-            }
-            if acc.credentials.is_none() && acc.provider != ProviderKind::Antigravity {
-                continue;
-            }
-            providers::sync_account(&http, &mut acc).await;
+        let client = http();
+        for mut acc in store.snapshot().await.accounts {
+            if !acc.enabled || (acc.credentials.is_none() && acc.provider != ProviderKind::Antigravity) { continue; }
+            providers::sync_account(client, &mut acc).await;
             let _ = store.merge_sync_result(&acc).await;
         }
     }
     let persisted = store.snapshot().await;
-    let news_snap = news::fetch_news(&http).await;
-    let dash = advisor::build_dashboard(&persisted, news_snap, norm_lang);
-    if full {
-        Ok(format_full_status_text(&dash, norm_lang))
-    } else {
-        Ok(format_cook_order_text(&dash, task, norm_lang))
+    let news_snap = if with_news { news::fetch_news(http()).await } else { NewsSnapshot::default() };
+    let lang = lang.to_owned();
+    tokio::task::spawn_blocking(move || advisor::build_dashboard(&persisted, news_snap, &lang))
+        .await.expect("dashboard build task panicked")
+}
+
+async fn fetch_text_for_client(task: Option<&str>, full: bool, force_refresh: bool, lang: &str) -> Result<String, String> {
+    let client = http();
+    let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
+    if force_refresh {
+        let _ = client.post(format!("{SERVER_URL}/api/refresh?lang={norm_lang}")).timeout(Duration::from_secs(12)).send().await;
     }
+    let mut query: Vec<(&str, &str)> = vec![("lang", norm_lang)];
+    if let Some(t) = task.map(str::trim).filter(|s| !s.is_empty()) { query.push(("task", t)); }
+    if full { query.push(("full", "1")); }
+    if let Ok(resp) = client.get(format!("{SERVER_URL}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await
+        && resp.status().is_success()
+        && let Ok(text) = resp.text().await
+        && !text.trim().is_empty()
+    {
+        return Ok(text);
+    }
+    let dash = load_offline_dashboard(norm_lang, true, force_refresh).await;
+    Ok(if full { format_full_status_text(&dash, norm_lang) } else { format_cook_order_text(&dash, task, norm_lang) })
 }
 
 pub fn format_status_bar_text(dash: &DashboardResponse, task: Option<&str>) -> String {
-    let task_clean = task
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
-    let top = match &task_clean {
-        Some(t) => dash
-            .recommendations
-            .iter()
-            .find(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(t)))
-            .or_else(|| dash.recommendations.first()),
-        None => dash.recommendations.first(),
-    };
-
-    let top = top.map(|t| (
-        t.provider.as_str(), t.weekly_remaining.or(t.session_remaining), t.subscription_cutoff_risk,
-    ));
+    let top = clean_task(task)
+        .and_then(|t| dash.recommendations.iter().find(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(&t))))
+        .or_else(|| dash.recommendations.first())
+        .map(|t| (t.provider.as_str(), t.weekly_remaining.or(t.session_remaining), t.subscription_cutoff_risk));
     render_status_bar(top, |provider| {
-        dash.accounts.iter()
-            .filter(|a| a.enabled && a.provider == provider)
+        dash.accounts.iter().filter(|a| a.enabled && a.provider == provider)
             .filter_map(|a| bar_account_remaining(&a.windows, a.session_5h_mode))
             .max_by(f64::total_cmp)
     })
 }
 
 fn bar_account_remaining(windows: &[QuotaWindow], mode: Option<Session5hMode>) -> Option<f64> {
-    windows.iter()
-        .filter(|w| is_aggregate_weekly_window(w))
-        .find_map(|w| w.remaining_percent)
-        .or_else(|| {
-            if mode == Some(Session5hMode::WeeklyOnly) {
-                return None;
-            }
-            windows.iter()
-                .filter(|w| is_primary_5h_window(w))
-                .find_map(|w| w.remaining_percent)
-        })
+    windows.iter().filter(|w| is_aggregate_weekly_window(w)).find_map(|w| w.remaining_percent).or_else(|| {
+        if mode == Some(Session5hMode::WeeklyOnly) { return None; }
+        windows.iter().filter(|w| is_primary_5h_window(w)).find_map(|w| w.remaining_percent)
+    })
 }
 
-fn render_status_bar(
-    top: Option<(&str, Option<f64>, bool)>,
-    best_remaining: impl Fn(ProviderKind) -> Option<f64>,
-) -> String {
-    let short = |p: &str| match p {
-        "codex" => "CDX",
-        "claude" => "CLD",
-        "antigravity" => "AGY",
-        _ => "AI",
-    };
-    let mut parts = Vec::new();
+fn render_status_bar(top: Option<(&str, Option<f64>, bool)>, best_remaining: impl Fn(ProviderKind) -> Option<f64>) -> String {
+    let short = |p: &str| match p { "codex" => "CDX", "claude" => "CLD", "antigravity" => "AGY", _ => "AI" };
+    let mut parts = Vec::with_capacity(3);
     if let Some((provider, remaining, cutoff)) = top {
         let pct = remaining.map(|v| format!("{}%", v.round() as i64)).unwrap_or_else(|| "—".into());
-        let risk = if cutoff { "!" } else { "" };
-        parts.push(format!("#1 {} {pct}{risk}", short(provider)));
+        parts.push(format!("#1 {} {pct}{}", short(provider), if cutoff { "!" } else { "" }));
     }
     for provider in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity] {
-        if top.is_some_and(|(p, _, _)| p == provider.as_str()) {
-            continue;
-        }
+        if top.is_some_and(|(p, _, _)| p == provider.as_str()) { continue; }
         if let Some(pct) = best_remaining(provider) {
             parts.push(format!("{} {}%", short(provider.as_str()), pct.round() as i64));
         }
     }
-    if parts.is_empty() {
-        "[nocap: no accounts]".into()
-    } else {
-        format!("[{}]", parts.join(" · "))
-    }
+    if parts.is_empty() { "[nocap: no accounts]".into() } else { format!("[{}]", parts.join(" · ")) }
+}
+
+fn pick_matching_rec<'a>(recs: &'a [Value], task: Option<&str>) -> Option<&'a Value> {
+    clean_task(task)
+        .and_then(|t| recs.iter().find(|r| {
+            r["task_tags"].as_array().is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(|tag| tag.eq_ignore_ascii_case(&t)))
+        }))
+        .or_else(|| recs.first())
 }
 
 fn format_online_status_bar(dash: &Value, task: Option<&str>) -> Option<String> {
     let recs = dash["recommendations"].as_array()?;
-    let task = task.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
-    let matching = task.and_then(|t| {
-        recs.iter().find(|r| {
-            r["task_tags"].as_array().is_some_and(|tags| {
-                tags.iter().filter_map(Value::as_str).any(|tag| tag.eq_ignore_ascii_case(t))
-            })
-        })
-    });
-    let top = matching.or_else(|| recs.first()).map(|r| {
-        let remaining = r.get("weekly_remaining").and_then(Value::as_f64)
-            .or_else(|| r.get("session_remaining").and_then(Value::as_f64));
-        (
-            r["provider"].as_str().unwrap_or(""),
-            remaining,
-            r["subscription_cutoff_risk"].as_bool() == Some(true),
-        )
+    let top = pick_matching_rec(recs, task).map(|r| {
+        let rem = r.get("weekly_remaining").and_then(Value::as_f64).or_else(|| r.get("session_remaining").and_then(Value::as_f64));
+        (r["provider"].as_str().unwrap_or(""), rem, r["subscription_cutoff_risk"].as_bool() == Some(true))
     });
     Some(render_status_bar(top, |provider| {
         dash["accounts"].as_array()?.iter()
-            .filter(|a| a["enabled"].as_bool() != Some(false))
-            .filter(|a| a["provider"].as_str() == Some(provider.as_str()))
+            .filter(|a| a["enabled"].as_bool() != Some(false) && a["provider"].as_str() == Some(provider.as_str()))
             .filter_map(|a| {
-                let windows: Vec<QuotaWindow> = a["windows"].as_array()?.iter()
-                    .filter_map(|w| serde::Deserialize::deserialize(w).ok())
-                    .collect();
-                let mode = serde::Deserialize::deserialize(&a["session_5h_mode"]).ok();
-                bar_account_remaining(&windows, mode)
+                let windows: Vec<QuotaWindow> = a["windows"].as_array()?.iter().filter_map(|w| serde::Deserialize::deserialize(w).ok()).collect();
+                bar_account_remaining(&windows, serde::Deserialize::deserialize(&a["session_5h_mode"]).ok())
             })
             .max_by(f64::total_cmp)
     }))
 }
 
-pub async fn run_cli_cook(
-    task: Option<String>,
-    full: bool,
-    bar: bool,
-    force_refresh: bool,
-    lang: &str,
-) {
+pub async fn run_cli_cook(task: Option<String>, full: bool, bar: bool, force_refresh: bool, lang: &str) {
     if bar {
-        let http = providers::build_http_client();
+        let client = http();
         if force_refresh {
-            let _ = http
-                .post(format!("{SERVER_URL}/api/refresh?lang=en&soft=1"))
-                .timeout(std::time::Duration::from_secs(12))
-                .send()
-                .await;
+            let _ = client.post(format!("{SERVER_URL}/api/refresh?lang=en&soft=1")).timeout(Duration::from_secs(12)).send().await;
         }
-        if let Ok(resp) = http
-            .get(format!("{SERVER_URL}/api/dashboard?lang=en"))
-            .timeout(std::time::Duration::from_secs(4))
-            .send()
-            .await
+        if let Ok(resp) = client.get(format!("{SERVER_URL}/api/dashboard?lang=en")).timeout(Duration::from_secs(4)).send().await
+            && let Ok(val) = resp.json::<Value>().await
+            && let Some(bar_str) = format_online_status_bar(&val, task.as_deref())
         {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(bar) = format_online_status_bar(&val, task.as_deref()) {
-                    println!("{bar}");
-                    return;
-                }
-            }
+            println!("{bar_str}");
+            return;
         }
-        // Offline fallback
-        let store = Store::load();
-        let persisted = store.snapshot().await;
-        let dash = advisor::build_dashboard(&persisted, NewsSnapshot::default(), lang);
+        let dash = load_offline_dashboard(lang, false, false).await;
         println!("{}", format_status_bar_text(&dash, task.as_deref()));
         return;
     }
-
     match fetch_text_for_client(task.as_deref(), full, force_refresh, lang).await {
         Ok(text) => println!("{text}"),
-        Err(e) => {
-            eprintln!("nocap error: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die(format!("nocap error: {e}")),
     }
 }
 
 fn anonymize_perks_report_ids(report: &mut PerksReport) {
-    // Never emit email-derived local account IDs (e.g. antigravity-local-name-gmail-com) in CLI/MCP JSON.
-    for (idx, row) in report.accounts.iter_mut().enumerate() {
-        row.account_id = format!("{}-{}", row.perks.tier_key, idx + 1);
-    }
+    for (idx, row) in report.accounts.iter_mut().enumerate() { row.account_id = format!("{}-{}", row.perks.tier_key, idx + 1); }
 }
 
-pub async fn get_perks_output(
-    country: Option<&str>,
-    json: bool,
-    lang: &str,
-) -> Result<String, String> {
-    let country = country
-        .map(|raw| perks::normalize_country_code(raw).ok_or("Unsupported country code"))
-        .transpose()?;
-    if !matches!(lang, "en" | "ko") {
-        return Err("Language must be ko or en".into());
-    }
-    let http = providers::build_http_client();
-    let mut request = http
-        .get(format!("{SERVER_URL}/api/perks"))
-        .header(
-            reqwest::header::ACCEPT,
-            if json {
-                "application/json"
-            } else {
-                "text/plain"
-            },
-        )
-        .query(&[("lang", lang)])
-        .timeout(std::time::Duration::from_secs(6));
-    if let Some(code) = country {
-        request = request.query(&[("country", code)]);
-    }
-    let mut report = match request.send().await {
-        Ok(response) if response.status().is_success() => {
+pub async fn get_perks_output(country: Option<&str>, json: bool, lang: &str) -> Result<String, String> {
+    let country = country.map(|raw| perks::normalize_country_code(raw).ok_or("Unsupported country code")).transpose()?;
+    if !matches!(lang, "en" | "ko") { return Err("Language must be ko or en".into()); }
+    let mut req = http().get(format!("{SERVER_URL}/api/perks"))
+        .header(reqwest::header::ACCEPT, if json { "application/json" } else { "text/plain" })
+        .query(&[("lang", lang)]).timeout(Duration::from_secs(6));
+    if let Some(code) = country { req = req.query(&[("country", code)]); }
+    let mut report = match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
             if !json {
-                let plain = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.split(';').next())
-                    == Some("text/plain");
-                if !plain {
-                    return Err("Expected a text perks report from the local daemon".into());
-                }
-                return response
-                    .text()
-                    .await
-                    .map_err(|_| "Could not read perks report".into());
+                let plain = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.split(';').next()) == Some("text/plain");
+                if !plain { return Err("Expected a text perks report from the local daemon".into()); }
+                return resp.text().await.map_err(|_| "Could not read perks report".into());
             }
-            response
-                .json::<PerksReport>()
-                .await
-                .map_err(|_| "Invalid perks report from the local daemon")?
+            resp.json::<PerksReport>().await.map_err(|_| "Invalid perks report from the local daemon")?
         }
-        // A daemon from before /api/perks was introduced can also use the offline catalog.
-        Ok(response) if response.status() != reqwest::StatusCode::NOT_FOUND => {
-            return Err(format!(
-                "Local perks request failed (HTTP {})",
-                response.status()
-            ));
-        }
-        Err(error) if !daemon_unreachable(&error) => {
-            return Err("Local perks request failed".into());
-        }
+        Ok(resp) if resp.status() != reqwest::StatusCode::NOT_FOUND => return Err(format!("Local perks request failed (HTTP {})", resp.status())),
+        Err(err) if !daemon_unreachable(&err) => return Err("Local perks request failed".into()),
         _ => {
-            let snapshot = Store::load().snapshot().await;
-            let report = PerksReport::resolve(&snapshot, country, lang);
-            if !json {
-                return Ok(report.text(&snapshot, country, lang));
-            }
+            let store = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load());
+            let snap = store.snapshot().await;
+            let report = PerksReport::resolve(&snap, country, lang);
+            if !json { return Ok(report.text(&snap, country, lang)); }
             report
         }
     };
@@ -763,712 +399,592 @@ pub async fn get_perks_output(
 }
 
 pub async fn run_cli_perks(country: Option<&str>, json: bool, lang: &str) {
-    match get_perks_output(country, json, lang).await {
-        Ok(output) => println!("{output}"),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
+    match get_perks_output(country, json, lang).await { Ok(out) => println!("{out}"), Err(err) => die(err) }
+}
+
+async fn fetch_api_credits_status(timeout_secs: u64) -> Option<Value> {
+    let r = http().get(format!("{SERVER_URL}/api/api-credits/status")).timeout(Duration::from_secs(timeout_secs)).send().await.ok()?;
+    r.status().is_success().then_some(r)?.json::<Value>().await.ok()
+}
+
+fn format_api_env_exports(tok: &str) -> String {
+    format!(
+        "export OPENAI_BASE_URL=\"{SERVER_URL}/v1\"\n\
+         export OPENAI_API_KEY=\"{tok}\"\n\
+         export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\"\n\
+         export ANTHROPIC_API_KEY=\"{tok}\"\n\
+         export GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
+         export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
+         export GEMINI_API_KEY=\"{tok}\""
+    )
+}
+
+fn format_api_credits_text(v: &Value, lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "{} · {}: {} · {}: ${:.2} / ${:.0}/mo\nProxy: OpenAI={} | Anthropic={} | Gemini={SERVER_URL}",
+        pick(ko, "nocap API 크레딧", "nocap API Credits"),
+        pick(ko, "준비된 키", "Ready keys"),
+        v["ready_key_count"].as_u64().unwrap_or(0),
+        pick(ko, "잔여", "Remaining"),
+        v["total_remaining_ready_usd"].as_f64().unwrap_or(0.0),
+        v["total_monthly_allowance_usd"].as_f64().unwrap_or(0.0),
+        v["proxy_openai_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1"),
+        v["proxy_anthropic_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1/anthropic"),
+    );
+    if let Some(arr) = v["accounts"].as_array() {
+        for acc in arr {
+            let rank = acc["cook_rank"].as_u64().map(|r| format!("#{r}")).unwrap_or_else(|| " -".into());
+            let exp = acc["days_until_expiry"].as_i64().map(|d| format!("D-{d}")).unwrap_or_else(|| "12mo".into());
+            let key_state = if acc["exhausted"].as_bool().unwrap_or(false) { "EXHAUSTED" }
+                else if acc["has_key"].as_bool().unwrap_or(false) { acc["key_hint"].as_str().unwrap_or("keychain") }
+                else { "no-key" };
+            let _ = writeln!(
+                out,
+                "  {rank}  {:<11} {:<16} ${:>6.2}/${:<4.0}  {exp:<5}  [{key_state}]",
+                acc["provider_name"].as_str().unwrap_or(""),
+                acc["tier_label"].as_str().unwrap_or(""),
+                acc["spent_usd"].as_f64().unwrap_or(0.0),
+                acc["monthly_allowance_usd"].as_f64().unwrap_or(0.0),
+            );
         }
     }
+    out.trim_end().to_owned()
 }
 
 pub async fn run_cli_api(sub: &str) {
     match sub {
         "env" => {
-            let mut token = crate::api_credits::read_persisted_proxy_token();
-            if token.is_none() {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(3))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                if let Ok(r) = client
-                    .get(format!("{SERVER_URL}/api/api-credits/status"))
-                    .send()
-                    .await
-                    && r.status().is_success()
-                    && let Ok(v) = r.json::<Value>().await
-                {
-                    token = v["proxy_token"].as_str().map(str::to_owned);
-                }
-            }
-            let Some(tok) = token.filter(|t| {
-                t.starts_with("nocap_local_")
-                    && t.len() >= 40
-                    && t.len() <= 128
-                    && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }) else {
-                eprintln!("nocap daemon has not initialized its local proxy token yet. Start nocap.app first.");
-                std::process::exit(1);
+            let mut token = tokio::task::spawn_blocking(crate::api_credits::read_persisted_proxy_token).await.ok().flatten();
+            if token.is_none() && let Some(v) = fetch_api_credits_status(3).await { token = v["proxy_token"].as_str().map(str::to_owned); }
+            let Some(tok) = token.filter(|t| t.starts_with("nocap_local_") && (40..=128).contains(&t.len())
+                && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) else {
+                die("nocap daemon has not initialized its local proxy token yet. Start nocap.app first.");
             };
-            println!("export OPENAI_BASE_URL=\"http://127.0.0.1:4747/v1\"");
-            println!("export OPENAI_API_KEY=\"{tok}\"");
-            println!("export ANTHROPIC_BASE_URL=\"http://127.0.0.1:4747/v1/anthropic\"");
-            println!("export ANTHROPIC_API_KEY=\"{tok}\"");
-            eprintln!("# Run: eval \"$(nocap api env)\"");
-            eprintln!("# Note: Setting ANTHROPIC_BASE_URL also routes standalone `claude` CLI calls through nocap's local proxy.");
+            println!("{}", format_api_env_exports(&tok));
+            eprintln!("# Run: eval \"$(nocap api env)\"\n# Note: Routes OpenAI, Anthropic (`claude`), and Gemini SDK/CLI calls through nocap's local proxy.");
         }
-        "help" | "-h" | "--help" => {
-            println!("Usage: nocap api [status|env]");
-            println!("  status  Show expiry-ordered monthly API credit pools and Keychain key status");
-            println!("  env     Print shell exports to route OpenAI/Anthropic SDKs through nocap's local proxy");
-        }
+        "help" | "-h" | "--help" => println!("Usage: nocap api [status|env]\n  status  Show expiry-ordered monthly API credit pools and Keychain key status\n  env     Print shell exports to route OpenAI/Anthropic/Gemini SDKs through nocap's local proxy"),
         _ => {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
-            match client
-                .get(format!("{SERVER_URL}/api/api-credits/status"))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    if let Ok(v) = r.json::<Value>().await {
-                        let ready = v["ready_key_count"].as_u64().unwrap_or(0);
-                        let rem = v["total_remaining_ready_usd"].as_f64().unwrap_or(0.0);
-                        let allow = v["total_monthly_allowance_usd"].as_f64().unwrap_or(0.0);
-                        println!(
-                            "nocap API Credits · Ready keys: {ready} · Remaining: ${rem:.2} / ${allow:.0}/mo"
-                        );
-                        println!(
-                            "Proxy: OpenAI={} | Anthropic={}",
-                            v["proxy_openai_base_url"].as_str().unwrap_or(""),
-                            v["proxy_anthropic_base_url"].as_str().unwrap_or("")
-                        );
-                        if let Some(arr) = v["accounts"].as_array() {
-                            for acc in arr {
-                                let rank = acc["cook_rank"]
-                                    .as_u64()
-                                    .map(|r| format!("#{r}"))
-                                    .unwrap_or_else(|| " -".into());
-                                let prov = acc["provider_name"].as_str().unwrap_or("");
-                                let tier = acc["tier_label"].as_str().unwrap_or("");
-                                let m = acc["monthly_allowance_usd"].as_f64().unwrap_or(0.0);
-                                let spent = acc["spent_usd"].as_f64().unwrap_or(0.0);
-                                let exp = acc["days_until_expiry"]
-                                    .as_i64()
-                                    .map(|d| format!("D-{d}"))
-                                    .unwrap_or_else(|| "12mo".into());
-                                let key_state = if acc["exhausted"].as_bool().unwrap_or(false) {
-                                    "EXHAUSTED"
-                                } else if acc["has_key"].as_bool().unwrap_or(false) {
-                                    acc["key_hint"].as_str().unwrap_or("keychain")
-                                } else {
-                                    "no-key"
-                                };
-                                println!(
-                                    "  {rank}  {prov:<11} {tier:<16} ${spent:>6.2}/${m:<4.0}  {exp:<5}  [{key_state}]"
-                                );
-                            }
-                        }
-                        return;
-                    }
-                }
-                _ => {}
-            }
-            eprintln!("nocap daemon is not reachable at {SERVER_URL}. Start nocap.app first.");
-            std::process::exit(1);
+            let Some(v) = fetch_api_credits_status(5).await else { die(format!("nocap daemon is not reachable at {SERVER_URL}. Start nocap.app first.")); };
+            println!("{}", format_api_credits_text(&v, "en"));
         }
     }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PerksToolArgs {
-    country: Option<String>,
-    lang: Option<String>,
-    #[serde(default)]
-    json: bool,
+struct PerksToolArgs { country: Option<String>, lang: Option<String>, #[serde(default)] json: bool }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchToolArgs { provider: String, account_id: Option<String>, lang: Option<String> }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start5hToolArgs { account_id: Option<String>, lang: Option<String> }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionsToolArgs { limit: Option<usize>, lang: Option<String> }
+
+fn parse_provider_arg(raw: &str) -> Result<ProviderKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(ProviderKind::Codex),
+        "claude" => Ok(ProviderKind::Claude),
+        "antigravity" | "agy" => Ok(ProviderKind::Antigravity),
+        other => Err(format!("Unsupported provider '{other}'. Expected codex, claude, or antigravity.")),
+    }
+}
+
+fn start_5h_url(id: &str, lang: &str) -> reqwest::Url {
+    let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
+    url.path_segments_mut().expect("HTTP URL").extend(["api", "accounts", id, "start-5h"]);
+    url.set_query(Some(&format!("lang={lang}")));
+    url
+}
+
+fn format_sessions_text(sessions: &[Value], lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
+    if sessions.is_empty() {
+        return pick(ko, "최근 실행된 AI 코딩 세션이 없습니다.", "No recent AI coding sessions found.").into();
+    }
+    let mut out = String::with_capacity(512);
+    let active = sessions.iter().filter(|s| s["status"].as_str() == Some("active")).count();
+    let _ = writeln!(out, "{} ({}: {active}, {}: {})",
+        pick(ko, "nocap AI 코딩 세션", "nocap AI Coding Sessions"),
+        pick(ko, "실행 중", "active"), pick(ko, "표시", "shown"), sessions.len());
+    for s in sessions {
+        let status = s["status"].as_str().unwrap_or("idle");
+        let prov = s["provider_name"].as_str().or_else(|| s["provider"].as_str()).unwrap_or("?");
+        let proj = s["project"].as_str().unwrap_or(prov);
+        let title: String = s["title"].as_str().unwrap_or("").chars().take(60).collect();
+        let _ = writeln!(out, "• [{status}] {prov} · {proj} — {title}");
+    }
+    out.trim_end().to_owned()
+}
+
+async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Dash { accounts: Vec<SwitchAccount>, #[serde(default)] recommendations: Vec<Value> }
+    let provider = parse_provider_arg(&args.provider)?;
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    let ko = lang == "ko";
+    let client = http();
+    let dash: Dash = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    let target = if let Some(q) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        find_switch_account(&dash.accounts, &format!("{}:{q}", provider.as_str()))?
+    } else {
+        let top_id = dash.recommendations.iter()
+            .filter(|r| r["provider"].as_str() == Some(provider.as_str()))
+            .find_map(|r| r["account_id"].as_str());
+        top_id.and_then(|id| dash.accounts.iter().find(|a| a.id == id && a.provider == provider && a.is_switchable()))
+            .or_else(|| dash.accounts.iter().find(|a| a.provider == provider && a.is_switchable() && !a.is_active_local))
+            .or_else(|| dash.accounts.iter().find(|a| a.provider == provider && a.is_switchable()))
+            .ok_or_else(|| pick(ko, "전환 가능한 계정이 없습니다.", "No switchable account found for that provider.").to_owned())?
+    };
+    let res = request_switch(client, target.provider, &target.id).await.map_err(|e| e.to_string())?;
+    let mut msg = if ko { format!("✅ {} 계정 전환 완료: {}", target.provider.display_name(), res.activated_label) }
+        else { format!("Switched {} active account to {}", target.provider.display_name(), res.activated_label) };
+    if let Some(note) = res.daemon_note { let _ = write!(msg, "\n{note}"); }
+    Ok(msg)
+}
+
+async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    let ko = lang == "ko";
+    let client = http();
+    let post_one = |id: String| async move {
+        let resp = client.post(start_5h_url(&id, lang)).timeout(Duration::from_secs(20)).send().await
+            .map_err(|e| SwitchError::from(e).to_string())?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(val["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {status}")));
+        }
+        Ok((val["window_label"].as_str().unwrap_or("5h").to_owned(), val["via"].as_str().unwrap_or("api").to_owned()))
+    };
+    if let Some(id) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (wl, via) = post_one(id.to_owned()).await?;
+        return Ok(if ko { format!("⏱️ 5h 타이머 시동 완료: {id} ({wl} · {via})") }
+            else { format!("Started 5h timer for {id} ({wl} via {via})") });
+    }
+    let dash: Value = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    let targets: Vec<(String, String)> = dash["accounts"].as_array().into_iter().flatten().filter_map(|a| {
+        if a["enabled"].as_bool() == Some(false) || a["session_5h_mode"].as_str() == Some("weekly_only") { return None; }
+        let idle = a["windows"].as_array()?.iter().any(|w| {
+            serde_json::from_value::<QuotaWindow>(w.clone()).ok()
+                .is_some_and(|qw| is_primary_5h_window(&qw) && qw.resets_at.is_none() && qw.remaining_percent.is_some_and(|p| p >= 99.9))
+        });
+        idle.then(|| Some((a["id"].as_str()?.to_owned(), a["label"].as_str().unwrap_or("").to_owned()))).flatten()
+    }).collect();
+    if targets.is_empty() {
+        return Ok(pick(ko, "현재 멈춰있는 100% 유휴 5h 창이 없습니다.", "No idle 100% 5h windows found to start.").into());
+    }
+    let (mut ok_lines, mut err_lines) = (Vec::new(), Vec::new());
+    for (id, label) in targets {
+        match post_one(id).await {
+            Ok((wl, via)) => ok_lines.push(format!("• {label} ({wl} · {via})")),
+            Err(e) => err_lines.push(format!("• {label}: {e}")),
+        }
+    }
+    let mut out = String::new();
+    if !ok_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⏱️ 5h 타이머 시동 완료", "Started 5h timers:"), ok_lines.join("\n")); }
+    if !err_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⚠️ 실패", "Failed:"), err_lines.join("\n")); }
+    Ok(out.trim_end().to_owned())
+}
+
+async fn mcp_api_credits(lang: &str) -> Result<String, String> {
+    let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
+    if let Some(v) = fetch_api_credits_status(5).await {
+        return Ok(format_api_credits_text(&v, norm_lang));
+    }
+    let snap = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load()).snapshot().await;
+    let pool = crate::api_credits::build_credit_pool(&snap, Utc::now());
+    let total_allowance: f64 = pool.iter().map(|a| a.monthly_allowance_usd).sum();
+    let val = json!({
+        "ready_key_count": 0, "total_remaining_ready_usd": 0.0, "total_monthly_allowance_usd": total_allowance,
+        "accounts": pool.iter().map(|a| json!({
+            "cook_rank": a.cook_rank, "provider_name": a.provider_name, "tier_label": a.tier_label,
+            "spent_usd": a.spent_usd, "monthly_allowance_usd": a.monthly_allowance_usd,
+            "days_until_expiry": a.days_until_expiry, "exhausted": a.exhausted, "has_key": a.has_key, "key_hint": a.key_hint,
+        })).collect::<Vec<_>>(),
+    });
+    Ok(format_api_credits_text(&val, norm_lang))
+}
+
+async fn mcp_sessions(args: SessionsToolArgs) -> Result<String, String> {
+    let limit = args.limit.unwrap_or(15).clamp(1, 50);
+    let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
+    if let Ok(resp) = http().get(format!("{SERVER_URL}/api/sessions")).query(&[("limit", limit)]).timeout(Duration::from_secs(5)).send().await
+        && resp.status().is_success()
+        && let Ok(arr) = resp.json::<Vec<Value>>().await
+    {
+        return Ok(format_sessions_text(&arr, lang));
+    }
+    let list = tokio::task::spawn_blocking(move || crate::sessions::list_unified_sessions_with_options(limit, false))
+        .await.unwrap_or_default();
+    let arr: Vec<Value> = list.into_iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+    Ok(format_sessions_text(&arr, lang))
 }
 
 #[derive(serde::Deserialize)]
 struct SwitchAccount {
-    id: String,
-    provider: ProviderKind,
-    label: String,
-    email: Option<String>,
-    enabled: bool,
-    has_credentials: bool,
-    is_active_local: bool,
-    windows: Vec<QuotaWindow>,
+    id: String, provider: ProviderKind, label: String, email: Option<String>,
+    enabled: bool, has_credentials: bool, is_active_local: bool, windows: Vec<QuotaWindow>,
 }
+impl SwitchAccount { fn is_switchable(&self) -> bool { self.enabled && self.has_credentials } }
 
-impl SwitchAccount {
-    fn is_switchable(&self) -> bool {
-        self.enabled && self.has_credentials
-    }
-}
-
-fn find_switch_account<'a>(
-    accounts: &'a [SwitchAccount],
-    query: &str,
-) -> Result<&'a SwitchAccount, &'static str> {
+fn find_switch_account<'a>(accounts: &'a [SwitchAccount], query: &str) -> Result<&'a SwitchAccount, &'static str> {
     let query = query.trim();
     let (provider, query) = match query.split_once(':') {
         Some((p, q)) if p.eq_ignore_ascii_case("claude") => (Some(ProviderKind::Claude), q.trim()),
         Some((p, q)) if p.eq_ignore_ascii_case("codex") => (Some(ProviderKind::Codex), q.trim()),
-        Some((p, q)) if p.eq_ignore_ascii_case("antigravity") || p.eq_ignore_ascii_case("agy") => {
-            (Some(ProviderKind::Antigravity), q.trim())
-        }
+        Some((p, q)) if p.eq_ignore_ascii_case("antigravity") || p.eq_ignore_ascii_case("agy") => (Some(ProviderKind::Antigravity), q.trim()),
         _ => (None, query),
     };
-    if query.is_empty() {
-        return Err("계정 이메일, 라벨 또는 ID를 입력하세요");
-    }
+    if query.is_empty() { return Err("계정 이메일, 라벨 또는 ID를 입력하세요"); }
     let accounts = accounts.iter().filter(|a| provider.is_none_or(|p| p == a.provider));
     if let Some(exact) = accounts.clone().find(|a| a.id == query) {
         return exact.is_switchable().then_some(exact).ok_or("전환할 수 없는 계정입니다");
     }
-    let query = query.to_lowercase();
-    let eligible = accounts.filter(|acc| acc.is_switchable());
+    let q = query.to_lowercase();
+    let eligible = accounts.filter(|a| a.is_switchable());
     let mut exact = eligible.clone()
-        .filter(|a| {
-            a.label.to_lowercase() == query || a.email.as_ref().is_some_and(|e| e.to_lowercase() == query)
-        })
+        .filter(|a| a.label.to_lowercase() == q || a.email.as_ref().is_some_and(|e| e.to_lowercase() == q))
         .peekable();
-    if exact.peek().is_some() {
-        return crate::unique_switch_match(exact);
-    }
+    if exact.peek().is_some() { return crate::unique_switch_match(exact); }
     crate::unique_switch_match(eligible.filter(|a| {
-        [&a.id, &a.label]
-            .into_iter()
-            .chain(a.email.iter())
-            .any(|s| s.to_lowercase().contains(&query))
+        [&a.id, &a.label].into_iter().chain(a.email.iter()).any(|s| s.to_lowercase().contains(&q))
     }))
 }
 
 #[derive(serde::Deserialize)]
-struct SwitchResult {
-    ok: bool,
-    activated_label: String,
-    daemon_note: Option<String>,
-}
+struct SwitchResult { ok: bool, activated_label: String, daemon_note: Option<String> }
 
-enum SwitchError {
-    Unreachable,
-    Failed(String),
-}
+enum SwitchError { Unreachable, Failed(String) }
 
 impl std::fmt::Display for SwitchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable => formatter.write_str("로컬 데몬에 연결할 수 없습니다. nocap 앱을 실행한 후 다시 시도하세요."),
-            Self::Failed(message) => formatter.write_str(message),
+            Self::Unreachable => f.write_str("로컬 데몬에 연결할 수 없습니다. nocap 앱을 실행한 후 다시 시도하세요."),
+            Self::Failed(msg) => f.write_str(msg),
         }
     }
 }
 
-fn daemon_unreachable(error: &reqwest::Error) -> bool {
-    error.is_connect() && !error.is_timeout()
-}
+fn daemon_unreachable(error: &reqwest::Error) -> bool { error.is_connect() && !error.is_timeout() }
 
 impl From<reqwest::Error> for SwitchError {
-    fn from(error: reqwest::Error) -> Self {
-        if daemon_unreachable(&error) {
-            Self::Unreachable
-        } else {
-            Self::Failed(error.to_string())
-        }
-    }
+    fn from(e: reqwest::Error) -> Self { if daemon_unreachable(&e) { Self::Unreachable } else { Self::Failed(e.to_string()) } }
 }
 
 fn switch_url(provider: ProviderKind, id: &str) -> reqwest::Url {
     let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
-    url.path_segments_mut().expect("HTTP URL").extend([
-        "api",
-        "accounts",
-        id,
-        &format!("activate-{}", provider.as_str()),
-    ]);
+    url.path_segments_mut().expect("HTTP URL").extend(["api", "accounts", id, &format!("activate-{}", provider.as_str())]);
     url.set_query(Some("lang=ko"));
     url
 }
 
-async fn request_switch(
-    http: &reqwest::Client,
-    provider: ProviderKind,
-    id: &str,
-) -> Result<SwitchResult, SwitchError> {
-    let response = http
-        .post(switch_url(provider, id))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await?;
-    decode_switch_response(response).await
+async fn request_switch(client: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<SwitchResult, SwitchError> {
+    let resp = client.post(switch_url(provider, id)).timeout(Duration::from_secs(30)).send().await?;
+    decode_switch_response(resp).await
 }
 
-async fn decode_switch_response(response: reqwest::Response) -> Result<SwitchResult, SwitchError> {
-    let status = response.status();
+async fn decode_switch_response(resp: reqwest::Response) -> Result<SwitchResult, SwitchError> {
+    let status = resp.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = resp.text().await.unwrap_or_default();
         let json = serde_json::from_str::<Value>(&body).ok();
-        let detail = json
-            .as_ref()
-            .and_then(|v| v["error"].as_str())
-            .unwrap_or(body.trim());
+        let detail = json.as_ref().and_then(|v| v["error"].as_str()).unwrap_or(body.trim());
         return Err(SwitchError::Failed(format!("HTTP {status} {detail}")));
     }
-    let result: SwitchResult = response
-        .json()
-        .await
-        .map_err(|e| SwitchError::Failed(e.to_string()))?;
-    if !result.ok {
-        return Err(SwitchError::Failed(
-            "데몬이 계정 전환을 확인하지 못했습니다".into(),
-        ));
-    }
+    let result: SwitchResult = resp.json().await.map_err(|e| SwitchError::Failed(e.to_string()))?;
+    if !result.ok { return Err(SwitchError::Failed("데몬이 계정 전환을 확인하지 못했습니다".into())); }
     Ok(result)
 }
 
 pub async fn run_switch_cli(query: Option<&str>) {
-    if let Err(error) = switch_cli(query).await {
-        eprintln!("❌ nocap switch: {error}");
-        std::process::exit(1);
-    }
+    if let Err(err) = switch_cli(query).await { die(format!("❌ nocap switch: {err}")); }
 }
 
 async fn switch_cli(query: Option<&str>) -> Result<(), String> {
     #[derive(serde::Deserialize)]
-    struct Accounts {
-        accounts: Vec<SwitchAccount>,
-    }
-    let http = providers::build_http_client();
-    let dash: Accounts = http
-        .get(format!("{SERVER_URL}/api/dashboard?lang=ko"))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| SwitchError::from(e).to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    struct Accounts { accounts: Vec<SwitchAccount> }
+    let client = http();
+    let dash: Accounts = client.get(format!("{SERVER_URL}/api/dashboard?lang=ko")).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
+        .json().await.map_err(|e| e.to_string())?;
     if let Some(query) = query {
         let target = find_switch_account(&dash.accounts, query)?;
-        let result = request_switch(&http, target.provider, &target.id)
-            .await
-            .map_err(|e| e.to_string())?;
-        println!(
-            "✅ {} · {}",
-            target.provider.display_name(),
-            result.activated_label
-        );
-        if let Some(note) = result.daemon_note {
-            println!("{note}");
-        }
+        let res = request_switch(client, target.provider, &target.id).await.map_err(|e| e.to_string())?;
+        println!("✅ {} · {}", target.provider.display_name(), res.activated_label);
+        if let Some(note) = res.daemon_note { println!("{note}"); }
     } else {
-        let mut accounts = dash.accounts.iter().filter(|acc| acc.is_switchable()).peekable();
-        if accounts.peek().is_none() {
-            println!("전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.");
-        }
+        let mut accounts = dash.accounts.iter().filter(|a| a.is_switchable()).peekable();
+        if accounts.peek().is_none() { println!("전환 가능한 Codex · Claude · Antigravity 계정이 없습니다."); }
         for acc in accounts {
             let mark = if acc.is_active_local { "✅" } else { "⚡" };
             let weekly = advisor::switch_weekly_percent(acc.provider, &acc.windows);
-            println!(
-                "{mark} {} · {} · {} · 주간 {weekly} · {}",
-                acc.provider.display_name(),
-                acc.label,
-                acc.email.as_deref().unwrap_or("—"),
-                acc.id
-            );
+            println!("{mark} {} · {} · {} · 주간 {weekly} · {}", acc.provider.display_name(), acc.label, acc.email.as_deref().unwrap_or("—"), acc.id);
         }
         println!("nocap switch [claude:|codex:|antigravity:|agy:]<email|label|id>");
     }
     Ok(())
 }
 
-async fn switch_for_run(http: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<(), String> {
-    match request_switch(http, provider, id).await {
-        Ok(result) => {
-            if let Some(note) = result.daemon_note {
-                println!("{note}");
-            }
-            return Ok(());
-        }
+async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<(), String> {
+    match request_switch(client, provider, id).await {
+        Ok(res) => { if let Some(note) = res.daemon_note { println!("{note}"); } return Ok(()); }
         Err(SwitchError::Unreachable) => {}
-        Err(error) => return Err(error.to_string()),
+        Err(err) => return Err(err.to_string()),
     }
-
-    // Independent offline CLI processes must snapshot the vault after taking this lock.
     #[cfg(unix)]
-    let _offline_lock = {
-        let directory = dirs::config_dir()
-            .ok_or("설정 디렉터리를 찾을 수 없습니다")?
-            .join("nocap");
-        let lock = std::fs::File::open(directory).map_err(|e| e.to_string())?;
-        lock.try_lock()
-            .map_err(|e| format!("오프라인 전환 잠금 실패 ({e})"))?;
-        lock
-    };
-    let store = Store::load();
+    let _offline_lock = tokio::task::spawn_blocking(|| -> Result<std::fs::File, String> {
+        let dir = dirs::config_dir().ok_or("설정 디렉터리를 찾을 수 없습니다")?.join("nocap");
+        let lock = std::fs::File::open(dir).map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| format!("오프라인 전환 잠금 실패 ({e})"))?;
+        Ok(lock)
+    }).await.map_err(|e| e.to_string())??;
+    let store = tokio::task::spawn_blocking(Store::load).await.map_err(|e| e.to_string())?;
     let snapshot = store.snapshot().await;
     let locks = Default::default();
-    let (_, _, note) = match provider {
-        ProviderKind::Claude => {
-            let active = providers::claude::read_active_local_full_identity();
-            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) {
-                return Ok(());
+    let note = match provider {
+        ProviderKind::Codex => {
+            if let Some(live) = tokio::task::spawn_blocking(providers::codex::read_local_auth_credentials).await.ok().flatten()
+                && let Some(aid) = live.external_account_id.as_deref()
+                && let Some(cur) = snapshot.accounts.iter().find(|a| a.provider == ProviderKind::Codex
+                    && a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()) == Some(aid))
+            {
+                let _ = store.update_account(&cur.id, |acc| {
+                    let mut merged = acc.credentials.clone().unwrap_or_else(|| live.clone());
+                    if let Some(rt) = live.refresh_token.clone().filter(|s| !s.is_empty()) { merged.refresh_token = Some(rt); }
+                    if let Some(it) = live.id_token.clone().filter(|s| !s.is_empty()) { merged.id_token = Some(it); }
+                    if let Some(at) = live.access_token.clone().filter(|s| !s.is_empty()) { merged.access_token = Some(at); }
+                    acc.credentials = Some(merged);
+                }).await;
             }
-            crate::switch_claude_account(&store, http, &locks, id).await?
+            let mut acc = store.snapshot().await.accounts.into_iter()
+                .find(|a| a.id == id && a.provider == ProviderKind::Codex)
+                .ok_or_else(|| format!("Codex 계정 '{id}'를 로컬 저장소에서 찾지 못했습니다."))?;
+            let has_rt = acc.credentials.as_ref().and_then(|c| c.refresh_token.as_deref()).is_some_and(|s| !s.is_empty());
+            if acc.source == AccountSource::OAuth || has_rt {
+                providers::sync_account(client, &mut acc).await;
+                let _ = store.merge_sync_result(&acc).await;
+                if let Some(ref err) = acc.last_error && crate::is_auth_error(err) {
+                    return Err(format!("대상 Codex 계정 인증이 만료되어 전환을 중단했습니다 ({err})"));
+                }
+            }
+            tokio::task::spawn_blocking(move || providers::codex::activate_local_account(&acc))
+                .await.map_err(|e| e.to_string())??;
+            let _ = providers::codex::restart_local_daemon().await;
+            None
+        }
+        ProviderKind::Claude => {
+            let active = tokio::task::spawn_blocking(providers::claude::read_active_local_full_identity).await.map_err(|e| e.to_string())?;
+            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) { return Ok(()); }
+            crate::switch_claude_account(&store, client, &locks, id).await?.2
         }
         ProviderKind::Antigravity => {
             let email = providers::antigravity::refresh_active_local_email_cache().await;
-            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) {
-                return Ok(());
-            }
-            crate::switch_antigravity_account(&store, http, &locks, id).await?
+            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) { return Ok(()); }
+            crate::switch_antigravity_account(&store, client, &locks, id).await?.2
         }
-        ProviderKind::Codex => return Err("Codex CLI 전환 경로를 확인하세요".into()),
     };
-    if let Some(note) = note {
-        println!("{note}");
-    }
+    if let Some(note) = note { println!("{note}"); }
     Ok(())
 }
 
 fn run_needs_switch(accounts: &Value, provider: &str, id: &str) -> bool {
-    let row = accounts.as_array().and_then(|rows| rows.iter().find(|row| {
-        !id.is_empty() && row["id"].as_str() == Some(id) && row["provider"].as_str() == Some(provider)
-    }));
+    let row = accounts.as_array().and_then(|rows| {
+        rows.iter().find(|r| !id.is_empty() && r["id"].as_str() == Some(id) && r["provider"].as_str() == Some(provider))
+    });
     match row {
         Some(a) if a["enabled"] == true && a["has_credentials"] == true => a["is_active_local"] != true,
-        _ => {
-            eprintln!("⚠️ 자동 전환할 수 없어 현재 로그인으로 {provider} 클라이언트를 실행합니다.");
-            false
-        }
+        _ => { eprintln!("⚠️ 자동 전환할 수 없어 현재 로그인으로 {provider} 클라이언트를 실행합니다."); false }
     }
 }
 
-/// Smart Cook-Order router (`nocap run [--task coding|writing|reasoning] [--dry-run] [prompt]`).
-/// Switches to the recommended account before launching its native client.
+async fn launch_cli(bin: &str, prompt: Option<&str>) {
+    let mut cmd = tokio::process::Command::new(bin);
+    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) { cmd.arg(p); }
+    if let Err(e) = cmd.status().await { die(format!("{bin} 실행 실패: {e}")); }
+}
+
 pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Option<String>) {
-    let http = providers::build_http_client();
-    let dash_val: Value = match http
-        .get(format!("{SERVER_URL}/api/dashboard?lang=ko"))
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-    {
+    let client = http();
+    let dash_val: Value = match client.get(format!("{SERVER_URL}/api/dashboard?lang=ko")).timeout(Duration::from_secs(6)).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        Err(ref e) if daemon_unreachable(e) => {
-            let store = Store::load();
-            let persisted = store.snapshot().await;
-            let dash = advisor::build_dashboard(&persisted, NewsSnapshot::default(), "ko");
-            serde_json::to_value(dash).unwrap_or(Value::Null)
-        }
-        Ok(r) => {
-            eprintln!("nocap: 대시보드 조회 실패 (HTTP {})", r.status());
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("nocap: 대시보드 조회 실패 ({e})");
-            std::process::exit(1);
-        }
+        Err(ref e) if daemon_unreachable(e) => serde_json::to_value(load_offline_dashboard("ko", false, false).await).unwrap_or(Value::Null),
+        Ok(r) => die(format!("nocap: 대시보드 조회 실패 (HTTP {})", r.status())),
+        Err(e) => die(format!("nocap: 대시보드 조회 실패 ({e})")),
     };
-
     let Some(recs) = dash_val.get("recommendations").and_then(Value::as_array) else {
-        eprintln!("nocap: 연결된 계정이 없습니다. http://127.0.0.1:4747 에서 계정을 연결해 주세요.");
-        std::process::exit(1);
+        die("nocap: 연결된 계정이 없습니다. http://127.0.0.1:4747 에서 계정을 연결해 주세요.");
     };
-
-    let task_low = task.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let picked = match task_low.as_deref().filter(|s| !s.is_empty() && *s != "all") {
-        Some(t) => recs
-            .iter()
-            .find(|r| {
-                r.get("task_tags")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .any(|tag| tag.eq_ignore_ascii_case(t))
-                    })
-            })
-            .or_else(|| recs.first()),
-        None => recs.first(),
+    let Some(top) = pick_matching_rec(recs, task.as_deref()) else { die("nocap: 사용 가능한 계정이 없습니다."); };
+    let (acc_id, provider) = (top["account_id"].as_str().unwrap_or(""), top["provider"].as_str().unwrap_or(""));
+    let (pname, label, tier, headline) = (
+        top["provider_name"].as_str().unwrap_or(provider), top["label"].as_str().unwrap_or(""),
+        top["tier_label"].as_str().unwrap_or(""), top["headline"].as_str().unwrap_or(""),
+    );
+    println!("🔥 nocap #1 선택: {pname} [{label} · {tier}] (점수 {})", top["score"].as_f64().unwrap_or(0.0).round() as i64);
+    if !headline.is_empty() { println!("   이유: {headline}"); }
+    if dry_run { println!("   (dry-run) 실행 대상: {provider}"); return; }
+    let (kind, name) = match provider {
+        "codex" => (ProviderKind::Codex, "Codex CLI"), "claude" => (ProviderKind::Claude, "Claude CLI"),
+        "antigravity" => (ProviderKind::Antigravity, "Antigravity"),
+        other => { eprintln!("지원하지 않는 프로바이더: {other}"); return; }
     };
-
-    let Some(top) = picked else {
-        eprintln!("nocap: 사용 가능한 계정이 없습니다.");
-        std::process::exit(1);
-    };
-
-    let acc_id = top.get("account_id").and_then(Value::as_str).unwrap_or("");
-    let provider = top.get("provider").and_then(Value::as_str).unwrap_or("");
-    let provider_name = top.get("provider_name").and_then(Value::as_str).unwrap_or(provider);
-    let label = top.get("label").and_then(Value::as_str).unwrap_or("");
-    let tier = top.get("tier_label").and_then(Value::as_str).unwrap_or("");
-    let score = top.get("score").and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
-    let headline = top.get("headline").and_then(Value::as_str).unwrap_or("");
-
-    println!("🔥 nocap #1 선택: {provider_name} [{label} · {tier}] (점수 {score})");
-    if !headline.is_empty() {
-        println!("   이유: {headline}");
+    if run_needs_switch(&dash_val["accounts"], provider, acc_id) {
+        println!("⚡ {name} 계정 자동 전환 중 → {label} ...");
+        if let Err(err) = switch_for_run(client, kind, acc_id).await { die(format!("❌ {} 계정 전환 실패: {err}", kind.display_name())); }
     }
-
-    if dry_run {
-        println!("   (dry-run) 실행 대상: {provider}");
-        return;
-    }
-
-    let needs_switch = run_needs_switch(&dash_val["accounts"], provider, acc_id);
-    match provider {
-        "codex" => {
-            // Ensure ~/.codex/auth.json points to this exact #1 Codex account
-            if needs_switch {
-                println!("⚡ Codex CLI 계정 자동 전환 중 → {label} ...");
-                let switched_via_daemon = match http
-                    .post(format!("{SERVER_URL}/api/accounts/{acc_id}/activate-codex?lang=ko"))
-                    .timeout(std::time::Duration::from_secs(15))
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status().is_success() => true,
-                    Ok(r) => {
-                        let msg = r.text().await.unwrap_or_default();
-                        eprintln!("⚠️ 데몬 전환 실패 (오프라인 전환 시도): {msg}");
-                        false
-                    }
-                    Err(_) => false,
-                };
-                if !switched_via_daemon {
-                    let store = Store::load();
-                    let snap = store.snapshot().await;
-                    if let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == acc_id) {
-                        providers::sync_account(&http, &mut acc).await;
-                        if let Err(e) = providers::codex::activate_local_account(&acc) {
-                            eprintln!("❌ Codex 계정 전환 실패 (잘못된 계정 실행을 막기 위해 중단합니다): {e}");
-                            std::process::exit(1);
-                        }
-                        let _ = providers::codex::restart_local_daemon().await;
-                    } else {
-                        eprintln!("❌ Codex 계정 '{acc_id}'를 로컬 저장소에서 찾지 못했습니다.");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            let mut cmd = std::process::Command::new("codex");
+    match kind {
+        ProviderKind::Codex => launch_cli("codex", prompt.as_deref()).await,
+        ProviderKind::Claude => launch_cli("claude", prompt.as_deref()).await,
+        ProviderKind::Antigravity => {
             if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.arg(p);
-            }
-            let status = cmd.status();
-            if let Err(e) = status {
-                eprintln!("codex 실행 실패: {e}");
-                std::process::exit(1);
-            }
-        }
-        "claude" => {
-            if needs_switch {
-                println!("⚡ Claude CLI 계정 자동 전환 중 → {label} ...");
-                if let Err(error) = switch_for_run(&http, ProviderKind::Claude, acc_id).await {
-                    eprintln!("❌ Claude 계정 전환 실패: {error}");
-                    std::process::exit(1);
-                }
-            }
-            let mut cmd = std::process::Command::new("claude");
-            if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.arg(p);
-            }
-            let status = cmd.status();
-            if let Err(e) = status {
-                eprintln!("claude 실행 실패: {e}");
-                std::process::exit(1);
-            }
-        }
-        "antigravity" => {
-            if needs_switch {
-                println!("⚡ Antigravity 계정 자동 전환 중 → {label} ...");
-                if let Err(error) = switch_for_run(&http, ProviderKind::Antigravity, acc_id).await {
-                    eprintln!("❌ Antigravity 계정 전환 실패: {error}");
-                    std::process::exit(1);
-                }
-            }
-            if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Ok(mut pb) = std::process::Command::new("pbcopy")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = pb.stdin.take() {
-                        let _ = stdin.write_all(p.as_bytes());
-                    }
-                    let _ = pb.wait();
+                if let Ok(mut pb) = tokio::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                    if let Some(mut stdin) = pb.stdin.take() { let _ = stdin.write_all(p.as_bytes()).await; }
+                    let _ = pb.wait().await;
                 }
                 println!("📋 프롬프트를 클립보드에 복사했습니다 — Antigravity 앱에 Cmd+V로 붙여넣으세요.");
             }
-            let _ = std::process::Command::new("open")
-                .args(["-a", "Antigravity"])
-                .status();
-        }
-        other => {
-            eprintln!("지원하지 않는 프로바이더: {other}");
+            let _ = tokio::process::Command::new("open").args(["-a", "Antigravity"]).status().await;
         }
     }
 }
 
-fn mcp_tools() -> Value {
-    json!([
-        {
-            "name": "nocap_cook_order",
-            "description": "Tell the user which AI subscription account (OpenAI Codex, Claude, Antigravity) to burn first based on expiring Banked Resets, weekly reset timing, real remaining tokens, and dollar value at risk. All expiry dates are shown in the user's local timezone.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"],
-                        "description": "Optional task type to filter the cook order."
-                    },
-                    "refresh": {
-                        "type": "boolean",
-                        "description": "Force-refresh live provider quotas before ranking."
-                    }
-                }
-            }
-        },
-        {
-            "name": "nocap_status",
-            "description": "Get the full multi-account quota snapshot, Banked Reset effective expiry dates and subscription-end policies, 30-day local-timezone deadlines, and codex-reset.com global reset probability.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "refresh": {
-                        "type": "boolean",
-                        "description": "Force-refresh all connected accounts first."
-                    }
-                }
-            }
-        },
-        {
-            "name": "nocap_perks",
-            "description": "List subscription perks, claim status, and regional availability.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "country": { "type": "string", "description": "Optional country code to preview." },
-                    "lang": { "type": "string", "enum": ["ko", "en"] },
-                    "json": { "type": "boolean", "default": false }
-                }
-            }
-        },
-        {
-            "name": "nocap_refresh",
-            "description": "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
+fn mcp_tools() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let lang = || json!({ "type": "string", "enum": ["ko", "en"] });
+        let tool = |name: &str, desc: &str, props: Value, required: &[&str], strict: bool| {
+            let mut schema = json!({ "type": "object", "properties": props });
+            if !required.is_empty() { schema["required"] = json!(required); }
+            if strict { schema["additionalProperties"] = json!(false); }
+            json!({ "name": name, "description": desc, "inputSchema": schema })
+        };
+        json!([
+            tool("nocap_cook_order",
+                "Tell the user which AI subscription account (OpenAI Codex, Claude, Antigravity) to burn first based on expiring Banked Resets, weekly reset timing, real remaining tokens, and dollar value at risk. All expiry dates are shown in the user's local timezone.",
+                json!({
+                    "task": { "type": "string", "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"], "description": "Optional task type to filter the cook order." },
+                    "refresh": { "type": "boolean", "description": "Force-refresh live provider quotas before ranking." },
+                    "lang": lang()
+                }), &[], false),
+            tool("nocap_status",
+                "Get the full multi-account quota snapshot, Banked Reset effective expiry dates and subscription-end policies, 30-day local-timezone deadlines, and codex-reset.com global reset probability.",
+                json!({ "refresh": { "type": "boolean", "description": "Force-refresh all connected accounts first." }, "lang": lang() }), &[], false),
+            tool("nocap_perks",
+                "List subscription perks, claim status, and regional availability.",
+                json!({ "country": { "type": "string", "description": "Optional country code to preview." }, "lang": lang(), "json": { "type": "boolean", "default": false } }), &[], true),
+            tool("nocap_refresh",
+                "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
+                json!({ "lang": lang() }), &[], false),
+            tool("nocap_switch",
+                "Switch the active local account for Codex, Claude, or Antigravity (auto-selects top Cook Order account for that provider if account_id is omitted).",
+                json!({
+                    "provider": { "type": "string", "enum": ["codex", "claude", "antigravity"], "description": "Provider to switch." },
+                    "account_id": { "type": "string", "description": "Optional account ID, label, or email." },
+                    "lang": lang()
+                }), &["provider"], true),
+            tool("nocap_start_5h",
+                "Start an idle 5-hour quota window timer for a specific account or all eligible idle accounts.",
+                json!({ "account_id": { "type": "string", "description": "Optional account ID; omits to start all idle 5h windows." }, "lang": lang() }), &[], true),
+            tool("nocap_api_credits",
+                "Show monthly subscription API credit pools, remaining balances, expiry order, and local proxy URLs.",
+                json!({ "lang": lang() }), &[], false),
+            tool("nocap_sessions",
+                "List active and recent Codex, Claude, and Antigravity coding sessions.",
+                json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum sessions to return (default 15)." }, "lang": lang() }), &[], true),
+        ])
+    })
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value { json!({ "jsonrpc": "2.0", "id": id, "result": result }) }
+fn rpc_err(id: Value, code: i32, msg: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg.into() } })
+}
+
+async fn handle_mcp_request(req: Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return id.map(|id| rpc_err(id, -32600, "Invalid Request"));
+    };
+    if id.is_none() || method == "notifications/cancelled" || method.starts_with("notifications/") { return None; }
+    let id = id.unwrap();
+    Some(match method {
+        "initialize" => rpc_ok(id, json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "nocap", "version": env!("CARGO_PKG_VERSION") }
+        })),
+        "ping" => rpc_ok(id, json!({})),
+        "tools/list" => rpc_ok(id, json!({ "tools": mcp_tools() })),
+        "tools/call" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            let args_obj = || params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let lang = args.get("lang").and_then(Value::as_str).unwrap_or("en");
+            let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            let res = match tool_name {
+                "nocap_perks" => match serde_json::from_value::<PerksToolArgs>(args_obj()) {
+                    Ok(a) => get_perks_output(a.country.as_deref(), a.json, a.lang.as_deref().unwrap_or("en")).await,
+                    Err(_) => Err("Invalid nocap_perks arguments".into()),
+                },
+                "nocap_cook_order" => fetch_text_for_client(args.get("task").and_then(Value::as_str), false, refresh, lang).await,
+                "nocap_status" => fetch_text_for_client(None, true, refresh, lang).await,
+                "nocap_refresh" => fetch_text_for_client(None, false, true, lang).await,
+                "nocap_switch" => match serde_json::from_value::<SwitchToolArgs>(args_obj()) {
+                    Ok(a) => mcp_switch(a).await,
+                    Err(_) => Err("Invalid nocap_switch arguments".into()),
+                },
+                "nocap_start_5h" => match serde_json::from_value::<Start5hToolArgs>(args_obj()) {
+                    Ok(a) => mcp_start_5h(a).await,
+                    Err(_) => Err("Invalid nocap_start_5h arguments".into()),
+                },
+                "nocap_api_credits" => mcp_api_credits(lang).await,
+                "nocap_sessions" => match serde_json::from_value::<SessionsToolArgs>(args_obj()) {
+                    Ok(a) => mcp_sessions(a).await,
+                    Err(_) => Err("Invalid nocap_sessions arguments".into()),
+                },
+                other => Err(format!("Unknown tool: {other}")),
+            };
+            let (text, is_error) = match res { Ok(t) => (t, false), Err(e) => (e, true) };
+            rpc_ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
-    ])
+        _ => rpc_err(id, -32601, format!("Method not found: {method}")),
+    })
 }
 
 /// Optional built-in MCP JSON-RPC 2.0 server over stdio (`nocap --mcp`).
 pub async fn run_mcp_stdio() {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else { break };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+    let (mut reader, mut writer) = (tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::BufWriter::new(tokio::io::stdout()));
+    let (mut line, mut out_buf) = (String::with_capacity(1024), Vec::with_capacity(2048));
+    loop {
+        line.clear();
+        if !matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) { break; }
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => handle_mcp_request(req).await,
+            Err(_) => Some(rpc_err(Value::Null, -32700, "Parse error")),
         };
-
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-        if id.is_none() || method.starts_with("notifications/") {
-            continue;
-        }
-        let id = id.unwrap();
-
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "nocap",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": mcp_tools()
-                }
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or(Value::Null);
-                let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-
-                let call_result = match tool_name {
-                    "nocap_perks" => {
-                        let input = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                        match serde_json::from_value::<PerksToolArgs>(input) {
-                            Ok(input) => get_perks_output(
-                                input.country.as_deref(),
-                                input.json,
-                                input.lang.as_deref().unwrap_or("en"),
-                            ).await,
-                            Err(_) => Err("Invalid nocap_perks arguments".into()),
-                        }
-                    }
-                    "nocap_cook_order" => {
-                        let task = args.get("task").and_then(|t| t.as_str());
-                        let refresh = args.get("refresh").and_then(|r| r.as_bool()).unwrap_or(false);
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(task, false, refresh, lang).await
-                    }
-                    "nocap_status" => {
-                        let refresh = args.get("refresh").and_then(|r| r.as_bool()).unwrap_or(false);
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(None, true, refresh, lang).await
-                    }
-                    "nocap_refresh" => {
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(None, false, true, lang).await
-                    }
-                    other => Err(format!("Unknown tool: {other}")),
-                };
-
-                match call_result {
-                    Ok(text) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err }],
-                            "isError": true
-                        }
-                    }),
-                }
+        if let Some(resp) = response {
+            out_buf.clear();
+            if serde_json::to_writer(&mut out_buf, &resp).is_ok() {
+                out_buf.push(b'\n');
+                if writer.write_all(&out_buf).await.is_err() || writer.flush().await.is_err() { break; }
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
-        if let Ok(serialized) = serde_json::to_string(&response) {
-            let _ = writeln!(stdout, "{serialized}");
-            let _ = stdout.flush();
         }
     }
 }
@@ -1479,91 +995,63 @@ mod switch_tests {
 
     fn account(id: &str, label: &str, email: &str) -> SwitchAccount {
         SwitchAccount {
-            id: id.into(),
-            provider: ProviderKind::Claude,
-            label: label.into(),
-            email: Some(email.into()),
-            enabled: true,
-            has_credentials: true,
-            is_active_local: false,
-            windows: Vec::new(),
+            id: id.into(), provider: ProviderKind::Claude, label: label.into(), email: Some(email.into()),
+            enabled: true, has_credentials: true, is_active_local: false, windows: Vec::new(),
         }
     }
 
     #[test]
     fn switch_query_prioritizes_id_then_exact_fields_then_unique_substrings() {
-        let accounts = [
-            account("a123", "Work", "One@example.test"),
-            account("a1234", "Work 2", "two@example.test"),
-        ];
-        for q in ["a123", "wOrK", " Work ", "ONE@EXAMPLE.TEST"] {
-            assert_eq!(find_switch_account(&accounts, q).unwrap().id, "a123");
-        }
+        let accounts = [account("a123", "Work", "One@example.test"), account("a1234", "Work 2", "two@example.test")];
+        for q in ["a123", "wOrK", " Work ", "ONE@EXAMPLE.TEST"] { assert_eq!(find_switch_account(&accounts, q).unwrap().id, "a123"); }
         assert_eq!(find_switch_account(&accounts, "o@Ex").unwrap().id, "a1234");
-        for q in ["@example", "123", "missing", " "] {
-            assert!(find_switch_account(&accounts, q).is_err());
-        }
+        for q in ["@example", "123", "missing", " "] { assert!(find_switch_account(&accounts, q).is_err()); }
     }
 
     #[test]
     fn provider_qualifiers_disambiguate_shared_emails() {
         let email = "ai@example.com";
         let mut accounts = [account("a", "A", email), account("b", "B", email), account("c", "C", email)];
-        accounts[1].provider = ProviderKind::Codex;
-        accounts[2].provider = ProviderKind::Antigravity;
+        (accounts[1].provider, accounts[2].provider) = (ProviderKind::Codex, ProviderKind::Antigravity);
         assert!(find_switch_account(&accounts, email).is_err());
-        for (prefix, id) in [("claude", "a"), ("CODEX", "b"), ("agy", "c"), ("AntiGravity", "c")] {
-            assert_eq!(find_switch_account(&accounts, &format!("{prefix}:{email}")).unwrap().id, id);
+        for (p, id) in [("claude", "a"), ("CODEX", "b"), ("agy", "c"), ("AntiGravity", "c")] {
+            assert_eq!(find_switch_account(&accounts, &format!("{p}:{email}")).unwrap().id, id);
         }
-        assert!(find_switch_account(&accounts, "claude:b").is_err());
-        assert!(find_switch_account(&accounts, "agy: ").is_err());
+        assert!(find_switch_account(&accounts, "claude:b").is_err() && find_switch_account(&accounts, "agy: ").is_err());
     }
 
     #[test]
     fn run_switches_only_to_an_enabled_credentialed_inactive_row() {
         let mut rows = json!([{"id": "a", "provider": "claude", "enabled": true, "has_credentials": true}]);
-        assert!(run_needs_switch(&rows, "claude", "a"));
-        assert!(!run_needs_switch(&rows, "claude", "missing"));
-        for (field, value) in [("enabled", false), ("has_credentials", false), ("is_active_local", true)] {
-            rows[0][field] = json!(value);
+        assert!(run_needs_switch(&rows, "claude", "a") && !run_needs_switch(&rows, "claude", "missing"));
+        for (f, v) in [("enabled", false), ("has_credentials", false), ("is_active_local", true)] {
+            rows[0][f] = json!(v);
             assert!(!run_needs_switch(&rows, "claude", "a"));
-            rows[0][field] = json!(!value);
+            rows[0][f] = json!(!v);
         }
     }
 
     #[test]
     fn switch_query_refuses_duplicate_emails_and_labels() {
         let accounts = [account("a", "Work", "a@x"), account("b", "WORK", "A@x")];
-        for q in ["Work", "a@x"] {
-            assert!(find_switch_account(&accounts, q).err().unwrap().contains("여러"));
-        }
+        for q in ["Work", "a@x"] { assert!(find_switch_account(&accounts, q).err().unwrap().contains("여러")); }
     }
 
     #[test]
     fn antigravity_switch_query_resolves_eligible_accounts_and_routes_the_full_id() {
-        let mut agy = account("agy/work", "Work", "agy@example.test");
-        agy.provider = ProviderKind::Antigravity;
-        let mut local = account("agy", "Work", "agy@example.test");
-        local.provider = ProviderKind::Antigravity;
-        local.has_credentials = false;
+        let (mut agy, mut local) = (account("agy/work", "Work", "agy@example.test"), account("agy", "Work", "agy@example.test"));
+        (agy.provider, local.provider, local.has_credentials) = (ProviderKind::Antigravity, ProviderKind::Antigravity, false);
         let accounts = [local, agy];
         assert!(find_switch_account(&accounts, "agy").is_err());
-        let target = find_switch_account(&accounts, "AGY@example.test").unwrap();
-        assert_eq!(switch_url(target.provider, &target.id).path(), "/api/accounts/agy%2Fwork/activate-antigravity");
+        let t = find_switch_account(&accounts, "AGY@example.test").unwrap();
+        assert_eq!(switch_url(t.provider, &t.id).path(), "/api/accounts/agy%2Fwork/activate-antigravity");
     }
 
     #[tokio::test]
     async fn failed_activation_responses_never_authorize_an_offline_retry() {
-        for (status, body) in [
-            (400, r#"{"error":"denied"}"#),
-            (503, "unavailable"),
-            (200, "invalid"),
-        ] {
-            let response = axum::http::Response::builder().status(status).body(body).unwrap();
-            assert!(matches!(
-                decode_switch_response(response.into()).await,
-                Err(SwitchError::Failed(_))
-            ));
+        for (status, body) in [(400, r#"{"error":"denied"}"#), (503, "unavailable"), (200, "invalid")] {
+            let resp = axum::http::Response::builder().status(status).body(body).unwrap();
+            assert!(matches!(decode_switch_response(resp.into()).await, Err(SwitchError::Failed(_))));
         }
     }
 }
@@ -1574,28 +1062,76 @@ mod tests {
 
     #[test]
     fn perks_tool_lists_optional_typed_arguments() {
-        let tools = mcp_tools();
-        let schema = &tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "nocap_perks")
-            .unwrap()["inputSchema"];
-        assert_eq!(schema["type"], "object");
-        assert!(schema.get("required").is_none());
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["properties"]["country"]["type"], "string");
-        assert_eq!(schema["properties"]["lang"]["enum"], json!(["ko", "en"]));
-        assert_eq!(schema["properties"]["json"]["type"], "boolean");
+        let schema = &mcp_tools().as_array().unwrap().iter().find(|t| t["name"] == "nocap_perks").unwrap()["inputSchema"];
+        assert_eq!((&schema["type"], schema.get("required"), &schema["additionalProperties"]), (&json!("object"), None, &json!(false)));
+        assert_eq!((&schema["properties"]["country"]["type"], &schema["properties"]["lang"]["enum"], &schema["properties"]["json"]["type"]),
+            (&json!("string"), &json!(["ko", "en"]), &json!("boolean")));
         let defaults: PerksToolArgs = serde_json::from_value(json!({})).unwrap();
         assert!(defaults.country.is_none() && defaults.lang.is_none() && !defaults.json);
-        for invalid in [
-            json!({"json": "true"}),
-            json!({"country": 1}),
-            json!({"extra": true}),
-        ] {
+        for invalid in [json!({"json": "true"}), json!({"country": 1}), json!({"extra": true})] {
             assert!(serde_json::from_value::<PerksToolArgs>(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_jsonrpc_dispatch_handles_core_methods_and_errors() {
+        let init = handle_mcp_request(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await.unwrap();
+        assert_eq!((&init["id"], &init["result"]["protocolVersion"], &init["result"]["serverInfo"]["name"], &init["result"]["capabilities"]["tools"]["listChanged"]),
+            (&json!(1), &json!("2024-11-05"), &json!("nocap"), &json!(false)));
+        assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).await.unwrap()["result"], json!({}));
+        let tools = handle_mcp_request(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await.unwrap();
+        let arr = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(arr.len(), 8);
+        let names: Vec<_> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in ["nocap_switch", "nocap_start_5h", "nocap_api_credits", "nocap_sessions"] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        }
+        assert!(arr.iter().all(|t| t["inputSchema"]["properties"]["lang"]["enum"] == json!(["ko", "en"])));
+        assert!(handle_mcp_request(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.is_none());
+        assert!(handle_mcp_request(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})).await.is_none());
+        assert!(handle_mcp_request(json!({"jsonrpc":"2.0","id":99,"method":"notifications/cancelled"})).await.is_none());
+        assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":4,"method":"nope"})).await.unwrap()["error"]["code"], -32601);
+        assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":5})).await.unwrap()["error"]["code"], -32600);
+        assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"missing"}})).await.unwrap()["result"]["isError"], true);
+        for (name, args) in [
+            ("nocap_perks", json!({"extra":1})),
+            ("nocap_switch", json!({})),
+            ("nocap_switch", json!({"provider":"invalid"})),
+            ("nocap_start_5h", json!({"unknown":true})),
+            ("nocap_sessions", json!({"limit":"bad"})),
+        ] {
+            let r = handle_mcp_request(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})).await.unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn api_env_exports_include_gemini_and_formatters_work() {
+        let tok = "nocap_local_0123456789abcdef0123456789abcdef";
+        let env_out = format_api_env_exports(tok);
+        for line in [
+            format!("export OPENAI_BASE_URL=\"{SERVER_URL}/v1\""),
+            format!("export OPENAI_API_KEY=\"{tok}\""),
+            format!("export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\""),
+            format!("export ANTHROPIC_API_KEY=\"{tok}\""),
+            format!("export GEMINI_BASE_URL=\"{SERVER_URL}\""),
+            format!("export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\""),
+            format!("export GEMINI_API_KEY=\"{tok}\""),
+        ] { assert!(env_out.lines().any(|l| l == line), "missing: {line}"); }
+
+        assert_eq!(parse_provider_arg("AGY").unwrap(), ProviderKind::Antigravity);
+        assert!(parse_provider_arg("unknown").is_err());
+        assert_eq!(start_5h_url("acc/1", "ko").path(), "/api/accounts/acc%2F1/start-5h");
+
+        let credits = format_api_credits_text(&json!({
+            "ready_key_count": 2, "total_remaining_ready_usd": 42.5, "total_monthly_allowance_usd": 100.0,
+            "accounts": [{"cook_rank": 1, "provider_name": "Gemini", "tier_label": "Ultra", "spent_usd": 7.5, "monthly_allowance_usd": 50.0, "days_until_expiry": 4, "has_key": true, "key_hint": "AIza...9"}]
+        }), "en");
+        assert!(credits.contains("Ready keys: 2") && credits.contains("$42.50") && credits.contains("Gemini") && credits.contains("[AIza...9]"));
+
+        let sessions = format_sessions_text(&[json!({"status": "active", "provider_name": "Claude", "project": "nocap", "title": "Fix bug"})], "en");
+        assert!(sessions.contains("active: 1") && sessions.contains("Claude · nocap — Fix bug"));
+        assert!(format_sessions_text(&[], "ko").contains("없습니다"));
     }
 
     #[test]
@@ -1604,20 +1140,9 @@ mod tests {
             let args: Vec<_> = s.split_whitespace().map(str::to_owned).collect();
             crate::parse_perks_args(&args).map(|(code, json, lang)| (code, json, lang.to_owned()))
         };
-        assert_eq!(
-            parse("--lang ko --country gb --json"),
-            Ok((Some("UK"), true, "ko".into()))
-        );
-        for invalid in [
-            "--country",
-            "--country zz",
-            "--country --json",
-            "--lang",
-            "--lang jp",
-            "--extra",
-            "KR",
-        ] {
-            assert!(parse(invalid).is_err(), "{invalid}");
+        assert_eq!(parse("--lang ko --country gb --json"), Ok((Some("UK"), true, "ko".into())));
+        for bad in ["--country", "--country zz", "--country --json", "--lang", "--lang jp", "--extra", "KR"] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 
@@ -1625,64 +1150,32 @@ mod tests {
     fn perks_reports_preserve_claims_and_localize_without_account_labels_or_emails() {
         let account = serde_json::from_value(json!({
             "id": "fixture-id", "provider": "antigravity", "source": "manual", "enabled": true,
-            "plan": "Pro", "label": "private fixture", "email": "fixture@example.invalid",
-            "claimed_perks": ["google_api_credits"]
+            "plan": "Pro", "label": "private fixture", "email": "fixture@example.invalid", "claimed_perks": ["google_api_credits"]
         })).unwrap();
-        let mut snapshot = PersistedStore {
-            default_country: Some("KR".into()),
-            accounts: vec![account],
-            ..Default::default()
-        };
-        let report = PerksReport::resolve(&snapshot, Some("US"), "en");
+        let mut snap = PersistedStore { default_country: Some("KR".into()), accounts: vec![account], ..Default::default() };
+        let report = PerksReport::resolve(&snap, Some("US"), "en");
         let data = json!(&report);
-        assert_eq!(data["default_country"], "KR");
-        assert_eq!(data["resolved_default_country"], "KR");
-        assert_eq!(data["accounts"][0]["account_id"], "fixture-id");
-        assert_eq!(data["accounts"][0]["perks"]["effective_country"], "US");
-        assert_eq!(data["accounts"][0]["perks"]["country_source"], "override");
-        let en = report.text(&snapshot, Some("US"), "en");
+        assert_eq!((&data["default_country"], &data["resolved_default_country"], &data["accounts"][0]["account_id"]), (&json!("KR"), &json!("KR"), &json!("fixture-id")));
+        assert_eq!((&data["accounts"][0]["perks"]["effective_country"], &data["accounts"][0]["perks"]["country_source"]), (&json!("US"), &json!("override")));
+        let en = report.text(&snap, Some("US"), "en");
         assert!(en.contains("Region US") && en.contains("[Available] Google API credits"));
-        snapshot.accounts[0].claimed_perks.clear();
-        let ko = PerksReport::resolve(&snapshot, None, "ko").text(&snapshot, None, "ko");
+        snap.accounts[0].claimed_perks.clear();
+        let ko = PerksReport::resolve(&snap, None, "ko").text(&snap, None, "ko");
         assert!(ko.contains("지역 KR") && ko.contains("미신청 API 크레딧"));
-        for output in [en, ko, data.to_string()] {
-            assert!(!output.contains("private fixture") && !output.contains("fixture@example.invalid"));
-        }
+        for out in [en, ko, data.to_string()] { assert!(!out.contains("private fixture") && !out.contains("fixture@example.invalid")); }
     }
 
     #[test]
     fn cli_and_mcp_perks_json_anonymizes_email_derived_account_ids() {
-        let mut snapshot = PersistedStore::default();
-        snapshot.default_country = Some("KR".into());
-        snapshot.accounts.push(AccountRecord {
-            id: "antigravity-local-jane-doe-fixture-invalid".into(),
-            provider: ProviderKind::Antigravity,
-            source: AccountSource::LocalAuto,
-            label: "Jane Doe".into(),
-            email: Some("jane.doe@fixture.invalid".into()),
-            plan: Some("Google AI Ultra (30 TB)".into()),
-            native_app_note: None,
-            preferred_browser: None,
-            task_tags: vec![],
-            billing: BillingInfo::default(),
-            manual_banked_resets: vec![],
-            api_banked_resets: vec![],
-            windows: vec![],
-            extra_credits_balance: None,
-            profile_stats: None,
-            last_synced_at: None,
-            last_error: None,
-            enabled: true,
-            credentials: None,
-            claimed_perks: vec![],
-        });
-        let mut report = PerksReport::resolve(&snapshot, None, "ko");
+        let acc: AccountRecord = serde_json::from_value(json!({
+            "id": "antigravity-local-jane-doe-fixture-invalid", "provider": "antigravity", "source": "local_auto",
+            "label": "Jane Doe", "email": "jane.doe@fixture.invalid", "plan": "Google AI Ultra (30 TB)", "enabled": true
+        })).unwrap();
+        let mut report = PerksReport::resolve(&PersistedStore { default_country: Some("KR".into()), accounts: vec![acc], ..Default::default() }, None, "ko");
         anonymize_perks_report_ids(&mut report);
-        let serialized = serde_json::to_string(&report).unwrap();
+        let s = serde_json::to_string(&report).unwrap();
         assert_eq!(report.accounts[0].account_id, "google_ultra_20x-1");
-        assert!(!serialized.contains("jane"));
-        assert!(!serialized.contains("fixture"));
-        assert!(!serialized.contains("Jane Doe"));
+        assert!(!s.contains("jane") && !s.contains("fixture") && !s.contains("Jane Doe"));
     }
 
     fn timestamp(day: u32) -> DateTime<Utc> {
@@ -1691,158 +1184,60 @@ mod tests {
     }
 
     fn dashboard(provider: ProviderKind) -> DashboardResponse {
-        let cutoff = provider == ProviderKind::Claude;
+        let (cutoff, id) = (provider == ProviderKind::Claude, provider.as_str());
         let days = if cutoff { 2 } else { 10 };
-        let id = provider.as_str();
         let banked = BankedResetCredit {
-            id: "grant".into(),
-            label: "Banked A".into(),
-            expires_at: Some(timestamp(25)),
-            source: "manual".into(),
-            grant_id: None,
-            usable_now: None,
-            use_requires_limit: None,
-            effective_expires_at: cutoff.then(|| timestamp(3)),
-            cutoff_by_subscription: Some(cutoff),
+            id: "grant".into(), label: "Banked A".into(), expires_at: Some(timestamp(25)), source: "manual".into(),
+            grant_id: None, usable_now: None, use_requires_limit: None, effective_expires_at: cutoff.then(|| timestamp(3)),
+            cutoff_by_subscription: Some(cutoff), clears: vec![],
             survival_policy: Some(if cutoff { "forfeited_on_cancel" } else { "survives_on_resubscribe" }.into()),
-            clears: vec![],
         };
         let account = PublicAccount {
-            id: id.into(),
-            provider,
-            provider_name: provider.display_name().into(),
-            source: AccountSource::Manual,
-            label: "Fixture".into(),
-            email: None,
-            external_account_id: None,
-            plan: None,
-            native_app_note: String::new(),
-            preferred_browser: None,
-            task_tags: vec![],
-            billing: BillingInfo {
-                auto_renew: false,
-                manual_promo_credits_usd: cutoff.then_some(2.0),
-                ..BillingInfo::default()
-            },
-            next_renewal_iso: None,
-            renewal_days_left: Some(days),
-            banked_resets: vec![banked],
-            earliest_banked_expiry_hours: None,
-            windows: vec![],
-            session_5h_mode: None,
+            id: id.into(), provider, provider_name: provider.display_name().into(), source: AccountSource::Manual,
+            label: "Fixture".into(), email: None, external_account_id: None, plan: None, native_app_note: String::new(),
+            preferred_browser: None, task_tags: vec![], next_renewal_iso: None, renewal_days_left: Some(days),
+            billing: BillingInfo { auto_renew: false, manual_promo_credits_usd: cutoff.then_some(2.0), ..Default::default() },
+            banked_resets: vec![banked], earliest_banked_expiry_hours: None, windows: vec![], session_5h_mode: None,
             extra_credits_balance: (!cutoff).then_some(5.0),
             token_estimate: TokenEstimate {
-                tier_label: "Plan".into(),
-                effective_monthly_usd: 0.0,
-                price_inferred: false,
-                weekly_capacity_tokens: 0,
-                remaining_weekly_tokens: None,
-                banked_reset_tokens: 0,
-                total_available_tokens: None,
-                remaining_weekly_value_usd: None,
-                banked_reset_value_usd: 0.0,
-                total_available_value_usd: None,
-                expiring_banked_7d_count: 0,
-                expiring_banked_7d_tokens: 0,
-                expiring_banked_7d_value_usd: 0.0,
-                daily_burn_target_usd: None,
-                actual_7d_tokens: None,
-                estimation_source: String::new(),
-                burn_pace: None,
-                burn_plan: None,
+                tier_label: "Plan".into(), effective_monthly_usd: 0.0, price_inferred: false, weekly_capacity_tokens: 0,
+                remaining_weekly_tokens: None, banked_reset_tokens: 0, total_available_tokens: None,
+                remaining_weekly_value_usd: None, banked_reset_value_usd: 0.0, total_available_value_usd: None,
+                expiring_banked_7d_count: 0, expiring_banked_7d_tokens: 0, expiring_banked_7d_value_usd: 0.0,
+                daily_burn_target_usd: None, actual_7d_tokens: None, estimation_source: String::new(), burn_pace: None, burn_plan: None,
             },
-            perks: AccountPerksSummary::default(),
-            api_credit_vault: None,
-            last_synced_at: None,
-            last_error: None,
-            has_credentials: false,
-            is_active_local: false,
-            is_active_api_credit: false,
-            enabled: true,
-            burn_score: 0.0,
-            burn_reasons: vec![],
+            perks: AccountPerksSummary::default(), api_credit_vault: None, last_synced_at: None, last_error: None,
+            has_credentials: false, is_active_local: false, is_active_api_credit: false, enabled: true, burn_score: 0.0, burn_reasons: vec![],
         };
         let rec = BurnRecommendation {
-            rank: 1,
-            account_id: id.into(),
-            provider,
-            provider_name: account.provider_name.clone(),
-            label: account.label.clone(),
-            email: None,
-            tier_label: account.token_estimate.tier_label.clone(),
-            native_app_note: String::new(),
-            task_tags: vec![],
-            score: 0.0,
-            urgency: String::new(),
-            headline: String::new(),
-            action_tip: String::new(),
-            reasons: vec![],
-            session_remaining: None,
-            session_5h_mode: None,
-            weekly_remaining: Some(50.0),
-            remaining_weekly_tokens: None,
-            total_available_tokens: None,
-            remaining_weekly_value_usd: None,
-            total_available_value_usd: None,
-            banked_count: 1,
-            earliest_banked_expiry_hours: None,
-            renewal_days_left: Some(days),
-            auto_renew: false,
-            subscription_cutoff_risk: cutoff,
-            surviving_banked_count: if cutoff { 0 } else { 1 },
+            rank: 1, account_id: id.into(), provider, provider_name: account.provider_name.clone(), label: account.label.clone(),
+            email: None, tier_label: account.token_estimate.tier_label.clone(), native_app_note: String::new(),
+            task_tags: vec![], score: 0.0, urgency: String::new(), headline: String::new(), action_tip: String::new(),
+            reasons: vec![], session_remaining: None, session_5h_mode: None, weekly_remaining: Some(50.0),
+            remaining_weekly_tokens: None, total_available_tokens: None, remaining_weekly_value_usd: None,
+            total_available_value_usd: None, banked_count: 1, earliest_banked_expiry_hours: None, renewal_days_left: Some(days),
+            auto_renew: false, subscription_cutoff_risk: cutoff, surviving_banked_count: usize::from(!cutoff),
         };
         DashboardResponse {
             generated_at: timestamp(1),
             summary: DashboardSummary {
-                total_accounts: 1,
-                total_banked_resets: 1,
-                expiring_banked_resets_72h: usize::from(cutoff),
-                expiring_banked_resets_7d: usize::from(cutoff),
-                upcoming_renewals_7d: 0,
-                ending_subscriptions_7d: usize::from(cutoff),
-                ending_subscriptions_14d: 1,
-                total_remaining_tokens: 0,
-                total_banked_tokens: 0,
-                total_available_tokens: 0,
-                total_remaining_weekly_value_usd: 0.0,
-                total_available_value_usd: 0.0,
-                monthly_cost_krw: 0.0,
-                monthly_cost_usd: 0.0,
+                total_accounts: 1, total_banked_resets: 1, expiring_banked_resets_72h: usize::from(cutoff),
+                expiring_banked_resets_7d: usize::from(cutoff), upcoming_renewals_7d: 0, ending_subscriptions_7d: usize::from(cutoff),
+                ending_subscriptions_14d: 1, total_remaining_tokens: 0, total_banked_tokens: 0, total_available_tokens: 0,
+                total_remaining_weekly_value_usd: 0.0, total_available_value_usd: 0.0, monthly_cost_krw: 0.0, monthly_cost_usd: 0.0,
             },
             recommendations: vec![rec],
             timeline: vec![TimelineEvent {
-                id: "end".into(),
-                kind: "subscription_end".into(),
-                at: timestamp(1 + days as u32),
-                days_from_now: days as f64,
-                provider: Some(provider),
-                account_id: Some(id.into()),
-                account_label: account.label.clone(),
-                title: "End".into(),
-                detail: "Policy".into(),
-                urgent: cutoff,
-                nominal_at: None,
-                value_usd: None,
-                tokens: None,
-                remaining_percent: None,
-                policy_tag: Some(if cutoff { "forfeit_on_cancel" } else { "survives_on_resubscribe" }.into()),
-                policy_note: None,
+                id: "end".into(), kind: "subscription_end".into(), at: timestamp(1 + days as u32), days_from_now: days as f64,
+                provider: Some(provider), account_id: Some(id.into()), account_label: account.label.clone(), title: "End".into(),
+                detail: "Policy".into(), urgent: cutoff, nominal_at: None, value_usd: None, tokens: None, remaining_percent: None,
+                policy_tag: Some(if cutoff { "forfeit_on_cancel" } else { "survives_on_resubscribe" }.into()), policy_note: None,
             }],
-            accounts: vec![account],
-            news: NewsSnapshot::default(),
-            promo_events: vec![],
-            notifications: NotificationSettings::default(),
-            auto_start_5h: AutoStart5hSettings::default(),
-            auto_redeem_banked: AutoRedeemBankedSettings::default(),
-            keep_awake_for_banked_redeem: false,
-            auto_failover_codex: false,
-            menu_bar_mode: String::new(),
-            sync_interval_mins: 5,
-            service_status: vec![],
-            default_country: None,
-            resolved_default_country: "OTHER".into(),
-            active_api_accounts: std::collections::HashMap::new(),
-            api_credit_summaries: vec![],
+            accounts: vec![account], news: NewsSnapshot::default(), promo_events: vec![], notifications: NotificationSettings::default(),
+            auto_start_5h: AutoStart5hSettings::default(), auto_redeem_banked: AutoRedeemBankedSettings::default(),
+            keep_awake_for_banked_redeem: false, auto_failover_codex: false, menu_bar_mode: String::new(), sync_interval_mins: 5,
+            service_status: vec![], default_country: None, resolved_default_country: "OTHER".into(),
+            active_api_accounts: std::collections::HashMap::new(), api_credit_summaries: vec![],
         }
     }
 
@@ -1854,21 +1249,17 @@ mod tests {
             {"id": "seven_day_overage_included", "label": "Fable Weekly", "remaining_percent": 0.0, "window_seconds": 604800},
             {"id": "seven_day", "label": "Weekly (7d)", "remaining_percent": 96.0, "window_seconds": 604800}
         ])).unwrap();
-        let assert_bar = |dash: &DashboardResponse, expected: &str| {
-            assert_eq!(format_status_bar_text(dash, None), expected);
-            assert_eq!(format_online_status_bar(&json!(dash), None).as_deref(), Some(expected));
-        };
-        assert_bar(&dash, "[CLD 96%]");
-        dash.accounts[0].windows.truncate(1);
-        dash.accounts[0].windows[0].label = "Weekly (7d)".into();
-        assert_bar(&dash, "[nocap: no accounts]");
+        for (trunc, expected) in [(false, "[CLD 96%]"), (true, "[nocap: no accounts]")] {
+            if trunc { dash.accounts[0].windows.truncate(1); dash.accounts[0].windows[0].label = "Weekly (7d)".into(); }
+            assert_eq!(format_status_bar_text(&dash, None), expected);
+            assert_eq!(format_online_status_bar(&json!(&dash), None).as_deref(), Some(expected));
+        }
     }
 
     #[test]
     fn online_status_bar_falls_back_from_null_weekly_to_session_remaining() {
         let mut dash = dashboard(ProviderKind::Codex);
-        dash.recommendations[0].weekly_remaining = None;
-        dash.recommendations[0].session_remaining = Some(37.0);
+        (dash.recommendations[0].weekly_remaining, dash.recommendations[0].session_remaining) = (None, Some(37.0));
         let value = json!(dash);
         assert!(value["recommendations"][0]["weekly_remaining"].is_null());
         assert_eq!(format_online_status_bar(&value, None).as_deref(), Some("[#1 CDX 37%]"));
@@ -1879,14 +1270,10 @@ mod tests {
     fn ultra_status_and_cook_show_weekly_only_in_both_languages() {
         let mut dash = dashboard(ProviderKind::Claude);
         dash.accounts[0].token_estimate.tier_label = "Ultra · $200".into();
-        dash.accounts[0].session_5h_mode = Some(Session5hMode::WeeklyOnly);
-        dash.recommendations[0].session_5h_mode = Some(Session5hMode::WeeklyOnly);
-        for (lang, tag, reason) in [
-            ("en", "No 5h cap", "No 5h limit · weekly cap only"),
-            ("ko", "5h 제한 없음", "5h 제한 없음 · 주간 한도만 적용"),
-        ] {
+        (dash.accounts[0].session_5h_mode, dash.recommendations[0].session_5h_mode) = (Some(Session5hMode::WeeklyOnly), Some(Session5hMode::WeeklyOnly));
+        for (lang, tag, reason) in [("en", "No 5h cap", "No 5h limit · weekly cap only"), ("ko", "5h 제한 없음", "5h 제한 없음 · 주간 한도만 적용")] {
             let status = format_full_status_text(&dash, lang);
-            assert!(status.lines().any(|line| line.starts_with("• Fixture") && line.contains("Ultra · $200") && line.contains(tag)));
+            assert!(status.lines().any(|l| l.starts_with("• Fixture") && l.contains("Ultra · $200") && l.contains(tag)));
             assert!(format_cook_order_text(&dash, None, lang).contains(reason));
         }
     }
@@ -1897,39 +1284,25 @@ mod tests {
         assert!(format_cook_order_text(&dash, Some("writing"), "ko").contains("‘writing’ 작업에 맞는"));
         dash.recommendations.clear();
         let empty = format_cook_order_text(&dash, None, "ko");
-        assert!(empty.contains("즉시 사용 가능한 계정이 없습니다"));
-        assert!(!empty.contains("5h"));
+        assert!(empty.contains("즉시 사용 가능한 계정이 없습니다") && !empty.contains("5h"));
     }
 
     #[test]
     fn claude_cutoff_shows_effective_and_nominal_expiry() {
         let mut dash = dashboard(ProviderKind::Claude);
-        // Nominal order and effective order differ.
         let mut other = dash.accounts[0].banked_resets[0].clone();
-        other.label = "Banked B".into();
-        other.expires_at = Some(timestamp(15));
-        other.effective_expires_at = None;
-        other.cutoff_by_subscription = None;
+        (other.label, other.expires_at, other.effective_expires_at, other.cutoff_by_subscription) = ("Banked B".into(), Some(timestamp(15)), None, None);
         dash.accounts[0].banked_resets.insert(0, other);
-
         for (lang, end, cutoff, nominal, credit, deadline) in [
             ("en", "[Ends D-2]", "forfeited at sub end", "nominal expiry", "prepaid/promo credits", "[forfeited at sub end]"),
             ("ko", "[구독 종료 D-2]", "구독 종료로 강제 소멸", "원래 만료", "선불/프로모션 크레딧", "[종료 시 소멸]"),
         ] {
             let ko = lang == "ko";
-            let exp = fmt_local_time(timestamp(3), ko);
-            let original = fmt_local_time(timestamp(25), ko);
-            let suffix = format!("({exp}) [{cutoff} · {nominal} {original}]");
-            let cook = format_cook_order_text(&dash, None, lang);
-            assert!(cook.lines().any(|l| l.contains("#1") && l.contains(end)));
-            assert!(cook.lines().any(|l| l.contains("Banked A") && l.ends_with(&suffix)));
-
-            let full = format_full_status_text(&dash, lang);
-            assert!(full.lines().any(|l| l.starts_with("• Fixture") && l.contains(end)));
-            assert!(full.lines().any(|l| l.contains("- Banked A:") && l.ends_with(&suffix)));
-            assert!(full.contains(credit));
-            let date = fmt_local_date(timestamp(3), ko);
-            assert!(full.contains(&format!("End ({date}) · Policy {deadline}")));
+            let suffix = format!("({}) [{cutoff} · {nominal} {}]", fmt_local_time(timestamp(3), ko), fmt_local_time(timestamp(25), ko));
+            let (cook, full) = (format_cook_order_text(&dash, None, lang), format_full_status_text(&dash, lang));
+            assert!(cook.lines().any(|l| l.contains("#1") && l.contains(end)) && cook.lines().any(|l| l.contains("Banked A") && l.ends_with(&suffix)));
+            assert!(full.lines().any(|l| l.starts_with("• Fixture") && l.contains(end)) && full.lines().any(|l| l.contains("- Banked A:") && l.ends_with(&suffix)));
+            assert!(full.contains(credit) && full.contains(&format!("End ({}) · Policy {deadline}", fmt_local_date(timestamp(3), ko))));
         }
         assert_eq!(format_status_bar_text(&dash, None), "[#1 CLD 50%!]");
     }
@@ -1941,20 +1314,12 @@ mod tests {
             ("en", "1 ending soon", "[Ends D-10]", "(1 banked survive resubscribe)", "[survives on resubscribe]", "Extra credits may be frozen", "Upcoming 30d Deadlines"),
             ("ko", "구독 종료 임박 1건", "[구독 종료 D-10]", "(리셋권 1장 재구독 시 유지)", "[재구독 시 유지]", "추가 크레딧은 종료 시 동결", "임박한 30일 마감"),
         ] {
-            let cook = format_cook_order_text(&dash, None, lang);
-            let exp = fmt_local_time(timestamp(25), lang == "ko");
-            let suffix = format!("({exp}) {policy}");
-            assert!(cook.contains(ending));
-            assert!(cook.lines().any(|l| l.contains("#1") && l.contains(end)));
-            assert!(cook.contains(count));
-            assert!(cook.lines().any(|l| l.contains("Banked A") && l.ends_with(&suffix)));
-
-            let full = format_full_status_text(&dash, lang);
-            assert!(full.lines().any(|l| l.starts_with("• Fixture") && l.contains(end)));
-            assert!(full.lines().any(|l| l.contains("- Banked A:") && l.ends_with(&suffix)));
-            assert!(full.contains(credit));
-            assert!(full.contains(heading));
-            assert!(full.lines().last().unwrap().ends_with(policy));
+            let suffix = format!("({}) {policy}", fmt_local_time(timestamp(25), lang == "ko"));
+            let (cook, full) = (format_cook_order_text(&dash, None, lang), format_full_status_text(&dash, lang));
+            assert!(cook.contains(ending) && cook.contains(count));
+            assert!(cook.lines().any(|l| l.contains("#1") && l.contains(end)) && cook.lines().any(|l| l.contains("Banked A") && l.ends_with(&suffix)));
+            assert!(full.lines().any(|l| l.starts_with("• Fixture") && l.contains(end)) && full.lines().any(|l| l.contains("- Banked A:") && l.ends_with(&suffix)));
+            assert!(full.contains(credit) && full.contains(heading) && full.lines().last().unwrap().ends_with(policy));
         }
         assert_eq!(format_status_bar_text(&dash, None), "[#1 CDX 50%]");
     }

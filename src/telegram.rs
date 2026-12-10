@@ -1,7 +1,8 @@
-use crate::models::{PublicTelegramStatus, TelegramSettings};
+use crate::models::{DashboardResponse, ProviderKind, PublicTelegramStatus, TelegramSettings};
+use chrono::Utc;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::{fmt::Write as _, sync::{Mutex as StdMutex, OnceLock}, time::Duration};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -16,41 +17,39 @@ fn push_sender() -> &'static StdMutex<Option<mpsc::UnboundedSender<TelegramPushE
     TX.get_or_init(|| StdMutex::new(None))
 }
 
-/// Registers the background Telegram push dispatcher channel so every `notifier::enqueue_notification`
-/// automatically mirrors to the user's paired Telegram chat.
 pub fn init_push_channel() -> mpsc::UnboundedReceiver<TelegramPushEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
-    if let Ok(mut guard) = push_sender().lock() {
-        *guard = Some(tx);
+    if let Ok(mut g) = push_sender().lock() {
+        *g = Some(tx);
     }
     rx
 }
 
-/// Called by `notifier::enqueue_notification` (non-blocking, fire-and-forget).
 pub fn forward_notification(title: &str, body: &str, action: &str) {
-    if let Ok(guard) = push_sender().lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(TelegramPushEvent {
-                title: title.to_owned(),
-                body: body.to_owned(),
-                action: action.to_owned(),
-            });
-        }
+    if let Ok(g) = push_sender().lock() && let Some(tx) = g.as_ref() {
+        let _ = tx.send(TelegramPushEvent { title: title.to_owned(), body: body.to_owned(), action: action.to_owned() });
     }
 }
 
 pub fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn mask_chat_id(chat_id: i64) -> String {
     let s = chat_id.to_string();
-    if s.len() <= 4 {
-        return "••••".into();
-    }
-    format!("{}•••{}", &s[..2], &s[s.len() - 2..])
+    if s.len() <= 4 { "••••".into() } else { format!("{}•••{}", &s[..2], &s[s.len() - 2..]) }
 }
 
 pub fn build_public_status(
@@ -60,30 +59,17 @@ pub fn build_public_status(
     last_error: Option<String>,
 ) -> PublicTelegramStatus {
     let connected = cfg.bot_token.as_deref().is_some_and(|s| !s.is_empty()) && cfg.chat_id.is_some();
-    let deep_link = cfg
-        .bot_username
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|u| match pairing_nonce.filter(|n| !n.is_empty()) {
-            Some(nonce) => format!("https://t.me/{u}?start={nonce}"),
-            None => format!("https://t.me/{u}"),
-        });
+    let deep_link = cfg.bot_username.as_deref().filter(|s| !s.is_empty()).map(|u| {
+        pairing_nonce.filter(|n| !n.is_empty()).map_or_else(|| format!("https://t.me/{u}"), |n| format!("https://t.me/{u}?start={n}"))
+    });
     PublicTelegramStatus {
-        enabled: cfg.enabled,
-        connected,
-        pairing,
-        bot_username: cfg.bot_username.clone(),
-        deep_link,
-        chat_label: cfg.chat_label.clone(),
-        chat_id_masked: cfg.chat_id.map(mask_chat_id),
-        notify_alerts: cfg.notify_alerts,
-        notify_sessions: cfg.notify_sessions,
-        allow_remote_commands: cfg.allow_remote_commands,
-        last_error,
+        enabled: cfg.enabled, connected, pairing, bot_username: cfg.bot_username.clone(), deep_link,
+        chat_label: cfg.chat_label.clone(), chat_id_masked: cfg.chat_id.map(mask_chat_id),
+        notify_alerts: cfg.notify_alerts, notify_sessions: cfg.notify_sessions,
+        allow_remote_commands: cfg.allow_remote_commands, last_error,
     }
 }
 
-/// Generates a 16-byte URL-safe random nonce for Telegram 1-click pairing (`?start=<nonce>`).
 pub fn generate_pairing_nonce() -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
@@ -92,111 +78,76 @@ pub fn generate_pairing_nonce() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn api_url(token: &str, method: &str) -> String {
+    format!("https://api.telegram.org/bot{token}/{method}")
+}
+
 /// Never leak the bot token embedded in `https://api.telegram.org/bot<TOKEN>/...` URLs.
-fn sanitize_reqwest_err(e: reqwest::Error) -> String {
+fn sanitize_err(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
-/// Validates a BotFather token via Telegram `getMe`, clears any stale webhook (`deleteWebhook`),
-/// returns `@bot_username`, and registers the `/` command menu.
+async fn post_json(client: &Client, token: &str, method: &str, body: &Value, secs: u64) -> Result<reqwest::Response, reqwest::Error> {
+    client.post(api_url(token, method)).json(body).timeout(Duration::from_secs(secs)).send().await
+}
+
+const BOT_COMMANDS: &[(&str, &str)] = &[
+    ("cook", "🔥 지금 먼저 태울 1순위 & 전체 쿼터"),
+    ("credits", "💳 월간 API 크레딧 잔여량 및 만료 임박 순위"),
+    ("redeem", "🎁 만료 임박 리셋권(Banked Reset) 조회 및 발동"),
+    ("perks", "구독별 Usage 외 혜택 & 국가별 지원 조회"),
+    ("start5h", "⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)"),
+    ("switch", "⚡ 계정 전환 (Codex · Claude · Antigravity)"),
+    ("sessions", "💻 실행 중인 AI 코딩 세션 확인"),
+    ("refresh", "🔄 전체 쿼터 & 리셋 피드 강제 새로고침"),
+    ("help", "📖 명령어 안내"),
+];
+
 pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<String, String> {
     let clean = token.trim();
     if !clean.contains(':') || clean.len() < 20 {
         return Err("올바른 Telegram 봇 토큰 형식이 아닙니다 (예: 123456:ABC-DEF...)".into());
     }
-
-    let url = format!("https://api.telegram.org/bot{clean}/getMe");
-    let resp = client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("Telegram 연결 실패: {}", sanitize_reqwest_err(e)))?;
-
+    let resp = client.get(api_url(clean, "getMe")).timeout(Duration::from_secs(10)).send().await
+        .map_err(|e| format!("Telegram 연결 실패: {}", sanitize_err(e)))?;
     if !resp.status().is_success() {
         return Err(format!("Telegram 토큰 인증 실패 (HTTP {}) — 토큰을 다시 확인해 주세요.", resp.status()));
     }
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Telegram 응답 파싱 실패: {}", sanitize_reqwest_err(e)))?;
+    let val: Value = resp.json().await.map_err(|e| format!("Telegram 응답 파싱 실패: {}", sanitize_err(e)))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
-        let desc = val
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("Unauthorized");
-        return Err(format!("Telegram 봇 검증 실패: {desc}"));
+        return Err(format!("Telegram 봇 검증 실패: {}", val.get("description").and_then(Value::as_str).unwrap_or("Unauthorized")));
     }
-    let username = val
-        .pointer("/result/username")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "봇 username을 가져오지 못했습니다".to_owned())?
-        .to_owned();
+    let username = val.pointer("/result/username").and_then(Value::as_str)
+        .ok_or_else(|| "봇 username을 가져오지 못했습니다".to_owned())?.to_owned();
 
-    // Clear any leftover webhook so outbound getUpdates long-polling never gets HTTP 409 Conflict
-    let del_wh_url = format!("https://api.telegram.org/bot{clean}/deleteWebhook");
-    let _ = client
-        .post(&del_wh_url)
-        .json(&json!({ "drop_pending_updates": false }))
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await;
-
-    // Register slash commands in Telegram's native menu (best-effort)
-    let cmds_url = format!("https://api.telegram.org/bot{clean}/setMyCommands");
-    let _ = client
-        .post(&cmds_url)
-        .json(&json!({
-            "commands": [
-                { "command": "cook", "description": "🔥 지금 먼저 태울 1순위 & 전체 쿼터" },
-                { "command": "perks", "description": "구독별 Usage 외 혜택 & 국가별 지원 조회" },
-                { "command": "start5h", "description": "⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)" },
-                { "command": "switch", "description": "⚡ Codex CLI 계정 원격 전환" },
-                { "command": "sessions", "description": "💻 실행 중인 AI 코딩 세션 확인" },
-                { "command": "refresh", "description": "🔄 전체 쿼터 & 리셋 피드 강제 새로고침" },
-                { "command": "help", "description": "📖 명령어 안내" }
-            ]
-        }))
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await;
-
+    let del_body = json!({ "drop_pending_updates": false });
+    let cmd_body = json!({ "commands": BOT_COMMANDS.iter().map(|(c, d)| json!({ "command": c, "description": d })).collect::<Vec<_>>() });
+    let _ = tokio::join!(
+        post_json(client, clean, "deleteWebhook", &del_body, 6),
+        post_json(client, clean, "setMyCommands", &cmd_body, 6),
+    );
     Ok(username)
 }
 
 pub fn format_pre_block_safe(plain: &str, max_chars: usize) -> String {
-    let mut trimmed = String::new();
-    let mut count = 0usize;
-    let mut truncated = false;
-    for ch in plain.chars() {
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        trimmed.push(ch);
-        count += 1;
+    match plain.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("<pre>{}\n… (truncated)</pre>", escape_html(&plain[..idx])),
+        None => format!("<pre>{}</pre>", escape_html(plain)),
     }
-    if truncated {
-        trimmed.push_str("\n… (truncated)");
-    }
-    format!("<pre>{}</pre>", escape_html(&trimmed))
 }
 
-/// Keep catalog lines together and leave room for the HTML wrapper in send_message.
 pub fn perks_message_blocks(report: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut block = String::new();
-    let mut chars = 0;
+    let (mut blocks, mut block, mut chars) = (Vec::new(), String::new(), 0usize);
     for line in report.split_inclusive('\n') {
         let escaped = escape_html(line);
-        let line_chars = escaped.chars().count();
-        if chars > 0 && chars + line_chars > 3950 {
+        let n = escaped.chars().count();
+        if chars > 0 && chars + n > 3950 {
             blocks.push(format!("<pre>{block}</pre>"));
             block.clear();
             chars = 0;
         }
         block.push_str(&escaped);
-        chars += line_chars;
+        chars += n;
     }
     if !block.is_empty() {
         blocks.push(format!("<pre>{block}</pre>"));
@@ -204,111 +155,127 @@ pub fn perks_message_blocks(report: &str) -> Vec<String> {
     blocks
 }
 
-pub async fn send_message(
-    client: &Client,
-    token: &str,
-    chat_id: i64,
-    html_text: &str,
-    reply_markup: Option<Value>,
-) -> Result<(), String> {
-    // Enforce Telegram's 4096-character limit safely without slicing mid-UTF-8 char
-    let safe_text: String = if html_text.chars().count() > 4000 {
-        let mut s: String = html_text.chars().take(3950).collect();
-        // Close an unclosed <pre> tag if we truncated inside one
-        if s.matches("<pre>").count() > s.matches("</pre>").count() {
-            s.push_str("\n…</pre>");
-        } else {
-            s.push_str("\n…");
+fn truncate_html_safe(html: &str) -> String {
+    let Some((cut, _)) = html.char_indices().nth(3950) else { return html.to_owned() };
+    if html.chars().count() <= 4000 {
+        return html.to_owned();
+    }
+    let mut slice = &html[..cut];
+    if let Some(lt) = slice.rfind('<') && !slice[lt..].contains('>') { slice = &slice[..lt]; }
+    if let Some(amp) = slice.rfind('&') && !slice[amp..].contains(';') { slice = &slice[..amp]; }
+    let mut out = format!("{slice}\n…");
+    for tag in ["code", "i", "b", "pre"] {
+        if out.matches(&format!("<{tag}>")).count() > out.matches(&format!("</{tag}>")).count() {
+            out.push_str(&format!("</{tag}>"));
         }
-        s
-    } else {
-        html_text.to_owned()
-    };
+    }
+    out
+}
 
-    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+pub async fn send_message(client: &Client, token: &str, chat_id: i64, html_text: &str, reply_markup: Option<Value>) -> Result<(), String> {
     let mut payload = json!({
-        "chat_id": chat_id,
-        "text": safe_text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": true,
+        "chat_id": chat_id, "text": truncate_html_safe(html_text),
+        "parse_mode": "HTML", "disable_web_page_preview": true,
     });
     if let Some(rm) = reply_markup {
         payload["reply_markup"] = rm;
     }
-
-    let resp = client
-        .post(&url)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("Telegram 전송 실패: {}", sanitize_reqwest_err(e)))?;
-
+    let resp = post_json(client, token, "sendMessage", &payload, 12).await
+        .map_err(|e| format!("Telegram 전송 실패: {}", sanitize_err(e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(120).collect();
+        let snippet: String = resp.text().await.unwrap_or_default().chars().take(120).collect();
         return Err(format!("Telegram 전송 오류 (HTTP {status}): {snippet}"));
     }
     Ok(())
 }
 
 pub async fn answer_callback_query(client: &Client, token: &str, callback_id: &str, text: &str) {
-    let url = format!("https://api.telegram.org/bot{token}/answerCallbackQuery");
-    let _ = client
-        .post(&url)
-        .json(&json!({
-            "callback_query_id": callback_id,
-            "text": text,
-        }))
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await;
+    let _ = post_json(client, token, "answerCallbackQuery", &json!({ "callback_query_id": callback_id, "text": text }), 6).await;
 }
 
 pub fn quick_actions_keyboard() -> Value {
-    json!({
-        "inline_keyboard": [
-            [
-                { "text": "🔥 1순위 조회", "callback_data": "cb:cook" },
-                { "text": "⏱️ 5h 시동", "callback_data": "cb:start5h" }
-            ],
-            [
-                { "text": "⚡ Codex 전환", "callback_data": "cb:switch_menu" },
-                { "text": "💻 세션 상태", "callback_data": "cb:sessions" }
-            ]
-        ]
-    })
+    json!({ "inline_keyboard": [
+        [{ "text": "🔥 1순위 조회", "callback_data": "cb:cook" }, { "text": "⏱️ 5h 시동", "callback_data": "cb:start5h" }],
+        [{ "text": "⚡ 계정 전환", "callback_data": "cb:switch_menu" }, { "text": "💻 세션 상태", "callback_data": "cb:sessions" }]
+    ]})
 }
 
-pub async fn get_updates(
-    client: &Client,
-    token: &str,
-    offset: i64,
-    timeout_secs: u64,
-) -> Result<Vec<Value>, String> {
-    let url = format!(
-        "https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout={timeout_secs}&allowed_updates=[\"message\",\"callback_query\"]"
-    );
-    let resp = client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(timeout_secs + 10))
-        .send()
-        .await
-        .map_err(|e| format!("Telegram 폴링 실패: {}", sanitize_reqwest_err(e)))?;
+#[allow(dead_code)]
+pub fn format_credits_html(dash: &DashboardResponse) -> String {
+    if dash.api_credit_summaries.is_empty() {
+        return "💳 <b>월간 API 크레딧</b>\n연동된 API 크레딧 풀이 없습니다. 앱의 API Studio에서 키를 등록해 주세요.".into();
+    }
+    let ready_cnt = dash.api_credit_summaries.iter().filter(|c| c.has_key && !c.exhausted).count();
+    let total_rem: f64 = dash.api_credit_summaries.iter().filter(|c| c.has_key && !c.exhausted).map(|c| c.remaining_usd).sum();
+    let total_allow: f64 = dash.api_credit_summaries.iter().map(|c| c.monthly_allowance_usd).sum();
+    let mut rows = dash.api_credit_summaries.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|c| (c.exhausted, !c.has_key, c.days_until_expiry.unwrap_or(i64::MAX)));
+    let mut out = format!("💳 <b>월간 API 크레딧</b> · 준비 키 {ready_cnt}개 · 잔여 <b>${total_rem:.2}</b> / ${total_allow:.0}\n");
+    for c in rows {
+        let label = dash.accounts.iter().find(|a| a.id == c.account_id).map_or(c.account_id.as_str(), |a| a.label.as_str());
+        let exp = c.days_until_expiry.map(|d| format!("D-{d}")).unwrap_or_else(|| "12mo".into());
+        let state = if c.exhausted { "소진" } else if c.has_key { "준비됨" } else { "키 미등록" };
+        let _ = writeln!(out, "• [{}] {} — <b>${:.2}</b> / ${:.0} ({exp} · {state})",
+            escape_html(c.provider.display_name()), escape_html(label), c.remaining_usd, c.monthly_allowance_usd);
+    }
+    out.trim_end().to_owned()
+}
 
+/// Compact deterministic Telegram `callback_data` (22 bytes, well under Telegram's 64-byte cap)
+/// for redeeming `(account_id, credit_id)` even when both IDs are full 36-char UUIDs.
+pub fn redeem_callback_data(account_id: &str, credit_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(account_id.as_bytes());
+    h.update([0u8]);
+    h.update(credit_id.as_bytes());
+    let d = h.finalize();
+    format!("cb:rd:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+}
+
+pub fn format_redeem_html_and_keyboard(dash: &DashboardResponse) -> (String, Option<Value>) {
+    let now = Utc::now();
+    let mut grants = Vec::new();
+    for acc in dash.accounts.iter().filter(|a| a.enabled && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)) {
+        for br in &acc.banked_resets {
+            let eff = br.effective_expires_at.or(br.expires_at);
+            grants.push((eff.map_or(i64::MAX, |t| t.timestamp()), acc, br, eff));
+        }
+    }
+    if grants.is_empty() {
+        return ("🎁 <b>보유 리셋권(Banked Reset)</b>\n현재 만료 대기 중인 리셋권이 없습니다.".into(), None);
+    }
+    grants.sort_by_key(|(ts, ..)| *ts);
+    let mut out = format!("🎁 <b>보유 리셋권 ({}개)</b>\n", grants.len());
+    let mut kb_rows = Vec::new();
+    for (_, acc, br, eff) in grants {
+        let rem = eff.map(|at| {
+            let hrs = (at - now).num_hours();
+            if hrs <= 0 { "만료 임박".into() } else if hrs < 48 { format!("{hrs}시간 남음") } else { format!("{}일 남음", hrs / 24) }
+        }).unwrap_or_else(|| "만료 없음".into());
+        let cutoff = if br.cutoff_by_subscription == Some(true) { " 🚨구독종료 소멸" } else { "" };
+        let _ = writeln!(out, "• [{}] {} — {} ({rem}{cutoff})",
+            escape_html(acc.provider.display_name()), escape_html(&acc.label), escape_html(&br.label));
+        if br.source != "manual" && br.usable_now != Some(false) {
+            let cb = redeem_callback_data(&acc.id, &br.id);
+            kb_rows.push(json!([{ "text": format!("🎁 발동 · {} ({})", acc.label, br.label), "callback_data": cb }]));
+        }
+    }
+    let kb = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
+    (out.trim_end().to_owned(), kb)
+}
+
+pub async fn get_updates(client: &Client, token: &str, offset: i64, timeout_secs: u64) -> Result<Vec<Value>, String> {
+    let resp = client.get(api_url(token, "getUpdates"))
+        .query(&[("offset", offset.to_string()), ("timeout", timeout_secs.to_string()), ("allowed_updates", r#"["message","callback_query"]"#.into())])
+        .timeout(Duration::from_secs(timeout_secs + 10))
+        .send().await.map_err(|e| format!("Telegram 폴링 실패: {}", sanitize_err(e)))?;
     if !resp.status().is_success() {
         return Err(format!("Telegram getUpdates HTTP {}", resp.status()));
     }
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| sanitize_reqwest_err(e))?;
-    Ok(val
-        .get("result")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    let val: Value = resp.json().await.map_err(sanitize_err)?;
+    Ok(val.get("result").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -316,17 +283,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masks_chat_id_and_escapes_html_safely() {
-        assert_eq!(mask_chat_id(123456789), "12•••89");
-        assert_eq!(mask_chat_id(999), "••••");
-        assert_eq!(
-            escape_html("Claude <5h> & Codex > 0"),
-            "Claude &lt;5h&gt; &amp; Codex &gt; 0"
+    fn masks_chat_id_escapes_and_truncates_html_safely() {
+        assert_eq!((mask_chat_id(123456789), mask_chat_id(999)), ("12•••89".into(), "••••".into()));
+        assert_eq!(escape_html("plain"), "plain");
+        assert_eq!(escape_html("Claude <5h> & Codex > 0"), "Claude &lt;5h&gt; &amp; Codex &gt; 0");
+        let pre = format_pre_block_safe(&"가나다라마바사🔥".repeat(600), 200);
+        assert!(pre.starts_with("<pre>") && pre.ends_with("</pre>") && pre.contains("truncated"));
+        let raw = format!("<pre><b>{}&amp;</b></pre>{}", "a".repeat(3944), "x".repeat(200));
+        let truncated = truncate_html_safe(&raw);
+        assert!(truncated.ends_with("</b></pre>") && !truncated.contains("&am\n"));
+    }
+
+    #[test]
+    fn bot_commands_keyboard_and_credits_redeem_helpers_work() {
+        let cmds: Vec<&str> = BOT_COMMANDS.iter().map(|(c, _)| *c).collect();
+        assert!(cmds.contains(&"credits") && cmds.contains(&"redeem"));
+        assert!(BOT_COMMANDS.iter().all(|(_, d)| !d.contains("Codex CLI")));
+        let kb = quick_actions_keyboard().to_string();
+        assert!(kb.contains("계정 전환") && !kb.contains("Codex 전환"));
+
+        let mut dash = crate::advisor::build_dashboard(&crate::models::PersistedStore::default(), crate::models::NewsSnapshot::default(), "ko");
+        assert!(format_credits_html(&dash).contains("연동된 API 크레딧 풀이 없습니다"));
+        assert!(format_redeem_html_and_keyboard(&dash).0.contains("리셋권이 없습니다"));
+
+        dash.api_credit_summaries.push(crate::models::ApiCreditAccountSummary {
+            account_id: "a1".into(), provider: ProviderKind::Antigravity, has_key: true, has_admin_key: false,
+            is_active_api_credit: true, monthly_allowance_usd: 100.0, spent_usd: 25.0, remaining_usd: 75.0,
+            balance_source: "estimated".into(), live_synced_at: None, resets_monthly: true,
+            next_expiry_iso: None, days_until_expiry: Some(3), exhausted: false, over_allowance: false, verified_models: vec![],
+        });
+        let credits_html = format_credits_html(&dash);
+        assert!(credits_html.contains("$75.00") && credits_html.contains("D-3") && credits_html.contains("준비됨"));
+
+        let mut acc: crate::models::AccountRecord = serde_json::from_value(json!({
+            "id": "claude-oauth-12345678-1234-4567-8901-abcdef123456", "provider": "claude", "source": "o_auth", "label": "Work <1>", "enabled": true
+        })).unwrap();
+        acc.api_banked_resets.push(crate::models::BankedResetCredit {
+            id: "claude-ce-grant-1234567890-0-0".into(), label: "Weekly Reset".into(), expires_at: Some(Utc::now() + chrono::Duration::hours(10)),
+            source: "claude_api".into(), grant_id: Some("grant-1234567890".into()), usable_now: Some(true), use_requires_limit: None,
+            effective_expires_at: None, cutoff_by_subscription: Some(true), clears: vec![], survival_policy: None,
+        });
+        let dash_with_grant = crate::advisor::build_dashboard(
+            &crate::models::PersistedStore { accounts: vec![acc], ..Default::default() },
+            crate::models::NewsSnapshot::default(), "ko",
         );
-        let long_ko = "가나다라마바사🔥".repeat(600);
-        let pre = format_pre_block_safe(&long_ko, 200);
-        assert!(pre.starts_with("<pre>"));
-        assert!(pre.ends_with("</pre>"));
-        assert!(pre.contains("truncated"));
+        let (redeem_html, redeem_kb) = format_redeem_html_and_keyboard(&dash_with_grant);
+        assert!(redeem_html.contains("Work &lt;1&gt;") && redeem_html.contains("Weekly Reset"));
+        let cb = redeem_kb.unwrap()["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
+        assert!(cb.len() <= 64 && cb.starts_with("cb:rd:"));
+        assert_eq!(cb, redeem_callback_data("claude-oauth-12345678-1234-4567-8901-abcdef123456", "claude-ce-grant-1234567890-0-0"));
     }
 }

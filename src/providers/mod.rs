@@ -2,18 +2,56 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 
-use crate::models::{AccountRecord, AccountSource, ProviderKind, QuotaWindow};
+use crate::models::{AccountCredentials, AccountRecord, AccountSource, BillingInfo, ProviderKind, QuotaWindow};
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
+use serde_json::Value;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
+};
 
-pub fn build_http_client() -> Client {
-    Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .expect("failed to build HTTP client")
+pub(crate) const KEYRING_PREFIX: &str = "go-keyring-base64:";
+/// Single Claude Code CLI User-Agent shared by OAuth login, token refresh, usage and profile calls.
+pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.333 (external, cli)";
+const PS_ARGS: [&str; 3] = ["-xww", "-o", "pid=,command="];
+const WEEKLY_ONLY_START_ERROR: &str =
+    "이 계정은 5시간 세션 한도가 없는 주간 전용 플랜이라 5h 타이머를 시동할 수 없습니다.";
+
+/// Process-wide pooled HTTPS client (keep-alive + TLS reuse across every provider call).
+pub fn http_client() -> &'static Client {
+    static HTTP: OnceLock<Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(6))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(60))
+            .tcp_nodelay(true)
+            .build()
+            .expect("failed to build HTTP client")
+    })
 }
 
-/// Formats reqwest transport errors into clear, human-friendly messages instead of raw URL dumps.
+pub fn build_http_client() -> Client { http_client().clone() }
+
+pub(crate) fn loopback_client() -> &'static Client {
+    static LOOPBACK: OnceLock<Client> = OnceLock::new();
+    LOOPBACK.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(2))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build loopback client")
+    })
+}
+
 pub fn format_network_error(service: &str, err: &reqwest::Error) -> String {
     if err.is_timeout() {
         format!("{service} 서버 응답 시간이 초과되었습니다 — 인터넷 연결 또는 VPN 상태를 확인해 주세요.")
@@ -24,152 +62,467 @@ pub fn format_network_error(service: &str, err: &reqwest::Error) -> String {
     }
 }
 
-/// Controls how a provider sync interacts with freshness skipping and 429 backoff guards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncMode {
-    /// Periodic background polling: skips recently-synced accounts and honors full 429 cooldowns.
-    Auto,
-    /// Triggered by a cached window `resets_at` passing: bypasses freshness skip, still honors 429 cooldowns.
-    Reset,
-    /// Explicit user-initiated refresh: bypasses freshness skip, honors only brief anti-spam 429 guard.
-    Manual,
+pub(crate) fn nonempty(v: Option<&str>) -> Option<&str> { v.map(str::trim).filter(|s| !s.is_empty()) }
+pub(crate) fn str_at<'a>(obj: Option<&'a Value>, ptr: &str) -> Option<&'a str> { nonempty(obj?.pointer(ptr)?.as_str()) }
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> { DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc)) }
+
+pub(crate) fn jwt_claims(jwt: &str) -> Option<Value> {
+    let mut parts = jwt.split('.');
+    let (_, claims, _, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else { return None };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&decoded).ok()
 }
 
-/// Refreshes quota & banked resets for a single account record in-place.
+pub(crate) fn parse_retry_after_secs(header_val: Option<&str>, now: DateTime<Utc>) -> Option<i64> {
+    let raw = nonempty(header_val)?;
+    match raw.parse::<i64>() {
+        Ok(secs) => Some(secs),
+        Err(_) => DateTime::parse_from_rfc2822(raw).ok().map(|dt| (dt.with_timezone(&Utc) - now).num_seconds()),
+    }
+    .filter(|&s| s > 0)
+}
+
+pub(crate) fn retry_after_header(resp: &reqwest::Response) -> Option<String> {
+    resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+
+pub(crate) fn new_account(
+    id: String, provider: ProviderKind, source: AccountSource, label: String,
+    email: Option<String>, credentials: Option<AccountCredentials>,
+) -> AccountRecord {
+    let note = match provider {
+        ProviderKind::Codex => "Codex 앱 / CLI",
+        ProviderKind::Claude => "Claude Code / 웹",
+        ProviderKind::Antigravity => "Antigravity 앱 (Neon / Claude)",
+    };
+    AccountRecord {
+        id, provider, source, label, email, plan: None, native_app_note: Some(note.into()),
+        preferred_browser: None, task_tags: provider.default_task_tags(), billing: BillingInfo::default(),
+        manual_banked_resets: vec![], api_banked_resets: vec![], windows: vec![],
+        extra_credits_balance: None, profile_stats: None, last_synced_at: None, last_error: None,
+        enabled: true, credentials, claimed_perks: vec![],
+    }
+}
+
+pub(crate) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} 읽기 실패: {e}", path.display())),
+    }
+}
+
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let temp = path.with_extension(format!("nocap.{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&temp)?;
+    let res = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| fs::rename(&temp, path));
+    if res.is_err() { let _ = fs::remove_file(temp); }
+    res
+}
+
+pub(crate) fn write_with_backup(path: &Path, prev: Option<&[u8]>, bytes: &[u8]) -> Result<(), String> {
+    if let Some(prev) = prev {
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(".nocap.bak");
+        atomic_write_private(Path::new(&bak), prev).map_err(|e| format!("{} 백업 실패: {e}", path.display()))?;
+    }
+    atomic_write_private(path, bytes).map_err(|e| format!("{} 교체 실패: {e}", path.display()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStatKey { mtime: SystemTime, len: u64, #[cfg(unix)] ino: u64 }
+
+fn stable_file_stat(path: &Path) -> Option<FileStatKey> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    // Racy-clean guard: trust stat cache only when mtime is >=1s in the past.
+    if SystemTime::now().duration_since(mtime).ok()? < Duration::from_secs(1) { return None; }
+    Some(FileStatKey { mtime, len: meta.len(), #[cfg(unix)] ino: std::os::unix::fs::MetadataExt::ino(&meta) })
+}
+
+pub(crate) struct FileStatCache<V>(StdMutex<Vec<(PathBuf, FileStatKey, V)>>);
+
+impl<V: Clone> FileStatCache<V> {
+    pub(crate) const fn new() -> Self { Self(StdMutex::new(Vec::new())) }
+    pub(crate) fn get_or_load(&self, path: &Path, load: impl FnOnce(&Path) -> V) -> V {
+        let stat = stable_file_stat(path);
+        if let Some(key) = stat
+            && let Some((_, _, v)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, k, _)| p == path && *k == key)
+        {
+            return v.clone();
+        }
+        let val = load(path);
+        if let Some(key) = stat {
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|(p, _, _)| p != path);
+            if g.len() >= 16 { g.remove(0); }
+            g.push((path.to_path_buf(), key, val.clone()));
+        }
+        val
+    }
+    pub(crate) fn invalidate(&self, path: &Path) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+    }
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes { let _ = write!(out, "{b:02x}"); }
+    out
+}
+
+pub(crate) fn decode_security_hex(bytes: &[u8]) -> Vec<u8> {
+    let raw = bytes.trim_ascii();
+    let hv = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    if !raw.is_empty() && raw.len().is_multiple_of(2) && raw.iter().all(|b| hv(*b).is_some()) {
+        let dec: Vec<u8> = raw.chunks_exact(2).filter_map(|p| Some((hv(p[0])? << 4) | hv(p[1])?)).collect();
+        let t = dec.trim_ascii();
+        if t.starts_with(b"{") || t.starts_with(KEYRING_PREFIX.as_bytes()) { return dec; }
+    }
+    bytes.to_vec()
+}
+
+pub(crate) fn decode_keyring_json(bytes: &[u8]) -> Option<Value> {
+    let norm = decode_security_hex(bytes);
+    let raw = norm.trim_ascii();
+    if let Some(b64) = raw.strip_prefix(KEYRING_PREFIX.as_bytes()) {
+        serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(b64.trim_ascii()).ok()?).ok()
+    } else {
+        serde_json::from_slice(raw).ok()
+    }
+}
+
+/// Rejects Keychain account names that are empty or contain control characters.
+pub(crate) fn valid_keychain_account(acct: &str) -> Result<&str, String> {
+    if acct.is_empty() || acct.chars().any(char::is_control) { Err("Keychain 계정 이름 형식 오류".into()) } else { Ok(acct) }
+}
+
+/// Runs a blocking native Keychain call off the async runtime (a first-access ACL prompt may block).
+#[cfg(target_os = "macos")]
+pub(crate) async fn keychain_io<T: Send + 'static>(
+    what: &str, op: &str, f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(f))
+        .await
+        .map_err(|_| format!("{what} Keychain {op} 실패 (시간 초과)"))?
+        .map_err(|e| format!("{what} Keychain {op} 실패 ({e})"))?
+        .map_err(|e| format!("{what} Keychain {op} 실패 ({e})"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use keychain::{keychain_delete_generic, keychain_find_generic, keychain_read_generic, keychain_write_generic};
+
+/// Native `Security.framework` generic-password access: no `/usr/bin/security` forks, no 4096B `security -i` line cap.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use std::{ffi::c_void, ptr};
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type OSStatus = i32;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFBooleanTrue: CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, len: CFIndex) -> CFTypeRef;
+        fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+        fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+        fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, len: CFIndex, enc: u32, external: u8) -> CFTypeRef;
+        fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
+        fn CFStringGetCString(s: CFTypeRef, buf: *mut u8, size: CFIndex, enc: u32) -> u8;
+        fn CFDictionaryCreate(alloc: CFTypeRef, keys: *const CFTypeRef, values: *const CFTypeRef, n: CFIndex, kcb: *const c_void, vcb: *const c_void) -> CFTypeRef;
+        fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecValueData: CFTypeRef;
+        static kSecReturnData: CFTypeRef;
+        static kSecReturnAttributes: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
+        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFTypeRef, attrs: CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attrs: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFTypeRef) -> OSStatus;
+    }
+
+    /// Owned (+1) CoreFoundation reference, released exactly once on drop.
+    struct Cf(CFTypeRef);
+    impl Drop for Cf {
+        fn drop(&mut self) { if !self.0.is_null() { unsafe { CFRelease(self.0) } } }
+    }
+    impl Cf {
+        fn owned(r: CFTypeRef) -> Result<Self, String> { if r.is_null() { Err("CoreFoundation 할당 실패".into()) } else { Ok(Self(r)) } }
+        fn data(bytes: &[u8]) -> Result<Self, String> {
+            Self::owned(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) })
+        }
+        fn string(s: &str) -> Result<Self, String> {
+            Self::owned(unsafe { CFStringCreateWithBytes(ptr::null(), s.as_ptr(), s.len() as CFIndex, UTF8, 0) })
+        }
+        fn dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<Self, String> {
+            let (keys, vals): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+            Self::owned(unsafe {
+                CFDictionaryCreate(ptr::null(), keys.as_ptr(), vals.as_ptr(), pairs.len() as CFIndex,
+                    &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks)
+            })
+        }
+        fn get(&self, key: CFTypeRef) -> CFTypeRef { unsafe { CFDictionaryGetValue(self.0, key) } }
+    }
+
+    fn has_type(r: CFTypeRef, id: unsafe extern "C" fn() -> usize) -> bool { !r.is_null() && unsafe { CFGetTypeID(r) == id() } }
+
+    /// Copies a borrowed CFData into an owned buffer (None for null / non-CFData).
+    fn data_bytes(r: CFTypeRef) -> Option<Vec<u8>> {
+        if !has_type(r, CFDataGetTypeID) { return None; }
+        let len = usize::try_from(unsafe { CFDataGetLength(r) }).ok()?;
+        if len == 0 { return Some(Vec::new()); }
+        let p = unsafe { CFDataGetBytePtr(r) };
+        if p.is_null() { return None; }
+        Some(unsafe { std::slice::from_raw_parts(p, len) }.to_vec())
+    }
+
+    /// Reads a borrowed CFString (or UTF-8 CFData) attribute.
+    fn string_value(r: CFTypeRef) -> Option<String> {
+        if !has_type(r, CFStringGetTypeID) { return data_bytes(r).and_then(|b| String::from_utf8(b).ok()); }
+        let cap = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(r), UTF8) }.checked_add(1)?;
+        let mut buf = vec![0u8; usize::try_from(cap).ok()?];
+        if unsafe { CFStringGetCString(r, buf.as_mut_ptr(), cap, UTF8) } == 0 { return None; }
+        buf.truncate(buf.iter().position(|&b| b == 0)?);
+        String::from_utf8(buf).ok()
+    }
+
+    /// Generic-password query: `kSecClassGenericPassword` + `kSecAttrService` (+ optional `kSecAttrAccount`) + extras.
+    fn query(svc: &Cf, acct: Option<&Cf>, extra: &[(CFTypeRef, CFTypeRef)]) -> Result<Cf, String> {
+        let mut pairs = unsafe { vec![(kSecClass, kSecClassGenericPassword), (kSecAttrService, svc.0)] };
+        if let Some(a) = acct { pairs.push((unsafe { kSecAttrAccount }, a.0)); }
+        pairs.extend_from_slice(extra);
+        Cf::dict(&pairs)
+    }
+
+    fn status(st: OSStatus) -> Result<(), String> { if st == 0 { Ok(()) } else { Err(format!("OSStatus {st}")) } }
+
+    #[derive(Debug)]
+    pub(crate) struct KeychainEntry { pub account: Option<String>, pub data: Vec<u8> }
+
+    /// `SecItemCopyMatching` (data + attributes, `kSecMatchLimitOne`). `Ok(None)` when the item is absent.
+    pub(crate) fn keychain_find_generic(service: &str, account: Option<&str>) -> Result<Option<KeychainEntry>, String> {
+        let (svc, acct) = (Cf::string(service)?, account.map(Cf::string).transpose()?);
+        let q = unsafe {
+            query(&svc, acct.as_ref(), &[(kSecReturnData, kCFBooleanTrue), (kSecReturnAttributes, kCFBooleanTrue), (kSecMatchLimit, kSecMatchLimitOne)])?
+        };
+        let mut out: CFTypeRef = ptr::null();
+        let st = unsafe { SecItemCopyMatching(q.0, &mut out) };
+        let out = Cf(out);
+        if st == ERR_SEC_ITEM_NOT_FOUND { return Ok(None); }
+        status(st)?;
+        if !has_type(out.0, CFDictionaryGetTypeID) { return Err("예상치 못한 Keychain 응답 형식".into()); }
+        let data = data_bytes(out.get(unsafe { kSecValueData })).ok_or("Keychain 항목에 데이터가 없습니다")?;
+        Ok(Some(KeychainEntry { account: string_value(out.get(unsafe { kSecAttrAccount })), data }))
+    }
+
+    pub(crate) fn keychain_read_generic(service: &str, account: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+        Ok(keychain_find_generic(service, account)?.map(|e| e.data))
+    }
+
+    /// `SecItemUpdate`, falling back to `SecItemAdd` on `errSecItemNotFound` (same as `add-generic-password -U`).
+    pub(crate) fn keychain_write_generic(service: &str, account: &str, data: &[u8]) -> Result<(), String> {
+        let (svc, acct, val) = (Cf::string(service)?, Cf::string(super::valid_keychain_account(account)?)?, Cf::data(data)?);
+        let value_key = unsafe { kSecValueData };
+        let (q, attrs) = (query(&svc, Some(&acct), &[])?, Cf::dict(&[(value_key, val.0)])?);
+        match unsafe { SecItemUpdate(q.0, attrs.0) } {
+            ERR_SEC_ITEM_NOT_FOUND => match unsafe { SecItemAdd(query(&svc, Some(&acct), &[(value_key, val.0)])?.0, ptr::null_mut()) } {
+                ERR_SEC_DUPLICATE_ITEM => status(unsafe { SecItemUpdate(q.0, attrs.0) }),
+                st => status(st),
+            },
+            st => status(st),
+        }
+    }
+
+    /// `SecItemDelete`; an already-absent item counts as success.
+    pub(crate) fn keychain_delete_generic(service: &str, account: &str) -> Result<(), String> {
+        let (svc, acct) = (Cf::string(service)?, Cf::string(account)?);
+        match unsafe { SecItemDelete(query(&svc, Some(&acct), &[])?.0) } { ERR_SEC_ITEM_NOT_FOUND => Ok(()), st => status(st) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cf_data_round_trips_arbitrary_sizes_without_truncation() {
+            for len in [0usize, 1, 4095, 4096, 8 * 1024, 32 * 1024 + 7, 256 * 1024] {
+                let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+                assert_eq!(data_bytes(Cf::data(&bytes).unwrap().0).as_deref(), Some(bytes.as_slice()), "{len}");
+            }
+        }
+
+        #[test]
+        fn cf_string_round_trips_unicode_and_rejects_wrong_types() {
+            for s in ["", "lee", "계정 \"A\"\\dev", "Claude Code-credentials"] {
+                assert_eq!(string_value(Cf::string(s).unwrap().0).as_deref(), Some(s));
+            }
+            let s = Cf::string("not data").unwrap();
+            assert!(data_bytes(s.0).is_none() && data_bytes(ptr::null()).is_none() && string_value(ptr::null()).is_none());
+            assert_eq!(string_value(Cf::data(b"acct").unwrap().0).as_deref(), Some("acct"));
+        }
+
+        #[test]
+        fn generic_password_query_has_exact_keys_and_optional_account() {
+            let (svc, acct, val) = (Cf::string("gemini").unwrap(), Cf::string("antigravity").unwrap(), Cf::data(&[7; 9000]).unwrap());
+            let q = query(&svc, Some(&acct), &[(unsafe { kSecValueData }, val.0)]).unwrap();
+            assert_eq!(q.get(unsafe { kSecClass }), unsafe { kSecClassGenericPassword });
+            assert_eq!(string_value(q.get(unsafe { kSecAttrService })).as_deref(), Some("gemini"));
+            assert_eq!(string_value(q.get(unsafe { kSecAttrAccount })).as_deref(), Some("antigravity"));
+            assert_eq!(data_bytes(q.get(unsafe { kSecValueData })).map(|d| d.len()), Some(9000));
+            drop((svc, acct, val));
+            assert_eq!(string_value(q.get(unsafe { kSecAttrService })).as_deref(), Some("gemini"), "dictionary retains its values");
+            let svc = Cf::string("Claude Code-credentials").unwrap();
+            let q = query(&svc, None, &[]).unwrap();
+            assert!(q.get(unsafe { kSecAttrAccount }).is_null() && q.get(unsafe { kSecReturnData }).is_null());
+            assert!(super::super::valid_keychain_account("").is_err() && super::super::valid_keychain_account("a\nb").is_err());
+        }
+    }
+}
+
+static PS_CACHE: StdMutex<Option<(Instant, Arc<str>)>> = StdMutex::new(None);
+fn ps_cached(max_age: Duration) -> Option<Arc<str>> {
+    let g = PS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, t) = g.as_ref()?;
+    (at.elapsed() <= max_age).then(|| t.clone())
+}
+fn ps_store(out: std::process::Output) -> Result<Arc<str>, String> {
+    if !out.status.success() { return Err(format!("ps 실패 ({})", out.status)); }
+    let text: Arc<str> = String::from_utf8_lossy(&out.stdout).into();
+    *PS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), text.clone()));
+    Ok(text)
+}
+
+pub(crate) async fn ps_output(max_age: Duration) -> Result<Arc<str>, String> {
+    static FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(hit) = ps_cached(max_age) { return Ok(hit); }
+    let _flight = FLIGHT.lock().await;
+    if let Some(hit) = ps_cached(max_age) { return Ok(hit); }
+    let out = tokio::process::Command::new("/bin/ps")
+        .args(PS_ARGS).stdin(std::process::Stdio::null()).env_remove("COLUMNS").kill_on_drop(true)
+        .output().await.map_err(|e| format!("ps 실행 실패: {e}"))?;
+    ps_store(out)
+}
+
+pub(crate) fn ps_output_sync(max_age: Duration) -> Result<Arc<str>, String> {
+    if let Some(hit) = ps_cached(max_age) { return Ok(hit); }
+    let out = std::process::Command::new("/bin/ps")
+        .args(PS_ARGS).stdin(std::process::Stdio::null()).env_remove("COLUMNS")
+        .output().map_err(|e| format!("ps 실행 실패: {e}"))?;
+    ps_store(out)
+}
+
+pub(crate) fn invalidate_ps_cache() { *PS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+
+pub(crate) struct TtlCache<K, V> { ttl: Duration, map: StdMutex<Vec<(K, Instant, V)>> }
+impl<K: PartialEq, V: Clone> TtlCache<K, V> {
+    pub(crate) const fn new(ttl: Duration) -> Self { Self { ttl, map: StdMutex::new(Vec::new()) } }
+    pub(crate) fn get(&self, key: &K) -> Option<V> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|(k, at, _)| k == key && at.elapsed() <= self.ttl).map(|(_, _, v)| v.clone())
+    }
+    pub(crate) fn put(&self, key: K, val: V) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = self.ttl;
+        m.retain(|(k, at, _)| k != &key && at.elapsed() <= ttl);
+        if m.len() >= 64 { m.remove(0); }
+        m.push((key, Instant::now(), val));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode { Auto, Reset, Manual }
+
 pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     let _ = sync_account_with_mode(client, account, SyncMode::Manual).await;
 }
 
-/// Refreshes quota & banked resets for a single account with mode-aware rate-limit handling.
-/// Returns `true` when an upstream refresh was attempted (success or error), or `false` if skipped.
-pub async fn sync_account_with_mode(
-    client: &Client,
-    account: &mut AccountRecord,
-    mode: SyncMode,
-) -> bool {
-    if account.source == AccountSource::Manual && account.credentials.is_none() {
-        return false;
-    }
-
-    let result = match account.provider {
+pub async fn sync_account_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> bool {
+    if account.source == AccountSource::Manual && account.credentials.is_none() { return false; }
+    let res = match account.provider {
         ProviderKind::Codex => codex::sync(client, account).await.map(|()| true),
         ProviderKind::Claude => claude::sync_with_mode(client, account, mode).await,
         ProviderKind::Antigravity => antigravity::sync(client, account).await.map(|()| true),
     };
-
-    match result {
-        Ok(true) => {
-            account.last_synced_at = Some(Utc::now());
-            account.last_error = None;
-            true
-        }
+    match res {
+        Ok(true) => { account.last_synced_at = Some(Utc::now()); account.last_error = None; true }
         Ok(false) => false,
-        Err(err) => {
-            account.last_error = Some(err);
-            true
-        }
+        Err(err) => { account.last_error = Some(err); true }
     }
 }
 
-/// Discovers locally signed-in accounts across Codex, Claude, and Antigravity (read-only).
 pub async fn discover_local_accounts(client: &Client, include_keychain: bool) -> Vec<AccountRecord> {
-    let mut found = Vec::new();
-
-    if let Some(mut acc) = codex::discover_local() {
-        sync_account(client, &mut acc).await;
-        found.push(acc);
-    }
-
-    if let Some(acc) = antigravity::discover_local_rpc(client).await {
-        found.push(acc);
-    } else if include_keychain {
-        if let Some(mut acc) = antigravity::discover_keychain().await {
-            sync_account(client, &mut acc).await;
-            found.push(acc);
-        }
-    }
-
-    if let Some(mut acc) = claude::discover_local(include_keychain).await {
-        sync_account(client, &mut acc).await;
-        found.push(acc);
-    }
-
-    found
+    let (codex, agy, claude) = tokio::join!(
+        async { let mut a = codex::discover_local()?; sync_account(client, &mut a).await; Some(a) },
+        async {
+            if let Some(a) = antigravity::discover_local_rpc(client).await { return Some(a); }
+            if include_keychain && let Some(mut a) = antigravity::discover_keychain().await {
+                sync_account(client, &mut a).await;
+                return Some(a);
+            }
+            None
+        },
+        async { let mut a = claude::discover_local(include_keychain).await?; sync_account(client, &mut a).await; Some(a) },
+    );
+    [codex, agy, claude].into_iter().flatten().collect()
 }
 
-/// Returns true if a quota window represents a 5-hour rolling session bucket.
-pub fn is_5h_session_window(w: &QuotaWindow) -> bool {
-    crate::models::is_primary_5h_window(w)
-}
-
-/// Returns true if a 5-hour rolling session window is completely idle (100% remaining and clock not running).
+pub fn is_5h_session_window(w: &QuotaWindow) -> bool { crate::models::is_primary_5h_window(w) }
 pub fn is_5h_window_idle(w: &QuotaWindow, now: DateTime<Utc>) -> bool {
-    if !is_5h_session_window(w) {
-        return false;
-    }
-    let rem_full = w.remaining_percent.is_some_and(|r| r >= 99.0);
-    let clock_stopped = w.resets_at.is_none_or(|r| r <= now);
-    rem_full && clock_stopped
+    is_5h_session_window(w) && w.remaining_percent.is_some_and(|r| r >= 99.0) && w.resets_at.is_none_or(|r| r <= now)
 }
 
-/// Finds all idle 5h session windows on an account whose matching weekly limit is NOT exhausted.
-/// Returns `(window_id, window_label)` pairs eligible for auto-start.
+fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
+    let ci = |h: &str, n: &str| h.as_bytes().windows(n.len()).any(|s| s.eq_ignore_ascii_case(n.as_bytes()));
+    needles.iter().any(|n| ci(&w.id, n) || ci(&w.label, n))
+}
+
 pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<(String, String)> {
-    if !account.enabled || account.is_weekly_only() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for w in &account.windows {
-        if (account.credentials.is_some() && w.id == "manual-session") || !is_5h_window_idle(w, now)
-        {
-            continue;
-        }
-        // Check corresponding weekly bucket: skip if weekly quota is exhausted (<= 1%)
-        let weekly_exhausted = if account.provider == ProviderKind::Antigravity {
-            let w_low = format!("{} {}", w.id, w.label).to_ascii_lowercase();
-            let is_3p = w_low.contains("3p") || w_low.contains("claude");
-            account
-                .windows
-                .iter()
-                .find(|other| {
-                    let ol = format!("{} {}", other.id, other.label).to_ascii_lowercase();
-                    other.window_seconds.is_some_and(|s| s >= 86_400)
-                        && (if is_3p {
-                            ol.contains("3p") || ol.contains("claude")
-                        } else {
-                            ol.contains("gemini")
-                        })
-                })
-                .and_then(|other| other.remaining_percent)
-                .is_some_and(|r| r <= 1.0)
-        } else {
-            account
-                .windows
-                .iter()
-                .find(|other| crate::models::is_aggregate_weekly_window(other))
-                .and_then(|other| other.remaining_percent)
-                .is_some_and(|r| r <= 1.0)
-        };
-
-        if !weekly_exhausted {
-            out.push((w.id.clone(), w.label.clone()));
-        }
-    }
-    out
+    if !account.enabled || account.is_weekly_only() { return Vec::new(); }
+    let agg_empty = account.provider != ProviderKind::Antigravity
+        && account.windows.iter().find(|w| crate::models::is_aggregate_weekly_window(w))
+            .and_then(|w| w.remaining_percent).is_some_and(|r| r <= 1.0);
+    account.windows.iter()
+        .filter(|w| !(account.credentials.is_some() && w.id == "manual-session") && is_5h_window_idle(w, now))
+        .filter(|w| {
+            if account.provider == ProviderKind::Antigravity {
+                let tags: &[&str] = if has_tag(w, &["3p", "claude"]) { &["3p", "claude"] } else { &["gemini"] };
+                !account.windows.iter().find(|o| o.window_seconds.is_some_and(|s| s >= 86_400) && has_tag(o, tags))
+                    .and_then(|o| o.remaining_percent).is_some_and(|r| r <= 1.0)
+            } else { !agg_empty }
+        })
+        .map(|w| (w.id.clone(), w.label.clone()))
+        .collect()
 }
 
-const WEEKLY_ONLY_START_ERROR: &str =
-    "이 계정은 5시간 세션 한도가 없는 주간 전용 플랜이라 5h 타이머를 시동할 수 없습니다.";
-
-/// Sends a minimal 1-token prompt to start the 5h rolling session timer for any of the 3 providers.
-pub async fn start_5h_window(
-    client: &Client,
-    account: &mut AccountRecord,
-    window_id: Option<&str>,
-) -> Result<String, String> {
-    if account.is_weekly_only() {
-        return Err(WEEKLY_ONLY_START_ERROR.into());
-    }
+pub async fn start_5h_window(client: &Client, account: &mut AccountRecord, window_id: Option<&str>) -> Result<String, String> {
+    if account.is_weekly_only() { return Err(WEEKLY_ONLY_START_ERROR.into()); }
     match account.provider {
         ProviderKind::Claude => claude::start_5h_window(client, account).await,
         ProviderKind::Antigravity => antigravity::start_5h_window(client, account, window_id).await,
@@ -180,190 +533,77 @@ pub async fn start_5h_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{BillingInfo, Session5hMode};
+    use crate::models::Session5hMode;
     use chrono::Duration;
 
-    fn sample_account(provider: ProviderKind, windows: Vec<QuotaWindow>) -> AccountRecord {
-        AccountRecord {
-            id: "acc-test".into(),
-            provider,
-            source: AccountSource::OAuth,
-            label: "test".into(),
-            email: None,
-            plan: None,
-            native_app_note: None,
-            preferred_browser: None,
-            task_tags: vec![],
-            billing: BillingInfo::default(),
-            manual_banked_resets: vec![],
-            api_banked_resets: vec![],
-            windows,
-            extra_credits_balance: None,
-            profile_stats: None,
-            last_synced_at: None,
-            last_error: None,
-            enabled: true,
-            credentials: None,
-            claimed_perks: vec![],
-        }
+    fn sample(provider: ProviderKind, windows: Vec<QuotaWindow>) -> AccountRecord {
+        let mut a = new_account("acc-test".into(), provider, AccountSource::OAuth, "test".into(), None, None);
+        a.windows = windows;
+        a
     }
-
-    fn window(id: &str, label: &str, seconds: u64, remaining: f64) -> QuotaWindow {
-        QuotaWindow {
-            id: id.into(),
-            label: label.into(),
-            remaining_percent: Some(remaining),
-            used_percent: Some(100.0 - remaining),
-            window_seconds: Some(seconds),
-            resets_at: None,
-            extra_note: None,
-        }
+    fn win(id: &str, label: &str, secs: u64, rem: f64, resets_at: Option<DateTime<Utc>>) -> QuotaWindow {
+        QuotaWindow { id: id.into(), label: label.into(), remaining_percent: Some(rem), used_percent: Some(100.0 - rem), window_seconds: Some(secs), resets_at, extra_note: None }
     }
 
     #[tokio::test]
     async fn codex_weekly_only_plans_reject_timer_start() {
         let client = Client::new();
         for plan in ["Pro", "Pro Max"] {
-            let mut account = sample_account(
-                ProviderKind::Codex,
-                vec![
-                    window("weekly", "Weekly", 604_800, 75.0),
-                    window("manual-session", "Session (5h)", 18_000, 100.0),
-                ],
-            );
-            account.plan = Some(plan.into());
-            assert_eq!(account.session_5h_mode(), Session5hMode::WeeklyOnly);
-            assert!(find_idle_5h_windows(&account, Utc::now()).is_empty());
-            assert_eq!(
-                start_5h_window(&client, &mut account, Some("manual-session")).await,
-                Err(WEEKLY_ONLY_START_ERROR.into())
-            );
+            let mut acc = sample(ProviderKind::Codex, vec![win("weekly", "Weekly", 604_800, 75.0, None), win("manual-session", "Session (5h)", 18_000, 100.0, None)]);
+            acc.plan = Some(plan.into());
+            assert_eq!(acc.session_5h_mode(), Session5hMode::WeeklyOnly);
+            assert!(find_idle_5h_windows(&acc, Utc::now()).is_empty());
+            assert_eq!(start_5h_window(&client, &mut acc, Some("manual-session")).await, Err(WEEKLY_ONLY_START_ERROR.into()));
         }
     }
 
     #[test]
     fn manual_session_is_eligible_only_on_unconnected_enabled_accounts() {
         let now = Utc::now();
-        let mut account = sample_account(
-            ProviderKind::Claude,
-            vec![window("manual-session", "Session (5h)", 18_000, 100.0)],
-        );
-        account.source = AccountSource::Manual;
-        account.plan = Some("Max 5x".into());
-        assert_eq!(find_idle_5h_windows(&account, now).len(), 1);
-        account.enabled = false;
-        assert!(find_idle_5h_windows(&account, now).is_empty());
-        account.enabled = true;
-        account.credentials = Some(serde_json::from_value(serde_json::json!({})).unwrap());
-        assert_eq!(account.session_5h_mode(), Session5hMode::Capped);
-        assert!(find_idle_5h_windows(&account, now).is_empty());
+        let mut acc = sample(ProviderKind::Claude, vec![win("manual-session", "Session (5h)", 18_000, 100.0, None)]);
+        (acc.source, acc.plan) = (AccountSource::Manual, Some("Max 5x".into()));
+        assert_eq!(find_idle_5h_windows(&acc, now).len(), 1);
+        acc.enabled = false;
+        assert!(find_idle_5h_windows(&acc, now).is_empty());
+        acc.enabled = true;
+        acc.credentials = Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        assert!(acc.session_5h_mode() == Session5hMode::Capped && find_idle_5h_windows(&acc, now).is_empty());
     }
 
     #[test]
     fn scoped_windows_cannot_block_or_mask_the_aggregate_weekly_limit() {
         let now = Utc::now();
         for scope in ["Fable", "Opus", "Sonnet", "Spark", "OAuth Apps"] {
-            let mut account = sample_account(
-                ProviderKind::Claude,
-                vec![
-                    window("scoped", &format!("{scope} Weekly"), 604_800, 0.0),
-                    window("five_hour", "Session (5h)", 18_000, 100.0),
-                ],
-            );
-            assert_eq!(find_idle_5h_windows(&account, now).len(), 1, "{scope}");
-            account.windows[0].remaining_percent = Some(100.0);
-            account.windows.push(window("seven_day", "Weekly", 604_800, 0.0));
-            assert!(find_idle_5h_windows(&account, now).is_empty(), "{scope}");
+            let mut acc = sample(ProviderKind::Claude, vec![win("scoped", &format!("{scope} Weekly"), 604_800, 0.0, None), win("five_hour", "Session (5h)", 18_000, 100.0, None)]);
+            assert_eq!(find_idle_5h_windows(&acc, now).len(), 1, "{scope}");
+            acc.windows[0].remaining_percent = Some(100.0);
+            acc.windows.push(win("seven_day", "Weekly", 604_800, 0.0, None));
+            assert!(find_idle_5h_windows(&acc, now).is_empty(), "{scope}");
         }
     }
 
     #[test]
     fn finds_only_idle_unstarted_5h_windows_with_remaining_weekly_quota() {
         let now = Utc::now();
-
-        // Antigravity: Gemini 5h already ticking, Claude (3P) 5h idle with 50% weekly left
-        let mut agy = sample_account(
-            ProviderKind::Antigravity,
-            vec![
-                QuotaWindow {
-                    id: "agy-0-0-gemini-weekly".into(),
-                    label: "Gemini Weekly (7d)".into(),
-                    remaining_percent: Some(90.0),
-                    used_percent: Some(10.0),
-                    window_seconds: Some(604_800),
-                    resets_at: Some(now + Duration::days(5)),
-                    extra_note: None,
-                },
-                QuotaWindow {
-                    id: "agy-0-1-gemini-5h".into(),
-                    label: "Gemini Session (5h)".into(),
-                    remaining_percent: Some(100.0),
-                    used_percent: Some(0.0),
-                    window_seconds: Some(18_000),
-                    resets_at: Some(now + Duration::hours(4)), // ALREADY TICKING!
-                    extra_note: None,
-                },
-                QuotaWindow {
-                    id: "agy-1-0-3p-weekly".into(),
-                    label: "Claude (3P) Weekly (7d)".into(),
-                    remaining_percent: Some(50.0),
-                    used_percent: Some(50.0),
-                    window_seconds: Some(604_800),
-                    resets_at: Some(now + Duration::days(5)),
-                    extra_note: None,
-                },
-                QuotaWindow {
-                    id: "agy-1-1-3p-5h".into(),
-                    label: "Claude (3P) Session (5h)".into(),
-                    remaining_percent: Some(100.0),
-                    used_percent: Some(0.0),
-                    window_seconds: Some(18_000),
-                    resets_at: None, // IDLE!
-                    extra_note: None,
-                },
-            ],
-        );
+        let mut agy = sample(ProviderKind::Antigravity, vec![
+            win("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", 604_800, 90.0, Some(now + Duration::days(5))),
+            win("agy-0-1-gemini-5h", "Gemini Session (5h)", 18_000, 100.0, Some(now + Duration::hours(4))),
+            win("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", 604_800, 50.0, Some(now + Duration::days(5))),
+            win("agy-1-1-3p-5h", "Claude (3P) Session (5h)", 18_000, 100.0, None),
+        ]);
         let idle = find_idle_5h_windows(&agy, now);
-        assert_eq!(idle.len(), 1);
-        assert_eq!(idle[0].0, "agy-1-1-3p-5h");
-        assert_eq!(agy.session_5h_mode(), Session5hMode::Capped);
+        assert_eq!((idle.len(), idle[0].0.as_str(), agy.session_5h_mode()), (1, "agy-1-1-3p-5h", Session5hMode::Capped));
         agy.windows[1].resets_at = None;
         assert_eq!(find_idle_5h_windows(&agy, now).len(), 2);
-        for (gemini_weekly, claude_weekly, expected) in [
-            (0.0, 50.0, "agy-1-1-3p-5h"),
-            (90.0, 0.0, "agy-0-1-gemini-5h"),
-        ] {
-            agy.windows[0].remaining_percent = Some(gemini_weekly);
-            agy.windows[2].remaining_percent = Some(claude_weekly);
+        for (gw, cw, exp) in [(0.0, 50.0, "agy-1-1-3p-5h"), (90.0, 0.0, "agy-0-1-gemini-5h")] {
+            (agy.windows[0].remaining_percent, agy.windows[2].remaining_percent) = (Some(gw), Some(cw));
             let idle = find_idle_5h_windows(&agy, now);
-            assert_eq!(idle.len(), 1);
-            assert_eq!(idle[0].0, expected);
+            assert_eq!((idle.len(), idle[0].0.as_str()), (1, exp));
         }
-
-        // Claude with exhausted weekly (0%) should NOT trigger 5h auto-start
-        let claude_empty = sample_account(
-            ProviderKind::Claude,
-            vec![
-                QuotaWindow {
-                    id: "five_hour".into(),
-                    label: "Session (5h)".into(),
-                    remaining_percent: Some(100.0),
-                    used_percent: Some(0.0),
-                    window_seconds: Some(18_000),
-                    resets_at: None,
-                    extra_note: None,
-                },
-                QuotaWindow {
-                    id: "seven_day".into(),
-                    label: "Weekly (7d)".into(),
-                    remaining_percent: Some(0.0),
-                    used_percent: Some(100.0),
-                    window_seconds: Some(604_800),
-                    resets_at: Some(now + Duration::days(2)),
-                    extra_note: None,
-                },
-            ],
-        );
+        let claude_empty = sample(ProviderKind::Claude, vec![
+            win("five_hour", "Session (5h)", 18_000, 100.0, None),
+            win("seven_day", "Weekly (7d)", 604_800, 0.0, Some(now + Duration::days(2))),
+        ]);
         assert!(find_idle_5h_windows(&claude_empty, now).is_empty());
     }
 }

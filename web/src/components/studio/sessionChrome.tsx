@@ -1,442 +1,178 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { ArrowUp, ChevronDown, ChevronUp, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
 import type { ProviderKind } from '../../types';
 import type { AgentStatus } from './SessionTree';
 import { accentStyle, ProviderMark, providerStyle } from './ProviderControlsBar';
 
-// The chrome every AI app has around its conversations: a sidebar that
-// resizes and folds away, a reading-width toggle, find-in-conversation, and a
-// landing state. Shared by the archived pane and the live pane.
-
 export const iconButton = 'rounded-lg p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
+export const SIDEBAR_WIDTH_VAR = '--sessions-sidebar-width';
+const W = { key: 'nocap-sessions-sidebar-width', init: 304, min: 220, max: 560, step: 16 };
+const capW = () => Math.max(W.min, Math.min(W.max, Math.floor(window.innerWidth * 0.5)));
+const clampW = (w: number) => Math.round(Math.max(W.min, Math.min(w, capW())));
 
-/** State mirrored to localStorage. `read` receives null when nothing is saved. */
-export function useStoredState<T>(key: string, read: (raw: string | null) => T, write: (value: T) => string) {
-  const [value, setValue] = useState<T>(() => {
-    try { return read(localStorage.getItem(key)); } catch { return read(null); }
-  });
-  const encode = useRef(write);
-  useEffect(() => {
-    try { localStorage.setItem(key, encode.current(value)); } catch { /* Private mode or a full quota: keep the in-memory value. */ }
-  }, [key, value]);
+export function useStoredState<T>(key: string, read: (raw: string | null) => T, write: (v: T) => string) {
+  const [value, setValue] = useState<T>(() => { try { return read(localStorage.getItem(key)); } catch { return read(null); } });
+  const enc = useRef(write); useLayoutEffect(() => { enc.current = write; });
+  useEffect(() => { try { localStorage.setItem(key, enc.current(value)); } catch {} }, [key, value]);
   return [value, setValue] as const;
 }
+export const useStoredFlag = (key: string, fallback: boolean) => useStoredState<boolean>(key, raw => (raw == null ? fallback : raw === '1'), on => (on ? '1' : '0'));
 
-export function useStoredFlag(key: string, fallback: boolean) {
-  return useStoredState<boolean>(key, raw => raw == null ? fallback : raw === '1', on => on ? '1' : '0');
-}
-
-// ── Sidebar width ──────────────────────────────────────────────────────────
-
-const WIDTH_KEY = 'nocap-sessions-sidebar-width';
-export const SIDEBAR_WIDTH = { initial: 304, min: 220, max: 560, step: 16 };
-/** The CSS variable the sidebar reads its width from. */
-export const SIDEBAR_WIDTH_VAR = '--sessions-sidebar-width';
-
-// The sidebar never takes more than half the window.
-const widthCap = () => Math.max(SIDEBAR_WIDTH.min, Math.min(SIDEBAR_WIDTH.max, Math.floor(window.innerWidth * 0.5)));
-const clampWidth = (width: number) => Math.round(Math.max(SIDEBAR_WIDTH.min, Math.min(width, widthCap())));
-
-/**
- * The sidebar's width, draggable from its right edge. While dragging the width
- * is written straight to a CSS variable on `host`, so the pane tracks the
- * pointer without re-rendering the conversation; React hears about it on release.
- */
 export function useSidebarResize(host: RefObject<HTMLElement | null>) {
-  const [saved, setSaved] = useState(() => {
-    const stored = Number(localStorage.getItem(WIDTH_KEY));
-    return Number.isFinite(stored) && stored > 0
-      ? Math.max(SIDEBAR_WIDTH.min, Math.min(SIDEBAR_WIDTH.max, Math.round(stored))) : SIDEBAR_WIDTH.initial;
-  });
-  const [cap, setCap] = useState(widthCap);
-  const [dragging, setDragging] = useState(false);
-  const endDrag = useRef<(() => void) | null>(null);
-  const width = Math.min(saved, cap);
-
-  useEffect(() => {
-    const onResize = () => setCap(widthCap());
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      endDrag.current?.();
+  const [saved, setSaved] = useStoredState(W.key, raw => { const n = Number(raw); return Number.isFinite(n) && n > 0 ? Math.max(W.min, Math.min(W.max, Math.round(n))) : W.init; }, String);
+  const [cap, setCap] = useState(capW), [dragging, setDragging] = useState(false);
+  const endDrag = useRef<(() => void) | null>(null), width = Math.min(saved, cap), wRef = useRef(width); wRef.current = width;
+  useEffect(() => { const onR = () => setCap(capW()); window.addEventListener('resize', onR); return () => { window.removeEventListener('resize', onR); endDrag.current?.(); }; }, []);
+  const commit = useCallback((next: number) => setSaved(clampW(next)), [setSaved]);
+  const startDrag = useCallback((ev: React.PointerEvent) => {
+    if (ev.button !== 0 || endDrag.current) return;
+    ev.preventDefault();
+    const origin = ev.clientX - wRef.current; let latest = wRef.current, moved = false;
+    const move = (e: PointerEvent) => { const n = clampW(e.clientX - origin); if (n !== latest) { latest = n; moved = true; host.current?.style.setProperty(SIDEBAR_WIDTH_VAR, n + 'px'); } };
+    const toggle = (on: boolean) => {
+      const fn = on ? window.addEventListener : window.removeEventListener; fn('pointermove', move);
+      for (const k of ['pointerup', 'pointercancel', 'blur'] as const) fn(k, end);
+      document.body.classList.toggle('select-none', on); document.body.style.cursor = on ? 'col-resize' : '';
     };
-  }, []);
-
-  const commit = useCallback((next: number) => {
-    const clamped = clampWidth(next);
-    setSaved(clamped);
-    try { localStorage.setItem(WIDTH_KEY, String(clamped)); } catch { /* Kept for this session only. */ }
-  }, []);
-
-  const startDrag = (event: React.PointerEvent) => {
-    if (event.button !== 0 || endDrag.current) return;
-    event.preventDefault();
-    const origin = event.clientX - width;
-    let latest = width;
-    let moved = false;
-    const move = (e: PointerEvent) => {
-      const next = clampWidth(e.clientX - origin);
-      if (next === latest) return;
-      latest = next;
-      moved = true;
-      host.current?.style.setProperty(SIDEBAR_WIDTH_VAR, next + 'px');
-    };
-    const end = () => {
-      endDrag.current = null;
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', end);
-      window.removeEventListener('pointercancel', end);
-      window.removeEventListener('blur', end);
-      document.body.classList.remove('select-none');
-      document.body.style.cursor = '';
-      setDragging(false);
-      if (moved) commit(latest);
-    };
-    endDrag.current = end;
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', end);
-    window.addEventListener('pointercancel', end);
-    window.addEventListener('blur', end);
-    document.body.classList.add('select-none');
-    document.body.style.cursor = 'col-resize';
-    setDragging(true);
-  };
-
-  return {
-    width, min: SIDEBAR_WIDTH.min, max: cap, dragging, startDrag,
-    nudge: (delta: number) => commit(width + delta),
-    setWidth: commit,
-    reset: () => commit(SIDEBAR_WIDTH.initial),
-    /** Spread onto the element named by `host`. */
-    hostStyle: { [SIDEBAR_WIDTH_VAR]: width + 'px' } as CSSProperties,
-  };
+    const end = () => { endDrag.current = null; toggle(false); setDragging(false); if (moved) commit(latest); };
+    endDrag.current = end; toggle(true); setDragging(true);
+  }, [commit, host]);
+  return useMemo(() => ({ width, min: W.min, max: cap, dragging, startDrag, setWidth: commit, nudge: (d: number) => commit(wRef.current + d), reset: () => commit(W.init), hostStyle: { [SIDEBAR_WIDTH_VAR]: width + 'px' } as CSSProperties }), [width, cap, dragging, startDrag, commit]);
 }
 
-/** Sits across the sidebar's right border: drag, arrow keys, double-click to reset. */
-export function SidebarResizeHandle({ resize, ko }: { resize: ReturnType<typeof useSidebarResize>; ko: boolean }) {
+const handleBar = 'pointer-events-none absolute inset-y-0 left-[2px] w-px bg-transparent transition-colors group-hover/resize:w-0.5 group-hover/resize:bg-[var(--ink-muted)] group-focus-visible/resize:w-0.5 group-focus-visible/resize:bg-[var(--ink-secondary)] group-data-[dragging]/resize:w-0.5 group-data-[dragging]/resize:bg-[var(--ink-secondary)]';
+export const SidebarResizeHandle = memo(function SidebarResizeHandle({ resize, ko }: { resize: ReturnType<typeof useSidebarResize>; ko: boolean }) {
   return <div className="relative z-20 w-0 shrink-0">
-    <div role="separator" aria-orientation="vertical" tabIndex={0}
-      aria-label={ko ? '사이드바 너비 조절' : 'Resize sidebar'}
-      aria-valuenow={resize.width} aria-valuemin={resize.min} aria-valuemax={resize.max}
-      title={ko ? '드래그해서 너비 조절 · 더블클릭으로 초기화' : 'Drag to resize · double-click to reset'}
-      data-dragging={resize.dragging || undefined}
-      onPointerDown={resize.startDrag}
-      onDoubleClick={resize.reset}
-      onKeyDown={e => {
-        if (e.key === 'ArrowLeft') resize.nudge(-SIDEBAR_WIDTH.step);
-        else if (e.key === 'ArrowRight') resize.nudge(SIDEBAR_WIDTH.step);
-        else if (e.key === 'Home') resize.setWidth(resize.min);
-        else if (e.key === 'End') resize.setWidth(resize.max);
-        else if (e.key === 'Enter') resize.reset();
-        else return;
-        e.preventDefault();
-      }}
-      className="group/resize absolute inset-y-0 -left-[3px] w-1.5 cursor-col-resize touch-none outline-none">
-      {/* Lies exactly over the sidebar's own 1px border, and thickens when grabbed. */}
-      <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-[2px] w-px bg-transparent transition-colors group-hover/resize:w-0.5 group-hover/resize:bg-[var(--ink-muted)] group-focus-visible/resize:w-0.5 group-focus-visible/resize:bg-[var(--ink-secondary)] group-data-[dragging]/resize:w-0.5 group-data-[dragging]/resize:bg-[var(--ink-secondary)]"/>
-    </div>
+    <div role="separator" aria-orientation="vertical" tabIndex={0} data-dragging={resize.dragging || undefined} aria-label={ko ? '사이드바 너비 조절' : 'Resize sidebar'} aria-valuenow={resize.width} aria-valuemin={resize.min} aria-valuemax={resize.max}
+      title={ko ? '드래그해서 너비 조절 · 더블클릭으로 초기화' : 'Drag to resize · double-click to reset'} onPointerDown={resize.startDrag} onDoubleClick={resize.reset}
+      onKeyDown={e => { const fn: Record<string, () => void> = { ArrowLeft: () => resize.nudge(-W.step), ArrowRight: () => resize.nudge(W.step), Home: () => resize.setWidth(resize.min), End: () => resize.setWidth(resize.max), Enter: resize.reset }; if (fn[e.key]) { fn[e.key](); e.preventDefault(); } }}
+      className="group/resize absolute inset-y-0 -left-[3px] w-1.5 cursor-col-resize touch-none outline-none"><span aria-hidden="true" className={handleBar}/></div>
   </div>;
-}
+});
 
-// ── Chat header pieces ─────────────────────────────────────────────────────
-
-/** The transcript and composer column: normal reading width, or wide. */
-export const readingWidth = (wide: boolean) => wide ? 'max-w-5xl' : 'max-w-3xl';
-
-/** With the sidebar folded away, the header carries its two essentials. */
-export function SidebarReopen({ ko, onOpen, onNewChat }: { ko: boolean; onOpen: () => void; onNewChat: () => void }) {
-  const open = ko ? '사이드바 열기 (⌘\\)' : 'Open sidebar (⌘\\)';
-  const fresh = ko ? '새 대화 (⌘⇧O)' : 'New chat (⌘⇧O)';
-  return <div className="flex shrink-0 items-center gap-0.5">
-    <button type="button" onClick={onOpen} title={open} aria-label={open} className={iconButton + ' cursor-pointer'}><PanelLeftOpen size={16}/></button>
-    <button type="button" onClick={onNewChat} title={fresh} aria-label={fresh} className={iconButton + ' cursor-pointer'}><SquarePen size={15}/></button>
-  </div>;
-}
-
-/** Offered once the reader is well down a long transcript. */
-export function ScrollTopButton({ ko, onClick }: { ko: boolean; onClick: () => void }) {
-  const label = ko ? '맨 위로' : 'Top';
-  return <button type="button" onClick={onClick} title={label} aria-label={label}
-    className="absolute bottom-3 right-4 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink-secondary)] shadow-md transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
-    <ArrowUp size={14}/>
-  </button>;
-}
-
-/** How far down counts as "far": a screen and a half past the top. */
+export const readingWidth = (wide: boolean) => (wide ? 'max-w-5xl' : 'max-w-3xl');
 export const isFarFromTop = (el: HTMLElement) => el.scrollTop > Math.max(600, el.clientHeight * 1.5);
 
-// ── Find in conversation ───────────────────────────────────────────────────
+export const SidebarReopen = memo(function SidebarReopen({ ko, onOpen, onNewChat }: { ko: boolean; onOpen: () => void; onNewChat: () => void }) {
+  return <div className="flex shrink-0 items-center gap-0.5">
+    {([[ko ? '사이드바 열기 (⌘\\)' : 'Open sidebar (⌘\\)', onOpen, <PanelLeftOpen key="o" size={16}/>], [ko ? '새 대화 (⌘⇧O)' : 'New chat (⌘⇧O)', onNewChat, <SquarePen key="n" size={15}/>]] as [string, () => void, React.ReactNode][])
+      .map(([lbl, fn, icon]) => <button key={lbl} type="button" onClick={fn} title={lbl} aria-label={lbl} className={iconButton + ' cursor-pointer'}>{icon}</button>)}
+  </div>;
+});
+
+export const ScrollTopButton = memo(function ScrollTopButton({ ko, onClick }: { ko: boolean; onClick: () => void }) {
+  const lbl = ko ? '맨 위로' : 'Top';
+  return <button type="button" onClick={onClick} title={lbl} aria-label={lbl} className="absolute bottom-3 right-4 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink-secondary)] shadow-md transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><ArrowUp size={14}/></button>;
+});
 
 interface FindHit { card: HTMLElement; range: Range; }
-const FIND_LIMIT = 500;
-const FIND_ALL = 'nocap-find';
-const FIND_ACTIVE = 'nocap-find-active';
+const EMPTY_FOUND = { hits: [] as FindHit[], capped: false }, SKIP_TAGS = new Set(['FOOTER', 'SCRIPT', 'STYLE']);
 
-// Every visible occurrence of `needle` under `root`, in reading order. Matching
-// runs over the rendered text, so it sees exactly what the reader sees: a
-// redacted transcript yields nothing it does not show.
 function findHits(root: HTMLElement, needle: string) {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    // Timestamps and copy buttons sit in each message's footer.
-    acceptNode: node => node.parentElement?.closest('footer') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-  });
-  const nodes: Text[] = [];
-  const starts: number[] = [];
-  let text = '';
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const value = (node as Text).data;
-    if (!value) continue;
-    const lower = value.toLowerCase();
-    nodes.push(node as Text);
-    starts.push(text.length);
-    // Offsets must line up with the node; a few scripts change length when lowercased.
-    text += lower.length === value.length ? lower : value;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: n => (n.nodeType === 1 ? (SKIP_TAGS.has(n.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP) : NodeFilter.FILTER_ACCEPT) });
+  const nodes: Text[] = [], starts: number[] = []; let text = '';
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const v = (n as Text).data; if (!v) continue;
+    const low = v.toLowerCase(); nodes.push(n as Text); starts.push(text.length); text += low.length === v.length ? low : v;
   }
-  const hits: FindHit[] = [];
-  let first = 0;
-  let at = text.indexOf(needle);
-  for (; at >= 0 && hits.length < FIND_LIMIT; at = text.indexOf(needle, at + needle.length)) {
+  const hits: FindHit[] = [], cards = new Map<Element, HTMLElement | null>();
+  let first = 0, at = text.indexOf(needle);
+  for (; at >= 0 && hits.length < 500; at = text.indexOf(needle, at + needle.length)) {
     while (first + 1 < nodes.length && starts[first + 1] <= at) first++;
-    const end = at + needle.length;
-    let last = first;
+    let last = first, end = at + needle.length;
     while (last + 1 < nodes.length && starts[last + 1] < end) last++;
-    const range = document.createRange();
-    range.setStart(nodes[first], at - starts[first]);
-    range.setEnd(nodes[last], end - starts[last]);
-    // Inside a collapsed step or a closed <details>: nothing to scroll to.
-    if (!range.getClientRects().length) continue;
-    const parent = nodes[first].parentElement;
-    const card = parent?.closest<HTMLElement>('article, section, details') ?? parent?.closest<HTMLElement>('pre, li, p, div');
+    const range = document.createRange(); range.setStart(nodes[first], at - starts[first]); range.setEnd(nodes[last], end - starts[last]);
+    const p = nodes[first].parentElement; if (!p || !range.getClientRects().length) continue;
+    let card = cards.get(p); if (card === undefined) { card = p.closest<HTMLElement>('article, section, details') ?? p.closest<HTMLElement>('pre, li, p, div'); cards.set(p, card); }
     if (card) hits.push({ card, range });
   }
   return { hits, capped: at >= 0 };
 }
-
-// The CSS Custom Highlight API paints matches without touching the DOM React
-// owns. Where it is missing, the tinted message cards still mark every match.
 function paintMatches(all: Range[], active?: Range) {
   if (typeof Highlight === 'undefined' || !CSS.highlights) return;
-  if (all.length) CSS.highlights.set(FIND_ALL, new Highlight(...all));
-  else CSS.highlights.delete(FIND_ALL);
-  if (active) CSS.highlights.set(FIND_ACTIVE, new Highlight(active));
-  else CSS.highlights.delete(FIND_ACTIVE);
+  if (all.length) CSS.highlights.set('nocap-find', new Highlight(...all)); else CSS.highlights.delete('nocap-find');
+  if (active) CSS.highlights.set('nocap-find-active', new Highlight(active)); else CSS.highlights.delete('nocap-find-active');
 }
 
-/**
- * A floating find bar over a transcript. `scope` is the scrolling element that
- * holds the messages; bump `focusNonce` to bring the bar's field back into focus.
- * `onReveal` runs just before the bar scrolls to a match, so a pane that pins
- * itself to the latest message can let go first.
- */
-export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }: {
-  scope: RefObject<HTMLElement | null>; focusNonce: number; onClose: () => void; onReveal?: () => void; ko: boolean;
-}) {
-  const [query, setQuery] = useState('');
-  const [found, setFound] = useState<{ hits: FindHit[]; capped: boolean }>({ hits: [], capped: false });
-  const [active, setActive] = useState(0);
-  const field = useRef<HTMLInputElement>(null);
-  const scannedFor = useRef('');
-  const reveal = useRef(false);
-  const beforeReveal = useRef(onReveal);
-  useLayoutEffect(() => { beforeReveal.current = onReveal; });
-  const needle = query.normalize('NFC').toLowerCase();
-  const { hits } = found;
-  const current = hits.length ? Math.min(active, hits.length - 1) : -1;
-
-  useEffect(() => {
-    field.current?.focus();
-    field.current?.select();
-  }, [focusNonce]);
-
-  // Rescan as the transcript changes underneath: a streaming reply, a poll, lazy Markdown.
+export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }: { scope: RefObject<HTMLElement | null>; focusNonce: number; onClose: () => void; onReveal?: () => void; ko: boolean }) {
+  const [query, setQuery] = useState(''), [found, setFound] = useState(EMPTY_FOUND), [active, setActive] = useState(0);
+  const field = useRef<HTMLInputElement>(null), scannedFor = useRef(''), reveal = useRef(false), beforeReveal = useRef(onReveal); beforeReveal.current = onReveal;
+  const needle = query.normalize('NFC').toLowerCase(), { hits } = found, current = hits.length ? Math.min(active, hits.length - 1) : -1;
+  useEffect(() => { field.current?.focus(); field.current?.select(); }, [focusNonce]);
   useEffect(() => {
     const root = scope.current;
-    if (!root || !needle.trim()) {
-      scannedFor.current = '';
-      setFound({ hits: [], capped: false });
-      return;
-    }
-    let timer = 0;
+    if (!root || !needle.trim()) { scannedFor.current = ''; setFound(p => (p.hits.length || p.capped ? EMPTY_FOUND : p)); return; }
     const scan = () => {
       const next = findHits(root, needle);
-      if (scannedFor.current !== needle) {
-        scannedFor.current = needle;
-        // Like a browser's find: start from what is on screen, not from the first message.
-        const top = root.getBoundingClientRect().top;
-        const onScreen = next.hits.findIndex(hit => hit.range.getBoundingClientRect().bottom >= top);
-        setActive(onScreen < 0 ? Math.max(0, next.hits.length - 1) : onScreen);
-        reveal.current = true;
-      }
+      if (scannedFor.current !== needle) { scannedFor.current = needle; const top = root.getBoundingClientRect().top, idx = next.hits.findIndex(h => h.range.getBoundingClientRect().bottom >= top); setActive(idx < 0 ? Math.max(0, next.hits.length - 1) : idx); reveal.current = true; }
       setFound(next);
     };
-    scan();
-    const observer = new MutationObserver(() => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(scan, 160);
-    });
-    observer.observe(root, { childList: true, subtree: true, characterData: true });
-    return () => {
-      observer.disconnect();
-      window.clearTimeout(timer);
-    };
+    let timer = window.setTimeout(scan, 120);
+    const obs = new MutationObserver(() => { clearTimeout(timer); timer = window.setTimeout(scan, 160); });
+    obs.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => { obs.disconnect(); clearTimeout(timer); };
   }, [scope, needle]);
-
   useLayoutEffect(() => {
-    const cards = new Set(hits.map(hit => hit.card));
-    const hit = current >= 0 ? hits[current] : undefined;
-    cards.forEach(card => card.setAttribute('data-find-hit', ''));
-    hit?.card.setAttribute('data-find-active', '');
-    paintMatches(hits.map(h => h.range), hit?.range);
-    return () => {
-      cards.forEach(card => {
-        card.removeAttribute('data-find-hit');
-        card.removeAttribute('data-find-active');
-      });
-      paintMatches([]);
-    };
+    const cards = new Set(hits.map(h => h.card)), hit = current >= 0 ? hits[current] : undefined;
+    cards.forEach(c => c.setAttribute('data-find-hit', '')); hit?.card.setAttribute('data-find-active', ''); paintMatches(hits.map(h => h.range), hit?.range);
+    return () => { cards.forEach(c => { c.removeAttribute('data-find-hit'); c.removeAttribute('data-find-active'); }); paintMatches([]); };
   }, [hits, current]);
-
-  // Scroll only when the reader asked to move, never because the transcript re-rendered.
   useEffect(() => {
-    const root = scope.current;
-    const hit = current >= 0 ? hits[current] : undefined;
-    if (!reveal.current || !root || !hit) return;
-    reveal.current = false;
-    const view = root.getBoundingClientRect();
-    const rect = hit.range.getBoundingClientRect();
+    const root = scope.current, hit = current >= 0 ? hits[current] : undefined; if (!reveal.current || !root || !hit) return;
+    reveal.current = false; const view = root.getBoundingClientRect(), rect = hit.range.getBoundingClientRect();
     if (rect.top >= view.top + 64 && rect.bottom <= view.bottom - 32) return;
     beforeReveal.current?.();
-    root.scrollTo({
-      top: root.scrollTop + rect.top - view.top - root.clientHeight * 0.35,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-    });
+    root.scrollTo({ top: root.scrollTop + rect.top - view.top - root.clientHeight * 0.35, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }, [scope, hits, current]);
-
-  function step(delta: number) {
-    if (!hits.length) return;
-    reveal.current = true;
-    setActive((Math.max(current, 0) + delta + hits.length) % hits.length);
-  }
-
-  const total = hits.length + (found.capped ? '+' : '');
-  const control = 'rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-35 disabled:hover:bg-transparent';
+  const step = (d: number) => { if (hits.length) { reveal.current = true; setActive((Math.max(current, 0) + d + hits.length) % hits.length); } };
+  const lbl = ko ? '대화에서 찾기' : 'Find in conversation', ctrl = 'rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-35 disabled:hover:bg-transparent';
   return <div role="search" className="absolute right-4 top-2 z-20 flex max-w-[calc(100%-2rem)] items-center gap-0.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] py-1 pl-2.5 pr-1 shadow-lg">
     <Search size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-    <input ref={field} type="text" value={query} spellCheck={false} autoComplete="off"
-      aria-label={ko ? '대화에서 찾기' : 'Find in conversation'}
-      placeholder={ko ? '대화에서 찾기' : 'Find in conversation'}
-      className="mx-1.5 w-44 min-w-0 bg-transparent text-[12.5px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
-      onChange={e => setQuery(e.target.value)}
-      onKeyDown={e => {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          onClose();
-        } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-          e.preventDefault();
-          step(e.shiftKey ? -1 : 1);
-        }
-      }}/>
-    <span aria-live="polite" className="min-w-14 shrink-0 px-1 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
-      {!needle.trim() ? '' : hits.length ? `${current + 1} / ${total}` : (ko ? '결과 없음' : 'No results')}
-    </span>
-    <button type="button" disabled={!hits.length} onClick={() => step(-1)} className={control}
-      title={ko ? '이전 (⇧↵)' : 'Previous (⇧↵)'} aria-label={ko ? '이전 결과' : 'Previous match'}><ChevronUp size={14}/></button>
-    <button type="button" disabled={!hits.length} onClick={() => step(1)} className={control}
-      title={ko ? '다음 (↵)' : 'Next (↵)'} aria-label={ko ? '다음 결과' : 'Next match'}><ChevronDown size={14}/></button>
-    <button type="button" onClick={onClose} className={control}
-      title={ko ? '닫기 (Esc)' : 'Close (Esc)'} aria-label={ko ? '찾기 닫기' : 'Close find'}><X size={14}/></button>
+    <input ref={field} type="text" value={query} spellCheck={false} autoComplete="off" aria-label={lbl} placeholder={lbl} className="mx-1.5 w-44 min-w-0 bg-transparent text-[12.5px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
+      onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); step(e.shiftKey ? -1 : 1); } }}/>
+    <span aria-live="polite" className="min-w-14 shrink-0 px-1 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">{!needle.trim() ? '' : hits.length ? `${current + 1} / ${hits.length}${found.capped ? '+' : ''}` : (ko ? '결과 없음' : 'No results')}</span>
+    {([[!hits.length, () => step(-1), ko ? '이전 (⇧↵)' : 'Previous (⇧↵)', ko ? '이전 결과' : 'Previous match', <ChevronUp key="u" size={14}/>], [!hits.length, () => step(1), ko ? '다음 (↵)' : 'Next (↵)', ko ? '다음 결과' : 'Next match', <ChevronDown key="d" size={14}/>], [false, onClose, ko ? '닫기 (Esc)' : 'Close (Esc)', ko ? '찾기 닫기' : 'Close find', <X key="x" size={14}/>]] as [boolean, () => void, string, string, React.ReactNode][])
+      .map(([dis, fn, title, aria, icon]) => <button key={aria} type="button" disabled={dis} onClick={fn} className={ctrl} title={title} aria-label={aria}>{icon}</button>)}
   </div>;
 }
 
-// ── Landing ────────────────────────────────────────────────────────────────
-
-/** Shown when no conversation is open: one click starts a chat with any provider. */
-export function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }: {
-  ko: boolean; order: ProviderKind[]; counts: Record<ProviderKind, number>; cookProvider?: ProviderKind;
-  onNewChat: (provider: ProviderKind) => void;
-}) {
-  const keys: [string, string][] = [
-    ['⌘⇧O', ko ? '새 대화' : 'New chat'],
-    ['⌘K', ko ? '대화 검색' : 'Search chats'],
-    ['⌘\\', ko ? '사이드바' : 'Sidebar'],
-  ];
+const LANDING_KEYS: [string, string, string][] = [['⌘⇧O', 'New chat', '새 대화'], ['⌘K', 'Search chats', '대화 검색'], ['⌘\\', 'Sidebar', '사이드바']];
+const cardCls = 'group/card relative flex cursor-pointer flex-col items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left shadow-xs transition hover:-translate-y-px hover:border-[var(--accent)] hover:shadow-md motion-reduce:hover:translate-y-0';
+export const WorkspaceLanding = memo(function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }: { ko: boolean; order: ProviderKind[]; counts: Record<ProviderKind, number>; cookProvider?: ProviderKind; onNewChat: (p: ProviderKind) => void }) {
   return <div className="mx-auto flex min-h-[60vh] max-w-2xl flex-col items-center justify-center px-2 py-12 text-center">
-    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">
-      {ko ? '어디서 시작할까요?' : 'Where do you want to start?'}
-    </h2>
-    <p className="mt-2 text-[13px] text-[var(--ink-secondary)]">
-      {ko ? 'Antigravity · Claude · Codex 대화를 한곳에서 이어가세요.' : 'Pick up your Antigravity, Claude and Codex chats in one place.'}
-    </p>
-    <div className="mt-7 grid w-full gap-3 sm:grid-cols-3">
-      {order.map(provider => <button key={provider} type="button" style={accentStyle(provider)} onClick={() => onNewChat(provider)}
-        className="group/card relative flex cursor-pointer flex-col items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left shadow-xs transition hover:-translate-y-px hover:border-[var(--accent)] hover:shadow-md motion-reduce:hover:translate-y-0">
-        {cookProvider === provider && <span title={ko ? '소진 순서 1순위' : 'First in cook order'}
-          className="absolute right-3 top-3 rounded-full bg-[var(--btn-primary-bg)] px-1.5 text-[9.5px] font-bold leading-4 text-[var(--btn-primary-ink)]">#1</span>}
-        <ProviderMark provider={provider} size={26} className="text-[var(--ink)]"/>
-        <span>
-          <span className="block text-[14px] font-semibold text-[var(--ink)]">{providerStyle[provider].short}</span>
-          <span className="mt-0.5 block text-[11.5px] text-[var(--ink-muted)]">
-            {counts[provider] > 0 ? (ko ? `대화 ${counts[provider]}개` : `${counts[provider]} chat${counts[provider] > 1 ? 's' : ''}`) : (ko ? '아직 대화 없음' : 'No chats yet')}
-          </span>
-        </span>
-        <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors group-hover/card:text-[var(--ink)]">
-          <SquarePen size={13} aria-hidden="true"/>{ko ? '새 대화 시작' : 'Start a new chat'}
-        </span>
-      </button>)}
-    </div>
+    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">{ko ? '어디서 시작할까요?' : 'Where do you want to start?'}</h2>
+    <p className="mt-2 text-[13px] text-[var(--ink-secondary)]">{ko ? 'Antigravity · Claude · Codex 대화를 한곳에서 이어가세요.' : 'Pick up your Antigravity, Claude and Codex chats in one place.'}</p>
+    <div className="mt-7 grid w-full gap-3 sm:grid-cols-3">{order.map(p => <button key={p} type="button" style={accentStyle(p)} onClick={() => onNewChat(p)} className={cardCls}>
+      {cookProvider === p && <span title={ko ? '소진 순서 1순위' : 'First in cook order'} className="absolute right-3 top-3 rounded-full bg-[var(--btn-primary-bg)] px-1.5 text-[9.5px] font-bold leading-4 text-[var(--btn-primary-ink)]">#1</span>}
+      <ProviderMark provider={p} size={26} className="text-[var(--ink)]"/>
+      <span><span className="block text-[14px] font-semibold text-[var(--ink)]">{providerStyle[p].short}</span>
+        <span className="mt-0.5 block text-[11.5px] text-[var(--ink-muted)]">{counts[p] > 0 ? (ko ? `대화 ${counts[p]}개` : `${counts[p]} chat${counts[p] > 1 ? 's' : ''}`) : (ko ? '아직 대화 없음' : 'No chats yet')}</span></span>
+      <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors group-hover/card:text-[var(--ink)]"><SquarePen size={13} aria-hidden="true"/>{ko ? '새 대화 시작' : 'Start a new chat'}</span>
+    </button>)}</div>
     <p className="mt-7 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] text-[var(--ink-muted)]">
-      {keys.map(([key, label]) => <span key={key} className="inline-flex items-center gap-1.5">
-        <kbd className="rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">{key}</kbd>{label}
-      </span>)}
+      {LANDING_KEYS.map(([k, en, kr]) => <span key={k} className="inline-flex items-center gap-1.5"><kbd className="rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">{k}</kbd>{ko ? kr : en}</span>)}
     </p>
   </div>;
-}
+});
 
-// ── Status ─────────────────────────────────────────────────────────────────
+const statusLabels: Record<AgentStatus, [string, string]> = { needs_you: ['Needs you', '확인 필요'], working: ['Working', '작업 중'], done: ['Done', '완료'], idle: ['Idle', '대기'] };
+export const statusLabel = (s: AgentStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
+export const StatusDot = memo(function StatusDot({ status, ko = false, size = 6, still, decorative, className = '' }: { status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string }) {
+  const lbl = decorative ? undefined : statusLabel(status, ko);
+  return <span role={decorative ? undefined : 'img'} aria-label={lbl} aria-hidden={decorative || undefined} title={lbl} data-status={status === 'needs_you' ? 'needs-you' : status} data-still={still || undefined} style={{ width: size, height: size }} className={'status-dot ' + className}/>;
+});
 
-const statusLabels: Record<AgentStatus, [string, string]> = {
-  needs_you: ['Needs you', '확인 필요'], working: ['Working', '작업 중'],
-  done: ['Done', '완료'], idle: ['Idle', '대기'],
-};
-
-export const statusLabel = (status: AgentStatus, ko: boolean) => statusLabels[status][ko ? 1 : 0];
-
-/**
- * A chat's status as one dot: amber and pulsing when it needs the reader, blue
- * and pulsing while it works, emerald once done, muted when idle. `still`
- * holds the pulse, for a legend; `decorative` hides it from assistive tech
- * where the status is already spelled out beside it.
- */
-export function StatusDot({ status, ko = false, size = 6, still, decorative, className = '' }: {
-  status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string;
-}) {
-  const label = decorative ? undefined : statusLabel(status, ko);
-  return <span role={decorative ? undefined : 'img'} aria-label={label} aria-hidden={decorative || undefined}
-    title={label} data-status={status === 'needs_you' ? 'needs-you' : status} data-still={still || undefined}
-    style={{ width: size, height: size }} className={'status-dot ' + className}/>;
-}
-
-// ── Time ───────────────────────────────────────────────────────────────────
-
-const startOfDay = (ms: number) => {
-  const d = new Date(ms);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-};
-
-/** A sidebar-sized age: 방금 · 5분 · 3시간 · 어제 · 12/4, or now · 5m · 3h · 1d · Dec 4. */
-export function formatRelativeTime(iso: string, ko: boolean, now = Date.now()): string {
-  const at = Date.parse(iso);
-  if (Number.isNaN(at)) return '';
-  const minutes = Math.floor((now - at) / 60_000);
-  if (minutes < 1) return ko ? '방금' : 'now';
-  if (minutes < 60) return ko ? `${minutes}분` : `${minutes}m`;
-  if (minutes < 24 * 60) return ko ? `${Math.floor(minutes / 60)}시간` : `${Math.floor(minutes / 60)}h`;
+const fmtMD = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }), fmtMY = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' });
+const startOfDay = (ms: number) => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+export function formatRelativeTime(iso: string | number, ko: boolean, now = Date.now()): string {
+  const at = typeof iso === 'number' ? iso : Date.parse(iso); if (!at || Number.isNaN(at)) return '';
+  const m = Math.floor((now - at) / 60_000);
+  if (m < 1) return ko ? '방금' : 'now';
+  if (m < 60) return ko ? `${m}분` : `${m}m`;
+  if (m < 1440) return ko ? `${Math.floor(m / 60)}시간` : `${Math.floor(m / 60)}h`;
   const days = Math.round((startOfDay(now) - startOfDay(at)) / 86_400_000);
   if (days <= 1) return ko ? '어제' : '1d';
   if (days < 7) return ko ? `${days}일` : `${days}d`;
-  const date = new Date(at);
-  const sameYear = date.getFullYear() === new Date(now).getFullYear();
-  if (ko) return (sameYear ? '' : String(date.getFullYear()).slice(2) + '/') + `${date.getMonth() + 1}/${date.getDate()}`;
-  return date.toLocaleDateString('en-US', sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', year: 'numeric' });
+  const d = new Date(at), same = d.getFullYear() === new Date(now).getFullYear();
+  return ko ? `${same ? '' : String(d.getFullYear()).slice(2) + '/'}${d.getMonth() + 1}/${d.getDate()}` : (same ? fmtMD : fmtMY).format(d);
 }
