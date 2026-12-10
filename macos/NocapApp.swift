@@ -12,9 +12,16 @@ import WebKit
 struct TRNotificationSessionTarget: Decodable { let provider, session_id: String; let resume_id, cwd, bundle_id, deep_link_url, claude_profile_dir: String? }
 struct TRPendingNotification: Decodable { let id, title, body, action: String; let session_target: TRNotificationSessionTarget? }
 struct TRServiceStatus: Decodable, Identifiable { var id: String { name }; let provider, name, indicator, description, url: String }
+struct TRAutoRedeemStatus: Decodable {
+    let armed_count: Int; let keep_awake_active: Bool
+    let next_credit_label, next_account_label, next_provider, next_expires_at, next_trigger_at, next_skip_reason: String?
+    let next_usable_now, next_has_usage: Bool?
+    let last_attempt_at, last_attempt_outcome, last_attempt_error: String?
+}
 struct TRDashboard: Decodable {
     let recommendations: [TRRec]; let accounts: [TRAccount]
-    let menu_bar_mode: String?; let service_status: [TRServiceStatus]?; let keep_awake_for_banked_redeem: Bool?
+    let menu_bar_mode: String?; let service_status: [TRServiceStatus]?
+    let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
 }
 struct TRRec: Decodable, Identifiable { var id: String { account_id }; let account_id, provider, label, tier_label, headline: String; let weekly_remaining: Double? }
 struct TRBillingInfo: Decodable { let plan_name, renewal_source: String? }
@@ -243,10 +250,42 @@ private final class ConditionalFetchCache {
     func invalidate(_ key: String) { lock.lock(); etags.removeValue(forKey: key); hashes.removeValue(forKey: key); lock.unlock() }
 }
 
+func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
+                           maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> (title: String, detail: String, keepAwake: Bool)? {
+    let ar = dash.auto_redeem_status
+    let armed = ar?.armed_count ?? 0, keepAwake = (ar?.keep_awake_active ?? false) || (dash.keep_awake_for_banked_redeem ?? false)
+    guard armed > 0 || keepAwake else { return nil }
+    var parts = [armed > 0 ? "Auto-redeem armed ×\(armed)" : "Auto-redeem active"]
+    if let dt = parseISO8601Date(ar?.next_trigger_at) {
+        let hrs = dt.timeIntervalSince(now) / 3600.0
+        parts.append(hrs > 0 ? "in \(formatShortDurationHours(hrs))" : "due now")
+    }
+    if let acct = ar?.next_account_label, !acct.isEmpty { parts.append(nativeDisplayText(acct, maskEmails: maskEmails)) }
+    var detail = keepAwake
+        ? "Keeping Mac awake — lid-close or sleep cancels auto-redeem."
+        : "Keep Mac awake before expiry — lid-close or sleep cancels auto-redeem."
+    if let note = [ar?.next_skip_reason, ar?.last_attempt_error].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+        detail += " (\(note))"
+    }
+    return (parts.joined(separator: " · "), detail, keepAwake)
+}
+
+func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
+                         isUIVisible: Bool, isKeepAwakeNeeded: Bool, keepAwakeForBankedRedeem: Bool) -> RadarStore.PollCadence {
+    if isSystemAsleep { return .paused }
+    if isScreenAsleep || isSessionLocked {
+        return keepAwakeForBankedRedeem ? .background : (isKeepAwakeNeeded ? .idleKeepAwake : .paused)
+    }
+    return isUIVisible ? .active : .background
+}
+
 // MARK: - Store
 
 final class RadarStore: ObservableObject {
-    enum PollCadence: Equatable { case active, background, idleKeepAwake, paused }
+    enum PollCadence: Equatable {
+        case active, background, idleKeepAwake, paused
+        var interval: TimeInterval? { self == .active ? 30 : self == .background ? 60 : self == .idleKeepAwake ? 120 : nil }
+    }
 
     @Published var dashboard: TRDashboard?
     @Published var loading = false
@@ -269,18 +308,24 @@ final class RadarStore: ObservableObject {
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
     private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence(), activitySeq = PollSequence()
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
-    private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, lastKeepAwake: Bool?
+    private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?
     private var remoteFailures = 0, activityFailures = 0, dashboardFailures = 0
 
+    var isKeepAwakeForBankedRedeem: Bool { keepAwakeForBankedRedeem }
     var isKeepAwakeNeeded: Bool { (remote?.enabled ?? false) || hasActiveTurn || keepAwakeForBankedRedeem }
     func startPolling(cadence: PollCadence = .active) { setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
     private func pollTick() { lastPollDate = Date(); refresh(forceBackend: false); refreshKeepAwakeSignals() }
     func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity() }
-    private func publishKeepAwake() { let n = isKeepAwakeNeeded; if lastKeepAwake != n { lastKeepAwake = n; onKeepAwakeChange?(n) } }
+    private func publishKeepAwake() {
+        let n = isKeepAwakeNeeded
+        if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem {
+            lastKeepAwake = n; lastBankedKeepAwake = keepAwakeForBankedRedeem; onKeepAwakeChange?(n)
+        }
+    }
 
     func setPollingCadence(_ next: PollCadence, immediateIfStale: Bool = false) {
-        let interval: TimeInterval? = next == .active ? 30 : next == .background ? 60 : next == .idleKeepAwake ? 120 : nil
+        let interval = next.interval
         if cadence != next || (interval != nil && timer == nil) {
             cadence = next; timer?.invalidate(); timer = nil
             if let interval {
@@ -454,7 +499,7 @@ final class RadarStore: ObservableObject {
                     case .updated(let decoded):
                         self.dashboard = decoded; self.dashboardFailures = 0
                         if self.errorText != nil { self.errorText = nil }
-                        self.keepAwakeForBankedRedeem = decoded.keep_awake_for_banked_redeem ?? false
+                        self.keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
                         self.publishKeepAwake()
                         self.onStatusChange?(formatMenuBarTitle(decoded))
                     case .failed(let error):
@@ -588,6 +633,18 @@ struct MenuBarPopoverView: View {
                            text: incidents.map { "\($0.name): \($0.description)" }.joined(separator: " · "))
                         .contentShape(Rectangle())
                         .onTapGesture { if let u = incidents.first.flatMap({ URL(string: $0.url) }), u.scheme == "https" || u.scheme == "http" { NSWorkspace.shared.open(u) } }
+                    Divider()
+                }
+                if let ar = autoRedeemPopoverCopy(dash) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: ar.keepAwake ? "bolt.circle.fill" : "bolt.circle").font(.system(size: 11)).foregroundColor(NocapPalette.amber).padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ar.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                            Text(ar.detail).font(.system(size: 9.5)).foregroundColor(.secondary).lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(.horizontal, 14).padding(.vertical, 7).background(NocapPalette.amber.opacity(0.10))
+                        .contentShape(Rectangle()).onTapGesture(perform: onOpenWindow)
                     Divider()
                 }
                 if let top = dash.recommendations.first {
@@ -1603,9 +1660,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func desiredPollCadence() -> RadarStore.PollCadence {
-        if isSystemAsleep { return .paused }
-        if isScreenAsleep || isSessionLocked { return store.isKeepAwakeNeeded ? .idleKeepAwake : .paused }
-        return isUIVisible ? .active : .background
+        resolvedPollCadence(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep, isSessionLocked: isSessionLocked,
+                            isUIVisible: isUIVisible, isKeepAwakeNeeded: store.isKeepAwakeNeeded, keepAwakeForBankedRedeem: store.isKeepAwakeForBankedRedeem)
     }
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
@@ -2178,6 +2234,18 @@ private func testNativeShell() throws {
     let done = ExportDestination(fileURL); try upd.write(to: done.tempURL); try done.publish()
     let replaced = try Data(contentsOf: fileURL)
     precondition(replaced == upd && !fm.fileExists(atPath: done.tempURL.path))
+
+    let arDashJSON = #"{"recommendations":[],"accounts":[],"keep_awake_for_banked_redeem":true,"auto_redeem_status":{"armed_count":2,"keep_awake_active":true,"next_account_label":"alice@example.com","next_provider":"claude","next_trigger_at":"2026-12-10T10:30:00Z"}}"#
+    let arDash = try JSONDecoder().decode(TRDashboard.self, from: Data(arDashJSON.utf8))
+    let nowRef = parseISO8601Date("2026-12-10T10:00:00Z")!
+    let copy = autoRedeemPopoverCopy(arDash, now: nowRef, maskEmails: true)!
+    precondition(copy.keepAwake && copy.title.contains("×2") && copy.title.contains("30m") && copy.title.contains("a***@example.com") && copy.detail.contains("lid-close"))
+    let emptyDash = try JSONDecoder().decode(TRDashboard.self, from: Data(#"{"recommendations":[],"accounts":[]}"#.utf8))
+    precondition(autoRedeemPopoverCopy(emptyDash, now: nowRef) == nil)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: false).interval == 120)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false).interval == nil)
 }
 try testNativeShell()
 #else

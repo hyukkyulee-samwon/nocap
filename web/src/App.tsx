@@ -81,9 +81,9 @@ function reuseIfUnchanged<T>(prev: T, next: T): T {
 
 const DASH_KEYS = [
   'summary', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
-  'auto_start_5h', 'auto_redeem_banked', 'service_status', 'api_credit_summaries', 'active_api_accounts',
+  'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
-const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'default_country', 'resolved_default_country'] as const;
+const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country'] as const;
 
 /** Preserves unchanged panel & per-account references so unchanged memo'd cards skip re-rendering. */
 function reconcileDashboard(prev: DashboardResponse | null, next: DashboardResponse): DashboardResponse {
@@ -1058,7 +1058,7 @@ export default function App() {
               </div>
 
               <TimelineStrip
-                events={data.timeline} accounts={data.accounts} lang={lang} privacy={privacy}
+                events={data.timeline} accounts={data.accounts} lang={lang} privacy={privacy} autoRedeem={data.auto_redeem_status}
                 onSelectAccount={selectAccount} onToggleAutoRenew={handleToggleAutoRenew}
                 activatingId={activatingId} onActivateAccount={handleActivateProvider}
               />
@@ -1179,7 +1179,7 @@ export default function App() {
             lang={lang} dark={dark} privacy={privacy} menuBarMode={data?.menu_bar_mode ?? 'overall'}
             syncIntervalMins={data?.sync_interval_mins ?? 10} serviceStatus={data?.service_status ?? EMPTY_STATUS}
             notifications={data?.notifications ?? null} autoStart5h={data?.auto_start_5h ?? null}
-            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoFailoverCodex={data?.auto_failover_codex ?? true}
+            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={data?.auto_redeem_status} autoFailoverCodex={data?.auto_failover_codex ?? true}
             updateStatus={updateStatus} onUpdateStatusChange={setUpdateStatus} onChangeLang={setLang}
             onToggleDark={setDark} onTogglePrivacy={setPrivacy} onChangeMenuBarMode={handleChangeMenuBarMode}
             onChangeSyncInterval={handleChangeSyncInterval} onUpdateNotifications={handleUpdateNotifications}
