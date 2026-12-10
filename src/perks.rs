@@ -28,26 +28,15 @@ impl PerkTier {
     #[rustfmt::skip]
     fn info(self) -> (&'static str, &'static str) {
         match self {
-            GoogleFree => ("google_free", "Free"),
-            GoogleAiPlus => ("google_ai_plus", "Google AI Plus"),
-            GoogleAiPro => ("google_ai_pro", "Google AI Pro"),
-            GoogleUltra5x => ("google_ultra_5x", "Ultra 5x"),
-            GoogleUltra20x => ("google_ultra_20x", "Ultra 20x"),
-            GoogleEnterprise => ("google_enterprise", "Enterprise"),
-            OpenAiFree => ("openai_free", "Free"),
-            OpenAiGo => ("openai_go", "Go"),
-            OpenAiPlus => ("openai_plus", "Plus"),
-            OpenAiBusiness => ("openai_business", "Business"),
-            OpenAiPro100 => ("openai_pro_100", "Pro 100"),
-            OpenAiPro200 => ("openai_pro_200", "Pro 200"),
-            OpenAiPro500 => ("openai_pro_500", "Pro 500"),
-            OpenAiEnterpriseEdu => ("openai_enterprise_edu", "Enterprise / Edu"),
-            ClaudeFree => ("claude_free", "Free"),
-            ClaudePro => ("claude_pro", "Pro"),
-            ClaudeTeam => ("claude_team", "Team"),
-            ClaudeMax => ("claude_max", "Max 5x"),
-            ClaudeUltra => ("claude_ultra", "Ultra"),
-            ClaudeEnterprise => ("claude_enterprise", "Enterprise"),
+            GoogleFree => ("google_free", "Free"), GoogleAiPlus => ("google_ai_plus", "Google AI Plus"),
+            GoogleAiPro => ("google_ai_pro", "Google AI Pro"), GoogleUltra5x => ("google_ultra_5x", "Ultra 5x"),
+            GoogleUltra20x => ("google_ultra_20x", "Ultra 20x"), GoogleEnterprise => ("google_enterprise", "Enterprise"),
+            OpenAiFree => ("openai_free", "Free"), OpenAiGo => ("openai_go", "Go"), OpenAiPlus => ("openai_plus", "Plus"),
+            OpenAiBusiness => ("openai_business", "Business"), OpenAiPro100 => ("openai_pro_100", "Pro 100"),
+            OpenAiPro200 => ("openai_pro_200", "Pro 200"), OpenAiPro500 => ("openai_pro_500", "Pro 500"),
+            OpenAiEnterpriseEdu => ("openai_enterprise_edu", "Enterprise / Edu"), ClaudeFree => ("claude_free", "Free"),
+            ClaudePro => ("claude_pro", "Pro"), ClaudeTeam => ("claude_team", "Team"), ClaudeMax => ("claude_max", "Max 5x"),
+            ClaudeUltra => ("claude_ultra", "Ultra"), ClaudeEnterprise => ("claude_enterprise", "Enterprise"),
         }
     }
 
@@ -56,46 +45,31 @@ impl PerkTier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PerkError {
-    UnknownPerk,
-    NotEligibleForAccount,
-    UnavailableInRegion,
-    NoActionUrl,
-}
+pub enum PerkError { UnknownPerk, NotEligibleForAccount, UnavailableInRegion, NoActionUrl }
 
 pub fn normalize_country_code(raw: &str) -> Option<&'static str> {
     let code = raw.trim();
-    if code.eq_ignore_ascii_case("GB") {
-        return Some("UK");
-    }
+    if code.eq_ignore_ascii_case("GB") { return Some("UK"); }
     SUPPORTED_COUNTRIES.iter().copied().find(|c| code.eq_ignore_ascii_case(c))
-}
-
-fn read_host_iana_tz() -> Option<String> {
-    let target = std::fs::read_link("/etc/localtime").ok()?;
-    let mut parts = target.iter().skip_while(|part| *part != "zoneinfo");
-    parts.next()?;
-    let suffix: std::path::PathBuf = parts.collect();
-    let zone = suffix.to_str()?;
-    let zone = zone.strip_prefix("posix/").or_else(|| zone.strip_prefix("right/")).unwrap_or(zone);
-    (!zone.is_empty()).then(|| zone.to_owned())
 }
 
 pub fn detect_host_iana_tz() -> Option<String> {
     static CACHE: OnceLock<RwLock<(Instant, Option<String>)>> = OnceLock::new();
-    const TTL: Duration = Duration::from_secs(60);
     let now = Instant::now();
-    if let Some(lock) = CACHE.get()
-        && let Ok(guard) = lock.read()
-        && now.saturating_duration_since(guard.0) < TTL
-    {
-        return guard.1.clone();
+    if let Some(lock) = CACHE.get() && let Ok(g) = lock.read() && now.saturating_duration_since(g.0) < Duration::from_secs(60) {
+        return g.1.clone();
     }
-    let fresh = read_host_iana_tz();
+    let fresh = (|| {
+        let target = std::fs::read_link("/etc/localtime").ok()?;
+        let mut parts = target.iter().skip_while(|part| *part != "zoneinfo");
+        parts.next()?;
+        let suffix: std::path::PathBuf = parts.collect();
+        let zone = suffix.to_str()?;
+        let zone = zone.strip_prefix("posix/").or_else(|| zone.strip_prefix("right/")).unwrap_or(zone);
+        (!zone.is_empty()).then(|| zone.to_owned())
+    })();
     let lock = CACHE.get_or_init(|| RwLock::new((now, fresh.clone())));
-    if let Ok(mut guard) = lock.write() {
-        *guard = (now, fresh.clone());
-    }
+    if let Ok(mut g) = lock.write() { *g = (now, fresh.clone()); }
     fresh
 }
 
@@ -538,21 +512,15 @@ fn find_definition(perk_id: &str) -> Option<&'static Definition> {
 pub fn validate_action_url(raw: &str) -> Result<String, String> {
     let invalid = || "Expected an HTTPS URL on an allowed action host".to_owned();
     let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if !scheme.eq_ignore_ascii_case("https")
-        || authority.is_empty()
-        || authority.contains(['@', '%', ':'])
-        || raw.contains('\\')
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("https") || auth.is_empty() || auth.contains(['@', '%', ':'])
+        || raw.contains('\\') || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(invalid());
     }
     let url = Url::parse(raw).map_err(|_| invalid())?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || !url.host_str().is_some_and(|h| ALLOWED_ACTION_HOSTS.contains(&h))
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || !url.host_str().is_some_and(|h| ALLOWED_ACTION_HOSTS.contains(&h))
     {
         return Err(invalid());
     }
@@ -565,9 +533,7 @@ fn trusted(url: &'static str) -> &'static str {
 }
 
 impl Definition {
-    fn action(&self) -> Option<&'static str> {
-        self.url.map(trusted)
-    }
+    fn action(&self) -> Option<&'static str> { self.url.map(trusted) }
 
     fn item(&self, tier: PerkTier, country: &str, claimed: bool, ko: bool) -> SubscriptionPerk {
         let (availability, note) = self.markets.availability(country, ko);
@@ -575,18 +541,11 @@ impl Definition {
         let setup = if country == "KR" { self.kr_setup.or(self.setup) } else { self.setup };
         let action = self.action();
         SubscriptionPerk {
-            id: self.id.into(),
-            category: self.category.into(),
-            title: localized(self.title, ko).into(),
-            summary,
-            availability: availability.into(),
-            availability_note: note.map(str::to_owned),
+            id: self.id.into(), category: self.category.into(), title: localized(self.title, ko).into(),
+            summary, availability: availability.into(), availability_note: note.map(str::to_owned),
             claim_cadence: if self.requires_claim { "one_time_auto_renew" } else { "automatic" }.into(),
-            requires_claim: self.requires_claim,
-            claimed,
-            resets_monthly: self.resets_monthly,
-            family_shareable: self.family_shareable,
-            setup_note: setup.map(|s| localized(s, ko).into()),
+            requires_claim: self.requires_claim, claimed, resets_monthly: self.resets_monthly,
+            family_shareable: self.family_shareable, setup_note: setup.map(|s| localized(s, ko).into()),
             action_url: action.map(str::to_owned),
             action_label: action.map(|_| localized(("Open benefit", "혜택 열기"), ko).into()),
             estimated_monthly_usd,
@@ -614,64 +573,44 @@ pub fn resolve_account_perks(
         .and_then(normalize_country_code)
         .map(|c| (c, "override"))
         .unwrap_or_else(|| account_country(account, default_country, tz_iana));
-    let mut summary = AccountPerksSummary {
-        tier_key: tier.as_str().into(),
-        tier_ambiguous,
-        tier_hint,
-        effective_country: country.into(),
-        country_source: source.into(),
-        catalog_updated: PERKS_CATALOG_UPDATED.into(),
-        ..Default::default()
+    let mut s = AccountPerksSummary {
+        tier_key: tier.as_str().into(), tier_ambiguous, tier_hint,
+        effective_country: country.into(), country_source: source.into(),
+        catalog_updated: PERKS_CATALOG_UPDATED.into(), ..Default::default()
     };
     for def in CATALOG.iter().filter(|def| def.tiers.contains(&tier)) {
-        let claimed = account.claimed_perks.iter().any(|id| id == def.id);
-        let item = def.item(tier, country, claimed, ko);
+        let item = def.item(tier, country, account.claimed_perks.iter().any(|id| id == def.id), ko);
         match item.availability.as_str() {
-            AVAILABLE => summary.available_count += 1,
-            CAVEAT => summary.caveat_count += 1,
-            _ => summary.unavailable_count += 1,
+            AVAILABLE => s.available_count += 1,
+            CAVEAT => s.caveat_count += 1,
+            _ => s.unavailable_count += 1,
         }
         if item.availability != UNAVAILABLE {
-            summary.unclaimed_action_count += usize::from(item.requires_claim && !item.claimed);
+            s.unclaimed_action_count += usize::from(item.requires_claim && !item.claimed);
             if item.category == "api_credits" {
                 let value = item.estimated_monthly_usd.unwrap_or_default();
-                summary.monthly_api_credit_usd += value;
-                if item.resets_monthly {
-                    summary.expiring_monthly_credit_usd += value;
-                }
+                s.monthly_api_credit_usd += value;
+                if item.resets_monthly { s.expiring_monthly_credit_usd += value; }
             }
         }
-        summary.items.push(item);
+        s.items.push(item);
     }
-    summary
+    s
 }
 
-fn eligible_perk(
-    account: &AccountRecord,
-    perk_id: &str,
-    default_country: Option<&str>,
-    tz_iana: Option<&str>,
-    check_region: bool,
-) -> Result<&'static Definition, PerkError> {
+fn eligible_perk(acc: &AccountRecord, perk_id: &str, default_country: Option<&str>, tz: Option<&str>, check_region: bool) -> Result<&'static Definition, PerkError> {
     let def = find_definition(perk_id).ok_or(PerkError::UnknownPerk)?;
-    let tier = account_tier(account.provider, account.plan.as_deref(), &account.billing, false).0;
-    if !def.tiers.contains(&tier) {
-        return Err(PerkError::NotEligibleForAccount);
-    }
-    if check_region && def.markets.availability(account_country(account, default_country, tz_iana).0, false).0 == UNAVAILABLE {
+    let tier = account_tier(acc.provider, acc.plan.as_deref(), &acc.billing, false).0;
+    if !def.tiers.contains(&tier) { return Err(PerkError::NotEligibleForAccount); }
+    if check_region && def.markets.availability(account_country(acc, default_country, tz).0, false).0 == UNAVAILABLE {
         return Err(PerkError::UnavailableInRegion);
     }
     Ok(def)
 }
 
 #[allow(dead_code)]
-pub fn lookup_account_perk_action(
-    account: &AccountRecord,
-    perk_id: &str,
-    default_country: Option<&str>,
-    tz_iana: Option<&str>,
-) -> Result<(&'static str, &'static str), PerkError> {
-    lookup_account_perk_target_action(account, perk_id, None, default_country, tz_iana)
+pub fn lookup_account_perk_action(acc: &AccountRecord, perk_id: &str, default_country: Option<&str>, tz: Option<&str>) -> Result<(&'static str, &'static str), PerkError> {
+    lookup_account_perk_target_action(acc, perk_id, None, default_country, tz)
 }
 
 #[rustfmt::skip]
@@ -688,133 +627,78 @@ const API_CREDIT_TARGETS: &[(&str, &str, &str)] = &[
 ];
 
 pub fn lookup_account_perk_target_action(
-    account: &AccountRecord,
-    perk_id: &str,
-    target: Option<&str>,
-    default_country: Option<&str>,
-    tz_iana: Option<&str>,
+    acc: &AccountRecord, perk_id: &str, target: Option<&str>, default_country: Option<&str>, tz: Option<&str>,
 ) -> Result<(&'static str, &'static str), PerkError> {
-    let def = eligible_perk(account, perk_id, default_country, tz_iana, true)?;
+    let def = eligible_perk(acc, perk_id, default_country, tz, true)?;
     let url = match target.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("claim") => def.action(),
-        Some(target) => API_CREDIT_TARGETS
-            .iter()
-            .find(|(id, t, _)| *id == def.id && *t == target)
-            .map(|&(_, _, url)| trusted(url)),
+        Some(target) => API_CREDIT_TARGETS.iter().find(|(id, t, _)| *id == def.id && *t == target).map(|&(_, _, u)| trusted(u)),
     };
     Ok((def.id, url.ok_or(PerkError::NoActionUrl)?))
 }
 
 pub fn toggle_claimed_perk(
-    account: &mut AccountRecord,
-    perk_id: &str,
-    claimed: bool,
-    default_country: Option<&str>,
-    tz_iana: Option<&str>,
+    acc: &mut AccountRecord, perk_id: &str, claimed: bool, default_country: Option<&str>, tz: Option<&str>,
 ) -> Result<(&'static str, bool), PerkError> {
-    let id = eligible_perk(account, perk_id, default_country, tz_iana, claimed)?.id;
-    let before = account.claimed_perks.len();
+    let id = eligible_perk(acc, perk_id, default_country, tz, claimed)?.id;
+    let before = acc.claimed_perks.len();
     let mut kept = false;
-    account.claimed_perks.retain(|entry| {
+    acc.claimed_perks.retain(|entry| {
         let keep = entry != id || (claimed && !kept);
         kept |= entry == id && keep;
         keep
     });
-    if claimed && !kept {
-        account.claimed_perks.push(id.to_owned());
-    }
-    Ok((id, account.claimed_perks.len() != before))
+    if claimed && !kept { acc.claimed_perks.push(id.to_owned()); }
+    Ok((id, acc.claimed_perks.len() != before))
 }
 
 fn renewal_deadline(date: &str) -> Option<DateTime<Utc>> {
-    if date.len() != 10 {
-        return None;
-    }
+    if date.len() != 10 { return None; }
     let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    day.and_hms_opt(23, 59, 0)?
-        .and_local_timezone(Local)
-        .earliest()
-        .map(|t| t.to_utc())
+    day.and_hms_opt(23, 59, 0)?.and_local_timezone(Local).earliest().map(|t| t.to_utc())
         .or_else(|| Some(day.and_hms_opt(12, 0, 0)?.and_utc()))
 }
 
 pub fn perk_credit_expiry_events(
-    account: &AccountRecord,
-    summary: &AccountPerksSummary,
-    next_renewal_date: Option<&str>,
-    now: DateTime<Utc>,
-    ko: bool,
+    account: &AccountRecord, summary: &AccountPerksSummary, next_renewal_date: Option<&str>, now: DateTime<Utc>, ko: bool,
 ) -> Vec<TimelineEvent> {
-    let Some((date, at)) = next_renewal_date
-        .filter(|_| account.enabled)
-        .map(str::trim)
-        .and_then(|date| Some((date, renewal_deadline(date)?)))
-    else {
+    let Some((date, at)) = next_renewal_date.filter(|_| account.enabled).map(str::trim).and_then(|d| Some((d, renewal_deadline(d)?))) else {
         return Vec::new();
     };
     let remaining = at - now;
-    if !(chrono::Duration::zero()..=chrono::Duration::days(35)).contains(&remaining) {
-        return Vec::new();
-    }
-    summary
-        .items
-        .iter()
-        .filter(|item| item.resets_monthly && item.availability != UNAVAILABLE)
-        .map(|item| {
-            let name = localized(find_definition(&item.id).map_or(("Monthly credit", "월간 크레딧"), |d| d.title), ko);
-            let (title, detail) = if ko {
-                (format!("{name} 월간 잔액 만료"), format!("{date} 현지 시각 23:59에 미사용 크레딧이 만료됩니다."))
-            } else {
-                (format!("{name} balance expires"), format!("Unused credits expire on {date} at 23:59 local time."))
-            };
-            TimelineEvent {
-                id: format!("tl-perk-{}-{}-{date}", account.id, item.id),
-                kind: "perk_credit_expiry".into(),
-                at,
-                days_from_now: remaining.as_seconds_f64() / 86_400.0,
-                provider: Some(account.provider),
-                account_id: Some(account.id.clone()),
-                account_label: account.provider.display_name().into(),
-                title,
-                detail,
-                urgent: remaining <= chrono::Duration::days(3),
-                nominal_at: None,
-                value_usd: item.estimated_monthly_usd,
-                tokens: None,
-                remaining_percent: None,
-                policy_tag: Some("perk_monthly_reset".into()),
-                policy_note: None,
-            }
-        })
-        .collect()
+    if !(chrono::Duration::zero()..=chrono::Duration::days(35)).contains(&remaining) { return Vec::new(); }
+    summary.items.iter().filter(|item| item.resets_monthly && item.availability != UNAVAILABLE).map(|item| {
+        let name = localized(find_definition(&item.id).map_or(("Monthly credit", "월간 크레딧"), |d| d.title), ko);
+        let (title, detail) = if ko {
+            (format!("{name} 월간 잔액 만료"), format!("{date} 현지 시각 23:59에 미사용 크레딧이 만료됩니다."))
+        } else {
+            (format!("{name} balance expires"), format!("Unused credits expire on {date} at 23:59 local time."))
+        };
+        TimelineEvent {
+            id: format!("tl-perk-{}-{}-{date}", account.id, item.id), kind: "perk_credit_expiry".into(),
+            at, days_from_now: remaining.as_seconds_f64() / 86_400.0, provider: Some(account.provider),
+            account_id: Some(account.id.clone()), account_label: account.provider.display_name().into(),
+            title, detail, urgent: remaining <= chrono::Duration::days(3), nominal_at: None,
+            value_usd: item.estimated_monthly_usd, tokens: None, remaining_percent: None,
+            policy_tag: Some("perk_monthly_reset".into()), policy_note: None,
+        }
+    }).collect()
 }
 
 pub fn format_perks_text(
-    accounts: &[PublicAccount],
-    resolved_default_country: &str,
-    country_override: Option<&str>,
-    ko: bool,
+    accounts: &[PublicAccount], resolved_default_country: &str, country_override: Option<&str>, ko: bool,
 ) -> String {
     let l = |text| localized(text, ko);
     let preview = country_override.and_then(normalize_country_code);
     let default_country = normalize_country_code(resolved_default_country).unwrap_or("OTHER");
-    let mut lines = vec![format!(
-        "{} · {} {}",
-        l(("Subscription perks", "구독 혜택")),
-        l(("Region", "지역")),
-        preview.unwrap_or(default_country)
-    )];
-    if accounts.is_empty() {
-        lines.push(l(("No accounts.", "등록된 계정이 없습니다.")).into());
-    }
+    let mut lines = vec![format!("{} · {} {}", l(("Subscription perks", "구독 혜택")), l(("Region", "지역")), preview.unwrap_or(default_country))];
+    if accounts.is_empty() { lines.push(l(("No accounts.", "등록된 계정이 없습니다.")).into()); }
     for (index, account) in accounts.iter().enumerate() {
         let (tier, _, hint) = account_tier(account.provider, account.plan.as_deref(), &account.billing, ko);
-        let country = preview
-            .or_else(|| normalize_country_code(&account.perks.effective_country))
-            .unwrap_or_else(|| {
-                let b = &account.billing;
-                infer_country(b.country.as_deref(), b.currency.as_deref(), Some(default_country), None).0
-            });
+        let country = preview.or_else(|| normalize_country_code(&account.perks.effective_country)).unwrap_or_else(|| {
+            let b = &account.billing;
+            infer_country(b.country.as_deref(), b.currency.as_deref(), Some(default_country), None).0
+        });
         lines.push(String::new());
         lines.push(format!("{}. {} · {} · {country}", index + 1, account.provider.display_name(), tier.display_name()));
         lines.extend(hint);
@@ -834,12 +718,10 @@ pub fn format_perks_text(
                 _ => l(("Available", "이용 가능")),
             };
             lines.push(format!("  [{status}] {} — {}", item.title, item.summary));
-            lines.extend(item.availability_note.map(|note| format!("    {note}")));
+            lines.extend(item.availability_note.map(|n| format!("    {n}")));
             if item.availability != UNAVAILABLE && (unclaimed || country == "KR" && def.kr_setup.is_some()) {
-                lines.extend(item.setup_note.map(|note| format!("    {note}")));
-                if unclaimed {
-                    lines.extend(item.action_url.map(|url| format!("    {url}")));
-                }
+                lines.extend(item.setup_note.map(|n| format!("    {n}")));
+                if unclaimed { lines.extend(item.action_url.map(|u| format!("    {u}"))); }
             }
         }
     }
