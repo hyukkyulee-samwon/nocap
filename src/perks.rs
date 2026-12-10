@@ -204,10 +204,8 @@ pub fn resolve_perk_tier(
     } else {
         usd_equiv.is_some_and(|c| c > 0.0)
     };
-    let fallback = |won, dollars| {
-        (krw || currency.is_empty() || currency == "$" || currency.eq_ignore_ascii_case("USD"))
-            && at_least(won, dollars)
-    };
+    // Multi-currency blank-plan fallback: `at_least` uses exact KRW thresholds or `usd_equiv` (JPY/EUR/GBP/CAD/AUD/USD).
+    let fallback = |won, dollars| at_least(won, dollars);
     let free = has("trial") || has("free");
     let ambiguous = |tier, hint| (tier, true, Some(localized(hint, ko).to_owned()));
     let tier = match provider {
@@ -681,6 +679,38 @@ pub fn perk_credit_expiry_events(
             title, detail, urgent: remaining <= chrono::Duration::days(3), nominal_at: None,
             value_usd: item.estimated_monthly_usd, tokens: None, remaining_percent: None,
             policy_tag: Some("perk_monthly_reset".into()), policy_note: None,
+        }
+    }).collect()
+}
+
+/// Anniversary deposit & 12-month rolling grant expiry reminders for Google API credits (`!resets_monthly`).
+pub fn google_api_grant_reminder_events(
+    account: &AccountRecord, summary: &AccountPerksSummary, next_renewal_date: Option<&str>, now: DateTime<Utc>, ko: bool,
+) -> Vec<TimelineEvent> {
+    if !account.enabled || account.provider != ProviderKind::Antigravity { return Vec::new(); }
+    let Some((date, at)) = next_renewal_date.map(str::trim).and_then(|d| Some((d, renewal_deadline(d)?))) else {
+        return Vec::new();
+    };
+    let remaining = at - now;
+    if !(chrono::Duration::zero()..=chrono::Duration::days(35)).contains(&remaining) { return Vec::new(); }
+    summary.items.iter().filter(|item| item.id == "google_api_credits" && item.availability != UNAVAILABLE).map(|item| {
+        let (title, detail) = match (item.claimed, ko) {
+            (true, true) => ("Google API 크레딧 월간 적립 · 12개월 만료 점검".into(), format!("{date} 기념일에 신규 크레딧이 적립되며, 12개월 전 지급분이 만료됩니다. Cloud Billing 잔액을 확인하세요.")),
+            (true, false) => ("Google API grant renewal & 12-month expiry check".into(), format!("New monthly grant deposits on {date}; any grant from 12 months ago expires. Check Cloud Billing balance.")),
+            (false, true) => ("Google API 크레딧 미신청 — 기념일 적립 전 등록".into(), format!("{date} 청구 기념일 전 Google Developer Program에 참여해야 이번 달 크레딧(12개월 유효)을 놓치지 않습니다.")),
+            (false, false) => ("Google API credits unclaimed — enroll before anniversary".into(), format!("Join Google Developer Program before {date} to avoid forfeiting this cycle's 12-month API grant.")),
+        };
+        TimelineEvent {
+            id: format!("tl-perk-grant-{}-google_api_credits-{date}", account.id), kind: "perk_grant_expiry".into(),
+            at, days_from_now: remaining.as_seconds_f64() / 86_400.0, provider: Some(account.provider),
+            account_id: Some(account.id.clone()), account_label: account.provider.display_name().into(),
+            title, detail, urgent: remaining <= chrono::Duration::days(if item.claimed { 3 } else { 7 }),
+            nominal_at: None, value_usd: item.estimated_monthly_usd, tokens: None, remaining_percent: None,
+            policy_tag: Some("perk_12m_grant".into()),
+            policy_note: Some(localized((
+                "Each monthly Google API credit grant stacks and expires 12 months after deposit.",
+                "Google API 크레딧은 매월 적립되며 각 지급분은 지급일로부터 12개월 뒤 만료됩니다.",
+            ), ko).into()),
         }
     }).collect()
 }
@@ -1179,5 +1209,46 @@ mod tests {
         assert!(!claimed.contains("Unclaimed API credit") && claimed.contains("[Available] Google API credits"));
         assert!(format_perks_text(&[], "US", None, false).contains("No accounts"));
         assert!(format_perks_text(&[public_account(&account(Codex, "Go"))], "US", None, false).contains("No catalog perks"));
+    }
+
+    #[test]
+    fn blank_plan_fallback_handles_jpy_eur_gbp_and_google_12m_grant_reminders() {
+        for (provider, cost, cur, expected) in [
+            (Antigravity, 36_000.0, "JPY", GoogleUltra20x),
+            (Antigravity, 18_000.0, "¥", GoogleUltra5x),
+            (Antigravity, 2_900.0, "JPY", GoogleAiPro),
+            (Antigravity, 220.0, "EUR", GoogleUltra20x),
+            (Antigravity, 130.0, "GBP", GoogleUltra20x),
+            (Codex, 75_000.0, "JPY", OpenAiPro500),
+            (Codex, 180.0, "EUR", OpenAiPro200),
+            (Codex, 80.0, "GBP", OpenAiPro100),
+            (Claude, 180.0, "€", ClaudeUltra),
+            (Claude, 160.0, "£", ClaudeUltra),
+            (Claude, 15_000.0, "JPY", ClaudeMax),
+            // Unknown currency never falsely promotes blank plan.
+            (Claude, 999_999.0, "BTC", ClaudePro),
+        ] {
+            assert_eq!(resolve_perk_tier(provider, None, None, Some(cost), Some(cur), false), (expected, false, None), "{provider:?} {cost} {cur}");
+        }
+
+        let date = "2031-04-19";
+        let dl = renewal_deadline(date).unwrap();
+        let mut acc = account(Antigravity, "Ultra 20x");
+        let summary = resolve_account_perks(&acc, Some("US"), None, None, false);
+        // Unclaimed urgent within 7d
+        let evs = google_api_grant_reminder_events(&acc, &summary, Some(date), dl - Duration::days(5), false);
+        assert_eq!(evs.len(), 1);
+        assert_eq!((evs[0].kind.as_str(), evs[0].policy_tag.as_deref(), evs[0].value_usd, evs[0].urgent), ("perk_grant_expiry", Some("perk_12m_grant"), Some(100.0), true));
+        assert!(evs[0].title.contains("unclaimed"));
+        // Claimed urgent only within 3d
+        acc.claimed_perks.push("google_api_credits".into());
+        let summary_claimed = resolve_account_perks(&acc, Some("US"), None, None, true);
+        let evs_c = google_api_grant_reminder_events(&acc, &summary_claimed, Some(date), dl - Duration::days(5), true);
+        assert_eq!((evs_c.len(), evs_c[0].urgent), (1, false));
+        assert!(evs_c[0].title.contains("12개월"));
+        // AI Plus has no google_api_credits; disabled or >35d returns empty.
+        let plus = account(Antigravity, "AI Plus");
+        assert!(google_api_grant_reminder_events(&plus, &resolve_account_perks(&plus, Some("US"), None, None, false), Some(date), dl - Duration::days(2), false).is_empty());
+        assert!(google_api_grant_reminder_events(&acc, &summary_claimed, Some(date), dl - Duration::days(36), false).is_empty());
     }
 }

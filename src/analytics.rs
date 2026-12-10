@@ -13,10 +13,12 @@ use std::{
 const HISTORY_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AnalyticsRange { Days30, Days90, Days365, Days1095, All }
+pub enum AnalyticsRange { Days7, Days14, Days30, Days90, Days365, Days1095, All }
 impl AnalyticsRange {
     pub fn from_str_lossy(raw: Option<&str>) -> Self {
         match raw.unwrap_or("30d").trim().to_ascii_lowercase().as_str() {
+            "7d" | "7" | "1w" => Self::Days7,
+            "14d" | "14" | "2w" => Self::Days14,
             "90d" | "90" | "3m" => Self::Days90,
             "365d" | "365" | "1y" | "year" => Self::Days365,
             "1095d" | "1095" | "3y" => Self::Days1095,
@@ -25,10 +27,10 @@ impl AnalyticsRange {
         }
     }
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Days30 => "30d", Self::Days90 => "90d", Self::Days365 => "365d", Self::Days1095 => "3y", Self::All => "all" }
+        match self { Self::Days7 => "7d", Self::Days14 => "14d", Self::Days30 => "30d", Self::Days90 => "90d", Self::Days365 => "365d", Self::Days1095 => "3y", Self::All => "all" }
     }
     pub fn lookback_days(&self) -> Option<i64> {
-        match self { Self::Days30 => Some(30), Self::Days90 => Some(90), Self::Days365 => Some(365), Self::Days1095 => Some(1095), Self::All => None }
+        match self { Self::Days7 => Some(7), Self::Days14 => Some(14), Self::Days30 => Some(30), Self::Days90 => Some(90), Self::Days365 => Some(365), Self::Days1095 => Some(1095), Self::All => None }
     }
 }
 
@@ -729,6 +731,10 @@ fn period_subscription_for_provider(
     range: AnalyticsRange, effective_start: NaiveDate, today: NaiveDate,
 ) -> (f64, f64) {
     if current_monthly_usd <= 0.0 || range == AnalyticsRange::Days30 { return (current_monthly_usd.max(0.0), 1.0); }
+    if let Some(d @ (7 | 14)) = range.lookback_days() {
+        let months = d as f64 / 30.4375;
+        return (current_monthly_usd * months, round1(months));
+    }
     let span = (today - effective_start).num_days().max(0) + 1;
     if span <= 31 { return (current_monthly_usd, 1.0); }
     let snaps = history.days.range(ymd_str(effective_start)..=ymd_str(today)).filter_map(|(k, da)| {
@@ -898,6 +904,7 @@ fn account_efficiency(
     now: DateTime<Utc>, seed: f64, snapshot: Option<f64>, is_current: bool,
 ) -> AccountEfficiencyRow {
     let today = now.date_naive();
+    let end = if is_current { today } else { days.last_key_value().map_or(today, |(&d, _)| d.min(today)) };
     let (mut first_delta, mut burned, mut active_days, mut weeks) = (None, 0.0, 0u32, HashMap::new());
     for (&day, arch) in days.range(start..=today) {
         if let Some(d) = arch.used_pct_delta {
@@ -905,7 +912,7 @@ fn account_efficiency(
             *weeks.entry(day.iso_week()).or_insert(0.0) += d;
         }
     }
-    let tracked_days = first_delta.map_or(u32::from(seed > 0.0 || snapshot.is_some()), |f| ((today - f).num_days() + 1) as u32);
+    let tracked_days = first_delta.map_or(u32::from(seed > 0.0 || snapshot.is_some()), |f| ((end - f).num_days().max(0) + 1) as u32);
     let uses_seed = tracked_days < 7 && seed > 0.0;
     let uses_snap = tracked_days < 7 && !uses_seed && snapshot.is_some_and(|p| p > burned || first_delta.is_none());
     if uses_seed { burned += seed; } else if uses_snap { burned = burned.max(snapshot.unwrap_or_default()); }
@@ -916,7 +923,7 @@ fn account_efficiency(
     let status = if tracked_days < 3 && burned < 80.0 { "measuring" } else { efficiency_status(pct) };
     let dated_weeks = weeks.values().filter(|&&p| p >= 95.0).count() as u32;
     let undated_weeks = if uses_seed || uses_snap { ((burned / 98.0).floor() as u32).min(tracked_days.div_ceil(7)) } else { 0 };
-    let (first, end) = (days.first_key_value().map_or(today, |(&d, _)| d), if is_current { today } else { days.last_key_value().map_or(today, |(&d, _)| d) });
+    let first = days.first_key_value().map_or(today, |(&d, _)| d);
     let prices = days.iter().filter_map(|(&d, a)| Some((d, a.monthly_sub_usd_snapshot?)));
     let initial = prices.clone().next().map_or(input.monthly_subscription_usd, |(_, p)| p);
     let (span_start, span) = (start.max(first), (end - start.max(first)).num_days() + 1);
@@ -1143,11 +1150,14 @@ fn report_from_history(
 
 fn build_chart_buckets(range: AnalyticsRange, daily: &HashMap<&str, (u64, f64)>, effective_start: NaiveDate, today: NaiveDate) -> Vec<ChartSpendBucket> {
     match range {
-        AnalyticsRange::Days30 => (0..14).rev().map(|o| {
-            let d = today - Duration::days(o); let buf = ymd_buf(d); let key = std::str::from_utf8(&buf).unwrap();
-            let (tokens, usd) = daily.get(key).copied().unwrap_or((0, 0.0));
-            ChartSpendBucket { label: format!("{:02}/{:02}", d.month(), d.day()), key: key.to_owned(), tokens, api_usd: round1(usd), granularity: "day".into() }
-        }).collect(),
+        AnalyticsRange::Days7 | AnalyticsRange::Days14 | AnalyticsRange::Days30 => {
+            let n = if range == AnalyticsRange::Days7 { 7 } else { 14 };
+            (0..n).rev().map(|o| {
+                let d = today - Duration::days(o); let buf = ymd_buf(d); let key = std::str::from_utf8(&buf).unwrap();
+                let (tokens, usd) = daily.get(key).copied().unwrap_or((0, 0.0));
+                ChartSpendBucket { label: format!("{:02}/{:02}", d.month(), d.day()), key: key.to_owned(), tokens, api_usd: round1(usd), granularity: "day".into() }
+            }).collect()
+        }
         AnalyticsRange::Days90 => (0..13).rev().map(|w| {
             let ws = today - Duration::days(w * 7 + 6);
             let (tok, usd) = (0..7).fold((0u64, 0.0), |(t, u), o| {
@@ -1557,6 +1567,26 @@ mod tests {
         let kept = &hist.days["2026-11-10"].providers[&ProviderKind::Claude];
         assert_eq!((kept.local_tokens, kept.sessions), (500_000_000, 12));
         assert!((remote_provider_cost_usd(ProviderKind::Codex, 1_000_000_000, Some((2_000_000_000, 2_400.0))) - 1200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn archived_tracked_days_stops_at_final_archived_day_and_short_ranges_work() {
+        let mut h = PersistedAnalyticsHistory::default();
+        for (ago, delta) in [(21, 50.0), (15, 50.0)] {
+            h.days.entry(ymd_str(fixture_now().date_naive() - Duration::days(ago))).or_default().accounts
+                .insert("gone".into(), DailyAccountArchive { provider: ProviderKind::Codex, used_pct_delta: Some(delta), monthly_sub_usd_snapshot: Some(200.0) });
+        }
+        // Deleted account whose final archived day was 15 days ago stays at 7 tracked days (100% utilization), not 22.
+        let r30 = fixture_report(&mut h, &Default::default(), &[], AnalyticsRange::Days30);
+        let a = &r30.by_account[0];
+        assert_eq!((a.tracked_days, a.active_days, a.utilization_pct, a.status.as_str()), (7, 2, Some(100.0), "over_utilized"));
+
+        // 7d and 14d short ranges parse cleanly, emit expected bucket counts, and exclude older archived days.
+        assert_eq!((AnalyticsRange::from_str_lossy(Some("7d")), AnalyticsRange::from_str_lossy(Some("14d"))), (AnalyticsRange::Days7, AnalyticsRange::Days14));
+        let r7 = fixture_report(&mut h, &Default::default(), &[account("live", 100.0)], AnalyticsRange::Days7);
+        let r14 = fixture_report(&mut h, &Default::default(), &[account("live", 100.0)], AnalyticsRange::Days14);
+        assert_eq!((r7.range.as_str(), r7.chart_buckets.len(), r14.range.as_str(), r14.chart_buckets.len()), ("7d", 7, "14d", 14));
+        assert!(r7.by_account.iter().all(|x| x.account_id != "gone") && r14.by_account.iter().all(|x| x.account_id != "gone"));
     }
 
     #[test]
