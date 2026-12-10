@@ -7,6 +7,7 @@ import type {
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
   SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse, ThreadSnapshot,
   UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
+  RecapRange, RecapResponse, VaultExportResult, VaultSearchResponse, VaultSessionRecord, VaultStatusResponse, VaultSyncResult,
 } from './types';
 import type { Lang } from './i18n';
 
@@ -175,6 +176,24 @@ export const api = {
 
   getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') => request<UsageAnalytics>(`/api/analytics?range=${enc(range)}`, undefined, SLOW),
   exportAnalyticsFile: (range: '30d' | '90d' | '365d' | 'all', format: 'csv' | 'json') => request<{ ok: boolean; path: string; filename: string }>(`/api/analytics/export?range=${enc(range)}&format=${format}`, post(), SLOW),
+
+  getRecap: (range: RecapRange = 'year') => request<RecapResponse>(`/api/recap?range=${enc(range)}`, undefined, SLOW),
+  saveRecapImages: (body: { folder?: string; reveal?: boolean; images: { name: string; data_url: string }[] }) =>
+    request<{ ok: boolean; folder: string; path: string; saved_count: number; files: string[] }>('/api/recap/save-images', post(body), SLOW),
+
+  getVaultStatus: () => request<VaultStatusResponse>('/api/vault/status'),
+  syncVault: (force = false) => request<VaultSyncResult>('/api/vault/sync', post({ force }), SLOW),
+  updateVaultSettings: (body: { auto_sync?: boolean; redact_secrets?: boolean; sync_interval_mins?: number }) =>
+    request<VaultStatusResponse>('/api/vault/settings', patch(body)),
+  searchVault: (q: string, provider?: string, limit = 30) => {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    if (provider && provider !== 'all') params.set('provider', provider);
+    return request<VaultSearchResponse>(`/api/vault/search?${params.toString()}`, undefined, SLOW);
+  },
+  getVaultSession: (key: string) => request<VaultSessionRecord>(`/api/vault/session?key=${enc(key)}`),
+  exportVault: (format: 'sft_jsonl' | 'archive_jsonl', reveal_in_finder = true) =>
+    request<VaultExportResult>('/api/vault/export', post({ format, reveal_in_finder }), SLOW),
+  openVaultFolder: () => request<{ ok: boolean; path: string }>('/api/vault/open-folder', post({})),
 
   setMenuBarMode: (menu_bar_mode: MenuBarMode) => request<PrefsResp>('/api/prefs', patch({ menu_bar_mode })),
   setSyncIntervalMins: (sync_interval_mins: number) => request<PrefsResp>('/api/prefs', patch({ sync_interval_mins })),

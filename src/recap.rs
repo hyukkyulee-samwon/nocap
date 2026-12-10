@@ -1,0 +1,2705 @@
+use crate::{
+    analytics::{
+        claude_speed_multiplier, clean_model_name, codex_tier_multiplier, estimate_cost_usd,
+    },
+    models::ProviderKind,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File},
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Instant, SystemTime},
+};
+
+pub const DEFAULT_SHARE_BASE_URL: &str = "https://hyukkyulee-samwon.github.io/nocap/recap/";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecapRange {
+    Year,
+    Days30,
+    Days90,
+    Days365,
+    All,
+}
+
+impl RecapRange {
+    pub fn from_str_lossy(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("year").trim().to_ascii_lowercase().as_str() {
+            "30d" | "30" | "1m" => Self::Days30,
+            "90d" | "90" | "3m" => Self::Days90,
+            "365d" | "365" | "1y" => Self::Days365,
+            "all" | "max" | "lifetime" => Self::All,
+            _ => Self::Year,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+            Self::Days365 => "365d",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Compact, privacy-safe payload encoded into `#d=<base64url>` for static sharing.
+/// Contains strictly aggregate metrics and sanitized short phrases — NEVER emails,
+/// account names, file paths, project names, API keys, or raw transcripts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecapPayload {
+    pub v: u32,
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    pub range: String,
+    pub from: String,
+    pub to: String,
+    pub days: u32,
+    pub sessions: u32,
+    pub messages: u32,
+    pub tokens: u64,
+    pub out_tokens: u64,
+    pub tools: u32,
+    pub longest: u32,
+    pub avg_len: u32,
+    pub hours: [u32; 24],
+    pub weekdays: [u32; 7],
+    pub streak: u32,
+    /// `[provider_id, tokens, sessions, messages, tools, anger]`
+    pub providers: Vec<(String, u64, u32, u32, u32, u32)>,
+    /// Stacked period timeline: `[label, claude_tokens, codex_tokens, antigravity_tokens]`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<(String, u64, u64, u64)>,
+    /// Top models: `[clean_model_name, tokens]`
+    pub models: Vec<(String, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_usd: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_usd: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<u32>,
+    pub tasks: Vec<(String, u32)>,
+    pub anger: u32,
+    pub angry_msgs: u32,
+    pub anger_words: Vec<(String, u32)>,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub anger_day: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_scolded: Option<String>,
+    pub thanks: u32,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub say: String,
+    pub words: Vec<(String, u32)>,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub shortest: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RecapFilesScanned {
+    pub claude: usize,
+    pub codex: usize,
+    pub codex_archived: usize,
+    pub antigravity: usize,
+    pub antigravity_cli: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecapMeta {
+    pub files_scanned: RecapFilesScanned,
+    pub scan_ms: u64,
+    pub default_share_base_url: String,
+    pub encoded: String,
+    pub share_url: String,
+    pub local_viewer_url: String,
+    pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecapResponse {
+    pub payload: RecapPayload,
+    pub meta: RecapMeta,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecapAccountContext {
+    pub monthly_subscription_usd: f64,
+    pub connected_accounts: u32,
+    /// Private tokens (account emails, labels, home username) passed ONLY to the scrubber
+    /// so they can never appear inside `words`, `say`, `shortest`, or `quote`.
+    pub sensitive_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) modified: SystemTime,
+    pub(crate) len: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TokenEvent {
+    ts: DateTime<Utc>,
+    total: u64,
+    output: u64,
+    usd: f64,
+    model: Arc<str>,
+    message_id: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone)]
+struct ToolEvent {
+    ts: DateTime<Utc>,
+    tool_id: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone)]
+struct HumanMsgEvent {
+    ts: DateTime<Utc>,
+    uuid: Option<Arc<str>>,
+    char_len: usize,
+    category: Option<u8>,
+    anger_hits: Vec<u8>,
+    thanks_hits: u32,
+    ending: Option<u8>,
+    words: Vec<Arc<str>>,
+    short_candidate: Option<String>,
+    quote_candidate: Option<(u32, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRecapFile {
+    provider: ProviderKind,
+    is_subagent: bool,
+    session_key: String,
+    token_events: Vec<TokenEvent>,
+    tool_events: Vec<ToolEvent>,
+    human_messages: Vec<HumanMsgEvent>,
+    fallback_estimate: Option<TokenEvent>,
+}
+
+struct CacheSlot {
+    stamp: FileStamp,
+    file: Arc<CachedRecapFile>,
+}
+
+#[derive(Default)]
+struct RecapCache {
+    files: HashMap<PathBuf, CacheSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceBucket {
+    Claude,
+    Codex,
+    CodexArchived,
+    Antigravity,
+    AntigravityCli,
+}
+
+pub(crate) struct DiscoveredFile {
+    pub(crate) path: PathBuf,
+    pub(crate) provider: ProviderKind,
+    pub(crate) bucket: SourceBucket,
+    pub(crate) is_zst: bool,
+    pub(crate) stamp: FileStamp,
+}
+
+// ============================================================================
+// Linguistic Dictionaries (Korean + English)
+// ============================================================================
+
+const TASK_CATEGORIES: [&str; 7] = [
+    "웹·앱 만들기",
+    "디버깅·수정",
+    "자동화·설정",
+    "글·문서·기획",
+    "데이터·분석",
+    "영상·이미지 작업",
+    "공부·질문",
+];
+
+const TASK_KEYWORDS: [&[&str]; 7] = [
+    // 0: 웹·앱 만들기
+    &[
+        "react", "next", "vite", "tailwind", "html", "css", "ui", "ux", "컴포넌트", "화면",
+        "버튼", "모달", "앱", "웹", "페이지", "프론트", "백엔드", "api", "rust", "swift",
+        "typescript", "빌드", "배포", "서버", "로그인", "만들어", "구현", "추가해", "개발",
+        "디자인", "레이아웃", "대시보드", "카드", "뷰어", "기능",
+    ],
+    // 1: 디버깅·수정
+    &[
+        "에러", "오류", "버그", "안돼", "안됨", "안 되", "수정", "고쳐", "실패", "깨졌",
+        "깨지", "원인", "디버그", "테스트", "검증", "확인", "재현", "멈췄", "느려", "먹통",
+        "fix", "bug", "error", "crash", "fail", "broken", "debug", "issue", "warning",
+    ],
+    // 2: 자동화·설정
+    &[
+        "설정", "자동화", "스킬", "skill", "mcp", "cli", "크론", "cron", "스크립트", "터미널",
+        "git", "커밋", "푸시", "브랜치", "설치", "세팅", "워크플로우", "docker", "hook",
+        "config", "환경변수", "권한", "ssh", "github", "배포", "업데이트", "연동", "텔레그램",
+        "봇", "알림",
+    ],
+    // 3: 글·문서·기획
+    &[
+        "정리", "요약", "문서", "readme", "블로그", "글", "대본", "기획", "아이디어", "초안",
+        "번역", "메일", "보고서", "계획", "제안", "카피", "문구", "홍보", "소개", "포스팅",
+        "스레드", "트윗", "가이드", "매뉴얼", "노션", "markdown",
+    ],
+    // 4: 데이터·분석
+    &[
+        "분석", "계산", "토큰", "통계", "리포트", "차트", "그래프", "sql", "sqlite", "db",
+        "쿼리", "비교", "벤치마크", "측정", "가격", "비용", "구독", "수익", "결산", "집계",
+        "데이터", "엑셀", "csv", "json", "로그", "패턴", "성능", "최적화",
+    ],
+    // 5: 영상·이미지 작업
+    &[
+        "이미지", "사진", "영상", "썸네일", "로고", "아이콘", "그림", "렌더링", "비디오",
+        "png", "jpg", "svg", "스크린샷", "캡처", "애니메이션", "셰이더", "홀로그램", "배경",
+        "편집", "릴스", "쇼츠", "유튜브", "디자인", "색상", "폰트",
+    ],
+    // 6: 공부·질문
+    &[
+        "설명", "알려줘", "뭐야", "뭔가", "왜", "어떻게", "이해", "차이", "원리", "개념",
+        "공부", "추천", "궁금", "가능해", "맞아", "맞지", "그치", "어때", "어느", "무슨",
+        "해석", "뜻", "비교해", "장단점", "방법", "있나", "있어?",
+    ],
+];
+
+/// Ordered longest-first so overlapping phrases (e.g. "말했잖아" vs "했잖아") match once.
+/// `(needle, display_label, sentence_start_only)`
+const ANGER_RULES: &[(&str, &str, bool)] = &[
+    ("그게 아니라", "그게 아니라", false),
+    ("말했잖아", "말했잖아", false),
+    ("도대체", "도대체", false),
+    ("제대로", "제대로", false),
+    ("이상해", "이상해", false),
+    ("이상하", "이상해", false),
+    ("몇 번", "몇 번", false),
+    ("몇번", "몇 번", false),
+    ("왜 또", "왜 또", false),
+    ("왜 안", "왜 안", false),
+    ("안 되", "안돼", false),
+    ("안돼", "안돼", false),
+    ("안됨", "안돼", false),
+    ("했잖아", "했잖아", false),
+    ("틀렸", "틀렸어", false),
+    ("짜증", "짜증", false),
+    ("답답", "답답", false),
+    ("별로", "별로", false),
+    ("다시", "다시", false),
+    ("미쳤", "미쳤", false),
+    ("최악", "최악", false),
+    ("아니", "아니", true),
+    ("!!", "!!", false),
+    ("??", "??", false),
+];
+
+const THANKS_WORDS: &[&str] = &[
+    "고마워",
+    "고맙",
+    "감사",
+    "땡큐",
+    "좋아",
+    "좋네",
+    "좋다",
+    "잘했",
+    "최고",
+    "완벽",
+    "대박",
+    "굿",
+    "멋지",
+    "훌륭",
+    "천재",
+    "깔끔",
+    "만족",
+    "thank you",
+    "thanks",
+    "awesome",
+    "perfect",
+];
+
+/// Ordered longest-first so specific endings win over generic "해줘"/"줘".
+const SAY_ENDINGS: &[&str] = &[
+    "만들어줘",
+    "확인해줘",
+    "수정해줘",
+    "정리해줘",
+    "고쳐줘",
+    "알려줘",
+    "보여줘",
+    "설명해줘",
+    "찾아줘",
+    "바꿔줘",
+    "전달해줘",
+    "부탁해",
+    "진행해",
+    "해줘",
+    "해봐",
+    "할까",
+    "가능해",
+    "됐어",
+    "맞아",
+    "맞지",
+    "그치",
+    "어때",
+    "줘",
+    "봐",
+];
+
+const STOPWORDS: &[&str] = &[
+    // Korean grammar / connectors / fillers
+    "그리고", "그래서", "하지만", "그런데", "그러면", "그래도", "그러나", "또는", "혹은",
+    "이거", "저거", "그거", "이것", "저것", "그것", "여기", "거기", "저기", "이건", "그건",
+    "저건", "이게", "그게", "저게", "하는", "있는", "없는", "되는", "같은", "이런", "저런",
+    "그런", "어떤", "모든", "다른", "많은", "위한", "대한", "통해", "에서", "으로", "하고",
+    "해서", "하면", "해야", "하고", "입니다", "합니다", "습니다", "있습니다", "없습니다",
+    "해주세요", "해줘", "줘", "있어", "없어", "돼", "돼요", "해요", "할게", "볼게", "같아",
+    "것도", "것을", "것이", "수는", "수가", "때문", "때문에", "정도", "부분", "경우", "현재",
+    "지금", "바로", "그냥", "좀", "더", "잘", "안", "못", "다", "너무", "정말", "진짜",
+    "완전", "약간", "조금", "많이", "계속", "전부", "모두", "하나", "있나", "있을까", "어떻게",
+    "왜", "뭐", "무슨", "어디", "언제", "누가", "나도", "너도", "우리", "제가", "나는", "내가",
+    // English stopwords & generic code words
+    "the", "and", "for", "with", "this", "that", "from", "have", "will", "would", "could",
+    "should", "what", "when", "where", "which", "there", "their", "about", "into", "your",
+    "please", "make", "need", "want", "just", "like", "also", "more", "some", "only", "then",
+    "than", "been", "being", "were", "they", "them", "here", "does", "done", "file", "code",
+    "true", "false", "null", "none", "const", "return", "function", "import", "export",
+];
+
+// ============================================================================
+// Privacy & Secret Scrubber
+// ============================================================================
+
+struct PrivacyGuard {
+    blocked_terms: Vec<String>,
+}
+
+impl PrivacyGuard {
+    fn new(home: Option<&Path>, extra_terms: &[String]) -> Self {
+        let mut blocked = Vec::new();
+        if let Some(h) = home
+            && let Some(user) = h.file_name().and_then(|s| s.to_str())
+        {
+            let u = user.trim().to_ascii_lowercase();
+            if u.len() >= 3 && u != "user" && u != "admin" {
+                blocked.push(u);
+            }
+        }
+        for raw in extra_terms {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.len() >= 4 {
+                blocked.push(trimmed.clone());
+            }
+            if let Some((local, domain)) = trimmed.split_once('@') {
+                if local.len() >= 4 {
+                    blocked.push(local.to_owned());
+                }
+                if let Some(host) = domain.split('.').next()
+                    && host.len() >= 4
+                    && !matches!(
+                        host,
+                        "gmail" | "naver" | "kakao" | "daum" | "icloud" | "outlook" | "hotmail" | "yahoo" | "proton"
+                    )
+                {
+                    blocked.push(host.to_owned());
+                }
+            }
+        }
+        blocked.sort();
+        blocked.dedup();
+        Self {
+            blocked_terms: blocked,
+        }
+    }
+
+    fn is_safe_public_text(&self, s: &str) -> bool {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        // 1. Secret / credential / token prefixes & keywords
+        const SECRET_PATTERNS: &[&str] = &[
+            "sk-", "sk_", "pk_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "aiza",
+            "akia", "asia", "xoxb-", "xoxp-", "xoxa-", "bearer ", "eyj", "-----begin",
+            "npm_", "hf_", "ant-", "ya29.", "password", "passwd", "secret", "apikey",
+            "api_key", "access_token", "refresh_token", "private_key", "client_secret",
+            "비밀번호", "비번", "계좌", "주민번호", "카드번호", "인증번호", "전화번호",
+            "신용카드", "cvc",
+        ];
+        if SECRET_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+            return false;
+        }
+
+        // 2. URLs, emails, file paths
+        if lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("www.")
+            || lower.contains("/users/")
+            || lower.contains("/home/")
+            || lower.contains("/var/")
+            || lower.contains("/tmp/")
+            || lower.contains("~/")
+            || lower.contains("c:\\")
+            || lower.contains(".env")
+            || lower.contains(".pem")
+            || lower.contains(".key")
+            || lower.contains(".sqlite")
+            || lower.contains("store.json")
+        {
+            return false;
+        }
+        if trimmed.contains('@') && trimmed.contains('.') {
+            return false;
+        }
+        if lower.contains(".com")
+            || lower.contains(".co.kr")
+            || lower.contains(".net")
+            || lower.contains(".org")
+            || lower.contains(".io/")
+            || lower.contains(".ai/")
+            || lower.contains(".dev/")
+        {
+            return false;
+        }
+
+        // 3. Long digit runs (phones, accounts, RRN, ports+IPs)
+        let mut digit_run = 0usize;
+        let mut total_digits = 0usize;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() {
+                digit_run += 1;
+                total_digits += 1;
+                if digit_run >= 6 {
+                    return false;
+                }
+            } else {
+                digit_run = 0;
+            }
+        }
+        if total_digits >= 8 {
+            return false;
+        }
+
+        // 4. High-entropy ASCII token-like runs (>= 16 contiguous [A-Za-z0-9_-] with both alpha & digit)
+        let mut run_len = 0usize;
+        let mut run_alpha = false;
+        let mut run_digit = false;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                run_len += 1;
+                run_alpha |= ch.is_ascii_alphabetic();
+                run_digit |= ch.is_ascii_digit();
+                if run_len >= 16 && run_alpha && run_digit {
+                    return false;
+                }
+            } else {
+                run_len = 0;
+                run_alpha = false;
+                run_digit = false;
+            }
+        }
+
+        // 5. IPv4-like pattern
+        if trimmed
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|tok| {
+                let parts: Vec<&str> = tok.split('.').collect();
+                parts.len() == 4
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+            })
+        {
+            return false;
+        }
+
+        // 6. User-specific sensitive terms (OS username, account email local/org domain)
+        for term in &self.blocked_terms {
+            if lower.contains(term.as_str()) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn sanitize_quote(&self, raw: &str) -> Option<String> {
+        let collapsed = collapse_whitespace(raw);
+        let trimmed = collapsed.trim();
+        if trimmed.chars().count() < 6 {
+            return None;
+        }
+        // Reject code blocks, markdown headers, JSON, stack traces, shell commands
+        if trimmed.contains("```")
+            || trimmed.contains('{')
+            || trimmed.contains('}')
+            || trimmed.contains("=>")
+            || trimmed.contains("::")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('$')
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('<')
+        {
+            return None;
+        }
+        if !self.is_safe_public_text(trimmed) {
+            return None;
+        }
+        // Truncate cleanly at 36 Unicode scalar values
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() <= 36 {
+            Some(trimmed.to_owned())
+        } else {
+            let mut cut: String = chars[..34].iter().collect();
+            while cut.ends_with(' ') {
+                cut.pop();
+            }
+            cut.push('…');
+            Some(cut)
+        }
+    }
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+// ============================================================================
+// Text Extraction & Linguistic Classification
+// ============================================================================
+
+fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut s = input.to_owned();
+    while let Some(start) = s.find(open_prefix) {
+        if let Some(rel_end) = s[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            s.replace_range(start..end, " ");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s
+}
+
+pub(crate) fn clean_human_text(raw: &str) -> Option<String> {
+    let mut s = crate::sessions::compose_hangul(raw.trim());
+    if let Some(start) = s.find("<USER_REQUEST>") {
+        let after = &s[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            s = after[..end].trim().to_owned();
+        } else {
+            s = after.trim().to_owned();
+        }
+    }
+    if let Some(idx) = s.find("<ADDITIONAL_METADATA>") {
+        s = s[..idx].trim().to_owned();
+    }
+    for (open, close) in [
+        ("<system-reminder>", "</system-reminder>"),
+        ("<command-message>", "</command-message>"),
+        ("<command-name>", "</command-name>"),
+        ("<local-command-caveat>", "</local-command-caveat>"),
+        ("<local-command-stdout>", "</local-command-stdout>"),
+        ("<task-notification>", "</task-notification>"),
+        ("<environment_context>", "</environment_context>"),
+        ("<permissions instructions>", "</permissions instructions>"),
+        ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
+        ("<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"),
+        (
+            "<external_codex_apps_open_page",
+            "</external_codex_apps_open_page>",
+        ),
+        ("<recommended_plugins", "</recommended_plugins>"),
+        (
+            "The following is an <EPHEMERAL_MESSAGE>",
+            "</EPHEMERAL_MESSAGE>",
+        ),
+        ("<EPHEMERAL_MESSAGE>", "</EPHEMERAL_MESSAGE>"),
+        ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+        ("<message sender=", "</message>"),
+    ] {
+        s = strip_tag_block(&s, open, close);
+    }
+    while let Some(start) = s.find("<pasted_content") {
+        if let Some(gt) = s[start..].find('>') {
+            s.replace_range(start..start + gt + 1, "");
+        } else {
+            break;
+        }
+    }
+    s = s.replace("</pasted_content>", "");
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("[Request interrupted")
+        || trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("Base directory for this skill:")
+        || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+pub(crate) fn extract_claude_user_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return clean_human_text(s);
+    }
+    let arr = content.as_array()?;
+    let mut parts = Vec::new();
+    for item in arr {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if item_type == "tool_result" {
+            // Claude emits tool outputs inside user messages; skip entire message if it's a tool_result turn.
+            return None;
+        }
+        if item_type == "text"
+            && let Some(txt) = item.get("text").and_then(Value::as_str)
+            && let Some(cleaned) = clean_human_text(txt)
+        {
+            parts.push(cleaned);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+pub(crate) fn extract_codex_user_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return clean_human_text(s);
+    }
+    let arr = content.as_array()?;
+    let mut parts = Vec::new();
+    for item in arr {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(item_type, "tool_use" | "tool_result" | "thinking") {
+            continue;
+        }
+        if let Some(txt) = item.get("text").and_then(Value::as_str)
+            && let Some(cleaned) = clean_human_text(txt)
+        {
+            parts.push(cleaned);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn classify_task(text_lower: &str) -> Option<u8> {
+    let mut best: Option<(u8, usize)> = None;
+    for (idx, keywords) in TASK_KEYWORDS.iter().enumerate() {
+        let mut score = 0usize;
+        for kw in *keywords {
+            if text_lower.contains(kw) {
+                score += 1;
+            }
+        }
+        if score > 0 && best.is_none_or(|(_, b)| score > b) {
+            best = Some((idx as u8, score));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn is_standalone_sentence_start_ani(text: &str, byte_idx: usize) -> bool {
+    // Must be at start of string or preceded only by whitespace/sentence punctuation
+    let prefix = &text[..byte_idx];
+    let at_start = prefix.is_empty()
+        || prefix
+            .chars()
+            .rev()
+            .find(|c| !c.is_whitespace())
+            .is_none_or(|c| matches!(c, '.' | '!' | '?' | '\n' | ',' | '"' | '\''));
+    if !at_start {
+        return false;
+    }
+    let after = &text[byte_idx + "아니".len()..];
+    match after.chars().next() {
+        None => true,
+        Some(ch) if ch.is_whitespace() || matches!(ch, ',' | '.' | '!' | '?' | '~' | '…') => true,
+        _ => false,
+    }
+}
+
+fn detect_anger_hits(text: &str) -> Vec<u8> {
+    let mut hits = Vec::new();
+    let bytes = text.as_bytes();
+    let mut covered = vec![false; bytes.len()];
+
+    for (rule_idx, (needle, _label, start_only)) in ANGER_RULES.iter().enumerate() {
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let Some(rel) = text[search_from..].find(needle) else {
+                break;
+            };
+            let abs = search_from + rel;
+            let end = abs + needle.len();
+            search_from = end;
+            if covered[abs..end].iter().any(|&c| c) {
+                continue;
+            }
+            if *start_only && !is_standalone_sentence_start_ani(text, abs) {
+                continue;
+            }
+            for slot in &mut covered[abs..end] {
+                *slot = true;
+            }
+            hits.push(rule_idx as u8);
+        }
+    }
+    hits
+}
+
+fn detect_thanks_hits(text_lower: &str) -> u32 {
+    let mut count = 0u32;
+    for kw in THANKS_WORDS {
+        if text_lower.contains(kw) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn detect_ending(text: &str) -> Option<u8> {
+    let trimmed = text.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | '!' | '?' | '~' | '…' | '"' | '\'' | ')' | 'ㅋ' | 'ㅎ')
+    });
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (idx, ending) in SAY_ENDINGS.iter().enumerate() {
+        if trimmed.ends_with(ending) {
+            return Some(idx as u8);
+        }
+    }
+    None
+}
+
+fn extract_habit_words(text: &str) -> Vec<Arc<str>> {
+    let mut out = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '!' | '?' | '~' | '…' | '"' | '\'' | '(' | ')' | '[' | ']' | '{'
+                    | '}' | '<' | '>' | ':' | ';' | '-' | '`' | '*' | '·'
+            )
+        });
+        let char_len = tok.chars().count();
+        if !(2..=10).contains(&char_len) {
+            continue;
+        }
+        // Keep natural Korean or simple lowercase words, skip code/URLs/paths/numbers
+        if tok.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if tok.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | '_' | '@' | '#' | '$' | '%' | '=' | '+' | '|' | '.' | ':' | '`'
+            )
+        }) {
+            continue;
+        }
+        let has_hangul = tok.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let all_ascii_alpha = tok.chars().all(|c| c.is_ascii_alphabetic());
+        if !has_hangul && !all_ascii_alpha {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        out.push(Arc::from(if has_hangul { tok } else { lower.as_str() }));
+    }
+    out
+}
+
+fn build_human_msg_event(
+    ts: DateTime<Utc>,
+    uuid: Option<Arc<str>>,
+    text: &str,
+) -> HumanMsgEvent {
+    let char_len = text.chars().count();
+    let lower = text.to_ascii_lowercase();
+    let category = classify_task(&lower);
+
+    // Exclude >600-char messages from tone/habit analysis (likely pasted logs/docs)
+    if char_len > 600 {
+        return HumanMsgEvent {
+            ts,
+            uuid,
+            char_len,
+            category,
+            anger_hits: Vec::new(),
+            thanks_hits: 0,
+            ending: None,
+            words: Vec::new(),
+            short_candidate: None,
+            quote_candidate: None,
+        };
+    }
+
+    let anger_hits = detect_anger_hits(text);
+    let thanks_hits = detect_thanks_hits(&lower);
+    let ending = detect_ending(text);
+    let words = extract_habit_words(text);
+    let short_candidate = if (1..=10).contains(&char_len) {
+        Some(collapse_whitespace(text))
+    } else {
+        None
+    };
+    let has_strong_anger = anger_hits
+        .iter()
+        .any(|&idx| ANGER_RULES[idx as usize].1 != "다시");
+    let quote_candidate = if has_strong_anger && (6..=90).contains(&char_len) {
+        Some((anger_hits.len() as u32, collapse_whitespace(text)))
+    } else {
+        None
+    };
+
+    HumanMsgEvent {
+        ts,
+        uuid,
+        char_len,
+        category,
+        anger_hits,
+        thanks_hits,
+        ending,
+        words,
+        short_candidate,
+        quote_candidate,
+    }
+}
+
+// ============================================================================
+// Streaming Line Reader (Plain + Pure-Rust Zstd)
+// ============================================================================
+
+fn for_each_line<R: BufRead>(mut reader: R, mut on_line: impl FnMut(&str)) {
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                if buf.is_empty() {
+                    continue;
+                }
+                match std::str::from_utf8(&buf) {
+                    Ok(s) => on_line(s),
+                    Err(_) => {
+                        let lossy = String::from_utf8_lossy(&buf);
+                        on_line(&lossy);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+pub(crate) fn read_transcript_lines(path: &Path, is_zst: bool, on_line: impl FnMut(&str)) -> io::Result<()> {
+    let file = File::open(path)?;
+    if is_zst {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(
+            256 * 1024,
+            file,
+        ))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd init: {e}")))?;
+        let reader = BufReader::with_capacity(256 * 1024, decoder);
+        for_each_line(reader, on_line);
+    } else {
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        for_each_line(reader, on_line);
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// Zero-allocation fast extractor for simple ASCII JSON string fields like `"created_at":"..."`.
+fn fast_json_str<'a>(line: &'a str, key_quoted: &str) -> Option<&'a str> {
+    let idx = line.find(key_quoted)?;
+    let rest = line[idx + key_quoted.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Zero-allocation fast extractor for unsigned integer JSON fields like `"input_tokens":1234`.
+fn fast_json_u64(line: &str, key_quoted: &str) -> u64 {
+    let Some(idx) = line.find(key_quoted) else {
+        return 0;
+    };
+    let rest = line[idx + key_quoted.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return 0;
+    };
+    let rest = rest.trim_start();
+    let digits_end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_end == 0 {
+        return 0;
+    }
+    rest[..digits_end].parse::<u64>().unwrap_or(0)
+}
+
+// ============================================================================
+// Per-Provider Parsers
+// ============================================================================
+
+fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRecapFile> {
+    let fallback_ts = DateTime::<Utc>::from(stamp.modified);
+    let mut is_subagent = path.components().any(|c| c.as_os_str() == "subagents");
+    let mut saw_main_message = false;
+    let mut saw_sidechain = false;
+    let mut session_id: Option<String> = None;
+    let mut token_events = Vec::new();
+    let mut tool_events = Vec::new();
+    let mut human_messages = Vec::new();
+
+    read_transcript_lines(path, false, |line| {
+        let has_usage = line.contains("\"usage\"");
+        let has_tool_use = line.contains("\"tool_use\"");
+        let is_user_line =
+            line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"");
+        let is_asst_line =
+            line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"");
+
+        if !is_user_line && !is_asst_line {
+            return;
+        }
+        // Skip multi-MB tool_result user lines & text-only assistant chunks without DOM parsing
+        if is_user_line && (is_subagent || line.contains("\"tool_result\"")) {
+            return;
+        }
+        if is_asst_line && !has_usage && !has_tool_use {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if session_id.is_none()
+            && let Some(sid) = v.get("sessionId").and_then(Value::as_str)
+            && !sid.is_empty()
+        {
+            session_id = Some(sid.to_owned());
+        }
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "user" && kind != "assistant" {
+            return;
+        }
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_utc)
+            .unwrap_or(fallback_ts);
+        let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        let is_meta = v.get("isMeta").and_then(Value::as_bool) == Some(true);
+        if sidechain {
+            saw_sidechain = true;
+        } else if !is_meta {
+            saw_main_message = true;
+        }
+
+        let Some(msg) = v.get("message") else {
+            return;
+        };
+
+        if kind == "assistant" {
+            // 1. Token usage
+            if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
+                let raw_model = msg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claude-sonnet");
+                if !raw_model.starts_with('<') {
+                    let count = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let input = count("input_tokens");
+                    let output = count("output_tokens");
+                    let read = count("cache_read_input_tokens");
+                    let write = count("cache_creation_input_tokens");
+                    let total = input + output + read + write;
+                    if total > 0 {
+                        let model = clean_model_name(raw_model);
+                        let (speed, _) = claude_speed_multiplier(
+                            usage.get("speed").and_then(Value::as_str),
+                            usage.get("service_tier").and_then(Value::as_str),
+                            usage.get("inference_geo").and_then(Value::as_str),
+                        );
+                        let usd = estimate_cost_usd(
+                            ProviderKind::Claude,
+                            &model,
+                            [input, output, read, write],
+                            speed,
+                            false,
+                        );
+                        token_events.push(TokenEvent {
+                            ts,
+                            total,
+                            output,
+                            usd,
+                            model: Arc::from(model),
+                            message_id: msg.get("id").and_then(Value::as_str).map(Arc::from),
+                        });
+                    }
+                }
+            }
+
+            // 2. Tool calls
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        tool_events.push(ToolEvent {
+                            ts,
+                            tool_id: block.get("id").and_then(Value::as_str).map(Arc::from),
+                        });
+                    }
+                }
+            }
+        } else if kind == "user" && !sidechain && !is_meta && !is_subagent {
+            if let Some(content) = msg.get("content")
+                && let Some(text) = extract_claude_user_text(content)
+            {
+                let uuid = v.get("uuid").and_then(Value::as_str).map(Arc::from);
+                human_messages.push(build_human_msg_event(ts, uuid, &text));
+            }
+        }
+    })?;
+
+    if saw_sidechain && !saw_main_message {
+        is_subagent = true;
+    }
+
+    let session_key = format!(
+        "claude:{}",
+        session_id.unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_owned()
+        })
+    );
+
+    Ok(CachedRecapFile {
+        provider: ProviderKind::Claude,
+        is_subagent,
+        session_key,
+        token_events,
+        tool_events,
+        human_messages,
+        fallback_estimate: None,
+    })
+}
+
+pub(crate) fn codex_payload_is_headless(payload: &Value) -> bool {
+    let is_sub = |s: &str| s.to_ascii_lowercase().contains("subagent");
+    payload.get("source").is_some_and(|src| {
+        src.as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exec") || is_sub(s))
+            || src.as_object().is_some_and(|m| m.contains_key("subagent"))
+    }) || payload
+        .get("originator")
+        .and_then(Value::as_str)
+        .is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || is_sub(o))
+        || payload
+            .get("thread_source")
+            .and_then(Value::as_str)
+            .is_some_and(is_sub)
+}
+
+fn parse_codex_recap_file(
+    path: &Path,
+    is_zst: bool,
+    stamp: FileStamp,
+) -> io::Result<CachedRecapFile> {
+    let fallback_ts = DateTime::<Utc>::from(stamp.modified);
+    let mut is_subagent = false;
+    let mut session_id: Option<String> = None;
+    let mut cur_model: Arc<str> = Arc::from("gpt-6-codex");
+    let mut cur_tier = "default".to_owned();
+
+    let mut prev_total: u64 = 0;
+    let mut prev_in: u64 = 0;
+    let mut prev_cached: u64 = 0;
+    let mut prev_out: u64 = 0;
+    let mut saw_token_count = false;
+
+    // Fallback delta tracker if a file only emits token_usage_record
+    let mut rec_prev_total: u64 = 0;
+    let mut rec_prev_in: u64 = 0;
+    let mut rec_prev_cached: u64 = 0;
+    let mut rec_prev_out: u64 = 0;
+    let mut fallback_token_events: Vec<TokenEvent> = Vec::new();
+
+    let mut token_events = Vec::new();
+    let mut tool_events = Vec::new();
+    let mut human_messages = Vec::new();
+    let mut last_user_text: Option<String> = None;
+
+    read_transcript_lines(path, is_zst, |line| {
+        // Fast-path Codex tool calls (can contain huge file-write payloads) without DOM parsing
+        if line.contains("\"response_item\"")
+            && !line.contains("_output\"")
+            && (line.contains("\"custom_tool_call\"")
+                || line.contains("\"function_call\"")
+                || line.contains("\"local_shell_call\"")
+                || line.contains("\"web_search_call\"")
+                || line.contains("\"mcp_tool_call\""))
+        {
+            let ts = fast_json_str(line, "\"timestamp\"")
+                .and_then(parse_rfc3339_utc)
+                .unwrap_or(fallback_ts);
+            let tool_id = fast_json_str(line, "\"call_id\"").map(Arc::from);
+            tool_events.push(ToolEvent { ts, tool_id });
+            return;
+        }
+
+        let is_user_response = line.contains("\"response_item\"")
+            && (line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\""));
+        if !is_user_response
+            && !line.contains("\"token_count\"")
+            && !line.contains("\"token_usage_record\"")
+            && !line.contains("\"session_meta\"")
+            && !line.contains("\"turn_context\"")
+            && !line.contains("\"thread_settings_applied\"")
+            && !line.contains("\"user_message\"")
+        {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_utc)
+            .unwrap_or(fallback_ts);
+        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = v.get("payload").unwrap_or(&v);
+        let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match top_type {
+            "session_meta" => {
+                if session_id.is_none() {
+                    session_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                is_subagent |= codex_payload_is_headless(payload);
+            }
+            "turn_context" => {
+                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                    cur_model = Arc::from(clean_model_name(m));
+                }
+                if let Some(st) = payload.get("service_tier").and_then(Value::as_str) {
+                    cur_tier = st.to_owned();
+                }
+            }
+            "event_msg" if payload_type == "thread_settings_applied" => {
+                if let Some(ts_obj) = payload.get("thread_settings").and_then(Value::as_object) {
+                    if let Some(m) = ts_obj.get("model").and_then(Value::as_str) {
+                        cur_model = Arc::from(clean_model_name(m));
+                    }
+                    if let Some(st) = ts_obj.get("service_tier").and_then(Value::as_str) {
+                        cur_tier = st.to_owned();
+                    }
+                }
+            }
+            "event_msg" if payload_type == "token_count" => {
+                let Some(tot) = payload
+                    .pointer("/info/total_token_usage")
+                    .and_then(Value::as_object)
+                else {
+                    return;
+                };
+                saw_token_count = true;
+                let inp = tot.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached = tot
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let outp = tot
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let tt = tot
+                    .get("total_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(inp.saturating_add(outp));
+                if tt <= prev_total {
+                    return;
+                }
+                let d_tt = tt - prev_total;
+                let d_inp = inp.saturating_sub(prev_in);
+                let d_cached = cached.saturating_sub(prev_cached);
+                let d_out = outp.saturating_sub(prev_out);
+                let d_fresh = d_inp.saturating_sub(d_cached);
+                prev_total = tt;
+                prev_in = inp;
+                prev_cached = cached;
+                prev_out = outp;
+
+                let last_in = payload
+                    .pointer("/info/last_token_usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let is_long_ctx = last_in > 272_000;
+                let (tier_mult, _) = codex_tier_multiplier(&cur_tier);
+                let usd = if d_fresh + d_cached + d_out > 0 {
+                    estimate_cost_usd(
+                        ProviderKind::Codex,
+                        &cur_model,
+                        [d_fresh, d_out, d_cached, 0],
+                        tier_mult,
+                        is_long_ctx,
+                    )
+                } else {
+                    (d_tt as f64 / 1_000_000.0) * 0.40 * tier_mult
+                };
+
+                token_events.push(TokenEvent {
+                    ts,
+                    total: d_tt,
+                    output: d_out,
+                    usd,
+                    model: Arc::clone(&cur_model),
+                    message_id: None,
+                });
+            }
+            "token_usage_record" if !saw_token_count => {
+                if let Some(tot) = payload
+                    .get("thread_token_usage")
+                    .and_then(Value::as_object)
+                {
+                    let inp = tot.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = tot
+                        .get("cached_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let outp = tot
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let tt = tot
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(inp.saturating_add(outp));
+                    if tt > rec_prev_total {
+                        let d_tt = tt - rec_prev_total;
+                        let d_inp = inp.saturating_sub(rec_prev_in);
+                        let d_cached = cached.saturating_sub(rec_prev_cached);
+                        let d_out = outp.saturating_sub(rec_prev_out);
+                        let d_fresh = d_inp.saturating_sub(d_cached);
+                        rec_prev_total = tt;
+                        rec_prev_in = inp;
+                        rec_prev_cached = cached;
+                        rec_prev_out = outp;
+                        let (tier_mult, _) = codex_tier_multiplier(&cur_tier);
+                        let usd = estimate_cost_usd(
+                            ProviderKind::Codex,
+                            &cur_model,
+                            [d_fresh, d_out, d_cached, 0],
+                            tier_mult,
+                            false,
+                        );
+                        fallback_token_events.push(TokenEvent {
+                            ts,
+                            total: d_tt,
+                            output: d_out,
+                            usd,
+                            model: Arc::clone(&cur_model),
+                            message_id: None,
+                        });
+                    }
+                }
+            }
+            "response_item" => match payload_type {
+                "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call"
+                | "mcp_tool_call" => {
+                    tool_events.push(ToolEvent {
+                        ts,
+                        tool_id: payload.get("call_id").and_then(Value::as_str).map(Arc::from),
+                    });
+                }
+                "message" if payload.get("role").and_then(Value::as_str) == Some("user") => {
+                    if !is_subagent
+                        && let Some(text) = payload.get("content").and_then(extract_codex_user_text)
+                    {
+                        if last_user_text.as_deref() != Some(text.as_str()) {
+                            human_messages.push(build_human_msg_event(ts, None, &text));
+                            last_user_text = Some(text);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "event_msg" if payload_type == "user_message" => {
+                if !is_subagent
+                    && let Some(raw) = payload.get("message").and_then(Value::as_str)
+                    && let Some(text) = clean_human_text(raw)
+                {
+                    if last_user_text.as_deref() != Some(text.as_str()) {
+                        human_messages.push(build_human_msg_event(ts, None, &text));
+                        last_user_text = Some(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    })?;
+
+    if token_events.is_empty() && !fallback_token_events.is_empty() {
+        token_events = fallback_token_events;
+    }
+
+    if is_subagent {
+        human_messages.clear();
+    }
+
+    let raw_stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .trim_end_matches(".zst")
+        .trim_end_matches(".jsonl")
+        .to_owned();
+    let session_key = format!("codex:{}", session_id.unwrap_or(raw_stem));
+
+    Ok(CachedRecapFile {
+        provider: ProviderKind::Codex,
+        is_subagent,
+        session_key,
+        token_events,
+        tool_events,
+        human_messages,
+        fallback_estimate: None,
+    })
+}
+
+fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRecapFile> {
+    let fallback_ts = DateTime::<Utc>::from(stamp.modified);
+    let mut token_events = Vec::new();
+    let mut tool_events = Vec::new();
+    let mut human_messages = Vec::new();
+    let mut saw_activity = false;
+
+    read_transcript_lines(path, false, |line| {
+        let has_tokens = line.contains("_tokens");
+        let is_user = line.contains("\"USER_INPUT\"");
+        let is_generic = line.contains("\"GENERIC\"");
+        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
+
+        if !is_user && !is_generic && !is_planner && !has_tokens {
+            return;
+        }
+
+        // Fast-path huge GENERIC tool-output lines (multi-GB across transcripts) without DOM parsing
+        if is_generic && !is_user && !has_tokens {
+            if (line.contains("\"type\":\"GENERIC\"") || line.contains("\"type\": \"GENERIC\""))
+                && (line.contains("\"source\":\"MODEL\"") || line.contains("\"source\": \"MODEL\""))
+            {
+                saw_activity = true;
+                let ts = fast_json_str(line, "\"created_at\"")
+                    .and_then(parse_rfc3339_utc)
+                    .unwrap_or(fallback_ts);
+                tool_events.push(ToolEvent { ts, tool_id: None });
+            }
+            return;
+        }
+
+        // Fast-path large PLANNER_RESPONSE lines without parsing multi-KB markdown content
+        if is_planner && !is_user && line.len() > 4096 {
+            let input = fast_json_u64(line, "\"input_tokens\"");
+            let output = fast_json_u64(line, "\"output_tokens\"");
+            let read = fast_json_u64(line, "\"cache_read_tokens\"");
+            let write = fast_json_u64(line, "\"cache_write_tokens\"");
+            let total = input + output + read + write;
+            if total > 0 {
+                saw_activity = true;
+                let ts = fast_json_str(line, "\"created_at\"")
+                    .and_then(parse_rfc3339_utc)
+                    .unwrap_or(fallback_ts);
+                let model = clean_model_name(
+                    fast_json_str(line, "\"model\"").unwrap_or("gemini-4-neon"),
+                );
+                let usd = estimate_cost_usd(
+                    ProviderKind::Antigravity,
+                    &model,
+                    [input, output, read, write],
+                    1.0,
+                    false,
+                );
+                token_events.push(TokenEvent {
+                    ts,
+                    total,
+                    output,
+                    usd,
+                    model: Arc::from(model),
+                    message_id: None,
+                });
+            }
+            return;
+        }
+
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = v
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_utc)
+            .unwrap_or(fallback_ts);
+
+        if kind == "USER_INPUT" {
+            saw_activity = true;
+            let injected = v
+                .get("source")
+                .and_then(Value::as_str)
+                .is_some_and(|src| src != "USER_EXPLICIT");
+            if !injected
+                && let Some(content) = v.get("content")
+                && let Some(text) = extract_codex_user_text(content)
+            {
+                human_messages.push(build_human_msg_event(ts, None, &text));
+            }
+        } else if kind == "GENERIC"
+            && v.get("source").and_then(Value::as_str) == Some("MODEL")
+        {
+            saw_activity = true;
+            tool_events.push(ToolEvent { ts, tool_id: None });
+        }
+
+        // Token telemetry on PLANNER_RESPONSE (or any line with *_tokens)
+        let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let input = count("input_tokens");
+        let output = count("output_tokens");
+        let read = count("cache_read_tokens");
+        let write = count("cache_write_tokens");
+        let total = input + output + read + write;
+        if total > 0 {
+            saw_activity = true;
+            let model = clean_model_name(
+                v.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("gemini-4-neon"),
+            );
+            let usd = estimate_cost_usd(
+                ProviderKind::Antigravity,
+                &model,
+                [input, output, read, write],
+                1.0,
+                false,
+            );
+            token_events.push(TokenEvent {
+                ts,
+                total,
+                output,
+                usd,
+                model: Arc::from(model),
+                message_id: None,
+            });
+        }
+    })?;
+
+    let fallback_estimate = if token_events.is_empty() && saw_activity && stamp.len > 0 {
+        let total = (stamp.len / 3).max(500);
+        let output = total / 5;
+        let model = "gemini-3-pro";
+        let usd = estimate_cost_usd(
+            ProviderKind::Antigravity,
+            model,
+            [total * 8 / 10, output, 0, 0],
+            1.0,
+            false,
+        );
+        Some(TokenEvent {
+            ts: fallback_ts,
+            total,
+            output,
+            usd,
+            model: Arc::from(model),
+            message_id: None,
+        })
+    } else {
+        None
+    };
+
+    // Conversation UUID is 3 directories up: brain/<uuid>/.system_generated/logs/transcript.jsonl
+    let conv_id = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+
+    Ok(CachedRecapFile {
+        provider: ProviderKind::Antigravity,
+        is_subagent: false,
+        session_key: format!("antigravity:{conv_id}"),
+        token_events,
+        tool_events,
+        human_messages,
+        fallback_estimate,
+    })
+}
+
+// ============================================================================
+// File Discovery Across All Local Accounts & Archives
+// ============================================================================
+
+fn collect_matching_files(
+    root: &Path,
+    depth: usize,
+    provider: ProviderKind,
+    bucket: SourceBucket,
+    allow_zst: bool,
+    out: &mut Vec<DiscoveredFile>,
+) {
+    if depth == 0 || !root.exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_matching_files(&path, depth - 1, provider, bucket, allow_zst, out);
+        } else if ft.is_file() {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let is_jsonl = name.ends_with(".jsonl");
+            let is_zst = allow_zst && name.ends_with(".jsonl.zst");
+            if (is_jsonl || is_zst)
+                && let Some(stamp) = fs::metadata(&path).ok().and_then(FileStamp::from_metadata)
+            {
+                out.push(DiscoveredFile {
+                    path,
+                    provider,
+                    bucket,
+                    is_zst,
+                    stamp,
+                });
+            }
+        }
+    }
+}
+
+fn collect_antigravity_store(
+    brain_root: &Path,
+    bucket: SourceBucket,
+    out: &mut Vec<DiscoveredFile>,
+) {
+    let Ok(entries) = fs::read_dir(brain_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry
+            .path()
+            .join(".system_generated/logs/transcript.jsonl");
+        if let Some(stamp) = fs::metadata(&path).ok().and_then(FileStamp::from_metadata) {
+            out.push(DiscoveredFile {
+                path,
+                provider: ProviderKind::Antigravity,
+                bucket,
+                is_zst: false,
+                stamp,
+            });
+        }
+    }
+}
+
+pub(crate) fn discover_local_transcripts(home: &Path) -> Vec<DiscoveredFile> {
+    let mut out = Vec::new();
+
+    // 1. Claude Code (primary + desktop local-agent + isolated nocap claude-profiles)
+    collect_matching_files(
+        &home.join(".claude/projects"),
+        6,
+        ProviderKind::Claude,
+        SourceBucket::Claude,
+        false,
+        &mut out,
+    );
+    let support = home.join("Library/Application Support");
+    collect_matching_files(
+        &support.join("Claude/local-agent-mode-sessions"),
+        6,
+        ProviderKind::Claude,
+        SourceBucket::Claude,
+        false,
+        &mut out,
+    );
+    collect_matching_files(
+        &support.join("nocap/claude-profiles"),
+        6,
+        ProviderKind::Claude,
+        SourceBucket::Claude,
+        false,
+        &mut out,
+    );
+
+    // 2. OpenAI Codex (active sessions + archived .jsonl / .jsonl.zst)
+    collect_matching_files(
+        &home.join(".codex/sessions"),
+        5,
+        ProviderKind::Codex,
+        SourceBucket::Codex,
+        false,
+        &mut out,
+    );
+    collect_matching_files(
+        &home.join(".codex/archived_sessions"),
+        4,
+        ProviderKind::Codex,
+        SourceBucket::CodexArchived,
+        true,
+        &mut out,
+    );
+
+    // 3. Antigravity (IDE + CLI stores)
+    collect_antigravity_store(
+        &home.join(".gemini/antigravity/brain"),
+        SourceBucket::Antigravity,
+        &mut out,
+    );
+    collect_antigravity_store(
+        &home.join(".gemini/antigravity-cli/brain"),
+        SourceBucket::AntigravityCli,
+        &mut out,
+    );
+
+    out
+}
+
+// ============================================================================
+// Aggregation Engine
+// ============================================================================
+
+pub(crate) fn provider_id(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    }
+}
+
+fn in_range_local(
+    dt_utc: DateTime<Utc>,
+    range: RecapRange,
+    now_local: DateTime<Local>,
+) -> Option<DateTime<Local>> {
+    let local = dt_utc.with_timezone(&Local);
+    let keep = match range {
+        RecapRange::Year => local.year() == now_local.year(),
+        RecapRange::Days30 => local.date_naive() >= now_local.date_naive() - Duration::days(29),
+        RecapRange::Days90 => local.date_naive() >= now_local.date_naive() - Duration::days(89),
+        RecapRange::Days365 => local.date_naive() >= now_local.date_naive() - Duration::days(364),
+        RecapRange::All => true,
+    };
+    keep.then_some(local)
+}
+
+fn longest_streak(dates: &BTreeSet<NaiveDate>) -> u32 {
+    let mut best = 0u32;
+    let mut cur = 0u32;
+    let mut prev: Option<NaiveDate> = None;
+    for &d in dates {
+        if prev.is_some_and(|p| d.signed_duration_since(p).num_days() == 1) {
+            cur += 1;
+        } else {
+            cur = 1;
+        }
+        best = best.max(cur);
+        prev = Some(d);
+    }
+    best
+}
+
+pub fn encode_recap_payload(payload: &RecapPayload) -> String {
+    let json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    URL_SAFE_NO_PAD.encode(json)
+}
+
+pub fn build_share_url(base_url: &str, encoded: &str) -> String {
+    let trimmed = base_url.trim();
+    let base = if trimmed.is_empty() {
+        DEFAULT_SHARE_BASE_URL
+    } else {
+        trimmed
+    };
+    format!("{base}#d={encoded}")
+}
+
+pub fn compute_local_recap(
+    range: RecapRange,
+    ctx: &RecapAccountContext,
+) -> RecapResponse {
+    let Some(home) = dirs::home_dir() else {
+        return compute_local_recap_in(Path::new("/nonexistent"), range, ctx, Local::now());
+    };
+    static CACHE: OnceLock<Mutex<RecapCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    compute_local_recap_with_cache(&home, range, ctx, Local::now(), cache)
+}
+
+pub fn compute_local_recap_in(
+    home: &Path,
+    range: RecapRange,
+    ctx: &RecapAccountContext,
+    now_local: DateTime<Local>,
+) -> RecapResponse {
+    let cache = Mutex::new(RecapCache::default());
+    compute_local_recap_with_cache(home, range, ctx, now_local, &cache)
+}
+
+fn compute_local_recap_with_cache(
+    home: &Path,
+    range: RecapRange,
+    ctx: &RecapAccountContext,
+    now_local: DateTime<Local>,
+    cache_lock: &Mutex<RecapCache>,
+) -> RecapResponse {
+    let started = Instant::now();
+    let discovered = discover_local_transcripts(home);
+    let mut scanned = RecapFilesScanned::default();
+
+    let mut slots: Vec<Option<Arc<CachedRecapFile>>> = vec![None; discovered.len()];
+    let mut to_parse: Vec<(usize, DiscoveredFile)> = Vec::new();
+    let mut next_map = HashMap::with_capacity(discovered.len());
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, item) in discovered.into_iter().enumerate() {
+            match item.bucket {
+                SourceBucket::Claude => scanned.claude += 1,
+                SourceBucket::Codex => scanned.codex += 1,
+                SourceBucket::CodexArchived => scanned.codex_archived += 1,
+                SourceBucket::Antigravity => scanned.antigravity += 1,
+                SourceBucket::AntigravityCli => scanned.antigravity_cli += 1,
+            }
+            scanned.total += 1;
+
+            if let Some(existing) = cache.files.remove(&item.path)
+                && existing.stamp == item.stamp
+            {
+                slots[idx] = Some(Arc::clone(&existing.file));
+                next_map.insert(item.path, existing);
+            } else {
+                to_parse.push((idx, item));
+            }
+        }
+    }
+
+    if !to_parse.is_empty() {
+        // LPT scheduling: parse largest transcripts first across worker threads
+        to_parse.sort_by(|a, b| b.1.stamp.len.cmp(&a.1.stamp.len));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(to_parse.len());
+        let cursor = AtomicUsize::new(0);
+        let parsed_results: Mutex<Vec<(usize, PathBuf, FileStamp, Arc<CachedRecapFile>)>> =
+            Mutex::new(Vec::with_capacity(to_parse.len()));
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let cursor_ref = &cursor;
+                let work = &to_parse;
+                let out = &parsed_results;
+                s.spawn(move || {
+                    let mut local_out = Vec::new();
+                    loop {
+                        let i = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= work.len() {
+                            break;
+                        }
+                        let (slot_idx, item) = &work[i];
+                        let parsed = match item.provider {
+                            ProviderKind::Claude => parse_claude_recap_file(&item.path, item.stamp),
+                            ProviderKind::Codex => {
+                                parse_codex_recap_file(&item.path, item.is_zst, item.stamp)
+                            }
+                            ProviderKind::Antigravity => {
+                                parse_antigravity_recap_file(&item.path, item.stamp)
+                            }
+                        };
+                        if let Ok(file) = parsed {
+                            local_out.push((*slot_idx, item.path.clone(), item.stamp, Arc::new(file)));
+                        }
+                    }
+                    if !local_out.is_empty() {
+                        out.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local_out);
+                    }
+                });
+            }
+        });
+
+        for (slot_idx, path, stamp, arc) in parsed_results
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            slots[slot_idx] = Some(Arc::clone(&arc));
+            next_map.insert(path, CacheSlot { stamp, file: arc });
+        }
+    }
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cache.files = next_map;
+    }
+
+    let parsed_files: Vec<Arc<CachedRecapFile>> = slots.into_iter().flatten().collect();
+
+    let guard = PrivacyGuard::new(Some(home), &ctx.sensitive_terms);
+    let payload = aggregate_recap(home, &parsed_files, range, ctx, now_local, &guard);
+    let encoded = encode_recap_payload(&payload);
+    let share_url = build_share_url(DEFAULT_SHARE_BASE_URL, &encoded);
+    let local_viewer_url = format!("/recap#d={encoded}");
+
+    RecapResponse {
+        payload,
+        meta: RecapMeta {
+            files_scanned: scanned,
+            scan_ms: started.elapsed().as_millis() as u64,
+            default_share_base_url: DEFAULT_SHARE_BASE_URL.to_owned(),
+            encoded,
+            share_url,
+            local_viewer_url,
+            generated_at: Utc::now(),
+        },
+    }
+}
+
+#[derive(Default)]
+struct ProviderTotals {
+    tokens: u64,
+    out_tokens: u64,
+    api_usd: f64,
+    sessions: HashSet<String>,
+    archived_extra_sessions: u32,
+    messages: u32,
+    tools: u32,
+    anger: u32,
+}
+
+fn date_in_range(date: NaiveDate, range: RecapRange, now_local: DateTime<Local>) -> bool {
+    match range {
+        RecapRange::Year => date.year() == now_local.year(),
+        RecapRange::Days30 => date >= now_local.date_naive() - Duration::days(29),
+        RecapRange::Days90 => date >= now_local.date_naive() - Duration::days(89),
+        RecapRange::Days365 => date >= now_local.date_naive() - Duration::days(364),
+        RecapRange::All => true,
+    }
+}
+
+fn provider_from_str(s: &str) -> Option<ProviderKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some(ProviderKind::Claude),
+        "codex" => Some(ProviderKind::Codex),
+        "antigravity" => Some(ProviderKind::Antigravity),
+        _ => None,
+    }
+}
+
+/// Merges rotated/deleted daily local rollups preserved in `nocap/history.json`
+/// taking strictly positive per-(day, provider) deltas so nothing is ever double-counted.
+fn merge_archived_history(
+    home: &Path,
+    range: RecapRange,
+    now_local: DateTime<Local>,
+    scanned_day_prov: &mut HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)>,
+    scanned_day_model: &HashMap<(NaiveDate, ProviderKind, String), u64>,
+    by_provider: &mut HashMap<ProviderKind, ProviderTotals>,
+    by_model: &mut HashMap<Arc<str>, u64>,
+    any_dates: &mut BTreeSet<NaiveDate>,
+) {
+    let history_path = home.join("Library/Application Support/nocap/history.json");
+    let Ok(raw) = fs::read_to_string(&history_path) else {
+        return;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(days_map) = root.get("days").and_then(Value::as_object) else {
+        return;
+    };
+
+    for (day_str, day_val) in days_map {
+        let Ok(date) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") else {
+            continue;
+        };
+        if !date_in_range(date, range, now_local) {
+            continue;
+        }
+        let mut recovered_providers: HashSet<ProviderKind> = HashSet::new();
+        if let Some(provs) = day_val.get("providers").and_then(Value::as_object) {
+            for (prov_key, pv) in provs {
+                let Some(kind) = provider_from_str(prov_key) else {
+                    continue;
+                };
+                let arch_tok = pv.get("local_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let arch_usd = pv.get("local_api_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                let arch_sess = pv.get("sessions").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if arch_tok == 0 && arch_sess == 0 {
+                    continue;
+                }
+                let (scan_tok, scan_usd, scan_sess) = scanned_day_prov
+                    .get(&(date, kind))
+                    .map(|(t, u, s)| (*t, *u, s.len()))
+                    .unwrap_or((0, 0.0, 0));
+
+                if arch_tok > scan_tok {
+                    let delta_tok = arch_tok - scan_tok;
+                    let delta_usd = (arch_usd - scan_usd).max(0.0);
+                    let delta_sess = arch_sess.saturating_sub(scan_sess) as u32;
+                    let p = by_provider.entry(kind).or_default();
+                    p.tokens = p.tokens.saturating_add(delta_tok);
+                    p.api_usd += delta_usd;
+                    p.archived_extra_sessions = p.archived_extra_sessions.saturating_add(delta_sess);
+                    let dp = scanned_day_prov.entry((date, kind)).or_default();
+                    dp.0 = dp.0.saturating_add(delta_tok);
+                    dp.1 += delta_usd;
+                    any_dates.insert(date);
+                    recovered_providers.insert(kind);
+                }
+            }
+        }
+        if !recovered_providers.is_empty()
+            && let Some(models_obj) = day_val.get("models").and_then(Value::as_object)
+        {
+            for mv in models_obj.values() {
+                let Some(kind) = mv
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .and_then(provider_from_str)
+                else {
+                    continue;
+                };
+                if !recovered_providers.contains(&kind) {
+                    continue;
+                }
+                let Some(model_raw) = mv.get("model").and_then(Value::as_str) else {
+                    continue;
+                };
+                let arch_m_tok = mv.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+                let model_name = clean_model_name(model_raw);
+                let scan_m_tok = scanned_day_model
+                    .get(&(date, kind, model_name.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if arch_m_tok > scan_m_tok {
+                    *by_model.entry(Arc::from(model_name)).or_default() += arch_m_tok - scan_m_tok;
+                }
+            }
+        }
+    }
+}
+
+fn build_provider_timeline(
+    day_prov: &HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)>,
+) -> Vec<(String, u64, u64, u64)> {
+    let mut min_date: Option<NaiveDate> = None;
+    let mut max_date: Option<NaiveDate> = None;
+    for (&(d, _), (tok, _, _)) in day_prov {
+        if *tok == 0 {
+            continue;
+        }
+        min_date = Some(min_date.map_or(d, |m| m.min(d)));
+        max_date = Some(max_date.map_or(d, |m| m.max(d)));
+    }
+    let (Some(first), Some(last)) = (min_date, max_date) else {
+        return Vec::new();
+    };
+    let span_days = (last.signed_duration_since(first).num_days() + 1).max(1);
+
+    // Adaptive bucketing:
+    //  <= 16 days  -> daily ("12/01")
+    //  17..=84     -> weekly ("11/10")
+    //  85..=210    -> half-month ("7월 상", "7월 하", ..., "12월 상") -> ~10-12 crisp bars!
+    //  > 210       -> monthly ("26.07" or "7월")
+    let mut buckets: BTreeMap<(i32, u32, u32), (String, u64, u64, u64)> = BTreeMap::new();
+    let multi_year = first.year() != last.year();
+
+    for (&(d, prov), (tok, _, _)) in day_prov {
+        if *tok == 0 {
+            continue;
+        }
+        let (key, label) = if span_days <= 16 {
+            (
+                (d.year(), d.month(), d.day()),
+                format!("{}/{}", d.month(), d.day()),
+            )
+        } else if span_days <= 84 {
+            let offset = d.weekday().num_days_from_monday() as i64;
+            let mon = d - Duration::days(offset);
+            (
+                (mon.year(), mon.month(), mon.day()),
+                format!("{}/{}", mon.month(), mon.day()),
+            )
+        } else if span_days <= 210 {
+            let half = if d.day() <= 15 { 0u32 } else { 1u32 };
+            let suffix = if half == 0 { "초" } else { "말" };
+            (
+                (d.year(), d.month(), half),
+                format!("{}월{}", d.month(), suffix),
+            )
+        } else {
+            let lbl = if multi_year {
+                format!("{:02}.{:02}", d.year() % 100, d.month())
+            } else {
+                format!("{}월", d.month())
+            };
+            ((d.year(), d.month(), 0), lbl)
+        };
+
+        let entry = buckets.entry(key).or_insert_with(|| (label, 0, 0, 0));
+        match prov {
+            ProviderKind::Claude => entry.1 = entry.1.saturating_add(*tok),
+            ProviderKind::Codex => entry.2 = entry.2.saturating_add(*tok),
+            ProviderKind::Antigravity => entry.3 = entry.3.saturating_add(*tok),
+        }
+    }
+
+    let mut out: Vec<(String, u64, u64, u64)> = buckets.into_values().collect();
+    if out.len() > 14 {
+        let drop_n = out.len() - 14;
+        out.drain(0..drop_n);
+    }
+    out
+}
+
+fn aggregate_recap(
+    home: &Path,
+    files: &[Arc<CachedRecapFile>],
+    range: RecapRange,
+    ctx: &RecapAccountContext,
+    now_local: DateTime<Local>,
+    guard: &PrivacyGuard,
+) -> RecapPayload {
+    // Global deduplication across files for Claude revisions & duplicated tool/message IDs
+    let mut claude_msg_tokens: HashMap<Arc<str>, (DateTime<Local>, u64, u64, f64, Arc<str>)> =
+        HashMap::new();
+    let mut seen_tool_ids: HashSet<Arc<str>> = HashSet::new();
+    let mut seen_msg_uuids: HashSet<Arc<str>> = HashSet::new();
+    let mut seen_codex_sessions: HashSet<String> = HashSet::new();
+
+    let mut by_provider: HashMap<ProviderKind, ProviderTotals> = HashMap::new();
+    let mut by_model: HashMap<Arc<str>, u64> = HashMap::new();
+    let mut scanned_day_prov: HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)> =
+        HashMap::new();
+    let mut scanned_day_model: HashMap<(NaiveDate, ProviderKind, String), u64> = HashMap::new();
+    let mut session_msg_counts: HashMap<String, u32> = HashMap::new();
+
+    let mut msg_dates: BTreeSet<NaiveDate> = BTreeSet::new();
+    let mut any_dates: BTreeSet<NaiveDate> = BTreeSet::new();
+    let mut hours = [0u32; 24];
+    let mut weekdays = [0u32; 7];
+    let mut total_char_len: u64 = 0;
+
+    let mut task_counts = [0u32; 7];
+    let mut anger_total: u32 = 0;
+    let mut angry_msgs: u32 = 0;
+    let mut anger_word_counts: HashMap<&'static str, u32> = HashMap::new();
+    let mut anger_by_day: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut thanks_total: u32 = 0;
+    let mut ending_counts = [0u32; SAY_ENDINGS.len()];
+    let mut word_counts: HashMap<Arc<str>, u32> = HashMap::new();
+    let mut shortest: Option<(usize, String)> = None;
+    let mut best_quote: Option<(u32, usize, String)> = None;
+
+    for file in files {
+        // Avoid double-counting if a Codex session appears in both sessions/ and archived_sessions/
+        if file.provider == ProviderKind::Codex && !seen_codex_sessions.insert(file.session_key.clone()) {
+            continue;
+        }
+
+        let mut file_has_in_range = false;
+
+        // 1. Token events
+        let mut file_had_tokens = false;
+        for ev in &file.token_events {
+            let Some(local) = in_range_local(ev.ts, range, now_local) else {
+                continue;
+            };
+            file_has_in_range = true;
+            file_had_tokens = true;
+            any_dates.insert(local.date_naive());
+
+            if file.provider == ProviderKind::Claude
+                && let Some(mid) = &ev.message_id
+            {
+                let entry = claude_msg_tokens.entry(Arc::clone(mid)).or_insert_with(|| {
+                    (local, ev.total, ev.output, ev.usd, Arc::clone(&ev.model))
+                });
+                if ev.output > entry.2 || ev.total > entry.1 {
+                    *entry = (local, ev.total, ev.output, ev.usd, Arc::clone(&ev.model));
+                }
+            } else {
+                let day = local.date_naive();
+                let p = by_provider.entry(file.provider).or_default();
+                p.tokens = p.tokens.saturating_add(ev.total);
+                p.out_tokens = p.out_tokens.saturating_add(ev.output);
+                p.api_usd += ev.usd;
+                *by_model.entry(Arc::clone(&ev.model)).or_default() += ev.total;
+                let dp = scanned_day_prov.entry((day, file.provider)).or_default();
+                dp.0 = dp.0.saturating_add(ev.total);
+                dp.1 += ev.usd;
+                if !file.is_subagent {
+                    dp.2.insert(file.session_key.clone());
+                }
+                *scanned_day_model
+                    .entry((day, file.provider, ev.model.to_string()))
+                    .or_default() += ev.total;
+            }
+        }
+
+        if !file_had_tokens
+            && let Some(est) = &file.fallback_estimate
+            && let Some(local) = in_range_local(est.ts, range, now_local)
+        {
+            file_has_in_range = true;
+            let day = local.date_naive();
+            any_dates.insert(day);
+            let p = by_provider.entry(file.provider).or_default();
+            p.tokens = p.tokens.saturating_add(est.total);
+            p.out_tokens = p.out_tokens.saturating_add(est.output);
+            p.api_usd += est.usd;
+            *by_model.entry(Arc::clone(&est.model)).or_default() += est.total;
+            let dp = scanned_day_prov.entry((day, file.provider)).or_default();
+            dp.0 = dp.0.saturating_add(est.total);
+            dp.1 += est.usd;
+            if !file.is_subagent {
+                dp.2.insert(file.session_key.clone());
+            }
+            *scanned_day_model
+                .entry((day, file.provider, est.model.to_string()))
+                .or_default() += est.total;
+        }
+
+        // 2. Tool calls
+        for ev in &file.tool_events {
+            let Some(local) = in_range_local(ev.ts, range, now_local) else {
+                continue;
+            };
+            if let Some(tid) = &ev.tool_id
+                && !seen_tool_ids.insert(Arc::clone(tid))
+            {
+                continue;
+            }
+            file_has_in_range = true;
+            any_dates.insert(local.date_naive());
+            by_provider.entry(file.provider).or_default().tools += 1;
+        }
+
+        // 3. Human messages (excluded for subagents/background workers)
+        if !file.is_subagent {
+            for msg in &file.human_messages {
+                let Some(local) = in_range_local(msg.ts, range, now_local) else {
+                    continue;
+                };
+                if let Some(uid) = &msg.uuid
+                    && !seen_msg_uuids.insert(Arc::clone(uid))
+                {
+                    continue;
+                }
+                file_has_in_range = true;
+                let date = local.date_naive();
+                msg_dates.insert(date);
+                any_dates.insert(date);
+
+                let p = by_provider.entry(file.provider).or_default();
+                p.messages += 1;
+                *session_msg_counts
+                    .entry(file.session_key.clone())
+                    .or_default() += 1;
+
+                hours[local.hour() as usize] += 1;
+                weekdays[local.weekday().num_days_from_monday() as usize] += 1;
+                total_char_len = total_char_len.saturating_add(msg.char_len.min(2000) as u64);
+
+                if let Some(cat) = msg.category {
+                    task_counts[cat as usize] += 1;
+                }
+
+                if !msg.anger_hits.is_empty() {
+                    let hit_n = msg.anger_hits.len() as u32;
+                    anger_total += hit_n;
+                    angry_msgs += 1;
+                    p.anger += hit_n;
+                    *anger_by_day.entry(date).or_default() += hit_n;
+                    for &rule_idx in &msg.anger_hits {
+                        let label = ANGER_RULES[rule_idx as usize].1;
+                        *anger_word_counts.entry(label).or_default() += 1;
+                    }
+                }
+
+                thanks_total += msg.thanks_hits;
+
+                if let Some(end_idx) = msg.ending {
+                    ending_counts[end_idx as usize] += 1;
+                }
+
+                for w in &msg.words {
+                    if guard.is_safe_public_text(w) {
+                        *word_counts.entry(Arc::clone(w)).or_default() += 1;
+                    }
+                }
+
+                if let Some(cand) = &msg.short_candidate
+                    && guard.is_safe_public_text(cand)
+                {
+                    let clen = cand.chars().count();
+                    if clen >= 1 && shortest.as_ref().is_none_or(|(best_len, _)| clen < *best_len) {
+                        shortest = Some((clen, cand.clone()));
+                    }
+                }
+
+                if let Some((hits, cand)) = &msg.quote_candidate
+                    && let Some(clean) = guard.sanitize_quote(cand)
+                {
+                    let clen = clean.chars().count();
+                    let better = match &best_quote {
+                        None => true,
+                        Some((b_hits, b_len, _)) => {
+                            *hits > *b_hits || (*hits == *b_hits && clen < *b_len && clen >= 10)
+                        }
+                    };
+                    if better {
+                        best_quote = Some((*hits, clen, clean));
+                    }
+                }
+            }
+        }
+
+        if file_has_in_range && !file.is_subagent {
+            by_provider
+                .entry(file.provider)
+                .or_default()
+                .sessions
+                .insert(file.session_key.clone());
+        }
+    }
+
+    // Flush deduplicated Claude assistant token revisions
+    for (_mid, (local, total, output, usd, model)) in claude_msg_tokens {
+        let day = local.date_naive();
+        let p = by_provider.entry(ProviderKind::Claude).or_default();
+        p.tokens = p.tokens.saturating_add(total);
+        p.out_tokens = p.out_tokens.saturating_add(output);
+        p.api_usd += usd;
+        *by_model.entry(Arc::clone(&model)).or_default() += total;
+        let dp = scanned_day_prov
+            .entry((day, ProviderKind::Claude))
+            .or_default();
+        dp.0 = dp.0.saturating_add(total);
+        dp.1 += usd;
+        *scanned_day_model
+            .entry((day, ProviderKind::Claude, model.to_string()))
+            .or_default() += total;
+    }
+
+    // Recover any rotated/deleted local logs preserved in nocap's permanent history.json archive
+    merge_archived_history(
+        home,
+        range,
+        now_local,
+        &mut scanned_day_prov,
+        &scanned_day_model,
+        &mut by_provider,
+        &mut by_model,
+        &mut any_dates,
+    );
+
+    // Build compact adaptive stacked timeline: [label, claude_tok, codex_tok, antigravity_tok]
+    let timeline = build_provider_timeline(&scanned_day_prov);
+
+    // Combine provider rollups
+    let mut providers_vec: Vec<(String, u64, u32, u32, u32, u32)> = by_provider
+        .iter()
+        .filter(|(_, t)| {
+            t.tokens > 0 || t.messages > 0 || !t.sessions.is_empty() || t.archived_extra_sessions > 0
+        })
+        .map(|(&kind, t)| {
+            (
+                provider_id(kind).to_owned(),
+                t.tokens,
+                t.sessions.len() as u32 + t.archived_extra_sessions,
+                t.messages,
+                t.tools,
+                t.anger,
+            )
+        })
+        .collect();
+    providers_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.3.cmp(&a.3)));
+
+    let total_tokens: u64 = by_provider.values().map(|t| t.tokens).sum();
+    let total_out_tokens: u64 = by_provider.values().map(|t| t.out_tokens).sum();
+    let total_api_usd: f64 = by_provider.values().map(|t| t.api_usd).sum();
+    let total_sessions: u32 = by_provider
+        .values()
+        .map(|t| t.sessions.len() as u32 + t.archived_extra_sessions)
+        .sum();
+    let total_messages: u32 = by_provider.values().map(|t| t.messages).sum();
+    let total_tools: u32 = by_provider.values().map(|t| t.tools).sum();
+    let longest = session_msg_counts.values().copied().max().unwrap_or(0);
+    let avg_len = if total_messages > 0 {
+        (total_char_len / total_messages as u64) as u32
+    } else {
+        0
+    };
+
+    let active_dates = if !any_dates.is_empty() {
+        &any_dates
+    } else {
+        &msg_dates
+    };
+    let from = active_dates
+        .first()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let to = active_dates
+        .last()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let days = active_dates.len() as u32;
+    let streak = longest_streak(active_dates);
+
+    // Top 4 models
+    let mut models: Vec<(String, u64)> = by_model
+        .into_iter()
+        .filter(|(m, tok)| *tok > 0 && !m.is_empty() && m.as_ref() != "unknown")
+        .map(|(m, tok)| (m.to_string(), tok))
+        .collect();
+    models.sort_by(|a, b| b.1.cmp(&a.1));
+    models.truncate(4);
+
+    // Only report current monthly subscription on the 30-day window; never back-project
+    // today's plans across past months where mid-year upgrades/changes are unknown.
+    let sub_usd = if range == RecapRange::Days30 && ctx.monthly_subscription_usd > 0.0 && total_tokens > 0 {
+        Some(ctx.monthly_subscription_usd.round() as u64)
+    } else {
+        None
+    };
+    let api_usd = if total_api_usd >= 1.0 {
+        Some(total_api_usd.round() as u64)
+    } else {
+        None
+    };
+    let accounts = (ctx.connected_accounts > 0).then_some(ctx.connected_accounts);
+
+    // Top 5 tasks
+    let mut tasks: Vec<(String, u32)> = task_counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c > 0)
+        .map(|(i, &c)| (TASK_CATEGORIES[i].to_owned(), c))
+        .collect();
+    tasks.sort_by(|a, b| b.1.cmp(&a.1));
+    tasks.truncate(5);
+
+    // Top 3 anger words
+    let mut anger_words: Vec<(String, u32)> = anger_word_counts
+        .into_iter()
+        .map(|(w, c)| (w.to_owned(), c))
+        .collect();
+    anger_words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    anger_words.truncate(3);
+
+    let anger_day = anger_by_day
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(d, _)| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let most_scolded = providers_vec
+        .iter()
+        .filter(|p| p.5 > 0)
+        .max_by_key(|p| p.5)
+        .map(|p| p.0.clone());
+
+    let say = ending_counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c >= 2)
+        .max_by_key(|(_, c)| **c)
+        .map(|(i, _)| SAY_ENDINGS[i].to_owned())
+        .unwrap_or_default();
+
+    let mut words: Vec<(String, u32)> = word_counts
+        .into_iter()
+        .filter(|(_, c)| *c >= 2)
+        .map(|(w, c)| (w.to_string(), c))
+        .collect();
+    words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    words.truncate(5);
+
+    let year = match range {
+        RecapRange::Year => Some(now_local.year()),
+        _ => active_dates.last().map(|d| d.year()),
+    };
+
+    RecapPayload {
+        v: 2,
+        scope: "local".to_owned(),
+        year,
+        range: range.as_str().to_owned(),
+        from,
+        to,
+        days,
+        sessions: total_sessions,
+        messages: total_messages,
+        tokens: total_tokens,
+        out_tokens: total_out_tokens,
+        tools: total_tools,
+        longest,
+        avg_len,
+        hours,
+        weekdays,
+        streak,
+        providers: providers_vec,
+        timeline,
+        models,
+        sub_usd,
+        api_usd,
+        accounts,
+        tasks,
+        anger: anger_total,
+        angry_msgs,
+        anger_words,
+        anger_day,
+        most_scolded,
+        thanks: thanks_total,
+        say,
+        words,
+        shortest: shortest.map(|(_, s)| s).unwrap_or_default(),
+        quote: best_quote.map(|(_, _, q)| q).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn privacy_guard_blocks_secrets_emails_paths_and_usernames() {
+        let guard = PrivacyGuard::new(
+            Some(Path::new("/Users/hyukkyu")),
+            &["alice@acmecorp.co.kr".into()],
+        );
+        assert!(guard.is_safe_public_text("제대로 들어갔는지 다시 한번 확인해줘"));
+        assert!(!guard.is_safe_public_text("sk-proj-abc1234567890123456"));
+        assert!(!guard.is_safe_public_text("내 이메일은 alice@acmecorp.co.kr 야"));
+        assert!(!guard.is_safe_public_text("acmecorp 서버 배포해줘"));
+        assert!(!guard.is_safe_public_text("hyukkyu 폴더 열어봐"));
+        assert!(!guard.is_safe_public_text("전화번호 010-1234-5678"));
+        assert!(!guard.is_safe_public_text("https://example.com/secret"));
+        assert!(!guard.is_safe_public_text("/Users/someone/.env 확인"));
+        assert!(!guard.is_safe_public_text("token abcd1234efgh5678ijkl"));
+    }
+
+    #[test]
+    fn anger_detection_longest_match_and_ani_rule() {
+        // "말했잖아" should NOT double-count "했잖아"
+        let hits = detect_anger_hits("아까 말했잖아 다시 해줘");
+        let labels: Vec<&str> = hits.iter().map(|&i| ANGER_RULES[i as usize].1).collect();
+        assert_eq!(labels, vec!["말했잖아", "다시"]);
+
+        // "아니면" / "아니라" must NOT trigger "아니"
+        assert!(detect_anger_hits("아니면 이걸로 해볼까?").is_empty());
+        assert!(detect_anger_hits("그건 아니라 다른 걸 써야 해").is_empty());
+
+        // Standalone sentence-start "아니" MUST trigger
+        let hits2 = detect_anger_hits("아니 왜 또 깨졌어");
+        let labels2: Vec<&str> = hits2.iter().map(|&i| ANGER_RULES[i as usize].1).collect();
+        assert!(labels2.contains(&"아니"));
+        assert!(labels2.contains(&"왜 또"));
+    }
+
+    #[test]
+    fn aggregates_claude_codex_and_antigravity_together() {
+        let tmp = std::env::temp_dir().join(format!("nocap-recap-test-{}", uuid::Uuid::new_v4()));
+        let claude_dir = tmp.join(".claude/projects/demo");
+        let codex_dir = tmp.join(".codex/sessions/2026/07/27");
+        let ag_dir = tmp.join(".gemini/antigravity/brain/conv-1/.system_generated/logs");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&ag_dir).unwrap();
+
+        // 1. Claude transcript (with duplicate assistant message.id revision & tool_use dedup)
+        fs::write(
+            claude_dir.join("s1.jsonl"),
+            concat!(
+                r#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-07-27T06:00:00Z","message":{"role":"user","content":"웹 앱 버튼 수정해줘"}}"#, "\n",
+                r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-07-27T06:00:05Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":5000},"content":[{"type":"tool_use","id":"t1"}]}}"#, "\n",
+                r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-07-27T06:00:06Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":5000},"content":[{"type":"tool_use","id":"t1"}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. Codex transcript
+        fs::write(
+            codex_dir.join("rollout-1.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","timestamp":"2026-07-28T07:00:00Z","payload":{"id":"cx1","originator":"codex_cli"}}"#, "\n",
+                r#"{"type":"turn_context","timestamp":"2026-07-28T07:00:00Z","payload":{"model":"gpt-6-codex","service_tier":"default"}}"#, "\n",
+                r#"{"type":"response_item","timestamp":"2026-07-28T07:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"아니 제대로 다시 수정해줘"}]}}"#, "\n",
+                r#"{"type":"response_item","timestamp":"2026-07-28T07:00:02Z","payload":{"type":"custom_tool_call","call_id":"c1"}}"#, "\n",
+                r#"{"type":"event_msg","timestamp":"2026-07-28T07:00:05Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":1000,"total_tokens":5000}}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        // 3. Antigravity transcript
+        fs::write(
+            ag_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-07-29T08:00:00Z","content":"고마워 완벽하게 수정해줘"}"#, "\n",
+                r#"{"type":"GENERIC","source":"MODEL","created_at":"2026-07-29T08:00:02Z","content":"tool"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-07-29T08:00:05Z","model":"gemini-4-neon","input_tokens":3000,"output_tokens":600,"cache_read_tokens":1000}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let now = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let ctx = RecapAccountContext {
+            monthly_subscription_usd: 200.0,
+            connected_accounts: 3,
+            sensitive_terms: vec![],
+        };
+        let resp = compute_local_recap_in(&tmp, RecapRange::Year, &ctx, now);
+        let p = &resp.payload;
+
+        assert_eq!(p.v, 2);
+        assert_eq!(p.scope, "local");
+        assert_eq!(p.sessions, 3);
+        assert_eq!(p.messages, 3);
+        // Claude: 1000+500+5000 = 6500, Codex: 5000, Antigravity: 3000+600+1000 = 4600 => 16100
+        assert_eq!(p.tokens, 16100);
+        assert_eq!(p.out_tokens, 500 + 1000 + 600);
+        assert_eq!(p.tools, 3);
+        assert_eq!(p.days, 3);
+        assert_eq!(p.streak, 3);
+        assert_eq!(p.providers.len(), 3);
+        assert_eq!(p.most_scolded.as_deref(), Some("codex"));
+        assert!(p.anger >= 3);
+        assert!(p.thanks >= 2);
+        assert_eq!(p.say, "수정해줘");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_extractors_and_zstd_archive_parsing_work() {
+        let sample = r#"{"type":"PLANNER_RESPONSE","created_at":"2026-08-01T09:30:00Z","model":"gemini-4-neon","input_tokens":1234,"output_tokens":567,"cache_read_tokens":8900}"#;
+        assert_eq!(
+            fast_json_str(sample, "\"created_at\""),
+            Some("2026-08-01T09:30:00Z")
+        );
+        assert_eq!(fast_json_str(sample, "\"model\""), Some("gemini-4-neon"));
+        assert_eq!(fast_json_u64(sample, "\"input_tokens\""), 1234);
+        assert_eq!(fast_json_u64(sample, "\"output_tokens\""), 567);
+        assert_eq!(fast_json_u64(sample, "\"cache_read_tokens\""), 8900);
+
+        // Mild "다시" alone should NOT become the headline angry quote
+        let mild = build_human_msg_event(Utc::now(), None, "알림 버튼 다시 누르면 다시 열리게 해줘");
+        assert!(mild.quote_candidate.is_none());
+        let strong = build_human_msg_event(Utc::now(), None, "아니 제대로 다시 확인해줘");
+        assert!(strong.quote_candidate.is_some());
+
+        // Construct a minimal valid Zstandard frame (magic + FHD=0x00 + 1-byte Window_Descriptor + raw block)
+        let jsonl = concat!(
+            r#"{"type":"session_meta","timestamp":"2026-07-15T05:00:00Z","payload":{"id":"zst1","originator":"codex_cli"}}"#, "\n",
+            r#"{"type":"event_msg","timestamp":"2026-07-15T05:00:05Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":1000,"output_tokens":400,"total_tokens":2400}}}}"#, "\n"
+        )
+        .as_bytes();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes()); // zstd magic
+        frame.push(0x00); // Frame_Header_Descriptor: no FCS, Window_Descriptor present
+        frame.push(0x00); // Window_Descriptor: 1KB window
+        let block_hdr: u32 = ((jsonl.len() as u32) << 3) | 1; // Last_Block=1, Block_Type=0 (Raw)
+        frame.extend_from_slice(&block_hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(jsonl);
+
+        let tmp = std::env::temp_dir().join(format!("nocap-recap-zst-{}", uuid::Uuid::new_v4()));
+        let arch = tmp.join(".codex/archived_sessions");
+        fs::create_dir_all(&arch).unwrap();
+        fs::write(arch.join("rollout-zst1.jsonl.zst"), &frame).unwrap();
+
+        let now = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let resp = compute_local_recap_in(&tmp, RecapRange::Year, &RecapAccountContext::default(), now);
+        assert_eq!(resp.meta.files_scanned.codex_archived, 1);
+        assert_eq!(resp.payload.tokens, 2400);
+        assert_eq!(resp.payload.out_tokens, 400);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

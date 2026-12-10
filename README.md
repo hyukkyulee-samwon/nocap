@@ -224,13 +224,16 @@ nocap cook
 │   ├── notifier.rs / mobile_alerts.rs  # macOS native & mobile alert engines with dedup/cooldowns
 │   ├── oauth.rs / setup.rs / updater.rs # Multi-account OAuth, macOS setup checks & self-updater
 │   ├── mcp.rs / store.rs       # Zero-dependency stdio MCP server & 0600 local JSON vault
+│   ├── recap.rs                # Unified local multi-provider AI Recap scanner (Claude + Codex/.zst + Antigravity)
 │   └── providers/              # Codex (usage + reset-credits + profiles), Claude (Cedar), Antigravity
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4
 ├── macos/                      # Native SwiftUI Menu Bar popover + WKWebView shell (NocapApp.swift)
 ├── mobile/
 │   ├── rust-core/              # Cross-compiled Rust WebSocket/JNI client core
 │   └── android/                # Native Kotlin Jetpack Compose companion app (QR scanner, Quotas, Chat)
-└── docs/assets/                # Anonymized Retina screenshots & 1280×800 H.264 / GIF promo demo
+└── docs/
+    ├── assets/                 # Anonymized Retina screenshots & 1280×800 H.264 / GIF promo demo
+    └── recap/                  # 100% client-side static 9:16 AI Recap viewer (GitHub Pages / #d= hash)
 ```
 
 ---
@@ -256,6 +259,7 @@ nocap cook
 - **[@ryoppippi](https://github.com/ryoppippi) — [`ccusage`](https://github.com/ryoppippi/ccusage)** & **[@phuryn](https://github.com/phuryn) — [`claude-usage`](https://github.com/phuryn/claude-usage)** (MIT) — Inspiration for scanning local JSONL session logs to estimate cache-adjusted API-equivalent value, subscription ROI, and per-project/model usage breakdowns.
 - **[@simonw](https://github.com/simonw) — [`claude-code-transcripts`](https://github.com/simonw/claude-code-transcripts)** — Inspiration for 1-click Markdown session transcript export.
 - **[@hamed-elfayome](https://github.com/hamed-elfayome) — [`Claude-Usage-Tracker`](https://github.com/hamed-elfayome/Claude-Usage-Tracker)** — Inspiration for native Swift/SwiftUI macOS menu bar UX and in-app self-update workflows.
+- **[@mia.aimaker](https://recap.miaai.ai/) — [`recap.miaai.ai`](https://recap.miaai.ai/)** — Inspiration for the serverless `#d=` URL-hash 9:16 AI Wrapped card format and conversational tone/habit recap concept. `nocap`'s unified multi-provider local recap engine (`src/recap.rs`) and aurora 9:16 viewer (`docs/recap/index.html`) are independently written from scratch.
 
 ## License
 
