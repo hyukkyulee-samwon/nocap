@@ -29,6 +29,24 @@ async fn fetch_statuspage(client: &Client, provider: ProviderKind, name: &str, a
     item(provider, name, s.indicator.as_deref().unwrap_or("unknown"), s.description.unwrap_or_else(|| "Unknown".into()), page)
 }
 
+fn resolve_gcp_gemini_status(incidents: Vec<GcpIncident>) -> ServiceStatusItem {
+    incidents.into_iter()
+        .filter(|i| !i.end.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .find_map(|i| {
+            let svc = i.service_name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let desc = i.external_desc.as_deref().unwrap_or("");
+            let dl = desc.to_ascii_lowercase();
+            if !(["gemini", "vertex", "generative"].iter().any(|k| svc.contains(k)) || dl.contains("gemini") || dl.contains("vertex ai")) {
+                return None;
+            }
+            let ind = match i.severity.as_deref().unwrap_or("medium").to_ascii_lowercase().as_str() { "high" | "critical" => "major", _ => "minor" };
+            let url = i.uri.as_deref().map(|u| format!("{GCP_PAGE}/{u}")).unwrap_or_else(|| GCP_PAGE.into());
+            let clean = desc.lines().next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Active Gemini / Vertex AI incident");
+            Some(item(ProviderKind::Antigravity, "Google / Gemini", ind, clean, url))
+        })
+        .unwrap_or_else(|| item(ProviderKind::Antigravity, "Google / Gemini", "none", "All Systems Operational", GCP_PAGE))
+}
+
 async fn fetch_google_gemini_status(client: &Client) -> ServiceStatusItem {
     static CACHE: OnceLock<Mutex<Option<(String, ServiceStatusItem)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -49,21 +67,7 @@ async fn fetch_google_gemini_status(client: &Client) -> ServiceStatusItem {
     let Ok(arr) = r.json::<Vec<GcpIncident>>().await else {
         return item(ProviderKind::Antigravity, "Google / Gemini", "unknown", "Status response parse error", GCP_PAGE);
     };
-    let res = arr.into_iter().take(40)
-        .filter(|i| !i.end.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        .find_map(|i| {
-            let svc = i.service_name.as_deref().unwrap_or("").to_ascii_lowercase();
-            let desc = i.external_desc.as_deref().unwrap_or("");
-            let dl = desc.to_ascii_lowercase();
-            if !(["gemini", "vertex", "generative"].iter().any(|k| svc.contains(k)) || dl.contains("gemini") || dl.contains("vertex ai")) {
-                return None;
-            }
-            let ind = match i.severity.as_deref().unwrap_or("medium").to_ascii_lowercase().as_str() { "high" | "critical" => "major", _ => "minor" };
-            let url = i.uri.as_deref().map(|u| format!("{GCP_PAGE}/{u}")).unwrap_or_else(|| GCP_PAGE.into());
-            let clean = desc.lines().next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Active Gemini / Vertex AI incident");
-            Some(item(ProviderKind::Antigravity, "Google / Gemini", ind, clean, url))
-        })
-        .unwrap_or_else(|| item(ProviderKind::Antigravity, "Google / Gemini", "none", "All Systems Operational", GCP_PAGE));
+    let res = resolve_gcp_gemini_status(arr);
     if let Some(t) = new_etag { *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((t, res.clone())); }
     res
 }
@@ -75,4 +79,29 @@ pub async fn fetch_service_statuses(client: &Client) -> Vec<ServiceStatusItem> {
         fetch_google_gemini_status(client),
     );
     vec![openai, anthropic, google]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_all_active_gcp_incidents_past_index_40() {
+        let mut incidents: Vec<GcpIncident> = (0..55).map(|i| GcpIncident {
+            end: Some("2026-01-01T00:00:00Z".into()),
+            service_name: Some(format!("Other Service {i}")),
+            ..Default::default()
+        }).collect();
+        incidents.push(GcpIncident {
+            end: None,
+            service_name: Some("Vertex AI".into()),
+            external_desc: Some("Gemini API elevated latency\nMore details".into()),
+            severity: Some("high".into()),
+            uri: Some("incidents/abc".into()),
+        });
+        let st = resolve_gcp_gemini_status(incidents);
+        assert_eq!(st.indicator, "major");
+        assert_eq!(st.description, "Gemini API elevated latency");
+        assert_eq!(st.url, "https://status.cloud.google.com/incidents/abc");
+    }
 }
