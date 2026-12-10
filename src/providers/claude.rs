@@ -858,7 +858,18 @@ pub struct ActiveLocalIdentity {
     pub email: Option<String>,
 }
 
-fn local_identity_at(path: &Path) -> ActiveLocalIdentity {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeychainIdentityOverride {
+    observed_oauth_account: Option<Value>,
+    keychain: ActiveLocalIdentity,
+}
+
+fn keychain_identity_overrides() -> &'static StdMutex<HashMap<PathBuf, KeychainIdentityOverride>> {
+    static MAP: OnceLock<StdMutex<HashMap<PathBuf, KeychainIdentityOverride>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn local_config_snapshot(path: &Path) -> (ActiveLocalIdentity, Option<Value>) {
     #[derive(Deserialize)]
     struct Config {
         #[serde(rename = "oauthAccount")]
@@ -870,13 +881,92 @@ fn local_identity_at(path: &Path) -> ActiveLocalIdentity {
         .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
         .and_then(|cfg| cfg.oauth_account);
     let field = |key| string_at(oauth.as_ref(), key).map(str::to_owned);
-    ActiveLocalIdentity {
+    let identity = ActiveLocalIdentity {
         org_uuid: field("/organizationUuid"),
         email: field("/emailAddress"),
         account_uuid: field("/accountUuid"),
-    }
+    };
+    (identity, oauth)
 }
 
+fn local_identity_at(path: &Path) -> ActiveLocalIdentity {
+    local_config_snapshot(path).0
+}
+
+fn keychain_explicit_identity(payload: Option<&Value>) -> Option<ActiveLocalIdentity> {
+    let payload = payload?;
+    let oauth = payload.get("claudeAiOauth").unwrap_or(payload);
+    let account_uuid = string_at(Some(oauth), "/accountUuid").map(str::to_owned);
+    let org_uuid = string_at(Some(oauth), "/organizationUuid").map(str::to_owned);
+    (account_uuid.is_some() || org_uuid.is_some()).then_some(ActiveLocalIdentity {
+        account_uuid,
+        org_uuid,
+        email: None,
+    })
+}
+
+fn clear_keychain_identity_override(config_path: &Path) {
+    keychain_identity_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(config_path);
+}
+
+/// Records when the macOS Keychain explicitly identifies a different account than `~/.claude.json`
+/// (e.g. an external CLI/Desktop process overwrote `oauthAccount` without touching Keychain).
+/// Automatically clears once Keychain matches `~/.claude.json` or lacks explicit UUIDs.
+fn record_keychain_identity_observation(
+    config_path: &Path,
+    observed_oauth_account: Option<Value>,
+    config_identity: &ActiveLocalIdentity,
+    keychain_payload: Option<&Value>,
+    conflicting_account: Option<&AccountRecord>,
+) -> ActiveLocalIdentity {
+    let mut map = keychain_identity_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 32 {
+        map.clear();
+    }
+    if let Some(payload) = keychain_payload
+        && let Some(kc_identity) = keychain_explicit_identity(Some(payload))
+    {
+        let oauth = payload.get("claudeAiOauth").unwrap_or(payload);
+        let conflicts = oauth_identity_conflicts(
+            oauth,
+            config_identity.org_uuid.as_deref(),
+            config_identity.account_uuid.as_deref(),
+        ) || conflicting_account.is_some_and(|acc| oauth_conflicts_with_account(oauth, acc));
+        if conflicts {
+            map.insert(
+                config_path.to_path_buf(),
+                KeychainIdentityOverride {
+                    observed_oauth_account,
+                    keychain: kc_identity.clone(),
+                },
+            );
+            return kc_identity;
+        }
+    }
+    map.remove(config_path);
+    config_identity.clone()
+}
+
+fn effective_local_identity_at(path: &Path) -> ActiveLocalIdentity {
+    let (config_identity, raw_oauth) = local_config_snapshot(path);
+    let mut map = keychain_identity_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get(path) {
+        if entry.observed_oauth_account == raw_oauth {
+            return entry.keychain.clone();
+        }
+        map.remove(path);
+    }
+    config_identity
+}
+
+#[cfg(test)]
 fn read_active_local_identity_from_path(path: &Path) -> (Option<String>, Option<String>) {
     let identity = local_identity_at(path);
     (identity.org_uuid, identity.email)
@@ -895,14 +985,18 @@ fn local_config_path(home: &Path) -> std::path::PathBuf {
 /// Reads only local identity metadata, including on Keychain-backed installations.
 pub fn read_active_local_identity() -> (Option<String>, Option<String>) {
     dirs::home_dir()
-        .map(|home| read_active_local_identity_from_path(&local_config_path(&home)))
+        .map(|home| {
+            let identity = effective_local_identity_at(&local_config_path(&home));
+            (identity.org_uuid, identity.email)
+        })
         .unwrap_or_default()
 }
 
-/// Reads the CLI account UUID along with its organization and email from local config.
+/// Reads the CLI account UUID along with its organization and email from local config
+/// (or the last observed Keychain identity when `~/.claude.json` drifted out of sync).
 pub fn read_active_local_full_identity() -> ActiveLocalIdentity {
     dirs::home_dir()
-        .map(|home| local_identity_at(&local_config_path(&home)))
+        .map(|home| effective_local_identity_at(&local_config_path(&home)))
         .unwrap_or_default()
 }
 
@@ -995,27 +1089,40 @@ fn freshest_login<'a>(
 
 type LocalLogin = (AccountCredentials, Option<String>, Option<String>);
 
-async fn local_login(include_keychain: bool) -> Result<Option<LocalLogin>, String> {
+async fn local_login_with_identity(
+    include_keychain: bool,
+) -> Result<(ActiveLocalIdentity, Option<LocalLogin>), String> {
     let _guard = LOCAL_AUTH.lock().await;
     let home = dirs::home_dir().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
     let _lock = home_lock(&home, false).await?;
-    local_login_in(&home, local_keychain_credentials(include_keychain)).await
+    local_login_with_identity_in(&home, local_keychain_credentials(include_keychain)).await
 }
 
-async fn local_login_in(
+async fn local_login_with_identity_in(
     home: &Path,
     keychain: impl Future<Output = Result<Option<Vec<u8>>, String>>,
-) -> Result<Option<LocalLogin>, String> {
-    let identity = local_identity_at(&local_config_path(home));
+) -> Result<(ActiveLocalIdentity, Option<LocalLogin>), String> {
+    let config_path = local_config_path(home);
+    let (config_identity, raw_oauth) = local_config_snapshot(&config_path);
     let keychain = existing_credentials(keychain.await?.as_deref())?;
     let file = existing_credentials(
         read_optional_file(&home.join(".claude/.credentials.json"))?.as_deref(),
+    );
+    if config_identity != local_identity_at(&config_path) {
+        return Err("읽는 중 Claude 로컬 계정이 변경되었습니다".into());
+    }
+    let effective_identity = record_keychain_identity_observation(
+        &config_path,
+        raw_oauth,
+        &config_identity,
+        keychain.as_ref(),
+        None,
     );
     let login = freshest_login(
         file.as_ref().ok().and_then(Option::as_ref),
         keychain.as_ref(),
         cfg!(target_os = "macos"),
-        &identity,
+        &effective_identity,
         None,
     );
     if login.is_none()
@@ -1023,28 +1130,40 @@ async fn local_login_in(
     {
         return Err(error);
     }
-    if identity != local_identity_at(&local_config_path(home)) {
-        return Err("읽는 중 Claude 로컬 계정이 변경되었습니다".into());
-    }
-    Ok(login.map(|(creds, oauth)| {
+    let mapped = login.map(|(creds, oauth)| {
         let plan = format_claude_plan(
             string_at(Some(oauth), "/subscriptionType"),
             string_at(Some(oauth), "/rateLimitTier"),
         );
-        (creds, identity.email, plan)
-    }))
+        (creds, effective_identity.email.clone(), plan)
+    });
+    Ok((effective_identity, mapped))
 }
 
-/// Snapshot the CLI login, distinguishing an absent login from a failed read.
-pub async fn read_local_auth_credentials_checked()
--> Result<Option<(AccountCredentials, Option<String>)>, String> {
-    Ok(local_login(true)
-        .await?
-        .map(|(creds, email, _)| (creds, email)))
+#[cfg(test)]
+async fn local_login_in(
+    home: &Path,
+    keychain: impl Future<Output = Result<Option<Vec<u8>>, String>>,
+) -> Result<Option<LocalLogin>, String> {
+    Ok(local_login_with_identity_in(home, keychain).await?.1)
+}
+
+/// Snapshot the CLI login and its effective identity under a single lock,
+/// distinguishing an absent login from a failed read.
+pub async fn read_local_auth_snapshot_checked()
+-> Result<(ActiveLocalIdentity, Option<(AccountCredentials, Option<String>)>), String> {
+    let (identity, login) = local_login_with_identity(true).await?;
+    Ok((identity, login.map(|(creds, email, _)| (creds, email))))
+}
+
+/// Refreshes the in-memory Keychain split-brain observation cache once on startup.
+pub async fn refresh_active_local_identity_cache() -> ActiveLocalIdentity {
+    let _ = local_login_with_identity(true).await;
+    read_active_local_full_identity()
 }
 
 pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
-    let (credentials, email, plan) = local_login(include_keychain).await.ok()??;
+    let (credentials, email, plan) = local_login_with_identity(include_keychain).await.ok()?.1?;
     let label = email
         .clone()
         .unwrap_or_else(|| "Claude Code 로컬 계정".into());
@@ -1553,11 +1672,24 @@ async fn switch_local_files(
         undo_keychain.await.map_err(|e| format!("{error} ({e})"))?;
         return Err(error);
     }
+    clear_keychain_identity_override(&local_config_path(home));
+    let effective_outgoing = keychain_explicit_identity(old_keychain.as_ref())
+        .filter(|_| {
+            old_keychain.as_ref().is_some_and(|v| {
+                let oauth = v.get("claudeAiOauth").unwrap_or(v);
+                oauth_identity_conflicts(
+                    oauth,
+                    outgoing.org_uuid.as_deref(),
+                    outgoing.account_uuid.as_deref(),
+                )
+            })
+        })
+        .unwrap_or(outgoing);
     Ok(freshest_login(
         existing.as_ref(),
         old_keychain.as_ref(),
         cfg!(target_os = "macos"),
-        &outgoing,
+        &effective_outgoing,
         None,
     )
     .map(|(creds, _)| creds))
@@ -1768,11 +1900,13 @@ async fn pull_matching_local_credentials(
     force_adopt_different_refresh: bool,
     keychain: impl Future<Output = Result<Option<Vec<u8>>, String>>,
 ) -> Option<String> {
-    let identity = local_identity_at(&local_config_path(home));
+    let config_path = local_config_path(home);
+    let (config_identity, raw_oauth) = local_config_snapshot(&config_path);
+    let effective_identity = effective_local_identity_at(&config_path);
     if !matches!(
         account.source,
         AccountSource::LocalAuto | AccountSource::OAuth
-    ) || !matches_active_local_identity(account, &identity)
+    ) || !matches_active_local_identity(account, &effective_identity)
     {
         return None;
     }
@@ -1785,17 +1919,24 @@ async fn pull_matching_local_credentials(
         .ok()
         .as_deref()
         .and_then(decode_credential_json);
+    if config_identity != local_identity_at(&config_path) {
+        return None;
+    }
+    let observed_identity = record_keychain_identity_observation(
+        &config_path,
+        raw_oauth,
+        &config_identity,
+        keychain.as_ref(),
+        Some(account),
+    );
     let (live, _) = freshest_login(
         file.as_ref(),
         keychain.as_ref(),
         cfg!(target_os = "macos"),
-        &identity,
+        &observed_identity,
         Some(account),
     )?;
-    if identity != local_identity_at(&local_config_path(home)) {
-        return None;
-    }
-    adopt_live_local_credentials(account, &identity, live, force_adopt_different_refresh)
+    adopt_live_local_credentials(account, &observed_identity, live, force_adopt_different_refresh)
 }
 
 async fn pull_active_local_credentials(account: &mut AccountRecord) -> Option<String> {
@@ -1803,6 +1944,40 @@ async fn pull_active_local_credentials(account: &mut AccountRecord) -> Option<St
     let home = dirs::home_dir()?;
     let _lock = home_lock(&home, false).await.ok()?;
     pull_matching_local_credentials(&home, account, false, local_keychain_credentials(true)).await
+}
+
+fn payload_identity_conflicts(
+    payload: &Value,
+    account: &AccountRecord,
+    active: &ActiveLocalIdentity,
+) -> bool {
+    let oauth = payload.get("claudeAiOauth").unwrap_or(payload);
+    oauth_identity_conflicts(
+        oauth,
+        active.org_uuid.as_deref(),
+        active.account_uuid.as_deref(),
+    ) || oauth_conflicts_with_account(oauth, account)
+}
+
+fn payload_shares_token(payload: &Value, account: &AccountRecord) -> bool {
+    let oauth = payload.get("claudeAiOauth").unwrap_or(payload);
+    let Some(creds) = account.credentials.as_ref() else {
+        return false;
+    };
+    string_at(Some(oauth), "/refreshToken")
+        .zip(nonempty(creds.refresh_token.as_deref()))
+        .is_some_and(|(a, b)| a == b)
+        || oauth_access_token(oauth)
+            .zip(nonempty(creds.access_token.as_deref()))
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn payload_is_foreign_account(
+    payload: &Value,
+    account: &AccountRecord,
+    active: &ActiveLocalIdentity,
+) -> bool {
+    payload_identity_conflicts(payload, account, active) && !payload_shares_token(payload, account)
 }
 
 fn patch_existing_oauth_tokens(
@@ -1815,13 +1990,7 @@ fn patch_existing_oauth_tokens(
         Some(value) => value,
         None => json!({"claudeAiOauth": build_oauth_credentials(account, None)?}),
     };
-    let oauth = payload.get("claudeAiOauth").unwrap_or(&payload);
-    if oauth_identity_conflicts(
-        oauth,
-        active.org_uuid.as_deref(),
-        active.account_uuid.as_deref(),
-    ) || oauth_conflicts_with_account(oauth, account)
-    {
+    if payload_identity_conflicts(&payload, account, active) {
         return Err("Claude 로컬 자격 증명의 계정이 일치하지 않습니다".into());
     }
     let root = payload
@@ -1875,9 +2044,40 @@ type KeychainItem = Option<(String, Option<Value>)>;
 struct MirrorSnapshot {
     file: Option<Value>,
     keychain: KeychainItem,
+    mirror_file: bool,
 }
 
 impl MirrorSnapshot {
+    /// Drops any local credential store that explicitly identifies a different account
+    /// (and does not share our tokens). Returns `true` when all present local store(s) belong
+    /// to another account so the refresh should proceed vault-only without modifying local stores.
+    fn filter_foreign_stores(
+        &mut self,
+        account: &AccountRecord,
+        active: &ActiveLocalIdentity,
+    ) -> bool {
+        let kc_val = self.keychain.as_ref().and_then(|(_, v)| v.as_ref());
+        let kc_foreign = kc_val.is_some_and(|v| payload_is_foreign_account(v, account, active));
+        let file_foreign = self
+            .file
+            .as_ref()
+            .is_some_and(|v| payload_is_foreign_account(v, account, active));
+        let has_foreign = kc_foreign || file_foreign;
+        let has_matching =
+            (kc_val.is_some() && !kc_foreign) || (self.file.is_some() && !file_foreign);
+        if has_foreign && !has_matching {
+            return true;
+        }
+        if kc_foreign {
+            self.keychain = None;
+        }
+        if file_foreign {
+            self.file = None;
+            self.mirror_file = false;
+        }
+        false
+    }
+
     fn pull(
         &self,
         account: &mut AccountRecord,
@@ -1967,6 +2167,7 @@ async fn retry_mirror<F: Future<Output = Result<(), String>>>(
 async fn mirror_refreshed_tokens_to_local_locked<R, W>(
     home: &Path,
     account: &AccountRecord,
+    expected_config: &ActiveLocalIdentity,
     active: &ActiveLocalIdentity,
     snapshot: &MirrorSnapshot,
     response: &RefreshResp,
@@ -1983,7 +2184,7 @@ where
             let (name, current) = read_keychain()
                 .await?
                 .ok_or("Claude Keychain을 확인할 수 없습니다")?;
-            ensure_active_identity(home, active)?;
+            ensure_active_identity(home, expected_config)?;
             if &name != expected_name {
                 return Err("Claude Keychain 항목이 변경되었습니다".into());
             }
@@ -1996,23 +2197,27 @@ where
     } else {
         Ok(())
     };
-    let file_result = retry_mirror(|| async {
-        let existing = read_credential_file(home)?;
-        ensure_active_identity(home, active)?;
-        check_mirror_token(snapshot.file.as_ref(), existing.as_ref(), refreshed)?;
-        if existing.is_none() && snapshot.keychain.is_some() {
-            return Ok(());
-        }
-        let payload = patch_existing_oauth_tokens(existing, account, active, Some(response))?;
-        let dir = home.join(".claude");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        atomic_write_private(
-            &dir.join(".credentials.json"),
-            &serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await;
+    let file_result = if snapshot.mirror_file {
+        retry_mirror(|| async {
+            let existing = read_credential_file(home)?;
+            ensure_active_identity(home, expected_config)?;
+            check_mirror_token(snapshot.file.as_ref(), existing.as_ref(), refreshed)?;
+            if existing.is_none() && snapshot.keychain.is_some() {
+                return Ok(());
+            }
+            let payload = patch_existing_oauth_tokens(existing, account, active, Some(response))?;
+            let dir = home.join(".claude");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            atomic_write_private(
+                &dir.join(".credentials.json"),
+                &serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+    } else {
+        Ok(())
+    };
     keychain_result.and(file_result)
 }
 
@@ -2795,23 +3000,31 @@ where
         Some(home) => Some(home_lock(home, false).await?),
         None => None,
     };
-    let active = home
-        .map(|h| local_identity_at(&local_config_path(h)))
+    let config_path = home.map(local_config_path);
+    let (config_identity, raw_oauth) = config_path
+        .as_deref()
+        .map(local_config_snapshot)
         .unwrap_or_default();
-    match local_identity_match(account, &active) {
+    let effective_active = config_path
+        .as_deref()
+        .map(effective_local_identity_at)
+        .unwrap_or_default();
+    match local_identity_match(account, &effective_active) {
         LocalIdentityMatch::Unknown if account.source == AccountSource::LocalAuto => {
             return Err("로컬 Claude 설정(~/.claude.json)을 확인할 수 없어 안전을 위해 토큰 갱신을 보류했습니다".into());
         }
         LocalIdentityMatch::Match => {}
         _ => {
+            drop(reader);
             drop(_guard);
             return refresh(refresh_token(account)?).await?.apply(account);
         }
     }
     let home = home.ok_or("홈 디렉터리를 찾을 수 없습니다")?;
+    let config_path = config_path.ok_or("홈 디렉터리를 찾을 수 없습니다")?;
     drop(reader);
     let _lock = home_lock(home, true).await?;
-    ensure_active_identity(home, &active)?;
+    ensure_active_identity(home, &config_identity)?;
     let was_due = refresh_due(account, Utc::now().timestamp());
     let previous_access = access_token(account).ok().map(str::to_owned);
     let usable_pull = |account: &AccountRecord, pulled: Option<String>| {
@@ -2823,16 +3036,34 @@ where
                 .and_then(|c| c.expires_at)
                 .is_some_and(|t| t > Utc::now().timestamp() + 120)
     };
-    let read_snapshot = || async {
-        let snapshot = MirrorSnapshot {
+    let read_snapshot = async |account: &AccountRecord| {
+        let mut snapshot = MirrorSnapshot {
             keychain: read_keychain().await?,
             file: read_credential_file(home)?,
+            mirror_file: true,
         };
-        ensure_active_identity(home, &active)?;
-        Ok::<_, String>(snapshot)
+        ensure_active_identity(home, &config_identity)?;
+        let observed = record_keychain_identity_observation(
+            &config_path,
+            raw_oauth.clone(),
+            &config_identity,
+            snapshot.keychain.as_ref().and_then(|(_, v)| v.as_ref()),
+            Some(account),
+        );
+        let vault_only = snapshot.filter_foreign_stores(account, &observed);
+        Ok::<_, String>((snapshot, observed, vault_only))
     };
 
-    let mut snapshot = read_snapshot().await?;
+    let (mut snapshot, mut active, vault_only) = read_snapshot(account).await?;
+    if vault_only {
+        tracing::warn!(
+            "Claude local credential store belongs to a different account than ~/.claude.json; refreshing {} vault-only without overwriting local credentials",
+            account.id
+        );
+        drop(_lock);
+        drop(_guard);
+        return refresh(refresh_token(account)?).await?.apply(account);
+    }
     let pulled = snapshot.pull(account, &active, false);
     if usable_pull(account, pulled) {
         return Ok(());
@@ -2847,7 +3078,12 @@ where
         ) => {
             let vault_snapshot = account.credentials.clone();
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            snapshot = read_snapshot().await?;
+            let (next_snapshot, next_active, next_vault_only) = read_snapshot(account).await?;
+            snapshot = next_snapshot;
+            active = next_active;
+            if next_vault_only {
+                return Err(rejected.into());
+            }
             // Keep an unproven local pair off the caller's record, even across cancellation.
             let mut trial = account.clone();
             let pulled = snapshot.pull(&mut trial, &active, true);
@@ -2882,6 +3118,7 @@ where
     mirror_refreshed_tokens_to_local_locked(
         home,
         account,
+        &config_identity,
         &active,
         &snapshot,
         &response,
@@ -3206,7 +3443,31 @@ fn find_claude_binary() -> Option<std::path::PathBuf> {
     None
 }
 
-fn five_hour_command(bin: &Path, enriched_path: &str, token: &str) -> Command {
+struct EphemeralClaudeConfigDir(PathBuf);
+
+impl EphemeralClaudeConfigDir {
+    fn new() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("nocap-claude-5h-{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&path)?;
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for EphemeralClaudeConfigDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn five_hour_command(bin: &Path, enriched_path: &str, config_dir: &Path, token: &str) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args([
         "-p",
@@ -3220,7 +3481,16 @@ fn five_hour_command(bin: &Path, enriched_path: &str, token: &str) -> Command {
     ])
     .current_dir("/tmp")
     .env("PATH", enriched_path)
+    // Isolate config writes (oauthAccount, backups, policy-limits) so pinging account A
+    // never clobbers the user's real ~/.claude.json while Keychain holds account B.
+    .env("CLAUDE_CONFIG_DIR", config_dir)
     .env("CLAUDE_CODE_OAUTH_TOKEN", token)
+    .env_remove("ANTHROPIC_API_KEY")
+    .env_remove("ANTHROPIC_AUTH_TOKEN")
+    .env_remove("ANTHROPIC_BASE_URL")
+    .env_remove("CLAUDE_CODE_USE_BEDROCK")
+    .env_remove("CLAUDE_CODE_USE_VERTEX")
+    .env_remove("CLAUDE_CODE_USE_FOUNDRY")
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
     .kill_on_drop(true);
@@ -3229,9 +3499,10 @@ fn five_hour_command(bin: &Path, enriched_path: &str, token: &str) -> Command {
 
 /// Sends a minimal 1-token ping to kick off Claude's 5-hour rolling session timer.
 ///
-/// Primary path uses the official first-party `claude` CLI with `--no-session-persistence`,
-/// `--disable-slash-commands`, `--tools ""`, and `--model haiku` in `/tmp` so ZERO chat
-/// history or project hooks are touched. Falls back to the OAuth Messages API if CLI is absent.
+/// Primary path uses the official first-party `claude` CLI with an isolated `CLAUDE_CONFIG_DIR`,
+/// `--no-session-persistence`, `--disable-slash-commands`, `--tools ""`, and `--model haiku` in
+/// `/tmp` so ZERO chat history, project hooks, or `~/.claude.json` identity state are touched.
+/// Falls back to the OAuth Messages API if CLI is absent or isolation fails.
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
     if account.is_weekly_only() {
         return Err(super::WEEKLY_ONLY_START_ERROR.into());
@@ -3242,15 +3513,17 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
     }
     let token = access_token(account)?;
 
-    // 1. Official 1st-party Claude Code CLI (no session history, zero tools, haiku)
-    if let Some(bin) = find_claude_binary() {
+    // 1. Official 1st-party Claude Code CLI (isolated config dir, no session history, zero tools, haiku)
+    if let Some(bin) = find_claude_binary()
+        && let Ok(isolated_dir) = EphemeralClaudeConfigDir::new()
+    {
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
         let enriched_path = format!(
             "{}/.local/bin:{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
             home.display(),
             home.display()
         );
-        let mut cmd = five_hour_command(&bin, &enriched_path, token);
+        let mut cmd = five_hour_command(&bin, &enriched_path, &isolated_dir.0, token);
         if let Ok(Ok(out)) =
             tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
         {
@@ -3944,23 +4217,219 @@ mod tests {
     #[test]
     fn five_hour_command_pins_the_selected_token_in_the_environment() {
         let mut account = fixture_account();
+        let isolated = EphemeralClaudeConfigDir::new().unwrap();
+        let isolated_path = isolated.0.clone();
+        assert!(isolated_path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&isolated_path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
         for source in [AccountSource::OAuth, AccountSource::LocalAuto] {
             account.source = source;
             let token = access_token(&account).unwrap();
-            let cmd = five_hour_command(Path::new("synthetic-claude"), "/synthetic", token);
-            let cli_token = cmd
-                .as_std()
-                .get_envs()
-                .find(|(key, _)| *key == "CLAUDE_CODE_OAUTH_TOKEN")
-                .and_then(|(_, value)| value)
-                .and_then(|value| value.to_str());
-            assert_eq!(cli_token, Some(token));
+            let cmd = five_hour_command(
+                Path::new("synthetic-claude"),
+                "/synthetic",
+                &isolated_path,
+                token,
+            );
+            let env_val = |name: &str| {
+                cmd.as_std()
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.and_then(|v| v.to_str()))
+            };
+            assert_eq!(env_val("CLAUDE_CODE_OAUTH_TOKEN"), Some(Some(token)));
+            assert_eq!(
+                env_val("CLAUDE_CONFIG_DIR"),
+                Some(isolated_path.to_str())
+            );
+            assert_eq!(env_val("ANTHROPIC_API_KEY"), Some(None));
+            assert_eq!(env_val("ANTHROPIC_BASE_URL"), Some(None));
             assert!(cmd.as_std().get_args().all(|arg| arg != token));
         }
+        drop(isolated);
+        assert!(!isolated_path.exists());
         for value in [None, Some(" ".into())] {
             account.credentials.as_mut().unwrap().access_token = value;
             assert!(access_token(&account).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn split_brain_foreign_keychain_refreshes_vault_only_and_tracks_true_owner() {
+        const UUID_A: &str = "11111111-1111-4111-8111-111111111111";
+        const UUID_B: &str = "22222222-2222-4222-8222-222222222222";
+        let home = TempHome::new();
+        let config_path = home.0.join(".claude.json");
+        update_claude_json_file(
+            &config_path,
+            json!({
+                "accountUuid": UUID_A,
+                "organizationUuid": "org-a",
+                "emailAddress": "a@example.test",
+                "profileFetchedAt": 1000
+            }),
+        )
+        .unwrap();
+
+        let mut account_a = fixture_account();
+        account_a.id = format!("claude-oauth-{UUID_A}");
+        account_a.credentials.as_mut().unwrap().expires_at = Some(1);
+
+        let mut account_b = fixture_account();
+        account_b.id = format!("claude-oauth-{UUID_B}");
+        account_b.email = Some("b@example.test".into());
+        account_b.credentials.as_mut().unwrap().access_token = Some("b-access".into());
+        account_b.credentials.as_mut().unwrap().refresh_token = Some("b-refresh".into());
+        account_b.credentials.as_mut().unwrap().external_account_id = Some("org-b".into());
+        account_b.credentials.as_mut().unwrap().expires_at = Some(1);
+
+        let keychain_b = json!({
+            "claudeAiOauth": {
+                "accessToken": "b-access",
+                "refreshToken": "b-refresh",
+                "expiresAt": 1000,
+                "accountUuid": UUID_B,
+                "organizationUuid": "org-b"
+            }
+        });
+
+        // 1. Account A matches ~/.claude.json, but Keychain explicitly belongs to Account B:
+        //    A must refresh vault-only without failing or overwriting Keychain, and nocap must
+        //    record that Keychain actually belongs to B.
+        let writes = Cell::new(0);
+        let calls = Cell::new(0);
+        refresh_oauth_token_in(
+            Some(&home.0),
+            &mut account_a,
+            || ready(Ok(Some(("test".into(), Some(keychain_b.clone()))))),
+            |_| {
+                writes.set(writes.get() + 1);
+                ready(Ok(()))
+            },
+            |rt| {
+                assert_eq!(rt, "fixture-refresh");
+                calls.set(calls.get() + 1);
+                ready(Ok(grant()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(access_token(&account_a).unwrap(), "renewed");
+
+        let observed = effective_local_identity_at(&config_path);
+        assert_eq!(observed.account_uuid.as_deref(), Some(UUID_B));
+        assert_eq!(observed.org_uuid.as_deref(), Some("org-b"));
+
+        // 2. Refreshing Account B now recognizes it as the active Keychain owner and mirrors
+        //    its rotated token back into Keychain even while ~/.claude.json still says A.
+        refresh_oauth_token_in(
+            Some(&home.0),
+            &mut account_b,
+            || ready(Ok(Some(("test".into(), Some(keychain_b.clone()))))),
+            |line| {
+                writes.set(writes.get() + 1);
+                let hex = line.split_whitespace().last().unwrap();
+                let payload = decode_credential_json(hex.as_bytes()).unwrap();
+                assert_eq!(payload["claudeAiOauth"]["accountUuid"], UUID_B);
+                assert_eq!(payload["claudeAiOauth"]["accessToken"], "renewed");
+                assert_eq!(payload["claudeAiOauth"]["refreshToken"], "renewed-refresh");
+                ready(Ok(()))
+            },
+            |rt| {
+                assert_eq!(rt, "b-refresh");
+                ready(Ok(grant()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+        assert_eq!(access_token(&account_b).unwrap(), "renewed");
+
+        // 3. Updating ~/.claude.json (e.g. external `claude login`) invalidates the override.
+        update_claude_json_file(
+            &config_path,
+            json!({
+                "accountUuid": UUID_A,
+                "organizationUuid": "org-a",
+                "emailAddress": "a@example.test",
+                "profileFetchedAt": 2000
+            }),
+        )
+        .unwrap();
+        let after_login = effective_local_identity_at(&config_path);
+        assert_eq!(after_login.account_uuid.as_deref(), Some(UUID_A));
+        assert_eq!(after_login.org_uuid.as_deref(), Some("org-a"));
+
+        // 4. Safety check: if a conflicting Keychain entry actually shares our refresh token,
+        //    abort before spending the token instead of silently desyncing it.
+        let mut shared_conflict = keychain_b.clone();
+        shared_conflict["claudeAiOauth"]["refreshToken"] = json!("renewed-refresh");
+        let shared_calls = Cell::new(0);
+        let err = refresh_oauth_token_in(
+            Some(&home.0),
+            &mut account_a,
+            || ready(Ok(Some(("test".into(), Some(shared_conflict.clone()))))),
+            |_| ready(Ok(())),
+            |_| {
+                shared_calls.set(shared_calls.get() + 1);
+                ready(Ok(grant()))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Claude 로컬 자격 증명의 계정이 일치하지 않습니다");
+        assert_eq!(shared_calls.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn split_brain_mixed_stores_only_mirrors_matching_store() {
+        let home = active_oauth_home();
+        let disk = home.0.join(".claude/.credentials.json");
+        fs::create_dir(disk.parent().unwrap()).unwrap();
+        let foreign_file = json!({
+            "claudeAiOauth": {
+                "accessToken": "other-access",
+                "refreshToken": "other-refresh",
+                "expiresAt": 1000,
+                "accountUuid": "account-b",
+                "organizationUuid": "org-b"
+            }
+        });
+        fs::write(&disk, foreign_file.to_string()).unwrap();
+
+        let mut account = fixture_account();
+        account.credentials.as_mut().unwrap().expires_at = Some(1);
+        let matching_keychain = json!({
+            "claudeAiOauth": {
+                "accessToken": "fixture-access",
+                "refreshToken": "fixture-refresh",
+                "expiresAt": 1000,
+                "accountUuid": "account-a",
+                "organizationUuid": "org-a"
+            }
+        });
+        let writes = Cell::new(0);
+        refresh_oauth_token_in(
+            Some(&home.0),
+            &mut account,
+            || ready(Ok(Some(("test".into(), Some(matching_keychain.clone()))))),
+            |_| {
+                writes.set(writes.get() + 1);
+                ready(Ok(()))
+            },
+            |_| ready(Ok(grant())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+        assert_eq!(access_token(&account).unwrap(), "renewed");
+        // Foreign file must remain completely untouched.
+        assert_eq!(read_json(&disk), foreign_file);
     }
 
     #[tokio::test]

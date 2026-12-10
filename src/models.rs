@@ -647,6 +647,8 @@ pub struct BurnPace {
 pub struct BurnPlan {
     /// Binding deadline timestamp producing peak required daily burn pressure
     pub deadline_at: Option<DateTime<Utc>>,
+    /// Binding deadline reason: "banked_expiry" | "banked_and_weekly" | "subscription_end" | "credit_expiry" | "weekly_reset"
+    pub deadline_kind: Option<String>,
     /// Total USD to burn by `deadline_at` (firm + conditional)
     pub must_burn_usd: f64,
     /// Total tokens corresponding to `must_burn_usd`

@@ -145,8 +145,16 @@ export interface TimelineEvent {
   policy_note?: string | null;
 }
 
+export type BurnDeadlineKind =
+  | 'banked_expiry'
+  | 'banked_and_weekly'
+  | 'subscription_end'
+  | 'credit_expiry'
+  | 'weekly_reset';
+
 export interface BurnPlan {
   deadline_at: string | null;
+  deadline_kind?: BurnDeadlineKind | string | null;
   must_burn_usd: number;
   must_burn_tokens: number;
   firm_usd: number;

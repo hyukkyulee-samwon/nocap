@@ -1,10 +1,10 @@
 import { memo, useEffect, useId, useMemo, useState, type ButtonHTMLAttributes } from 'react';
-import { CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List } from 'lucide-react';
+import { ArrowLeftRight, CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List, LoaderCircle } from 'lucide-react';
 import type { ProviderKind, PublicAccount, TimelineEvent } from '../types';
 import { TEXT, type Lang } from '../i18n';
 import {
-  computeHeatLevel, formatCalendarDate, formatMoney, formatShortDate, formatTokens,
-  getLocalTimeZoneShort, maskIdentity, providerMeta, TIMELINE_HEAT_STEPS,
+  computeHeatLevel, formatBurnDeadlineReason, formatCalendarDate, formatMoney, formatShortDate,
+  formatTokens, getLocalTimeZoneShort, maskIdentity, providerMeta, TIMELINE_HEAT_STEPS,
 } from '../utils';
 
 interface Props {
@@ -14,6 +14,10 @@ interface Props {
   privacy: boolean;
   onSelectAccount: (id: string) => void;
   onToggleAutoRenew?: (acc: PublicAccount) => void;
+  /** Account id currently being switched (spinner + disables all switch buttons). */
+  activatingId?: string | null;
+  /** Opens the provider-specific switch confirmation flow from App. */
+  onActivateAccount?: (acc: PublicAccount) => void;
 }
 
 const horizons = [7, 14, 30] as const;
@@ -22,7 +26,8 @@ type SortMode = 'heat' | 'deadline';
 const storageKey = 'nocap-timeline-horizon';
 const sortStorageKey = 'nocap-timeline-sort';
 const dayMs = 86_400_000;
-const labelColumn = 'w-[196px] sm:w-[238px] shrink-0';
+const labelColumn = 'w-[228px] sm:w-[272px] shrink-0';
+const trackOffset = 'left-[228px] sm:left-[272px]';
 const pill = 'inline-flex items-center gap-1.5 rounded-full border border-(--border) bg-(--surface) px-2 py-0.5 text-[10px] font-medium leading-4';
 const danger = 'var(--danger-ink)';
 const warning = 'var(--warn-ink)';
@@ -40,6 +45,7 @@ interface BurnSummary {
   bankedIncluded: number;
   pressureUsdPerDay: number;
   deadlineDay: string | null;
+  deadlineKind: string | null;
   burnScore: number;
   /** Discrete 0..4 step index into `heatSteps`, driven by advisor `burn_score` with urgent-marker floor */
   heatLevel: 0 | 1 | 2 | 3 | 4;
@@ -224,7 +230,7 @@ function buildTimeline(
       tier: safeText(acc?.token_estimate.tier_label.split('·')[0].trim() ?? ''), items: [], deadline: Infinity,
       burn: {
         mustBurnUsd: 0, mustBurnTokens: 0, firmUsd: 0, conditionalUsd: 0,
-        bankedIncluded: 0, pressureUsdPerDay: 0, deadlineDay: null, burnScore: 0,
+        bankedIncluded: 0, pressureUsdPerDay: 0, deadlineDay: null, deadlineKind: null, burnScore: 0,
         heatLevel: 0, barHeight: 14,
       },
     };
@@ -253,6 +259,8 @@ function buildTimeline(
     let bankedIncluded: number;
     let pressureUsdPerDay: number;
     let deadlineDay: string | null = null;
+    let deadlineKind: string | null = null;
+    const subEndItem = !acc?.billing.auto_renew ? lane.items.find(e => e.kind === 'subscription_end') : undefined;
 
     if (bp) {
       mustBurnUsd = bp.must_burn_usd;
@@ -261,10 +269,17 @@ function buildTimeline(
       conditionalUsd = bp.conditional_usd;
       bankedIncluded = bp.banked_included;
       pressureUsdPerDay = bp.pressure_usd_per_day;
+      deadlineKind = bp.deadline_kind ?? null;
       if (bp.deadline_at) {
         const dlMs = timestamp(bp.deadline_at, now);
         if (Number.isFinite(dlMs)) {
           deadlineDay = 'D-' + Math.max(0, calendarDay(dlMs) - calendarDay(now));
+          if (!deadlineKind) {
+            if (subEndItem && Math.abs(subEndItem.time - dlMs) < 60_000) deadlineKind = 'subscription_end';
+            else if (bp.banked_included > 0) deadlineKind = 'banked_expiry';
+            else if (lane.items.some(e => e.kind === 'credit_expiry' && Math.abs(e.time - dlMs) < 60_000)) deadlineKind = 'credit_expiry';
+            else deadlineKind = 'weekly_reset';
+          }
         }
       }
     } else {
@@ -278,6 +293,9 @@ function buildTimeline(
       bankedIncluded = 0;
       pressureUsdPerDay = Math.round((weeklyUsd / days) * 10) / 10;
       deadlineDay = weeklyItem?.day ?? null;
+      deadlineKind = weeklyItem
+        ? (subEndItem && weeklyItem.time >= subEndItem.time ? 'subscription_end' : 'weekly_reset')
+        : null;
     }
 
     // Color depth encodes advisor priority (`burn_score`), with a 3/5 floor whenever the lane
@@ -298,6 +316,7 @@ function buildTimeline(
       bankedIncluded,
       pressureUsdPerDay,
       deadlineDay,
+      deadlineKind,
       burnScore,
       heatLevel,
       barHeight: 14,
@@ -339,6 +358,68 @@ function ProviderBadge({ provider }: { provider: ProviderKind | null }) {
     <span className="inline-flex shrink-0 items-center gap-1 rounded border border-(--border) bg-(--surface) px-1 text-[9px] font-bold tracking-wide text-(--ink-secondary)" title={meta.name}>
       <span className="size-1.5 rounded-full" style={{ background: meta.dotColor }} />{meta.short}
     </span>
+  );
+}
+
+const switchTarget: Record<ProviderKind, string> = { codex: 'Codex CLI', claude: 'Claude CLI', antigravity: 'Antigravity' };
+
+type SwitchProps = Pick<Props, 'activatingId' | 'onActivateAccount'>;
+
+function canSwitch(acc: PublicAccount | undefined, onActivateAccount: Props['onActivateAccount']): acc is PublicAccount {
+  return !!acc && acc.provider in switchTarget && acc.enabled && !acc.is_active_local && acc.has_credentials && !!onActivateAccount;
+}
+
+function ActivePill({ acc, lang }: { acc: PublicAccount; lang: Lang }) {
+  const ko = lang === 'ko';
+  const target = switchTarget[acc.provider];
+  const title = ko ? `현재 활성 ${target} 계정` : `Currently active in ${target}`;
+  return (
+    <span title={title}
+      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-px text-[10px] leading-4 font-semibold"
+      style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}>
+      <span aria-hidden="true" className="size-1.5 rounded-full" style={{ backgroundColor: 'var(--ok-ink)' }} />
+      {ko ? '활성' : 'Active'}
+      <span className="sr-only"> · {target}</span>
+    </span>
+  );
+}
+
+function switchTitle(provider: ProviderKind, name: string, ko: boolean) {
+  switch (provider) {
+    case 'codex':
+      return ko
+        ? `${name} 계정으로 전환 · ~/.codex/auth.json 교체 후 로컬 Codex 백그라운드 서버 재시작`
+        : `Switch Codex CLI to ${name} · rewrites ~/.codex/auth.json and restarts the local daemon`;
+    case 'claude':
+      return ko ? `${name} 계정으로 Claude CLI 전환 (CLI 전용)` : `Switch Claude CLI to ${name} (CLI only)`;
+    case 'antigravity':
+      return ko
+        ? `${name} 계정으로 Antigravity 전환 (앱/CLI 재시작 시 반영)`
+        : `Switch Antigravity to ${name} (restart app/CLI to apply)`;
+  }
+}
+
+/** `name` must already be privacy-masked; it is only used in tooltip / aria text. */
+function SwitchButton({ acc, name, lang, activatingId, onActivateAccount, verbose }: {
+  acc: PublicAccount; name: string; lang: Lang; verbose?: boolean;
+} & SwitchProps) {
+  const ko = lang === 'ko';
+  const target = switchTarget[acc.provider];
+  const busy = activatingId === acc.id;
+  const lockedByOther = Boolean(activatingId) && !busy;
+  const title = switchTitle(acc.provider, name, ko) + (lockedByOther ? (ko ? ' (다른 계정 전환 중)' : ' (another switch in progress)') : '');
+  const ariaLabel = busy
+    ? (ko ? `${name} 계정으로 ${target} 전환 중` : `Switching ${target} to ${name}`)
+    : title;
+  return (
+    <button type="button" disabled={Boolean(activatingId)} onClick={() => onActivateAccount?.(acc)}
+      title={title} aria-label={ariaLabel} aria-busy={busy || undefined}
+      className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-(--border-strong) bg-(--surface) px-1.5 py-px text-[10px] font-semibold text-(--ink) transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45">
+      {busy ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin" /> : <ArrowLeftRight aria-hidden="true" className="size-3" />}
+      {verbose
+        ? (busy ? (ko ? '전환 중' : 'Switching') : (ko ? `${target} 전환` : `Switch ${target}`))
+        : <span className="hidden sm:inline">{ko ? '전환' : 'Switch'}</span>}
+    </button>
   );
 }
 
@@ -456,9 +537,9 @@ function Axis({ now, horizon, guides, position, inspect, lang }: {
   );
 }
 
-function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAutoRenew, horizon }: {
+function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAutoRenew, horizon, activatingId, onActivateAccount }: {
   lane: Lane; position: Position; lang: Lang; inspect: Inspect; horizon: Horizon;
-} & Pick<Props, 'onSelectAccount' | 'onToggleAutoRenew'>) {
+} & Pick<Props, 'onSelectAccount' | 'onToggleAutoRenew'> & SwitchProps) {
   const ko = lang === 'ko';
   const acc = lane.account;
   const end = !acc?.billing.auto_renew ? lane.items.find(e => e.kind === 'subscription_end') : undefined;
@@ -495,11 +576,17 @@ function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAut
 
   const usdRounded = Math.round(lane.burn.mustBurnUsd);
   const perDayRounded = Math.round(lane.burn.pressureUsdPerDay);
-  const poolBadge = lane.burn.mustBurnUsd >= 1
-    ? `$${usdRounded} · ${perDayRounded >= 1 ? `$${perDayRounded}/${ko ? '일' : 'd'}` : '<$1'}`
+  const deadlineReason = formatBurnDeadlineReason(lane.burn.deadlineKind, lang);
+  const deadlinePrefix = lane.burn.deadlineDay
+    ? (ko ? `${lane.burn.deadlineDay}까지 ` : `By ${lane.burn.deadlineDay} · `)
+    : '';
+  const reasonSuffix = deadlineReason ? ` (${deadlineReason})` : '';
+  const poolAmount = lane.burn.mustBurnUsd >= 1
+    ? `$${usdRounded} · ${perDayRounded >= 1 ? `$${perDayRounded}/${ko ? '일' : 'd'}` : `<$1/${ko ? '일' : 'd'}`}`
     : lane.burn.mustBurnTokens > 0
       ? `~${formatTokens(lane.burn.mustBurnTokens)}`
       : '';
+  const poolBadge = poolAmount ? `${deadlinePrefix}${poolAmount}${reasonSuffix}` : '';
   const splitDetail = lane.burn.conditionalUsd >= 1
     ? ko
       ? `확정 $${Math.round(lane.burn.firmUsd)} + 재구독 조건부 리셋권 $${Math.round(lane.burn.conditionalUsd)}`
@@ -509,23 +596,36 @@ function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAut
         ? `리셋권 ${lane.burn.bankedIncluded}장 포함`
         : `incl. ${lane.burn.bankedIncluded} banked resets`
       : '';
+  const titleDeadline = lane.burn.deadlineDay
+    ? (ko
+      ? `${lane.burn.deadlineDay}${reasonSuffix}까지 `
+      : `By ${lane.burn.deadlineDay}${reasonSuffix}: `)
+    : '';
   const poolTitle = ko
-    ? `${lane.burn.deadlineDay ? `${lane.burn.deadlineDay}까지 ` : ''}소진 대상 ≈ $${usdRounded} (~${formatTokens(lane.burn.mustBurnTokens)} tok${splitDetail ? ` · ${splitDetail}` : ''}) · 하루 필요량 $${lane.burn.pressureUsdPerDay.toFixed(1)}/일 · 어드바이저 점수 ${Math.round(lane.burn.burnScore)}`
-    : `${lane.burn.deadlineDay ? `By ${lane.burn.deadlineDay}: ` : ''}Burn target ≈ $${usdRounded} (~${formatTokens(lane.burn.mustBurnTokens)} tok${splitDetail ? ` · ${splitDetail}` : ''}) · $${lane.burn.pressureUsdPerDay.toFixed(1)}/day · Score ${Math.round(lane.burn.burnScore)}`;
+    ? `${titleDeadline}소진 대상 ≈ $${usdRounded} (~${formatTokens(lane.burn.mustBurnTokens)} tok${splitDetail ? ` · ${splitDetail}` : ''}) · 하루 필요량 $${lane.burn.pressureUsdPerDay.toFixed(1)}/일 · 어드바이저 점수 ${Math.round(lane.burn.burnScore)}`
+    : `${titleDeadline}Burn target ≈ $${usdRounded} (~${formatTokens(lane.burn.mustBurnTokens)} tok${splitDetail ? ` · ${splitDetail}` : ''}) · $${lane.burn.pressureUsdPerDay.toFixed(1)}/day · Score ${Math.round(lane.burn.burnScore)}`;
   const hasFinalCycle = finalCycles.length > 0;
   return (
     <div className="relative flex border-b border-(--border) last:border-b-0" style={{ background: rowGlow }}>
       <div
         className={labelColumn + ' sticky left-0 z-20 flex flex-col items-start justify-center gap-1 bg-(--surface) py-2 pr-3 pl-4 text-left hover:bg-(--surface-subtle)'}
         style={{
-          boxShadow: `inset 3.5px 0 0 color-mix(in srgb, ${accent} ${fillMix}%, var(--surface))`,
+          boxShadow: acc?.is_active_local
+            ? `inset 3.5px 0 0 color-mix(in srgb, ${accent} ${fillMix}%, var(--surface)), inset -2px 0 0 var(--ok-ink)`
+            : `inset 3.5px 0 0 color-mix(in srgb, ${accent} ${fillMix}%, var(--surface))`,
         }}
       >
-        <button type="button" onClick={() => onSelectAccount(lane.id)}
-          title={ko ? lane.name + ' 계정 설정' : 'Account settings · ' + lane.name}
-          className="group flex w-full cursor-pointer items-center gap-1.5 text-left">
-          <ProviderBadge provider={lane.provider} /><span className="truncate text-xs font-semibold group-hover:underline">{lane.name}</span>
-        </button>
+        <div className="flex w-full min-w-0 items-center gap-1.5">
+          <button type="button" onClick={() => onSelectAccount(lane.id)}
+            title={ko ? lane.name + ' 계정 설정' : 'Account settings · ' + lane.name}
+            className="group flex min-h-6 min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left">
+            <ProviderBadge provider={lane.provider} /><span className={'min-w-0 truncate text-xs group-hover:underline ' + (acc?.is_active_local ? 'font-bold' : 'font-semibold')}>{lane.name}</span>
+          </button>
+          {acc?.is_active_local ? <ActivePill acc={acc} lang={lang} />
+            : canSwitch(acc, onActivateAccount) && (
+              <SwitchButton acc={acc} name={lane.name} lang={lang} activatingId={activatingId} onActivateAccount={onActivateAccount} />
+            )}
+        </div>
         <span className="flex w-full flex-wrap items-center gap-1 text-[10px]">
           {statusDay && (acc && onToggleAutoRenew ? (
             <button type="button" onClick={() => onToggleAutoRenew(acc)}
@@ -543,7 +643,7 @@ function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAut
           {poolBadge ? (
             <span
               title={poolTitle}
-              className="shrink-0 rounded-full px-1.5 py-px font-mono-num text-[9.5px] font-semibold"
+              className="max-w-full truncate rounded-full px-1.5 py-px font-mono-num text-[9.5px] font-semibold"
               style={{
                 background: `color-mix(in srgb, ${accent} ${Math.max(12, Math.round(fillMix * 0.28))}%, var(--surface))`,
                 color: lane.burn.heatLevel >= 3 ? accent : 'var(--ink-secondary)',
@@ -698,23 +798,33 @@ function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAut
   );
 }
 
-function Inspector({ item, lane, lang }: { item: Item; lane?: Lane; lang: Lang }) {
+function Inspector({ item, lane, lang, activatingId, onActivateAccount }: { item: Item; lane?: Lane; lang: Lang } & SwitchProps) {
   const ko = lang === 'ko';
+  const acc = lane?.account;
   const policy = policyLabel(item.policy_tag, lang);
   const burn = lane?.burn;
+  const burnReason = formatBurnDeadlineReason(burn?.deadlineKind, lang);
+  const burnReasonSuffix = burnReason ? ` (${burnReason})` : '';
   const isFinalCycle = item.kind === 'final_cycle';
   return (
     <div aria-live="polite" aria-atomic="true" className="border-t border-(--border-strong) bg-(--surface-subtle) px-4 py-3">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-        <ProviderBadge provider={item.provider} />
-        <span className="font-medium wrap-anywhere text-(--ink-secondary)">{item.account_label}</span>
+        <span className="inline-flex shrink-0 items-center gap-1.5">
+          <ProviderBadge provider={item.provider} />
+          <span className="font-medium wrap-anywhere text-(--ink-secondary)">{lane?.name ?? item.account_label}</span>
+          {acc?.is_active_local ? <ActivePill acc={acc} lang={lang} />
+            : canSwitch(acc, onActivateAccount) && (
+              <SwitchButton acc={acc} name={lane?.name ?? item.account_label} lang={lang} verbose
+                activatingId={activatingId} onActivateAccount={onActivateAccount} />
+            )}
+        </span>
         <span className="font-semibold wrap-anywhere">{item.title}</span>
         {policy && <span className={pill} style={{ color: colorFor(item) }}>{policy}</span>}
         {burn && burn.mustBurnUsd >= 1 && (
           <span className={pill + ' ml-auto font-mono-num text-(--ink-secondary)'}>
             {ko
-              ? `${burn.deadlineDay ? `${burn.deadlineDay}까지 ` : ''}소진 대상 ≈ $${Math.round(burn.mustBurnUsd)} (~${formatTokens(burn.mustBurnTokens)} tok${burn.conditionalUsd >= 1 ? ` · 확정 $${Math.round(burn.firmUsd)} + 조건부 $${Math.round(burn.conditionalUsd)}` : burn.bankedIncluded > 0 ? ` · 리셋권 ${burn.bankedIncluded}장 포함` : ''}) · $${Math.round(burn.pressureUsdPerDay)}/일`
-              : `${burn.deadlineDay ? `By ${burn.deadlineDay}: ` : ''}Burn target ≈ $${Math.round(burn.mustBurnUsd)} (~${formatTokens(burn.mustBurnTokens)} tok${burn.conditionalUsd >= 1 ? ` · firm $${Math.round(burn.firmUsd)} + cond. $${Math.round(burn.conditionalUsd)}` : burn.bankedIncluded > 0 ? ` · incl. ${burn.bankedIncluded} resets` : ''}) · $${Math.round(burn.pressureUsdPerDay)}/d`}
+              ? `${burn.deadlineDay ? `${burn.deadlineDay}까지 ` : ''}소진 대상 ≈ $${Math.round(burn.mustBurnUsd)} (~${formatTokens(burn.mustBurnTokens)} tok${burn.conditionalUsd >= 1 ? ` · 확정 $${Math.round(burn.firmUsd)} + 조건부 $${Math.round(burn.conditionalUsd)}` : burn.bankedIncluded > 0 ? ` · 리셋권 ${burn.bankedIncluded}장 포함` : ''}) · $${Math.round(burn.pressureUsdPerDay)}/일${burnReasonSuffix}`
+              : `${burn.deadlineDay ? `By ${burn.deadlineDay}: ` : ''}Burn target ≈ $${Math.round(burn.mustBurnUsd)} (~${formatTokens(burn.mustBurnTokens)} tok${burn.conditionalUsd >= 1 ? ` · firm $${Math.round(burn.firmUsd)} + cond. $${Math.round(burn.conditionalUsd)}` : burn.bankedIncluded > 0 ? ` · incl. ${burn.bankedIncluded} resets` : ''}) · $${Math.round(burn.pressureUsdPerDay)}/d${burnReasonSuffix}`}
           </span>
         )}
       </div>
@@ -777,7 +887,7 @@ function Agenda({ items, lang, onSelectAccount }: { items: Item[]; lang: Lang } 
   );
 }
 
-export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, onSelectAccount, onToggleAutoRenew }: Props) {
+export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount }: Props) {
   const t = TEXT[lang];
   const ko = lang === 'ko';
   const [horizon, setHorizon] = useState<Horizon>(initialHorizon);
@@ -794,7 +904,9 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
     [events, accounts, now, horizon, sortMode, lang, privacy],
   );
   const inspected = items.find(item => item.id === inspectedId) ?? lanes[0]?.items[0] ?? items[0];
-  const inspectedLane = inspected?.account_id ? lanes.find(l => l.id === inspected.account_id) : undefined;
+  const inspectedLane = inspected && !isGuide(inspected) && inspected.account_id
+    ? lanes.find(l => l.id === inspected.account_id)
+    : undefined;
   const position: Position = time => (time - now) / (dayMs * horizon) * 100;
   const choose = (days: Horizon) => {
     setHorizon(days);
@@ -849,26 +961,28 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
       ) : (
         <>
           <div role="region" aria-label={ko ? '계정별 타임라인' : 'Account timeline'} tabIndex={0} className="overflow-x-auto overscroll-x-contain">
-            <div className="min-w-[704px]">
+            <div className="min-w-[720px]">
               <Axis now={now} horizon={horizon} guides={guides} position={position} inspect={inspect} lang={lang} />
               <div className="relative isolate min-h-5">
-                <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-4 left-[196px] sm:left-[238px]"
+                <div aria-hidden="true" className={'pointer-events-none absolute inset-y-0 right-4 ' + trackOffset}
                   style={{ backgroundImage: 'linear-gradient(to right, var(--border) 1px, transparent 1px)', backgroundSize: 100 / horizon + '% 100%' }}>
                   <i className="absolute inset-y-0 left-0 w-0.5 bg-(--ink-secondary)" />
                   <i className="absolute inset-y-0 right-0 border-r border-(--border-strong)" />
                 </div>
-                <div className="pointer-events-none absolute inset-y-0 right-4 left-[196px] z-[1] sm:left-[238px]">
+                <div className={'pointer-events-none absolute inset-y-0 right-4 z-[1] ' + trackOffset}>
                   {guides.map(item => <EventButton key={item.id} item={item} lang={lang} inspect={inspect} tabIndex={-1}
                     className="pointer-events-auto inset-y-0 w-2 -translate-x-1/2" style={{ left: position(item.time) + '%', color: colorFor(item) }}>
                     <i className="absolute inset-y-0 left-1/2 border-l border-dashed opacity-80" />
                   </EventButton>)}
                 </div>
                 {lanes.map(lane => <LaneTrack key={lane.id} lane={lane} position={position} lang={lang} horizon={horizon}
-                  inspect={inspect} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew} />)}
+                  inspect={inspect} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew}
+                  activatingId={activatingId} onActivateAccount={onActivateAccount} />)}
               </div>
             </div>
           </div>
-          <Inspector item={inspected} lane={inspectedLane} lang={lang} />
+          <Inspector item={inspected} lane={inspectedLane} lang={lang}
+            activatingId={activatingId} onActivateAccount={onActivateAccount} />
           <Agenda items={items} lang={lang} onSelectAccount={onSelectAccount} />
         </>
       )}
