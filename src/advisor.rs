@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-const KRW_PER_USD: f64 = 1400.0;
+const KRW_PER_USD: f64 = 1450.0;
 const WEEKDAYS_KO: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
 
 macro_rules! lfmt {
@@ -212,7 +212,15 @@ fn format_tokens_short(tokens: u64) -> String {
 }
 
 fn monthly_cost_usd(billing: &BillingInfo) -> Option<f64> {
-    billing.monthly_cost.map(|c| match billing.currency.as_deref() { Some("KRW" | "₩") => c / KRW_PER_USD, _ => c })
+    billing.monthly_cost.map(|c| if is_krw(billing.currency.as_deref()) { c / KRW_PER_USD } else { c })
+}
+#[inline] fn is_krw(cur: Option<&str>) -> bool { cur.map(str::trim).is_some_and(|c| c == "₩" || c.eq_ignore_ascii_case("krw")) }
+fn global_reset_within_24h(ur: &UpcomingGlobalReset, now: DateTime<Utc>) -> bool {
+    match (ur.target_at, ur.end_at) {
+        (Some(t), _) => hours_until(t, now) <= 24.0,
+        (None, Some(end)) => end > now && hours_until(end, now) <= 24.0,
+        (None, None) => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -263,6 +271,8 @@ fn compute_burn_plan(
 ) -> Option<BurnPlan> {
     let wk_dl = weekly_win.and_then(|w| w.resets_at).filter(|r| *r > now).map(|r| sub_end_at.map_or(r, |e| r.min(e)));
     let active_sub_end = sub_end_at.filter(|e| *e > now);
+    // Non-renewing account whose weekly reset lands before the cutoff: a fresh 100% refill (timeline `final_cycle`) also expires at sub end.
+    let final_refill = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && active_sub_end.is_some_and(|e| r < e));
     let active_prepaid_dl = prepaid_deadline.filter(|d| *d > now && prepaid_usd > 0.0);
 
     let mut banked_entries: Vec<(DateTime<Utc>, bool, bool)> = Vec::with_capacity(banked.len());
@@ -295,10 +305,11 @@ fn compute_burn_plan(
         }
         let banked_included = b_firm + b_cond;
         let has_wk = wk_dl.is_some_and(|w| w <= dl) || active_sub_end.is_some_and(|e| e <= dl);
-        let firm_usd = if has_wk { weekly_rem_usd } else { 0.0 } + weekly_value_usd * b_firm as f64
+        let refill = final_refill && active_sub_end.is_some_and(|e| e <= dl);
+        let firm_usd = if has_wk { weekly_rem_usd } else { 0.0 } + weekly_value_usd * (b_firm + usize::from(refill)) as f64
             + if active_prepaid_dl.is_some_and(|pd| pd <= dl) { prepaid_usd } else { 0.0 };
         let conditional_usd = weekly_value_usd * b_cond as f64;
-        let must_tok = (if has_wk { weekly_rem_tok } else { 0 }).saturating_add(weekly_capacity_tokens.saturating_mul(banked_included as u64));
+        let must_tok = (if has_wk { weekly_rem_tok } else { 0 }).saturating_add(weekly_capacity_tokens.saturating_mul((banked_included + usize::from(refill)) as u64));
         let must_usd = firm_usd + conditional_usd;
         if must_usd <= 0.0 && must_tok == 0 { continue; }
 
@@ -384,11 +395,15 @@ fn build_token_estimate(
         buckets
     } else { Vec::new() };
 
-    let burn_pace = (!daily_history_7d.is_empty()).then(|| {
-        let avg_daily = (daily_history_7d.iter().map(|b| b.tokens).sum::<u64>() as f64 / daily_history_7d.len() as f64).round() as u64;
+    let burn_pace = (!subscription_ended && !daily_history_7d.is_empty()).then(|| {
+        // Buckets omit zero-usage days: average over every elapsed day since the first bucket (≤7), not just active ones.
+        let span = daily_history_7d.iter().filter_map(|b| NaiveDate::parse_from_str(&b.date, "%Y-%m-%d").ok()).min()
+            .map_or(7, |first| (now.date_naive() - first).num_days() + 1).clamp(1, 7);
+        let avg_daily = (daily_history_7d.iter().map(|b| b.tokens).sum::<u64>() as f64 / span as f64).round() as u64;
         let rem_tok = remaining_weekly_tokens.unwrap_or(0);
-        let days_left = weekly_win.and_then(|w| w.resets_at).filter(|r| *r > now)
-            .map(|r| ((r - now).num_minutes() as f64 / 1440.0).max(0.25)).unwrap_or(7.0);
+        let deadline = weekly_win.and_then(|w| w.resets_at).filter(|r| *r > now).map(|r| sub_end_at.map_or(r, |e| r.min(e)))
+            .or_else(|| sub_end_at.filter(|e| *e > now));
+        let days_left = deadline.map(|d| ((d - now).num_minutes() as f64 / 1440.0).max(0.25)).unwrap_or(7.0);
         let projected_waste = rem_tok.saturating_sub((avg_daily as f64 * days_left).round() as u64);
         let projected_days_to_empty = (avg_daily > 0).then(|| round1(rem_tok as f64 / avg_daily as f64));
         let status = if projected_waste > weekly_capacity_tokens / 10 { "under_burning" }
@@ -748,8 +763,7 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
         if let Some(hrs) = s.earliest_banked_hours.filter(|h| *h <= 168.0) {
             if s.has_usable_quota { score += if hrs <= 72.0 { 10.0 } else { 6.0 }; }
             if s.has_usable_quota || s.has_usable_banked_now {
-                let global_24h = s.active_global_reset.is_some_and(|ur| ur.target_at.map_or(true, |t| (t - s.now).num_minutes() as f64 / 60.0 <= 24.0));
-                if global_24h || (hrs <= 24.0 && s.sub_end_hours().is_some_and(|end| hrs < end)) {
+                if s.active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, s.now)) || (hrs <= 24.0 && s.sub_end_hours().is_some_and(|end| hrs < end)) {
                     if let Some((_, tip)) = &mut primary_action { tip.push(' '); tip.push_str(notes.claude_forfeit); }
                 } else {
                     let tip = loc(ko, "남은 유료 주간 한도를 소진한 뒤 구독이 끝나기 전에 리셋권을 사용하세요.", "Use any remaining weekly quota, then trigger the Banked Resets before the subscription ends.");
@@ -1017,7 +1031,7 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
             total_remaining_weekly_value_usd += token_est.remaining_weekly_value_usd.unwrap_or(0.0);
             total_available_value_usd += token_est.total_available_value_usd.unwrap_or(0.0);
             if let Some(cost) = acc.billing.monthly_cost {
-                match acc.billing.currency.as_deref().unwrap_or("USD") { "KRW" | "₩" => monthly_cost_krw += cost, _ => monthly_cost_usd_sum += cost }
+                if is_krw(acc.billing.currency.as_deref()) { monthly_cost_krw += cost } else { monthly_cost_usd_sum += cost }
             } else if token_est.effective_monthly_usd > 0.0 { monthly_cost_usd_sum += token_est.effective_monthly_usd; }
         }
 
@@ -1031,10 +1045,10 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
         let active_global_reset = news.upcoming_resets.iter().find(|ur| {
             ur.provider == acc.provider && match (ur.target_at, ur.end_at) {
                 (Some(t), _) => t > now && sub_end_at.is_none_or(|end| t < end),
-                (None, Some(end)) => end > now, (None, None) => false,
+                (None, Some(end)) => end > now && sub_end_at.is_none_or(|s| end < s), (None, None) => false,
             }
         });
-        let global_24h = active_global_reset.is_some_and(|ur| ur.target_at.map_or(true, |t| (t - now).num_minutes() as f64 / 60.0 <= 24.0));
+        let global_24h = active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, now));
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
         let has_usable_banked_now = !subscription_ended && !global_24h && banked.iter().any(|b| {
@@ -1730,7 +1744,7 @@ mod tests {
         let bp = |id: &str| d.accounts.iter().find(|a| a.id == id).unwrap().token_estimate.burn_plan.as_ref().unwrap();
         let (bp1, bp2, bp3) = (bp("codex-ending"), bp("codex-renewing"), bp("claude-banked-soon"));
         assert_eq!((bp1.deadline_kind.as_deref(), bp2.deadline_kind.as_deref(), bp3.deadline_kind.as_deref(), bp1.banked_included, bp3.banked_included), (Some("subscription_end"), Some("weekly_reset"), Some("banked_expiry"), 2, 1));
-        assert!((30.0..=40.0).contains(&bp1.firm_usd) && (225.0..=236.0).contains(&bp1.conditional_usd) && (bp1.must_burn_usd - (bp1.firm_usd + bp1.conditional_usd)).abs() <= 0.2);
+        assert!((145.0..=156.0).contains(&bp1.firm_usd) && (225.0..=236.0).contains(&bp1.conditional_usd) && (bp1.must_burn_usd - (bp1.firm_usd + bp1.conditional_usd)).abs() <= 0.2);
         assert!(bp1.pressure_usd_per_day > bp2.pressure_usd_per_day * 1.6 && d.recommendations[0].account_id == "codex-ending");
     }
 
@@ -1743,6 +1757,48 @@ mod tests {
         let fc = event(&d, "codex-final", "final_cycle");
         assert_eq!(fc.policy_tag.as_deref(), Some("forfeit_on_cancel"));
         assert!(fc.nominal_at.unwrap() < fc.at && fc.value_usd.is_some_and(|v| (110.0..120.0).contains(&v)));
+        let (bp, end) = (d.accounts[0].token_estimate.burn_plan.as_ref().unwrap(), event(&d, "codex-final", "subscription_end"));
+        assert_eq!((bp.deadline_kind.as_deref(), bp.deadline_at, bp.must_burn_tokens > d.accounts[0].token_estimate.weekly_capacity_tokens), (Some("subscription_end"), Some(fc.at), true));
+        assert!((bp.firm_usd - end.value_usd.unwrap() - d.accounts[0].token_estimate.remaining_weekly_value_usd.unwrap()).abs() <= 0.2);
+    }
+
+    #[test]
+    fn burn_pace_counts_zero_usage_days_and_respects_subscription_end() {
+        let now = policy_now();
+        let mut acc = make_account_at(now, "codex-pace", Codex, "Pro", 80.0, 120, &[]);
+        acc.billing.custom_weekly_tokens = Some(1_000_000_000);
+        acc.profile_stats = Some(UsageProfileStats { daily_tokens_7d: vec![DailyTokenBucket { date: (now - Duration::days(6)).date_naive().to_string(), tokens: 700_000_000 }], ..Default::default() });
+        let pace = |a: &AccountRecord| policy_dashboard(vec![a.clone()], "en").accounts[0].token_estimate.burn_pace.clone();
+        let p = pace(&acc).unwrap();
+        assert_eq!((p.avg_daily_tokens, p.status.as_str(), p.projected_waste_tokens), (100_000_000, "under_burning", 300_000_000));
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some(billing_iso(2));
+        let p = pace(&acc).unwrap();
+        assert!((390_000_000..=410_000_000).contains(&p.required_daily_tokens) && p.projected_waste_tokens >= 590_000_000, "{p:?}");
+        let mut ended = ending(Codex, -1, &[]);
+        (ended.billing.renewal_day, ended.profile_stats) = (Some(20), acc.profile_stats.clone());
+        assert!(pace(&ended).is_none());
+    }
+
+    #[test]
+    fn global_reset_with_only_end_at_needs_a_near_end_before_subscription_cutoff() {
+        let now = policy_now();
+        let at = |h: Option<i64>| h.map(|h| now + Duration::hours(h));
+        let r = |t, e| global_reset_within_24h(&reset_signal("s", Codex, at(t), at(e)), now);
+        assert_eq!((r(None, Some(72)), r(None, Some(20)), r(None, Some(-1)), r(Some(10), None), r(None, None)), (false, true, false, true, false));
+        let boosted = |acc: AccountRecord| {
+            let news = NewsSnapshot { upcoming_resets: vec![reset_signal("s", Codex, None, at(Some(72)))], ..Default::default() };
+            build_dashboard_at(&PersistedStore { accounts: vec![acc], ..Default::default() }, news, "en", now).recommendations.iter().flat_map(|r| &r.reasons).any(|r| r.contains("Official Global Reset"))
+        };
+        assert!(boosted(make_account_at(now, "codex", Codex, "Pro", 60.0, 120, &[])) && !boosted(ending(Codex, 1, &[])));
+    }
+
+    #[test]
+    fn krw_currency_matching_is_trimmed_case_insensitive_at_1450() {
+        let mut b = BillingInfo { monthly_cost: Some(29_000.0), currency: Some(" krw ".into()), ..Default::default() };
+        assert_eq!(monthly_cost_usd(&b), Some(20.0));
+        b.currency = Some("₩".into());
+        assert_eq!(monthly_cost_usd(&b), Some(20.0));
     }
 
     #[test]
