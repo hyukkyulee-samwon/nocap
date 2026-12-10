@@ -79,8 +79,10 @@ pub fn claude_plan_is_explicit_ultra(plan: Option<&str>, billing_plan: Option<&s
     [plan, billing_plan].into_iter().flatten().any(|s| s.to_ascii_lowercase().contains("ultra"))
 }
 
+pub const KRW_PER_USD: f64 = 1450.0;
+pub fn is_krw_currency(currency: Option<&str>) -> bool { currency.map(str::trim).is_some_and(|c| c.eq_ignore_ascii_case("krw") || c == "₩") }
 pub fn billing_monthly_cost_usd(monthly_cost: Option<f64>, currency: Option<&str>) -> Option<f64> {
-    monthly_cost.map(|c| match currency.map(str::trim) { Some(cur) if cur.eq_ignore_ascii_case("krw") || cur == "₩" => c / 1450.0, _ => c })
+    monthly_cost.map(|c| if is_krw_currency(currency) { c / KRW_PER_USD } else { c })
 }
 
 pub fn claude_plan_is_200_tier(plan: Option<&str>, billing_plan: Option<&str>, monthly_cost_usd: Option<f64>) -> bool {
@@ -167,7 +169,7 @@ impl Default for AutoStart5hSettings {
 pub struct AutoRedeemBankedSettings { pub enabled: bool, pub lead_minutes: u32, pub claude: bool, pub codex: bool }
 
 impl AutoRedeemBankedSettings {
-    pub fn normalized_lead_minutes(&self) -> u32 { self.lead_minutes.clamp(1, 60) }
+    pub fn normalized_lead_minutes(&self) -> u32 { self.lead_minutes.clamp(1, 30) }
     pub fn provider_enabled(&self, provider: ProviderKind) -> bool {
         self.enabled && match provider { ProviderKind::Claude => self.claude, ProviderKind::Codex => self.codex, ProviderKind::Antigravity => false }
     }
@@ -464,6 +466,15 @@ pub struct DashboardResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub api_credit_summaries: Vec<ApiCreditAccountSummary>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AutoRedeemStatusSummary {
+    pub armed_count: usize, pub keep_awake_active: bool,
+    pub next_credit_label: Option<String>, pub next_account_label: Option<String>, pub next_provider: Option<ProviderKind>,
+    pub next_expires_at: Option<DateTime<Utc>>, pub next_trigger_at: Option<DateTime<Utc>>,
+    pub next_usable_now: bool, pub next_has_usage: bool, pub next_skip_reason: Option<String>,
+    pub last_attempt_at: Option<DateTime<Utc>>, pub last_attempt_outcome: Option<String>, pub last_attempt_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyQuotaDelta { pub date: String, pub used_pct_delta: f64 }
 
@@ -483,6 +494,8 @@ pub struct PersistedStore {
     #[serde(default)] pub auto_start_5h: AutoStart5hSettings,
     #[serde(default, skip_serializing_if = "is_default_auto_redeem_banked")] pub auto_redeem_banked: AutoRedeemBankedSettings,
     #[serde(default = "default_true")] pub auto_failover_codex: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_failover_claude: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_failover_antigravity: Option<bool>,
     #[serde(default)] pub telegram: TelegramSettings,
     #[serde(default = "default_menu_bar_mode")] pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")] pub sync_interval_mins: u32,
@@ -491,6 +504,17 @@ pub struct PersistedStore {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub default_country: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub api_credit_vaults: HashMap<String, ApiCreditVaultMeta>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub active_api_accounts: HashMap<ProviderKind, String>,
+}
+
+impl PersistedStore {
+    /// `auto_failover_codex` is the legacy master switch; optional per-provider overrides win when set.
+    pub fn auto_failover_enabled(&self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Codex => self.auto_failover_codex,
+            ProviderKind::Claude => self.auto_failover_claude.unwrap_or(self.auto_failover_codex),
+            ProviderKind::Antigravity => self.auto_failover_antigravity.unwrap_or(self.auto_failover_codex),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -532,5 +556,25 @@ mod session_mode_tests {
         ] {
             assert_eq!(mk_acc(p, s, plan, krw, has_5h).session_5h_mode(), expected);
         }
+    }
+
+    #[test]
+    fn fx_rate_lead_clamp_and_failover_toggles_roundtrip() {
+        assert_eq!(KRW_PER_USD, 1450.0);
+        assert!((billing_monthly_cost_usd(Some(29_000.0), Some(" krw ")).unwrap() - 20.0).abs() < 1e-9);
+        assert!((billing_monthly_cost_usd(Some(145_000.0), Some("₩")).unwrap() - 100.0).abs() < 1e-9);
+        assert!((billing_monthly_cost_usd(Some(20.0), Some("USD")).unwrap() - 20.0).abs() < 1e-9);
+
+        assert_eq!(AutoRedeemBankedSettings { lead_minutes: 0, ..Default::default() }.normalized_lead_minutes(), 1);
+        assert_eq!(AutoRedeemBankedSettings::default().normalized_lead_minutes(), 3);
+        assert_eq!(AutoRedeemBankedSettings { lead_minutes: 99, ..Default::default() }.normalized_lead_minutes(), 30);
+
+        // Legacy JSON without per-provider failover flags inherits auto_failover_codex cleanly and omits Nones on serialize
+        let mut s: PersistedStore = serde_json::from_str(r#"{"accounts":[],"promo_events":[],"auto_failover_codex":true}"#).unwrap();
+        assert!(s.auto_failover_enabled(ProviderKind::Codex) && s.auto_failover_enabled(ProviderKind::Claude) && s.auto_failover_enabled(ProviderKind::Antigravity));
+        let wire = serde_json::to_string(&s).unwrap();
+        assert!(!wire.contains("auto_failover_claude") && !wire.contains("auto_failover_antigravity"));
+        s.auto_failover_claude = Some(false);
+        assert!(!s.auto_failover_enabled(ProviderKind::Claude) && s.auto_failover_enabled(ProviderKind::Codex));
     }
 }
