@@ -294,7 +294,7 @@ impl ApiCreditsManager {
         &self, store: &Store, account_id: &str, provider: ProviderKind, raw_key: &str, verified_models: Vec<String>,
     ) -> Result<String, String> {
         let hint = self.save_key(account_id, raw_key).await?;
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let now = Utc::now();
         let cycle = snapshot.accounts.iter().find(|a| a.id == account_id)
             .map(|a| current_cycle_key(a, &snapshot, now))
@@ -356,7 +356,7 @@ impl ApiCreditsManager {
         }
         if skip_codex { by_provider.remove(&ProviderKind::Codex); }
 
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let pool = build_credit_pool(&snapshot, Utc::now());
         let (mut imported, mut skipped_ambiguous, mut scanned_candidates) = (0, 0, 0);
         let mut to_verify = Vec::new();
@@ -393,7 +393,7 @@ impl ApiCreditsManager {
 
         for (provider, account_id, key, models) in verified {
             let Some(models) = models else { continue };
-            let fresh = store.snapshot().await;
+            let fresh = store.snapshot_arc().await;
             if !has_existing_key(&fresh, provider)
                 && self.persist_verified_key(store, &account_id, provider, &key, models).await.is_ok()
             {
@@ -427,7 +427,7 @@ impl ApiCreditsManager {
     }
 
     pub async fn persist_verified_admin_key(&self, store: &Store, account_id: &str, raw_key: &str) -> Result<(String, f64), String> {
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let acc = snapshot.accounts.iter().find(|a| a.id == account_id).cloned().ok_or("계정을 찾을 수 없습니다.")?;
         let trimmed = validate_admin_key_for_provider(acc.provider, raw_key)?;
         let now = Utc::now();
@@ -485,7 +485,7 @@ impl ApiCreditsManager {
     }
 
     pub async fn sync_account_admin_costs(&self, store: &Store, account_id: &str) -> Result<f64, String> {
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let acc = snapshot.accounts.iter().find(|a| a.id == account_id && a.enabled).cloned().ok_or("계정을 찾을 수 없습니다.")?;
         if !matches!(acc.provider, ProviderKind::Codex | ProviderKind::Claude) {
             return Err("이 서비스는 공식 Admin API 비용 조회를 지원하지 않습니다. 웹 콘솔 잔액 동기화를 사용해 주세요.".into());
@@ -496,7 +496,7 @@ impl ApiCreditsManager {
     }
 
     pub async fn sync_all_admin_costs(&self, store: &Store) -> (usize, usize) {
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let now = Utc::now();
         let targets: Vec<_> = snapshot.accounts.iter()
             .filter(|a| a.enabled && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)
@@ -534,7 +534,7 @@ impl ApiCreditsManager {
     pub async fn recent_calls(&self) -> Vec<RecentApiCall> { self.recent_calls.read().await.iter().cloned().collect() }
 
     pub async fn prepare_claude_harness_session(&self, store: &Store, thread_id: &str, selector: &str) -> Result<(String, String, String), String> {
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let explicit = (selector != "auto").then_some(selector);
         let candidates = select_candidates(&snapshot, Some(ProviderKind::Claude), explicit, Utc::now());
         if candidates.is_empty() {
@@ -573,7 +573,7 @@ impl ApiCreditsManager {
         input_tokens: u64, output_tokens: u64, est_cost_usd: f64, latency_ms: u64, status: u16, failovers: usize,
     ) {
         let at = Utc::now();
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let Some(acc) = snapshot.accounts.iter().find(|a| a.id == account_id) else { return };
         let cycle = current_cycle_key(acc, &snapshot, at);
         let previous = snapshot.api_credit_vaults.get(account_id).and_then(|m| m.cycle_key.as_deref());
@@ -616,7 +616,7 @@ impl ApiCreditsManager {
     }
 
     pub async fn mark_exhausted(&self, store: &Store, account_id: &str, reason: &str) {
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let Some(acc) = snapshot.accounts.iter().find(|a| a.id == account_id) else { return };
         let cycle = current_cycle_key(acc, &snapshot, Utc::now());
         let _ = store.update_api_credit_vault(account_id, |slot| {
@@ -688,7 +688,7 @@ impl ApiCreditsManager {
             Some(explicit) if explicit.is_empty() => return Err((StatusCode::BAD_REQUEST, "비교할 서비스를 1개 이상 선택해 주세요.".into())),
             Some(explicit) => explicit.clone(),
             None => {
-                let pool = build_credit_pool(&store.snapshot().await, Utc::now());
+                let pool = build_credit_pool(&*store.snapshot_arc().await, Utc::now());
                 [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity].into_iter()
                     .filter(|p| pool.iter().any(|a| a.provider == *p && a.has_key && !a.exhausted))
                     .map(|p| StudioTarget { provider: Some(p), account_id: None, model: None })
@@ -749,7 +749,7 @@ impl ApiCreditsManager {
     async fn run_studio_image(&self, store: &Store, req: &StudioRunRequest) -> Result<StudioRunResponse, (StatusCode, String)> {
         let prompt = req.messages.last().map(|m| m.content.trim().to_owned()).filter(|s| !s.is_empty())
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "이미지 프롬프트를 입력해 주세요.".into()))?;
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let explicit = req.account_id.as_deref().filter(|s| !s.is_empty() && *s != "auto");
         let candidates = self.available_candidates(select_candidates(&snapshot, Some(ProviderKind::Codex), explicit, Utc::now()), explicit.is_some()).await?;
         if candidates.is_empty() {
@@ -781,7 +781,7 @@ impl ApiCreditsManager {
 
     async fn run_single_chat_target(&self, store: &Store, req: &StudioRunRequest, target: &StudioTarget) -> Result<StudioResultItem, (StatusCode, String)> {
         if req.messages.is_empty() { return Err((StatusCode::BAD_REQUEST, "메시지를 입력해 주세요.".into())); }
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let explicit = target.account_id.as_deref().filter(|s| !s.is_empty() && *s != "auto");
         let provider_filter = target.provider.or_else(|| target.model.as_deref().and_then(infer_provider_from_model));
         let candidates = self.available_candidates(select_candidates(&snapshot, provider_filter, explicit, Utc::now()), explicit.is_some()).await?;
@@ -895,9 +895,9 @@ impl ApiCreditsManager {
         if !request.payload.is_object() { return Err("Native stream payload must be a JSON object".into()); }
         let provider = request.provider;
         let (candidates, vaults) = {
-            let snap = store.snapshot().await;
+            let snap = store.snapshot_arc().await;
             let sel = (request.selector != "auto").then_some(request.selector);
-            (select_candidates_preferred_first(&snap, provider, sel, Utc::now()), snap.api_credit_vaults)
+            (select_candidates_preferred_first(&snap, provider, sel, Utc::now()), snap.api_credit_vaults.clone())
         };
         let candidates = self.available_candidates(candidates, false).await.map_err(|(_, m)| m)?;
         let mut last_error = format!("No eligible {} API credit account", provider.display_name());
@@ -975,12 +975,36 @@ impl ApiCreditsManager {
     pub async fn proxy_request(
         &self, store: Arc<Store>, kind: ProxyKind, auth: ProxyAuth, headers: HeaderMap, body_bytes: Bytes,
     ) -> axum::response::Response {
+        self.proxy_dispatch(store, kind, auth, headers, body_bytes, None).await
+    }
+
+    /// OpenAI-compatible `POST /v1/embeddings` (Gemini embedding models → Google's OpenAI-compat endpoint, else OpenAI).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn proxy_embeddings(&self, store: Arc<Store>, auth: ProxyAuth, headers: HeaderMap, body_bytes: Bytes) -> axum::response::Response {
+        self.proxy_dispatch(store, ProxyKind::OpenAiEmbeddings, auth, headers, body_bytes, None).await
+    }
+
+    /// Google-native `POST /v1beta/models/{*rest}` passthrough (`generateContent`, `streamGenerateContent`, `embedContent`, …)
+    /// on pooled Gemini API credit keys with the same failover, spend and latency tracking as the OpenAI/Anthropic proxy.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn proxy_gemini_native(&self, store: Arc<Store>, auth: ProxyAuth, headers: HeaderMap, rest: &str, body_bytes: Bytes) -> axum::response::Response {
+        let Some(target) = parse_gemini_native_path(rest) else {
+            return proxy_json_err(StatusCode::NOT_FOUND, "nocap_unsupported_endpoint", "Expected /v1beta/models/{model}:{generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents}");
+        };
+        self.proxy_dispatch(store, ProxyKind::GeminiNative, auth, headers, body_bytes, Some(target)).await
+    }
+
+    async fn proxy_dispatch(
+        &self, store: Arc<Store>, kind: ProxyKind, auth: ProxyAuth, headers: HeaderMap, body_bytes: Bytes, native: Option<(String, &'static str)>,
+    ) -> axum::response::Response {
         let mut candidate_body: Value = match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(v) if v.is_object() => v,
             _ => return proxy_json_err(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be a valid JSON object"),
         };
-        let model = candidate_body["model"].as_str().unwrap_or("").trim().to_owned();
-        let streaming = candidate_body["stream"].as_bool().unwrap_or(false);
+        let native_method = native.as_ref().map(|(_, m)| *m);
+        let model = native.as_ref().map_or_else(|| candidate_body["model"].as_str().unwrap_or("").trim().to_owned(), |(m, _)| m.clone());
+        let streaming = native_method.map_or_else(|| candidate_body["stream"].as_bool().unwrap_or(false), |m| m == "streamGenerateContent");
+        let count_only = matches!(kind, ProxyKind::AnthropicCountTokens) || native_method == Some("countTokens");
         let (source_tag, session_selector) = match &auth {
             ProxyAuth::LocalClient => ("proxy", None),
             ProxyAuth::ClaudeSession { selector, .. } => ("claude_harness", Some(selector.as_str())),
@@ -990,7 +1014,7 @@ impl ApiCreditsManager {
             Some(sel) => Some(sel),
             None => header_str(&headers, "x-nocap-account").filter(|s| !s.is_empty() && *s != "auto"),
         };
-        let (provider, upstream_url, translate) = proxy_route(kind, &model);
+        let (provider, upstream_url, translate) = proxy_route(kind, &native_method.map_or_else(|| model.clone(), |m| format!("{model}:{m}")));
         if matches!(auth, ProxyAuth::ClaudeSession { .. }) && provider != ProviderKind::Claude {
             return proxy_json_err(StatusCode::FORBIDDEN, "nocap_forbidden", "Claude session proxy token is restricted to Anthropic endpoints");
         }
@@ -1012,7 +1036,7 @@ impl ApiCreditsManager {
             body_bytes
         };
 
-        let snapshot = store.snapshot().await;
+        let snapshot = store.snapshot_arc().await;
         let candidates = match self.available_candidates(select_candidates(&snapshot, Some(provider), explicit_account, Utc::now()), explicit_account.is_some()).await {
             Ok(c) => c,
             Err((status, msg)) => return proxy_json_err(status, "rate_limit_error", &msg),
@@ -1047,6 +1071,7 @@ impl ApiCreditsManager {
                         let b = rb.header("x-api-key", &key).header("anthropic-version", &anthropic_version);
                         if let Some(beta) = anthropic_beta.as_deref() { b.header("anthropic-beta", beta) } else { b }
                     }
+                    ProviderKind::Antigravity if native.is_some() => rb.header("x-goog-api-key", &key),
                     ProviderKind::Codex | ProviderKind::Antigravity => {
                         let b = rb.bearer_auth(&key);
                         if let Some(beta) = openai_beta.as_deref() { b.header("openai-beta", beta) } else { b }
@@ -1141,14 +1166,14 @@ impl ApiCreditsManager {
             let raw_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             let usage = extract_json_usage(&raw_val);
             let est = match kind {
-                ProxyKind::AnthropicCountTokens => 0.0,
+                _ if count_only => 0.0,
                 ProxyKind::OpenAiImages => {
                     let n = raw_val["data"].as_array().map(Vec::len).or_else(|| candidate_body["n"].as_u64().map(|x| x as usize)).unwrap_or(1).max(1);
                     estimate_image_cost_usd(&raw_val, candidate_body["quality"].as_str().unwrap_or("medium"), candidate_body["size"].as_str().unwrap_or("1024x1024"), n)
                 }
                 _ => estimate_cost_usd_usage(provider, &model, usage),
             };
-            if !matches!(kind, ProxyKind::AnthropicCountTokens) {
+            if !count_only {
                 let _ = spend_guard(0).spawn_record(usage, est).await;
             }
             let out_bytes = if translate {
@@ -1169,8 +1194,14 @@ fn proxy_route(kind: ProxyKind, model: &str) -> (ProviderKind, String, bool) {
         ProxyKind::OpenAiChat => (ProviderKind::Codex, format!("{OPENAI_API_BASE}/v1/chat/completions"), false),
         ProxyKind::OpenAiResponses => (ProviderKind::Codex, format!("{OPENAI_API_BASE}/v1/responses"), false),
         ProxyKind::OpenAiImages => (ProviderKind::Codex, format!("{OPENAI_API_BASE}/v1/images/generations"), false),
+        ProxyKind::OpenAiEmbeddings if model.starts_with("gemini-") || model.starts_with("text-embedding-004") => (ProviderKind::Antigravity, format!("{GEMINI_API_BASE}/v1beta/openai/embeddings"), false),
+        ProxyKind::OpenAiEmbeddings => (ProviderKind::Codex, format!("{OPENAI_API_BASE}/v1/embeddings"), false),
         ProxyKind::AnthropicMessages => (ProviderKind::Claude, format!("{ANTHROPIC_API_BASE}/v1/messages"), false),
         ProxyKind::AnthropicCountTokens => (ProviderKind::Claude, format!("{ANTHROPIC_API_BASE}/v1/messages/count_tokens"), false),
+        ProxyKind::GeminiNative => (ProviderKind::Antigravity, match model.split_once(':') {
+            Some((m, "streamGenerateContent")) => format!("{GEMINI_API_BASE}/v1beta/models/{m}:streamGenerateContent?alt=sse"),
+            _ => format!("{GEMINI_API_BASE}/v1beta/models/{model}"),
+        }, false),
     }
 }
 
@@ -1213,7 +1244,7 @@ fn scan_shell_profiles() -> (Vec<(ProviderKind, String)>, bool) {
     const MAX_PROFILE_BYTES: u64 = 262_144;
     let (mut found, mut saw_third_party) = (Vec::new(), false);
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return (found, saw_third_party); };
-    for rel in [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".env"] {
+    for rel in [".zshenv", ".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".env", ".config/fish/config.fish"] {
         let path = home.join(rel);
         let Ok(pre) = std::fs::metadata(&path) else { continue };
         if !pre.is_file() || pre.len() > MAX_PROFILE_BYTES { continue; }
@@ -1230,8 +1261,20 @@ fn scan_shell_profiles() -> (Vec<(ProviderKind, String)>, bool) {
     (found, saw_third_party)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
-pub enum ProxyKind { OpenAiChat, OpenAiResponses, OpenAiImages, AnthropicMessages, AnthropicCountTokens }
+pub enum ProxyKind { OpenAiChat, OpenAiResponses, OpenAiImages, OpenAiEmbeddings, AnthropicMessages, AnthropicCountTokens, GeminiNative }
+
+#[cfg_attr(not(test), allow(dead_code))]
+const GEMINI_NATIVE_METHODS: &[&str] = &["generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents"];
+
+/// `/v1beta/models/{model}:{method}` tail → validated `(model, method)`; rejects traversal and unknown verbs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_gemini_native_path(rest: &str) -> Option<(String, &'static str)> {
+    let (model, method) = rest.trim_start_matches('/').rsplit_once(':')?;
+    let method = GEMINI_NATIVE_METHODS.iter().copied().find(|m| *m == method)?;
+    Some((validate_gemini_model_id(model).ok()?, method))
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -2329,11 +2372,16 @@ pub fn validate_discovered_key_for_provider(provider: ProviderKind, raw: &str) -
 fn parse_shell_assignment(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') { return None; }
-    let assignment = if let Some(rest) = trimmed.strip_prefix("export") {
-        if !rest.chars().next()?.is_ascii_whitespace() { return None; }
-        rest.trim_start()
-    } else { trimmed };
-    let (raw_name, raw_val) = assignment.split_once('=')?;
+    let keyword = |kw: &str| trimmed.strip_prefix(kw).filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace())).map(str::trim_start);
+    let (raw_name, raw_val) = if let Some(mut rest) = keyword("set") {
+        // fish: `set [-gx|-Ux|--export …] NAME VALUE`
+        while rest.starts_with('-') { rest = rest.split_once(char::is_whitespace)?.1.trim_start(); }
+        rest.split_once(char::is_whitespace)?
+    } else {
+        let exported = keyword("export");
+        if exported.is_none() && trimmed.starts_with("export") { return None; }
+        exported.unwrap_or(trimmed).split_once('=')?
+    };
     let val_start = raw_val.trim_start();
     let val = if let Some(rest) = val_start.strip_prefix('"') { &rest[..rest.find('"')?] }
         else if let Some(rest) = val_start.strip_prefix('\'') { &rest[..rest.find('\'')?] }
@@ -2596,11 +2644,13 @@ fn estimate_image_cost_usd(body: &Value, quality: &str, size: &str, count: usize
 pub fn estimate_cost_usd_usage(provider: ProviderKind, model: &str, usage: ApiUsage) -> f64 {
     let m = model.to_ascii_lowercase();
     let (in_per_m, out_per_m) = match provider {
-        ProviderKind::Codex => if m.contains("mini") || m.contains("nano") { (0.40, 1.60) } else if m.contains("-pro") { (15.0, 60.0) } else { (2.50, 10.0) },
+        ProviderKind::Codex => if m.contains("embedding") { (if m.contains("large") { 0.13 } else { 0.02 }, 0.0) }
+            else if m.contains("mini") || m.contains("nano") { (0.40, 1.60) } else if m.contains("-pro") { (15.0, 60.0) } else { (2.50, 10.0) },
         ProviderKind::Claude => if m.contains("haiku") { (1.00, 5.00) }
             else if ["opus-4-5", "opus-4-6", "opus-5", "fable"].iter().any(|k| m.contains(k)) { (5.00, 25.0) }
             else if m.contains("opus") { (15.0, 75.0) } else { (3.00, 15.0) },
-        ProviderKind::Antigravity => if m.contains("flash") { (0.30, 2.50) } else { (1.25, 10.0) },
+        ProviderKind::Antigravity => if m.contains("embedding") { (0.15, 0.0) }
+            else if m.contains("flash") { (0.30, 2.50) } else { (1.25, 10.0) },
     };
     let (uncached, cache_read, cache_write) = match provider {
         ProviderKind::Claude => (usage.input_tokens as f64, usage.cache_read_tokens as f64, usage.cache_write_tokens as f64),
@@ -2861,47 +2911,118 @@ pub enum WebCreditBalanceOutcome {
 }
 
 fn round_usd_cents(v: f64) -> f64 { (v.max(0.0) * 100.0).round() / 100.0 }
+fn round_signed_cents(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 fn is_plausible_balance_usd(v: f64) -> bool { v.is_finite() && (0.0..=100_000.0).contains(&v) }
+fn is_plausible_signed_balance_usd(v: f64) -> bool { v.is_finite() && (-100_000.0..=100_000.0).contains(&v) }
 fn starts_with_ci(haystack: &str, prefix: &str) -> bool { haystack.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)) }
+
+fn currency_to_usd_rate(cur: &str) -> Option<f64> {
+    match cur.trim().to_ascii_uppercase().as_str() {
+        "" | "USD" | "$" | "US$" => Some(1.0),
+        "EUR" | "€" => Some(1.08),
+        "GBP" | "£" => Some(1.27),
+        "JPY" | "¥" | "￥" => Some(1.0 / 150.0),
+        "KRW" | "₩" => Some(1.0 / KRW_PER_USD_ESTIMATE),
+        _ => None,
+    }
+}
+
+/// Parses US (`1,234.56`, `145,000`) and European (`12,34`, `1.234,56`) formatted numbers.
+fn parse_locale_number(slice: &str) -> Option<f64> {
+    let s = slice.trim_end_matches(['.', ',']);
+    if s.is_empty() { return None; }
+    let normalized = match (s.rfind(','), s.rfind('.')) {
+        (Some(c), Some(d)) if c > d => s.replace('.', "").replace(',', "."),
+        (Some(_), Some(_)) => s.replace(',', ""),
+        (Some(c), None) if s.matches(',').count() == 1 && (1..=2).contains(&(s.len() - c - 1)) => s.replace(',', "."),
+        (Some(_), None) => s.replace(',', ""),
+        (None, Some(_)) if s.matches('.').count() > 1 => s.replace('.', ""),
+        _ => return s.parse::<f64>().ok().filter(|v| v.is_finite()),
+    };
+    normalized.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn match_currency_token(s: &str, allow_krw: bool, is_prefix: bool) -> Option<(f64, usize, bool)> {
+    for &(sym, rate, krw) in &[("US$", 1.0, false), ("$", 1.0, false), ("€", 1.08, false), ("£", 1.27, false), ("¥", 1.0 / 150.0, false), ("￥", 1.0 / 150.0, false), ("₩", 1.0 / KRW_PER_USD_ESTIMATE, true)] {
+        if (!krw || allow_krw) && s.starts_with(sym) { return Some((rate, sym.len(), false)); }
+    }
+    if s.len() >= 3 && s.is_char_boundary(3) {
+        let tail = &s[3..];
+        let ok = if is_prefix { tail.starts_with(|c: char| c.is_ascii_whitespace() || c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '￥' | '₩' | '-' | '−')) }
+            else { tail.is_empty() || !tail.starts_with(|c: char| c.is_ascii_alphabetic()) };
+        if ok {
+            let code = &s[..3];
+            if let Some(rate) = currency_to_usd_rate(code) && (allow_krw || !code.eq_ignore_ascii_case("KRW")) {
+                return Some((rate, 3, true));
+            }
+        }
+    }
+    None
+}
+
+fn scan_number_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (mut j, mut saw_digit) = (start, false);
+    while j < bytes.len() {
+        match bytes[j] {
+            b'0'..=b'9' => { saw_digit = true; j += 1; }
+            b',' if saw_digit && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) => j += 1,
+            b'.' if bytes.get(j + 1).is_some_and(u8::is_ascii_digit) => j += 1,
+            _ => break,
+        }
+    }
+    saw_digit.then_some(j)
+}
 
 fn extract_currency_usd(segment: &str, allow_krw: bool) -> Option<f64> {
     const RATE_UNITS: &[&str] = &["/mo", "/month", "/yr", "/year", "/seat", "/1m", "/m ", "per ", "tokens"];
+    let is_rate = |tail: &str| { let t = tail.trim_start(); RATE_UNITS.iter().any(|u| starts_with_ci(t, u)) || t.starts_with("/월") };
+    let sign_before = |pos: usize| {
+        segment[..pos].chars().next_back().filter(|c| matches!(c, '-' | '−')).is_some_and(|c| {
+            !segment[..pos - c.len_utf8()].chars().next_back().is_some_and(char::is_alphanumeric)
+        })
+    };
     let bytes = segment.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let rest = &segment[i..];
-        let (is_krw, start_num) = if rest.starts_with("US$") { (false, i + 3) }
-            else if rest.starts_with("USD") && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace() || *b == b'$') {
-                let mut j = i + 3;
-                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'$') { j += 1; }
-                (false, j)
-            } else if bytes[i] == b'$' { (false, i + 1) }
-            else if allow_krw && rest.starts_with('₩') { (true, i + '₩'.len_utf8()) }
-            else if allow_krw && rest.starts_with("KRW") {
-                let mut j = i + 3;
+        let prev = segment[..i].chars().next_back();
+        if let Some((rate, tok_len, is_iso)) = match_currency_token(rest, allow_krw, true)
+            && !(is_iso && prev.is_some_and(|c| c.is_ascii_alphabetic()))
+        {
+            let mut neg = sign_before(i);
+            let mut j = i + tok_len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+            if is_iso && let Some(c) = segment[j..].chars().next().filter(|c| matches!(c, '$' | '€' | '£' | '¥' | '￥' | '₩')) {
+                j += c.len_utf8();
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
-                (true, j)
-            } else { i += rest.chars().next()?.len_utf8(); continue; };
-        let mut j = start_num;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
-        let (num_start, mut saw_digit, mut saw_dot) = (j, false, false);
-        while j < bytes.len() {
-            match bytes[j] {
-                b'0'..=b'9' => { saw_digit = true; j += 1; }
-                b',' if saw_digit && !saw_dot => j += 1,
-                b'.' if !saw_dot => { saw_dot = true; j += 1; }
-                _ => break,
+            }
+            if let Some(c) = segment[j..].chars().next().filter(|c| matches!(c, '-' | '−')) { neg = true; j += c.len_utf8(); }
+            if let Some(end) = scan_number_end(bytes, j) && !is_rate(&segment[end..])
+                && let Some(raw) = parse_locale_number(&segment[j..end])
+            {
+                let usd = if neg { -raw * rate } else { raw * rate };
+                if is_plausible_signed_balance_usd(usd) { return Some(round_signed_cents(usd)); }
             }
         }
-        if saw_digit {
-            let suffix = segment[j..].trim_start();
-            if !RATE_UNITS.iter().any(|u| starts_with_ci(suffix, u)) && !suffix.starts_with("/월") {
-                let slice = &segment[num_start..j];
-                if let Ok(raw) = if slice.contains(',') { slice.replace(',', "").parse::<f64>() } else { slice.parse::<f64>() } {
-                    let usd = if is_krw { raw / KRW_PER_USD_ESTIMATE } else { raw };
-                    if is_plausible_balance_usd(usd) { return Some(round_usd_cents(usd)); }
-                }
+        i += rest.chars().next()?.len_utf8();
+    }
+    // Trailing-symbol fallback for European formats like `12,34 €` or `-12,34 EUR`.
+    i = 0;
+    while i < bytes.len() {
+        let rest = &segment[i..];
+        if bytes[i].is_ascii_digit() && !segment[..i].chars().next_back().is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+            && let Some(end) = scan_number_end(bytes, i)
+        {
+            let mut k = end;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() { k += 1; }
+            if let Some((rate, tok_len, _)) = match_currency_token(&segment[k..], allow_krw, false)
+                && !is_rate(&segment[k + tok_len..]) && let Some(raw) = parse_locale_number(&segment[i..end])
+            {
+                let usd = if sign_before(i) { -raw * rate } else { raw * rate };
+                if is_plausible_signed_balance_usd(usd) { return Some(round_signed_cents(usd)); }
             }
+            i = end;
+            continue;
         }
         i += rest.chars().next()?.len_utf8();
     }
@@ -2924,10 +3045,21 @@ fn extract_labeled_usd(lines: &[(&str, String)], labels: &[&str], allow_krw: boo
     None
 }
 
+fn parse_money_usd(v: &Value, default_rate: f64) -> Option<f64> {
+    if let Some(obj) = v.as_object() && (obj.contains_key("units") || obj.contains_key("nanos")) {
+        let units = obj.get("units").and_then(parse_json_f64).unwrap_or(0.0);
+        let nanos = obj.get("nanos").and_then(parse_json_f64).unwrap_or(0.0);
+        let rate = obj.get("currencyCode").or_else(|| obj.get("currency_code")).or_else(|| obj.get("currency"))
+            .and_then(Value::as_str).map_or(default_rate, |c| currency_to_usd_rate(c).unwrap_or(default_rate));
+        return Some((units + nanos / 1e9) * rate);
+    }
+    parse_json_f64(v).map(|raw| raw * default_rate)
+}
+
 fn parse_structured_credit_json(provider: ProviderKind, payload: &Value, now_ts: i64) -> Option<WebCreditBalanceMatch> {
     match provider {
         ProviderKind::Codex => {
-            if let Some(avail) = payload.get("total_available").and_then(parse_json_f64).filter(|v| is_plausible_balance_usd(*v)) {
+            if let Some(avail) = payload.get("total_available").and_then(parse_json_f64).filter(|v| is_plausible_signed_balance_usd(*v)) {
                 return Some(WebCreditBalanceMatch {
                     remaining_usd: round_usd_cents(avail),
                     total_usd: payload.get("total_granted").and_then(parse_json_f64).filter(|v| is_plausible_balance_usd(*v) && *v > 0.0).map(round_usd_cents),
@@ -2951,15 +3083,51 @@ fn parse_structured_credit_json(provider: ProviderKind, payload: &Value, now_ts:
             })
         }
         ProviderKind::Claude => {
+            let rate = payload.get("currency").or_else(|| payload.pointer("/credit_balance/currency"))
+                .and_then(Value::as_str).and_then(currency_to_usd_rate).unwrap_or(1.0);
             let cents_usd = ["amount", "amount_cents", "remaining_cents", "balance_cents"].iter()
                 .find_map(|k| payload.get(*k)).or_else(|| payload.pointer("/credit_balance/amount"))
-                .and_then(parse_json_f64).map(|c| c / 100.0);
+                .and_then(parse_json_f64).map(|c| (c / 100.0) * rate);
             let usd = cents_usd
                 .or_else(|| payload.get("remaining_usd").or_else(|| payload.get("credit_balance_usd")).and_then(parse_json_f64))
-                .filter(|v| is_plausible_balance_usd(*v))?;
+                .filter(|v| is_plausible_signed_balance_usd(*v))?;
             Some(WebCreditBalanceMatch { remaining_usd: round_usd_cents(usd), total_usd: None, spent_usd: None })
         }
-        ProviderKind::Antigravity => None,
+        ProviderKind::Antigravity => {
+            let rate = payload.get("currencyCode").or_else(|| payload.get("currency_code")).or_else(|| payload.get("currency"))
+                .and_then(Value::as_str).and_then(currency_to_usd_rate).unwrap_or(1.0);
+            let pick = |obj: &Value, keys: &[&str]| keys.iter().find_map(|k| obj.get(*k)).and_then(|v| parse_money_usd(v, rate));
+            if let Some(rem) = pick(payload, &["remaining_usd", "remainingUsd", "remaining_balance", "remainingBalance", "remaining_credits", "remainingCredits", "remaining_amount", "remainingAmount", "credit_balance", "creditBalance", "available_credits", "availableCredits", "promotional_credits", "promotionalCredits", "balance"]).filter(|v| is_plausible_signed_balance_usd(*v)) {
+                let tot = pick(payload, &["total_usd", "totalUsd", "total_credits", "totalCredits", "original_value", "originalValue", "original_amount", "originalAmount", "granted_amount", "grantedAmount"]).filter(|v| is_plausible_balance_usd(*v) && *v > 0.0);
+                let sp = pick(payload, &["spent_usd", "spentUsd", "used_amount", "usedAmount", "current_cost", "currentCost", "total_cost", "totalCost"]).filter(|v| is_plausible_balance_usd(*v));
+                return Some(WebCreditBalanceMatch {
+                    remaining_usd: round_usd_cents(rem),
+                    total_usd: tot.map(round_usd_cents),
+                    spent_usd: sp.map(round_usd_cents).or_else(|| tot.map(|t| round_usd_cents((t - rem).max(0.0)))),
+                });
+            }
+            let items = ["promotionalCredits", "promotional_credits", "credits", "grants"].iter()
+                .find_map(|k| payload.get(*k)).and_then(Value::as_array)?;
+            let (mut rem, mut tot, mut matched) = (0.0, 0.0, false);
+            for item in items {
+                let expired = item.get("expires_at").and_then(Value::as_i64).is_some_and(|e| e > 0 && e <= now_ts)
+                    || item.get("expirationTime").or_else(|| item.get("expiresAt")).and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).is_some_and(|dt| dt.timestamp() <= now_ts);
+                if expired { continue; }
+                let item_rem = pick(item, &["remainingAmount", "remaining_amount", "remaining", "remainingBalance", "remaining_usd"]);
+                let item_tot = pick(item, &["originalAmount", "original_amount", "originalValue", "totalAmount", "amount", "grantedAmount"]);
+                if let Some(r) = item_rem.filter(|v| is_plausible_signed_balance_usd(*v)) {
+                    rem += r;
+                    tot += item_tot.filter(|v| is_plausible_balance_usd(*v) && *v > 0.0).unwrap_or(r.max(0.0));
+                    matched = true;
+                }
+            }
+            (matched && is_plausible_signed_balance_usd(rem)).then(|| WebCreditBalanceMatch {
+                remaining_usd: round_usd_cents(rem),
+                total_usd: (tot > 0.0 && is_plausible_balance_usd(tot)).then(|| round_usd_cents(tot)),
+                spent_usd: (tot > 0.0 && is_plausible_balance_usd(tot)).then(|| round_usd_cents((tot - rem).max(0.0))),
+            })
+        }
     }
 }
 
@@ -3005,16 +3173,17 @@ pub fn parse_web_credit_balance(
             if (low.contains("active") || low.contains("available") || low.contains("granted"))
                 && let Some((lhs, rhs)) = line.split_once('/')
                 && let (Some(u), Some(g)) = (extract_currency_usd(lhs, false), extract_currency_usd(rhs, false))
-                && g > 0.0 && u <= g * 1.05
+                && g > 0.0 && u >= 0.0 && u <= g * 1.05
             { (spent, total, rem) = (Some(u), Some(g), Some(round_usd_cents((g - u).max(0.0)))); break; }
         }
     }
     if let Some(r) = rem {
-        let tot = total.filter(|v| *v > 0.0).or_else(|| (monthly_allowance > 0.0).then_some(round_usd_cents(monthly_allowance.max(r))));
-        let sp = spent.or_else(|| tot.map(|t| round_usd_cents((t - r).max(0.0))));
-        return WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: r, total_usd: tot, spent_usd: sp });
+        let clamped_rem = round_usd_cents(r);
+        let tot = total.filter(|v| *v > 0.0).map(round_usd_cents).or_else(|| (monthly_allowance > 0.0).then_some(round_usd_cents(monthly_allowance.max(clamped_rem))));
+        let sp = spent.filter(|v| *v >= 0.0).map(round_usd_cents).or_else(|| tot.map(|t| round_usd_cents((t - r).max(0.0))));
+        return WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: clamped_rem, total_usd: tot, spent_usd: sp });
     }
-    if let Some(sp) = spent && monthly_allowance > 0.0 {
+    if let Some(sp) = spent.filter(|v| *v >= 0.0).map(round_usd_cents) && monthly_allowance > 0.0 {
         let tot = round_usd_cents(monthly_allowance);
         return WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: round_usd_cents((tot - sp).max(0.0)), total_usd: Some(tot), spent_usd: Some(sp) });
     }
@@ -3022,7 +3191,7 @@ pub fn parse_web_credit_balance(
 }
 
 pub async fn apply_web_credit_balance(store: &Store, account_id: &str, matched: &WebCreditBalanceMatch) -> Result<(), String> {
-    let snapshot = store.snapshot().await;
+    let snapshot = store.snapshot_arc().await;
     let now = Utc::now();
     let cycle = snapshot.accounts.iter().find(|a| a.id == account_id)
         .map(|a| current_cycle_key(a, &snapshot, now)).unwrap_or_else(|| now.format("%Y-%m").to_string());
@@ -3467,5 +3636,142 @@ mod tests {
         let rolled = effective_credit_figures(Some(&meta), 500.0, "2027-01-11", true);
         assert_eq!(rolled.balance_source, "local_estimate");
         assert!((rolled.remaining_usd - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn shell_profile_parser_handles_fish_set_flags_and_third_party_base() {
+        for (line, expected) in [
+            ("set -gx OPENAI_API_KEY sk-proj-1234567890abcdefghijklmnop # fish", Some((ProviderKind::Codex, "sk-proj-1234567890abcdefghijklmnop"))),
+            ("set -Ux GEMINI_API_KEY 'AIzaSyAbcdefghijklmnopqrstuvwxyz123456'", Some((ProviderKind::Antigravity, "AIzaSyAbcdefghijklmnopqrstuvwxyz123456"))),
+            ("set --global --export ANTHROPIC_API_KEY \"sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\"", Some((ProviderKind::Claude, "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"))),
+        ] {
+            assert_eq!(parse_shell_profile_api_key_line(line), expected.map(|(p, k)| (p, k.to_owned())));
+        }
+        assert!(line_sets_third_party_openai_base("set -gx OPENAI_BASE_URL https://openrouter.ai/api/v1"));
+        assert!(!line_sets_third_party_openai_base("set -gx OPENAI_BASE_URL https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn web_credit_balance_handles_negative_multicurrency_comma_decimals_and_gcp_json() {
+        // Negative balances clamp remaining to 0 instead of parsing as positive credit.
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Claude, None, None, None, Some("Credit balance\n-$10.00"), 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 0.0, total_usd: Some(100.0), spent_usd: Some(110.0) })
+        );
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Codex, None, None, None, Some("Credit balance\n$-5.25"), 50.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 0.0, total_usd: Some(50.0), spent_usd: Some(55.25) })
+        );
+        // Dash separator with space stays positive.
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Codex, None, None, None, Some("Credit balance - $42.00"), 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 42.0, total_usd: Some(100.0), spent_usd: Some(58.0) })
+        );
+        // EUR with comma decimal (prefix & suffix), GBP, JPY.
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Claude, None, None, None, Some("Credit balance\n€12,34"), 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 13.33, total_usd: Some(100.0), spent_usd: Some(86.67) })
+        );
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Claude, None, None, None, Some("Credit balance\n1.234,56 €"), 0.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 1333.32, total_usd: None, spent_usd: None })
+        );
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Codex, None, None, None, Some("Credit balance\n£100.00"), 200.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 127.0, total_usd: Some(200.0), spent_usd: Some(73.0) })
+        );
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Antigravity, None, None, None, Some("Remaining credits\n¥15,000"), 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 100.0, total_usd: Some(100.0), spent_usd: Some(0.0) })
+        );
+        // Antigravity/Google Cloud structured JSON (Money + promotionalCredits skipping expired grant).
+        let gcp_grants = json!({
+            "promotionalCredits": [
+                {"remainingAmount": {"currencyCode": "USD", "units": "87", "nanos": 500_000_000}, "originalAmount": {"currencyCode": "USD", "units": "100"}, "expirationTime": "2099-01-01T00:00:00Z"},
+                {"remainingAmount": {"currencyCode": "USD", "units": "50"}, "originalAmount": {"currencyCode": "USD", "units": "50"}, "expirationTime": "2020-01-01T00:00:00Z"}
+            ]
+        });
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Antigravity, None, None, Some(&gcp_grants), None, 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 87.5, total_usd: Some(100.0), spent_usd: Some(12.5) })
+        );
+        let gcp_krw = json!({"remainingCredits": {"currencyCode": "KRW", "units": "145000"}, "totalCredits": {"currencyCode": "KRW", "units": "145000"}});
+        assert_eq!(
+            parse_web_credit_balance(ProviderKind::Antigravity, None, None, Some(&gcp_krw), None, 100.0),
+            WebCreditBalanceOutcome::Matched(WebCreditBalanceMatch { remaining_usd: 100.0, total_usd: Some(100.0), spent_usd: Some(0.0) })
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_gemini_native_and_embeddings_route_auth_and_record_spend() {
+        assert_eq!(parse_gemini_native_path("gemini-2.5-flash:generateContent"), Some(("gemini-2.5-flash".into(), "generateContent")));
+        assert_eq!(parse_gemini_native_path("models/gemini-embedding-001:embedContent"), Some(("gemini-embedding-001".into(), "embedContent")));
+        assert!(parse_gemini_native_path("../v1/secret:generateContent").is_none());
+        assert!(parse_gemini_native_path("gemini-2.5-flash:deleteModel").is_none());
+
+        let mut persisted = PersistedStore::default();
+        persisted.accounts.push(test_account("codex-1", ProviderKind::Codex, "Pro 200", Some("2026-12-20"), Some("openai_api_credits")));
+        persisted.accounts.push(test_account("agy-1", ProviderKind::Antigravity, "Ultra", Some("2026-12-20"), None));
+        persisted.api_credit_vaults.insert("codex-1".into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+        persisted.api_credit_vaults.insert("agy-1".into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+        let store = Arc::new(Store::test_fixture(persisted));
+        let store_path = store.store_path().to_path_buf();
+
+        let keys = HashMap::from([("codex-1".into(), "sk-proj-synthetic-openai".into()), ("agy-1".into(), "AIzaSySyntheticGemini".into())]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_cb = seen.clone();
+        let mgr = ApiCreditsManager::native_test_fixture(keys, move |req| {
+            let url = req.url().to_string();
+            let auth = req.headers().get("x-goog-api-key").or_else(|| req.headers().get(header::AUTHORIZATION))
+                .and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+            seen_cb.lock().unwrap().push((url.clone(), auth));
+            if url.contains(":streamGenerateContent?alt=sse") {
+                axum::http::Response::builder().status(200).header("content-type", "text/event-stream")
+                    .body("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"candidatesTokenCount\":500}}\n\n".to_owned())
+                    .unwrap().into()
+            } else if url.contains(":generateContent") {
+                axum::http::Response::builder().status(200).header("content-type", "application/json")
+                    .body(json!({"candidates":[],"usageMetadata":{"promptTokenCount":10000,"candidatesTokenCount":2000}}).to_string())
+                    .unwrap().into()
+            } else {
+                axum::http::Response::builder().status(200).header("content-type", "application/json")
+                    .body(json!({"data":[{"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":50000,"total_tokens":50000}}).to_string())
+                    .unwrap().into()
+            }
+        });
+
+        let res_gen = mgr.proxy_gemini_native(store.clone(), ProxyAuth::LocalClient, HeaderMap::new(), "gemini-2.5-flash:generateContent", Bytes::from(r#"{"contents":[]}"#)).await;
+        assert_eq!(res_gen.status(), StatusCode::OK);
+        assert_eq!(res_gen.headers()["x-nocap-provider"], ProviderKind::Antigravity.display_name());
+
+        let res_stream = mgr.proxy_gemini_native(store.clone(), ProxyAuth::LocalClient, HeaderMap::new(), "gemini-2.5-flash:streamGenerateContent", Bytes::from(r#"{"contents":[]}"#)).await;
+        assert_eq!(res_stream.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(res_stream.into_body(), 1024 * 64).await.unwrap();
+
+        let res_oai_emb = mgr.proxy_embeddings(store.clone(), ProxyAuth::LocalClient, HeaderMap::new(), Bytes::from(r#"{"model":"text-embedding-3-small","input":"hello"}"#)).await;
+        assert_eq!(res_oai_emb.status(), StatusCode::OK);
+        assert_eq!(res_oai_emb.headers()["x-nocap-provider"], ProviderKind::Codex.display_name());
+
+        let res_gem_emb = mgr.proxy_embeddings(store.clone(), ProxyAuth::LocalClient, HeaderMap::new(), Bytes::from(r#"{"model":"gemini-embedding-001","input":"hello"}"#)).await;
+        assert_eq!(res_gem_emb.status(), StatusCode::OK);
+        assert_eq!(res_gem_emb.headers()["x-nocap-provider"], ProviderKind::Antigravity.display_name());
+
+        // Bad native path -> 404; Claude session token -> 403.
+        let res_bad = mgr.proxy_gemini_native(store.clone(), ProxyAuth::LocalClient, HeaderMap::new(), "gemini-2.5-flash:unknownOp", Bytes::from("{}")).await;
+        assert_eq!(res_bad.status(), StatusCode::NOT_FOUND);
+        let claude_sess = ProxyAuth::ClaudeSession { thread_id: "t".into(), selector: "auto".into() };
+        assert_eq!(mgr.proxy_gemini_native(store.clone(), claude_sess.clone(), HeaderMap::new(), "gemini-2.5-flash:generateContent", Bytes::from("{}")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(mgr.proxy_embeddings(store.clone(), claude_sess, HeaderMap::new(), Bytes::from(r#"{"model":"text-embedding-3-small","input":"x"}"#)).await.status(), StatusCode::FORBIDDEN);
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded, vec![
+            (format!("{GEMINI_API_BASE}/v1beta/models/gemini-2.5-flash:generateContent"), "AIzaSySyntheticGemini".into()),
+            (format!("{GEMINI_API_BASE}/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"), "AIzaSySyntheticGemini".into()),
+            (format!("{OPENAI_API_BASE}/v1/embeddings"), "Bearer sk-proj-synthetic-openai".into()),
+            (format!("{GEMINI_API_BASE}/v1beta/openai/embeddings"), "Bearer AIzaSySyntheticGemini".into()),
+        ]);
+        assert_eq!(mgr.recent_calls().await.len(), 4);
+        assert!(mgr.recent_calls().await.iter().all(|c| c.est_cost_usd > 0.0 && c.input_tokens > 0));
+        let _ = std::fs::remove_file(store_path);
     }
 }
