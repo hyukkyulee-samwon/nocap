@@ -786,6 +786,29 @@ pub async fn delete_harness_worktree(Json(req): Json<RemoveWorktreeReq>) -> impl
         Err(err) => git_error(err),
     }
 }
+pub async fn get_harness_worktrees(State(state): App, Query(q): Query<GitStatusQuery>) -> impl IntoResponse {
+    if q.cwd.trim().is_empty() { return Json(Vec::<harness::worktree::ManagedWorktreeInfo>::new()).into_response(); }
+    match state.harness.list_managed_worktrees(std::path::Path::new(&q.cwd)).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => git_error(err),
+    }
+}
+#[derive(Deserialize)]
+pub struct MergeWorktreeReq { pub path: String, #[serde(default)] pub base_branch: Option<String> }
+pub async fn post_harness_worktree_merge(State(state): App, Json(req): Json<MergeWorktreeReq>) -> impl IntoResponse {
+    match state.harness.merge_worktree_into_base(std::path::Path::new(&req.path), req.base_branch.as_deref()).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(err) => git_error(err),
+    }
+}
+#[derive(Deserialize)]
+pub struct PruneWorktreesReq { pub cwd: String }
+pub async fn post_harness_worktrees_prune(State(state): App, Json(req): Json<PruneWorktreesReq>) -> impl IntoResponse {
+    match state.harness.prune_orphan_worktrees(std::path::Path::new(&req.cwd)).await {
+        Ok(removed) => Json(serde_json::json!({ "removed": removed })).into_response(),
+        Err(err) => git_error(err),
+    }
+}
 pub async fn get_harness_thread_snapshot(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
     harness_json(state.harness.get_snapshot(&id).ok_or_else(|| "thread_not_found".into()), StatusCode::NOT_FOUND)
 }
