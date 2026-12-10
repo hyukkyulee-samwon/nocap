@@ -44,6 +44,12 @@ export interface NotificationSettings {
 }
 export interface AutoStart5hSettings { enabled: boolean; active_start_hour: number; active_end_hour: number; claude: boolean; antigravity: boolean; codex: boolean; }
 export interface AutoRedeemBankedSettings { enabled: boolean; lead_minutes: number; claude: boolean; codex: boolean; }
+export interface AutoRedeemStatusSummary {
+  armed_count: number; keep_awake_active: boolean; next_credit_label?: string | null; next_account_label?: string | null;
+  next_provider?: ProviderKind | null; next_expires_at?: string | null; next_trigger_at?: string | null; next_usable_now?: boolean | null;
+  next_has_usage?: boolean | null; next_skip_reason?: string | null; last_attempt_at?: string | null;
+  last_attempt_outcome?: string | null; last_attempt_error?: string | null;
+}
 export interface TelegramStatus {
   enabled: boolean; connected: boolean; pairing: boolean; bot_username: string | null; deep_link: string | null;
   chat_label: string | null; chat_id_masked: string | null; notify_alerts: boolean; notify_sessions: boolean;
@@ -211,6 +217,7 @@ export interface DashboardResponse {
   generated_at: string; summary: DashboardSummary; recommendations: BurnRecommendation[]; timeline: TimelineEvent[];
   accounts: PublicAccount[]; news: NewsSnapshot; promo_events: PromoEvent[]; notifications: NotificationSettings;
   auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; keep_awake_for_banked_redeem?: boolean;
+  auto_redeem_status?: AutoRedeemStatusSummary | null;
   auto_failover_codex?: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; service_status: ServiceStatusItem[];
   default_country?: CountryCode | string | null; resolved_default_country?: CountryCode | string;
   active_api_accounts?: Partial<Record<ProviderKind, string>>; api_credit_summaries?: ApiCreditAccountSummary[];
@@ -329,6 +336,8 @@ export interface RemotePairingInvite { invite_id: string; endpoint: string; code
 export interface SubscribeTarget { thread_id: string; epoch?: string; after_seq: number; }
 export interface ContinueFrom { provider: ProviderKind; session_id: string; }
 export interface GitWorktreeInfo { path: string; worktree_root?: string | null; branch?: string | null; is_nocap_managed: boolean; }
+export interface ManagedWorktreeInfo { path: string; branch: string; dirty_files: number; orphan: boolean; thread_id?: string | null; }
+export interface WorktreeMergeOutcome { merged_branch: string; base_branch: string; message: string; }
 export interface GitStatusInfo {
   is_git_repo: boolean; repo_root?: string | null; branch?: string | null; is_worktree: boolean;
   dirty_files: number; dirty_files_known?: boolean; has_commits?: boolean; worktrees: GitWorktreeInfo[];

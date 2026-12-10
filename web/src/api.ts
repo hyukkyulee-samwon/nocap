@@ -1,12 +1,12 @@
 import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
   AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
-  DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, MenuBarMode,
+  DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
   NewsSnapshot, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
   ProviderCapabilities, ProviderKind, ProviderSettings, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
   SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse, ThreadSnapshot,
-  UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WsClientMsg,
+  UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
 } from './types';
 import type { Lang } from './i18n';
 
@@ -93,6 +93,9 @@ export const api = {
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) => request<{ ok: boolean }>(`/api/harness/approvals/${enc(id)}`, post(resolution)),
   getGitStatus: (cwd: string) => request<GitStatusInfo>(`/api/harness/git-status?cwd=${enc(cwd)}`),
   removeWorktree: (path: string) => request<{ ok: boolean }>('/api/harness/worktrees', del({ path })),
+  listManagedWorktrees: (cwd: string) => request<ManagedWorktreeInfo[]>(`/api/harness/worktrees?cwd=${enc(cwd)}`),
+  mergeWorktree: (path: string, base_branch?: string) => request<WorktreeMergeOutcome>('/api/harness/worktrees/merge', post({ path, base_branch }), SLOW),
+  pruneOrphanWorktrees: (cwd: string) => request<{ removed: string[] }>('/api/harness/worktrees/prune', post({ cwd }), SLOW),
 
   getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
   getLocalIsolation: () => request<LocalIsolationReport>('/api/remote/isolation'),
