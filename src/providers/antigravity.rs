@@ -1,9 +1,7 @@
 use super::{
-    KEYRING_PREFIX, TtlCache, decode_keyring_json, keychain_status, loopback_client, new_account,
+    KEYRING_PREFIX, TtlCache, decode_keyring_json, encode_hex, loopback_client, new_account,
     nonempty, parse_rfc3339_utc, ps_output, str_at,
 };
-#[cfg(any(target_os = "macos", test))]
-use super::{keychain_add_hex_line, keychain_write_command};
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -18,6 +16,10 @@ pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const LOCAL_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 const CLOUDCODE_UA: &str = "antigravity/hub/2.23.0 darwin/arm64";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "gemini";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "antigravity";
 const CLOUDCODE_BASES: [&str; 2] = ["https://daily-cloudcode-pa.googleapis.com/v1internal:", "https://cloudcode-pa.googleapis.com/v1internal:"];
 static KEYCHAIN_IO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -128,14 +130,12 @@ async fn probe_local_rpc(client: &Client, scheme: &str, port: u16, csrf: &str) -
 
 #[cfg(target_os = "macos")]
 async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
-    super::keychain_find(&["-s", "gemini", "-a", "antigravity", "-w"], "Antigravity").await
+    super::keychain_io("Antigravity", "읽기", || super::keychain_read_generic(KEYCHAIN_SERVICE, Some(KEYCHAIN_ACCOUNT))).await
 }
 #[cfg(not(target_os = "macos"))]
 async fn read_keychain_raw_checked() -> Result<Option<Vec<u8>>, String> {
     Err("Antigravity Keychain 읽기 실패 (macOS에서만 지원됩니다)".into())
 }
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn keychain_read_output(out: std::process::Output) -> Result<Option<Vec<u8>>, String> { keychain_status(out, "Antigravity") }
 
 fn keychain_json(raw: &[u8]) -> Option<Value> {
     let raw = raw.trim_ascii();
@@ -179,9 +179,17 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
     Some(keychain_account(creds, email))
 }
 fn local_account_id(email: &str) -> String { format!("antigravity-local-{}", sanitize_id(email)) }
+/// Stable per-login id for Keychain items lacking `id_token_email`, so distinct accounts never collide.
+fn keychain_fallback_id(c: &AccountCredentials) -> String {
+    use sha2::{Digest, Sha256};
+    match nonempty(c.refresh_token.as_deref()).or(nonempty(c.access_token.as_deref())) {
+        Some(tok) => format!("antigravity-keychain-{}", &encode_hex(&Sha256::digest(tok.as_bytes()))[..12]),
+        None => "antigravity-keychain-default".into(),
+    }
+}
 fn keychain_account(credentials: AccountCredentials, email: Option<String>) -> AccountRecord {
     let email = nonempty(email.as_deref()).map(str::to_owned);
-    let id = email.as_deref().map(local_account_id).unwrap_or_else(|| "antigravity-keychain-default".into());
+    let id = email.as_deref().map(local_account_id).unwrap_or_else(|| keychain_fallback_id(&credentials));
     let label = email.clone().unwrap_or_else(|| "Antigravity 로컬 계정".into());
     new_account(id, ProviderKind::Antigravity, AccountSource::LocalAuto, label, email, Some(credentials))
 }
@@ -231,26 +239,20 @@ fn build_keychain_payload(existing: Option<&Value>, account: &AccountRecord, now
     Ok(format!("{KEYRING_PREFIX}{}", STANDARD.encode(serde_json::to_vec(&payload).map_err(|_| "Antigravity Keychain 인코딩 실패")?)))
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn keychain_write_line(payload: &str) -> Result<String, String> {
-    keychain_add_hex_line("gemini", "antigravity", payload.as_bytes(), "Antigravity Keychain 입력 길이 초과")
-}
-
 #[cfg(target_os = "macos")]
 #[allow(dead_code, reason = "public API for account switching")]
 pub async fn activate_local_account(account: &AccountRecord) -> Result<Option<String>, String> {
     switch_target(account)?;
     let _guard = KEYCHAIN_IO.lock().await;
     let existing = match read_keychain_raw_checked().await? { Some(raw) => Some(decode_keychain_payload(&raw)?.2), None => None };
-    let line = keychain_write_line(&build_keychain_payload(existing.as_ref(), account, Utc::now())?)?;
-    let out = super::keychain_exec_stdin(line, "Antigravity").await
-        .map_err(|e| if e.contains("시간 초과") { e } else { "Antigravity Keychain 쓰기 실패".into() })?;
-    finish_keychain_write(out, account)
+    let payload = build_keychain_payload(existing.as_ref(), account, Utc::now())?.into_bytes();
+    let res = super::keychain_io("Antigravity", "쓰기", move || super::keychain_write_generic(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &payload)).await;
+    finish_keychain_write(res, account)
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn finish_keychain_write(out: std::process::Output, account: &AccountRecord) -> Result<Option<String>, String> {
-    if !out.status.success() || !out.stderr.trim_ascii().is_empty() { return Err("Antigravity Keychain 쓰기 실패".into()); }
+#[cfg(any(target_os = "macos", test))]
+fn finish_keychain_write(res: Result<(), String>, account: &AccountRecord) -> Result<Option<String>, String> {
+    res.map_err(|e| if e.contains("시간 초과") { e } else { "Antigravity Keychain 쓰기 실패".into() })?;
     set_cached_active_local_email(account.email.clone());
     Ok(Some("macOS Keychain 전환 완료 · Antigravity 앱/CLI 재시작 시 반영".into()))
 }
@@ -653,7 +655,18 @@ mod tests {
         let (c, e, _) = decode_keychain_payload(br#"{"refresh_token":"test-refresh","expiry":"invalid","id_token_email":" "}"#).unwrap();
         assert_eq!((e.as_deref(), c.refresh_token.as_deref(), c.access_token.as_deref(), c.expires_at), (None, Some("test-refresh"), None, None));
         let r = keychain_account(c, e);
-        assert_eq!((r.id.as_str(), r.label.as_str()), ("antigravity-keychain-default", "Antigravity 로컬 계정"));
+        assert_eq!((r.id.as_str(), r.label.as_str()), ("antigravity-keychain-fbfc47f7125f", "Antigravity 로컬 계정"));
+    }
+
+    #[test]
+    fn missing_email_keychain_ids_are_deterministic_and_never_collide() {
+        let creds = |at: Option<&str>, rt: Option<&str>| AccountCredentials { access_token: at.map(Into::into), refresh_token: rt.map(Into::into), id_token: None, external_account_id: None, expires_at: None, project_id: None };
+        let id = |c| keychain_account(c, Some(" ".into())).id;
+        let (a, b) = (id(creds(Some("x"), Some("refresh-a"))), id(creds(Some("y"), Some("refresh-b"))));
+        assert!(a.starts_with("antigravity-keychain-") && a.len() == "antigravity-keychain-".len() + 12 && a != b);
+        assert_eq!(a, id(creds(Some("rotated-access"), Some(" refresh-a "))), "refresh token anchors the id across access rotations");
+        assert_ne!(id(creds(Some("access-only-1"), None)), id(creds(Some("access-only-2"), Some("  "))));
+        assert_eq!(id(creds(None, None)), "antigravity-keychain-default");
     }
 
     #[test]
@@ -721,33 +734,12 @@ mod tests {
     }
 
     #[test]
-    fn writes_bounded_hex_to_stdin_with_constant_argv() {
-        let cmd = keychain_write_command();
-        assert_eq!(cmd.as_std().get_program(), "/usr/bin/security");
-        assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["-i"]);
-        let prefix = r#"add-generic-password -U -a "antigravity" -s "gemini" -X "#;
-        assert_eq!(keychain_write_line("Ab:\n").unwrap(), format!("{prefix}41623a0a\n"));
-        let payload = build_keychain_payload(None, &fixture_account(), fixture_now()).unwrap();
-        let line = keychain_write_line(&payload).unwrap();
-        assert!(line.len() < 4096);
-        let hex = line.strip_prefix(prefix).unwrap().strip_suffix('\n').unwrap();
-        let bytes: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect();
-        assert_eq!(bytes, payload.as_bytes());
-        let max_bytes = (4095 - prefix.len() - 1) / 2;
-        assert!(keychain_write_line(&"x".repeat(max_bytes)).unwrap().len() < 4096 && keychain_write_line(&"x".repeat(max_bytes + 1)).is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn classifies_keychain_exit_status_without_exposing_command_output() {
-        use std::os::unix::process::ExitStatusExt;
-        let out = |st, so: &[u8]| std::process::Output { status: std::process::ExitStatus::from_raw(st), stdout: so.into(), stderr: b"fixture diagnostic".into() };
-        for b in [b"fixture item".as_slice(), b""] { assert_eq!(keychain_read_output(out(0, b)), Ok(Some(b.into()))); }
-        assert_eq!(keychain_read_output(out(44 << 8, b"")), Ok(None));
-        for st in [1 << 8, 36 << 8, 9] {
-            let err = keychain_read_output(out(st, b"fixture item")).unwrap_err();
-            assert!(err.starts_with("Antigravity Keychain 읽기 실패") && !err.contains("fixture"));
-        }
+    fn large_keychain_payloads_round_trip_without_truncation() {
+        let existing = json!({"extension": {"mcp": "m".repeat(40 * 1024)}});
+        let payload = build_keychain_payload(Some(&existing), &fixture_account(), fixture_now()).unwrap();
+        let (c, e, v) = decode_keychain_payload(payload.as_bytes()).unwrap();
+        assert!(payload.len() > 32 * 1024 && v["extension"]["mcp"].as_str().map(str::len) == Some(40 * 1024));
+        assert_eq!((c.refresh_token.as_deref(), e.as_deref()), (Some("test-refresh"), Some("target@example.test")));
     }
 
     #[test]
@@ -772,16 +764,11 @@ mod tests {
         set_cached_active_local_email(Some(" keychain@example.test\t".into()));
         cache_rpc_email_if_missing(Some("previous@example.test"));
         assert_eq!(cached_active_local_email().as_deref(), Some("keychain@example.test"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            let out = |s, se: &[u8]| std::process::Output { status: std::process::ExitStatus::from_raw(s << 8), stdout: vec![], stderr: se.into() };
-            let acc = fixture_account();
-            for fail in [out(1, b""), out(0, b"error: test-access")] {
-                assert_eq!((finish_keychain_write(fail, &acc).unwrap_err(), cached_active_local_email().as_deref()), ("Antigravity Keychain 쓰기 실패".into(), Some("keychain@example.test")));
-            }
-            assert_eq!((finish_keychain_write(out(0, b" \n"), &acc).unwrap().as_deref(), cached_active_local_email().as_deref()), (Some("macOS Keychain 전환 완료 · Antigravity 앱/CLI 재시작 시 반영"), Some("target@example.test")));
-        }
+        let acc = fixture_account();
+        assert_eq!((finish_keychain_write(Err("OSStatus -25293 test-access".into()), &acc).unwrap_err(), cached_active_local_email().as_deref()), ("Antigravity Keychain 쓰기 실패".into(), Some("keychain@example.test")));
+        let timeout = "Antigravity Keychain 쓰기 실패 (시간 초과)";
+        assert_eq!((finish_keychain_write(Err(timeout.into()), &acc).unwrap_err().as_str(), cached_active_local_email().as_deref()), (timeout, Some("keychain@example.test")));
+        assert_eq!((finish_keychain_write(Ok(()), &acc).unwrap().as_deref(), cached_active_local_email().as_deref()), (Some("macOS Keychain 전환 완료 · Antigravity 앱/CLI 재시작 시 반영"), Some("target@example.test")));
         set_cached_active_local_email(None);
         assert_eq!(cached_active_local_email(), None);
     }
