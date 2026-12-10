@@ -220,6 +220,16 @@ impl Store {
         self.data.read().await.clone()
     }
 
+    /// Cheap shared read-only snapshot (no deep clone once store internals are Arc-backed).
+    pub async fn snapshot_arc(&self) -> Arc<PersistedStore> {
+        Arc::new(self.data.read().await.clone())
+    }
+
+    /// Monotonic counter bumped on every committed mutation; use as a cache key.
+    pub fn generation(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
     pub async fn telegram_settings(&self) -> TelegramSettings {
         self.data.read().await.telegram.clone()
     }
