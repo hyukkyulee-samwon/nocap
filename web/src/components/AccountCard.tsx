@@ -24,6 +24,7 @@ import { TEXT, type Lang } from '../i18n';
 import {
   CARD_BAR_HEAT_STEPS,
   computeHeatLevel,
+  formatBurnDeadlineReason,
   formatCalendarDate,
   formatCountdown,
   formatMoney,
@@ -48,6 +49,8 @@ interface Props {
   privacy: boolean;
   refreshing: boolean;
   activating?: boolean;
+  /** True while ANY account switch is in flight (global lock shared with TimelineStrip). */
+  activatingAny?: boolean;
   probingReset?: boolean;
   redeemingCreditId?: string | null;
   isStarting5hWindow?: (windowId: string) => boolean;
@@ -164,6 +167,7 @@ export function AccountCard({
   privacy,
   refreshing,
   activating = false,
+  activatingAny = false,
   probingReset = false,
   redeemingCreditId = null,
   isStarting5hWindow,
@@ -299,6 +303,7 @@ export function AccountCard({
 
   const pace = account.token_estimate.burn_pace;
   const burnPlan = account.token_estimate.burn_plan;
+  const burnPlanReason = formatBurnDeadlineReason(burnPlan?.deadline_kind, lang);
   const burnPlanDeadlineDay = (() => {
     if (!burnPlan?.deadline_at) return null;
     const dlMs = Date.parse(burnPlan.deadline_at);
@@ -411,14 +416,15 @@ export function AccountCard({
             {(canSwitchCodex || canSwitchClaude || canSwitchAgy) && (
               <button
                 type="button"
-                disabled={activating}
+                disabled={activating || activatingAny}
                 onClick={onActivate}
                 title={
-                  isClaude || isAgy
+                  (isClaude || isAgy
                     ? ko ? `이 계정으로 ${switchLabel} 전환` : `Switch ${switchLabel} to this account`
                     : ko
                     ? '~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다'
-                    : 'Switch ~/.codex/auth.json and restart local Codex background daemon'
+                    : 'Switch ~/.codex/auth.json and restart local Codex background daemon') +
+                  (activatingAny && !activating ? (ko ? ' (다른 계정 전환 중)' : ' (another switch in progress)') : '')
                 }
                 className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-45"
                 style={{
@@ -641,6 +647,7 @@ export function AccountCard({
                     {burnPlanDeadlineDay ? `${burnPlanDeadlineDay}${ko ? '까지 ' : ' · '}` : ''}
                     {ko ? '소진 대상' : 'Burn'} ${Math.round(burnPlan.must_burn_usd)} · $
                     {Math.round(burnPlan.pressure_usd_per_day)}/{ko ? '일' : 'd'}
+                    {burnPlanReason ? ` (${burnPlanReason})` : ''}
                   </span>
                   {burnPlan.conditional_usd >= 1 && (
                     <span className="text-[10px]" style={{ color: 'var(--ink-muted)' }}>

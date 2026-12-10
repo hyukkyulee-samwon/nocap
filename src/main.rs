@@ -775,6 +775,23 @@ async fn main() {
         });
     }
 
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let has_claude = st
+                .store
+                .snapshot()
+                .await
+                .accounts
+                .iter()
+                .any(|a| a.provider == ProviderKind::Claude && a.enabled);
+            if has_claude {
+                let _guard = st.claude_switch_lock.lock().await;
+                providers::claude::refresh_active_local_identity_cache().await;
+            }
+        });
+    }
+
     // Background startup: initial news fetch + non-intrusive local discovery + quota sync
     {
         let st = Arc::clone(&state);
@@ -5803,9 +5820,8 @@ async fn switch_claude_account(
         .find(|acc| acc.id == target_id)
         .ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?;
     validate_switch_target(target, ProviderKind::Claude)?;
-    let active = providers::claude::read_active_local_full_identity();
+    let (active, live_local) = providers::claude::read_local_auth_snapshot_checked().await?;
     let mut outgoing_id = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active);
-    let live_local = providers::claude::read_local_auth_credentials_checked().await?;
     if active != providers::claude::read_active_local_full_identity() {
         return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into());
     }

@@ -192,24 +192,21 @@ fn find_primary_windows(
                 pools.push((s, wk));
             }
         }
-        // Prefer a pool that is currently usable (neither its 5h nor 7d is <= 1%),
-        // breaking ties by highest remaining weekly capacity so an exhausted Gemini pool
-        // never hides a healthy Claude (3P) pool (or vice versa).
-        if let Some(&(s, wk)) = pools.iter().max_by(|a, b| {
-            let usable = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
-                let s_ok = p.0.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
-                let w_ok = p.1.and_then(|w| w.remaining_percent).is_none_or(|r| r > 1.0);
-                s_ok && w_ok
-            };
-            let rem = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
-                p.1.and_then(|w| w.remaining_percent)
-                    .or_else(|| p.0.and_then(|w| w.remaining_percent))
-                    .unwrap_or(0.0)
-            };
-            usable(a)
-                .cmp(&usable(b))
-                .then_with(|| rem(a).partial_cmp(&rem(b)).unwrap_or(std::cmp::Ordering::Equal))
-        }) {
+        // Prefer Antigravity's primary 1P Gemini pool whenever its weekly capacity is still
+        // usable (> 1%), falling back to the secondary Claude (3P) pool only when Gemini is
+        // exhausted. Selecting by highest remaining % would flip the weekly bar chart and burn
+        // plan to an untouched 100% Claude (3P) pool as soon as Gemini drops below 100%.
+        let pool_has_weekly_quota = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
+            p.1.and_then(|w| w.remaining_percent)
+                .or_else(|| p.0.and_then(|w| w.remaining_percent))
+                .is_none_or(|r| r > 1.0)
+        };
+        if let Some((s, wk)) = pools
+            .iter()
+            .copied()
+            .find(pool_has_weekly_quota)
+            .or_else(|| pools.first().copied())
+        {
             return (s, wk);
         }
     }
@@ -499,6 +496,7 @@ fn build_token_estimate(
             let mut conditional_usd = 0.0f64;
             let mut must_tok = 0u64;
             let mut banked_included = 0usize;
+            let mut at_banked_dl = false;
 
             if wk_deadline.is_some_and(|w| w <= dl) || active_sub_end.is_some_and(|e| e <= dl) {
                 firm_usd += weekly_rem_usd;
@@ -510,6 +508,10 @@ fn build_token_estimate(
                     let end = active_sub_end.unwrap();
                     let codex_dl = b.expires_at.map_or(end, |e| e.min(end));
                     if codex_dl <= dl {
+                        if codex_dl == dl && b.expires_at == Some(dl) && Some(dl) != active_sub_end
+                        {
+                            at_banked_dl = true;
+                        }
                         // Codex banked resets survive ONLY if resubscribed before their own expiry.
                         // If expiry itself <= end, it's firm; otherwise conditional on not resubscribing.
                         if b.expires_at.is_some_and(|e| e <= end) {
@@ -520,10 +522,15 @@ fn build_token_estimate(
                         must_tok = must_tok.saturating_add(weekly_capacity_tokens);
                         banked_included += 1;
                     }
-                } else if effective_banked_expiry(b).is_some_and(|exp| exp <= dl) {
-                    firm_usd += weekly_value_usd;
-                    must_tok = must_tok.saturating_add(weekly_capacity_tokens);
-                    banked_included += 1;
+                } else if let Some(exp) = effective_banked_expiry(b) {
+                    if exp <= dl {
+                        if exp == dl && Some(dl) != active_sub_end {
+                            at_banked_dl = true;
+                        }
+                        firm_usd += weekly_value_usd;
+                        must_tok = must_tok.saturating_add(weekly_capacity_tokens);
+                        banked_included += 1;
+                    }
                 }
             }
 
@@ -535,6 +542,17 @@ fn build_token_estimate(
             if must_usd <= 0.0 && must_tok == 0 {
                 continue;
             }
+            let deadline_kind = if active_sub_end == Some(dl) {
+                "subscription_end"
+            } else if at_banked_dl {
+                "banked_expiry"
+            } else if active_prepaid_dl == Some(dl) {
+                "credit_expiry"
+            } else if banked_included > 0 {
+                "banked_and_weekly"
+            } else {
+                "weekly_reset"
+            };
             let pressure = must_usd / days;
             let replace = match &best {
                 None => true,
@@ -547,6 +565,7 @@ fn build_token_estimate(
             if replace {
                 best = Some(BurnPlan {
                     deadline_at: Some(dl),
+                    deadline_kind: Some(deadline_kind.into()),
                     must_burn_usd: (must_usd * 10.0).round() / 10.0,
                     must_burn_tokens: must_tok,
                     firm_usd: (firm_usd * 10.0).round() / 10.0,
@@ -3618,6 +3637,76 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_dual_pool_prefers_gemini_over_untouched_claude_3p() {
+        let now = Utc::now();
+        let gemini_reset = now + Duration::hours(65);
+        let claude_reset = now + Duration::hours(130);
+        for gemini_5h_rem in [88.4, 0.0] {
+            let mut agy = make_account("ag-ultra", ProviderKind::Antigravity, "Google AI Ultra", 0.0, 120, &[]);
+            agy.windows = vec![
+                QuotaWindow {
+                    id: "agy-0-0-gemini-weekly".into(),
+                    label: "Gemini Weekly (7d)".into(),
+                    remaining_percent: Some(54.0),
+                    used_percent: Some(46.0),
+                    window_seconds: Some(604_800),
+                    resets_at: Some(gemini_reset),
+                    extra_note: None,
+                },
+                QuotaWindow {
+                    id: "agy-0-1-gemini-5h".into(),
+                    label: "Gemini Session (5h)".into(),
+                    remaining_percent: Some(gemini_5h_rem),
+                    used_percent: Some(100.0 - gemini_5h_rem),
+                    window_seconds: Some(18_000),
+                    resets_at: Some(now + Duration::hours(2)),
+                    extra_note: None,
+                },
+                QuotaWindow {
+                    id: "agy-1-0-3p-weekly".into(),
+                    label: "Claude (3P) Weekly (7d)".into(),
+                    remaining_percent: Some(100.0),
+                    used_percent: Some(0.0),
+                    window_seconds: Some(604_800),
+                    resets_at: Some(claude_reset),
+                    extra_note: None,
+                },
+                QuotaWindow {
+                    id: "agy-1-1-3p-5h".into(),
+                    label: "Claude (3P) Session (5h)".into(),
+                    remaining_percent: Some(100.0),
+                    used_percent: Some(0.0),
+                    window_seconds: Some(18_000),
+                    resets_at: Some(now + Duration::hours(2)),
+                    extra_note: None,
+                },
+            ];
+
+            let mut store = PersistedStore::default();
+            store.accounts = vec![agy];
+            let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+            if gemini_5h_rem > 1.0 {
+                assert_eq!(dash.recommendations[0].weekly_remaining, Some(54.0));
+            } else {
+                assert!(dash.recommendations.is_empty());
+            }
+            let wk_event = dash
+                .timeline
+                .iter()
+                .find(|e| e.kind == "weekly_reset" && e.account_id.as_deref() == Some("ag-ultra"))
+                .expect("weekly_reset event");
+            assert_eq!(wk_event.remaining_percent, Some(54.0));
+            assert_eq!(wk_event.at, gemini_reset);
+            let burn_plan = dash.accounts[0]
+                .token_estimate
+                .burn_plan
+                .as_ref()
+                .expect("burn_plan");
+            assert_eq!(burn_plan.deadline_at, Some(gemini_reset));
+        }
+    }
+
+    #[test]
     fn universal_burn_pace_synthesizes_from_usage_ledger_for_claude() {
         let now = Utc::now();
         let claude = make_account("claude-max5x", ProviderKind::Claude, "Max 5x", 50.0, 48, &[]);
@@ -3683,12 +3772,27 @@ mod tests {
             &[],
         );
 
+        // Account #3: Renewing Claude Max 5x with weekly reset D-7 but a Banked Reset expiring D-2.
+        let banked_imminent = make_account(
+            "claude-banked-soon",
+            ProviderKind::Claude,
+            "Max 5x",
+            100.0,
+            164,
+            &[38],
+        );
+
         let mut store = PersistedStore::default();
-        store.accounts = vec![non_renewing, renewing];
+        store.accounts = vec![non_renewing, renewing, banked_imminent];
         let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
 
         let ending_pub = dash.accounts.iter().find(|a| a.id == "codex-ending").unwrap();
         let renew_pub = dash.accounts.iter().find(|a| a.id == "codex-renewing").unwrap();
+        let banked_pub = dash
+            .accounts
+            .iter()
+            .find(|a| a.id == "claude-banked-soon")
+            .unwrap();
 
         let bp1 = ending_pub
             .token_estimate
@@ -3700,6 +3804,16 @@ mod tests {
             .burn_plan
             .as_ref()
             .expect("renewing account should emit BurnPlan");
+        let bp3 = banked_pub
+            .token_estimate
+            .burn_plan
+            .as_ref()
+            .expect("banked-reset account should emit BurnPlan");
+
+        assert_eq!(bp1.deadline_kind.as_deref(), Some("subscription_end"));
+        assert_eq!(bp2.deadline_kind.as_deref(), Some("weekly_reset"));
+        assert_eq!(bp3.deadline_kind.as_deref(), Some("banked_expiry"));
+        assert_eq!(bp3.banked_included, 1);
 
         assert_eq!(bp1.banked_included, 2);
         assert!(bp1.firm_usd >= 30.0 && bp1.firm_usd <= 40.0, "firm_usd={}", bp1.firm_usd);

@@ -221,6 +221,27 @@ export function computeHeatLevel(
   return level;
 }
 
+export function formatBurnDeadlineReason(
+  kind: string | null | undefined,
+  lang: Lang,
+): string {
+  const ko = lang === 'ko';
+  switch (kind) {
+    case 'banked_expiry':
+      return ko ? '리셋권 만료' : 'reset expiry';
+    case 'banked_and_weekly':
+      return ko ? '리셋권+주간' : 'reset+weekly';
+    case 'subscription_end':
+      return ko ? '구독 종료' : 'sub end';
+    case 'credit_expiry':
+      return ko ? '크레딧 만료' : 'credit expiry';
+    case 'weekly_reset':
+      return ko ? '주간 리셋' : 'weekly reset';
+    default:
+      return '';
+  }
+}
+
 export function providerMeta(provider: ProviderKind) {
   const dotColor = providerAccent[provider];
   switch (provider) {

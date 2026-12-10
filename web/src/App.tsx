@@ -151,6 +151,9 @@ export default function App() {
   const [togglingNotif, setTogglingNotif] = useState(false);
   const [togglingAutoRenewId, setTogglingAutoRenewId] = useState<string | null>(null);
   const [activatingId, setActivatingId] = useState<string | null>(null);
+  // Synchronous global switch lock shared by TimelineStrip + AccountCard so two
+  // switches can never overwrite activatingId or race on Keychain / auth.json.
+  const activatingRef = useRef(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [installedBrowsers, setInstalledBrowsers] = useState<InstalledBrowser[]>([]);
   const [redeemingCreditId, setRedeemingCreditId] = useState<string | null>(null);
@@ -585,6 +588,7 @@ export default function App() {
   };
 
   const handleActivateCodex = (acc: PublicAccount) => {
+    if (activatingRef.current) return;
     const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
       title: lang === 'ko' ? 'Codex CLI 계정 전환' : 'Switch Codex CLI Account',
@@ -594,6 +598,8 @@ export default function App() {
           : `Switch Codex CLI auth (~/.codex/auth.json) to "${label}"?\n• Also restarts the local Codex background daemon so new CLI sessions pick up the account immediately.\n• Restart Codex Desktop App separately if open.`,
       confirmLabel: lang === 'ko' ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
+        if (activatingRef.current) return;
+        activatingRef.current = true;
         setActivatingId(acc.id);
         try {
           const res = await api.activateCodexAccount(acc.id, lang);
@@ -615,6 +621,7 @@ export default function App() {
         } catch (e) {
           showToast(!privacyRef.current && e instanceof Error ? e.message : 'Switch failed');
         } finally {
+          activatingRef.current = false;
           setActivatingId(null);
         }
       },
@@ -622,6 +629,7 @@ export default function App() {
   };
 
   const handleActivateClaude = (acc: PublicAccount) => {
+    if (activatingRef.current) return;
     const ko = lang === 'ko';
     const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
@@ -631,6 +639,8 @@ export default function App() {
         : `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code CLI sessions use this account immediately.\n• This switch applies only to the CLI. Claude Desktop (Claude.app) uses separate web cookies. Use "Open App" on the account card to open its dedicated window.`,
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
+        if (activatingRef.current) return;
+        activatingRef.current = true;
         setActivatingId(acc.id);
         const failure = ko ? 'Claude CLI 계정 전환 실패' : 'Failed to switch Claude CLI account';
         try {
@@ -646,6 +656,7 @@ export default function App() {
         } catch (e) {
           showToast(!privacyRef.current && e instanceof Error ? e.message : failure);
         } finally {
+          activatingRef.current = false;
           setActivatingId(null);
         }
       },
@@ -653,6 +664,7 @@ export default function App() {
   };
 
   const handleActivateAntigravity = (acc: PublicAccount) => {
+    if (activatingRef.current) return;
     const ko = lang === 'ko';
     const label = maskIdentity(acc.label, privacy);
     setConfirmDialog({
@@ -662,6 +674,8 @@ export default function App() {
         : `Switch Antigravity authentication in macOS Keychain to "${label}"?\n• nocap securely backs up the current account’s latest token so you can switch back anytime.\n• Restart the Antigravity app or CLI to use the new account.`,
       confirmLabel: ko ? '지금 전환' : 'Switch Now',
       onConfirm: async () => {
+        if (activatingRef.current) return;
+        activatingRef.current = true;
         setActivatingId(acc.id);
         const failure = ko ? 'Antigravity 계정 전환 실패' : 'Failed to switch Antigravity account';
         try {
@@ -677,11 +691,27 @@ export default function App() {
         } catch (e) {
           showToast(!privacyRef.current && e instanceof Error ? e.message : failure);
         } finally {
+          activatingRef.current = false;
           setActivatingId(null);
         }
       },
     });
   };
+
+  // Latest-ref pattern: a stable callback keeps TimelineStrip's memo() effective
+  // while the ref always dispatches to handlers closed over current privacy/lang.
+  const activateAccountRef = useRef<(acc: PublicAccount) => void>(() => {});
+  useLayoutEffect(() => {
+    activateAccountRef.current = (acc) => {
+      const activate = {
+        codex: handleActivateCodex,
+        claude: handleActivateClaude,
+        antigravity: handleActivateAntigravity,
+      }[acc.provider];
+      activate?.(acc);
+    };
+  });
+  const handleActivateAccount = useCallback((acc: PublicAccount) => activateAccountRef.current(acc), []);
 
   const handleOpenClaudeApp = async (acc: PublicAccount) => {
     const ko = lang === 'ko';
@@ -1753,6 +1783,8 @@ export default function App() {
               privacy={privacy}
               onSelectAccount={selectAccount}
               onToggleAutoRenew={handleToggleAutoRenew}
+              activatingId={activatingId}
+              onActivateAccount={handleActivateAccount}
             />
 
             {/* Row 3: Accounts Bento Grid (8 cols) + News & Reset Radar Rail (4 cols) */}
@@ -1961,6 +1993,7 @@ export default function App() {
                               refreshing={refreshingIds.has(acc.id)}
                               togglingAutoRenew={togglingAutoRenewId === acc.id}
                               activating={activatingId === acc.id}
+                              activatingAny={Boolean(activatingId)}
                               probingReset={probingId === acc.id}
                               redeemingCreditId={redeemingCreditId}
                               isStarting5hWindow={(wid) => starting5h.has(start5hWindowKey(acc.id, wid))}
@@ -2013,6 +2046,7 @@ export default function App() {
                         refreshing={refreshingIds.has(acc.id)}
                         togglingAutoRenew={togglingAutoRenewId === acc.id}
                         activating={activatingId === acc.id}
+                        activatingAny={Boolean(activatingId)}
                         probingReset={probingId === acc.id}
                         redeemingCreditId={redeemingCreditId}
                         isStarting5hWindow={(wid) => starting5h.has(start5hWindowKey(acc.id, wid))}
