@@ -609,6 +609,102 @@ pub fn remove_worktree(path: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ManagedWorktreeInfo {
+    pub path: String,
+    pub branch: String,
+    pub dirty_files: usize,
+    pub orphan: bool,
+    pub thread_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct WorktreeMergeOutcome {
+    pub merged_branch: String,
+    pub base_branch: String,
+    pub message: String,
+}
+
+/// Changed + untracked entries, or `None` when git cannot tell (treated as dirty by callers).
+fn dirty_count(dir: &Path) -> Option<usize> {
+    git(dir, &["status", "--porcelain", "--untracked-files=all"], QUERY_TIMEOUT).map(|s| s.lines().filter(|l| !l.is_empty()).count())
+}
+
+/// Every nocap-managed checkout of the repository containing `cwd`; `active` maps live thread cwds to thread ids.
+pub fn list_managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<ManagedWorktreeInfo>> {
+    let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
+    let active: Vec<_> = active.iter().map(|(p, id)| (canonical(p), id)).collect();
+    Ok(repo.worktrees.iter().filter(|w| w.is_nocap_managed).map(|w| {
+        let path = Path::new(&w.path);
+        let thread_id = active.iter().find(|(p, _)| p.starts_with(path)).map(|(_, id)| (*id).clone());
+        ManagedWorktreeInfo {
+            path: w.path.clone(),
+            branch: w.branch.clone().unwrap_or_default(),
+            dirty_files: dirty_count(path).unwrap_or(usize::MAX),
+            orphan: thread_id.is_none(),
+            thread_id,
+        }
+    }).collect())
+}
+
+/// Merges a clean nocap worktree's branch into `base` (default: the primary checkout's branch) where `base` is checked out.
+pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
+    let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
+    let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
+    let wanted = text(&repo.toplevel);
+    let branch = repo.worktrees.iter().find(|w| w.is_nocap_managed && w.path == wanted)
+        .and_then(|w| w.branch.clone()).ok_or("not_a_nocap_worktree")?;
+    let base = match base.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => b.to_owned(),
+        None => repo.worktrees.first().and_then(|w| w.branch.clone()).ok_or("base_branch_unknown")?,
+    };
+    if base == branch || base.starts_with('-') || git(&repo.root, &["check-ref-format", "--branch", &base], QUERY_TIMEOUT).is_none() {
+        return Err("invalid_base_branch".into());
+    }
+    let target = repo.worktrees.iter().find(|w| w.branch.as_deref() == Some(base.as_str()))
+        .map(|w| PathBuf::from(&w.path)).ok_or_else(|| format!("base_branch_not_checked_out: check out {base} first"))?;
+    for (dir, what) in [(&repo.toplevel, "worktree_dirty"), (&target, "base_dirty")] {
+        match dirty_count(dir) {
+            Some(0) => {}
+            Some(n) => return Err(format!("{what}: commit or stash {n} change(s) in {} first", text(dir))),
+            None => return Err(format!("{what}: git status failed in {}", text(dir))),
+        }
+    }
+    let ahead = git(&target, &["rev-list", "--count", &format!("{base}..{branch}")], QUERY_TIMEOUT).ok_or("merge_failed")?;
+    let outcome = |message: String| WorktreeMergeOutcome { merged_branch: branch.clone(), base_branch: base.clone(), message };
+    if ahead == "0" {
+        return Ok(outcome(format!("{base} already contains {branch}")));
+    }
+    let mut args = vec!["merge", "--no-ff", "--no-edit"];
+    let anonymous = git(&target, &["config", "user.email"], QUERY_TIMEOUT).is_none();
+    if anonymous { args.splice(0..0, ["-c", "user.name=nocap", "-c", "user.email=nocap@localhost"]); }
+    let message = format!("Merge {branch} into {base}");
+    args.extend(["-m", &message, &branch]);
+    let merged = git(&target, &args, CHECKOUT_TIMEOUT);
+    invalidate_cache(&repo.common_dir);
+    if merged.is_none() {
+        let conflicts = git(&target, &["diff", "--name-only", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
+        let _ = git(&target, &["merge", "--abort"], CHECKOUT_TIMEOUT);
+        return Err(match conflicts.lines().collect::<Vec<_>>().join(", ") {
+            c if c.is_empty() => format!("merge_failed: could not merge {branch} into {base}; merge aborted"),
+            c => format!("merge_conflict: {c}; merge aborted, {base} is unchanged"),
+        });
+    }
+    let head = git(&target, &["rev-parse", "--short", "HEAD"], QUERY_TIMEOUT).unwrap_or_default();
+    Ok(outcome(format!("{message} ({head})")))
+}
+
+/// Removes clean nocap worktrees no live thread uses; dirty or unknown-status ones are kept, as are unmerged branches.
+pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<String>> {
+    let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
+    let _ = git(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
+    invalidate_cache(&repo.common_dir);
+    Ok(list_managed_worktrees(&repo.root, active)?.into_iter()
+        .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0) && remove_worktree(&w.path).is_ok())
+        .map(|w| w.path)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +1049,56 @@ mod tests {
         assert!(t.0.join("README.md").is_file() && elsewhere.join("README.md").is_file());
         assert!(plain.is_dir() && own.join(".git").is_dir() && Path::new(&wt.path).is_dir());
         assert_eq!(git_status(t.path()).worktrees.len(), 3);
+        remove_worktree(&wt.path).unwrap();
+    }
+
+    #[test]
+    fn orphans_are_listed_and_only_clean_ones_pruned() {
+        let t = Temp::repo();
+        let (live, clean, dirty) = (create_worktree(t.path(), Some("live")).unwrap(), create_worktree(t.path(), None).unwrap(), create_worktree(t.path(), None).unwrap());
+        fs::write(Path::new(&dirty.path).join("wip.txt"), "keep me").unwrap();
+        let active = HashMap::from([(PathBuf::from(&live.path).join("sub"), "thread-1".to_owned())]);
+        let listed = list_managed_worktrees(&t.0, &active).unwrap();
+        let by = |p: &str| listed.iter().find(|w| w.path == p).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!((by(&live.path).orphan, by(&live.path).thread_id.as_deref()), (false, Some("thread-1")));
+        assert_eq!((by(&clean.path).orphan, by(&clean.path).dirty_files), (true, 0));
+        assert_eq!((by(&dirty.path).orphan, by(&dirty.path).dirty_files), (true, 1));
+        assert_eq!(by(&clean.path).branch, clean.branch.clone().unwrap());
+        assert_eq!(prune_orphan_worktrees(Path::new(&live.path), &active).unwrap(), vec![clean.path.clone()]);
+        assert!(!Path::new(&clean.path).exists() && Path::new(&dirty.path).join("wip.txt").is_file() && Path::new(&live.path).is_dir());
+        assert_eq!(list_managed_worktrees(&t.0, &HashMap::new()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merge_refuses_dirt_merges_cleanly_and_aborts_conflicts() {
+        let t = Temp::repo();
+        let base = t.git(&["branch", "--show-current"]);
+        let wt = create_worktree(t.path(), None).unwrap();
+        let (inside, branch) = (Temp(PathBuf::from(&wt.path)), wt.branch.clone().unwrap());
+        assert!(merge_worktree_into_base(&inside.0, None).unwrap().message.contains("already contains"));
+        fs::write(inside.0.join("feature.txt"), "feature\n").unwrap();
+        assert!(merge_worktree_into_base(&inside.0, None).unwrap_err().starts_with("worktree_dirty"));
+        inside.git(&["add", "."]);
+        inside.commit("feature");
+        fs::write(t.0.join("scratch.txt"), "local").unwrap();
+        assert!(merge_worktree_into_base(&inside.0, Some(&base)).unwrap_err().starts_with("base_dirty"));
+        fs::remove_file(t.0.join("scratch.txt")).unwrap();
+        assert_eq!(merge_worktree_into_base(&inside.0, Some("nope")).unwrap_err(), "base_branch_not_checked_out: check out nope first");
+        let out = merge_worktree_into_base(&inside.0, None).unwrap();
+        assert_eq!((out.merged_branch.as_str(), out.base_branch.as_str()), (branch.as_str(), base.as_str()));
+        assert!(t.0.join("feature.txt").is_file() && out.message.starts_with(&format!("Merge {branch} into {base}")));
+
+        for (repo, side) in [(&t, "ours"), (&inside, "theirs")] {
+            fs::write(repo.0.join("README.md"), format!("{side}\n")).unwrap();
+            repo.git(&["add", "."]);
+            repo.commit(side);
+        }
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let err = merge_worktree_into_base(&inside.0, None).unwrap_err();
+        assert!(err.starts_with("merge_conflict: README.md"), "{err}");
+        assert_eq!((t.git(&["rev-parse", "HEAD"]), t.git(&["status", "--porcelain"])), (before, String::new()));
+        std::mem::forget(inside);
         remove_worktree(&wt.path).unwrap();
     }
 }
