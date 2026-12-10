@@ -121,8 +121,8 @@ impl Store {
     fn read_arc(&self) -> Arc<PersistedStore> { Arc::clone(&*self.inner.data.read().unwrap_or_else(|e| e.into_inner())) }
     pub fn store_path(&self) -> &PathBuf { &self.inner.path }
     pub async fn snapshot(&self) -> PersistedStore { (*self.read_arc()).clone() }
-    #[allow(dead_code)] pub async fn snapshot_arc(&self) -> Arc<PersistedStore> { self.read_arc() }
-    #[allow(dead_code)] pub fn generation(&self) -> u64 { self.inner.generation.load(Ordering::Acquire) }
+    pub async fn snapshot_arc(&self) -> Arc<PersistedStore> { self.read_arc() }
+    pub fn generation(&self) -> u64 { self.inner.generation.load(Ordering::Acquire) }
     pub async fn telegram_settings(&self) -> TelegramSettings { self.read_arc().telegram.clone() }
     pub async fn notifications_enabled(&self) -> bool { self.read_arc().notifications.enabled }
     pub async fn session_done_enabled(&self) -> bool { let g = self.read_arc(); g.notifications.enabled && g.notifications.session_done }
