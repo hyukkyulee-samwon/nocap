@@ -1,10 +1,10 @@
-use super::{FileStatCache, jwt_claims, new_account, nonempty, parse_rfc3339_utc, str_at, write_with_backup};
+use super::{FileStatCache, atomic_write_private, jwt_claims, new_account, nonempty, parse_rfc3339_utc, str_at, write_with_backup};
 use crate::models::*;
 use chrono::{Datelike, DateTime, Local, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Mutex, time::Duration};
 
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -19,9 +19,10 @@ const AUTH_CLAIM_PTR: &str = "/https:~1~1api.openai.com~1auth/chatgpt_account_id
 static AUTH_JSON_CACHE: FileStatCache<Option<Value>> = FileStatCache::new();
 static CODEX_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+fn local_auth_path() -> Option<PathBuf> { Some(dirs::home_dir()?.join(".codex/auth.json")) }
+
 fn read_local_auth_json() -> Option<Value> {
-    let path = dirs::home_dir()?.join(".codex/auth.json");
-    AUTH_JSON_CACHE.get_or_load(&path, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok())
+    AUTH_JSON_CACHE.get_or_load(&local_auth_path()?, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok())
 }
 
 fn account_id_from_tokens(tokens: &Value, claims: Option<&Value>) -> Option<String> {
@@ -258,13 +259,35 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         .send().await.map_err(|e| super::format_network_error("Codex 토큰 갱신", &e))?;
     if !resp.status().is_success() { return Err(format!("Codex 토큰 갱신 거부 (HTTP {})", resp.status())); }
     let body: RefreshResponse = resp.json().await.map_err(|e| format!("토큰 응답 파싱 오류: {e}"))?;
-    if let Some(c) = account.credentials.as_mut() {
-        c.access_token = Some(body.access_token);
-        if body.refresh_token.is_some() { c.refresh_token = body.refresh_token; }
-        if body.id_token.is_some() { c.id_token = body.id_token; }
-        c.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+    let Some(c) = account.credentials.as_mut() else { return Ok(()) };
+    c.access_token = Some(body.access_token);
+    if body.refresh_token.is_some() { c.refresh_token = body.refresh_token; }
+    if body.id_token.is_some() { c.id_token = body.id_token; }
+    c.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+    // The old refresh token is now spent: keep ~/.codex/auth.json in lockstep when it holds this same account.
+    if account.source == AccountSource::OAuth && let Some(path) = local_auth_path()
+        && let Err(e) = mirror_refreshed_tokens_to_auth_json(&path, c)
+    {
+        tracing::warn!("Codex auth.json 토큰 동기화 실패: {e}");
     }
     Ok(())
+}
+
+/// Writes rotated tokens into `auth.json` iff it belongs to the same ChatGPT account (other fields preserved).
+fn mirror_refreshed_tokens_to_auth_json(path: &Path, creds: &AccountCredentials) -> Result<bool, String> {
+    let Some(aid) = nonempty(creds.external_account_id.as_deref()) else { return Ok(false) };
+    let Some(prev) = super::read_optional_file(path)? else { return Ok(false) };
+    let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(&prev) else { return Ok(false) };
+    if root.get("tokens").and_then(|t| account_id_from_tokens(t, None)).as_deref() != Some(aid) { return Ok(false); }
+    let Some(Value::Object(tokens)) = root.get_mut("tokens") else { return Ok(false) };
+    for (key, val) in [("access_token", &creds.access_token), ("refresh_token", &creds.refresh_token), ("id_token", &creds.id_token)] {
+        if let Some(v) = nonempty(val.as_deref()) { tokens.insert(key.into(), json!(v)); }
+    }
+    root.insert("last_refresh".into(), json!(Utc::now().to_rfc3339()));
+    let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    let res = atomic_write_private(path, &bytes).map_err(|e| format!("{} 교체 실패: {e}", path.display()));
+    AUTH_JSON_CACHE.invalidate(path);
+    res.map(|()| true)
 }
 
 fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountRecord) {
@@ -456,6 +479,34 @@ mod tests {
         let mut a = new_account("codex-test".into(), ProviderKind::Codex, AccountSource::OAuth, "test".into(), None, None);
         a.plan = Some("pro".into());
         a
+    }
+
+    #[test]
+    fn refresh_mirrors_rotated_tokens_only_into_matching_auth_json() {
+        let dir = std::env::temp_dir().join(format!("nocap-codex-mirror-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let original = json!({"OPENAI_API_KEY": "sk-keep", "auth_mode": "chatgpt", "custom": {"x": 1},
+            "tokens": {"id_token": "old-id", "access_token": "old-access", "refresh_token": "old-refresh", "account_id": "acct-1", "extra": true}});
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let creds = |aid: &str, id: Option<&str>| AccountCredentials {
+            access_token: Some("new-access".into()), refresh_token: Some("new-refresh".into()), id_token: id.map(Into::into),
+            external_account_id: Some(aid.into()), expires_at: None, project_id: None,
+        };
+        assert_eq!(mirror_refreshed_tokens_to_auth_json(&path, &creds("acct-other", None)), Ok(false));
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(), original);
+        assert_eq!(AUTH_JSON_CACHE.get_or_load(&path, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok()), Some(original));
+
+        assert_eq!(mirror_refreshed_tokens_to_auth_json(&path, &creds("acct-1", Some(" "))), Ok(true));
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((&v["OPENAI_API_KEY"], &v["custom"]["x"], &v["auth_mode"]), (&json!("sk-keep"), &json!(1), &json!("chatgpt")));
+        assert_eq!(v["tokens"], json!({"id_token": "old-id", "access_token": "new-access", "refresh_token": "new-refresh", "account_id": "acct-1", "extra": true}));
+        assert!(v["last_refresh"].as_str().is_some());
+        assert_eq!(AUTH_JSON_CACHE.get_or_load(&path, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok()), Some(v), "cache invalidated");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        assert_eq!(mirror_refreshed_tokens_to_auth_json(&dir.join("missing.json"), &creds("acct-1", None)), Ok(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

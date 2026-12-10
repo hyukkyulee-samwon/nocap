@@ -1,10 +1,8 @@
 use super::{
-    FileStatCache, SyncMode, atomic_write_private, decode_keyring_json, encode_hex, new_account,
+    CLAUDE_USER_AGENT, FileStatCache, SyncMode, atomic_write_private, decode_keyring_json, encode_hex, new_account,
     nonempty, parse_retry_after_secs, parse_rfc3339_utc, read_optional_file, retry_after_header,
     str_at, write_with_backup,
 };
-#[cfg(any(target_os = "macos", test))]
-use super::{keychain_add_hex_line, keychain_write_command};
 #[cfg(test)]
 use super::decode_security_hex;
 use crate::models::*;
@@ -24,7 +22,7 @@ pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
-const USER_AGENT: &str = "claude-cli/2.1.282 (external, cli)";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const PROFILE_CACHE_TTL_SECS: i64 = 6 * 3600;
 const MANUAL_PROFILE_CACHE_TTL_SECS: i64 = 10 * 60;
@@ -559,7 +557,7 @@ fn oauth_access_token(oauth: &Value) -> Option<&str> {
 
 async fn local_keychain_credentials(include_keychain: bool) -> Result<Option<Vec<u8>>, String> {
     #[cfg(target_os = "macos")]
-    if include_keychain { return super::keychain_find(&["-s", KEYCHAIN_SERVICE, "-w"], "Claude").await; }
+    if include_keychain { return super::keychain_io("Claude", "읽기", || super::keychain_read_generic(KEYCHAIN_SERVICE, None)).await; }
     let _ = include_keychain;
     Ok(None)
 }
@@ -726,67 +724,49 @@ fn existing_credentials(bytes: Option<&[u8]>) -> Result<Option<Value>, String> {
     bytes.map(|b| decode_credential_json(b).filter(Value::is_object).ok_or_else(|| "기존 Claude 자격 증명 JSON을 읽을 수 없습니다".to_owned())).transpose()
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn keychain_account(metadata: &[u8]) -> Option<String> {
-    let val = std::str::from_utf8(metadata).ok()?.lines().find_map(|l| l.trim().strip_prefix("\"acct\"<blob>="))?.trim();
-    if let Some(raw) = val.strip_prefix("0x") {
-        let hex = raw.split_whitespace().next()?.as_bytes();
-        if !hex.len().is_multiple_of(2) { return None; }
-        let bytes = hex.chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect::<Option<Vec<_>>>()?;
-        return String::from_utf8(bytes).ok();
-    }
-    Some(val.strip_prefix('"')?.strip_suffix('"')?.to_owned())
-}
+/// (Keychain account, compact JSON payload) ready for a native generic-password write; no size cap.
+type KeychainWrite = (String, Vec<u8>);
 
-#[cfg(any(target_os = "macos", test))]
-fn keychain_write_line(acct: &str, payload: &Value) -> Result<String, String> {
-    let compact = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    keychain_add_hex_line(KEYCHAIN_SERVICE, acct, compact.as_bytes(), "Claude Keychain 데이터가 security -i 명령 한도를 초과합니다")
+fn keychain_payload(acct: &str, payload: &Value) -> Result<KeychainWrite, String> {
+    let acct = super::valid_keychain_account(acct)?.to_owned();
+    Ok((acct, serde_json::to_vec(payload).map_err(|e| e.to_string())?))
 }
 
 #[cfg(target_os = "macos")]
-enum KeychainUndo { Restore(String), RemoveCreatedItem(String) }
+enum KeychainUndo { Restore(KeychainWrite), RemoveCreatedItem(String) }
 #[cfg(target_os = "macos")]
 impl KeychainUndo {
     async fn apply(self) -> Result<(), String> {
         match self {
-            Self::Restore(line) => write_keychain(line).await,
-            Self::RemoveCreatedItem(acct) => {
-                let mut cmd = Command::new("/usr/bin/security");
-                cmd.args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &acct]).kill_on_drop(true);
-                let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| "Claude Keychain 복구 시간 초과")?.map_err(|e| e.to_string())?;
-                if out.status.success() || out.status.code() == Some(44) { Ok(()) } else { Err(format!("Claude Keychain 복구 실패 ({})", out.status)) }
-            }
+            Self::Restore(w) => write_keychain(w).await,
+            Self::RemoveCreatedItem(acct) => super::keychain_io("Claude", "복구", move || super::keychain_delete_generic(KEYCHAIN_SERVICE, &acct)).await,
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 async fn existing_keychain_item() -> Result<(String, Option<Value>), String> {
-    let meta = super::keychain_find(&["-s", KEYCHAIN_SERVICE], "Claude").await?;
-    let acct = match &meta {
-        Some(b) => keychain_account(b).ok_or("기존 Claude Keychain 계정을 확인할 수 없습니다")?,
-        None => std::env::var("USER").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "claude".into()),
-    };
-    let cur = super::keychain_find(&["-s", KEYCHAIN_SERVICE, "-a", &acct, "-w"], "Claude").await?;
-    if meta.is_some() && cur.is_none() { return Err("기존 Claude Keychain 계정을 확인할 수 없습니다".into()); }
-    Ok((acct, existing_credentials(cur.as_deref())?))
+    match super::keychain_io("Claude", "읽기", || super::keychain_find_generic(KEYCHAIN_SERVICE, None)).await? {
+        Some(e) => Ok((
+            e.account.filter(|a| !a.is_empty()).ok_or("기존 Claude Keychain 계정을 확인할 수 없습니다")?,
+            existing_credentials(Some(&e.data))?,
+        )),
+        None => Ok((std::env::var("USER").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "claude".into()), None)),
+    }
 }
 
 #[cfg(target_os = "macos")]
-async fn prepare_keychain_write(home: &Path, oauth: &Value) -> Result<(String, KeychainUndo, Option<Value>), String> {
+async fn prepare_keychain_write(home: &Path, oauth: &Value) -> Result<(KeychainWrite, KeychainUndo, Option<Value>), String> {
     let (acct, prev) = existing_keychain_item().await?;
     let seed = if prev.is_none() { existing_credentials(read_optional_file(&home.join(".claude/.credentials.json"))?.as_deref())? } else { None };
-    let next = keychain_write_line(&acct, &merge_credentials_payload(prev.as_ref().or(seed.as_ref()), oauth.clone()))?;
-    let undo = match &prev { Some(old) => KeychainUndo::Restore(keychain_write_line(&acct, old)?), None => KeychainUndo::RemoveCreatedItem(acct) };
+    let next = keychain_payload(&acct, &merge_credentials_payload(prev.as_ref().or(seed.as_ref()), oauth.clone()))?;
+    let undo = match &prev { Some(old) => KeychainUndo::Restore(keychain_payload(&acct, old)?), None => KeychainUndo::RemoveCreatedItem(acct) };
     Ok((next, undo, prev))
 }
 
 #[cfg(target_os = "macos")]
-async fn write_keychain(line: String) -> Result<(), String> {
-    let out = super::keychain_exec_stdin(line, "Claude").await?;
-    if !out.status.success() || !out.stderr.trim_ascii().is_empty() { return Err(format!("Claude Keychain 쓰기 실패 ({})", out.status)); }
-    Ok(())
+async fn write_keychain((acct, data): KeychainWrite) -> Result<(), String> {
+    super::keychain_io("Claude", "쓰기", move || super::keychain_write_generic(KEYCHAIN_SERVICE, &acct, &data)).await
 }
 
 fn restore_file(path: &Path, original: Option<&[u8]>, installed: &Value) -> Result<(), String> {
@@ -862,8 +842,8 @@ pub async fn activate_local_account_with_previous(
         let _lock = home_lock(&home, true).await?;
         #[cfg(target_os = "macos")]
         let (write, undo) = {
-            let (line, undo, p) = prepare_keychain_write(&home, &oauth).await?;
-            (async move { write_keychain(line).await?; Ok(p) }, undo.apply())
+            let (next, undo, p) = prepare_keychain_write(&home, &oauth).await?;
+            (async move { write_keychain(next).await?; Ok(p) }, undo.apply())
         };
         #[cfg(not(target_os = "macos"))]
         let (write, undo) = (std::future::ready(Ok(None)), std::future::ready(Ok(())));
@@ -1008,17 +988,11 @@ impl MirrorSnapshot {
     }
     fn preflight(&self, acc: &AccountRecord, active: &ActiveLocalIdentity) -> Result<(), String> {
         let Some((name, existing)) = &self.keychain else { return Ok(()) };
-        let seed = existing.as_ref().or(self.file.as_ref());
-        let orig_len = seed.map(|v| keychain_write_line(name, v)).transpose()?.map_or(0, |l| l.len());
         let mut probe = acc.clone();
         let c = probe.credentials.as_mut().ok_or("Claude OAuth 자격 증명이 없습니다")?;
         c.access_token.get_or_insert_with(|| "access".into());
         c.expires_at = Some(Utc::now().timestamp() + 28_800);
-        let patched = patch_existing_oauth_tokens(seed.cloned(), &probe, active, None)?;
-        if keychain_write_line(name, &patched)?.len().max(orig_len) + 256 >= 4096 {
-            return Err("Claude Keychain 토큰 갱신을 위한 쓰기 공간이 부족합니다".into());
-        }
-        Ok(())
+        keychain_payload(name, &patch_existing_oauth_tokens(existing.as_ref().or(self.file.as_ref()).cloned(), &probe, active, None)?).map(drop)
     }
 }
 
@@ -1036,7 +1010,7 @@ async fn retry_mirror<F: Future<Output = Result<(), String>>>(op: impl Fn() -> F
 
 async fn mirror_refreshed_tokens_to_local_locked<R: Future<Output = Result<KeychainItem, String>>, W: Future<Output = Result<(), String>>>(
     home: &Path, account: &AccountRecord, expected_config: &ActiveLocalIdentity, active: &ActiveLocalIdentity,
-    snap: &MirrorSnapshot, resp: &RefreshResp, read_kc: &impl Fn() -> R, write: &impl Fn(String) -> W,
+    snap: &MirrorSnapshot, resp: &RefreshResp, read_kc: &impl Fn() -> R, write: &impl Fn(KeychainWrite) -> W,
 ) -> Result<(), String> {
     let refreshed = access_token(account)?;
     let kc_res = if let Some((exp_name, exp)) = &snap.keychain {
@@ -1046,7 +1020,7 @@ async fn mirror_refreshed_tokens_to_local_locked<R: Future<Output = Result<Keych
             if &name != exp_name { return Err("Claude Keychain 항목이 변경되었습니다".into()); }
             check_mirror_token(exp.as_ref(), cur.as_ref(), refreshed)?;
             let p = patch_existing_oauth_tokens(cur.or_else(|| snap.file.clone()), account, active, Some(resp))?;
-            write(keychain_write_line(&name, &p)?).await
+            write(keychain_payload(&name, &p)?).await
         }).await
     } else { Ok(()) };
     let file_res = if snap.mirror_file {
@@ -1074,7 +1048,7 @@ fn access_token(acc: &AccountRecord) -> Result<&str, String> {
     nonempty(acc.credentials.as_ref().and_then(|c| c.access_token.as_deref())).ok_or_else(|| "Claude OAuth 토큰이 없습니다".into())
 }
 fn anthropic_req(client: &Client, method: reqwest::Method, url: &str, token: &str) -> reqwest::RequestBuilder {
-    client.request(method, url).bearer_auth(token).header("Accept", "application/json").header("anthropic-beta", "oauth-2025-04-20").header("User-Agent", USER_AGENT)
+    client.request(method, url).bearer_auth(token).header("Accept", "application/json").header("anthropic-beta", "oauth-2025-04-20").header("User-Agent", CLAUDE_USER_AGENT)
 }
 async fn refresh_and_track_429(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
     refresh_oauth_token_with_local_sync(client, account).await.map_err(|e| { if e.contains("429") { record_429(&account.id, None, Utc::now()); } e })
@@ -1371,7 +1345,7 @@ fn refresh_token(acc: &AccountRecord) -> Result<String, String> {
 }
 
 async fn refresh_oauth_token(client: &Client, rt: String) -> Result<RefreshResp, RefreshError> {
-    let resp = client.post(CLAUDE_TOKEN_URL).header("User-Agent", USER_AGENT).header("Accept", "application/json")
+    let resp = client.post(CLAUDE_TOKEN_URL).header("User-Agent", CLAUDE_USER_AGENT).header("Accept", "application/json")
         .json(&json!({ "grant_type": "refresh_token", "client_id": CLAUDE_CLIENT_ID, "refresh_token": rt }))
         .send().await.map_err(|e| super::format_network_error("Claude 토큰 갱신", &e))?;
     if !resp.status().is_success() { return Err(RefreshError::Rejected(resp.status())); }
@@ -1382,12 +1356,12 @@ async fn refresh_oauth_token_with_local_sync(client: &Client, account: &mut Acco
     #[cfg(target_os = "macos")]
     let (read, write) = (|| async { existing_keychain_item().await.map(Some) }, write_keychain);
     #[cfg(not(target_os = "macos"))]
-    let (read, write) = (|| std::future::ready(Ok(None)), |_: String| std::future::ready(Err("Keychain을 사용할 수 없습니다".into())));
+    let (read, write) = (|| std::future::ready(Ok(None)), |_: KeychainWrite| std::future::ready(Err("Keychain을 사용할 수 없습니다".into())));
     refresh_oauth_token_in(dirs::home_dir().as_deref(), account, read, write, |rt| refresh_oauth_token(client, rt)).await
 }
 
 async fn refresh_oauth_token_in<R: Future<Output = Result<KeychainItem, String>>, W: Future<Output = Result<(), String>>, F: Future<Output = Result<RefreshResp, RefreshError>>>(
-    home: Option<&Path>, account: &mut AccountRecord, read_kc: impl Fn() -> R, write_kc: impl Fn(String) -> W, mut refresh: impl FnMut(String) -> F,
+    home: Option<&Path>, account: &mut AccountRecord, read_kc: impl Fn() -> R, write_kc: impl Fn(KeychainWrite) -> W, mut refresh: impl FnMut(String) -> F,
 ) -> Result<(), String> {
     let _guard = LOCAL_AUTH.lock().await;
     let reader = match home { Some(h) => Some(home_lock(h, false).await?), None => None };
@@ -1785,20 +1759,18 @@ mod tests {
     }
 
     #[test]
-    fn keychain_command_transports_only_hex_over_stdin() {
+    fn keychain_payload_is_compact_json_without_any_size_cap() {
         let payload = json!({"claudeAiOauth":{"accessToken":"fixture-secret","unicode":"계정\n\""}});
         let compact = serde_json::to_vec(&payload).unwrap();
         let hex = encode_hex(&compact);
         assert!(hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && decode_security_hex(hex.as_bytes()) == compact);
         assert_eq!(decode_credential_json(encode_hex(format!("go-keyring-base64:{}", STANDARD.encode(&compact)).as_bytes()).as_bytes()), Some(payload.clone()));
-        let cmd = keychain_write_command();
-        assert_eq!(cmd.as_std().get_program(), "/usr/bin/security");
-        assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["-i"]);
-        let line = keychain_write_line(r#"name "A"\dev"#, &payload).unwrap();
-        assert!(line == format!("add-generic-password -U -a \"name \\\"A\\\"\\\\dev\" -s \"Claude Code-credentials\" -X {hex}\n") && line.lines().count() == 1 && !line.contains("fixture-secret"));
-        for acct in ["", "a\nb", "a\rb", "a\0b"] { assert!(keychain_write_line(acct, &payload).is_err()); }
-        assert!(keychain_write_line("user", &json!({"mcpOAuth": "x".repeat(4096)})).is_err());
-        assert_eq!((keychain_account(b"attributes:\n    \"acct\"<blob>=\"Test User\"\n"), keychain_account(b"\"acct\"<blob>=0x615C62  \"a\\134b\""), keychain_account(b"attributes:")), (Some("Test User".into()), Some(r"a\b".into()), None));
+        assert_eq!(keychain_payload(r#"name "A"\dev"#, &payload).unwrap(), (r#"name "A"\dev"#.to_owned(), compact));
+        for acct in ["", "a\nb", "a\rb", "a\0b"] { assert!(keychain_payload(acct, &payload).is_err()); }
+        let mcp: serde_json::Map<String, Value> = (0..12).map(|i| (format!("mcp-{i}"), json!({"accessToken": "t".repeat(3000), "refreshToken": "r".repeat(1000)}))).collect();
+        let big = json!({"claudeAiOauth": payload["claudeAiOauth"], "mcpOAuth": mcp});
+        let (_, data) = keychain_payload("user", &big).unwrap();
+        assert!(data.len() > 32 * 1024 && decode_credential_json(&data) == Some(big));
     }
 
     #[test]
@@ -1964,9 +1936,10 @@ mod tests {
         let obs = effective_local_identity_at(&cfg);
         assert_eq!((obs.account_uuid.as_deref(), obs.org_uuid.as_deref()), (Some(UUID_B), Some("org-b")));
 
-        refresh_oauth_token_in(Some(&home.0), &mut b, || ready(Ok(Some(("test".into(), Some(kc_b.clone()))))), |line| {
+        refresh_oauth_token_in(Some(&home.0), &mut b, || ready(Ok(Some(("test".into(), Some(kc_b.clone()))))), |(acct, data): KeychainWrite| {
             writes.set(writes.get() + 1);
-            let p = decode_credential_json(line.split_whitespace().last().unwrap().as_bytes()).unwrap();
+            assert_eq!(acct, "test");
+            let p = decode_credential_json(&data).unwrap();
             assert_eq!((&p["claudeAiOauth"]["accountUuid"], &p["claudeAiOauth"]["accessToken"], &p["claudeAiOauth"]["refreshToken"]), (&json!(UUID_B), &json!("renewed"), &json!("renewed-refresh")));
             ready(Ok(()))
         }, |rt| { assert_eq!(rt, "b-refresh"); ready(Ok(grant())) }).await.unwrap();
@@ -2146,15 +2119,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsafe_keychain_aborts_before_spending_the_refresh_token() {
-        for pad in [1850, 4096] {
-            let (home, mut acc, mut calls) = (active_oauth_home(), fixture_account(), 0);
+    async fn large_keychain_items_mirror_refreshed_tokens_without_truncation() {
+        for pad in [1850, 4096, 32 * 1024] {
+            let (home, mut acc, mut calls, writes) = (active_oauth_home(), fixture_account(), 0, Cell::new(0));
             acc.credentials.as_mut().unwrap().expires_at = Some(1);
             let mut local = login_payload("fixture-access", "fixture-refresh", 1);
             local["padding"] = json!("x".repeat(pad));
-            let err = refresh_oauth_token_in(Some(&home.0), &mut acc, || ready(Ok(Some(("test".into(), Some(local.clone()))))), |_| ready(Err("unexpected mirror".into())), |_| { calls += 1; ready(Ok(grant())) }).await.unwrap_err();
-            assert!(err.contains("Keychain") && calls == 0);
+            refresh_oauth_token_in(Some(&home.0), &mut acc, || ready(Ok(Some(("test".into(), Some(local.clone()))))), |(_, data): KeychainWrite| {
+                let p = decode_credential_json(&data).unwrap();
+                assert_eq!((p["padding"].as_str().map(str::len), &p["claudeAiOauth"]["accessToken"]), (Some(pad), &json!("renewed")));
+                writes.set(writes.get() + 1);
+                ready(Ok(()))
+            }, |_| { calls += 1; ready(Ok(grant())) }).await.unwrap();
+            assert_eq!((calls, writes.get()), (1, 1));
         }
+        let (home, mut acc, mut calls) = (active_oauth_home(), fixture_account(), 0);
+        acc.credentials.as_mut().unwrap().expires_at = Some(1);
+        let local = login_payload("fixture-access", "fixture-refresh", 1);
+        let err = refresh_oauth_token_in(Some(&home.0), &mut acc, || ready(Ok(Some(("bad\nacct".into(), Some(local.clone()))))), |_| ready(Err("unexpected mirror".into())), |_| { calls += 1; ready(Ok(grant())) }).await.unwrap_err();
+        assert!(err.contains("Keychain") && calls == 0, "invalid Keychain account aborts before spending the refresh token");
     }
 
     #[tokio::test]
@@ -2191,11 +2174,11 @@ mod tests {
                 let mut p = login_payload(if n >= 2 && change == "token" { "other" } else { "fixture-access" }, "fixture-refresh", 1);
                 p["unknown"] = json!(n);
                 ready(Ok(Some(("test".into(), Some(p)))))
-            }, |line| {
+            }, |(_, data): KeychainWrite| {
                 assert!(LOCAL_AUTH.try_lock().is_err());
                 writes.set(writes.get() + 1);
                 ready(if writes.get() == 1 || change == "persistent error" { Err("test write failure".into()) } else {
-                    let p = decode_credential_json(line.split_whitespace().last().unwrap().as_bytes()).unwrap();
+                    let p = decode_credential_json(&data).unwrap();
                     assert_eq!((&p["unknown"], &p["claudeAiOauth"]["scope"], &p["claudeAiOauth"]["scopes"], &p["claudeAiOauth"]["refresh_token_expires_in"]), (&json!(2), &json!("user:profile user:inference"), &json!(["user:profile", "user:inference"]), &json!(86400)));
                     Ok(())
                 })
