@@ -8,10 +8,11 @@ import { api } from '../api';
 import { TEXT, type Lang } from '../i18n';
 import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import type {
-  AutoRedeemBankedSettings, AutoStart5hSettings, MenuBarMode, NotificationSettings,
+  AutoRedeemBankedSettings, AutoRedeemStatusSummary, AutoStart5hSettings, MenuBarMode, NotificationSettings,
   ServiceStatusItem, SetupStatus, TelegramStatus, UpdateStatus,
 } from '../types';
-import { formatUserFriendlyError } from '../utils';
+import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
+import { AutoRedeemStatusPill } from './TimelineStrip';
 import { LogoMark } from './Logo';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 import { CloseButton, ModalShell, inputStyle, primaryStyle, tr, useEscape, useLatest } from './modalShared';
@@ -31,6 +32,7 @@ interface Props {
   notifications: NotificationSettings | null;
   autoStart5h: AutoStart5hSettings | null;
   autoRedeemBanked: AutoRedeemBankedSettings | null;
+  autoRedeemStatus?: AutoRedeemStatusSummary | null;
   autoFailoverCodex: boolean;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
@@ -64,7 +66,8 @@ type RuleTuple<K extends string> = readonly [K, string, string, string, string];
 
 const DEFAULT_COUNTDOWN_MINUTES = [60, 30, 15, 5, 1, 0];
 const SYNC_INTERVALS = [5, 10, 15, 30] as const;
-const REDEEM_LEAD_MINS = [3, 5, 10, 15, 30] as const;
+const REDEEM_LEAD_MINS = [3, 5, 10, 15] as const;
+const HOURS = Array.from({ length: 24 }, (_, h) => h);
 const RELEASES_URL = 'https://github.com/hyukkyulee-samwon/nocap/releases';
 const BOTFATHER_URL = 'https://t.me/BotFather?start=newbot';
 
@@ -122,7 +125,7 @@ const NOTIF_RULES: readonly [BoolNotifKey, string, string, string, string, boole
   ['session_recovery', '5시간 세션 한도 복구 알림', '5-hour session window recovery', '소진됐던 5시간 세션 쿼터가 다시 열리면 바로 알려드립니다.', 'Notifies you as soon as a depleted 5h rolling session recovers.'],
 ];
 const TG_TOGGLES: readonly RuleTuple<TgToggleKey>[] = [
-  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', '글로벌 리셋 예고(KST), 1순위 변경, 5h 타이머, 자동 페일오버, 서비스 장애 알림 전송', 'Global reset alerts, #1 priority shifts, 5h timers, failover, and service outages.'],
+  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', `글로벌 리셋 예고(${getLocalTimeZoneShort()}), 1순위 변경, 5h 타이머, 자동 페일오버, 서비스 장애 알림 전송`, 'Global reset alerts, #1 priority shifts, 5h timers, failover, and service outages.'],
   ['notify_sessions', '에이전트 작업 완료 알림', 'Agent session finished alerts', 'Claude · Codex · Antigravity 세션이 응답을 마치면 휴대폰으로 즉시 푸시', 'Push to Telegram whenever a coding agent session completes.'],
   ['allow_remote_commands', '원격 명령어 허용 (/cook · /start5h · /switch)', 'Allow remote commands', '내 페어링된 chat_id에서 보낸 명령어만 허용하며 타인 메시지는 모두 무시합니다.', 'Only accepts commands from your paired chat_id; strangers are ignored.'],
 ];
@@ -160,7 +163,7 @@ function usePoll(active: boolean, ms: number, tick: (cancelled: () => boolean) =
 export default function SetupGuideModal({
   open, initialTab = 'general', autoCheckUpdateSeq = 0, lang, dark, privacy,
   menuBarMode, syncIntervalMins, serviceStatus, notifications, autoStart5h,
-  autoRedeemBanked, autoFailoverCodex, updateStatus, onUpdateStatusChange,
+  autoRedeemBanked, autoRedeemStatus, autoFailoverCodex, updateStatus, onUpdateStatusChange,
   onChangeLang, onToggleDark, onTogglePrivacy, onChangeMenuBarMode, onChangeSyncInterval,
   onUpdateNotifications, onUpdateAutoStart5h, onUpdateAutoRedeemBanked, onToggleAutoFailoverCodex,
   defaultCountry, resolvedDefaultCountry, onChangeDefaultCountry,
@@ -306,7 +309,7 @@ export default function SetupGuideModal({
     enabled: notifications?.enabled ?? status?.notifications_enabled ?? true,
     session_done: notifications?.session_done ?? true,
     perk_credit_expiry: notifications?.perk_credit_expiry ?? true,
-    reset_countdown_minutes: notifications?.reset_countdown_minutes ?? DEFAULT_COUNTDOWN_MINUTES,
+    reset_countdown_minutes: notifications?.reset_countdown_minutes?.length ? notifications.reset_countdown_minutes : DEFAULT_COUNTDOWN_MINUTES,
   };
   const auto5hState: AutoStart5hSettings = { ...DEFAULT_AUTO5H, ...autoStart5h };
   const autoRedeemState: AutoRedeemBankedSettings = { ...DEFAULT_REDEEM, ...autoRedeemBanked };
@@ -356,6 +359,7 @@ export default function SetupGuideModal({
 
   const toggleCountdown = (minute: number) => {
     const mins = notifState.reset_countdown_minutes;
+    if (mins.length === 1 && mins[0] === minute) return; // never submit an empty milestone list
     const updated = mins.includes(minute) ? mins.filter((m) => m !== minute) : [...mins, minute].sort((a, b) => b - a);
     return saveNotif({ reset_countdown_minutes: updated }, '카운트다운 설정 저장 실패', 'Failed to save countdown setting');
   };
@@ -495,38 +499,36 @@ export default function SetupGuideModal({
               )}
             </SectionCard>
 
-            {status?.is_macos !== false && (
-              <div className={`space-y-3 ${CARD_CLS}`}>
-                {status?.is_macos && (
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <IconBox icon={Power} />
-                      <div>
-                        <div className="text-xs font-bold">{t('macOS 로그인 시 자동 실행', 'Launch at Login')}</div>
-                        <p className="mt-0.5 text-[11px] text-(--ink-secondary)">{t('Mac 재부팅 후에도 nocap이 메뉴바에서 자동으로 시작됩니다.', 'Starts nocap automatically in your macOS menu bar on login.')}</p>
-                      </div>
-                    </div>
-                    <ToggleSwitch checked={Boolean(status.launch_at_login)} disabled={busy.autostart} onChange={handleToggleAutostart} ariaLabel={t('macOS 로그인 시 자동 실행', 'Launch at Login')} />
-                  </div>
-                )}
-                <div className={status?.is_macos ? 'border-t border-(--border) pt-3' : ''}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className={`space-y-3 ${CARD_CLS}`}>
+              {status?.is_macos && (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <IconBox icon={Power} />
                     <div>
-                      <div className="text-xs font-medium">{t('메뉴바 표시 형식', 'Menu Bar Display')}</div>
-                      <p className="mt-0.5 text-[11px] text-(--ink-secondary)">{t(menuBarEntry[3], menuBarEntry[4])}</p>
+                      <div className="text-xs font-bold">{t('macOS 로그인 시 자동 실행', 'Launch at Login')}</div>
+                      <p className="mt-0.5 text-[11px] text-(--ink-secondary)">{t('Mac 재부팅 후에도 nocap이 메뉴바에서 자동으로 시작됩니다.', 'Starts nocap automatically in your macOS menu bar on login.')}</p>
                     </div>
-                    <OptionGroup value={menuBarMode} wrap options={MENU_BAR_MODES.map(([id, k, e]) => ({ id, label: t(k, e) }))} onChange={onChangeMenuBarMode} />
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-(--border) pt-3">
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold">{t('자동 동기화 주기', 'Background Sync Interval')}</div>
-                      <div className="text-[11px] text-(--ink-muted)">{t('API 부하를 줄이면서 전 기기 쿼터·ROI 델타를 자동 동기화 (기본 10분 · 수동 새로고침은 언제든 즉시)', 'Balances API rate-limit safety and cross-device quota/ROI sync (default 10m; manual Refresh is always instant)')}</div>
-                    </div>
-                    <OptionGroup value={syncIntervalMins} mono options={SYNC_INTERVALS.map((m) => ({ id: m, label: ko ? `${m}분` : `${m}m` }))} onChange={onChangeSyncInterval} />
-                  </div>
+                  <ToggleSwitch checked={Boolean(status.launch_at_login)} disabled={busy.autostart} onChange={handleToggleAutostart} ariaLabel={t('macOS 로그인 시 자동 실행', 'Launch at Login')} />
                 </div>
+              )}
+              {status?.is_macos !== false && (
+                <div className={`flex flex-wrap items-center justify-between gap-2 ${status?.is_macos ? 'border-t border-(--border) pt-3' : ''}`}>
+                  <div>
+                    <div className="text-xs font-medium">{t('메뉴바 표시 형식', 'Menu Bar Display')}</div>
+                    <p className="mt-0.5 text-[11px] text-(--ink-secondary)">{t(menuBarEntry[3], menuBarEntry[4])}</p>
+                  </div>
+                  <OptionGroup value={menuBarMode} wrap options={MENU_BAR_MODES.map(([id, k, e]) => ({ id, label: t(k, e) }))} onChange={onChangeMenuBarMode} />
+                </div>
+              )}
+              <div className={`flex flex-wrap items-center justify-between gap-2 ${status?.is_macos !== false ? 'border-t border-(--border) pt-3' : ''}`}>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold">{t('자동 동기화 주기', 'Background Sync Interval')}</div>
+                  <div className="text-[11px] text-(--ink-muted)">{t('API 부하를 줄이면서 전 기기 쿼터·ROI 델타를 자동 동기화 (기본 10분 · 수동 새로고침은 언제든 즉시)', 'Balances API rate-limit safety and cross-device quota/ROI sync (default 10m; manual Refresh is always instant)')}</div>
+                </div>
+                <OptionGroup value={syncIntervalMins} mono options={SYNC_INTERVALS.map((m) => ({ id: m, label: ko ? `${m}분` : `${m}m` }))} onChange={onChangeSyncInterval} />
               </div>
-            )}
+            </div>
 
             <SectionCard
               icon={Play} iconClassName="h-3.5 w-3.5 fill-current"
@@ -537,7 +539,22 @@ export default function SetupGuideModal({
               toggle={{ checked: auto5hState.enabled, disabled: busy.auto5h, onChange: () => saveAuto5h({ enabled: !auto5hState.enabled }) }}
             >
               {auto5hState.enabled && (
-                <div className="mt-3.5 border-t border-(--border) pt-3">
+                <div className="mt-3.5 space-y-2.5 border-t border-(--border) pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">{t('활성 시간대', 'Active Hours')} <span className="font-normal text-(--ink-muted)">({getLocalTimeZoneShort()})</span></span>
+                    <div className="flex items-center gap-1 text-[11px]">
+                      {(['active_start_hour', 'active_end_hour'] as const).map((key, i) => (
+                        <span key={key} className="contents">
+                          {i > 0 && <span className="text-(--ink-muted)">–</span>}
+                          <select aria-label={i ? t('종료 시각', 'End hour') : t('시작 시각', 'Start hour')} value={auto5hState[key]} disabled={busy.auto5h}
+                            onChange={(e) => saveAuto5h({ [key]: Number(e.currentTarget.value) })}
+                            className="rounded-lg border border-(--border) bg-(--surface) px-1.5 py-1 font-mono-num text-(--ink) disabled:opacity-50">
+                            {HOURS.map((h) => <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>)}
+                          </select>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
                   <ProviderPills label={t('대상 서비스', 'Providers')} disabled={busy.auto5h} items={AUTO5H_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: auto5hState[key] }))} onToggle={(key, next) => saveAuto5h({ [key]: next })} />
                 </div>
               )}
@@ -548,7 +565,7 @@ export default function SetupGuideModal({
               title={t('만료 직전 리셋권 자동 사용', 'Auto-Redeem Expiring Banked Resets')}
               pill={[autoRedeemState.enabled, t(`${autoRedeemState.lead_minutes}분 전 자동`, `Auto -${autoRedeemState.lead_minutes}m`), t('수동만', 'Manual only')]}
               description={t(`미사용 API 리셋권이 만료 ${autoRedeemState.lead_minutes}분 전에도 남아 있으면 최신 상태를 다시 조회해, 해당 리셋권이 초기화하는 창에 사용량이 1% 이상 있을 때만 자동으로 발동합니다(0%면 스킵 · 결과는 macOS/텔레그램 알림).`, `When an unused Claude/Codex API banked reset is within ${autoRedeemState.lead_minutes}m of expiry, performs a fresh sync and redeems it automatically if any covered window has ≥1% usage (skips at 0%).`)}
-              subtext={t('발동 30분 전부터 Mac 유휴 절전을 자동 방지합니다 (단, 노트북 덮개 닫힘 등 완전 잠자기 상태에서는 실행 불가)', 'Automatically prevents Mac idle sleep 30m before scheduled auto-redeem (cannot wake a closed-lid sleeping laptop)')}
+              subtext={t('발동 60분 전부터 Mac 유휴 절전을 자동 방지합니다 (단, 노트북 덮개 닫힘·전원 종료 등 완전 잠자기 상태에서는 실행 불가)', 'Automatically prevents Mac idle sleep 60m before scheduled auto-redeem (cannot run on a closed-lid sleeping or powered-off Mac)')}
               toggle={{ checked: autoRedeemState.enabled, disabled: busy.redeem, onChange: () => saveAutoRedeem({ enabled: !autoRedeemState.enabled }) }}
             >
               {autoRedeemState.enabled && (
@@ -558,6 +575,7 @@ export default function SetupGuideModal({
                     <OptionGroup value={autoRedeemState.lead_minutes} mono disabled={busy.redeem} options={REDEEM_LEAD_MINS.map((m) => ({ id: m, label: ko ? `${m}분 전` : `-${m}m` }))} onChange={(m) => saveAutoRedeem({ lead_minutes: m })} />
                   </div>
                   <ProviderPills label={t('대상 서비스', 'Providers')} disabled={busy.redeem} items={REDEEM_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: autoRedeemState[key] }))} onToggle={(key, next) => saveAutoRedeem({ [key]: next })} />
+                  <AutoRedeemStatusPill status={autoRedeemStatus} lang={lang} privacy={privacy} />
                 </div>
               )}
             </SectionCard>
@@ -649,22 +667,27 @@ export default function SetupGuideModal({
               toggle={{ checked: notifState.enabled, disabled: busy.notif, onChange: () => saveNotif({ enabled: !notifState.enabled }) }}
             />
 
-            <div className={`space-y-3 transition-opacity ${CARD_CLS} ${notifState.enabled ? 'opacity-100' : 'opacity-50'}`}>
+            <div className={`space-y-3 ${CARD_CLS}`}>
               <div className="text-xs font-bold">{t('중요 변경 · 리셋 알림 항목', 'Important Changes & Alert Rules')}</div>
+              {!notifState.enabled && <p className="text-[11px] text-(--ink-muted)">{t('macOS 배너가 꺼져 있어도 이 규칙은 텔레그램 미러링에 그대로 적용됩니다.', 'macOS banners are muted — these rules still drive Telegram mirroring.')}</p>}
               {NOTIF_RULES.map(([key, kT, eT, kD, eD, countdown], idx) => (
                 <div key={key} className={idx > 0 ? 'border-t border-(--border) pt-3' : undefined}>
-                  <ToggleRow title={t(kT, eT)} description={t(kD, eD)} checked={Boolean(notifState[key])} disabled={busy.notif || !notifState.enabled} onChange={() => saveNotif({ [key]: !notifState[key] })} />
+                  <ToggleRow title={t(kT, eT)} description={t(kD, eD)} checked={Boolean(notifState[key])} disabled={busy.notif} onChange={() => saveNotif({ [key]: !notifState[key] })} />
                   {countdown && notifState.reset_countdown_enabled && (
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                      {COUNTDOWN_STEPS.map(([min, kL, eL]) => (
+                      {COUNTDOWN_STEPS.map(([min, kL, eL]) => {
+                        const on = notifState.reset_countdown_minutes.includes(min), last = on && notifState.reset_countdown_minutes.length === 1;
+                        return (
                         <button
-                          key={min} type="button" disabled={busy.notif || !notifState.enabled} onClick={() => toggleCountdown(min)}
-                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${notifState.reset_countdown_minutes.includes(min) ? '' : `${SURFACE_CLS} text-(--ink-secondary)`}`}
-                          style={notifState.reset_countdown_minutes.includes(min) ? primaryStyle : undefined}
+                          key={min} type="button" disabled={busy.notif || last} onClick={() => toggleCountdown(min)}
+                          title={last ? t('최소 1개 시점은 유지해야 합니다', 'Keep at least one milestone') : undefined}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition cursor-pointer disabled:cursor-not-allowed ${busy.notif ? 'disabled:opacity-50' : ''} ${on ? '' : `${SURFACE_CLS} text-(--ink-secondary)`}`}
+                          style={on ? primaryStyle : undefined}
                         >
                           {t(kL, eL)}
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -803,9 +826,11 @@ export default function SetupGuideModal({
               description={t('Codex·Claude는 네이티브 CLI와 공식 딥링크로 권한 없이도 정확한 스레드에 바로 이동·전송됩니다. Antigravity는 외부 대화 딥링크 미지원으로 다른 대화 오염을 막기 위해 안전 복사(클립보드 복사 후 직접 ⌘V)로 동작합니다.', 'Codex & Claude resume and jump to exact threads directly via native CLI & official deep links (no Accessibility needed). Antigravity uses Safe Copy mode (clipboard + app focus) so it never pastes into the wrong chat.')}
             >
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <ActionBtn variant="secondary" onClick={() => openMacPane('accessibility')} className="font-medium">
-                  <ExternalLink className="h-3 w-3" />{t('손쉬운 사용 열기', 'Open Accessibility')}
-                </ActionBtn>
+                {status?.is_macos && (
+                  <ActionBtn variant="secondary" onClick={() => openMacPane('accessibility')} className="font-medium">
+                    <ExternalLink className="h-3 w-3" />{t('손쉬운 사용 열기', 'Open Accessibility')}
+                  </ActionBtn>
+                )}
                 <ActionBtn variant="subtle" compact onClick={checkStatus}>
                   <RefreshCw className={`h-3 w-3 ${busy.check ? 'animate-spin' : ''}`} />{t('다시 확인', 'Re-check')}
                 </ActionBtn>

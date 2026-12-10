@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2 } from 'lucide-react';
 import { api } from '../api';
-import { isWeeklyOnlyManualPlan } from '../utils';
+import { isWeeklyOnlyManualPlan, useNow } from '../utils';
 import type { Lang } from '../i18n';
 import type { BankedResetCredit, InstalledBrowser, OAuthSessionView, ProviderKind } from '../types';
 import {
@@ -37,6 +37,13 @@ const INIT_MANUAL = {
 };
 
 const SEC_BTN = { borderColor: 'var(--border)', color: 'var(--ink-secondary)' };
+const OAUTH_TIMEOUT_MS = 10 * 60_000;
+
+/** m:ss left until the browser-callback wait gives up. */
+function Remaining({ until }: { until: number }) {
+  const left = Math.max(0, until - useNow(1000));
+  return `${Math.floor(left / 60_000)}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')}`;
+}
 
 export default function AddAccountModal(props: Props) {
   return props.open ? <AddAccountInner {...props} /> : null;
@@ -54,6 +61,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [m, setM] = useState(INIT_MANUAL);
+  const [deadline, setDeadline] = useState(0);
 
   const patchM = <K extends keyof typeof INIT_MANUAL>(k: K, v: (typeof INIT_MANUAL)[K]) =>
     setM((prev) => ({ ...prev, [k]: v }));
@@ -78,6 +86,11 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
     let inFlight = false;
     let closeTimer: number | null = null;
     const timer = window.setInterval(async () => {
+      if (Date.now() >= deadline) {
+        window.clearInterval(timer);
+        setSession((s) => s && s.status === 'waiting' ? { ...s, status: 'failed', error: t('10분 안에 로그인이 완료되지 않아 대기를 멈췄습니다. 브라우저 탭을 닫았다면 [다시 시도]를 눌러 주세요.', 'Stopped waiting after 10 minutes without sign-in. If you closed the browser tab, press Try again.') } : s);
+        return;
+      }
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
@@ -107,7 +120,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
       window.clearInterval(timer);
       if (closeTimer !== null) window.clearTimeout(closeTimer);
     };
-  }, [sessionId, sessionStatus, sessionWorkflow, ko, onSuccessRef, onCloseRef]);
+  }, [sessionId, sessionStatus, sessionWorkflow, deadline, ko, onSuccessRef, onCloseRef]);
 
   const run = async (fn: () => Promise<void>, fallbackErr: string, clearInfo = false) => {
     setBusy(true);
@@ -130,6 +143,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   const handleStartOAuth = (target: string) =>
     run(async () => {
       const s = await api.startOAuth(provider, label);
+      setDeadline(Date.now() + OAUTH_TIMEOUT_MS);
       setSession(s);
       if (target === 'copy') await copyAuthUrl(s.auth_url);
       else await api.openOAuthInBrowser(s.id, target);
@@ -310,7 +324,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       {session.workflow === 'manual_code'
                         ? t('인증 코드를 아래에 붙여넣어 주세요', 'Paste the auth code below')
-                        : t('로그인 완료 대기 중...', 'Waiting for browser sign-in...')}
+                        : <>{t('로그인 완료 대기 중...', 'Waiting for browser sign-in...')} <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}><Remaining until={deadline} /></span></>}
                     </span>
                     <div className="flex shrink-0 items-center gap-2.5">
                       <a href={session.auth_url} target="_blank" rel="noreferrer" className="underline" style={{ color: 'var(--ink-secondary)' }}>

@@ -15,7 +15,7 @@ import { LazyMarkdownContent } from './LazyMarkdownContent';
 import { primaryStyle, Segmented, tr, useLatest } from './modalShared';
 
 type StudioMode = 'chat' | 'compare' | 'image';
-type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl';
+type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl' | 'gemini';
 type ImageSize = '1024x1024' | '1536x1024' | '1024x1536';
 type ImageQuality = 'low' | 'medium' | 'high';
 type CardBusy = null | 'save' | 'test' | 'delete' | 'reset' | 'open' | 'adminSave' | 'adminDel';
@@ -174,7 +174,7 @@ const AccountCard = memo(function AccountCard({
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [busy, setBusy] = useState<CardBusy>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirming, setConfirming] = useState<'key' | 'admin' | null>(null);
   const [browserOverride, setBrowserOverride] = useState<string | undefined>(undefined);
   const [savingBrowser, setSavingBrowser] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -220,17 +220,25 @@ const AccountCard = memo(function AccountCard({
     }, ['API 키 저장/검증에 실패했습니다.', 'Failed to save/verify API key.'], { onErr: setKeyError, after: () => { setKeyDraft(''); setEditing(false); } });
   };
 
+  /** 2-click guard: first click arms (3.5s), second click confirms. */
+  const confirmed = (which: 'key' | 'admin') => {
+    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    if (confirming === which) { setConfirming(null); return true; }
+    setConfirming(which);
+    confirmTimerRef.current = window.setTimeout(() => setConfirming(null), 3500);
+    return false;
+  };
+
   const handleDeleteKey = () => {
-    if (!confirmDelete) {
-      setConfirmDelete(true);
-      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = window.setTimeout(() => setConfirmDelete(false), 3500);
-      return;
-    }
-    setConfirmDelete(false);
+    if (!confirmed('key')) return;
     void exec('delete', () => api.deleteAccountApiKey(acc.account_id, lang),
       () => t('macOS Keychain에서 API 키를 삭제했습니다.', 'Removed API key from macOS Keychain.'),
       ['키 삭제 실패', 'Delete failed'], { refreshOnErr: true });
+  };
+
+  const handleDeleteAdminKey = () => {
+    if (!confirmed('admin')) return;
+    void exec('adminDel', () => api.deleteAccountAdminApiKey(acc.account_id, lang), () => t('Admin 키를 Keychain에서 삭제했습니다.', 'Removed Admin key from Keychain.'), ['Admin 키 삭제 실패', 'Failed to remove Admin key']);
   };
 
   const handleSaveAdminKey = () => {
@@ -369,9 +377,10 @@ const AccountCard = memo(function AccountCard({
                   {privacy ? 'Admin ✓' : (acc.admin_key_hint ?? 'Admin API')}
                 </SmBtn>
                 <SmBtn disabled={busy === 'adminDel'} title={t('Admin 키 삭제', 'Remove Admin key')} ariaLabel={t('Admin 키 삭제', 'Remove Admin key')}
-                  style={BORDER_MUTED} className="inline-flex cursor-pointer items-center rounded-md border px-1 py-0.5 hover:opacity-80 disabled:opacity-50"
-                  onClick={() => void exec('adminDel', () => api.deleteAccountAdminApiKey(acc.account_id, lang), () => t('Admin 키를 Keychain에서 삭제했습니다.', 'Removed Admin key from Keychain.'), ['Admin 키 삭제 실패', 'Failed to remove Admin key'])}>
+                  style={confirming === 'admin' ? WARN_PILL : BORDER_MUTED} className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border px-1 py-0.5 hover:opacity-80 disabled:opacity-50"
+                  onClick={handleDeleteAdminKey}>
                   {busy === 'adminDel' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
+                  {confirming === 'admin' && t('삭제 확인', 'Confirm')}
                 </SmBtn>
               </>
             ) : (acc.provider === 'codex' || acc.provider === 'claude') && (
@@ -442,10 +451,10 @@ const AccountCard = memo(function AccountCard({
                 onClick={() => void exec('test', () => api.testAccountApiKey(acc.account_id, lang), (res) => t(`연결 정상 · 사용 가능 모델 ${res.verified_models.length}개`, `Key verified · ${res.verified_models.length} models available`), ['키 검증에 실패했습니다.', 'Key verification failed.'], { refreshOnErr: true })}>
                 {t('테스트', 'Test')}
               </SmBtn>
-              <SmBtn onClick={() => { setEditing(true); setKeyDraft(''); setKeyError(null); setConfirmDelete(false); }}>{t('교체', 'Replace')}</SmBtn>
-              <SmBtn disabled={busy === 'delete'} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirmDelete ? WARN_PILL : BORDER_MUTED}>
+              <SmBtn onClick={() => { setEditing(true); setKeyDraft(''); setKeyError(null); setConfirming(null); }}>{t('교체', 'Replace')}</SmBtn>
+              <SmBtn disabled={busy === 'delete'} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirming === 'key' ? WARN_PILL : BORDER_MUTED}>
                 {busy === 'delete' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
-                {confirmDelete && t('삭제 확인', 'Confirm')}
+                {confirming === 'key' && t('삭제 확인', 'Confirm')}
               </SmBtn>
             </div>
           </div>
@@ -655,13 +664,14 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
   const [tab, setTab] = useState<ProxySnippetTab>('apps');
   const tabOptions = useMemo(() => [
     { id: 'apps' as const, label: t('외부 앱', 'Apps') }, { id: 'cli' as const, label: 'CLI' },
-    { id: 'sdk' as const, label: 'SDK' }, { id: 'curl' as const, label: 'curl' },
+    { id: 'sdk' as const, label: 'SDK' }, { id: 'curl' as const, label: 'curl' }, { id: 'gemini' as const, label: 'Gemini' },
   ], [t]);
 
   const cur = useMemo(() => {
     const TOK = '\0';
     const shownTok = privacy ? 'nocap_local_••••••••' : (proxyToken ?? '<run: nocap api env>');
     const actualTok = proxyToken || shownTok;
+    const geminiBase = openaiProxyUrl.replace(/\/v1\/?$/, '');
     const raw: { title: string; tpl: string } =
       tab === 'apps' ? {
         title: t('Cline/Roo · OpenClaw · n8n (로컬 OpenAI 호환 · Cursor는 원격 터널 필요)', 'Cline/Roo · OpenClaw · n8n (local OpenAI-compatible · Cursor requires tunnel)'),
@@ -671,8 +681,11 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
       } : tab === 'cli' ? {
         title: t('터미널 1줄 연결 (실제 API 키를 셸 기록에 남기지 않음)', 'One-line shell setup (keeps real keys out of shell history)'),
         tpl: ko
-          ? `eval "$(nocap api env)"\nnocap api status\n\n# 이후 실행하는 OpenAI / Anthropic SDK·스크립트가 로컬 토큰으로 nocap 프록시를 경유합니다.\n# ※ ANTHROPIC_BASE_URL 설정 시 같은 셸의 claude CLI도 프록시를 경유합니다.`
-          : `eval "$(nocap api env)"\nnocap api status\n\n# OpenAI & Anthropic SDKs/scripts in this shell now authenticate to nocap's local proxy.\n# Note: ANTHROPIC_BASE_URL also routes standalone claude CLI calls in the same shell.`,
+          ? `eval "$(nocap api env)"\nnocap api status\n\n# 이후 실행하는 OpenAI / Anthropic / Gemini SDK·스크립트가 로컬 토큰으로 nocap 프록시를 경유합니다.\n# ※ ANTHROPIC_BASE_URL 설정 시 같은 셸의 claude CLI도 프록시를 경유합니다.`
+          : `eval "$(nocap api env)"\nnocap api status\n\n# OpenAI, Anthropic & Gemini SDKs/scripts in this shell now authenticate to nocap's local proxy.\n# Note: ANTHROPIC_BASE_URL also routes standalone claude CLI calls in the same shell.`,
+      } : tab === 'gemini' ? {
+        title: t('Gemini 네이티브 (/v1beta · google-genai SDK)', 'Gemini native (/v1beta · google-genai SDK)'),
+        tpl: `export GEMINI_BASE_URL="${geminiBase}"\nexport GEMINI_API_KEY="${TOK}"\n\ncurl "${geminiBase}/v1beta/models/gemini-2.5-pro:generateContent" \\\n  -H "x-goog-api-key: ${TOK}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"parts":[{"text":"hello"}]}]}'\n\n# Python (google-genai)\nfrom google import genai\nclient = genai.Client(api_key="${TOK}", http_options={"base_url": "${geminiBase}"})`,
       } : tab === 'sdk' ? {
         title: 'Python / TypeScript SDK',
         tpl: `# Python (openai)\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${openaiProxyUrl}", api_key="${TOK}")\nres = client.responses.create(model="gpt-5.4", input="${t('오늘 작업 우선순위 정리해줘', 'Prioritize my tasks today')}")\nprint(res.output_text)\n\n# Node / TypeScript (openai)\nimport OpenAI from "openai";\nconst client = new OpenAI({ baseURL: "${openaiProxyUrl}", apiKey: "${TOK}" });`,
