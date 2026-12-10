@@ -891,7 +891,10 @@ fn push_account_timeline(s: &AccountState<'_>, notes: &PolicyNotes, perks: &Acco
             ..event(format!("tl-lock-{}", s.acc.id), "credit_expiry", at, days)
         });
     }
-    if !s.subscription_ended { timeline.extend(crate::perks::perk_credit_expiry_events(s.acc, perks, s.next_renewal_iso, s.now, ko)); }
+    if !s.subscription_ended {
+        timeline.extend(crate::perks::perk_credit_expiry_events(s.acc, perks, s.next_renewal_iso, s.now, ko));
+        timeline.extend(crate::perks::google_api_grant_reminder_events(s.acc, perks, s.next_renewal_iso, s.now, ko));
+    }
 }
 
 fn push_global_and_promo_timeline(news: &NewsSnapshot, promos: &[PromoEvent], now: DateTime<Utc>, ko: bool, timeline: &mut Vec<TimelineEvent>) {
