@@ -1,0 +1,2033 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>나의 AI 통합 결산 — nocap</title>
+<meta name="description" content="이 컴퓨터의 Claude · Codex · Antigravity 로컬 기록을 한 번에 집계한 9:16 AI 통합 결산. 서버 저장 없이 브라우저에서만 열립니다.">
+<meta property="og:title" content="나의 AI 통합 결산 — nocap">
+<meta property="og:description" content="이 컴퓨터에서 Claude · Codex · Antigravity와 함께 태운 모든 토큰과 시기별 추이를 한 번에.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://hyukkyulee-samwon.github.io/nocap/recap/">
+<meta name="twitter:card" content="summary">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link crossorigin="anonymous" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;800&family=Syne:wght@700;800&display=swap" rel="stylesheet">
+<link crossorigin="anonymous" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" rel="stylesheet">
+<style>
+  :root {
+    --claude: #ff6230;
+    --codex: #00e088;
+    --ag: #9174ff;
+    --lime: #d8ff36;
+    --rose: #ff4769;
+    --ink: #f8fafc;
+    --muted: rgba(241, 245, 249, 0.74);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    background: radial-gradient(circle at 50% 10%, #15161f 0%, #050507 70%);
+    color: var(--ink);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: Pretendard, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  body.embed { background: transparent; }
+  body.embed .hint { display: none; }
+
+  .deck {
+    position: relative;
+    width: min(94vw, calc(92vh * 9 / 16), 496px);
+    aspect-ratio: 9 / 16;
+    container-type: size;
+    border-radius: 4.8cqw;
+    overflow: hidden;
+    background: #06070b;
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.14),
+      0 3cqw 10cqw rgba(0, 0, 0, 0.85),
+      0 0 14cqw -4cqw rgba(145, 116, 255, 0.25);
+  }
+  body.embed .deck { width: min(98vw, calc(98vh * 9 / 16), 488px); }
+
+  /* Full-bleed Nano Banana 3 sculptural artwork layer with kinetic Ken Burns + depth parallax */
+  .art-layer {
+    position: absolute;
+    inset: -6%;
+    z-index: 0;
+    background-color: #06070b;
+    background-size: cover;
+    background-position: center;
+    will-change: transform, opacity;
+    transition: opacity 0.4s ease;
+    animation: artBreathe 16s ease-in-out infinite alternate;
+  }
+  @keyframes artBreathe {
+    0%   { transform: translate3d(calc(var(--px, 0px) - 1.2%), calc(var(--py, 0px) - 1%), 0) scale(1.03); }
+    50%  { transform: translate3d(calc(var(--px, 0px) + 1.4%), calc(var(--py, 0px) + 0.8%), 0) scale(1.09); }
+    100% { transform: translate3d(calc(var(--px, 0px) - 0.8%), calc(var(--py, 0px) + 1.4%), 0) scale(1.06); }
+  }
+  .art-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    transition: background 0.4s ease;
+  }
+  #fx {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+    pointer-events: none;
+    mix-blend-mode: screen;
+  }
+
+  /* Progress strip */
+  .progress {
+    position: absolute;
+    top: 3.2cqw;
+    left: 5.2cqw;
+    right: 5.2cqw;
+    display: flex;
+    gap: 0.85cqw;
+    z-index: 9;
+  }
+  .progress span {
+    flex: 1;
+    height: 0.62cqw;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.24);
+    overflow: hidden;
+  }
+  .progress span i {
+    display: block;
+    width: 0;
+    height: 100%;
+    background: #fff;
+    transition: width 0.24s ease;
+  }
+  .progress span.done i { width: 100%; }
+  .deck.light-ui .progress span { background: rgba(10, 10, 12, 0.18); }
+  .deck.light-ui .progress span i { background: #0a0a0c; }
+
+  .tapzones { position: absolute; inset: 0; z-index: 8; display: flex; }
+  .tapzones b { flex: 1; cursor: pointer; }
+  .is-landing .progress, .is-landing .tapzones, .is-landing .hint { display: none; }
+
+  /* Slide container — strict zero-overflow flex layout */
+  .slide {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    display: none;
+    flex-direction: column;
+    padding: 7.8cqw 6.2cqw 5cqw;
+    color: #fff;
+  }
+  .slide.active { display: flex; }
+  .slide.light { color: #0a0a0c; }
+
+  .s-top {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2cqw;
+    margin-bottom: 2.2cqw;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.7cqw;
+    font: 800 3.7cqw/1 "Syne", Pretendard, sans-serif;
+    letter-spacing: -0.02em;
+  }
+  .brand svg { width: 5.4cqw; height: 5.4cqw; flex: 0 0 auto; }
+  .tag {
+    font: 800 2.2cqw/1 "JetBrains Mono", monospace;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 1.1cqw 2cqw;
+    border-radius: 99px;
+    border: 0.3cqw solid currentColor;
+    opacity: 0.9;
+    white-space: nowrap;
+  }
+
+  .s-body {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3cqw;
+    transform-origin: top center;
+  }
+  .s-body.top { justify-content: flex-start; padding-top: 2cqw; }
+  .s-body.between { justify-content: space-between; padding: 1cqw 0 1cqw; }
+  .s-body.center { align-items: center; text-align: center; }
+
+  .s-foot {
+    flex: 0 0 auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 2cqw;
+    font: 600 2.15cqw/1.2 "JetBrains Mono", Pretendard, sans-serif;
+    opacity: 0.68;
+    padding-top: 2.4cqw;
+    margin-top: 2cqw;
+    border-top: 0.25cqw solid currentColor;
+  }
+
+  /* Safe, razor-sharp typography (every `.fit` element also auto-scales if needed!) */
+  .kicker {
+    font: 700 3.4cqw/1.35 Pretendard, sans-serif;
+    letter-spacing: -0.01em;
+    color: var(--lime);
+  }
+  .slide.light .kicker { color: #e03c10; }
+  .headline {
+    font: 900 10.2cqw/1.08 Pretendard, sans-serif;
+    letter-spacing: -0.04em;
+    word-break: keep-all;
+    max-width: 100%;
+  }
+  .headline.lg { font-size: 11.8cqw; line-height: 1.05; }
+  .hero-num {
+    font: 800 18.5cqw/0.96 "Syne", Pretendard, sans-serif;
+    letter-spacing: -0.045em;
+    font-variant-numeric: tabular-nums;
+    max-width: 100%;
+    white-space: nowrap;
+  }
+  .hero-num small {
+    font: 900 0.4em Pretendard, sans-serif;
+    margin-left: 0.08em;
+    letter-spacing: -0.01em;
+  }
+  .copy {
+    font: 500 3.6cqw/1.55 Pretendard, sans-serif;
+    word-break: keep-all;
+    color: var(--muted);
+    max-width: 100%;
+  }
+  .copy b { color: #fff; font-weight: 800; }
+  .slide.light .copy { color: rgba(10, 10, 12, 0.78); }
+  .slide.light .copy b { color: #0a0a0c; }
+
+  .note-caption {
+    width: 100%;
+    font: 500 2.55cqw/1.45 Pretendard, sans-serif;
+    color: rgba(241, 245, 249, 0.68);
+    background: rgba(6, 7, 11, 0.72);
+    border: 0.25cqw solid rgba(255, 255, 255, 0.14);
+    border-radius: 2.2cqw;
+    padding: 2.2cqw 2.8cqw;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    word-break: keep-all;
+    text-align: left;
+  }
+
+  .year-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.6cqw;
+    font: 800 5.4cqw/1 "Syne", monospace;
+    letter-spacing: -0.02em;
+    color: #0a0a0c;
+    background: linear-gradient(110deg, #d8ff36 30%, #f5ff9e 50%, #d8ff36 70%);
+    background-size: 240% 100%;
+    padding: 1.5cqw 3.2cqw;
+    border-radius: 99px;
+    align-self: flex-start;
+    animation: chipSheen 3.8s ease-in-out infinite;
+    box-shadow: 0 0 3.2cqw rgba(216, 255, 54, 0.35);
+  }
+  @keyframes chipSheen {
+    0%, 100% { background-position: 100% 0; }
+    50% { background-position: 0% 0; }
+  }
+
+  .prov-strip { display: flex; flex-wrap: wrap; gap: 1.5cqw; }
+  .prov-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.2cqw;
+    padding: 1.3cqw 2.5cqw;
+    border-radius: 99px;
+    background: rgba(10, 11, 16, 0.78);
+    border: 0.28cqw solid rgba(255, 255, 255, 0.22);
+    font: 700 2.9cqw/1 "Syne", Pretendard, sans-serif;
+    color: #fff;
+    backdrop-filter: blur(8px);
+  }
+  .prov-chip i { width: 1.9cqw; height: 1.9cqw; border-radius: 50%; display: inline-block; }
+
+  /* Frosted editorial glass panel */
+  .glass-panel {
+    width: 100%;
+    padding: 3.4cqw 3.8cqw;
+    border-radius: 3.2cqw;
+    background: rgba(8, 10, 16, 0.74);
+    border: 0.28cqw solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    text-align: left;
+  }
+
+  /* Crisp Swiss hairline 2x2 grid — guaranteed zero horizontal clip */
+  .swiss-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    width: 100%;
+    border-top: 0.4cqw solid rgba(255, 255, 255, 0.35);
+    border-bottom: 0.4cqw solid rgba(255, 255, 255, 0.35);
+    background: rgba(6, 7, 11, 0.62);
+    backdrop-filter: blur(12px);
+    border-radius: 2.8cqw;
+    padding: 0 3.2cqw;
+  }
+  .swiss-cell {
+    min-width: 0;
+    padding: 3cqw 2cqw 3cqw 0;
+    border-bottom: 0.24cqw solid rgba(255, 255, 255, 0.18);
+  }
+  .swiss-cell:nth-child(even) {
+    padding-left: 3cqw;
+    padding-right: 0;
+    border-left: 0.24cqw solid rgba(255, 255, 255, 0.18);
+  }
+  .swiss-cell:nth-last-child(-n+2) { border-bottom: 0; }
+  .swiss-n {
+    font: 800 7.4cqw/1.05 "Syne", Pretendard, sans-serif;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .swiss-l {
+    margin-top: 1.1cqw;
+    font: 600 2.9cqw/1.2 Pretendard, sans-serif;
+    color: var(--muted);
+  }
+
+  /* Color-Blocked AI Portfolio */
+  .prov-stack { display: flex; flex-direction: column; gap: 2.1cqw; width: 100%; }
+  .p-block {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2cqw;
+    padding: 3.1cqw 3.8cqw;
+    border-radius: 2.8cqw;
+    color: #0a0a0c;
+    animation: slideInL 0.6s cubic-bezier(.16,1,.3,1) both;
+  }
+  @keyframes slideInL { from { opacity: 0; transform: translateX(-6cqw); } }
+  .p-name { font: 800 5.4cqw/1.1 "Syne", Pretendard, sans-serif; letter-spacing: -0.03em; }
+  .p-sub { font: 700 2.8cqw/1.3 Pretendard, sans-serif; opacity: 0.78; margin-top: 0.6cqw; }
+  .p-right { text-align: right; flex: 0 0 auto; }
+  .p-pct { font: 800 8.2cqw/0.95 "Syne", monospace; letter-spacing: -0.04em; }
+  .p-tok { font: 700 2.75cqw/1.2 "JetBrains Mono", Pretendard, sans-serif; opacity: 0.82; margin-top: 0.6cqw; }
+
+  .model-row { display: flex; flex-wrap: wrap; gap: 1.3cqw; }
+  .model-row span {
+    font: 700 2.45cqw/1 "JetBrains Mono", monospace;
+    padding: 1.1cqw 1.9cqw;
+    border-radius: 1.1cqw;
+    background: rgba(8, 10, 16, 0.76);
+    border: 0.25cqw solid rgba(255, 255, 255, 0.22);
+    color: #f1f5f9;
+  }
+
+  /* Stacked Multi-Provider Period Timeline */
+  .tl-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2.6cqw;
+    font: 700 2.85cqw/1 Pretendard, sans-serif;
+    margin-bottom: 2cqw;
+  }
+  .tl-legend span { display: inline-flex; align-items: center; gap: 1cqw; }
+  .tl-legend i { width: 2.1cqw; height: 2.1cqw; border-radius: 0.55cqw; display: inline-block; }
+  .tl-stage {
+    width: 100%;
+    display: flex;
+    align-items: flex-end;
+    gap: 1.4cqw;
+    height: 36cqw;
+    padding-top: 1cqw;
+    border-bottom: 0.3cqw solid rgba(255, 255, 255, 0.25);
+  }
+  .tl-col {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+  }
+  .tl-bar {
+    width: 100%;
+    max-width: 6.4cqw;
+    display: flex;
+    flex-direction: column-reverse;
+    border-radius: 1.1cqw 1.1cqw 0 0;
+    overflow: hidden;
+    gap: 0.3cqw;
+    transform-origin: bottom;
+    animation: riseBar 0.7s cubic-bezier(.16,1,.3,1) both;
+  }
+  @keyframes riseBar { from { transform: scaleY(0); } }
+  .tl-seg { width: 100%; display: block; }
+  .tl-axis {
+    display: flex;
+    justify-content: space-between;
+    font: 600 2.35cqw/1.2 "JetBrains Mono", Pretendard, sans-serif;
+    color: rgba(241, 245, 249, 0.68);
+    margin-top: 1.5cqw;
+  }
+  .tl-axis b { color: #fff; font-weight: 800; }
+
+  /* Acid-Lime Receipt (API Value) */
+  .receipt-rule { width: 100%; border-top: 0.55cqw dashed rgba(10, 10, 12, 0.55); }
+  .receipt-pill {
+    display: inline-block;
+    background: #0a0a0c;
+    color: var(--lime);
+    font: 800 2.8cqw/1 "JetBrains Mono", Pretendard, sans-serif;
+    padding: 1.4cqw 2.8cqw;
+    border-radius: 99px;
+    letter-spacing: 0.05em;
+  }
+
+  /* 24-Hour Equalizer */
+  .eq-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 0.85cqw;
+    height: 25cqw;
+    width: 100%;
+  }
+  .eq-bars i {
+    flex: 1;
+    border-radius: 99px 99px 0.35cqw 0.35cqw;
+    background: rgba(255, 255, 255, 0.28);
+    min-height: 0.9cqw;
+    transform-origin: bottom;
+    animation: riseBar 0.68s cubic-bezier(.16,1,.3,1) both;
+  }
+  .eq-bars i.hot {
+    background: linear-gradient(180deg, #fff 0%, #ffd24c 52%, #ff5a26 100%);
+    box-shadow: 0 0 2.2cqw rgba(255, 166, 43, 0.6);
+  }
+  .eq-axis {
+    display: flex;
+    justify-content: space-between;
+    font: 600 2.4cqw "JetBrains Mono", monospace;
+    opacity: 0.68;
+    margin-top: 1.3cqw;
+  }
+  .tri-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 0.28cqw solid rgba(255, 255, 255, 0.25);
+    padding-top: 2.5cqw;
+    gap: 1.8cqw;
+  }
+  .tri-stats div { font: 800 4.8cqw/1.1 "Syne", Pretendard, sans-serif; }
+  .tri-stats span { display: block; margin-top: 0.8cqw; font: 600 2.65cqw/1.2 Pretendard, sans-serif; color: var(--muted); }
+
+  /* Editorial Paper Task Ranking */
+  .ed-list { width: 100%; border-top: 0.55cqw solid #0a0a0c; }
+  .ed-row {
+    display: flex;
+    align-items: center;
+    gap: 2.6cqw;
+    padding: 2.5cqw 0;
+    border-bottom: 0.28cqw solid rgba(10, 10, 12, 0.25);
+  }
+  .ed-num { font: 800 5.4cqw/1 "Syne", monospace; width: 8cqw; opacity: 0.35; flex: 0 0 auto; }
+  .ed-name { flex: 1; min-width: 0; font: 800 4.9cqw/1.18 Pretendard, sans-serif; letter-spacing: -0.025em; }
+  .ed-pct { font: 800 3.8cqw/1 "JetBrains Mono", monospace; flex: 0 0 auto; }
+  .ed-row:first-child .ed-num { opacity: 1; color: #e03c10; }
+  .ed-row:first-child .ed-name { font-size: 6cqw; font-weight: 900; color: #e03c10; }
+  .ed-row:first-child .ed-pct { color: #e03c10; }
+
+  /* Friction / Anger Slide */
+  .quote-box {
+    width: 100%;
+    background: rgba(6, 7, 11, 0.86);
+    border: 0.28cqw solid rgba(255, 255, 255, 0.16);
+    border-left: 1.1cqw solid var(--lime);
+    border-radius: 2.2cqw;
+    padding: 3.1cqw 3.6cqw;
+    font: 800 4.3cqw/1.4 Pretendard, sans-serif;
+    color: #fff;
+    text-align: left;
+    word-break: keep-all;
+  }
+
+  /* Spectrum Gauge (Tone) */
+  .spec-wrap { width: 100%; }
+  .spec-bar {
+    position: relative;
+    width: 100%;
+    height: 3.1cqw;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #ff3355 0%, #ff7a2e 30%, #facc15 55%, #00e088 82%, #38bdf8 100%);
+  }
+  .spec-pin {
+    position: absolute;
+    top: 50%;
+    width: 5cqw;
+    height: 5cqw;
+    border-radius: 50%;
+    background: #fff;
+    border: 0.8cqw solid #0a0a0c;
+    transform: translate(-50%, -50%);
+    animation: pinPulse 2.2s ease-in-out infinite;
+  }
+  @keyframes pinPulse {
+    0%, 100% { box-shadow: 0 0 1.8cqw rgba(255, 255, 255, 0.75), 0 0 0 0 rgba(255, 255, 255, 0.45); }
+    50%      { box-shadow: 0 0 3.5cqw rgba(255, 255, 255, 0.95), 0 0 0 2.4cqw rgba(255, 255, 255, 0); }
+  }
+  .spec-ends {
+    display: flex;
+    justify-content: space-between;
+    font: 700 2.7cqw/1 Pretendard, sans-serif;
+    color: var(--muted);
+    margin-top: 1.8cqw;
+  }
+  .duel-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 5cqw;
+    width: 100%;
+  }
+  .duel-big { font: 800 12cqw/0.95 "Syne", monospace; font-variant-numeric: tabular-nums; }
+  .duel-cap { display: block; font: 700 3cqw/1.2 Pretendard, sans-serif; color: var(--muted); margin-top: 1cqw; }
+  .duel-sep { font: 800 4cqw "Syne", sans-serif; opacity: 0.45; }
+
+  /* Vinyl Laptop Stickers */
+  .stickers {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 2cqw;
+    width: 100%;
+  }
+  .sticker {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 1.1cqw;
+    padding: 1.7cqw 3.4cqw;
+    border-radius: 99px;
+    font: 900 4.5cqw/1 Pretendard, sans-serif;
+    color: #0a0a0c;
+    box-shadow: 0 1.2cqw 3cqw rgba(0, 0, 0, 0.45);
+  }
+  .sticker small { font: 800 0.56em "JetBrains Mono", monospace; opacity: 0.72; }
+  .sticker:nth-child(1) { background: var(--lime); --rot: -3deg; animation: stickerBob 3.4s ease-in-out infinite; }
+  .sticker:nth-child(2) { background: #ff7a45; --rot: 2.5deg; animation: stickerBob 3.9s 0.4s ease-in-out infinite; }
+  .sticker:nth-child(3) { background: #2ce89b; --rot: -2deg; animation: stickerBob 3.6s 0.8s ease-in-out infinite; }
+  .sticker:nth-child(4) { background: #c4b5fd; --rot: 3deg; animation: stickerBob 4.1s 1.2s ease-in-out infinite; }
+  .sticker:nth-child(5) { background: #f4efe6; --rot: -2.5deg; animation: stickerBob 3.7s 1.6s ease-in-out infinite; }
+  @keyframes stickerBob {
+    0%, 100% { transform: rotate(var(--rot)) translateY(0); }
+    50%      { transform: rotate(calc(var(--rot) * -0.6)) translateY(-1.2cqw); }
+  }
+
+  /* 3D Holographic Titanium Card (using Nano Banana 3 holo.webp texture!) */
+  .holo-stage { perspective: 150cqw; align-self: center; }
+  .holo-card {
+    width: 68cqw;
+    aspect-ratio: 5 / 7;
+    border-radius: 4.2cqw;
+    padding: 4.6cqw;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    text-align: left;
+    background-color: #14151c;
+    background-size: cover;
+    background-position: center;
+    border: 0.5cqw solid rgba(255, 255, 255, 0.42);
+    box-shadow: 0 4cqw 10cqw rgba(0, 0, 0, 0.78);
+    transform: rotateX(var(--rx, 5deg)) rotateY(var(--ry, -8deg));
+    transition: transform 0.14s ease-out;
+  }
+  .holo-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      calc(var(--foil, 30) * 1deg + 115deg),
+      transparent 30%,
+      rgba(255, 255, 255, 0.42) 50%,
+      transparent 70%
+    );
+    mix-blend-mode: overlay;
+    pointer-events: none;
+  }
+  .holo-card > * { position: relative; z-index: 1; }
+  .hc-top {
+    display: flex;
+    justify-content: space-between;
+    font: 800 2.35cqw/1 "JetBrains Mono", monospace;
+    color: rgba(255, 255, 255, 0.88);
+    text-shadow: 0 1px 6px rgba(0,0,0,0.65);
+  }
+  .hc-emblem {
+    width: 23cqw;
+    height: 23cqw;
+    align-self: center;
+    animation: orbitSpin 28s linear infinite;
+    filter: drop-shadow(0 0 3cqw rgba(216, 255, 54, 0.45));
+  }
+  @keyframes orbitSpin { to { transform: rotate(360deg); } }
+  .hc-title {
+    font: 900 7.2cqw/1.1 Pretendard, sans-serif;
+    letter-spacing: -0.03em;
+    color: #fff;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
+  }
+  .hc-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.2cqw;
+    border-top: 0.3cqw solid rgba(255, 255, 255, 0.35);
+    padding-top: 2.3cqw;
+  }
+  .hc-stats div { font: 800 3.7cqw/1 "JetBrains Mono", monospace; color: var(--lime); white-space: nowrap; }
+  .hc-stats span { display: block; margin-top: 0.65cqw; font: 700 2.15cqw/1 Pretendard, sans-serif; color: rgba(255, 255, 255, 0.85); }
+
+  .tri-ribbon {
+    display: flex;
+    width: 100%;
+    height: 3.2cqw;
+    border-radius: 99px;
+    overflow: hidden;
+    gap: 0.55cqw;
+  }
+  .tri-ribbon span { height: 100%; border-radius: 99px; min-width: 2.4cqw; }
+
+  /* Directional kinetic entrance motion */
+  .slide.active .s-body > * { animation: riseForward 0.56s cubic-bezier(.16,1,.3,1) both; }
+  .deck.dir-back .slide.active .s-body > * { animation-name: riseBackward; }
+  .slide.active .s-body > *:nth-child(2) { animation-delay: 0.08s; }
+  .slide.active .s-body > *:nth-child(3) { animation-delay: 0.16s; }
+  .slide.active .s-body > *:nth-child(4) { animation-delay: 0.24s; }
+  .slide.active .s-body > *:nth-child(5) { animation-delay: 0.32s; }
+  @keyframes riseForward {
+    from { opacity: 0; transform: translate3d(5cqw, 3.5cqw, 0) scale(0.96); }
+  }
+  @keyframes riseBackward {
+    from { opacity: 0; transform: translate3d(-5cqw, 3.5cqw, 0) scale(0.96); }
+  }
+  .slide.active.rumble { animation: shakeImpact 0.42s 0.3s 2; }
+  @keyframes shakeImpact {
+    0%, 100% { transform: none; }
+    25% { transform: translate(-1.1cqw, 0.4cqw) rotate(-0.6deg); }
+    75% { transform: translate(1.1cqw, -0.4cqw) rotate(0.6deg); }
+  }
+
+  /* Interactive Share & Landing */
+  .slide.interactive { z-index: 10; pointer-events: none; }
+  .btns { display: flex; flex-direction: column; gap: 2.2cqw; width: 100%; align-items: center; }
+  button, a.cta {
+    pointer-events: auto;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    max-width: 74cqw;
+    padding: 3.4cqw 4cqw;
+    border-radius: 99px;
+    font: 900 4cqw/1 Pretendard, sans-serif;
+    border: 0.35cqw solid var(--lime);
+    background: var(--lime);
+    color: #0a0a0c;
+    transition: transform 0.12s;
+  }
+  button.outline, a.cta.outline {
+    background: rgba(8, 10, 16, 0.84);
+    border-color: rgba(255, 255, 255, 0.38);
+    color: #fff;
+  }
+  button:active, a.cta:active { transform: scale(0.97); }
+  .text-link {
+    pointer-events: auto;
+    color: rgba(255, 255, 255, 0.85);
+    font: 700 3.1cqw/1.4 Pretendard, sans-serif;
+    text-decoration: underline;
+    text-underline-offset: 0.8cqw;
+  }
+  .steps {
+    text-align: left;
+    padding-left: 4.5cqw;
+    display: flex;
+    flex-direction: column;
+    gap: 1.4cqw;
+    font: 600 3.4cqw/1.45 Pretendard, sans-serif;
+    color: #f1f5f9;
+  }
+  .steps li::marker { color: var(--lime); font-weight: 900; }
+  #paste {
+    pointer-events: auto;
+    width: 100%;
+    max-width: 74cqw;
+    padding: 2.7cqw 3.2cqw;
+    border-radius: 2.8cqw;
+    border: 0.34cqw dashed rgba(255, 255, 255, 0.38);
+    background: rgba(8, 10, 16, 0.82);
+    color: #fff;
+    font: 600 3.1cqw Pretendard, sans-serif;
+    text-align: center;
+    outline: none;
+  }
+  #paste:focus { border-color: var(--lime); }
+  .btn-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.8cqw;
+    width: 100%;
+    max-width: 78cqw;
+  }
+  .btn-row button, .btn-row a.cta {
+    max-width: none;
+    padding: 2.8cqw 2.4cqw;
+    font-size: 3.2cqw;
+  }
+  .drop-zone {
+    pointer-events: auto;
+    cursor: pointer;
+    width: 100%;
+    max-width: 78cqw;
+    padding: 2.4cqw 3cqw;
+    border-radius: 2.8cqw;
+    border: 0.34cqw dashed rgba(255, 255, 255, 0.34);
+    background: rgba(8, 10, 16, 0.72);
+    color: rgba(255, 255, 255, 0.86);
+    font: 600 2.85cqw/1.4 Pretendard, sans-serif;
+    text-align: center;
+    transition: border-color 0.16s, background 0.16s;
+  }
+  .drop-zone.drag {
+    border-color: var(--lime);
+    background: rgba(216, 255, 54, 0.14);
+    color: #fff;
+  }
+  .drop-zone b { color: var(--lime); }
+  .upsell-card {
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1.1cqw;
+    width: 100%;
+    max-width: 78cqw;
+    padding: 2.8cqw 3.4cqw;
+    border-radius: 3.4cqw;
+    background: linear-gradient(135deg, rgba(255, 122, 46, 0.2), rgba(16, 185, 129, 0.16));
+    border: 0.32cqw solid rgba(216, 255, 54, 0.45);
+    text-align: left;
+    text-decoration: none;
+    color: #fff;
+    transition: transform 0.14s, border-color 0.14s;
+  }
+  .upsell-card:hover { border-color: var(--lime); transform: translateY(-0.4cqw); }
+  .upsell-badge {
+    display: inline-flex;
+    align-self: flex-start;
+    padding: 0.65cqw 1.8cqw;
+    border-radius: 99px;
+    background: var(--lime);
+    color: #0a0a0c;
+    font: 900 2.35cqw/1 Pretendard, sans-serif;
+    letter-spacing: 0.06em;
+  }
+  .upsell-title { font: 800 3.3cqw/1.3 Pretendard, sans-serif; color: #fff; }
+  .upsell-desc { font: 500 2.55cqw/1.42 Pretendard, sans-serif; color: rgba(255, 255, 255, 0.8); }
+  .upsell-cta { font: 800 2.85cqw/1.2 Pretendard, sans-serif; color: var(--lime); margin-top: 0.3cqw; }
+
+  /* Snapshot mode */
+  .snap, .snap .art-layer, .snap #fx { border-radius: 0 !important; box-shadow: none !important; }
+  .snap .art-layer { inset: 0 !important; transform: none !important; }
+  .snap * { animation: none !important; transition: none !important; }
+
+  #ov { position: fixed; inset: 0; z-index: 30; background: rgba(5, 5, 7, 0.95); display: grid; place-items: center; padding: 24px; overflow: auto; }
+  #ov[hidden] { display: none; }
+  #ov h3 { font: 800 18px Pretendard; text-align: center; margin-bottom: 16px; color: #fff; }
+  #ov-g { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 140px)); gap: 12px; justify-content: center; max-width: 820px; }
+  #ov-g a { display: block; border-radius: 10px; overflow: hidden; outline: 1px solid rgba(255, 255, 255, 0.18); }
+  #ov-g img { width: 100%; display: block; }
+  .ov-b[hidden] { display: none; }
+  .ov-b { display: flex; gap: 10px; justify-content: center; margin-top: 18px; }
+  .ov-b button { max-width: 160px; font-size: 14px; padding: 11px 16px; }
+
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 34px;
+    transform: translateX(-50%);
+    background: var(--lime);
+    color: #0a0a0c;
+    font: 800 13.5px Pretendard;
+    padding: 10px 18px;
+    border-radius: 99px;
+    z-index: 40;
+    opacity: 0;
+    transition: opacity 0.22s;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  #toast.on { opacity: 1; }
+  .hint { position: fixed; bottom: 10px; left: 0; right: 0; text-align: center; font-size: 12px; color: rgba(255, 255, 255, 0.45); }
+</style>
+</head>
+<body>
+<div class="deck" id="deck">
+  <div class="art-layer" id="artLayer"></div>
+  <div class="art-scrim" id="artScrim"></div>
+  <canvas id="fx"></canvas>
+</div>
+<div id="ov" hidden>
+  <div>
+    <h3 id="ov-t"></h3>
+    <div id="ov-g"></div>
+    <div class="ov-b">
+      <button id="ov-all">전부 저장</button>
+      <button id="ov-x" class="outline">닫기</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<div class="hint">오른쪽 탭(→) 다음 · 왼쪽 탭(←) 이전 · Format inspired by recap.miaai.ai (@mia.aimaker)</div>
+
+<script src="https://cdn.jsdelivr.net/npm/html-to-image@1.11.11/dist/html-to-image.js" integrity="sha384-UbfRVKN3/elS1r7JcK2FhmPP+KlJ4CvYwbyYD7tH+uTkbT9bNJr9eJeQ0FoFbAgz" crossorigin="anonymous"></script>
+<script>
+(() => {
+  const REPO_URL = "https://github.com/hyukkyulee-samwon/nocap";
+  const SHARE_BASE = "https://hyukkyulee-samwon.github.io/nocap/recap/";
+  const params = new URLSearchParams(location.search);
+  const EMBED = params.get("embed") === "1";
+  if (EMBED) document.body.classList.add("embed");
+
+  /* Resolve ./art/*.webp cleanly on both GitHub Pages (/nocap/recap/) and local (/recap or /recap/) */
+  const cleanPath = location.pathname.replace(/\/index\.html$/, "").replace(/\/+$/, "");
+  const ART_BASE = (cleanPath || "") + "/art/";
+  const ART = {
+    prism:  `${ART_BASE}prism.webp`,
+    ember:  `${ART_BASE}ember.webp`,
+    cobalt: `${ART_BASE}cobalt.webp`,
+    holo:   `${ART_BASE}holo.webp`,
+  };
+  /* Preload artwork silently so card transitions are instantaneous */
+  Object.values(ART).forEach(src => { const img = new Image(); img.src = src; });
+
+  const encodePayload = obj => {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+  const decodePayload = token => {
+    const pad = token.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((token.length + 3) % 4);
+    const bin = atob(pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  };
+  const extractCode = raw => {
+    const s = String(raw || "").trim();
+    const idx = s.indexOf("#d=");
+    return (idx >= 0 ? s.slice(idx + 3) : s).replace(/[^A-Za-z0-9_-]/g, "");
+  };
+
+  const esc = (s, max = 60) => String(s == null ? "" : s).slice(0, max).replace(/[&<>"'`]/g, c => "&#" + c.charCodeAt(0) + ";");
+  const posNum = v => (Number.isFinite(+v) && +v > 0 ? +v : 0);
+  const numArr = (v, len) => Array.from({ length: len }, (_, i) => posNum(Array.isArray(v) ? v[i] : 0));
+  const cleanPairs = (v, max) => (Array.isArray(v) ? v : [])
+    .map(p => Array.isArray(p) ? p : [p, 0])
+    .filter(p => p[0] && typeof p[0] !== "object")
+    .slice(0, max)
+    .map(p => [esc(p[0], 32), posNum(p[1])]);
+
+  const PROVIDERS = {
+    claude: { name: "Claude", color: "#ff6230" },
+    codex: { name: "Codex", color: "#00e088" },
+    antigravity: { name: "Antigravity", color: "#9174ff" },
+  };
+  const pName = id => (PROVIDERS[id] ? PROVIDERS[id].name : "");
+  const pColor = id => (PROVIDERS[id] ? PROVIDERS[id].color : "#ffffff");
+
+  const fmtInt = n => Math.round(n).toLocaleString("ko-KR");
+  const fmtKor = n => n >= 1e8 ? (n / 1e8).toFixed(1) + "억" : n >= 1e6 ? Math.round(n / 1e4) + "만" : n >= 1e4 ? (n / 1e4).toFixed(1) + "만" : fmtInt(n);
+  const FMT = { int: fmtInt, kor: fmtKor, dec: n => n >= 100 ? fmtInt(n) : n.toFixed(1), usd: n => "$" + fmtInt(n) };
+  const counter = (to, f = "int") => `<span class="cnt" data-to="${to}" data-f="${f}">${FMT[f](to)}</span>`;
+  const fmtDate = s => {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(s || ""));
+    return m ? `${+m[2]}월 ${+m[3]}일` : "";
+  };
+  const fmtHour = h => (h < 6 ? "새벽 " : h < 12 ? "오전 " : h < 18 ? "오후 " : "밤 ") + ((h % 12) || 12) + "시";
+  const WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"];
+
+  const BRAND_SVG = `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+    <polygon points="18,4 32,29 4,29" stroke="currentColor" stroke-width="2.6"/>
+    <circle cx="18" cy="11" r="2.8" fill="#ff6230"/>
+    <circle cx="25" cy="24" r="2.8" fill="#00e088"/>
+    <circle cx="11" cy="24" r="2.8" fill="#9174ff"/>
+  </svg>`;
+
+  const PRISM_EMBLEM = `<svg class="hc-emblem" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+    <polygon points="60,10 108,94 12,94" stroke="#ffffff" stroke-width="2.5" fill="rgba(255,255,255,0.08)"/>
+    <polygon points="60,28 92,84 28,84" stroke="#d8ff36" stroke-width="2.2"/>
+    <circle cx="60" cy="10" r="6" fill="#ff6230"/>
+    <circle cx="108" cy="94" r="6" fill="#00e088"/>
+    <circle cx="12" cy="94" r="6" fill="#9174ff"/>
+  </svg>`;
+
+  const DEMO = {
+    v: 2, scope: "local", year: 2026, range: "year",
+    from: "2026-07-13", to: "2026-12-10", days: 82, sessions: 1152, messages: 3162,
+    tokens: 29701678175, out_tokens: 84565472, tools: 98521, longest: 253, avg_len: 142,
+    hours: [116,90,3,0,7,5,32,93,197,232,276,222,138,270,218,155,217,151,159,93,49,125,130,184],
+    weekdays: [336,495,734,480,462,417,238], streak: 56,
+    providers: [
+      ["codex", 13960435977, 389, 158, 16603, 20],
+      ["claude", 8917489729, 408, 1215, 34916, 107],
+      ["antigravity", 6823752469, 355, 1789, 47002, 287]
+    ],
+    timeline: [
+      ["7월초", 0, 257884950, 0],
+      ["7월말", 583730208, 2809412079, 0],
+      ["8월초", 0, 10452319, 0],
+      ["9월말", 939069436, 3641279, 0],
+      ["10월말", 2869681339, 2750197999, 0],
+      ["11월초", 1503509581, 980973316, 0],
+      ["11월말", 685297770, 4768168081, 942251576],
+      ["12월초", 1503158080, 2342353661, 5881500893]
+    ],
+    models: [["claude-opus-5-5", 6473159867], ["gpt-6.1-sol", 5556812253], ["gemini-4-neon-xhigh", 4299155780]],
+    api_usd: 16502, accounts: 6,
+    tasks: [["웹·앱 만들기", 809], ["디버깅·수정", 460], ["공부·질문", 367], ["자동화·설정", 267], ["데이터·분석", 124]],
+    anger: 414, angry_msgs: 332, anger_words: [["다시", 115], ["??", 97], ["아니", 56]],
+    anger_day: "2026-12-06", most_scolded: "antigravity", thanks: 59, say: "해줘",
+    words: [["오케이", 243], ["claude", 140], ["너가", 124], ["근데", 118], ["이해", 117]],
+    shortest: "1", quote: "제대로 들어갔는지 다시 한번 확인해줘"
+  };
+
+  const TEMPERATURES = [
+    { min: 80, name: "평화주의자", desc: "칭찬과 배려가 가득한 따뜻한 협업 스타일." },
+    { min: 60, name: "매너 리더", desc: "할 말은 분명히 하되 감사 인사도 잊지 않습니다." },
+    { min: 40, name: "현실주의 팀장", desc: "칭찬과 피드백을 반반씩 섞어 결과물을 뽑아냅니다." },
+    { min: 20, name: "하드 트레이너", desc: "기준이 높아서 AI들이 숨 돌릴 틈이 없습니다." },
+    { min: 0,  name: "스파르타 감독", desc: "완벽할 때까지 절대 타협하지 않는 강철 멘탈." },
+  ];
+
+  const ARCHETYPES = [
+    { id: "multi", name: "트리플 엔진 조종사", test: x => x.activeProviders >= 3 && x.secondPct >= 15, desc: x => `${x.activeProviders}개 AI를 적재적소에 갈아 끼우며 굴리는 멀티 오퍼레이터.` },
+    { id: "night", name: "심야 코딩 올빼미", test: x => x.latePct >= 25, desc: x => `메시지의 ${x.latePct}%가 자정 이후. 밤에도 이 컴퓨터의 토큰은 멈추지 않았습니다.` },
+    { id: "fire", name: "완벽주의 디렉터", test: x => x.angerPct >= 15, desc: x => `메시지의 ${x.angerPct}%에 날카로운 피드백. 대충 넘기는 법이 없습니다.` },
+    { id: "praise", name: "긍정 에너지 메이커", test: x => x.thanks >= 10 && x.thanks >= x.anger * 2, desc: x => `칭찬 ${x.thanks}회. AI에게 가장 따뜻한 피드백을 건네는 빌더입니다.` },
+    { id: "streak", name: "무휴 출석 장인", test: x => x.streak >= 14, desc: x => `${x.streak}일 연속 기록이 증명하는 압도적인 꾸준함.` },
+    { id: "weekend", name: "주말 몰입러", test: x => x.weekendPct >= 32, desc: x => `전체 메시지의 ${x.weekendPct}%가 주말. 휴일에도 손이 쉬지 않았습니다.` },
+    { id: "short", name: "단문 지휘관", test: x => x.avgLen > 0 && x.avgLen <= 28, desc: x => `평균 ${x.avgLen}자의 군더더기 없는 한 줄로 큰 작업을 움직입니다.` },
+    { id: "boss", name: "풀오토 오케스트레이터", test: x => x.toolsPerMsg >= 14, desc: x => `지시 한 번에 AI가 평균 ${x.toolsPerMsg}번의 도구를 자동으로 돌립니다.` },
+    { id: "steady", name: "꾸준한 로컬 빌더", test: () => true, desc: x => `${x.days}일 동안 ${fmtInt(x.messages)}개의 메시지로 차곡차곡 결과물을 쌓았습니다.` },
+  ];
+
+  /* Background presets combining Nano Banana 3 artworks + clean scrims + high-contrast editorial solids */
+  const BACKDROPS = {
+    prism: {
+      img: ART.prism,
+      scrim: "linear-gradient(180deg, rgba(6,7,11,0.55) 0%, rgba(6,7,11,0.22) 48%, rgba(6,7,11,0.45) 100%)",
+    },
+    prismSoft: {
+      img: ART.prism,
+      scrim: "linear-gradient(180deg, rgba(6,7,11,0.72) 0%, rgba(6,7,11,0.55) 55%, rgba(6,7,11,0.78) 100%)",
+    },
+    ember: {
+      img: ART.ember,
+      scrim: "linear-gradient(180deg, rgba(8,6,7,0.45) 0%, rgba(8,6,7,0.28) 50%, rgba(8,6,7,0.62) 100%)",
+    },
+    emberAlert: {
+      img: ART.ember,
+      scrim: "linear-gradient(180deg, rgba(165,12,28,0.68) 0%, rgba(120,8,20,0.64) 55%, rgba(25,4,8,0.82) 100%)",
+    },
+    cobalt: {
+      img: ART.cobalt,
+      scrim: "linear-gradient(180deg, rgba(7,11,24,0.42) 0%, rgba(7,11,24,0.26) 54%, rgba(7,11,24,0.62) 100%)",
+    },
+    cobaltDeep: {
+      img: ART.cobalt,
+      scrim: "linear-gradient(180deg, rgba(7,11,24,0.68) 0%, rgba(7,11,24,0.56) 56%, rgba(7,11,24,0.76) 100%)",
+    },
+    lime: {
+      img: null,
+      scrim: "linear-gradient(160deg, #e0ff42 0%, #c4f51c 100%)",
+    },
+    paper: {
+      img: null,
+      scrim: "linear-gradient(180deg, #f6f1e8 0%, #ede6d8 100%)",
+    },
+  };
+
+  let currentData = null;
+  let slides = [];
+  let curIdx = 0;
+  let slideEls = [];
+  let progEls = [];
+  let holoSlideIdx = -1;
+
+  function parseProviders(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(p => Array.isArray(p) && PROVIDERS[p[0]])
+      .map(p => ({
+        id: p[0], name: pName(p[0]), color: pColor(p[0]),
+        tokens: posNum(p[1]), sessions: posNum(p[2]), messages: posNum(p[3]), tools: posNum(p[4]), anger: posNum(p[5]),
+      }))
+      .filter(p => p.tokens > 0 || p.messages > 0 || p.sessions > 0);
+  }
+
+  function parseTimeline(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(b => Array.isArray(b) && b.length >= 4 && b[0])
+      .slice(0, 14)
+      .map(b => {
+        const cl = posNum(b[1]), cx = posNum(b[2]), ag = posNum(b[3]);
+        return { label: esc(b[0], 10), claude: cl, codex: cx, antigravity: ag, total: cl + cx + ag };
+      })
+      .filter(b => b.total > 0);
+  }
+
+  function buildSlides(D) {
+    const providers = parseProviders(D.providers);
+    const timeline = parseTimeline(D.timeline);
+    const models = cleanPairs(D.models, 4);
+    const x = {
+      year: Number.isFinite(+D.year) && +D.year >= 2020 && +D.year <= 2100 ? Math.round(+D.year) : 2026,
+      range: esc(D.range || "year", 16),
+      days: posNum(D.days), sessions: posNum(D.sessions), messages: posNum(D.messages),
+      tokens: posNum(D.tokens), out: posNum(D.out_tokens), tools: posNum(D.tools),
+      longest: posNum(D.longest), streak: posNum(D.streak), avgLen: Math.round(posNum(D.avg_len)),
+      hours: numArr(D.hours, 24), wd: numArr(D.weekdays, 7),
+      tasks: cleanPairs(D.tasks, 5), anger: posNum(D.anger), angry: posNum(D.angry_msgs),
+      angerWords: cleanPairs(D.anger_words, 3), angerDay: fmtDate(D.anger_day),
+      mostScolded: PROVIDERS[D.most_scolded] ? D.most_scolded : "",
+      thanks: posNum(D.thanks), say: esc(D.say, 16), words: cleanPairs(D.words, 5),
+      shortest: esc(D.shortest, 16), quote: esc(D.quote, 48),
+      subUsd: posNum(D.sub_usd), apiUsd: posNum(D.api_usd), accounts: posNum(D.accounts),
+    };
+
+    const msgs = Math.max(1, x.messages);
+    const hrSum = Math.max(1, x.hours.reduce((a, b) => a + b, 0));
+    const wdSum = Math.max(1, x.wd.reduce((a, b) => a + b, 0));
+    x.late = x.hours.slice(0, 5).reduce((a, b) => a + b, 0);
+    x.latePct = Math.round((x.late / hrSum) * 100);
+    x.topHour = x.hours.indexOf(Math.max(...x.hours));
+    x.topDay = x.wd.indexOf(Math.max(...x.wd));
+    x.weekendPct = Math.round(((x.wd[5] + x.wd[6]) / wdSum) * 100);
+    x.angerPct = Math.round((x.angry / msgs) * 100);
+    x.toolsPerMsg = Math.round(x.tools / msgs);
+    x.pages = Math.round(x.out / 500);
+    x.books = x.out / 100000;
+
+    const pSum = Math.max(1, providers.reduce((a, p) => a + p.tokens, 0));
+    providers.forEach(p => { p.pct = Math.max(1, Math.round((p.tokens / pSum) * 100)); });
+    x.activeProviders = providers.length;
+    x.secondPct = providers[1] ? providers[1].pct : 0;
+
+    const hasHours = x.hours.some(h => h > 0);
+    const hasTone = x.thanks + x.anger > 0;
+    x.warmth = hasTone ? Math.round((x.thanks / (x.thanks + x.anger)) * 100) : 50;
+
+    const TEMP = TEMPERATURES.find(t => x.warmth >= t.min) || TEMPERATURES[2];
+    const ARCH = ARCHETYPES.find(a => a.test(x)) || ARCHETYPES[ARCHETYPES.length - 1];
+    const maxH = Math.max(1, ...x.hours);
+    const taskTotal = Math.max(1, x.tasks.reduce((a, t) => a + t[1], 0));
+    const fromLabel = fmtDate(D.from);
+    const period = fromLabel && D.to ? `${fromLabel} — ${fmtDate(D.to)}` : "";
+    const tag = x.range === "30d" ? "30D" : x.range === "90d" ? "90D" : x.range === "all" ? "ALL-TIME" : `${x.year} RECAP`;
+    const roi = x.subUsd > 0 && x.apiUsd > 0 ? x.apiUsd / x.subUsd : 0;
+
+    if (!EMBED) document.title = `나의 ${x.year} AI 통합 결산 — nocap`;
+    const provStrip = providers.map(p => `<span class="prov-chip"><i style="background:${p.color}"></i>${p.name}</span>`).join("");
+
+    const list = [
+      // 1. Cover — Nano Banana 3 Crystal Prism Artwork!
+      // Clean dark upper half holds title + pills; glowing 3D crystal prism shines below!
+      {
+        backdrop: "prism", tag, bodyCls: "between",
+        html: `
+          <div style="display:flex;flex-direction:column;gap:2.6cqw">
+            <div class="year-chip">${x.range === "all" ? "ALL-TIME" : x.year}</div>
+            <div class="headline lg fit">나의<br>AI 통합 결산</div>
+            <div class="kicker" style="color:rgba(241,245,249,0.88)">${period ? `${period} · ${x.days}일 기록` : "이 컴퓨터의 로컬 기록"}</div>
+            ${provStrip ? `<div class="prov-strip">${provStrip}</div>` : ""}
+          </div>
+          <div class="note-caption">
+            ※ 각 AI 앱(Claude·Codex·Antigravity)이 오래된 로컬 기록을 주기적으로 자동 삭제하므로, 이 컴퓨터에 남아 있는 <b>${fromLabel || "최근"}</b> 이후 로그와 nocap 아카이브를 합산했습니다.
+          </div>`
+      },
+
+      // 2. Total Numbers — Nano Banana 3 Liquid Chrome & Ember Artwork
+      {
+        if: x.tokens > 0 || x.messages > 0,
+        backdrop: "ember", tag: "TOTAL", bodyCls: "between",
+        html: `
+          <div style="display:flex;flex-direction:column;gap:1.5cqw">
+            <div class="kicker">이 컴퓨터에서 태운 통합 토큰</div>
+            <div class="hero-num fit" style="color:#fff">${counter(x.tokens, "kor")}</div>
+            <div class="copy" style="font-size:3cqw;font-family:'JetBrains Mono',monospace">${fmtInt(x.tokens)} TOKENS</div>
+          </div>
+          <div class="swiss-grid">
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.messages)}</div><div class="swiss-l">보낸 메시지</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.sessions)}</div><div class="swiss-l">대화 세션</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.tools, "kor")}</div><div class="swiss-l">AI 도구 호출</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.longest)}</div><div class="swiss-l">최장 대화 메시지</div></div>
+          </div>`
+      },
+
+      // 3. Output Volume — Nano Banana 3 Frosted Cobalt Glass Waves
+      {
+        if: x.out > 0,
+        backdrop: "cobalt", tag: "OUTPUT", bodyCls: "center",
+        html: `
+          <div class="kicker">AI들이 나를 위해 써 내려간 글</div>
+          <div class="hero-num fit" style="font-size:21cqw;color:var(--lime)">${counter(x.books, "dec")}<small style="color:#fff">권</small></div>
+          <div class="glass-panel">
+            <div class="copy">통합 출력 토큰 <b>${fmtKor(x.out)}</b>개.<br>단행본 1권(10만 토큰) 기준 약 <b>${fmtInt(Math.round(x.books))}권</b>, A4 용지로 <b>${fmtKor(x.pages)}장</b> 분량입니다.</div>
+          </div>`
+      },
+
+      // 4. 3-AI Portfolio — Bold Solid Color Blocks over Dark Prism
+      {
+        if: providers.length > 0,
+        backdrop: "prismSoft", tag: "MULTI-AI", bodyCls: "top",
+        html: `
+          <div class="kicker" style="color:var(--codex)">3사 통합 토큰 포트폴리오</div>
+          <div class="headline fit" style="font-size:8.6cqw">내 컴퓨터의 AI 비중</div>
+          <div class="prov-stack">${providers.map((p, i) => `
+            <div class="p-block" style="background:${p.color};animation-delay:${i * 80}ms">
+              <div style="min-width:0">
+                <div class="p-name">${p.name}</div>
+                <div class="p-sub">${fmtInt(p.sessions)}회 대화 · ${fmtInt(p.messages)}개 메시지</div>
+              </div>
+              <div class="p-right">
+                <div class="p-pct">${p.pct}%</div>
+                <div class="p-tok">${fmtKor(p.tokens)} tok</div>
+              </div>
+            </div>`).join("")}</div>
+          ${models.length ? `<div class="model-row">${models.slice(0, 3).map(m => `<span>${m[0]}</span>`).join("")}</div>` : ""}`
+      },
+
+      // 5. Multi-Provider Period Timeline (Stacked Pillars over Cobalt Glass!)
+      (() => {
+        if (timeline.length < 2) return { if: false };
+        const maxTot = Math.max(1, ...timeline.map(b => b.total));
+        const peakB = timeline.reduce((a, b) => (b.total > a.total ? b : a), timeline[0]);
+        const latestB = timeline[timeline.length - 1];
+        const latestPairs = [
+          ["claude", latestB.claude],
+          ["codex", latestB.codex],
+          ["antigravity", latestB.antigravity],
+        ].sort((a, b) => b[1] - a[1]);
+        const latestId = latestPairs[0][0];
+        const latestPct = Math.round((latestPairs[0][1] / Math.max(1, latestB.total)) * 100);
+        const midB = timeline[Math.floor(timeline.length / 2)];
+        return {
+          backdrop: "cobaltDeep", tag: "TIMELINE", bodyCls: "between",
+          html: `
+            <div>
+              <div class="kicker" style="color:${pColor(latestId)}">언제 어떤 AI를 많이 썼을까</div>
+              <div class="headline fit" style="font-size:8.4cqw;margin-top:1cqw">시기별 AI 전환 추이</div>
+            </div>
+            <div class="glass-panel">
+              <div class="tl-legend">
+                <span><i style="background:var(--claude)"></i>Claude</span>
+                <span><i style="background:var(--codex)"></i>Codex</span>
+                <span><i style="background:var(--ag)"></i>Antigravity</span>
+              </div>
+              <div class="tl-stage">${timeline.map((b, i) => {
+                const hPct = Math.max(9, Math.round((b.total / maxTot) * 100));
+                const cP = (b.claude / b.total) * 100;
+                const xP = (b.codex / b.total) * 100;
+                const aP = (b.antigravity / b.total) * 100;
+                return `<div class="tl-col">
+                  <div class="tl-bar" style="height:${hPct}%;animation-delay:${i * 40}ms">
+                    ${b.claude > 0 ? `<span class="tl-seg" style="height:${cP.toFixed(1)}%;background:var(--claude)"></span>` : ""}
+                    ${b.codex > 0 ? `<span class="tl-seg" style="height:${xP.toFixed(1)}%;background:var(--codex)"></span>` : ""}
+                    ${b.antigravity > 0 ? `<span class="tl-seg" style="height:${aP.toFixed(1)}%;background:var(--ag)"></span>` : ""}
+                  </div>
+                </div>`;
+              }).join("")}</div>
+              <div class="tl-axis">
+                <span>${timeline[0].label}</span>
+                <span>${midB.label}</span>
+                <b>${latestB.label}</b>
+              </div>
+            </div>
+            <div class="glass-panel" style="border-color:${pColor(latestId)}">
+              <div class="copy">최근 구간(<b>${latestB.label}</b>) 1위는 <b style="color:${pColor(latestId)}">${pName(latestId)} ${latestPct}%</b>!<br>가장 많이 태운 시기는 <b>${peakB.label} (${fmtKor(peakB.total)} tok)</b>입니다.</div>
+            </div>`
+        };
+      })(),
+
+      // 6. API Value — Full-Bleed Acid Lime Receipt!
+      {
+        if: x.apiUsd > 0,
+        backdrop: "lime", light: true, tag: "API VALUE", bodyCls: "between",
+        html: `
+          <div>
+            <div class="receipt-pill">${roi >= 1 ? "30D ROI REPORT" : "API EQUIVALENT RECEIPT"}</div>
+            <div class="headline fit" style="font-size:8.6cqw;margin-top:2.8cqw">${roi >= 1 ? "구독료 대비<br>API 정가 환산" : "종량제 API 정가<br>환산 가치"}</div>
+          </div>
+          <div style="width:100%">
+            <div class="receipt-rule"></div>
+            <div class="hero-num fit" style="font-size:17.5cqw;margin:3cqw 0">${roi >= 1 ? `${counter(roi, "dec")}<small>배</small>` : counter(x.apiUsd, "usd")}</div>
+            <div class="receipt-rule"></div>
+          </div>
+          <div class="copy" style="font-weight:700">
+            ${roi >= 1
+              ? `최근 30일 API 정가 약 <b>$${fmtInt(x.apiUsd)}</b> ÷ 월 구독료 <b>$${fmtInt(x.subUsd)}</b>${x.accounts ? ` (${x.accounts}개 계정)` : ""}.`
+              : `이 컴퓨터에서 태운 <b>${fmtKor(x.tokens)}</b> 토큰을 종량제 API 정가로 환산한 추정 금액입니다.`}
+          </div>`
+      },
+
+      // 7. Peak Time & Streak — Ember Artwork + 24h Equalizer
+      {
+        if: hasHours,
+        backdrop: "ember", tag: "RHYTHM", bodyCls: "between",
+        html: `
+          <div>
+            <div class="kicker">가장 뜨거웠던 시간대</div>
+            <div class="headline lg fit" style="margin-top:1.2cqw">${fmtHour(x.topHour)}</div>
+          </div>
+          <div class="glass-panel">
+            <div class="eq-bars">${x.hours.map((h, i) => `<i class="${h > maxH * 0.62 ? "hot" : ""}" style="height:${Math.max(6, h / maxH * 100)}%;animation-delay:${i * 18}ms"></i>`).join("")}</div>
+            <div class="eq-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>
+          </div>
+          <div class="tri-stats">
+            <div>${x.latePct}%<span>자정~새벽 5시</span></div>
+            <div>${WEEKDAYS[x.topDay]}요일<span>가장 바쁜 날</span></div>
+            <div>${x.streak}일<span>최장 연속</span></div>
+          </div>`
+      },
+
+      // 8. Top Tasks — Warm Editorial Paper Swiss Ranking
+      {
+        if: x.tasks.length > 0,
+        backdrop: "paper", light: true, tag: "WORKFLOW", bodyCls: "top",
+        html: `
+          <div class="kicker">이 컴퓨터에서 가장 많이 맡긴 일</div>
+          <div class="headline fit" style="font-size:8.6cqw">주요 작업 랭킹</div>
+          <div class="ed-list">${x.tasks.map((t, i) => {
+            const pct = Math.max(1, Math.round((t[1] / taskTotal) * 100));
+            return `<div class="ed-row"><span class="ed-num">0${i + 1}</span><span class="ed-name">${t[0]}</span><span class="ed-pct">${pct}%</span></div>`;
+          }).join("")}</div>`
+      },
+
+      // 9. Friction / Anger — Ember Crimson Alert Poster
+      {
+        if: x.messages > 0,
+        backdrop: "emberAlert", rumble: true, tag: "FRICTION", bodyCls: "center",
+        html: `
+          <div class="kicker">AI에게 답답함을 표출한 횟수</div>
+          <div class="hero-num fit" style="font-size:20cqw;color:#fff">${counter(x.anger)}<small>회</small></div>
+          ${x.quote ? `<div class="quote-box">"${x.quote}"</div>` : ""}
+          <div class="glass-panel">
+            <div class="copy">
+              ${x.angry ? `메시지 <b>${Math.max(1, Math.round(msgs / x.angry))}개 중 1개</b>꼴로 피드백 강도 상승.` : "단 한 번도 짜증 내지 않았습니다."}
+              ${x.angerWords.length ? "<br>" + x.angerWords.map(w => `<b>"${w[0]}"</b> ${w[1]}회`).join(" · ") : ""}
+              ${x.angerDay && x.anger ? `<br>가장 뜨거웠던 날: <b>${x.angerDay}</b>` : ""}
+              ${x.mostScolded && providers.length > 1 ? `<br>가장 많이 혼난 AI: <b style="color:${pColor(x.mostScolded)}">${pName(x.mostScolded)}</b>` : ""}
+            </div>
+          </div>`
+      },
+
+      // 10. Collaboration Temperature — Cobalt Glass + Spectrum Gauge
+      {
+        if: x.messages > 0,
+        backdrop: "cobaltDeep", tag: "TONE", bodyCls: "center",
+        html: `
+          <div class="kicker">AI 협업 온도</div>
+          <div class="headline fit" style="font-size:10.5cqw">${TEMP.name}</div>
+          <div class="spec-wrap">
+            <div class="spec-bar"><div class="spec-pin" style="left:${Math.max(4, Math.min(96, x.warmth))}%"></div></div>
+            <div class="spec-ends"><span>스파르타 감독</span><span>평화주의자</span></div>
+          </div>
+          <div class="duel-row">
+            <div><span class="duel-big" style="color:var(--codex)">${fmtInt(x.thanks)}</span><span class="duel-cap">칭찬·감사</span></div>
+            <span class="duel-sep">VS</span>
+            <div><span class="duel-big" style="color:var(--rose)">${fmtInt(x.anger)}</span><span class="duel-cap">짜증·재요청</span></div>
+          </div>
+          <div class="copy">${TEMP.desc}<br>AI 호감도 지수 <b style="color:var(--lime)">${x.warmth}점</b></div>`
+      },
+
+      // 11. Speaking Habits — Prism Dark + Vinyl Stickers
+      {
+        if: !!x.say || x.words.length > 0,
+        backdrop: "prismSoft", tag: "HABITS", bodyCls: "center",
+        html: `
+          <div class="kicker">가장 자주 쓰는 말투</div>
+          ${x.say ? `<div class="headline lg fit" style="font-size:14.5cqw;color:#fff">"${x.say}"</div>` : ""}
+          ${x.words.length ? `<div class="stickers">${x.words.map(w => `<span class="sticker">${w[0]}<small>${w[1]}</small></span>`).join("")}</div>` : ""}
+          ${x.shortest ? `<div class="copy">가장 짧았던 한 마디는 <b style="color:var(--lime)">"${x.shortest}"</b></div>` : ""}`
+      },
+
+      // 12. 3D Holographic Metallic Operator Card (Nano Banana 3 Titanium Holo Foil!)
+      {
+        backdrop: "prismSoft", tag: "OPERATOR", bodyCls: "center", isHolo: true,
+        html: `
+          <div class="kicker">이 컴퓨터의 AI 오퍼레이터</div>
+          <div class="holo-stage">
+            <div class="holo-card" style="background-image:url('${ART.holo}')">
+              <div class="hc-top"><span>${x.year} NOCAP LOCAL</span><span>NO.${String(x.messages).padStart(4, "0")}</span></div>
+              ${PRISM_EMBLEM}
+              <div class="hc-title fit">${ARCH.name}</div>
+              <div class="hc-stats">
+                <div class="fit">${fmtKor(x.tokens)}<span>통합 토큰</span></div>
+                <div>${x.latePct}%<span>심야</span></div>
+                <div>${x.warmth}점<span>호감도</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="copy" style="font-size:3.3cqw">${ARCH.desc(x)}</div>`
+      },
+
+      // 13. 1-Card Summary Poster
+      {
+        backdrop: "prismSoft", tag: "SUMMARY", bodyCls: "between",
+        html: `
+          <div>
+            <div class="kicker">이 컴퓨터의 ${x.year} AI 통합 결산</div>
+            <div class="headline fit" style="font-size:8.6cqw;margin-top:1cqw">${ARCH.name}</div>
+          </div>
+          <div class="swiss-grid">
+            <div class="swiss-cell"><div class="swiss-n fit" style="color:var(--lime)">${counter(x.tokens, "kor")}</div><div class="swiss-l">통합 토큰</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${x.apiUsd ? `$${fmtInt(x.apiUsd)}` : counter(x.messages)}</div><div class="swiss-l">${x.apiUsd ? "API 정가 환산" : "보낸 메시지"}</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.messages)}</div><div class="swiss-l">보낸 메시지</div></div>
+            <div class="swiss-cell"><div class="swiss-n fit">${counter(x.anger)}회</div><div class="swiss-l">피드백·짜증</div></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:2cqw;width:100%">
+            ${providers.length ? `<div class="tri-ribbon">${providers.map(p => `<span style="width:${p.pct}%;background:${p.color}"></span>`).join("")}</div>` : ""}
+            <div class="copy" style="font-size:3.1cqw">${providers.map(p => `<b style="color:${p.color}">${p.name} ${p.pct}%</b>`).join(" · ")}${x.tasks[0] ? `<br>1위 작업: <b>${x.tasks[0][0]}</b>` : ""}</div>
+            ${fromLabel ? `<div class="copy" style="font-size:2.45cqw;opacity:0.65">※ 각 앱의 주기적 로그 정리로 ${fromLabel} 이후 로컬 기록 + nocap 아카이브 합산</div>` : ""}
+          </div>`
+      },
+
+      // 14. Share & Save Card (excluded from PNG batch)
+      {
+        backdrop: "prism", tag: "SHARE", bodyCls: "center", interactive: true, skipSnap: true,
+        html: `
+          <div class="headline fit" style="font-size:8cqw">이미지로 저장하거나<br>링크로 공유해 보세요</div>
+          <div class="copy" style="font-size:3cqw">링크에는 집계된 통계 숫자만 담기며<br>어떠한 서버에도 데이터가 저장되지 않습니다.</div>
+          <div class="btns" style="gap:1.8cqw">
+            <button id="b-img" style="padding:3cqw 3.6cqw;font-size:3.6cqw">9:16 PNG 이미지로 저장</button>
+            <div class="btn-row">
+              <button id="b-link" class="outline">공유 링크 복사</button>
+              ${EMBED ? `<a class="cta outline" href="${SHARE_BASE}#d=${encodePayload(currentData || raw)}" target="_blank" rel="noopener noreferrer">공개 페이지 열기</a>` : `<button id="b-make" class="outline">내 결산 만들기</button>`}
+            </div>
+          </div>
+          ${EMBED ? "" : `
+          <a class="upsell-card" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">
+            <span class="upsell-badge">PRO DETAIL · FREE</span>
+            <div class="upsell-title">더 디테일한 결산이 필요하다면?</div>
+            <div class="upsell-desc">다중 계정 통합 · 압축 아카이브(.zst) 복구 · 기간별 추이 · API 정가 환산 · 30분 자동 개인 AI 볼트까지</div>
+            <div class="upsell-cta">nocap 무료 다운로드 →</div>
+          </a>`}
+          <a class="text-link" style="opacity:0.55;font-size:2.35cqw" href="https://recap.miaai.ai/" target="_blank" rel="noopener noreferrer">Format inspired by recap.miaai.ai (@mia.aimaker)</a>`
+      },
+    ];
+
+    return list.filter(s => s.if !== false);
+  }
+
+  const SELF_SERVE_PROMPT = [
+    "내 AI 사용 기록(로컬 Claude/Codex/Antigravity 로그가 있으면 우선 집계, 없으면 우리 대화 기준)을 분석해서 아래 형식의 JSON 1줄만 코드블록으로 출력해 줘.",
+    "중요: 이메일, 이름, API 키, 파일 경로, 프로젝트명 등 개인정보는 절대 넣지 말고 숫자·통계·일반 표현만 담아줘.",
+    '형식: {"v":2,"scope":"local","year":2026,"range":"year","from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":0,"sessions":0,"messages":0,"tokens":0,"out_tokens":0,"tools":0,"longest":0,"avg_len":0,"hours":[0이 24개],"weekdays":[월~일 7개],"streak":0,"providers":[["claude",토큰,세션,메시지,도구,짜증],["codex",...],["antigravity",...]],"timeline":[["11월초",claude토큰,codex토큰,ag토큰]],"models":[["모델명",토큰]],"tasks":[["작업유형",횟수]],"anger":0,"angry_msgs":0,"anger_words":[["단어",횟수]],"anger_day":"YYYY-MM-DD","thanks":0,"say":"자주쓰는말투","words":[["단어",횟수]],"shortest":"짧은말","quote":"대표인용구"}'
+  ].join("\n");
+
+  function landingSlides() {
+    return [{
+      backdrop: "prism", tag: "CREATE YOUR OWN", bodyCls: "center", interactive: true,
+      html: `
+        <div class="kicker">서버·DB 0원 · 누구나 바로 만들기</div>
+        <div class="headline lg fit" style="font-size:9.5cqw">나의 AI 통합<br>결산 2026</div>
+        <div class="prov-strip" style="justify-content:center">
+          <span class="prov-chip"><i style="background:var(--claude)"></i>Claude</span>
+          <span class="prov-chip"><i style="background:var(--codex)"></i>Codex</span>
+          <span class="prov-chip"><i style="background:var(--ag)"></i>Antigravity</span>
+        </div>
+        <div class="btns" style="gap:1.8cqw">
+          <div class="btn-row">
+            <button id="b-prompt">프롬프트 복사</button>
+            <button id="b-ex" class="outline">예시 먼저 보기</button>
+          </div>
+          <label id="drop-zone" class="drop-zone" for="f-jsonl">
+            <b>로컬 .jsonl 파일 선택 / 드래그</b><br>
+            브라우저 안에서만 계산 · 서버 전송 0바이트
+          </label>
+          <input id="f-jsonl" type="file" multiple accept=".jsonl,.json,application/json,text/plain" hidden>
+          <input id="paste" style="max-width:78cqw" placeholder="AI가 만든 JSON 또는 공유 링크(#d=) 붙여넣기" autocomplete="off" spellcheck="false">
+        </div>
+        <a class="upsell-card" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">
+          <span class="upsell-badge">더 디테일하게 원한다면?</span>
+          <div class="upsell-title">nocap 앱으로 전 계정·과거 아카이브 자동 통합</div>
+          <div class="upsell-desc">압축 로그(.zst) 복구 · 기간별 추이 · API 정가 환산 · 30분 자동 개인 AI 볼트까지 원클릭</div>
+          <div class="upsell-cta">nocap 무료 다운로드 (macOS / GitHub) →</div>
+        </a>
+        <a class="text-link" style="opacity:0.55;font-size:2.35cqw" href="https://recap.miaai.ai/" target="_blank" rel="noopener noreferrer">Format inspired by recap.miaai.ai (@mia.aimaker)</a>`
+    }];
+  }
+
+  /* Pure Browser-Local JSONL Recap Aggregator (0 bytes uploaded to any server) */
+  async function parseDroppedJsonlFiles(fileList) {
+    const files = [...(fileList || [])].filter(f => /\.(jsonl|json)$/i.test(f.name) && f.size > 0);
+    if (!files.length) {
+      toast(".jsonl 또는 .json 대화 로그 파일을 올려주세요");
+      return;
+    }
+    toast(`브라우저에서 파일 ${files.length}개 로컬 분석 중…`);
+    const provMap = {
+      claude:      { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
+      codex:       { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
+      antigravity: { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
+    };
+    const modelMap = new Map();
+    const monthMap = new Map();
+    const daySet = new Set();
+    const hours = new Array(24).fill(0);
+    const weekdays = new Array(7).fill(0);
+    const wordMap = new Map();
+    const angerWordMap = new Map();
+    const taskMap = new Map();
+    const TASK_RULES = [
+      ["웹·앱 만들기", ["react", "html", "css", "ui", "버튼", "화면", "만들어", "구현", "앱", "웹", "페이지", "컴포넌트"]],
+      ["디버깅·수정", ["에러", "오류", "버그", "수정", "고쳐", "안돼", "안됨", "실패", "fix", "error", "bug"]],
+      ["자동화·설정", ["자동", "스크립트", "설정", "배포", "빌드", "git", "push", "deploy", "cron", "docker"]],
+      ["글·문서·기획", ["정리", "문서", "요약", "기획", "readme", "설명", "번역", "작성"]],
+      ["데이터·분석", ["분석", "데이터", "그래프", "통계", "계산", "sql", "json", "csv"]],
+    ];
+    const ANGER_LIST = ["다시", "제대로", "아니", "왜", "??", "진짜", "안돼", "안됨", "틀렸", "망했"];
+    const THANKS_LIST = ["고마워", "감사", "좋아", "최고", "굿", "완벽", "대박", "오케이", "thanks", "awesome"];
+    const STOP = new Set(["그냥", "이거", "저거", "여기", "거기", "지금", "한번", "좀", "해줘", "해봐", "그리고", "근데", "아니", "진짜"]);
+    const scrubPii = s => !s || /sk-|AIza|ghp_|AKIA|Bearer |@|\/Users\/|\/home\/|C:\\|https?:\/\/|\d{6,}/i.test(s);
+
+    let totalTok = 0, outTok = 0, totalTools = 0, totalMsgs = 0, lenSum = 0, longest = 0;
+    let anger = 0, angryMsgs = 0, thanks = 0, shortest = "", quote = "", quoteScore = 0;
+    const angerDays = new Map();
+    let minDay = "", maxDay = "";
+
+    const recordDay = dt => {
+      const y = dt.getFullYear(), m = String(dt.getMonth() + 1).padStart(2, "0"), d = String(dt.getDate()).padStart(2, "0");
+      const ds = `${y}-${m}-${d}`;
+      daySet.add(ds);
+      if (!minDay || ds < minDay) minDay = ds;
+      if (!maxDay || ds > maxDay) maxDay = ds;
+      return { ds, mk: `${y}-${m}`, mLabel: `${dt.getMonth() + 1}월` };
+    };
+
+    const addTok = (prov, dt, t, o, model) => {
+      if (!t || t <= 0) return;
+      totalTok += t;
+      outTok += Math.max(0, o || 0);
+      provMap[prov].tok += t;
+      const { mk, mLabel } = recordDay(dt);
+      if (!monthMap.has(mk)) monthMap.set(mk, { label: mLabel, claude: 0, codex: 0, antigravity: 0 });
+      monthMap.get(mk)[prov] += t;
+      if (model && !model.startsWith("<")) {
+        const cm = model.replace(/-\d{8}$/, "").slice(0, 32);
+        modelMap.set(cm, (modelMap.get(cm) || 0) + t);
+      }
+    };
+
+    const addHuman = (prov, dt, rawText) => {
+      if (!rawText) return;
+      let s = String(rawText).trim();
+      const ur = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+      if (ur) s = ur[1].trim();
+      s = s.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (!s || s.startsWith("<") || s.length < 1) return;
+      totalMsgs++;
+      provMap[prov].msgs++;
+      const { ds } = recordDay(dt);
+      hours[dt.getHours()]++;
+      weekdays[(dt.getDay() + 6) % 7]++;
+      lenSum += s.length;
+      if (s.length > 600) return;
+      const lower = s.toLowerCase();
+      for (const [label, kws] of TASK_RULES) {
+        if (kws.some(k => lower.includes(k))) { taskMap.set(label, (taskMap.get(label) || 0) + 1); break; }
+      }
+      if (THANKS_LIST.some(k => lower.includes(k))) thanks++;
+      let hits = 0;
+      for (const w of ANGER_LIST) {
+        if (s.includes(w)) {
+          hits++;
+          anger++;
+          provMap[prov].anger++;
+          angerWordMap.set(w, (angerWordMap.get(w) || 0) + 1);
+        }
+      }
+      if (hits > 0) {
+        angryMsgs++;
+        angerDays.set(ds, (angerDays.get(ds) || 0) + hits);
+        if (s.length >= 6 && s.length <= 80 && !scrubPii(s) && hits >= quoteScore) {
+          quoteScore = hits;
+          quote = s;
+        }
+      }
+      if (s.length <= 8 && !scrubPii(s) && (!shortest || s.length < shortest.length)) shortest = s;
+      for (const tok of s.split(/\s+/)) {
+        const clean = tok.replace(/[.,!?~"'()\[\]{}:;`*·]/g, "");
+        if (clean.length >= 2 && clean.length <= 10 && !scrubPii(clean) && !STOP.has(clean.toLowerCase()) && /[가-힣a-zA-Z]/.test(clean)) {
+          wordMap.set(clean, (wordMap.get(clean) || 0) + 1);
+        }
+      }
+    };
+
+    for (const file of files.slice(0, 400)) {
+      let text = "";
+      try { text = await file.text(); } catch { continue; }
+      const fallbackDt = new Date(file.lastModified || Date.now());
+      let fileTurns = 0, prevCodexTok = 0, codexModel = "gpt-codex";
+      for (const line of text.split(/\r?\n/)) {
+        if (!line || line.length < 10) continue;
+        // Fast skip huge dumps without JSON.parse
+        if (line.includes('"tool_result"') || (line.includes('"GENERIC"') && !line.includes("_tokens"))) continue;
+        let v;
+        try { v = JSON.parse(line); } catch { continue; }
+        const dt = new Date(v.timestamp || v.created_at || fallbackDt);
+        const safeDt = isNaN(dt.getTime()) ? fallbackDt : dt;
+
+        // Claude format
+        if (v.type === "user" || v.type === "assistant") {
+          const sid = v.sessionId || file.name;
+          provMap.claude.sess.add(sid);
+          const msg = v.message || {};
+          if (v.type === "assistant") {
+            const u = msg.usage;
+            if (u) {
+              const t = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+              addTok("claude", safeDt, t, u.output_tokens || 0, msg.model);
+            }
+            if (Array.isArray(msg.content)) {
+              for (const b of msg.content) if (b && b.type === "tool_use") { totalTools++; provMap.claude.tools++; }
+            }
+          } else if (!v.isSidechain && !v.isMeta) {
+            const c = msg.content;
+            const txt = typeof c === "string" ? c : Array.isArray(c) ? c.filter(b => b && b.type === "text").map(b => b.text).join("\n") : "";
+            if (txt) { addHuman("claude", safeDt, txt); fileTurns++; }
+          }
+          continue;
+        }
+        // Antigravity format
+        if (v.type === "USER_INPUT" || v.type === "PLANNER_RESPONSE") {
+          provMap.antigravity.sess.add(file.webkitRelativePath || file.name);
+          if (v.type === "USER_INPUT" && (!v.source || v.source === "USER_EXPLICIT")) {
+            addHuman("antigravity", safeDt, typeof v.content === "string" ? v.content : "");
+            fileTurns++;
+          } else if (v.type === "PLANNER_RESPONSE") {
+            const t = (v.input_tokens || 0) + (v.output_tokens || 0) + (v.cache_read_tokens || 0) + (v.cache_write_tokens || 0);
+            addTok("antigravity", safeDt, t, v.output_tokens || 0, v.model || "gemini");
+            if (Array.isArray(v.tool_calls)) { totalTools += v.tool_calls.length; provMap.antigravity.tools += v.tool_calls.length; }
+          }
+          continue;
+        }
+        // Codex format
+        if (v.type === "session_meta" || v.type === "turn_context" || v.type === "event_msg" || v.type === "response_item") {
+          const pl = v.payload || v;
+          provMap.codex.sess.add(pl.id || file.name);
+          if (v.type === "turn_context" && pl.model) codexModel = pl.model;
+          if (v.type === "event_msg" && pl.type === "token_count" && pl.info && pl.info.total_token_usage) {
+            const tot = pl.info.total_token_usage;
+            const tt = tot.total_tokens || ((tot.input_tokens || 0) + (tot.output_tokens || 0));
+            if (tt > prevCodexTok) {
+              addTok("codex", safeDt, tt - prevCodexTok, Math.round((tt - prevCodexTok) * 0.08), codexModel);
+              prevCodexTok = tt;
+            }
+          } else if (v.type === "event_msg" && pl.type === "user_message" && pl.message) {
+            addHuman("codex", safeDt, pl.message);
+            fileTurns++;
+          } else if (v.type === "response_item" && /tool_call|function_call|shell_call/.test(pl.type || "")) {
+            totalTools++; provMap.codex.tools++;
+          }
+        }
+      }
+      if (fileTurns > longest) longest = fileTurns;
+    }
+
+    const providers = Object.entries(provMap)
+      .filter(([, p]) => p.tok > 0 || p.msgs > 0 || p.sess.size > 0)
+      .sort((a, b) => b[1].tok - a[1].tok)
+      .map(([k, p]) => [k, p.tok, p.sess.size, p.msgs, p.tools, p.anger]);
+    if (!providers.length) {
+      toast("지원되는 Claude · Codex · Antigravity 대화 기록을 찾지 못했어요");
+      return;
+    }
+    const sortedDays = [...daySet].sort();
+    let streak = 0, cur = 0, prevMs = 0;
+    for (const d of sortedDays) {
+      const ms = Date.parse(d + "T00:00:00Z");
+      cur = (prevMs && Math.round((ms - prevMs) / 86400000) === 1) ? cur + 1 : 1;
+      if (cur > streak) streak = cur;
+      prevMs = ms;
+    }
+    const topEntries = (m, n) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, n);
+    const angerDay = topEntries(angerDays, 1)[0]?.[0] || "";
+    const mostScolded = [...providers].sort((a, b) => b[5] - a[5])[0];
+    const timeline = [...monthMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([, v]) => [v.label, v.claude, v.codex, v.antigravity]);
+
+    const payload = {
+      v: 2,
+      scope: "local",
+      year: maxDay ? +maxDay.slice(0, 4) : new Date().getFullYear(),
+      range: "all",
+      from: minDay || new Date().toISOString().slice(0, 10),
+      to: maxDay || new Date().toISOString().slice(0, 10),
+      days: daySet.size || 1,
+      sessions: providers.reduce((s, p) => s + p[2], 0),
+      messages: totalMsgs,
+      tokens: totalTok,
+      out_tokens: outTok,
+      tools: totalTools,
+      longest,
+      avg_len: totalMsgs ? Math.round(lenSum / totalMsgs) : 0,
+      hours,
+      weekdays,
+      streak,
+      providers,
+      timeline,
+      models: topEntries(modelMap, 4),
+      tasks: topEntries(taskMap, 5),
+      anger,
+      angry_msgs: angryMsgs,
+      anger_words: topEntries(angerWordMap, 3),
+      anger_day: angerDay,
+      most_scolded: mostScolded && mostScolded[5] > 0 ? mostScolded[0] : undefined,
+      thanks,
+      words: topEntries(wordMap, 5),
+      shortest,
+      quote,
+    };
+    location.hash = "#d=" + encodePayload(payload);
+    toast("내 결산 카드 완성! 링크를 복사해 공유해 보세요");
+  }
+
+  const $ = id => document.getElementById(id);
+  const deck = $("deck");
+  const artLayer = $("artLayer");
+  const artScrim = $("artScrim");
+  const fxCanvas = $("fx");
+  const fxCtx = fxCanvas.getContext("2d");
+  let activeFxMode = "prism";
+
+  /* Live Luminous Particle & Specular Sweep Overlay (60fps GPU-friendly) */
+  const FX_PALETTES = {
+    prism:      ["#ff6230", "#00e088", "#9174ff", "#d8ff36", "#ffffff"],
+    prismSoft:  ["#ff6230", "#00e088", "#9174ff", "#ffffff"],
+    ember:      ["#ff6230", "#ff9e44", "#ff3b5c", "#ffd166"],
+    emberAlert: ["#ff3355", "#ff6230", "#d8ff36", "#ffffff"],
+    cobalt:     ["#38bdf8", "#00e088", "#9174ff", "#ffffff"],
+    cobaltDeep: ["#38bdf8", "#9174ff", "#00e088"],
+    lime:       [],
+    paper:      [],
+  };
+  const motes = Array.from({ length: 34 }, (_, i) => ({
+    x: Math.random(),
+    y: Math.random(),
+    r: 1.4 + Math.random() * 3.6,
+    vy: 0.00025 + Math.random() * 0.00075,
+    vx: (Math.random() - 0.5) * 0.00035,
+    phase: Math.random() * Math.PI * 2,
+    ci: i,
+  }));
+  function resizeFx() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const rect = fxCanvas.getBoundingClientRect();
+    fxCanvas.width = Math.max(1, Math.round(rect.width * dpr));
+    fxCanvas.height = Math.max(1, Math.round(rect.height * dpr));
+  }
+  window.addEventListener("resize", resizeFx);
+  resizeFx();
+
+  let fxTick = 0;
+  function renderFx() {
+    if (fxCtx && !deck.classList.contains("snap")) {
+      fxTick += 0.016;
+      const w = fxCanvas.width, h = fxCanvas.height;
+      fxCtx.clearRect(0, 0, w, h);
+      const pal = FX_PALETTES[activeFxMode] || FX_PALETTES.prism;
+      if (pal.length > 0) {
+        const boost = activeFxMode === "emberAlert" ? 2.4 : activeFxMode === "ember" ? 1.5 : 1.0;
+        // 1. Floating glowing light motes / ember sparks
+        for (const m of motes) {
+          m.y -= m.vy * boost;
+          m.x += m.vx + Math.sin(fxTick * 1.1 + m.phase) * 0.00022;
+          if (m.y < -0.05) { m.y = 1.05; m.x = Math.random(); }
+          if (m.x < -0.05) m.x = 1.05;
+          if (m.x > 1.05) m.x = -0.05;
+          const alpha = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(fxTick * 2.1 + m.phase));
+          const px = m.x * w, py = m.y * h;
+          const rad = m.r * (w / 380);
+          const grad = fxCtx.createRadialGradient(px, py, 0, px, py, rad * 3.8);
+          grad.addColorStop(0, pal[m.ci % pal.length]);
+          grad.addColorStop(1, "rgba(0,0,0,0)");
+          fxCtx.globalAlpha = alpha;
+          fxCtx.fillStyle = grad;
+          fxCtx.beginPath();
+          fxCtx.arc(px, py, rad * 3.8, 0, Math.PI * 2);
+          fxCtx.fill();
+        }
+        // 2. Silky periodic diagonal specular light sweep across the poster
+        const sweep = ((fxTick * 0.22) % 1.8) - 0.4;
+        if (sweep >= 0 && sweep <= 1.1) {
+          fxCtx.globalAlpha = Math.sin(Math.min(1, sweep) * Math.PI) * 0.14;
+          const sx = sweep * (w + h * 0.6) - h * 0.3;
+          const lg = fxCtx.createLinearGradient(sx - w * 0.18, 0, sx + w * 0.18, h * 0.45);
+          lg.addColorStop(0, "rgba(255,255,255,0)");
+          lg.addColorStop(0.5, "rgba(255,255,255,1)");
+          lg.addColorStop(1, "rgba(255,255,255,0)");
+          fxCtx.fillStyle = lg;
+          fxCtx.fillRect(0, 0, w, h);
+        }
+        fxCtx.globalAlpha = 1;
+      }
+    }
+    requestAnimationFrame(renderFx);
+  }
+  requestAnimationFrame(renderFx);
+
+  let toastTimer = null;
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("on");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("on"), 2400);
+  }
+
+  /* Mathematical Zero-Clipping Guard: fits horizontal text & guards vertical overflow */
+  function autoFitSlide(slideEl) {
+    if (!slideEl) return;
+    slideEl.querySelectorAll(".fit").forEach(el => {
+      el.style.fontSize = "";
+      let fs = parseFloat(getComputedStyle(el).fontSize);
+      const minFs = 12;
+      let guard = 0;
+      while (el.scrollWidth > el.clientWidth + 2 && fs > minFs && guard < 18) {
+        fs *= 0.91;
+        el.style.fontSize = fs.toFixed(1) + "px";
+        guard++;
+      }
+    });
+    const body = slideEl.querySelector(".s-body");
+    if (body) {
+      body.style.transform = "";
+      if (body.scrollHeight > body.clientHeight + 2 && body.clientHeight > 0) {
+        const ratio = Math.max(0.76, (body.clientHeight - 4) / body.scrollHeight);
+        body.style.transform = `scale(${ratio.toFixed(3)})`;
+      }
+    }
+  }
+  window.addEventListener("resize", () => autoFitSlide(slideEls[curIdx]));
+
+  function animateCounter(el) {
+    const to = +el.dataset.to, fn = FMT[el.dataset.f] || fmtInt, t0 = performance.now();
+    if (deck.classList.contains("snap")) { el.textContent = fn(to); return; }
+    (function tick(now) {
+      const p = Math.min(1, (now - t0) / 520), eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = fn(to * eased);
+      if (p < 1) requestAnimationFrame(tick);
+      else {
+        el.textContent = fn(to);
+        autoFitSlide(slideEls[curIdx]);
+      }
+    })(t0);
+  }
+
+  function applyBackdrop(key) {
+    activeFxMode = key || "prism";
+    const bp = BACKDROPS[key] || BACKDROPS.prism;
+    if (bp.img) {
+      artLayer.style.backgroundImage = `url('${bp.img}')`;
+      artLayer.style.opacity = "1";
+    } else {
+      artLayer.style.backgroundImage = "none";
+      artLayer.style.opacity = "0";
+    }
+    artScrim.style.background = bp.scrim;
+  }
+
+  function go(idx) {
+    if (!slides.length) return;
+    const prevIdx = curIdx;
+    curIdx = Math.max(0, Math.min(slides.length - 1, idx));
+    deck.classList.toggle("dir-back", curIdx < prevIdx);
+    slideEls.forEach((el, k) => el.classList.toggle("active", k === curIdx));
+    progEls.forEach((el, k) => el.classList.toggle("done", k <= curIdx));
+    const s = slides[curIdx];
+    applyBackdrop(s.backdrop || "prism");
+    deck.classList.toggle("light-ui", !!s.light);
+    autoFitSlide(slideEls[curIdx]);
+    slideEls[curIdx].querySelectorAll(".cnt").forEach(animateCounter);
+  }
+
+  /* 3D Holographic Tilt + Interactive Background Depth Parallax */
+  let lastTilt = -1e9;
+  function applyTilt(nx, ny, auto) {
+    if (!auto) lastTilt = performance.now();
+    deck.style.setProperty("--ry", (nx * 28).toFixed(2) + "deg");
+    deck.style.setProperty("--rx", (-ny * 20).toFixed(2) + "deg");
+    deck.style.setProperty("--foil", Math.round(nx * 220 + ny * 120));
+    if (!auto) {
+      deck.style.setProperty("--px", (-nx * 14).toFixed(1) + "px");
+      deck.style.setProperty("--py", (-ny * 12).toFixed(1) + "px");
+    }
+  }
+  const tiltPoint = (cx, cy) => {
+    const b = deck.getBoundingClientRect();
+    applyTilt((cx - b.left) / b.width - 0.5, (cy - b.top) / b.height - 0.5, false);
+  };
+  deck.addEventListener("mousemove", e => tiltPoint(e.clientX, e.clientY));
+  deck.addEventListener("touchmove", e => { if (e.touches[0]) tiltPoint(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+  (function idleFloat(now) {
+    if (curIdx === holoSlideIdx && now - lastTilt > 1500 && !deck.classList.contains("snap")) {
+      applyTilt(Math.sin(now / 950) * 0.34, Math.cos(now / 1350) * 0.22, true);
+    }
+    requestAnimationFrame(idleFloat);
+  })(performance.now());
+
+  addEventListener("keydown", e => {
+    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    if (e.key === "ArrowRight" || e.key === " ") { e.preventDefault(); go(curIdx + 1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); go(curIdx - 1); }
+  });
+  let touchX = null;
+  deck.addEventListener("touchstart", e => { touchX = e.touches[0] ? e.touches[0].clientX : null; }, { passive: true });
+  deck.addEventListener("touchend", e => {
+    if (touchX == null || !e.changedTouches[0]) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 45) go(curIdx + (dx < 0 ? 1 : -1));
+  }, { passive: true });
+
+  /* Capture 1080x1920 PNG cards */
+  async function captureAll(sendToParent) {
+    if (!window.htmlToImage) {
+      toast("이미지 변환 라이브러리를 불러오지 못했습니다");
+      if (sendToParent && window.parent !== window) {
+        window.parent.postMessage({ type: "nocap-recap-captured", error: "html-to-image unavailable" }, location.origin);
+      }
+      return;
+    }
+    const keep = curIdx;
+    const indices = slides.map((s, i) => s.skipSnap ? -1 : i).filter(i => i >= 0);
+    if (!sendToParent) {
+      $("ov-t").textContent = `카드 ${indices.length}장을 1080×1920 PNG로 만드는 중…`;
+      $("ov-g").innerHTML = "";
+      document.querySelector(".ov-b").hidden = true;
+      $("ov").hidden = false;
+    }
+    deck.classList.add("snap");
+    const images = [];
+    try {
+      for (const idx of indices) {
+        go(idx);
+        await new Promise(r => setTimeout(r, 240));
+        autoFitSlide(slideEls[idx]);
+        const dataUrl = await window.htmlToImage.toPng(deck, {
+          pixelRatio: 1, canvasWidth: 1080, canvasHeight: 1920,
+          filter: n => !(n.classList && (n.classList.contains("progress") || n.classList.contains("tapzones")))
+        });
+        images.push({ name: `nocap-recap-${String(images.length + 1).padStart(2, "0")}.png`, data_url: dataUrl });
+      }
+    } finally {
+      deck.classList.remove("snap");
+      go(keep);
+    }
+    if (sendToParent && window.parent !== window) {
+      window.parent.postMessage({ type: "nocap-recap-captured", images }, location.origin);
+      return;
+    }
+    $("ov-t").textContent = "카드를 누르면 한 장씩 저장됩니다";
+    $("ov-g").innerHTML = images.map((im, i) =>
+      `<a href="${im.data_url}" download="${im.name}"><img src="${im.data_url}" alt="카드 ${i + 1}"></a>`
+    ).join("");
+    document.querySelector(".ov-b").hidden = false;
+  }
+
+  $("ov-x").onclick = () => { $("ov").hidden = true; };
+  $("ov-all").onclick = () => {
+    [...$("ov-g").querySelectorAll("a")].forEach((a, i) => setTimeout(() => a.click(), i * 250));
+  };
+
+  function render(data, keepPos = false) {
+    currentData = data;
+    document.body.classList.toggle("is-landing", !data);
+    slides = data ? buildSlides(data) : landingSlides();
+    [...deck.children].forEach(el => {
+      if (el.id !== "artLayer" && el.id !== "artScrim" && el.id !== "fx") el.remove();
+    });
+
+    deck.insertAdjacentHTML("beforeend",
+      `<div class="progress">${slides.map(() => "<span><i></i></span>").join("")}</div>` +
+      slides.map(s => `
+        <section class="slide ${s.light ? "light" : ""} ${s.rumble ? "rumble" : ""} ${s.interactive ? "interactive" : ""}">
+          <div class="s-top">
+            <div class="brand">${BRAND_SVG}<span>nocap</span></div>
+            <div class="tag">${s.tag || "RECAP"}</div>
+          </div>
+          <div class="s-body ${s.bodyCls || ""}">${s.html}</div>
+          <div class="s-foot"><span>이 컴퓨터 로컬 기록 합산</span><span>nocap</span></div>
+        </section>`).join("") +
+      `<div class="tapzones"><b data-d="-1"></b><b data-d="1"></b></div>`
+    );
+
+    slideEls = [...deck.querySelectorAll(".slide")];
+    progEls = [...deck.querySelectorAll(".progress span")];
+    holoSlideIdx = slides.findIndex(s => s.isHolo);
+
+    deck.querySelector(".tapzones").onclick = e => {
+      const d = +e.target.dataset.d;
+      if (d) go(curIdx + d);
+    };
+
+    const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+    bind("b-img", () => {
+      if (EMBED && window.parent !== window) {
+        window.parent.postMessage({ type: "nocap-recap-request-save" }, location.origin);
+      } else {
+        captureAll(false).catch(() => { $("ov").hidden = true; toast("이미지 생성에 실패했어요"); });
+      }
+    });
+    bind("b-link", async () => {
+      if (!currentData) return;
+      if (EMBED && window.parent !== window) {
+        window.parent.postMessage({ type: "nocap-recap-request-copy" }, location.origin);
+        return;
+      }
+      const url = (location.protocol === "https:" ? location.origin + location.pathname : SHARE_BASE) + "#d=" + encodePayload(currentData);
+      try { await navigator.clipboard.writeText(url); toast("공유 링크를 복사했어요"); }
+      catch { prompt("이 링크를 복사하세요", url); }
+    });
+    bind("b-ex", () => { location.hash = "#d=" + encodePayload(DEMO); });
+    bind("b-make", () => {
+      if (location.hash) location.hash = "";
+      else render(null, false);
+    });
+    bind("b-prompt", async () => {
+      try {
+        await navigator.clipboard.writeText(SELF_SERVE_PROMPT);
+        toast("결산 프롬프트 복사 완료! AI에 붙여넣고 나온 JSON을 아래에 넣어주세요");
+      } catch {
+        prompt("아래 프롬프트를 복사해서 AI에 붙여넣으세요", SELF_SERVE_PROMPT);
+      }
+    });
+
+    const fJsonl = $("f-jsonl");
+    const dropZone = $("drop-zone");
+    if (fJsonl) {
+      fJsonl.addEventListener("change", () => {
+        if (fJsonl.files && fJsonl.files.length) parseDroppedJsonlFiles(fJsonl.files);
+      });
+    }
+    if (dropZone) {
+      ["dragenter", "dragover"].forEach(ev => dropZone.addEventListener(ev, e => {
+        e.preventDefault(); e.stopPropagation(); dropZone.classList.add("drag");
+      }));
+      ["dragleave", "drop"].forEach(ev => dropZone.addEventListener(ev, e => {
+        e.preventDefault(); e.stopPropagation(); dropZone.classList.remove("drag");
+      }));
+      dropZone.addEventListener("drop", e => {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          parseDroppedJsonlFiles(e.dataTransfer.files);
+        }
+      });
+    }
+
+    const paste = $("paste");
+    if (paste) {
+      const openCode = () => {
+        const raw = paste.value;
+        const a = raw.indexOf("{"), b = raw.lastIndexOf("}");
+        try {
+          let code;
+          if (a >= 0 && b > a) {
+            const o = JSON.parse(raw.slice(a, b + 1).replace(/[“”]/g, '"'));
+            if (!o || typeof o !== "object") throw new Error("invalid");
+            code = encodePayload(o);
+          } else {
+            code = extractCode(raw);
+            decodePayload(code);
+          }
+          location.hash = "#d=" + code;
+        } catch {
+          toast("링크나 코드를 다시 확인해 주세요");
+        }
+      };
+      paste.addEventListener("paste", () => setTimeout(openCode, 0));
+      paste.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") openCode(); });
+    }
+
+    const start = keepPos ? Math.min(curIdx, slides.length - 1) : Math.min(slides.length - 1, Math.max(0, (+params.get("c") || 1) - 1));
+    go(start);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => autoFitSlide(slideEls[curIdx]));
+    }
+  }
+
+  function loadHash() {
+    let parsed = null;
+    try {
+      if (location.hash.startsWith("#d=")) {
+        const obj = decodePayload(extractCode(location.hash));
+        if (obj && typeof obj === "object") parsed = obj;
+      }
+    } catch { /* fallback to landing */ }
+    render(parsed, false);
+  }
+
+  addEventListener("hashchange", loadHash);
+  addEventListener("message", e => {
+    if (e.origin !== location.origin || !e.data || typeof e.data !== "object") return;
+    if (e.data.type === "nocap-recap-update" && e.data.payload) {
+      render(e.data.payload, true);
+    } else if (e.data.type === "nocap-recap-capture") {
+      captureAll(true).catch(() => {
+        if (window.parent !== window) {
+          window.parent.postMessage({ type: "nocap-recap-captured", error: "capture failed" }, location.origin);
+        }
+      });
+    } else if (e.data.type === "nocap-recap-nav") {
+      go(curIdx + (+e.data.delta || 0));
+    }
+  });
+
+  loadHash();
+})();
+</script>
+</body>
+</html>
