@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import type { ProviderKind, PublicAccount, QuotaWindow, Session5hMode } from './types';
 import type { Lang } from './i18n';
 
@@ -6,19 +7,13 @@ export function isScopedSecondaryWindow(w: QuotaWindow): boolean {
 }
 
 export function is5hSessionWindow(w: QuotaWindow): boolean {
-  return !isScopedSecondaryWindow(w) && (
-    w.id.toLowerCase() === 'five_hour' ||
-    (w.window_seconds !== null && w.window_seconds <= 21600) ||
-    /5h|session/i.test(w.label)
-  );
+  return !isScopedSecondaryWindow(w) && (w.id.toLowerCase() === 'five_hour' ||
+    (w.window_seconds !== null && w.window_seconds <= 21600) || /5h|session/i.test(w.label));
 }
 
 export function isAggregateWeeklyWindow(w: QuotaWindow): boolean {
-  return !isScopedSecondaryWindow(w) && !is5hSessionWindow(w) && (
-    w.id.toLowerCase() === 'seven_day' ||
-    (w.window_seconds !== null && w.window_seconds >= 86400) ||
-    /weekly|7d/i.test(w.label)
-  );
+  return !isScopedSecondaryWindow(w) && !is5hSessionWindow(w) && (w.id.toLowerCase() === 'seven_day' ||
+    (w.window_seconds !== null && w.window_seconds >= 86400) || /weekly|7d/i.test(w.label));
 }
 
 export function isWeeklyOnlyManualPlan(provider: ProviderKind, plan: string): boolean {
@@ -31,309 +26,212 @@ export function resolveSession5hMode(
 ): Session5hMode {
   if (acc.session_5h_mode != null) return acc.session_5h_mode;
   if (acc.windows.some(w => w.id !== 'manual-session' && is5hSessionWindow(w))) return 'capped';
-  if (acc.provider === 'claude' && [acc.plan, acc.billing.plan_name].some(plan =>
-    plan && isWeeklyOnlyManualPlan('claude', plan))) return 'weekly_only';
-  if (acc.provider === 'codex' && acc.windows.some(isAggregateWeeklyWindow) &&
-      !acc.windows.some(is5hSessionWindow)) return 'weekly_only';
+  if (acc.provider === 'claude' && [acc.plan, acc.billing.plan_name].some(p => p && isWeeklyOnlyManualPlan('claude', p))) return 'weekly_only';
+  if (acc.provider === 'codex' && acc.windows.some(isAggregateWeeklyWindow) && !acc.windows.some(is5hSessionWindow)) return 'weekly_only';
   return 'unknown';
 }
 
-export function hasAccountWeeklyRoom(
-  acc: Pick<PublicAccount, 'provider' | 'windows'>,
-  targetWindow: QuotaWindow,
-): boolean {
-  const thirdPartyPool = /3p|claude/i;
-  return !acc.windows.some(w => isAggregateWeeklyWindow(w) &&
-    w.remaining_percent !== null && w.remaining_percent <= 1 &&
-    (acc.provider !== 'antigravity' || thirdPartyPool.test(w.label) === thirdPartyPool.test(targetWindow.label)));
+export function hasAccountWeeklyRoom(acc: Pick<PublicAccount, 'provider' | 'windows'>, targetWindow: QuotaWindow): boolean {
+  const pool = /3p|claude/i;
+  return !acc.windows.some(w => isAggregateWeeklyWindow(w) && w.remaining_percent !== null && w.remaining_percent <= 1 &&
+    (acc.provider !== 'antigravity' || pool.test(w.label) === pool.test(targetWindow.label)));
 }
 
 const IANA_SHORT_TZ: Record<string, string> = {
-  'Asia/Seoul': 'KST',
-  'Asia/Tokyo': 'JST',
-  'Asia/Shanghai': 'CST',
-  'Asia/Chongqing': 'CST',
-  'Asia/Harbin': 'CST',
-  'Asia/Taipei': 'CST',
-  'Asia/Hong_Kong': 'HKT',
-  'Asia/Singapore': 'SGT',
-  'Asia/Kuala_Lumpur': 'MYT',
-  'Asia/Manila': 'PHT',
-  'Asia/Bangkok': 'ICT',
-  'Asia/Ho_Chi_Minh': 'ICT',
-  'Asia/Jakarta': 'WIB',
-  'Asia/Kolkata': 'IST',
-  'Asia/Calcutta': 'IST',
+  'Asia/Seoul': 'KST', 'Asia/Tokyo': 'JST', 'Asia/Shanghai': 'CST', 'Asia/Chongqing': 'CST', 'Asia/Harbin': 'CST',
+  'Asia/Taipei': 'CST', 'Asia/Hong_Kong': 'HKT', 'Asia/Singapore': 'SGT', 'Asia/Kuala_Lumpur': 'MYT', 'Asia/Manila': 'PHT',
+  'Asia/Bangkok': 'ICT', 'Asia/Ho_Chi_Minh': 'ICT', 'Asia/Jakarta': 'WIB', 'Asia/Kolkata': 'IST', 'Asia/Calcutta': 'IST',
   'Asia/Dubai': 'GST',
 };
 
+let tzShort: string | undefined;
+/** Cached: the zone never changes within a page lifetime and Intl lookups are costly. */
 export function getLocalTimeZoneShort(): string {
+  if (tzShort) return tzShort;
   try {
     const iana = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (iana && IANA_SHORT_TZ[iana]) {
-      return IANA_SHORT_TZ[iana];
-    }
-  } catch {
-    // continue to Intl short name
-  }
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(
-      new Date(),
-    );
-    const tz = parts.find((p) => p.type === 'timeZoneName')?.value;
-    if (tz) return tz;
-  } catch {
-    // fallback below
-  }
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-  } catch {
-    return 'Local';
-  }
+    tzShort = IANA_SHORT_TZ[iana] ||
+      new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date()).find(p => p.type === 'timeZoneName')?.value ||
+      iana || 'Local';
+  } catch { tzShort = 'Local'; }
+  return tzShort;
 }
 
-export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en'): string {
+const ko = (lang: Lang) => lang === 'ko';
+const fmtCache = new Map<string, Intl.DateTimeFormat>();
+function dtf(lang: Lang, calendarOnly: boolean): Intl.DateTimeFormat {
+  const key = `${lang}${calendarOnly}`;
+  let f = fmtCache.get(key);
+  if (!f) {
+    f = new Intl.DateTimeFormat(ko(lang) ? 'ko-KR' : 'en-US', {
+      month: ko(lang) ? 'numeric' : 'short', day: 'numeric', weekday: 'short',
+      ...(calendarOnly ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }),
+    });
+    fmtCache.set(key, f);
+  }
+  return f;
+}
+
+export function formatCountdown(iso: string | null | undefined, lang: Lang = 'en', now = Date.now()): string {
   if (!iso) return '—';
-  const diffMs = new Date(iso).getTime() - Date.now();
+  const diffMs = new Date(iso).getTime() - now;
   if (Number.isNaN(diffMs)) return '—';
-  if (diffMs <= 0) return lang === 'ko' ? '곧 리셋' : 'Resetting';
-  const totalMins = Math.floor(diffMs / 60000);
-  if (totalMins < 1) return lang === 'ko' ? '1분 미만' : '<1m';
-  const days = Math.floor(totalMins / 1440);
-  const hours = Math.floor((totalMins % 1440) / 60);
-  const mins = totalMins % 60;
-  if (lang === 'ko') {
-    if (days > 0) return `${days}일 ${hours}시간`;
-    if (hours > 0) return `${hours}시간 ${mins}분`;
-    return `${mins}분`;
-  }
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
+  const k = ko(lang);
+  if (diffMs <= 0) return k ? '곧 리셋' : 'Resetting';
+  const total = Math.floor(diffMs / 60000);
+  if (total < 1) return k ? '1분 미만' : '<1m';
+  const d = Math.floor(total / 1440), h = Math.floor((total % 1440) / 60), m = total % 60;
+  if (d > 0) return k ? `${d}일 ${h}시간` : `${d}d ${h}h`;
+  if (h > 0) return k ? `${h}시간 ${m}분` : `${h}h ${m}m`;
+  return k ? `${m}분` : `${m}m`;
 }
 
-export function formatShortDate(
-  iso: string | null | undefined,
-  lang: Lang = 'en',
-  showTz = false,
-): string {
+export function formatShortDate(iso: string | null | undefined, lang: Lang = 'en', showTz = false): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const opts: Intl.DateTimeFormatOptions = {
-    month: lang === 'ko' ? 'numeric' : 'short',
-    day: 'numeric',
-    weekday: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  };
-  const formatted = d.toLocaleString(lang === 'ko' ? 'ko-KR' : 'en-US', opts);
-  return showTz ? `${formatted} ${getLocalTimeZoneShort()}` : formatted;
+  const s = dtf(lang, false).format(d);
+  return showTz ? `${s} ${getLocalTimeZoneShort()}` : s;
 }
 
 export function formatCalendarDate(iso: string | null | undefined, lang: Lang = 'en'): string {
   if (!iso) return '—';
-  const raw = iso.slice(0, 10);
-  const [y, m, d] = raw.split('-').map(Number);
-  if (!y || !m || !d) return iso;
-  const local = new Date(y, m - 1, d);
-  return local.toLocaleDateString(lang === 'ko' ? 'ko-KR' : 'en-US', {
-    month: lang === 'ko' ? 'numeric' : 'short',
-    day: 'numeric',
-    weekday: 'short',
-  });
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+  return !y || !m || !d ? iso : dtf(lang, true).format(new Date(y, m - 1, d));
 }
 
-export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 'en'): string {
-  if (!iso) return lang === 'ko' ? '미동기화' : 'Not synced';
-  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (Number.isNaN(diffSec) || diffSec < 0) return lang === 'ko' ? '방금' : 'just now';
-  if (diffSec < 60) return lang === 'ko' ? '방금 전' : 'just now';
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return lang === 'ko' ? `${mins}분 전` : `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return lang === 'ko' ? `${hrs}시간 전` : `${hrs}h ago`;
-  return lang === 'ko' ? `${Math.floor(hrs / 24)}일 전` : `${Math.floor(hrs / 24)}d ago`;
+export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 'en', now = Date.now()): string {
+  const k = ko(lang);
+  if (!iso) return k ? '미동기화' : 'Not synced';
+  const sec = Math.floor((now - new Date(iso).getTime()) / 1000);
+  if (Number.isNaN(sec) || sec < 60) return k ? (sec < 0 || Number.isNaN(sec) ? '방금' : '방금 전') : 'just now';
+  const mins = Math.floor(sec / 60), hrs = Math.floor(mins / 60);
+  if (mins < 60) return k ? `${mins}분 전` : `${mins}m ago`;
+  if (hrs < 24) return k ? `${hrs}시간 전` : `${hrs}h ago`;
+  return k ? `${Math.floor(hrs / 24)}일 전` : `${Math.floor(hrs / 24)}d ago`;
 }
 
+/** Deterministic placeholder that leaks zero characters of the real email/label. */
 export function maskIdentity(text: string | null | undefined, privacy: boolean): string {
   if (!text) return '';
   if (!privacy) return text;
   let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-    hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-  }
-  if (text.includes('@')) {
-    // Deterministic 100% anonymous placeholder — zero characters of real email or domain
-    const aliases = [
-      'work@example.com',
-      'personal@example.com',
-      'studio@example.com',
-      'dev@example.com',
-      'main@example.com',
-    ];
-    return aliases[hash % aliases.length];
-  }
-  const labelAliases = ['Account #1', 'Account #2', 'Account #3', 'Account #4', 'Account #5'];
-  return labelAliases[hash % labelAliases.length];
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  return text.includes('@')
+    ? ['work', 'personal', 'studio', 'dev', 'main'][hash % 5] + '@example.com'
+    : `Account #${(hash % 5) + 1}`;
 }
 
 export function formatTokens(tokens: number | null | undefined): string {
-  if (tokens === null || tokens === undefined) return '—';
-  if (tokens >= 999_500_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
-  if (tokens >= 999_500) return `${Math.round(tokens / 1_000_000)}M`;
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  if (tokens == null) return '—';
+  if (tokens >= 999_500_000) return `${(tokens / 1e9).toFixed(1)}B`;
+  if (tokens >= 999_500) return `${Math.round(tokens / 1e6)}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1e3)}K`;
   return `${tokens}`;
 }
 
 export function formatMoney(amount: number, currency: string | null | undefined): string {
-  if (currency === 'KRW' || currency === '₩') {
-    return `₩${Math.round(amount).toLocaleString('ko-KR')}`;
-  }
-  return `$${amount.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  return currency === 'KRW' || currency === '₩'
+    ? `₩${Math.round(amount).toLocaleString('ko-KR')}`
+    : `$${amount.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
 
-// The one place provider accent colours are defined. Component styles derive
-// their tints from these through the `--accent` custom property.
-export const providerAccent: Record<ProviderKind, string> = {
-  codex: '#10b981',
-  claude: '#c77750',
-  antigravity: '#6366f1',
-};
+/** The one place provider accent colours live; components derive tints via `--accent`. */
+export const providerAccent: Record<ProviderKind, string> = { codex: '#10b981', claude: '#c77750', antigravity: '#6366f1' };
 
-/** 5-step color saturation (%) for Timeline bars & card accent stripes */
+/** 5-step colour saturation (%) for Timeline bars & card accent stripes. */
 export const TIMELINE_HEAT_STEPS = [14, 30, 50, 74, 92] as const;
-
-/** 5-step color saturation (%) for thin Bento card progress bars so calm tiers stay crisp */
+/** 5-step colour saturation (%) for thin card progress bars. */
 export const CARD_BAR_HEAT_STEPS = [38, 54, 70, 86, 100] as const;
 
-/** Shared 0..4 priority heat level from advisor burn_score with a 3/5 floor for urgent markers */
-export function computeHeatLevel(
-  burnScore: number,
-  hasUrgentMarker: boolean,
-): 0 | 1 | 2 | 3 | 4 {
-  let level: 0 | 1 | 2 | 3 | 4 =
-    burnScore >= 65 ? 4 : burnScore >= 48 ? 3 : burnScore >= 32 ? 2 : burnScore >= 20 ? 1 : 0;
-  if (hasUrgentMarker && level < 2) {
-    level = 2;
-  }
-  return level;
+/** Shared 0..4 heat level from advisor burn_score, floored at 2 for urgent markers. */
+export function computeHeatLevel(burnScore: number, hasUrgentMarker: boolean): 0 | 1 | 2 | 3 | 4 {
+  const level = burnScore >= 65 ? 4 : burnScore >= 48 ? 3 : burnScore >= 32 ? 2 : burnScore >= 20 ? 1 : 0;
+  return hasUrgentMarker && level < 2 ? 2 : level;
 }
 
-export function formatBurnDeadlineReason(
-  kind: string | null | undefined,
-  lang: Lang,
-): string {
-  const ko = lang === 'ko';
-  switch (kind) {
-    case 'banked_expiry':
-      return ko ? '리셋권 만료' : 'reset expiry';
-    case 'banked_and_weekly':
-      return ko ? '리셋권+주간' : 'reset+weekly';
-    case 'subscription_end':
-      return ko ? '구독 종료' : 'sub end';
-    case 'credit_expiry':
-      return ko ? '크레딧 만료' : 'credit expiry';
-    case 'weekly_reset':
-      return ko ? '주간 리셋' : 'weekly reset';
-    default:
-      return '';
-  }
+const DEADLINE_REASON: Record<string, [string, string]> = {
+  banked_expiry: ['리셋권 만료', 'reset expiry'],
+  banked_and_weekly: ['리셋권+주간', 'reset+weekly'],
+  subscription_end: ['구독 종료', 'sub end'],
+  credit_expiry: ['크레딧 만료', 'credit expiry'],
+  weekly_reset: ['주간 리셋', 'weekly reset'],
+};
+export function formatBurnDeadlineReason(kind: string | null | undefined, lang: Lang): string {
+  const pair = kind ? DEADLINE_REASON[kind] : undefined;
+  return pair ? pair[ko(lang) ? 0 : 1] : '';
 }
 
+const PROVIDER_NAMES: Record<ProviderKind, [string, string]> = {
+  antigravity: ['Antigravity', 'AGY'], codex: ['Codex', 'CDX'], claude: ['Claude', 'CLD'],
+};
 export function providerMeta(provider: ProviderKind) {
-  const dotColor = providerAccent[provider];
-  switch (provider) {
-    case 'antigravity':
-      return { dotColor, name: 'Antigravity', short: 'AGY' };
-    case 'codex':
-      return { dotColor, name: 'Codex', short: 'CDX' };
-    case 'claude':
-      return { dotColor, name: 'Claude', short: 'CLD' };
-  }
+  const [name, short] = PROVIDER_NAMES[provider];
+  return { dotColor: providerAccent[provider], name, short };
 }
 
-export interface FriendlyError {
-  title: string;
-  hint?: string;
-  isNetwork: boolean;
-}
+export interface FriendlyError { title: string; hint?: string; isNetwork: boolean }
 
-/**
- * Translates raw Rust/reqwest/HTTP errors (including cached store.json errors) into
- * clear, user-friendly messages in Korean or English.
- */
+const ERROR_RULES: [RegExp, boolean, string, string, string, string][] = [
+  [/timed out|timeout|응답 시간이 초과/i, true, '서버 응답 시간이 초과되었습니다', 'Connection timed out',
+    '인터넷 연결이나 VPN 상태를 확인한 뒤 다시 시도해 주세요.', 'Check your internet connection or VPN and try again.'],
+  [/error sending request|dns error|failed to lookup address|connection refused|connection reset|network is unreachable|failed to fetch|networkerror|서버에 연결할 수 없습니다/i,
+    true, '인터넷 연결을 확인해 주세요', 'Check your internet connection',
+    '서버에 연결하지 못했습니다. Wi-Fi · 네트워크 · VPN 상태를 확인한 뒤 다시 시도해 주세요.', 'Could not reach the server. Check your Wi-Fi, network, or VPN and retry.'],
+  [/http 401|401 unauthorized|재로그인/i, false, '로그인 인증이 만료되었습니다', 'Sign-in session expired',
+    '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.', 'Sign in again in the app, then run Discover Local or reconnect the account.'],
+  [/http 429|too many requests/i, false, '요청 한도를 잠시 초과했습니다 (429)', 'Rate limited (429)',
+    '잠시 후 다시 새로고침해 주세요.', 'Too many requests — please retry in a moment.'],
+  [/http 5[02][0-9]/i, false, '서비스 서버 일시 장애', 'Upstream server temporarily unavailable',
+    '상대방 서버가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요.', 'The provider returned a temporary server error. Please retry shortly.'],
+];
+/** Translates raw Rust/reqwest/HTTP errors into clear Korean or English messages. */
 export function formatUserFriendlyError(raw: string, lang: Lang): FriendlyError {
-  const ko = lang === 'ko';
-  const lower = raw.toLowerCase();
+  const rule = ERROR_RULES.find(([re]) => re.test(raw));
+  if (!rule) return { isNetwork: false, title: raw };
+  const [, isNetwork, tk, te, hk, he] = rule;
+  return ko(lang) ? { isNetwork, title: tk, hint: hk } : { isNetwork, title: te, hint: he };
+}
 
-  if (
-    lower.includes('timed out') ||
-    lower.includes('timeout') ||
-    raw.includes('응답 시간이 초과')
-  ) {
-    return {
-      isNetwork: true,
-      title: ko ? '서버 응답 시간이 초과되었습니다' : 'Connection timed out',
-      hint: ko
-        ? '인터넷 연결이나 VPN 상태를 확인한 뒤 다시 시도해 주세요.'
-        : 'Check your internet connection or VPN and try again.',
-    };
-  }
+// ── Shared clock ────────────────────────────────────────────────────────────
+// One interval per cadence for the whole app; only the leaf components that
+// read `useNow` re-render on a tick, and ticks pause while the tab is hidden.
+type Ticker = { now: number; subs: Set<() => void>; id?: ReturnType<typeof setInterval> };
+const tickers = new Map<number, Ticker>();
+const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
-  if (
-    lower.includes('error sending request') ||
-    lower.includes('dns error') ||
-    lower.includes('failed to lookup address') ||
-    lower.includes('connection refused') ||
-    lower.includes('connection reset') ||
-    lower.includes('network is unreachable') ||
-    lower.includes('failed to fetch') ||
-    lower.includes('networkerror') ||
-    raw.includes('서버에 연결할 수 없습니다')
-  ) {
-    return {
-      isNetwork: true,
-      title: ko ? '인터넷 연결을 확인해 주세요' : 'Check your internet connection',
-      hint: ko
-        ? '서버에 연결하지 못했습니다. Wi-Fi · 네트워크 · VPN 상태를 확인한 뒤 다시 시도해 주세요.'
-        : 'Could not reach the server. Check your Wi-Fi, network, or VPN and retry.',
-    };
-  }
+function ticker(ms: number): Ticker {
+  let t = tickers.get(ms);
+  if (!t) tickers.set(ms, (t = { now: Date.now(), subs: new Set() }));
+  return t;
+}
+function emit(t: Ticker) { t.now = Date.now(); t.subs.forEach(fn => fn()); }
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => { if (!hidden()) tickers.forEach(emit); });
+}
 
-  if (lower.includes('http 401') || lower.includes('401 unauthorized') || raw.includes('재로그인')) {
-    return {
-      isNetwork: false,
-      title: ko ? '로그인 인증이 만료되었습니다' : 'Sign-in session expired',
-      hint: ko
-        ? '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.'
-        : 'Sign in again in the app, then run Discover Local or reconnect the account.',
-    };
-  }
+/** Current time (ms), refreshed every `ms` while the tab is visible. */
+export function useNow(ms = 60_000): number {
+  const t = ticker(ms);
+  return useSyncExternalStore(
+    fn => {
+      t.subs.add(fn);
+      if (!t.id) t.id = setInterval(() => { if (!hidden()) emit(t); }, ms);
+      return () => {
+        t.subs.delete(fn);
+        if (!t.subs.size && t.id) { clearInterval(t.id); t.id = undefined; }
+      };
+    },
+    () => t.now,
+  );
+}
 
-  if (lower.includes('http 429') || lower.includes('too many requests')) {
-    return {
-      isNetwork: false,
-      title: ko ? '요청 한도를 잠시 초과했습니다 (429)' : 'Rate limited (429)',
-      hint: ko
-        ? '잠시 후 다시 새로고침해 주세요.'
-        : 'Too many requests — please retry in a moment.',
-    };
-  }
+/** Leaf countdown text: the only thing that re-renders on each tick. */
+export function Countdown({ iso, lang, tickMs = 30_000 }: { iso: string | null | undefined; lang: Lang; tickMs?: number }) {
+  return formatCountdown(iso, lang, useNow(tickMs));
+}
 
-  if (/http 50[0-9]|http 52[0-9]/i.test(raw)) {
-    return {
-      isNetwork: false,
-      title: ko ? '서비스 서버 일시 장애' : 'Upstream server temporarily unavailable',
-      hint: ko
-        ? '상대방 서버가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요.'
-        : 'The provider returned a temporary server error. Please retry shortly.',
-    };
-  }
-
-  return {
-    isNetwork: false,
-    title: raw,
-  };
+/** Leaf relative-time text ("3m ago"). */
+export function RelativeTime({ iso, lang }: { iso: string | null | undefined; lang: Lang }) {
+  return formatRelativeTime(iso, lang, useNow(30_000));
 }
