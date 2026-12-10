@@ -1,177 +1,77 @@
 use crate::models::{ProviderKind, ServiceStatusItem};
 use chrono::Utc;
 use reqwest::Client;
-use serde_json::Value;
+use serde::Deserialize;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-async fn fetch_statuspage(
-    client: &Client,
-    provider: ProviderKind,
-    name: &str,
-    api_url: &str,
-    page_url: &str,
-) -> ServiceStatusItem {
-    let resp = client
-        .get(api_url)
-        .timeout(std::time::Duration::from_secs(7))
-        .header("Accept", "application/json")
-        .send()
-        .await;
+const TIMEOUT: Duration = Duration::from_secs(7);
+const GCP_PAGE: &str = "https://status.cloud.google.com";
 
-    let Ok(r) = resp else {
-        return ServiceStatusItem {
-            provider,
-            name: name.to_owned(),
-            indicator: "unknown".into(),
-            description: "Unable to reach status page".into(),
-            url: page_url.to_owned(),
-            updated_at: Utc::now(),
-        };
+#[derive(Deserialize)] struct StatusPageResp { status: Option<StatusPageInner> }
+#[derive(Deserialize, Default)] struct StatusPageInner { indicator: Option<String>, description: Option<String> }
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GcpIncident { end: Option<String>, service_name: Option<String>, external_desc: Option<String>, severity: Option<String>, uri: Option<String> }
+
+fn item(provider: ProviderKind, name: &str, indicator: &str, desc: impl Into<String>, url: impl Into<String>) -> ServiceStatusItem {
+    ServiceStatusItem { provider, name: name.to_owned(), indicator: indicator.to_owned(), description: desc.into(), url: url.into(), updated_at: Utc::now() }
+}
+
+async fn fetch_statuspage(client: &Client, provider: ProviderKind, name: &str, api: &str, page: &str) -> ServiceStatusItem {
+    let Ok(r) = client.get(api).timeout(TIMEOUT).header("Accept", "application/json").send().await else {
+        return item(provider, name, "unknown", "Unable to reach status page", page);
     };
-    let Ok(v) = r.json::<Value>().await else {
-        return ServiceStatusItem {
-            provider,
-            name: name.to_owned(),
-            indicator: "unknown".into(),
-            description: "Status response parse error".into(),
-            url: page_url.to_owned(),
-            updated_at: Utc::now(),
-        };
+    let Ok(v) = r.json::<StatusPageResp>().await else {
+        return item(provider, name, "unknown", "Status response parse error", page);
     };
-
-    let indicator = v
-        .pointer("/status/indicator")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    let description = v
-        .pointer("/status/description")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_owned();
-
-    ServiceStatusItem {
-        provider,
-        name: name.to_owned(),
-        indicator,
-        description,
-        url: page_url.to_owned(),
-        updated_at: Utc::now(),
-    }
+    let s = v.status.unwrap_or_default();
+    item(provider, name, s.indicator.as_deref().unwrap_or("unknown"), s.description.unwrap_or_else(|| "Unknown".into()), page)
 }
 
 async fn fetch_google_gemini_status(client: &Client) -> ServiceStatusItem {
-    let page_url = "https://status.cloud.google.com";
-    let resp = client
-        .get("https://status.cloud.google.com/incidents.json")
-        .timeout(std::time::Duration::from_secs(7))
-        .header("Accept", "application/json")
-        .send()
-        .await;
-
-    let Ok(r) = resp else {
-        return ServiceStatusItem {
-            provider: ProviderKind::Antigravity,
-            name: "Google / Gemini".into(),
-            indicator: "unknown".into(),
-            description: "Unable to reach Google Cloud status".into(),
-            url: page_url.into(),
-            updated_at: Utc::now(),
-        };
+    static CACHE: OnceLock<Mutex<Option<(String, ServiceStatusItem)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let etag = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(t, _)| t.clone());
+    let mut req = client.get("https://status.cloud.google.com/incidents.json").timeout(TIMEOUT).header("Accept", "application/json");
+    if let Some(ref t) = etag { req = req.header("If-None-Match", t); }
+    let Ok(r) = req.send().await else {
+        return item(ProviderKind::Antigravity, "Google / Gemini", "unknown", "Unable to reach Google Cloud status", GCP_PAGE);
     };
-
-    let Ok(arr) = r.json::<Vec<Value>>().await else {
-        return ServiceStatusItem {
-            provider: ProviderKind::Antigravity,
-            name: "Google / Gemini".into(),
-            indicator: "unknown".into(),
-            description: "Status response parse error".into(),
-            url: page_url.into(),
-            updated_at: Utc::now(),
-        };
-    };
-
-    // Find active (non-ended) incidents affecting Gemini / Vertex AI / Generative AI
-    for inc in arr.iter().take(40) {
-        let ended = inc
-            .get("end")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if ended {
-            continue;
-        }
-        let service = inc
-            .get("service_name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let desc = inc
-            .get("external_desc")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let desc_low = desc.to_ascii_lowercase();
-        if service.contains("gemini")
-            || service.contains("vertex")
-            || service.contains("generative")
-            || desc_low.contains("gemini")
-            || desc_low.contains("vertex ai")
-        {
-            let sev = inc
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("medium")
-                .to_ascii_lowercase();
-            let indicator = match sev.as_str() {
-                "high" | "critical" => "major",
-                _ => "minor",
-            };
-            let uri = inc
-                .get("uri")
-                .and_then(Value::as_str)
-                .map(|u| format!("{page_url}/{u}"))
-                .unwrap_or_else(|| page_url.into());
-            let clean_desc = if desc.trim().is_empty() {
-                "Active Gemini / Vertex AI incident".to_owned()
-            } else {
-                desc.lines().next().unwrap_or(desc).trim().to_owned()
-            };
-            return ServiceStatusItem {
-                provider: ProviderKind::Antigravity,
-                name: "Google / Gemini".into(),
-                indicator: indicator.into(),
-                description: clean_desc,
-                url: uri,
-                updated_at: Utc::now(),
-            };
+    if r.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some((_, cached)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut out = cached.clone();
+            out.updated_at = Utc::now();
+            return out;
         }
     }
-
-    ServiceStatusItem {
-        provider: ProviderKind::Antigravity,
-        name: "Google / Gemini".into(),
-        indicator: "none".into(),
-        description: "All Systems Operational".into(),
-        url: page_url.into(),
-        updated_at: Utc::now(),
-    }
+    let new_etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let Ok(arr) = r.json::<Vec<GcpIncident>>().await else {
+        return item(ProviderKind::Antigravity, "Google / Gemini", "unknown", "Status response parse error", GCP_PAGE);
+    };
+    let res = arr.into_iter().take(40)
+        .filter(|i| !i.end.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .find_map(|i| {
+            let svc = i.service_name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let desc = i.external_desc.as_deref().unwrap_or("");
+            let dl = desc.to_ascii_lowercase();
+            if !(["gemini", "vertex", "generative"].iter().any(|k| svc.contains(k)) || dl.contains("gemini") || dl.contains("vertex ai")) {
+                return None;
+            }
+            let ind = match i.severity.as_deref().unwrap_or("medium").to_ascii_lowercase().as_str() { "high" | "critical" => "major", _ => "minor" };
+            let url = i.uri.as_deref().map(|u| format!("{GCP_PAGE}/{u}")).unwrap_or_else(|| GCP_PAGE.into());
+            let clean = desc.lines().next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Active Gemini / Vertex AI incident");
+            Some(item(ProviderKind::Antigravity, "Google / Gemini", ind, clean, url))
+        })
+        .unwrap_or_else(|| item(ProviderKind::Antigravity, "Google / Gemini", "none", "All Systems Operational", GCP_PAGE));
+    if let Some(t) = new_etag { *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((t, res.clone())); }
+    res
 }
 
-/// Polls OpenAI, Anthropic, and Google Cloud (Gemini/Vertex) official status APIs in parallel.
 pub async fn fetch_service_statuses(client: &Client) -> Vec<ServiceStatusItem> {
     let (openai, anthropic, google) = tokio::join!(
-        fetch_statuspage(
-            client,
-            ProviderKind::Codex,
-            "OpenAI / Codex",
-            "https://status.openai.com/api/v2/status.json",
-            "https://status.openai.com",
-        ),
-        fetch_statuspage(
-            client,
-            ProviderKind::Claude,
-            "Anthropic / Claude",
-            "https://status.anthropic.com/api/v2/status.json",
-            "https://status.anthropic.com",
-        ),
+        fetch_statuspage(client, ProviderKind::Codex, "OpenAI / Codex", "https://status.openai.com/api/v2/status.json", "https://status.openai.com"),
+        fetch_statuspage(client, ProviderKind::Claude, "Anthropic / Claude", "https://status.anthropic.com/api/v2/status.json", "https://status.anthropic.com"),
         fetch_google_gemini_status(client),
     );
     vec![openai, anthropic, google]
