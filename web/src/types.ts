@@ -1,6 +1,6 @@
 export type ProviderKind = 'antigravity' | 'codex' | 'claude';
 export type Session5hMode = 'weekly_only' | 'capped' | 'unknown';
-export type AccountSource = 'local_auto' | 'oauth' | 'manual';
+export type AccountSource = 'local_auto' | 'o_auth' | 'manual';
 export type MenuBarMode = 'overall' | 'providers' | 'cook_first' | 'urgent_reset';
 export type AnalyticsRange = '30d' | '90d' | '365d' | 'all';
 export type CountryCode = 'KR' | 'US' | 'JP' | 'UK' | 'DE' | 'CA' | 'AU' | 'OTHER';

@@ -271,10 +271,11 @@ func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
 }
 
 func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
-                         isUIVisible: Bool, isKeepAwakeNeeded: Bool, keepAwakeForBankedRedeem: Bool) -> RadarStore.PollCadence {
+                         isUIVisible: Bool, isKeepAwakeNeeded: Bool, keepAwakeForBankedRedeem: Bool,
+                         hasArmedBankedRedeem: Bool = false) -> RadarStore.PollCadence {
     if isSystemAsleep { return .paused }
     if isScreenAsleep || isSessionLocked {
-        return keepAwakeForBankedRedeem ? .background : (isKeepAwakeNeeded ? .idleKeepAwake : .paused)
+        return keepAwakeForBankedRedeem ? .background : ((isKeepAwakeNeeded || hasArmedBankedRedeem) ? .idleKeepAwake : .paused)
     }
     return isUIVisible ? .active : .background
 }
@@ -308,10 +309,12 @@ final class RadarStore: ObservableObject {
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
     private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence(), activitySeq = PollSequence()
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
-    private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?
+    private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
+    private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?
     private var remoteFailures = 0, activityFailures = 0, dashboardFailures = 0
 
     var isKeepAwakeForBankedRedeem: Bool { keepAwakeForBankedRedeem }
+    var isArmedBankedRedeem: Bool { hasArmedBankedRedeem }
     var isKeepAwakeNeeded: Bool { (remote?.enabled ?? false) || hasActiveTurn || keepAwakeForBankedRedeem }
     func startPolling(cadence: PollCadence = .active) { setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
@@ -319,8 +322,9 @@ final class RadarStore: ObservableObject {
     func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity() }
     private func publishKeepAwake() {
         let n = isKeepAwakeNeeded
-        if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem {
-            lastKeepAwake = n; lastBankedKeepAwake = keepAwakeForBankedRedeem; onKeepAwakeChange?(n)
+        if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem || lastArmedBankedRedeem != hasArmedBankedRedeem {
+            lastKeepAwake = n; lastBankedKeepAwake = keepAwakeForBankedRedeem; lastArmedBankedRedeem = hasArmedBankedRedeem
+            onKeepAwakeChange?(n)
         }
     }
 
@@ -500,11 +504,14 @@ final class RadarStore: ObservableObject {
                         self.dashboard = decoded; self.dashboardFailures = 0
                         if self.errorText != nil { self.errorText = nil }
                         self.keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
+                        self.hasArmedBankedRedeem = (decoded.auto_redeem_status?.armed_count ?? 0) > 0
                         self.publishKeepAwake()
                         self.onStatusChange?(formatMenuBarTitle(decoded))
                     case .failed(let error):
                         self.dashboardFailures += 1
-                        if self.dashboardFailures >= self.failureLimit { self.keepAwakeForBankedRedeem = false; self.publishKeepAwake() }
+                        if self.dashboardFailures >= self.failureLimit {
+                            self.keepAwakeForBankedRedeem = false; self.hasArmedBankedRedeem = false; self.publishKeepAwake()
+                        }
                         if let nsErr = err as NSError? {
                             self.errorText = error?.localizedDescription ?? nsErr.localizedDescription
                             if !forceBackend || nsErr.code != NSURLErrorTimedOut { self.onStatusChange?("--%"); self.onConnectionLost?() }
@@ -1661,7 +1668,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func desiredPollCadence() -> RadarStore.PollCadence {
         resolvedPollCadence(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep, isSessionLocked: isSessionLocked,
-                            isUIVisible: isUIVisible, isKeepAwakeNeeded: store.isKeepAwakeNeeded, keepAwakeForBankedRedeem: store.isKeepAwakeForBankedRedeem)
+                            isUIVisible: isUIVisible, isKeepAwakeNeeded: store.isKeepAwakeNeeded,
+                            keepAwakeForBankedRedeem: store.isKeepAwakeForBankedRedeem,
+                            hasArmedBankedRedeem: store.isArmedBankedRedeem)
     }
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
@@ -2245,7 +2254,9 @@ private func testNativeShell() throws {
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: false).interval == 120)
-    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false).interval == nil)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: true).interval == 120)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: true).interval == 120)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: false).interval == nil)
 }
 try testNativeShell()
 #else

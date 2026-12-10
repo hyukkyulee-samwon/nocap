@@ -39,7 +39,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
     if (outer?.aborted) ctrl.abort(); else outer?.addEventListener('abort', fwd, { once: true });
     try {
       const cached = isGet ? etagCache.get(path) : undefined;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(cached ? { 'If-None-Match': cached.etag } : {}), ...(init?.headers as Record<string, string> | undefined) };
+      const headers: Record<string, string> = { ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(cached ? { 'If-None-Match': cached.etag } : {}), ...(init?.headers as Record<string, string> | undefined) };
       const res = await fetch(path, { ...init, headers, signal: ctrl.signal });
       if (res.status === 304 && cached) return cached.data as T;
       if (!res.ok) {

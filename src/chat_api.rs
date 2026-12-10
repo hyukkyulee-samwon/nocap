@@ -362,10 +362,7 @@ impl RemoteBridge for AppRemoteBridge {
             let state = self.state.upgrade().ok_or("unavailable")?;
             let (snapshot, news) = (state.store.snapshot().await, state.news.read().await.clone());
             let lang = if query.lang.as_deref() == Some("ko") { "ko" } else { "en" };
-            let range = match query.range.as_deref() {
-                Some("90d") => AnalyticsRange::Days90, Some("365d") => AnalyticsRange::Days365,
-                Some("all") => AnalyticsRange::All, _ => AnalyticsRange::Days30,
-            };
+            let range = AnalyticsRange::from_str_lossy(query.range.as_deref());
             tokio::task::spawn_blocking(move || {
                 let dash = crate::advisor::build_dashboard(&snapshot, quota_projection::dashboard_news(news, lang), lang);
                 let usage = crate::analytics_for_dashboard(&snapshot, &dash, range);
