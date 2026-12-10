@@ -222,7 +222,18 @@ pub fn format_credits_html(dash: &DashboardResponse) -> String {
     out.trim_end().to_owned()
 }
 
-#[allow(dead_code)]
+/// Compact deterministic Telegram `callback_data` (22 bytes, well under Telegram's 64-byte cap)
+/// for redeeming `(account_id, credit_id)` even when both IDs are full 36-char UUIDs.
+pub fn redeem_callback_data(account_id: &str, credit_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(account_id.as_bytes());
+    h.update([0u8]);
+    h.update(credit_id.as_bytes());
+    let d = h.finalize();
+    format!("cb:rd:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+}
+
 pub fn format_redeem_html_and_keyboard(dash: &DashboardResponse) -> (String, Option<Value>) {
     let now = Utc::now();
     let mut grants = Vec::new();
@@ -247,10 +258,8 @@ pub fn format_redeem_html_and_keyboard(dash: &DashboardResponse) -> (String, Opt
         let _ = writeln!(out, "• [{}] {} — {} ({rem}{cutoff})",
             escape_html(acc.provider.display_name()), escape_html(&acc.label), escape_html(&br.label));
         if br.source != "manual" && br.usable_now != Some(false) {
-            let cb = format!("cb:redeem:{}:{}", acc.id, br.id);
-            if cb.len() <= 64 {
-                kb_rows.push(json!([{ "text": format!("🎁 발동 · {} ({})", acc.label, br.label), "callback_data": cb }]));
-            }
+            let cb = redeem_callback_data(&acc.id, &br.id);
+            kb_rows.push(json!([{ "text": format!("🎁 발동 · {} ({})", acc.label, br.label), "callback_data": cb }]));
         }
     }
     let kb = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
@@ -307,11 +316,11 @@ mod tests {
         assert!(credits_html.contains("$75.00") && credits_html.contains("D-3") && credits_html.contains("준비됨"));
 
         let mut acc: crate::models::AccountRecord = serde_json::from_value(json!({
-            "id": "cld-1", "provider": "claude", "source": "o_auth", "label": "Work <1>", "enabled": true
+            "id": "claude-oauth-12345678-1234-4567-8901-abcdef123456", "provider": "claude", "source": "o_auth", "label": "Work <1>", "enabled": true
         })).unwrap();
         acc.api_banked_resets.push(crate::models::BankedResetCredit {
-            id: "g1".into(), label: "Weekly Reset".into(), expires_at: Some(Utc::now() + chrono::Duration::hours(10)),
-            source: "api".into(), grant_id: Some("g1".into()), usable_now: Some(true), use_requires_limit: None,
+            id: "claude-ce-grant-1234567890-0-0".into(), label: "Weekly Reset".into(), expires_at: Some(Utc::now() + chrono::Duration::hours(10)),
+            source: "claude_api".into(), grant_id: Some("grant-1234567890".into()), usable_now: Some(true), use_requires_limit: None,
             effective_expires_at: None, cutoff_by_subscription: Some(true), clears: vec![], survival_policy: None,
         });
         let dash_with_grant = crate::advisor::build_dashboard(
@@ -320,6 +329,8 @@ mod tests {
         );
         let (redeem_html, redeem_kb) = format_redeem_html_and_keyboard(&dash_with_grant);
         assert!(redeem_html.contains("Work &lt;1&gt;") && redeem_html.contains("Weekly Reset"));
-        assert_eq!(redeem_kb.unwrap()["inline_keyboard"][0][0]["callback_data"], "cb:redeem:cld-1:g1");
+        let cb = redeem_kb.unwrap()["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
+        assert!(cb.len() <= 64 && cb.starts_with("cb:rd:"));
+        assert_eq!(cb, redeem_callback_data("claude-oauth-12345678-1234-4567-8901-abcdef123456", "claude-ce-grant-1234567890-0-0"));
     }
 }

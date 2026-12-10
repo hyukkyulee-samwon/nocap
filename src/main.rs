@@ -806,6 +806,7 @@ fn local_origins() -> &'static [String] {
     static ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
     ORIGINS.get_or_init(|| {
         let p = server_port();
+        #[allow(unused_mut)]
         let mut v = vec![format!("http://127.0.0.1:{p}"), format!("http://localhost:{p}"), format!("http://[::1]:{p}")];
         #[cfg(debug_assertions)]
         v.extend(["http://127.0.0.1:5173".into(), "http://localhost:5173".into()]);
@@ -2995,24 +2996,30 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
             }
             return;
         }
-        if let Some(rest) = data.strip_prefix("cb:redeem:")
-            && let Some((acc_id, credit_id)) = rest.split_once(':')
-        {
-            let acc_lock = state.account_locks.lock_for_account(acc_id).await;
+        let redeem_target = if data.starts_with("cb:rd:") {
+            let snap = state.store.snapshot_arc().await;
+            snap.accounts.iter()
+                .filter(|a| a.enabled && matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude))
+                .find_map(|a| a.api_banked_resets.iter().find(|b| telegram::redeem_callback_data(&a.id, &b.id) == data).map(|b| (a.id.clone(), b.id.clone())))
+        } else {
+            data.strip_prefix("cb:redeem:").and_then(|rest| rest.split_once(':')).map(|(a, c)| (a.to_owned(), c.to_owned()))
+        };
+        if let Some((acc_id, credit_id)) = redeem_target {
+            let acc_lock = state.account_locks.lock_for_account(&acc_id).await;
             let _guard = acc_lock.lock().await;
-            let res = match state.store.account_by_id(acc_id).await.filter(|a| matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)) {
+            let res = match state.store.account_by_id(&acc_id).await.filter(|a| matches!(a.provider, ProviderKind::Codex | ProviderKind::Claude)) {
                 Some(mut target) => {
                     let pre = target.credentials.clone();
                     let r = match target.provider {
-                        ProviderKind::Codex => providers::codex::consume_reset_credit(&state.http, &mut target, credit_id).await,
-                        ProviderKind::Claude => providers::claude::consume_reset_credit(&state.http, &mut target, credit_id).await,
+                        ProviderKind::Codex => providers::codex::consume_reset_credit(&state.http, &mut target, &credit_id).await,
+                        ProviderKind::Claude => providers::claude::consume_reset_credit(&state.http, &mut target, &credit_id).await,
                         ProviderKind::Antigravity => Err("Antigravity는 리셋권 발동을 지원하지 않습니다".into()),
                     };
                     if r.is_ok() {
                         providers::sync_account(&state.http, &mut target).await;
                         let _ = state.store.merge_sync_result_guarded(&target, pre.as_ref(), true).await;
                     } else {
-                        state.store.persist_rotated_credentials(acc_id, pre.as_ref(), target.credentials.as_ref()).await;
+                        state.store.persist_rotated_credentials(&acc_id, pre.as_ref(), target.credentials.as_ref()).await;
                     }
                     r.map(|outcome| (target.label, outcome))
                 }
@@ -3023,6 +3030,10 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
                 Err(e) => format!("❌ 리셋권 발동 실패: {}", telegram::escape_html(&e)),
             };
             tg_send(state, token, chat_id, &msg, Some(telegram::quick_actions_keyboard())).await;
+            return;
+        }
+        if data.starts_with("cb:rd:") {
+            let _ = telegram::send_message(&state.http, token, chat_id, "❌ 해당 리셋권을 찾을 수 없습니다 (이미 사용되었거나 만료되었을 수 있습니다).", Some(telegram::quick_actions_keyboard())).await;
             return;
         }
         let mapped = match data { "cb:cook" => "/cook", "cb:start5h" => "/start5h", "cb:switch_menu" => "/switch", "cb:sessions" => "/sessions", "cb:credits" => "/credits", "cb:redeem" => "/redeem", _ => "/help" };

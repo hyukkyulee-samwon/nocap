@@ -227,6 +227,7 @@ mod keychain {
     type CFIndex = isize;
     type OSStatus = i32;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const UTF8: u32 = 0x0800_0100;
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -297,7 +298,9 @@ mod keychain {
         if !has_type(r, CFDataGetTypeID) { return None; }
         let len = usize::try_from(unsafe { CFDataGetLength(r) }).ok()?;
         if len == 0 { return Some(Vec::new()); }
-        Some(unsafe { std::slice::from_raw_parts(CFDataGetBytePtr(r), len) }.to_vec())
+        let p = unsafe { CFDataGetBytePtr(r) };
+        if p.is_null() { return None; }
+        Some(unsafe { std::slice::from_raw_parts(p, len) }.to_vec())
     }
 
     /// Reads a borrowed CFString (or UTF-8 CFData) attribute.
@@ -349,7 +352,10 @@ mod keychain {
         let value_key = unsafe { kSecValueData };
         let (q, attrs) = (query(&svc, Some(&acct), &[])?, Cf::dict(&[(value_key, val.0)])?);
         match unsafe { SecItemUpdate(q.0, attrs.0) } {
-            ERR_SEC_ITEM_NOT_FOUND => status(unsafe { SecItemAdd(query(&svc, Some(&acct), &[(value_key, val.0)])?.0, ptr::null_mut()) }),
+            ERR_SEC_ITEM_NOT_FOUND => match unsafe { SecItemAdd(query(&svc, Some(&acct), &[(value_key, val.0)])?.0, ptr::null_mut()) } {
+                ERR_SEC_DUPLICATE_ITEM => status(unsafe { SecItemUpdate(q.0, attrs.0) }),
+                st => status(st),
+            },
             st => status(st),
         }
     }
