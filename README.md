@@ -49,40 +49,40 @@ Most AI quota trackers only show **remaining `%`** for a single active login. Wh
 
 ## Visual Tour
 
-### 1. Quotas Bento Pro & 14-Day Burn-Pressure Timeline (Light & Dark)
-> Ranked **#1–#3 Cook Order** with exact weekly pace markers, 1-click CLI/App account switching, real token & dollar capacity, and a **heat-coded 7d / 14d / 30d Gantt Burn-Pressure Timeline** tracking Banked Reset expiries, non-renewing subscription cutoffs (`Forfeited at end` vs `Survives resubscribe`), and monthly API credit resets in your local timezone.
+### 1. Field Instrument Dashboard & 14-Day Burn-Pressure Timeline (Light & Dark)
+> Teenage Engineering × Braun hardware-inspired interface with **Anodized Warm Stone (Light)** & **Matte Gunmetal (Dark)** themes, **official 3-company brand colors** (OpenAI Monochrome · Anthropic Terracotta · Google Cobalt Blue), whole-card active channel highlights, **`⌘K` Command Deck**, discrete LED quota gauges with weekly pace pins, and a **heat-coded 7d / 14d / 30d Gantt Burn-Pressure Timeline** tracking Banked Reset expiries, non-renewing subscription cutoffs (`Forfeited at end` vs `Survives resubscribe`), and monthly API credit resets in your local timezone.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/01-dashboard-light-en.png" alt="Quotas Bento Dashboard Light Mode" />
-      <p align="center"><sub><b>Light Mode</b> — Cook-First Hero, KPI Summary &amp; 14-Day Burn-Pressure Timeline</sub></p>
+      <img src="docs/assets/01-dashboard-light-en.png" alt="Quotas Field Instrument Dashboard Light Mode" />
+      <p align="center"><sub><b>Light Mode (Anodized Stone)</b> — Cook-First Hero, KPI Summary &amp; 14-Day Burn-Pressure Timeline</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/assets/02-dashboard-dark-en.png" alt="Quotas Bento Dashboard Dark Mode" />
-      <p align="center"><sub><b>Dark Mode</b> — True neutral monochrome zinc palette</sub></p>
+      <img src="docs/assets/02-dashboard-dark-en.png" alt="Quotas Field Instrument Dashboard Dark Mode" />
+      <p align="center"><sub><b>Dark Mode (Matte Gunmetal)</b> — Official Provider Brand Tokens &amp; Active Channel Highlights</sub></p>
     </td>
   </tr>
 </table>
 
-### 2. Multi-Account Bento Cards, Reset Radar & Subscription ROI Analytics
-> Per-account cards with 7-day burn sparklines, **1-click Codex / Claude / Antigravity CLI & App switching**, isolated multi-profile **Claude.app** launching, 1-click Banked Reset redemption, live API credit pills, and **3-Company Reset Radar** (`codex-reset.com` odds + official X signals). Scroll down for permanent **`history.json` Quota Utilization & ROI Analytics** (`30d` / `90d` / `1y` / `All`) showing utilized vs. idle subscription dollars, API-equivalent ROI, and CSV/JSON export.
+### 2. Multi-Account Modules, Reset Radar & 14D Field Spectrum Analytics
+> Per-account hardware modules with **whole-card active glow**, 7-day VU mini-spectrums, **1-click Codex / Claude / Antigravity CLI & App switching**, isolated multi-profile **Claude.app** launching, 1-click Banked Reset redemption, live API credit strips, and **3-Company Reset Radar** (`codex-reset.com` odds + official X signals). Scroll down for permanent **`history.json` Quota Utilization & ROI Analytics** (`30d` / `90d` / `1y` / `All`) with a recessed **14D Field Spectrum Analyzer**, per-account LED recovery gauges, **AI Recap**, **Personal AI Vault**, and CSV/JSON export.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/03-accounts-bento-light-en.png" alt="Multi-Account Bento Cards and Reset Radar" />
-      <p align="center"><sub><b>Account Cards &amp; Reset Radar</b> — Banked Resets, 1-Click Switch, Perks &amp; Live Odds</sub></p>
+      <img src="docs/assets/03-accounts-bento-light-en.png" alt="Multi-Account Hardware Modules and Reset Radar" />
+      <p align="center"><sub><b>Account Modules &amp; Reset Radar</b> — Active Card Highlights, 7D VU Sparklines, Banked Resets &amp; Live Odds</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/assets/04-analytics-dark-en.png" alt="30d Subscription Utilization and ROI Analytics" />
-      <p align="center"><sub><b>Quota Utilization &amp; ROI</b> — Per-Account Recovery %, Idle Spend &amp; API-Equivalent Value</sub></p>
+      <img src="docs/assets/04-analytics-dark-en.png" alt="30d Subscription Utilization and 14D Field Spectrum Analytics" />
+      <p align="center"><sub><b>14D Field Spectrum &amp; ROI Analytics</b> — Per-Account LED Utilization, Idle Spend &amp; API-Equivalent Value</sub></p>
     </td>
   </tr>
 </table>
 
 ### 3. Country-Aware Subscription Perks & Included API Credits Studio
-> Automatically maps every connected plan to a **country-aware Perks catalog** (`US`, `KR`, `JP`, `UK`, `DE`, `CA`, `AU`) so monthly API credits, cloud storage, Colab compute, and media perks never go unclaimed. Spend your expiring monthly API credits directly inside **API Studio** (**Chat**, **3-Provider Multi-Compare**, **Image Gen**) or route any local tool through the built-in **auto-failover OpenAI/Anthropic proxy** (`127.0.0.1:4747`) with macOS Keychain storage and live balance sync.
+> Automatically maps every connected plan to a **country-aware Perks catalog** (`US`, `KR`, `JP`, `UK`, `DE`, `CA`, `AU`) so monthly API credits, cloud storage, Colab compute, and media perks never go unclaimed. Spend your expiring monthly API credits directly inside **API Studio** (**Chat**, **3-Provider Multi-Compare**, **Image Gen**) or route any local tool through the built-in **auto-failover OpenAI/Anthropic/Gemini proxy** (`127.0.0.1:4747`) with macOS Keychain storage and live balance sync.
 
 <table>
   <tr>
@@ -92,19 +92,19 @@ Most AI quota trackers only show **remaining `%`** for a single active login. Wh
     </td>
     <td width="50%">
       <img src="docs/assets/07-api-studio-dark-en.png" alt="API Credits Pool and Multi-Compare Studio" />
-      <p align="center"><sub><b>API Credits Pool &amp; Studio</b> — Keychain Vault, Live Balance Sync &amp; 3-Provider Multi-Compare</sub></p>
+      <p align="center"><sub><b>API Credits Pool &amp; Studio</b> — Active Priority Vault, Keychain Storage &amp; 3-Provider Multi-Compare</sub></p>
     </td>
   </tr>
 </table>
 
 ### 4. Hands-Off Mac Automation & Mobile Companion QR Pairing
-> Let `nocap` automate routine quota hygiene: **4 macOS Menu Bar display modes**, **3-provider 5h Session Timer Auto-Start**, **Expiring Banked Reset Auto-Redeem** (with automatic macOS idle-sleep prevention), **Codex 0% Auto-Failover**, and a **1-Click Telegram Bot**. Pair the **Android Companion App** in one scan over **Cloudflare Quick Tunnel** or **Tailscale HTTPS** with 3-way per-device scopes (`View only` / `Chat` / `Chat + tool approvals`) and a **3-Provider Local-Only Privacy Guard** that automatically locks down upstream cloud remote-control bridges.
+> Let `nocap` automate routine quota hygiene: **4 macOS Menu Bar display modes**, **3-provider 5h Session Timer Auto-Start**, **Expiring Banked Reset Auto-Redeem** (with automatic macOS idle-sleep prevention), opt-in **3-Provider 0% Auto-Failover**, and a **1-Click Telegram Bot**. Pair the **Android Companion App** in one scan over **Cloudflare Quick Tunnel** or **Tailscale HTTPS** with 3-way per-device scopes (`View only` / `Chat` / `Chat + tool approvals`) and a **3-Provider Local-Only Privacy Guard** that automatically locks down upstream cloud remote-control bridges.
 
 <table>
   <tr>
     <td width="50%">
       <img src="docs/assets/10-settings-automation-modal.png" alt="Automation Settings — Menu Bar, 5h Auto-Start and Auto-Redeem" />
-      <p align="center"><sub><b>Hands-Off Automation</b> — Menu Bar Modes, 5h Auto-Start &amp; Auto-Redeem Banked Resets</sub></p>
+      <p align="center"><sub><b>Hands-Off Automation</b> — Menu Bar Modes, 5h Auto-Start, Auto-Redeem &amp; 3-Provider Auto-Failover</sub></p>
     </td>
     <td width="50%">
       <img src="docs/assets/09-mobile-pairing-modal.png" alt="Mobile Companion QR Pairing and Privacy Guard" />
@@ -114,7 +114,7 @@ Most AI quota trackers only show **remaining `%`** for a single active login. Wh
 </table>
 
 ### 5. Unified Sessions (Built for Mobile Remote Control & Live Monitoring)
-> Designed to bridge your Mac's official CLI harnesses (`codex app-server`, `claude --output-format stream-json`, `agy`) to your **Android companion phone** — and also available on desktop as a unified cross-provider monitor with a **Provider → Project → Chat** tree, **Git Worktree isolation**, live **Diff Drawer**, **`/btw` SideChat**, and **2-pane Split View** with company-native skins. *(For primary coding on Mac, we still recommend each provider's native desktop app — click the open-in-native-app button anytime.)*
+> Designed to bridge your Mac's official CLI harnesses (`codex app-server`, `claude --output-format stream-json`, `agy`) to your **Android companion phone** — and also available on desktop as a unified cross-provider monitor with a **Provider → Project → Chat** tree, **Git Worktree isolation**, live **Diff Drawer**, **`/btw` SideChat**, and **2-pane Split View** with harmonized provider accents. *(For primary coding on Mac, we still recommend each provider's native desktop app — click the open-in-native-app button anytime.)*
 
 <table>
   <tr>
@@ -124,7 +124,23 @@ Most AI quota trackers only show **remaining `%`** for a single active login. Wh
     </td>
     <td width="50%">
       <img src="docs/assets/06-sessions-split-dark-en.png" alt="Unified Sessions 2-Pane Split View Dark Mode" />
-      <p align="center"><sub><b>2-Pane Split Monitor (Dark)</b> — Codex &amp; Claude Company-Native Skins Side-by-Side</sub></p>
+      <p align="center"><sub><b>2-Pane Split Monitor (Dark)</b> — Codex &amp; Claude Harmonized Gunmetal Split View</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 6. Personal AI Vault, Local AI Recap & Notification History
+> Automatically archive your clean user & AI turns across **Codex**, **Claude**, and **Antigravity** into **Zstd-compressed local shards** with automatic secret redaction before upstream apps rotate old logs — searchable anytime and exportable as **SFT ChatML** or **RAG JSONL**. Generate **serverless 9:16 AI Recap cards** (`#d=` hash viewer), and review every alert in the persistent **In-App Notification History** center.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/11-ai-vault-dark-en.png" alt="Personal AI Vault Zstd Local Archive" />
+      <p align="center"><sub><b>Personal AI Vault (Dark)</b> — Zstd Local Archive, Secret Redaction &amp; SFT / RAG Export</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/12-notifications-light-en.png" alt="Persistent In-App Notification History Center" />
+      <p align="center"><sub><b>Notification History Center (Light)</b> — Category Filters, Unread Badges &amp; Deep-Link Jump</sub></p>
     </td>
   </tr>
 </table>
@@ -195,11 +211,12 @@ nocap cook
 | Area | Capabilities |
 | :--- | :--- |
 | **Multi-Account Quotas & Burn Priority** | Track multiple **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** accounts side-by-side via read-only local discovery or isolated browser OAuth. Real token/dollar calibration (`Pro Max $500`, `Pro $200`, `Max 20x/5x`, `AI Ultra $250`), Banked Reset expiry math (Codex + Claude Cedar), and non-renewing subscription cutoff awareness. |
-| **Hands-Off Automation** | **3-Provider 5h Session Timer Auto-Start** (wakes idle 100% 5h clocks with a 1-token ping), **Expiring Banked Reset Auto-Redeem** (Claude & Codex, with automatic macOS idle-sleep prevention), **Codex 0% Auto-Failover**, **1-Click CLI/App Account Switching** across all 3 providers, and **Isolated Multi-Profile `Claude.app`** launching. |
-| **14/30-Day Timeline & ROI Analytics** | Heat-coded Gantt burn-pressure timeline (`7d`/`14d`/`30d`), permanent local `history.json` utilization & ROI archive (`30d`/`90d`/`1y`/`All`), per-account recovery % vs. idle USD, top models/projects, and CSV/JSON export. |
-| **Subscription Perks & API Credits Studio** | Country-aware subscription perks tracker (`KR`/`US`/`JP`/`UK`/`DE`/`CA`/`AU`) + **API Studio** for spending expiring monthly API credits via Chat, 3-Provider Multi-Compare, Image Gen, or a local **auto-failover OpenAI/Anthropic proxy** (`127.0.0.1:4747`), with macOS Keychain vault & live balance sync. |
+| **Hands-Off Automation** | **3-Provider 5h Session Timer Auto-Start** (wakes idle 100% 5h clocks with a 1-token ping), **Expiring Banked Reset Auto-Redeem** (Claude & Codex, with automatic macOS idle-sleep prevention), opt-in **3-Provider 0% Auto-Failover**, **1-Click CLI/App Account Switching** across all 3 providers, and **Isolated Multi-Profile `Claude.app`** launching. |
+| **14/30-Day Timeline & ROI Analytics** | Heat-coded Gantt burn-pressure timeline (`7d`/`14d`/`30d`), **14D Field Spectrum Analyzer**, permanent local `history.json` utilization & ROI archive (`30d`/`90d`/`1y`/`All`), per-account LED recovery % vs. idle USD, top models/projects, and CSV/JSON export. |
+| **Personal AI Vault & Local AI Recap** | **Zstd-compressed local conversation vault** across Claude, Codex, and Antigravity with automatic secret redaction, full-text search, and SFT ChatML / RAG JSONL export — plus serverless **9:16 AI Recap cards** (`#d=` hash viewer). |
+| **Subscription Perks & API Credits Studio** | Country-aware subscription perks tracker (`KR`/`US`/`JP`/`UK`/`DE`/`CA`/`AU`) + **API Studio** for spending expiring monthly API credits via Chat, 3-Provider Multi-Compare, Image Gen, or a local **auto-failover OpenAI/Anthropic/Gemini proxy** (`127.0.0.1:4747`), with macOS Keychain vault & live balance sync. |
 | **Mobile Companion & Remote Sessions** | Native **Android APK** (Kotlin Jetpack Compose + Rust JNI) pairing in 1 QR scan via **Cloudflare Quick Tunnel** or **Tailscale Serve HTTPS** over a private Unix socket (`remote.sock`). Live streaming over official CLIs (`codex`, `claude`, `agy`), tool approvals, Git Worktree isolation, Diff Drawer, `/btw` SideChat, and **3-Provider Local-Only Privacy Guard** (automatic Claude Remote Control lockdown). |
-| **Alerts, Telegram Bot & Native macOS UX** | Native `UNUserNotificationCenter` alerts (global reset announcements, #1 priority shifts, dual-mode reset countdowns, unused-quota evaporation, outages, session-done deep-link clicks), **1-Click Telegram Remote Bot** (`/cook`, `/start5h`, `/switch`, `/sessions`, `/refresh`), **SwiftUI Menu Bar** (4 display modes + Launch at Login), built-in **Auto-Updater**, full **EN / KO**, and **1-Click Privacy Mode**. |
+| **Alerts, Telegram Bot & Native macOS UX** | Native `UNUserNotificationCenter` alerts + **Persistent In-App Notification History Center** (global reset announcements, #1 priority shifts, dual-mode reset countdowns, unused-quota evaporation, outages, session-done deep-link clicks), **`⌘K` Command Deck**, **1-Click Telegram Remote Bot** (`/cook`, `/start5h`, `/switch`, `/sessions`, `/refresh`), **SwiftUI Menu Bar** (4 display modes + Launch at Login), built-in **Auto-Updater**, full **EN / KO**, and **1-Click Privacy Mode**. |
 
 ---
 
@@ -207,6 +224,7 @@ nocap cook
 
 ```text
 ├── AGENTS.md                   # Runbook for AI agents to install & connect accounts automatically
+├── DESIGN.md                   # Teenage Engineering Field Instrument design tokens & data-graph registry
 ├── skills/nocap/SKILL.md       # Thin agent skill for Claude Code, Codex, Antigravity & Cursor
 ├── crates/chat-protocol/       # Shared versioned Rust wire protocol (Desktop WS + Android JNI)
 ├── src/                        # Rust (Axum) backend (~13 MB RSS)
@@ -221,18 +239,18 @@ nocap cook
 │   ├── telegram.rs             # 1-click auto-pairing Telegram push & remote command bot
 │   ├── sessions.rs             # Read-only session parser, live completion watcher & native app launcher
 │   ├── status.rs / news.rs     # Provider Statuspage monitor + codex-reset.com & official reset signals
-│   ├── notifier.rs / mobile_alerts.rs  # macOS native & mobile alert engines with dedup/cooldowns
+│   ├── notifier.rs / mobile_alerts.rs  # macOS native, persistent history & mobile alert engines
 │   ├── oauth.rs / setup.rs / updater.rs # Multi-account OAuth, macOS setup checks & self-updater
 │   ├── mcp.rs / store.rs       # Zero-dependency stdio MCP server & 0600 local JSON vault
-│   ├── recap.rs                # Unified local multi-provider AI Recap scanner (Claude + Codex/.zst + Antigravity)
+│   ├── recap.rs / vault.rs     # Unified local AI Recap scanner & Zstd Personal AI Vault archive
 │   └── providers/              # Codex (usage + reset-credits + profiles), Claude (Cedar), Antigravity
-├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4
+├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4 (unified CSS/graph tokens)
 ├── macos/                      # Native SwiftUI Menu Bar popover + WKWebView shell (NocapApp.swift)
 ├── mobile/
 │   ├── rust-core/              # Cross-compiled Rust WebSocket/JNI client core
 │   └── android/                # Native Kotlin Jetpack Compose companion app (QR scanner, Quotas, Chat)
 └── docs/
-    ├── assets/                 # Anonymized Retina screenshots & 1280×800 H.264 / GIF promo demo
+    ├── assets/                 # 100% synthetic zero-PII 2880×1800 Retina screenshots & promo demo
     └── recap/                  # 100% client-side static 9:16 AI Recap viewer (GitHub Pages / #d= hash)
 ```
 
