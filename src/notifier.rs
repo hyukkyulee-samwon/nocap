@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
@@ -122,6 +122,7 @@ struct PersistedNotificationHistory {
 #[derive(Default)]
 struct NotificationHistoryInner {
     items: VecDeque<NotificationHistoryItem>,
+    write_seq: u64,
 }
 
 impl NotificationHistoryInner {
@@ -140,29 +141,78 @@ impl NotificationHistoryInner {
         }
         counts
     }
+
+    /// Allocates the monotonic persistence sequence number INSIDE the `inner` mutex so
+    /// snapshot ordering and sequence ordering can never diverge across concurrent mutations.
+    fn next_snapshot(&mut self, has_path: bool) -> Option<(u64, Vec<NotificationHistoryItem>)> {
+        if !has_path {
+            return None;
+        }
+        self.write_seq = self.write_seq.saturating_add(1);
+        Some((self.write_seq, self.items.iter().cloned().collect()))
+    }
+
+    fn restore_removed(&mut self, removed: Vec<NotificationHistoryItem>) {
+        if removed.is_empty() {
+            return;
+        }
+        let existing: HashSet<String> = self.items.iter().map(|i| i.id.clone()).collect();
+        for item in removed {
+            if !existing.contains(&item.id) {
+                self.items.push_back(item);
+            }
+        }
+        let mut sorted: Vec<_> = self.items.drain(..).collect();
+        sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        sorted.truncate(NOTIFICATION_HISTORY_LIMIT);
+        self.items = VecDeque::from(sorted);
+    }
 }
 
 pub struct NotificationHistoryStore {
     path: Option<PathBuf>,
     inner: StdMutex<NotificationHistoryInner>,
     revision: AtomicU64,
-    write_seq: AtomicU64,
+    load_failed: Arc<AtomicBool>,
     persist_gate: Arc<StdMutex<u64>>,
 }
 
 impl NotificationHistoryStore {
     pub fn load_at(path: PathBuf) -> Self {
         let mut items = VecDeque::new();
+        let mut load_failed = false;
         if path.exists() {
             match std::fs::read_to_string(&path) {
-                Ok(raw) => match serde_json::from_str::<PersistedNotificationHistory>(&raw) {
-                    Ok(mut parsed) => {
-                        parsed.items.truncate(NOTIFICATION_HISTORY_LIMIT);
-                        items = VecDeque::from(parsed.items);
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(serde_json::Value::Object(mut obj)) => {
+                        if let Some(serde_json::Value::Array(arr)) = obj.remove("items") {
+                            let total_raw = arr.len();
+                            let mut parsed: Vec<NotificationHistoryItem> = arr
+                                .into_iter()
+                                .filter_map(|v| serde_json::from_value(v).ok())
+                                .collect();
+                            if parsed.len() < total_raw {
+                                tracing::warn!(
+                                    "Skipped {} malformed entries while loading notification_history.json",
+                                    total_raw - parsed.len()
+                                );
+                            }
+                            parsed.truncate(NOTIFICATION_HISTORY_LIMIT);
+                            items = VecDeque::from(parsed);
+                        } else {
+                            tracing::error!(
+                                "Missing items array in notification_history.json; backing up corrupt file"
+                            );
+                            let bak = path.with_extension(format!(
+                                "json.corrupt.{}.bak",
+                                Utc::now().timestamp()
+                            ));
+                            let _ = std::fs::copy(&path, &bak);
+                        }
                     }
-                    Err(e) => {
+                    Ok(_) | Err(_) => {
                         tracing::error!(
-                            "Failed to parse notification_history.json: {e}; backing up corrupt file"
+                            "Failed to parse notification_history.json; backing up corrupt file"
                         );
                         let bak = path.with_extension(format!(
                             "json.corrupt.{}.bak",
@@ -171,14 +221,19 @@ impl NotificationHistoryStore {
                         let _ = std::fs::copy(&path, &bak);
                     }
                 },
-                Err(e) => tracing::error!("Failed to read notification_history.json: {e}"),
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to read notification_history.json: {e}; refusing unguarded overwrites"
+                    );
+                    load_failed = true;
+                }
             }
         }
         Self {
             path: Some(path),
-            inner: StdMutex::new(NotificationHistoryInner { items }),
+            inner: StdMutex::new(NotificationHistoryInner { items, write_seq: 0 }),
             revision: AtomicU64::new(0),
-            write_seq: AtomicU64::new(0),
+            load_failed: Arc::new(AtomicBool::new(load_failed)),
             persist_gate: Arc::new(StdMutex::new(0)),
         }
     }
@@ -189,7 +244,7 @@ impl NotificationHistoryStore {
             path: None,
             inner: StdMutex::new(NotificationHistoryInner::default()),
             revision: AtomicU64::new(0),
-            write_seq: AtomicU64::new(0),
+            load_failed: Arc::new(AtomicBool::new(false)),
             persist_gate: Arc::new(StdMutex::new(0)),
         }
     }
@@ -204,15 +259,15 @@ impl NotificationHistoryStore {
             guard.items.push_front(item);
             guard.items.truncate(NOTIFICATION_HISTORY_LIMIT);
             self.revision.fetch_add(1, Ordering::Release);
-            self.path.as_ref().map(|_| guard.items.iter().cloned().collect::<Vec<_>>())
+            guard.next_snapshot(self.path.is_some())
         };
-        let (Some(path), Some(items)) = (self.path.clone(), snapshot) else {
+        let (Some(path), Some((seq, items))) = (self.path.clone(), snapshot) else {
             return;
         };
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let gate = Arc::clone(&self.persist_gate);
+        let load_failed = Arc::clone(&self.load_failed);
         let write_job = move || {
-            if let Err(e) = persist_history_snapshot(&path, seq, &gate, items) {
+            if let Err(e) = persist_history_snapshot(&path, seq, &gate, &load_failed, items) {
                 tracing::warn!("Failed to persist notification_history.json: {e}");
             }
         };
@@ -223,15 +278,21 @@ impl NotificationHistoryStore {
         }
     }
 
-    async fn flush_snapshot(&self, items: Vec<NotificationHistoryItem>) -> Result<(), String> {
+    async fn flush_snapshot(
+        &self,
+        seq: u64,
+        items: Vec<NotificationHistoryItem>,
+    ) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let gate = Arc::clone(&self.persist_gate);
-        tokio::task::spawn_blocking(move || persist_history_snapshot(&path, seq, &gate, items))
-            .await
-            .map_err(|e| e.to_string())?
+        let load_failed = Arc::clone(&self.load_failed);
+        tokio::task::spawn_blocking(move || {
+            persist_history_snapshot(&path, seq, &gate, &load_failed, items)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub fn unread_count(&self) -> usize {
@@ -268,37 +329,48 @@ impl NotificationHistoryStore {
         id: Option<&str>,
         all: bool,
     ) -> Result<(usize, usize), String> {
-        let (updated, unread, snapshot) = {
+        let (flipped_ids, unread, snapshot) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut updated = 0usize;
+            let mut flipped_ids = Vec::new();
             if all {
                 for item in &mut guard.items {
                     if !item.read {
                         item.read = true;
-                        updated += 1;
+                        flipped_ids.push(item.id.clone());
                     }
                 }
             } else if let Some(target_id) = id {
                 for item in &mut guard.items {
                     if item.id == target_id && !item.read {
                         item.read = true;
-                        updated += 1;
+                        flipped_ids.push(item.id.clone());
                     }
                 }
             }
-            if updated > 0 {
+            if !flipped_ids.is_empty() {
                 self.revision.fetch_add(1, Ordering::Release);
             }
             let unread = guard.unread_count();
-            let snapshot = if updated > 0 {
-                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            let snapshot = if !flipped_ids.is_empty() {
+                guard.next_snapshot(self.path.is_some())
             } else {
                 None
             };
-            (updated, unread, snapshot)
+            (flipped_ids, unread, snapshot)
         };
-        if let Some(items) = snapshot {
-            self.flush_snapshot(items).await?;
+        let updated = flipped_ids.len();
+        if let Some((seq, items)) = snapshot {
+            if let Err(e) = self.flush_snapshot(seq, items).await {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let flipped_set: HashSet<&str> = flipped_ids.iter().map(String::as_str).collect();
+                for item in &mut guard.items {
+                    if flipped_set.contains(item.id.as_str()) {
+                        item.read = false;
+                    }
+                }
+                self.revision.fetch_add(1, Ordering::Release);
+                return Err(e);
+            }
         }
         Ok((updated, unread))
     }
@@ -309,24 +381,38 @@ impl NotificationHistoryStore {
     ) -> Result<Option<(usize, usize, NotificationCategoryCounts)>, String> {
         let outcome = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.items.len();
-            guard.items.retain(|item| item.id != id);
-            if guard.items.len() == before {
+            let mut removed = Vec::new();
+            let mut kept = VecDeque::with_capacity(guard.items.len());
+            for item in guard.items.drain(..) {
+                if item.id == id {
+                    removed.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            guard.items = kept;
+            if removed.is_empty() {
                 None
             } else {
                 self.revision.fetch_add(1, Ordering::Release);
-                Some((
-                    guard.items.len(),
-                    guard.unread_count(),
-                    guard.category_counts(),
-                    guard.items.iter().cloned().collect::<Vec<_>>(),
-                ))
+                let total = guard.items.len();
+                let unread = guard.unread_count();
+                let counts = guard.category_counts();
+                let snapshot = guard.next_snapshot(self.path.is_some());
+                Some((removed, total, unread, counts, snapshot))
             }
         };
-        let Some((total, unread, counts, snapshot)) = outcome else {
+        let Some((removed, total, unread, counts, snapshot)) = outcome else {
             return Ok(None);
         };
-        self.flush_snapshot(snapshot).await?;
+        if let Some((seq, items)) = snapshot {
+            if let Err(e) = self.flush_snapshot(seq, items).await {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.restore_removed(removed);
+                self.revision.fetch_add(1, Ordering::Release);
+                return Err(e);
+            }
+        }
         Ok(Some((total, unread, counts)))
     }
 
@@ -335,31 +421,41 @@ impl NotificationHistoryStore {
         ids: &[String],
     ) -> Result<(usize, usize, usize, NotificationCategoryCounts), String> {
         let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let (deleted, total, unread, counts, snapshot) = {
+        let (removed, total, unread, counts, snapshot) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.items.len();
+            let mut removed = Vec::new();
             if !id_set.is_empty() {
-                guard.items.retain(|item| !id_set.contains(item.id.as_str()));
+                let mut kept = VecDeque::with_capacity(guard.items.len());
+                for item in guard.items.drain(..) {
+                    if id_set.contains(item.id.as_str()) {
+                        removed.push(item);
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                guard.items = kept;
             }
-            let deleted = before.saturating_sub(guard.items.len());
-            if deleted > 0 {
+            if !removed.is_empty() {
                 self.revision.fetch_add(1, Ordering::Release);
             }
-            let snapshot = if deleted > 0 {
-                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            let total = guard.items.len();
+            let unread = guard.unread_count();
+            let counts = guard.category_counts();
+            let snapshot = if !removed.is_empty() {
+                guard.next_snapshot(self.path.is_some())
             } else {
                 None
             };
-            (
-                deleted,
-                guard.items.len(),
-                guard.unread_count(),
-                guard.category_counts(),
-                snapshot,
-            )
+            (removed, total, unread, counts, snapshot)
         };
-        if let Some(items) = snapshot {
-            self.flush_snapshot(items).await?;
+        let deleted = removed.len();
+        if let Some((seq, items)) = snapshot {
+            if let Err(e) = self.flush_snapshot(seq, items).await {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.restore_removed(removed);
+                self.revision.fetch_add(1, Ordering::Release);
+                return Err(e);
+            }
         }
         Ok((deleted, total, unread, counts))
     }
@@ -368,32 +464,46 @@ impl NotificationHistoryStore {
         &self,
         category: Option<NotificationCategory>,
     ) -> Result<(usize, usize, usize, NotificationCategoryCounts), String> {
-        let (deleted, total, unread, counts, snapshot) = {
+        let (removed, total, unread, counts, snapshot) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.items.len();
+            let mut removed = Vec::new();
             match category {
-                Some(cat) => guard.items.retain(|item| item.category != cat),
-                None => guard.items.clear(),
+                Some(cat) => {
+                    let mut kept = VecDeque::with_capacity(guard.items.len());
+                    for item in guard.items.drain(..) {
+                        if item.category == cat {
+                            removed.push(item);
+                        } else {
+                            kept.push_back(item);
+                        }
+                    }
+                    guard.items = kept;
+                }
+                None => {
+                    removed.extend(guard.items.drain(..));
+                }
             }
-            let deleted = before.saturating_sub(guard.items.len());
-            if deleted > 0 {
+            if !removed.is_empty() {
                 self.revision.fetch_add(1, Ordering::Release);
             }
-            let snapshot = if deleted > 0 {
-                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            let total = guard.items.len();
+            let unread = guard.unread_count();
+            let counts = guard.category_counts();
+            let snapshot = if !removed.is_empty() {
+                guard.next_snapshot(self.path.is_some())
             } else {
                 None
             };
-            (
-                deleted,
-                guard.items.len(),
-                guard.unread_count(),
-                guard.category_counts(),
-                snapshot,
-            )
+            (removed, total, unread, counts, snapshot)
         };
-        if let Some(items) = snapshot {
-            self.flush_snapshot(items).await?;
+        let deleted = removed.len();
+        if let Some((seq, items)) = snapshot {
+            if let Err(e) = self.flush_snapshot(seq, items).await {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.restore_removed(removed);
+                self.revision.fetch_add(1, Ordering::Release);
+                return Err(e);
+            }
         }
         Ok((deleted, total, unread, counts))
     }
@@ -403,11 +513,24 @@ fn persist_history_snapshot(
     path: &std::path::Path,
     seq: u64,
     gate: &StdMutex<u64>,
+    load_failed: &AtomicBool,
     items: Vec<NotificationHistoryItem>,
 ) -> Result<(), String> {
     let mut latest = gate.lock().unwrap_or_else(|e| e.into_inner());
     if seq < *latest {
         return Ok(());
+    }
+    if load_failed.load(Ordering::Acquire) {
+        if path.exists() {
+            let bak = path.with_extension(format!(
+                "json.readerr.{}.bak",
+                Utc::now().timestamp()
+            ));
+            if std::fs::copy(path, &bak).is_err() {
+                return Err("notification_history.json 복구 백업 실패로 덮어쓰기를 중단했습니다".into());
+            }
+        }
+        load_failed.store(false, Ordering::Release);
     }
     let payload = PersistedNotificationHistory { items };
     crate::store::write_json_atomic_0600(path, &payload)?;
@@ -454,14 +577,20 @@ fn pending_queue() -> &'static StdMutex<PendingQueue> {
 }
 
 pub fn enqueue_notification(title: &str, body: &str, action: &str) {
-    enqueue_notification_with_target(title, body, action, None);
+    enqueue_notification_with_target(title, body, action, None, true);
 }
 
 pub fn enqueue_session_notification(title: &str, body: &str, target: NotificationSessionTarget) {
-    enqueue_notification_with_target(title, body, "open_session_chat", Some(target));
+    enqueue_notification_with_target(title, body, "open_session_chat", Some(target), true);
 }
 
-fn enqueue_notification_with_target(title: &str, body: &str, action: &str, session_target: Option<NotificationSessionTarget>) {
+fn enqueue_notification_with_target(
+    title: &str,
+    body: &str,
+    action: &str,
+    session_target: Option<NotificationSessionTarget>,
+    dedup: bool,
+) {
     let emitted = {
         let mut q = pending_queue().lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -469,11 +598,13 @@ fn enqueue_notification_with_target(title: &str, body: &str, action: &str, sessi
             q.recent.retain(|_, t| now.duration_since(*t) < BURST_DEDUP_WINDOW);
         }
         let key = (action.to_owned(), title.to_owned(), body.to_owned());
-        if q.recent.get(&key).is_some_and(|t| now.duration_since(*t) < BURST_DEDUP_WINDOW) {
+        if dedup && q.recent.get(&key).is_some_and(|t| now.duration_since(*t) < BURST_DEDUP_WINDOW) {
             None
         } else {
             let id = uuid::Uuid::new_v4().to_string();
-            q.recent.insert(key, now);
+            if dedup {
+                q.recent.insert(key, now);
+            }
             if q.items.len() >= QUEUE_LIMIT { q.items.pop_front(); }
             q.items.push_back(PendingNotification {
                 id: id.clone(),
@@ -612,7 +743,13 @@ impl Notifier {
 
     pub async fn send_test(&self) -> Result<(), String> {
         self.publish_quota(None, "nocap 알림 테스트", "모바일 쿼터 알림이 연결되었습니다.");
-        enqueue_notification("nocap 알림 테스트", "글로벌 리셋 예고, 소진 1순위 변경, 리셋권 만료, 서비스 장애 알림을 이렇게 바로 받습니다.", "open_dashboard");
+        enqueue_notification_with_target(
+            "nocap 알림 테스트",
+            "글로벌 리셋 예고, 소진 1순위 변경, 리셋권 만료, 서비스 장애 알림을 이렇게 바로 받습니다.",
+            "open_dashboard",
+            None,
+            false,
+        );
         Ok(())
     }
 
@@ -1401,5 +1538,95 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn notification_history_skips_malformed_item_and_serializes_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!("nocap-notif-resilient-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notification_history.json");
+
+        // One malformed entry alongside a valid entry: valid item must survive.
+        let valid_item = NotificationHistoryItem {
+            id: "good-1".into(),
+            title: "Valid alert".into(),
+            body: "Still readable".into(),
+            action: "open_dashboard".into(),
+            category: NotificationCategory::Quota,
+            created_at: Utc::now(),
+            read: false,
+            session_target: None,
+        };
+        let raw = serde_json::json!({
+            "items": [
+                valid_item,
+                { "id": "bad-1", "title": "Future enum", "category": "unknown_future_cat" }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let store = Arc::new(NotificationHistoryStore::load_at(path.clone()));
+        let listed = store.list(None, 20);
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.items[0].id, "good-1");
+
+        // Concurrent record() burst + clear(): disk state must match final in-memory state (never resurrect cleared items).
+        let mut handles = Vec::new();
+        for idx in 0..20 {
+            let st = Arc::clone(&store);
+            handles.push(tokio::spawn(async move {
+                st.record(NotificationHistoryItem {
+                    id: format!("conc-{idx}"),
+                    title: format!("Burst {idx}"),
+                    body: "b".into(),
+                    action: "open_dashboard".into(),
+                    category: NotificationCategory::Quota,
+                    created_at: Utc::now(),
+                    read: false,
+                    session_target: None,
+                });
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        store.clear(None).await.unwrap();
+        // Wait briefly for any queued record spawn_blocking tasks to run and verify gate rejected stale seqs.
+        tokio::time::sleep(StdDuration::from_millis(80)).await;
+        let reloaded = NotificationHistoryStore::load_at(path.clone());
+        assert_eq!(reloaded.list(None, 50).total, 0, "Cleared history must never be resurrected by earlier record snapshots");
+
+        // Verify load_failed guard refuses unguarded overwrite when unreadable path cannot be backed up.
+        let unreadable_dir = dir.join("unreadable-dir");
+        std::fs::create_dir_all(&unreadable_dir).unwrap();
+        // Passing a directory path causes read_to_string to fail (EISDIR) -> load_failed = true
+        let failed_store = NotificationHistoryStore::load_at(unreadable_dir.clone());
+        failed_store.record(NotificationHistoryItem {
+            id: "x".into(),
+            title: "t".into(),
+            body: "b".into(),
+            action: "open_dashboard".into(),
+            category: NotificationCategory::System,
+            created_at: Utc::now(),
+            read: false,
+            session_target: None,
+        });
+        assert!(failed_store.mark_read(Some("x"), false).await.is_err());
+        // Rollback must restore read=false on persist error
+        assert_eq!(failed_store.unread_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_test_bypasses_burst_dedup_and_records_each_click() {
+        let store = Arc::new(NotificationHistoryStore::in_memory());
+        let prev = history_sink().lock().unwrap().replace(Arc::clone(&store));
+        let notifier = Notifier::new();
+        notifier.send_test().await.unwrap();
+        notifier.send_test().await.unwrap();
+        *history_sink().lock().unwrap() = prev;
+        let listed = store.list(None, 10);
+        assert_eq!(listed.total, 2, "Repeated test alerts within 5s should both record");
+        assert!(listed.items.iter().all(|i| i.category == NotificationCategory::System));
     }
 }

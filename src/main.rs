@@ -1907,8 +1907,12 @@ async fn get_notification_history(State(state): State<Arc<AppState>>, Query(q): 
 struct MarkNotificationsReadReq { #[serde(default)] id: Option<String>, #[serde(default)] all: bool }
 
 async fn post_mark_notifications_read(State(state): State<Arc<AppState>>, Json(req): Json<MarkNotificationsReadReq>) -> Resp {
+    let target_id = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if !req.all && target_id.is_none() {
+        return err(StatusCode::BAD_REQUEST, "Specify either `id` or `all: true`");
+    }
     ok_or_err(
-        state.notification_history.mark_read(req.id.as_deref(), req.all).await
+        state.notification_history.mark_read(target_id, req.all).await
             .map(|(updated, unread_count)| serde_json::json!({ "ok": true, "updated": updated, "unread_count": unread_count })),
         StatusCode::INTERNAL_SERVER_ERROR,
     )

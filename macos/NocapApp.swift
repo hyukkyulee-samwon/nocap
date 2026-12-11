@@ -633,7 +633,9 @@ struct MenuBarPopoverView: View {
                 let unreadNotifs = store.dashboard?.unread_notifications_count ?? 0
                 Button(action: onOpenNotifications) {
                     Image(systemName: unreadNotifs > 0 ? "bell.badge.fill" : "bell").font(.system(size: 11, weight: .medium)).foregroundColor(unreadNotifs > 0 ? .red : .primary)
-                }.buttonStyle(.plain).help(unreadNotifs > 0 ? "Notification History (\(unreadNotifs) unread)" : "Notification History")
+                }.buttonStyle(.plain)
+                    .help(unreadNotifs > 0 ? "Notification History (\(unreadNotifs) unread)" : "Notification History")
+                    .accessibilityLabel(unreadNotifs > 0 ? "Notification History, \(unreadNotifs) unread" : "Notification History")
                 Button(action: onOpenSettings) { Image(systemName: "gearshape").font(.system(size: 11, weight: .medium)) }.buttonStyle(.plain).help("Settings & Updates (⌘,)")
                 Button(action: { store.refresh(forceBackend: true) }) { Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium)) }
                     .buttonStyle(.plain).disabled(store.loading).help("Refresh all")
@@ -1842,6 +1844,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 c.userInfo = info
                 center.add(UNNotificationRequest(identifier: item.id, content: c, trigger: nil), withCompletionHandler: nil)
             }
+            DispatchQueue.main.async { self.store.refresh(forceBackend: false) }
+        }.resume()
+    }
+
+    private func markNotificationHistoryRead(_ id: String) {
+        guard !id.isEmpty, let body = try? JSONSerialization.data(withJSONObject: ["id": id]) else { return }
+        var req = URLRequest(url: NocapEndpoint.api("notifications/history/read"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async { self?.store.refresh(forceBackend: false) }
         }.resume()
     }
 
@@ -1849,6 +1863,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
+        let notifId = response.notification.request.identifier
+        markNotificationHistoryRead(notifId)
         let action = info["action"] as? String ?? "open_dashboard", aid = response.actionIdentifier
         let directJump = (action == "open_session_chat" && aid != "OPEN_IN_NOCAP")
         if directJump { suppressReopenUntil = Date().addingTimeInterval(1.5); pendingReopenWorkItem?.cancel(); pendingReopenWorkItem = nil }
