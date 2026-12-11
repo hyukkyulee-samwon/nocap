@@ -6,10 +6,10 @@ import type { LocalIsolationReport, RemoteDeviceInfo, RemotePairingInvite, Remot
 import type { Lang } from '../../i18n';
 
 qrcode.stringToBytes = v => Array.from(new TextEncoder().encode(v));
-const BTN = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--surface-hover)] disabled:opacity-45';
-const CARD_ROW = 'flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-[var(--border)] px-2.5 py-2';
+const BTN = 'te-key inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45';
+const CARD_ROW = 'flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2';
 const INSTALL = 'brew install cloudflared';
-const TAG = { base: 'inline-flex items-center rounded-full border px-1.5 py-px text-[10px] font-medium leading-4', ok: 'border-[var(--ok-ink)]/30 bg-[var(--ok-bg)] text-[var(--ok-ink)]', warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]', plain: 'border-[var(--border)] text-[var(--ink-muted)]' };
+const TAG = { base: 'inline-flex items-center rounded-[4px] border px-1.5 py-px font-mono text-[10px] font-medium leading-4', ok: 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok-ink)]', warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]', plain: 'border-[var(--border)] text-[var(--ink-muted)]' };
 const LEVELS = { view: ['보기 전용', 'View only'], chat: ['채팅만', 'Chat only'], approve: ['채팅 + 도구 승인', 'Chat + tool approvals'] } as const;
 const isDeviceOnline = (d: RemoteDeviceInfo, now: number) => (typeof d.connected === 'boolean' ? d.connected : !!d.last_seen_at && now - Date.parse(d.last_seen_at) < 60_000);
 function lastSeen(value: string | undefined, now: number, ko: boolean) {
@@ -63,7 +63,7 @@ const PairingQR = memo(function PairingQR({ uri, ko }: { uri: string; ko: boolea
 
 export default function RemotePairingModal({ lang, privacy, onClose }: { lang: Lang; privacy: boolean; onClose: () => void }) {
   const ko = lang === 'ko', t = (k: string, e: string) => (ko ? k : e);
-  const dialog = useRef<HTMLDialogElement>(null), gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null), bgPressed = useRef(false), gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null), [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
   const [pairing, setPairing] = useState<{ invite: RemotePairingInvite; known: string[]; joinedId: string | null } | null>(null);
   const [cfg, setCfg] = useState<{ choice?: RemoteStatus['tunnel_mode']; bind: string; endpoint: string; write: boolean; approvals: boolean }>({ bind: '', endpoint: '', write: true, approvals: true });
@@ -123,8 +123,13 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('임시 주소 · 앱 설치 없이 5G/Wi-Fi 접속 (Mac 재부팅 시에만 재페어링)', 'Temporary URL · 5G/Wi-Fi with no extra app (re-pair after Mac reboot)')],
     ['none', t('로컬/직접 지정', 'Local / custom endpoint'), '', '', t('직접 준비한 HTTPS 주소나 Tailscale IP 입력', 'Enter your own HTTPS URL or Tailscale IP')],
   ] as const;
-  return <dialog ref={dialog} aria-labelledby="pair-title" onClose={onClose} className="fixed inset-0 m-auto max-h-[90dvh] w-[min(30rem,94vw)] overflow-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 text-xs text-[var(--ink)] shadow-xl backdrop:bg-black/40">
-    <header className="mb-4 flex items-center gap-2"><Smartphone size={17}/><h2 id="pair-title" className="flex-1 text-base font-semibold">{t('모바일 페어링', 'Mobile pairing')}</h2><button type="button" aria-label={t('닫기', 'Close')} onClick={onClose}><X size={17}/></button></header>
+  return <dialog ref={dialog} aria-labelledby="pair-title" onClose={onClose}
+    onPointerDown={e => { bgPressed.current = e.target === dialog.current; }}
+    onClick={e => { if (bgPressed.current && e.target === dialog.current) onClose(); bgPressed.current = false; }}
+    className="fixed inset-0 m-auto max-h-[88dvh] w-[min(32rem,94vw)] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-0 text-xs text-[var(--ink)] shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-[2px]">
+    <div className="flex max-h-[88dvh] flex-col overflow-hidden">
+    <header className="flex shrink-0 items-center gap-2 border-b border-dashed border-[var(--border)] px-5 py-3.5"><Smartphone size={17}/><h2 id="pair-title" className="flex-1 text-base font-semibold">{t('모바일 페어링', 'Mobile pairing')}</h2><button type="button" aria-label={t('닫기', 'Close')} onClick={onClose} className="cursor-pointer rounded-[6px] p-1 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={16}/></button></header>
+    <div className="flex-1 overflow-y-auto p-5">
     {!visible ? <button className={BTN} onClick={() => setReveal(true)}>{t('이 창에서 페어링 정보 표시', 'Show pairing details in this window')}</button>
     : status ? <fieldset disabled={op.busy} className="space-y-4">
       <div className="flex items-center justify-between gap-3">
@@ -201,7 +206,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         {copyRow(t('주소', 'Endpoint'), invite.endpoint)}{copyRow(t('페어링 코드', 'Pairing code'), invite.code)}
         <button type="button" className={BTN} onClick={() => copy(invite.pair_uri)}><Copy size={13}/>{t('페어링 링크 복사', 'Copy Pairing Link')}</button>
       </div> : <p>{t('초대가 만료되었습니다. 새 QR을 생성하세요.', 'Invite expired. Generate a new QR.')}</p>)}
-      <section className="space-y-2 border-t border-[var(--border)] pt-3">
+      <section className="space-y-2 border-t border-dashed border-[var(--border)] pt-3">
         <h3 className="font-semibold">{t('페어링된 기기', 'Paired devices')}</h3>
         {!deviceList.length ? <p className="text-[var(--ink-muted)]">{t('등록된 기기가 없습니다.', 'No paired devices.')}</p> : <ul className="space-y-1.5">{deviceList.map(d => {
           const revoking = failedRevocations.has(d.device_id), online = isDeviceOnline(d, now);
@@ -211,7 +216,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
               <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-[var(--ink-muted)]"><span className={online ? 'font-medium text-[var(--ok-ink)]' : ''}>{online ? t('온라인', 'Online') : t('오프라인', 'Offline')}</span><span>· {lastSeen(d.last_seen_at, now, ko)}</span>{!d.allow_write && !d.allow_approvals && <span>· {t('보기 전용', 'View only')}</span>}{!d.allow_approvals && <Tag tone={TAG.warn}>{t('승인은 Mac에서만', 'Approvals on Mac only')}</Tag>}</p>
             </div>
             {([['allow_write', t('채팅', 'Chat'), d.allow_write], ['allow_approvals', t('도구 승인', 'Approvals'), d.allow_approvals]] as const).map(([field, lbl, on]) => (
-              <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking} className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] py-1 pl-1.5 pr-2.5 text-[11px] font-medium text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-ink)]/40 aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
+              <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking} className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--border)] py-1 pl-1.5 pr-2.5 text-[11px] font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-border)] aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
                 onClick={() => act(async () => { const saved = await api.updateRemoteDevicePermissions(d.device_id, field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on }); setStatus(c => c && { ...c, devices: c.devices.map(dev => (dev.device_id === saved.device_id ? saved : dev)) }); })}><span aria-hidden="true" className={`size-2 rounded-full ${on ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/>{lbl}</button>
             ))}
             <button type="button" className={BTN} onClick={() => act(async () => {
@@ -223,7 +228,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
           </li>;
         })}</ul>}
       </section>
-      {isoRows && <section className="space-y-2 border-t border-[var(--border)] pt-3">
+      {isoRows && <section className="space-y-2 border-t border-dashed border-[var(--border)] pt-3">
         <div className="flex items-center justify-between gap-2"><h3 className="flex items-center gap-1.5 font-semibold"><ShieldCheck size={14} aria-hidden="true"/>{t('계정 공유 안전 보호 (로컬 전용)', 'Shared-account privacy guard (local only)')}</h3><Tag tone={isolation.any_cloud_bridge_active ? TAG.warn : TAG.ok}>{isolation.any_cloud_bridge_active ? t('외부 원격 감지', 'Cloud bridge active') : t('안전', 'Protected')}</Tag></div>
         <p className="text-[11px] text-[var(--ink-muted)]">{t('nocap 모바일은 이 Mac 전용 게이트웨이로만 직접 연결됩니다. 각 사 자체 클라우드 원격 상태:', 'nocap Mobile connects directly to this Mac only. Vendor remote-control status:')}</p>
         <ul className="space-y-1.5">{isoRows.map(r => <li key={r.key} className={`${CARD_ROW} justify-between`}>
@@ -235,5 +240,6 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     {loadError && visible && <Problem raw={loadError} ko={ko}><button className={`${BTN} shrink-0`} type="button" onClick={load}>{t('다시 시도', 'Retry')}</button></Problem>}
     {op.error && visible && <Problem raw={op.error} ko={ko}/>}
     {op.feedback && <p role="status">{op.feedback}</p>}
+    </div></div>
   </dialog>;
 }

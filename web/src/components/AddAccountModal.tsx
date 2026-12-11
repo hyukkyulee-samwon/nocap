@@ -25,9 +25,9 @@ const FALLBACK_BROWSERS: InstalledBrowser[] = [
 ];
 
 const PROVIDERS: readonly { id: ProviderKind; name: string; subKo: string; subEn: string; dot: string }[] = [
-  { id: 'codex', name: 'OpenAI Codex', subKo: '쿼터 + 리셋권', subEn: 'Quotas + Resets', dot: '#10b981' },
-  { id: 'antigravity', name: 'Antigravity', subKo: 'Google OAuth', subEn: 'Google OAuth', dot: '#2563eb' },
-  { id: 'claude', name: 'Claude', subKo: 'OAuth 자동 연결', subEn: 'Auto OAuth', dot: '#d97706' },
+  { id: 'codex', name: 'OpenAI Codex', subKo: '쿼터 + 리셋권', subEn: 'Quotas + Resets', dot: 'var(--provider-codex)' },
+  { id: 'antigravity', name: 'Antigravity', subKo: 'Google OAuth', subEn: 'Google OAuth', dot: 'var(--provider-antigravity)' },
+  { id: 'claude', name: 'Claude', subKo: 'OAuth 자동 연결', subEn: 'Auto OAuth', dot: 'var(--provider-claude)' },
 ];
 
 const INIT_MANUAL = {
@@ -221,15 +221,14 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
         <CloseButton onClick={onClose} label={t('닫기', 'Close')} />
       </div>
 
-      <div className="mt-4 grid grid-cols-3 gap-1 rounded-lg p-1" style={{ backgroundColor: 'var(--surface-subtle)' }}>
+      <div className="te-well mt-4 grid grid-cols-3 gap-1 rounded-[7px] p-1">
         {tabs.map(([id, text]) => (
           <button
             key={id}
             onClick={() => { setTab(id); setError(null); setInfo(null); }}
-            className="rounded-md py-1.5 text-xs font-medium transition cursor-pointer"
-            style={tab === id
-              ? { backgroundColor: 'var(--surface)', color: 'var(--ink)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-              : { color: 'var(--ink-secondary)' }}
+            className={tab === id
+              ? 'te-key-primary rounded-[5px] py-1.5 text-xs font-semibold cursor-pointer'
+              : 'rounded-[5px] py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink)] cursor-pointer'}
           >
             {text}
           </button>

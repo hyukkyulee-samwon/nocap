@@ -1,7 +1,7 @@
 use crate::models::{
     AccountCredentials, AccountRecord, AccountSource, AccountUsageLedger, ApiCreditVaultMeta,
-    AutoRedeemBankedSettings, AutoStart5hSettings, DailyQuotaDelta, NotificationSettings,
-    PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
+    AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, DailyQuotaDelta,
+    NotificationSettings, PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::{
@@ -306,7 +306,22 @@ impl Store {
         v.lead_minutes = v.normalized_lead_minutes();
         self.mutate(|s| { s.auto_redeem_banked = v.clone(); v }).await
     }
-    pub async fn set_auto_failover_codex(&self, v: bool) -> Result<bool, String> { self.mutate(|s| { s.auto_failover_codex = v; v }).await }
+    pub async fn update_auto_failover(&self, v: AutoFailoverSettings) -> Result<AutoFailoverSettings, String> {
+        self.mutate(|s| {
+            s.auto_failover = v.clone();
+            s.auto_failover_codex = v.provider_enabled(ProviderKind::Codex);
+            v
+        }).await
+    }
+    pub async fn set_auto_failover_codex(&self, v: bool) -> Result<bool, String> {
+        self.mutate(|s| {
+            s.auto_failover.codex = v;
+            if v { s.auto_failover.enabled = true; }
+            else if !s.auto_failover.claude && !s.auto_failover.antigravity { s.auto_failover.enabled = false; }
+            s.auto_failover_codex = s.auto_failover.provider_enabled(ProviderKind::Codex);
+            s.auto_failover_codex
+        }).await
+    }
     pub async fn update_telegram(&self, v: TelegramSettings) -> Result<TelegramSettings, String> { self.mutate(|s| { s.telegram = v.clone(); v }).await }
     pub async fn set_menu_bar_mode(&self, mode: String) -> Result<String, String> {
         let v = match mode.as_str() { "overall" | "providers" | "cook_first" | "urgent_reset" => mode, _ => "overall".into() };

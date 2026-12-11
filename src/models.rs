@@ -148,10 +148,10 @@ impl Default for BillingInfo {
     }
 }
 
-fn default_true() -> bool { true }
 fn default_menu_bar_mode() -> String { "overall".into() }
 fn default_sync_interval_mins() -> u32 { 10 }
 fn is_default_auto_redeem_banked(v: &AutoRedeemBankedSettings) -> bool { *v == AutoRedeemBankedSettings::default() }
+fn is_default_auto_failover(v: &AutoFailoverSettings) -> bool { *v == AutoFailoverSettings::default() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,6 +177,28 @@ impl AutoRedeemBankedSettings {
 
 impl Default for AutoRedeemBankedSettings {
     fn default() -> Self { Self { enabled: true, lead_minutes: 3, claude: true, codex: true } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoFailoverSettings {
+    pub enabled: bool,
+    pub codex: bool,
+    pub claude: bool,
+    pub antigravity: bool,
+}
+
+impl AutoFailoverSettings {
+    pub fn provider_enabled(&self, provider: ProviderKind) -> bool {
+        self.enabled && match provider {
+            ProviderKind::Codex => self.codex,
+            ProviderKind::Claude => self.claude,
+            ProviderKind::Antigravity => self.antigravity,
+        }
+    }
+    pub fn any_provider_enabled(&self) -> bool {
+        self.enabled && (self.codex || self.claude || self.antigravity)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +479,7 @@ pub struct DashboardResponse {
     pub accounts: Vec<PublicAccount>, pub news: NewsSnapshot, pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings, pub auto_start_5h: AutoStart5hSettings,
     pub auto_redeem_banked: AutoRedeemBankedSettings,
+    pub auto_failover: AutoFailoverSettings,
     #[serde(default)] pub keep_awake_for_banked_redeem: bool,
     pub auto_failover_codex: bool, pub menu_bar_mode: String, pub sync_interval_mins: u32,
     pub service_status: Vec<ServiceStatusItem>,
@@ -494,9 +517,8 @@ pub struct PersistedStore {
     #[serde(default)] pub notifications: NotificationSettings,
     #[serde(default)] pub auto_start_5h: AutoStart5hSettings,
     #[serde(default, skip_serializing_if = "is_default_auto_redeem_banked")] pub auto_redeem_banked: AutoRedeemBankedSettings,
-    #[serde(default = "default_true")] pub auto_failover_codex: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_failover_claude: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_failover_antigravity: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_default_auto_failover")] pub auto_failover: AutoFailoverSettings,
+    #[serde(default)] pub auto_failover_codex: bool,
     #[serde(default)] pub telegram: TelegramSettings,
     #[serde(default = "default_menu_bar_mode")] pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")] pub sync_interval_mins: u32,
@@ -508,13 +530,10 @@ pub struct PersistedStore {
 }
 
 impl PersistedStore {
-    /// `auto_failover_codex` is the legacy master switch; optional per-provider overrides win when set.
+    /// Returns whether automatic 0% failover is enabled for the given provider.
+    /// Defaults to manual (false) across all providers unless explicitly opted in.
     pub fn auto_failover_enabled(&self, provider: ProviderKind) -> bool {
-        match provider {
-            ProviderKind::Codex => self.auto_failover_codex,
-            ProviderKind::Claude => self.auto_failover_claude.unwrap_or(self.auto_failover_codex),
-            ProviderKind::Antigravity => self.auto_failover_antigravity.unwrap_or(self.auto_failover_codex),
-        }
+        self.auto_failover.provider_enabled(provider)
     }
 }
 
@@ -570,12 +589,20 @@ mod session_mode_tests {
         assert_eq!(AutoRedeemBankedSettings::default().normalized_lead_minutes(), 3);
         assert_eq!(AutoRedeemBankedSettings { lead_minutes: 99, ..Default::default() }.normalized_lead_minutes(), 30);
 
-        // Legacy JSON without per-provider failover flags inherits auto_failover_codex cleanly and omits Nones on serialize
+        // Legacy JSON without structured auto_failover safely defaults to manual (OFF) for all providers
         let mut s: PersistedStore = serde_json::from_str(r#"{"accounts":[],"promo_events":[],"auto_failover_codex":true}"#).unwrap();
-        assert!(s.auto_failover_enabled(ProviderKind::Codex) && s.auto_failover_enabled(ProviderKind::Claude) && s.auto_failover_enabled(ProviderKind::Antigravity));
+        assert!(!s.auto_failover_enabled(ProviderKind::Codex) && !s.auto_failover_enabled(ProviderKind::Claude) && !s.auto_failover_enabled(ProviderKind::Antigravity));
         let wire = serde_json::to_string(&s).unwrap();
-        assert!(!wire.contains("auto_failover_claude") && !wire.contains("auto_failover_antigravity"));
-        s.auto_failover_claude = Some(false);
-        assert!(!s.auto_failover_enabled(ProviderKind::Claude) && s.auto_failover_enabled(ProviderKind::Codex));
+        assert!(!wire.contains("\"auto_failover\":") && !wire.contains("auto_failover_claude") && !wire.contains("auto_failover_antigravity"));
+        // Master OFF keeps per-provider selections saved without activating any provider
+        s.auto_failover = AutoFailoverSettings { enabled: false, codex: true, claude: true, antigravity: false };
+        assert!(!s.auto_failover_enabled(ProviderKind::Codex) && !s.auto_failover_enabled(ProviderKind::Claude) && !s.auto_failover_enabled(ProviderKind::Antigravity));
+        // Enabling master activates only the selected providers
+        s.auto_failover.enabled = true;
+        assert!(s.auto_failover_enabled(ProviderKind::Codex) && s.auto_failover_enabled(ProviderKind::Claude) && !s.auto_failover_enabled(ProviderKind::Antigravity));
+        s.auto_failover.claude = false;
+        assert!(s.auto_failover_enabled(ProviderKind::Codex) && !s.auto_failover_enabled(ProviderKind::Claude));
+        let roundtrip: PersistedStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(roundtrip.auto_failover, s.auto_failover);
     }
 }

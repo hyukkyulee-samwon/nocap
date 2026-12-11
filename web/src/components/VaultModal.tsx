@@ -49,10 +49,10 @@ function providerLabel(p: string): string {
 }
 
 function providerColor(p: string): string {
-  if (p === 'claude') return '#d97757';
-  if (p === 'codex') return '#10a37f';
-  if (p === 'antigravity') return '#3b82f6';
-  return '#8b5cf6';
+  if (p === 'claude') return 'var(--provider-claude)';
+  if (p === 'codex') return 'var(--provider-codex)';
+  if (p === 'antigravity') return 'var(--provider-antigravity)';
+  return 'var(--ink-muted)';
 }
 
 function formatShortTime(iso: string | null | undefined, ko: boolean): string {
@@ -83,6 +83,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   const [copiedSession, setCopiedSession] = useState(false);
 
   const autoBootstrappedRef = useRef(false);
+  const bgPressed = useRef(false);
 
   const runSync = useCallback(async (force = false, silent = false) => {
     setSyncing(true);
@@ -252,23 +253,28 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5 backdrop-blur-xs"
+      onMouseDown={(e) => { bgPressed.current = e.target === e.currentTarget; }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (bgPressed.current && e.target === e.currentTarget) onClose();
+        bgPressed.current = false;
       }}
     >
       <div
-        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink)' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ko ? '개인 AI 볼트' : 'Personal AI Vault'}
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[10px] border shadow-2xl"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
       >
         {/* Header */}
         <div
-          className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-dashed px-5 py-3.5"
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2.5">
             <div
-              className="flex h-8 w-8 items-center justify-center rounded-xl text-white shadow-xs"
-              style={{ background: 'linear-gradient(135deg, #10b981, #0d9488)' }}
+              className="flex h-8 w-8 items-center justify-center rounded-[7px] border"
+              style={{ backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' }}
             >
               <Brain className="h-4.5 w-4.5" />
             </div>
@@ -278,8 +284,8 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   {ko ? '개인 AI 볼트' : 'Personal AI Vault'}
                 </h2>
                 <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                  className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                  style={{ backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' }}
                 >
                   <ShieldCheck className="h-2.5 w-2.5" />
                   {ko ? '100% 로컬 · Zstd 영구 보관' : '100% Local · Zstd Archive'}
@@ -298,8 +304,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               disabled={syncing}
               onClick={() => void runSync(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-50"
-              style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+              className="te-key-primary inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
             >
               {syncing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -318,12 +323,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               onClick={handleOpenFolder}
               title={status?.vault_dir || ''}
-              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-80 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface-subtle)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink-secondary)',
-              }}
+              className="te-key inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-xs font-medium cursor-pointer"
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{ko ? '폴더' : 'Folder'}</span>
@@ -332,7 +332,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               onClick={onClose}
               aria-label="Close"
-              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
+              className="rounded-[6px] p-1.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
               style={{ color: 'var(--ink-muted)' }}
             >
               <X className="h-4 w-4" />
@@ -379,9 +379,10 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                 </button>
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span
-                    className="rounded-full px-2 py-0.5 font-semibold text-white"
-                    style={{ backgroundColor: providerColor(selectedSession.provider) }}
+                    className="inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[10.5px] font-semibold"
+                    style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)', color: 'var(--ink)' }}
                   >
+                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: providerColor(selectedSession.provider) }} />
                     {providerLabel(selectedSession.provider)}
                   </span>
                   {selectedSession.project && (
@@ -460,40 +461,34 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
             <>
               {/* Hero Stats Grid */}
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                <div
-                  className="rounded-xl border p-3"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                >
+                <div className="te-well rounded-[8px] p-3">
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>{ko ? '영구 보관 세션' : 'Archived Sessions'}</span>
                     <Archive className="h-3.5 w-3.5 opacity-70" />
                   </div>
-                  <div className="mt-1 font-mono-num text-xl font-black tracking-tight">
+                  <div className="mt-1 font-mono-num text-xl font-bold tracking-tight">
                     {status.total_sessions.toLocaleString()}
                   </div>
-                  <div className="mt-0.5 text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                  <div className="mt-0.5 font-mono-num text-[10.5px]" style={{ color: 'var(--ink-secondary)' }}>
                     {ko
                       ? `질문 ${status.total_user_turns.toLocaleString()} · 답변 ${status.total_assistant_turns.toLocaleString()}`
                       : `${status.total_user_turns.toLocaleString()} user · ${status.total_assistant_turns.toLocaleString()} AI`}
                   </div>
                 </div>
 
-                <div
-                  className="rounded-xl border p-3"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                >
+                <div className="te-well rounded-[8px] p-3">
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>{ko ? '실제 디스크 용량' : 'Disk Footprint'}</span>
                     <HardDrive className="h-3.5 w-3.5 opacity-70" />
                   </div>
                   <div className="mt-1 flex items-baseline gap-1.5">
-                    <span className="font-mono-num text-xl font-black tracking-tight text-emerald-600 dark:text-emerald-400">
+                    <span className="font-mono-num text-xl font-bold tracking-tight" style={{ color: 'var(--ok-ink)' }}>
                       {formatBytes(status.compressed_disk_bytes)}
                     </span>
                     {status.compression_ratio > 1 && (
                       <span
-                        className="rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-bold"
-                        style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                        className="rounded-[4px] border px-1.5 py-px font-mono-num text-[10px] font-bold"
+                        style={{ backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' }}
                       >
                         {status.compression_ratio.toFixed(0)}×
                       </span>
@@ -506,10 +501,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   </div>
                 </div>
 
-                <div
-                  className="rounded-xl border p-3"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                >
+                <div className="te-well rounded-[8px] p-3">
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>{ko ? '보관 기간' : 'Archive Span'}</span>
                     <Database className="h-3.5 w-3.5 opacity-70" />
@@ -531,10 +523,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   </div>
                 </div>
 
-                <div
-                  className="rounded-xl border p-3"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                >
+                <div className="te-well rounded-[8px] p-3">
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>{ko ? '자동 백업 · 보안' : 'Auto & Safety'}</span>
                     <ShieldCheck className="h-3.5 w-3.5 opacity-70" />
@@ -558,14 +547,14 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
 
               {/* Provider pills + Settings toggles */}
               <div
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border px-3.5 py-2.5"
                 style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
               >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   {status.providers.map((p) => (
                     <span
                       key={p.provider}
-                      className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold"
+                      className="inline-flex items-center gap-1.5 rounded-[5px] border px-2 py-0.5 text-[11px] font-semibold"
                       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
                     >
                       <span
@@ -578,7 +567,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       </span>
                     </span>
                   ))}
-                  <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                  <span className="font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     {ko ? '최근 동기화: ' : 'Last sync: '}
                     {formatShortTime(status.last_sync_at, ko)}
                   </span>
@@ -591,7 +580,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       disabled={savingSettings}
                       checked={status.auto_sync}
                       onChange={(e) => void handleToggleSetting('auto_sync', e.target.checked)}
-                      className="h-3.5 w-3.5 accent-emerald-600 cursor-pointer"
+                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer"
                     />
                     <span className="font-medium">
                       {ko ? '30분 자동 백업' : 'Auto-archive (30m)'}
@@ -603,7 +592,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       disabled={savingSettings}
                       checked={status.redact_secrets}
                       onChange={(e) => void handleToggleSetting('redact_secrets', e.target.checked)}
-                      className="h-3.5 w-3.5 accent-emerald-600 cursor-pointer"
+                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer"
                     />
                     <span className="font-medium">
                       {ko ? 'API 키·토큰 자동 가림' : 'Redact API keys'}
@@ -618,17 +607,16 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   type="button"
                   disabled={exporting !== null || status.total_sessions === 0}
                   onClick={() => void handleExport('sft_jsonl')}
-                  className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition hover:opacity-90 cursor-pointer disabled:opacity-45"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
+                  className="te-key flex items-center justify-between gap-3 rounded-[8px] px-3.5 py-3 text-left cursor-pointer disabled:opacity-45"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <Sparkles className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ok-ink)' }} />
                       <span>
                         {ko ? '나만의 AI 파인튜닝용 내보내기 (SFT)' : 'Export Fine-Tuning Dataset (SFT)'}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    <p className="mt-0.5 break-keep text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                       {ko
                         ? 'OpenAI · MLX · Unsloth · Axolotl 호환 ChatML JSONL로 Downloads 저장'
                         : 'Standard ChatML messages JSONL for OpenAI, MLX, Unsloth & Axolotl'}
@@ -647,17 +635,16 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   type="button"
                   disabled={exporting !== null || status.total_sessions === 0}
                   onClick={() => void handleExport('archive_jsonl')}
-                  className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition hover:opacity-90 cursor-pointer disabled:opacity-45"
-                  style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
+                  className="te-key flex items-center justify-between gap-3 rounded-[8px] px-3.5 py-3 text-left cursor-pointer disabled:opacity-45"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <Database className="h-3.5 w-3.5 text-sky-500 shrink-0" />
+                      <Database className="h-3.5 w-3.5 shrink-0" style={{ color: '#2362db' }} />
                       <span>
                         {ko ? 'RAG · 개인 메모리 전체 아카이브 내보내기' : 'Export Full RAG / Memory Archive'}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    <p className="mt-0.5 break-keep text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                       {ko
                         ? '타임스탬프·모델·프로젝트·사용 도구까지 모두 담긴 구조화 JSONL 저장'
                         : 'Full structured JSONL with timestamps, models, projects & tool names'}
@@ -676,31 +663,18 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               {/* Explorer Tabs + Search */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div
-                    className="inline-flex rounded-lg border p-0.5 text-xs"
-                    style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
-                  >
+                  <div className="te-well inline-flex items-center gap-0.5 rounded-[7px] p-0.5 text-xs">
                     <button
                       type="button"
                       onClick={() => setTab('browse')}
-                      className="rounded-md px-2.5 py-1 font-semibold transition cursor-pointer"
-                      style={
-                        tab === 'browse'
-                          ? { backgroundColor: 'var(--surface)', color: 'var(--ink)' }
-                          : { color: 'var(--ink-muted)' }
-                      }
+                      className={tab === 'browse' ? 'te-key-primary rounded-[5px] px-2.5 py-1 font-semibold cursor-pointer' : 'rounded-[5px] px-2.5 py-1 font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] cursor-pointer'}
                     >
                       {ko ? '대화 검색 · 열람' : 'Search & Browse'}
                     </button>
                     <button
                       type="button"
                       onClick={() => setTab('months')}
-                      className="rounded-md px-2.5 py-1 font-semibold transition cursor-pointer"
-                      style={
-                        tab === 'months'
-                          ? { backgroundColor: 'var(--surface)', color: 'var(--ink)' }
-                          : { color: 'var(--ink-muted)' }
-                      }
+                      className={tab === 'months' ? 'te-key-primary rounded-[5px] px-2.5 py-1 font-semibold cursor-pointer' : 'rounded-[5px] px-2.5 py-1 font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] cursor-pointer'}
                     >
                       {ko ? `월별 압축 파일 (${status.months.length})` : `Monthly Shards (${status.months.length})`}
                     </button>
@@ -713,20 +687,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                           key={p}
                           type="button"
                           onClick={() => setProviderFilter(p)}
-                          className="rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer"
-                          style={
-                            providerFilter === p
-                              ? {
-                                  backgroundColor: 'var(--btn-primary-bg)',
-                                  borderColor: 'var(--btn-primary-bg)',
-                                  color: 'var(--btn-primary-ink)',
-                                }
-                              : {
-                                  backgroundColor: 'var(--surface-subtle)',
-                                  borderColor: 'var(--border)',
-                                  color: 'var(--ink-secondary)',
-                                }
-                          }
+                          className={providerFilter === p ? 'te-key-primary rounded-[5px] px-2 py-1 text-[11px] font-semibold cursor-pointer' : 'te-key rounded-[5px] px-2 py-1 text-[11px] font-medium cursor-pointer'}
                         >
                           {p === 'all' ? (ko ? '전체' : 'All') : providerLabel(p)}
                         </button>
@@ -755,19 +716,14 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                               ? '과거 Claude · Codex · Antigravity 대화 전체에서 키워드 검색 (원본 삭제된 대화 포함)...'
                               : 'Search across all archived Claude, Codex & Antigravity conversations...'
                           }
-                          className="w-full rounded-xl border py-2 pl-8.5 pr-3 text-xs outline-none transition"
-                          style={{
-                            backgroundColor: 'var(--surface-subtle)',
-                            borderColor: 'var(--border)',
-                            color: 'var(--ink)',
-                          }}
+                          className="te-well w-full rounded-[7px] py-2 pl-8.5 pr-3 text-xs outline-none focus:border-[var(--border-strong)]"
+                          style={{ color: 'var(--ink)' }}
                         />
                       </div>
                       <button
                         type="submit"
                         disabled={searching || !query.trim()}
-                        className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 cursor-pointer disabled:opacity-45"
-                        style={{ backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}
+                        className="te-key-primary inline-flex items-center gap-1.5 rounded-[7px] px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-45"
                       >
                         {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
                         {ko ? '검색' : 'Search'}
@@ -813,7 +769,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                               key={`${h.session_key}-${h.turn_ts}`}
                               type="button"
                               onClick={() => void handleOpenSession(h.session_key)}
-                              className="w-full rounded-xl border px-3.5 py-2.5 text-left transition hover:opacity-85 cursor-pointer"
+                              className="w-full rounded-[8px] border px-3.5 py-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer"
                               style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -876,7 +832,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                               key={s.session_key}
                               type="button"
                               onClick={() => void handleOpenSession(s.session_key)}
-                              className="w-full rounded-xl border px-3.5 py-2.5 text-left transition hover:opacity-85 cursor-pointer"
+                              className="w-full rounded-[8px] border px-3.5 py-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer"
                               style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -925,7 +881,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       return (
                         <div
                           key={m.month}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-3.5 py-2.5 text-xs"
                           style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
                         >
                           <div className="flex items-center gap-2">
@@ -940,12 +896,12 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                             <span style={{ color: 'var(--ink-muted)' }}>
                               {formatBytes(m.clean_bytes)} →
                             </span>
-                            <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                            <span className="font-bold" style={{ color: 'var(--ok-ink)' }}>
                               {formatBytes(m.compressed_bytes)}
                             </span>
                             <span
-                              className="rounded px-1.5 py-0.5 text-[10px]"
-                              style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-muted)' }}
+                              className="rounded-[4px] border px-1.5 py-0.5 text-[10px]"
+                              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
                             >
                               {ratio}×
                             </span>

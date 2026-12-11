@@ -137,12 +137,22 @@ export function formatMoney(amount: number, currency: string | null | undefined)
 }
 
 /** The one place provider accent colours live; components derive tints via `--accent`. */
-export const providerAccent: Record<ProviderKind, string> = { codex: '#10b981', claude: '#c77750', antigravity: '#6366f1' };
+export const providerAccent: Record<ProviderKind, string> = {
+  codex: 'var(--provider-codex)',
+  claude: 'var(--provider-claude)',
+  antigravity: 'var(--provider-antigravity)',
+};
 
-/** 5-step colour saturation (%) for Timeline bars & card accent stripes. */
+/** 5-step colour saturation (%) for Timeline bars. */
 export const TIMELINE_HEAT_STEPS = [14, 30, 50, 74, 92] as const;
-/** 5-step colour saturation (%) for thin card progress bars. */
-export const CARD_BAR_HEAT_STEPS = [38, 54, 70, 86, 100] as const;
+
+/** Remaining cycle time (%) for a weekly quota window — drives the LedMeter pace pin. */
+export function computeWindowPacePin(w?: QuotaWindow): number | null {
+  if (!w || !isAggregateWeeklyWindow(w) || !w.resets_at) return null;
+  const totalSec = w.window_seconds && w.window_seconds >= 86400 ? w.window_seconds : 7 * 86400;
+  const remSec = (Date.parse(w.resets_at) - Date.now()) / 1000;
+  return Number.isFinite(remSec) && remSec > 0 && remSec < totalSec ? Math.max(0.5, Math.min(99.5, Math.round((remSec / totalSec) * 100))) : null;
+}
 
 /** Shared 0..4 heat level from advisor burn_score, floored at 2 for urgent markers. */
 export function computeHeatLevel(burnScore: number, hasUrgentMarker: boolean): 0 | 1 | 2 | 3 | 4 {

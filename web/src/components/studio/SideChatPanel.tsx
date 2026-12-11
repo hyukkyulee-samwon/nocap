@@ -14,7 +14,7 @@ const voice: Record<ProviderKind, [string, string, string, string, string]> = {
   claude: ['Claude', 'A quick question without tools · the main task keeps running', '도구 없이 빠르게 질문 · 메인 작업 중단 없음', 'Ask a side question…', '사이드 질문…'],
   antigravity: ['Antigravity', 'Ask without interrupting the current task', '현재 작업 중단 없이 질문', 'Ask a side question…', '사이드 질문…'],
 };
-const tool = 'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-40';
+const tool = 'inline-flex cursor-pointer items-center justify-center gap-1 rounded-[5px] px-2 py-1 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40';
 const muted = 'text-xs text-[var(--ink-muted)]', speaker = 'mb-1 text-[11px] font-semibold text-[var(--ink-secondary)]';
 const toolKinds = new Set<ChatItem['kind']>(['command', 'file_change', 'tool_call', 'subagent']);
 const panelCls = 'absolute inset-y-0 right-0 z-30 flex w-[clamp(300px,26vw,440px)] max-w-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-lg lg:static lg:z-auto lg:shadow-none';
@@ -31,7 +31,7 @@ function sideRows(items: ChatItem[]) {
   return rows;
 }
 const Msg = memo(function Msg({ text, name, ko, user }: { text: string; name?: string; ko: boolean; user?: boolean }) {
-  return <article className={user ? 'rounded-xl bg-[var(--surface-subtle)] px-3 py-2' : undefined}>
+  return <article className={user ? 'rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2' : undefined}>
     <p className={speaker}>{user ? (ko ? '나' : 'You') : name}</p>
     {user ? <p className="select-text whitespace-pre-wrap break-words text-sm leading-relaxed">{text}</p> : <div className="chat-prose select-text break-words text-sm leading-relaxed"><LazyMarkdownContent text={text} ko={ko}/></div>}
   </article>;
@@ -76,10 +76,10 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
     [ko ? '초기화' : 'Clear', waiting || !!asking, () => { setDraft(''); setShowEarlier(false); onClear(); }, <RotateCcw key="r" size={12}/>],
   ];
   return <aside aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !composing.current && !e.nativeEvent.isComposing) { e.stopPropagation(); onClose(); } }}>
-    <header className="space-y-2 border-b border-[var(--border)] px-4 py-3">
+    <header className="space-y-2 border-b border-dashed border-[var(--border)] px-4 py-3">
       <div className="flex items-center gap-2"><MessageSquareDashed size={16} className="text-[var(--chat-accent)]"/><h2 className="flex-1 text-sm font-semibold">{title}</h2><button type="button" className={tool} onClick={onClose} aria-label={ko ? '닫기' : 'Close'}><X size={15}/></button></div>
       <p className={muted}>{ko ? hintKo : hintEn}</p>
-      <span title={privacy ? undefined : mainTitle} className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border)] px-2 py-0.5 text-[10px] text-[var(--ink-muted)]"><Link2 size={11} className="shrink-0"/><span className="truncate">{ko ? '메인 대화 맥락 참조 중' : 'Linked to main chat'}{!privacy && mainTitle && ' · ' + mainTitle}</span></span>
+      <span title={privacy ? undefined : mainTitle} className="inline-flex max-w-full items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]"><Link2 size={11} className="shrink-0"/><span className="truncate">{ko ? '메인 대화 맥락 참조 중' : 'Linked to main chat'}{!privacy && mainTitle && ' · ' + mainTitle}</span></span>
     </header>
     <div ref={viewport} className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4" onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 48; }}>
       {privacy ? <p className={muted}>{ko ? '프라이버시 모드에서 대화를 숨깁니다.' : 'Conversation hidden in privacy mode.'}</p> : <>
@@ -94,15 +94,15 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
         {(error || snapshot?.thread.last_error) && <p role="alert" className="break-words text-xs text-[var(--danger-ink)]">{error || snapshot?.thread.last_error}</p>}
       </>}
     </div>
-    <div className="flex flex-wrap items-center gap-x-0.5 gap-y-1 border-t border-[var(--border)] px-2 py-1.5">
+    <div className="flex flex-wrap items-center gap-x-0.5 gap-y-1 border-t border-dashed border-[var(--border)] px-2 py-1.5">
       {actions.map(([lbl, dis, fn, icon]) => <button key={lbl} type="button" className={tool} disabled={dis} onClick={fn}>{icon}{lbl}</button>)}
       <button type="button" className={tool + ' ml-auto'} onClick={onClose}>{ko ? 'Esc 닫기' : 'Esc to close'}</button>
     </div>
-    {!privacy && <form className="mx-3 mb-3 mt-1 flex items-end gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-2 focus-within:border-[var(--ink-muted)]" onSubmit={e => { e.preventDefault(); void send(); }}>
+    {!privacy && <form className="te-well mx-3 mb-3 mt-1 flex items-end gap-2 rounded-[8px] p-2 focus-within:border-[var(--ink-muted)]" onSubmit={e => { e.preventDefault(); void send(); }}>
       <textarea ref={field} rows={2} value={draft} onChange={e => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}
         aria-label={title} placeholder={ko ? phKo : phEn} className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none"/>
-      <button type="submit" disabled={!canSend} aria-label={ko ? '전송' : 'Send'} className="rounded-full bg-[var(--btn-primary-bg)] p-2 text-[var(--btn-primary-ink)] disabled:opacity-35"><ArrowUp size={14}/></button>
+      <button type="submit" disabled={!canSend} aria-label={ko ? '전송' : 'Send'} className="te-key-primary cursor-pointer rounded-[6px] p-2 disabled:opacity-35"><ArrowUp size={14}/></button>
     </form>}
   </aside>;
 }

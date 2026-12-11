@@ -1,12 +1,12 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowUpCircle, Bell, BellOff, Brain, Eye, EyeOff, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal } from 'lucide-react';
 import { api } from './api';
 import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, tr, type Lang } from './i18n';
 import { countryLabel, type PerkActionTarget } from './perksMeta';
 import type {
-  AnalyticsRange, ApiCreditAccountSummary, ApiCreditBalanceSyncPayload, AutoRedeemBankedSettings, AutoStart5hSettings,
+  AnalyticsRange, ApiCreditAccountSummary, ApiCreditBalanceSyncPayload, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings,
   BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationHistoryItem, NotificationSettings, ProviderKind,
   PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics,
 } from './types';
@@ -15,6 +15,7 @@ import { AdvisorHero } from './components/AdvisorHero';
 import { TimelineStrip } from './components/TimelineStrip';
 import { AccountCard, type AccountCardActions } from './components/AccountCard';
 import { LogoMark } from './components/Logo';
+import { CommandPalette, HardwareLed, type CommandItem } from './components/InstrumentPrimitives';
 import type { SettingsTab } from './components/SetupGuideModal';
 
 const NewsPanel = lazy(() => import('./components/NewsPanel').then(m => ({ default: m.NewsPanel })));
@@ -64,7 +65,7 @@ declare global {
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenNotifications?: () => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
-    __nocapOpenThread?: (threadId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
+    __nocapOpenThread?: (threadId: string) => void; __nocapSwitchAccount?: (accountId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
     __nocapOnClaudeBillingSynced?: (payload: BillingSyncPayload) => void;
     __nocapOnApiCreditBalanceSynced?: (payload: ApiCreditBalanceSyncPayload) => void;
@@ -85,7 +86,7 @@ function reuseIfUnchanged<T>(prev: T, next: T): T {
 
 const DASH_KEYS = [
   'summary', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
-  'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'service_status', 'api_credit_summaries', 'active_api_accounts',
+  'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
 const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count'] as const;
 
@@ -126,25 +127,25 @@ function PaceMarkerPopover({ lang }: { lang: Lang }) {
   const t = tr(lang);
   return (
     <div className="group relative inline-flex">
-      <button type="button" className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:opacity-85">
-        <span className="text-[9px] leading-none text-[var(--ink)]">▼</span>
+      <button type="button" className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)]">
+        <span className="text-[9px] leading-none text-[var(--signal)]">▼</span>
         <span>{t('남은 시간 기준선 ?', 'Time-left marker ?')}</span>
       </button>
-      <div className="pointer-events-none invisible absolute right-0 top-8 z-30 w-72 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 text-xs text-[var(--ink)] opacity-0 shadow-xl transition group-focus-within:pointer-events-auto group-focus-within:visible group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:visible group-hover:opacity-100">
-        <div className="font-bold">{t('▼ 남은 시간 기준선 vs 7일 평균 속도', '▼ Time-Left Marker vs 7d Average')}</div>
+      <div className="pointer-events-none invisible absolute right-0 top-8 z-30 w-72 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 text-xs text-[var(--ink)] opacity-0 shadow-xl transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:visible group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:visible group-hover:opacity-100">
+        <div className="font-mono-num text-[11px] font-bold">{t('▼ 남은 시간 기준선 vs 7일 평균 속도', '▼ Time-Left Marker vs 7d Average')}</div>
         <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
           {t('막대 위 ▼ 핀은 이번 주 리셋까지 남은 시간 비율(%)입니다. (예: 7일 중 3.5일 남았으면 50% 지점)', 'The ▼ pin marks the % of the current 7-day cycle remaining (e.g. 50% with 3.5 days left).')}
         </p>
         <div className="mt-2.5 space-y-1.5 text-[11px] text-[var(--ink-secondary)]">
           <div className="flex items-start gap-2">
-            <span className="shrink-0 rounded bg-[var(--ok-bg)] px-1.5 py-0.2 font-semibold text-[var(--ok-ink)]">{t('▼ 오른쪽', 'Right of ▼')}</span>
+            <span className="shrink-0 rounded-[4px] bg-[var(--ok-bg)] px-1.5 py-0.2 font-semibold text-[var(--ok-ink)]">{t('▼ 오른쪽', 'Right of ▼')}</span>
             <span>{t('이번 주 남은 시간보다 쿼터가 많이 남음 → 리셋 전 더 써도 됩니다.', 'More quota left than time left — burn freely before reset.')}</span>
           </div>
           <div className="flex items-start gap-2">
-            <span className="shrink-0 rounded bg-[var(--warn-bg)] px-1.5 py-0.2 font-semibold text-[var(--warn-ink)]">{t('▼ 왼쪽', 'Left of ▼')}</span>
+            <span className="shrink-0 rounded-[4px] bg-[var(--warn-bg)] px-1.5 py-0.2 font-semibold text-[var(--warn-ink)]">{t('▼ 왼쪽', 'Left of ▼')}</span>
             <span>{t('이번 주 시작 후 시간보다 쿼터를 먼저 사용한 상태입니다.', 'Burning ahead of elapsed time in this current cycle.')}</span>
           </div>
-          <div className="mt-2 border-t border-[var(--border)] pt-2 text-[10.5px] leading-relaxed text-[var(--ink-muted)]">
+          <div className="mt-2 border-t border-dashed border-[var(--border)] pt-2 text-[10.5px] leading-relaxed text-[var(--ink-muted)]">
             {t('※ 카드 위 "7일 평균 · 권장"은 최근 7일 실측 평균 속도이고, 막대 위 ▼는 이번 주 현재 시점의 남은 시간 기준이라 오늘 몰아 쓰면 둘이 다를 수 있습니다.',
               'Note: "7d avg vs target" reflects your past 7-day average, while ▼ tracks elapsed time in the current cycle.')}
           </div>
@@ -159,6 +160,7 @@ interface ConfirmState { title: string; body: string; confirmLabel: string; dang
 export default function App() {
   const [recapOpen, setRecapOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
   const [view, setView] = useStoredState<'quotas' | 'sessions' | 'api'>('nocap-view', s => (s === 'sessions' || s === 'api' ? s : 'quotas'), idStr);
   const [apiStudioVisited, setApiStudioVisited] = useState(() => localStorage.getItem('nocap-view') === 'api');
   useEffect(() => { if (view === 'api') setApiStudioVisited(true); }, [view]);
@@ -206,6 +208,7 @@ export default function App() {
   const [apiPinBusyId, setApiPinBusyId] = useState<string | null>(null);
   const [apiCreditRevision, setApiCreditRevision] = useState(0);
   const [pendingApiSessionLaunch, setPendingApiSessionLaunch] = useState<{ provider: ProviderKind; accountId: string; seq: number; commandId: string } | null>(null);
+  const [pendingSwitchAccountId, setPendingSwitchAccountId] = useState<string | null>(null);
   const [apiKeySetupTarget, setApiKeySetupTarget] = useState<{ accountId: string; seq: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
@@ -213,6 +216,7 @@ export default function App() {
 
   const refs = useRef({
     analyticsSeq: 0, analyticsRange, dashboardSeq: 0, lastFetch: 0, activating: false,
+    refreshingAll: false, discovering: false,
     starting5h: new Map<string, Set<string>>(), toastTimer: null as number | null,
     autoStartTimer: null as number | null, nativeNav: false, apiPinLock: false, handoffSeq: 0,
   });
@@ -228,6 +232,7 @@ export default function App() {
   const openAddAccount = useCallback(() => setAddOpen(true), []);
   const jumpToAnalytics = useCallback(() => document.getElementById('nocap-analytics-anchor')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), []);
   const openSettings = useCallback((tab?: SettingsTab, checkUpdate = false) => {
+    setCmdkOpen(false);
     const count = accountsRef.current?.length ?? setupStatus?.accounts_count ?? 1;
     setSettingsTab(tab ?? (count === 0 ? 'setup' : 'general'));
     if (checkUpdate) setAutoCheckUpdateSeq(n => n + 1);
@@ -370,8 +375,9 @@ export default function App() {
   useEffect(() => {
     const navigate = (req: SessionsNavigation) => {
       refs.current.nativeNav = true;
+      setCmdkOpen(false);
       setSetupOpen(o => (o === null ? null : false));
-      setAddOpen(false); setEditing(null); setConfirmDialog(null); setNotifHistoryOpen(false);
+      setAddOpen(false); setEditing(null); setConfirmDialog(null); setNotifHistoryOpen(false); setVaultOpen(false); setRecapOpen(false);
       setPairingOpen(req.kind === 'pairing');
       if (req.kind !== 'pairing') setView('sessions');
       setSessionsNavigation(req);
@@ -380,24 +386,34 @@ export default function App() {
       window.dispatchEvent(new CustomEvent(eventName, { detail: payload }));
       if (payload?.status === 'matched') void loadDashboard();
     };
-    window.__nocapOpenSettings = (tab, checkUpdate) => { setNotifHistoryOpen(false); openSettings(tab ?? 'general', Boolean(checkUpdate)); };
+    window.__nocapOpenSettings = (tab, checkUpdate) => { setCmdkOpen(false); setNotifHistoryOpen(false); openSettings(tab ?? 'general', Boolean(checkUpdate)); };
     window.__nocapOpenNotifications = () => {
+      setCmdkOpen(false);
       setSetupOpen(o => (o === null ? null : false));
-      setAddOpen(false); setEditing(null); setConfirmDialog(null); setPairingOpen(false);
+      setAddOpen(false); setEditing(null); setConfirmDialog(null); setPairingOpen(false); setVaultOpen(false); setRecapOpen(false);
       setNotifHistoryOpen(true);
     };
-    window.__nocapOpenView = v => setView(v);
+    window.__nocapOpenView = v => { setCmdkOpen(false); setView(v); };
     window.__nocapNewChat = () => navigate({ kind: 'new' });
     window.__nocapOpenPairing = () => navigate({ kind: 'pairing' });
     window.__nocapOpenThread = id => { if (id) navigate({ kind: 'thread', threadId: id }); };
+    window.__nocapSwitchAccount = id => {
+      if (!id) return;
+      refs.current.nativeNav = true;
+      setCmdkOpen(false);
+      setSetupOpen(o => (o === null ? null : false));
+      setAddOpen(false); setEditing(null); setNotifHistoryOpen(false); setPairingOpen(false); setVaultOpen(false); setRecapOpen(false);
+      setView('quotas');
+      setPendingSwitchAccountId(id);
+    };
     window.__nocapOnGoogleBillingSynced = billingBridge('nocap-google-billing-synced');
     window.__nocapOnClaudeBillingSynced = billingBridge('nocap-claude-billing-synced');
     window.__nocapOnApiCreditBalanceSynced = billingBridge('nocap-api-credit-balance-synced');
-    const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); setNotifHistoryOpen(false); openSettings('general', false); } };
+    const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); setCmdkOpen(false); setNotifHistoryOpen(false); openSettings('general', false); } };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenThread;
-      delete window.__nocapNewChat; delete window.__nocapOpenPairing; delete window.__nocapOnGoogleBillingSynced;
+      delete window.__nocapSwitchAccount; delete window.__nocapNewChat; delete window.__nocapOpenPairing; delete window.__nocapOnGoogleBillingSynced;
       delete window.__nocapOnClaudeBillingSynced; delete window.__nocapOnApiCreditBalanceSynced;
       window.removeEventListener('keydown', onKeyDown);
     };
@@ -470,8 +486,11 @@ export default function App() {
     });
   }, [lang, applyDashboard, showToast, safeErrorMessage]);
 
+  // Explicit overlay guard shared across global shortcuts (covers Vault & Recap too)
+  const otherOverlayOpen = addOpen || Boolean(setupOpen) || pairingOpen || notifHistoryOpen || vaultOpen || recapOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog);
+
   // Cmd+Enter quick-switch to #1 (properly scoped deps!)
-  const shortcutBlocked = view !== 'quotas' || addOpen || Boolean(setupOpen) || pairingOpen || notifHistoryOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog) || Boolean(activatingId);
+  const shortcutBlocked = view !== 'quotas' || cmdkOpen || otherOverlayOpen || Boolean(activatingId);
   const topRecId = data?.recommendations[0]?.account_id;
   useEffect(() => {
     if (shortcutBlocked || !topRecId) return;
@@ -488,6 +507,22 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [shortcutBlocked, topRecId, handleActivateProvider]);
 
+  // Additive ⌘K Command Deck on Quotas & API Studio (never conflicts with SessionsView's ⌘K chat search or open modals)
+  useEffect(() => {
+    if (view === 'sessions' || otherOverlayOpen) { setCmdkOpen(false); return; }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k') return;
+      const el = e.target as HTMLElement | null;
+      if (!cmdkOpen && el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable)) return;
+      if (!cmdkOpen && document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      e.preventDefault();
+      setCmdkOpen(v => !v);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [view, cmdkOpen, otherOverlayOpen]);
+
   const handleToggleAutoRenew = useCallback(async (acc: PublicAccount) => {
     const autoRenew = !acc.billing.auto_renew;
     setTogglingAutoRenewId(acc.id);
@@ -501,20 +536,24 @@ export default function App() {
   }, [lang, loadDashboard, showToast]);
 
   const handleRefreshAll = useCallback(async () => {
+    if (refs.current.refreshingAll) return;
+    refs.current.refreshingAll = true;
     setRefreshingAll(true);
     try { applyDashboard(await api.refreshAll(lang)); refreshAnalytics(); showToast(t('모든 계정과 피드를 갱신했습니다.', 'All accounts & feeds refreshed.')); }
     catch (e) { showToast(e instanceof Error ? e.message : t('갱신 실패', 'Refresh failed')); }
-    finally { setRefreshingAll(false); }
+    finally { refs.current.refreshingAll = false; setRefreshingAll(false); }
   }, [lang, applyDashboard, refreshAnalytics, showToast]);
 
   const handleDiscover = useCallback(async () => {
+    if (refs.current.discovering) return;
+    refs.current.discovering = true;
     setDiscovering(true);
     try {
       const res = await api.discoverLocal(true, lang);
       applyDashboard(res.dashboard); refreshAnalytics();
       showToast(t(`로컬 감지 완료 (신규 ${res.added}건 · 갱신 ${res.updated}건)`, `Local scan done (+${res.added}, updated ${res.updated})`));
     } catch { showToast(t('로컬 계정 감지 오류', 'Local discovery error')); }
-    finally { setDiscovering(false); }
+    finally { refs.current.discovering = false; setDiscovering(false); }
   }, [lang, applyDashboard, refreshAnalytics, showToast]);
 
   const handleRefreshOne = useCallback(async (id: string) => {
@@ -769,9 +808,14 @@ export default function App() {
       r => t(`자동 동기화 주기가 ${r.sync_interval_mins}분으로 설정되었습니다.`, `Background sync interval set to every ${r.sync_interval_mins}m.`),
       t('설정 저장 실패', 'Failed to save sync interval')), [lang, savePref]);
 
-  const handleToggleAutoFailoverCodex = useCallback((enabled: boolean) =>
-    savePref(() => api.setAutoFailoverCodex(enabled), r => ({ auto_failover_codex: r.auto_failover_codex }),
-      r => r.auto_failover_codex ? t('Codex 0% 자동 페일오버가 켜졌습니다.', 'Codex 0% auto-failover enabled.') : t('Codex 0% 자동 페일오버가 꺼졌습니다.', 'Codex 0% auto-failover disabled.'),
+  const handleUpdateAutoFailover = useCallback((next: AutoFailoverSettings) =>
+    savePref(() => api.updateAutoFailover(next), s => ({ auto_failover: s, auto_failover_codex: s.enabled && s.codex }),
+      s => {
+        if (!s.enabled) return t('자동 페일오버를 껐습니다 (0% 도달 시 수동 전환 제안 알림만 전송).', 'Auto-failover disabled (manual switch suggestion alerts only).');
+        const active = [s.codex && 'Codex', s.claude && 'Claude', s.antigravity && 'Antigravity'].filter(Boolean) as string[];
+        if (active.length === 0) return t('자동 페일오버가 켜졌습니다. 아래에서 자동 전환할 서비스를 선택하세요.', 'Auto-failover enabled. Select providers below to auto-switch.');
+        return t(`자동 페일오버 저장됨 (${active.join(' · ')}) · 미선택 서비스는 수동 알림만 유지`, `Auto-failover saved (${active.join(' · ')}) · unselected providers stay manual.`);
+      },
       t('설정 저장 실패', 'Failed to save auto-failover setting')), [lang, savePref]);
 
   const handleUpdateNotifications = useCallback((next: NotificationSettings) =>
@@ -811,8 +855,33 @@ export default function App() {
     void loadDashboard();
   }, [loadDashboard]);
 
+  useEffect(() => {
+    if (!pendingSwitchAccountId || !data) return;
+    const id = pendingSwitchAccountId;
+    setPendingSwitchAccountId(null);
+    const target = data.accounts.find(a => a.id === id);
+    if (target && target.enabled && target.has_credentials && !target.is_active_local) {
+      handleActivateProvider(target);
+    } else if (target?.is_active_local) {
+      showToast(t('이미 해당 계정이 활성화되어 있습니다.', 'That account is already active.'));
+    } else {
+      showToast(t('전환 가능한 예비 계정을 찾을 수 없습니다.', 'Backup account is no longer available to switch.'));
+    }
+  }, [pendingSwitchAccountId, data, handleActivateProvider, showToast, lang]);
+
   const handleNotificationAction = useCallback((item: NotificationHistoryItem) => {
     setNotifHistoryOpen(false);
+    if (item.action.startsWith('switch_account:')) {
+      const rest = item.action.slice('switch_account:'.length);
+      const sep = rest.indexOf(':');
+      const prefix = sep >= 0 ? rest.slice(0, sep) : '';
+      const accountId = (prefix === 'codex' || prefix === 'claude' || prefix === 'antigravity')
+        ? rest.slice(sep + 1).trim()
+        : rest.trim();
+      if (view !== 'quotas') setView('quotas');
+      if (accountId) setPendingSwitchAccountId(accountId);
+      return;
+    }
     if (item.action.startsWith('open_thread:')) {
       const threadId = item.action.slice('open_thread:'.length).trim();
       if (threadId) { setView('sessions'); setSessionsNavigation({ kind: 'thread', threadId }); return; }
@@ -880,7 +949,9 @@ export default function App() {
       if (a.api_credit_vault?.has_key && !a.api_credit_vault?.exhausted) keyed++;
       totalUsd += a.perks?.monthly_api_credit_usd ?? 0;
     }
-    return keyed > 0 ? `🔑${keyed}` : totalUsd > 0 ? `$${Math.round(totalUsd).toLocaleString('en-US')}` : null;
+    if (keyed > 0) return { kind: 'key' as const, text: String(keyed) };
+    if (totalUsd > 0) return { kind: 'usd' as const, text: `$${Math.round(totalUsd).toLocaleString('en-US')}` };
+    return null;
   }, [data?.accounts]);
 
   const activeIncidents = useMemo(
@@ -895,6 +966,41 @@ export default function App() {
     off: ['bg-[var(--border-strong)]', '원격 접속 꺼짐', 'remote access off'],
   }[remoteBadge];
   const mobileLabel = t('모바일 페어링', 'Mobile pairing') + (mobileState ? ` · ${t(mobileState[1], mobileState[2])}` : '');
+
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const items: CommandItem[] = [
+      { id: 'v-quotas', group: t('뷰 전환', 'Views'), label: `01 · ${t('쿼터 대시보드', 'Quotas Dashboard')}`, detail: `${counts.all} ${t('계정', 'accounts')}`, icon: <Gauge className="h-3.5 w-3.5" />, onRun: () => setView('quotas') },
+      { id: 'v-sessions', group: t('뷰 전환', 'Views'), label: `02 · ${t('통합 세션', 'Unified Sessions')}`, detail: t('Codex · Claude · Antigravity 채팅', 'Codex · Claude · Antigravity chats'), icon: <Terminal className="h-3.5 w-3.5" />, onRun: () => setView('sessions') },
+      { id: 'v-api', group: t('뷰 전환', 'Views'), label: `03 · ${t('API 스튜디오', 'API Studio')}`, detail: apiNavBadge ? apiNavBadge.text : undefined, icon: <KeyRound className="h-3.5 w-3.5" />, onRun: () => setView('api') },
+    ];
+    const topAcc = topRecId ? data?.accounts.find(a => a.id === topRecId) : undefined;
+    if (topAcc && !topAcc.is_active_local && topAcc.has_credentials) {
+      items.push({
+        id: 'act-top',
+        group: t('빠른 실행', 'Quick Actions'),
+        label: t(`1순위 계정으로 CLI 전환: ${maskIdentity(topAcc.label, privacy)}`, `Route CLI to #1: ${maskIdentity(topAcc.label, privacy)}`),
+        detail: `${topAcc.provider_name} · ${topAcc.token_estimate.tier_label}`,
+        accent: true,
+        disabled: Boolean(activatingId),
+        icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+        onRun: () => handleActivateProvider(topAcc),
+      });
+    }
+    items.push(
+      { id: 'act-refresh', group: t('빠른 실행', 'Quick Actions'), label: txt.refresh, detail: refreshingAll ? t('동기화 중...', 'Syncing...') : t('모든 계정·쿼터·피드 동기화', 'Sync all accounts, quotas & feeds'), disabled: refreshingAll, icon: <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />, onRun: () => void handleRefreshAll() },
+      { id: 'act-add', group: t('빠른 실행', 'Quick Actions'), label: txt.addAccount, detail: t('OAuth 또는 수동 계정 연결', 'Connect account via OAuth or manual'), icon: <Plus className="h-3.5 w-3.5" />, onRun: openAddAccount },
+      { id: 'act-discover', group: t('빠른 실행', 'Quick Actions'), label: txt.discover, detail: discovering ? t('감지 중...', 'Scanning...') : t('로컬 CLI / 앱 로그인 자동 감지', 'Auto-discover local CLI & app logins'), disabled: discovering, icon: <Radar className={`h-3.5 w-3.5 ${discovering ? 'animate-spin' : ''}`} />, onRun: () => void handleDiscover() },
+      { id: 'act-vault', group: t('도구 & 리포트', 'Tools & Reports'), label: t('개인 AI 볼트 열기', 'Open Personal AI Vault'), detail: t('로컬 Zstd 대화 보관함 검색', 'Search archived conversations'), icon: <Brain className="h-3.5 w-3.5" />, onRun: () => setVaultOpen(true) },
+      { id: 'act-recap', group: t('도구 & 리포트', 'Tools & Reports'), label: t('AI 결산 리포트 열기', 'Open AI Recap'), detail: t('통합 사용량 & 본전 카드', 'Unified usage & value card'), accent: true, icon: <Sparkles className="h-3.5 w-3.5" />, onRun: () => setRecapOpen(true) },
+      { id: 'act-notif', group: t('도구 & 리포트', 'Tools & Reports'), label: t('알림 기록 열기', 'Notification History'), detail: unreadNotifs > 0 ? t(`읽지 않음 ${unreadNotifs}건`, `${unreadNotifs} unread`) : undefined, icon: <Bell className="h-3.5 w-3.5" />, onRun: () => setNotifHistoryOpen(true) },
+      { id: 'act-pair', group: t('도구 & 리포트', 'Tools & Reports'), label: t('모바일 페어링', 'Mobile Pairing'), icon: <Smartphone className="h-3.5 w-3.5" />, onRun: () => setPairingOpen(true) },
+      { id: 'act-settings', group: t('환경 설정', 'Preferences'), label: t('설정 열기', 'Open Settings'), shortcut: '⌘,', icon: <Settings className="h-3.5 w-3.5" />, onRun: () => openSettings() },
+      { id: 'act-theme', group: t('환경 설정', 'Preferences'), label: dark ? t('라이트 모드(스톤)로 전환', 'Switch to Light Mode (Stone)') : t('다크 모드(건메탈)로 전환', 'Switch to Dark Mode (Gunmetal)'), icon: dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />, onRun: () => setDark(d => !d) },
+      { id: 'act-privacy', group: t('환경 설정', 'Preferences'), label: privacy ? t('프라이버시 마스킹 끄기', 'Disable Privacy Mask') : t('프라이버시 마스킹 켜기', 'Enable Privacy Mask'), icon: privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />, onRun: () => setPrivacy(p => !p) },
+      { id: 'act-lang', group: t('환경 설정', 'Preferences'), label: lang === 'ko' ? 'Switch Language → English' : '언어 전환 → 한국어', onRun: () => setLang(l => (l === 'ko' ? 'en' : 'ko')) },
+    );
+    return items;
+  }, [lang, counts.all, apiNavBadge, topRecId, data?.accounts, privacy, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
 
   const renderCards = (items: PublicAccount[]) => (
     <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -914,33 +1020,50 @@ export default function App() {
     </div>
   );
 
-  const topBtn = 'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:opacity-80 disabled:opacity-40';
-  const loadFallback = <div role="status" className="py-24 text-center text-xs">{txt.loading}</div>;
+  const topBtn = 'te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] disabled:opacity-40';
+  const loadFallback = <div role="status" className="py-24 text-center font-mono-num text-xs text-[var(--ink-muted)]">{txt.loading}</div>;
 
   return (
-    <div className={view === 'sessions' ? 'min-h-screen' : 'min-h-screen pb-12'}>
-      <header className="sticky top-0 z-30 border-b border-[var(--border)] backdrop-blur-md" style={{ backgroundColor: 'var(--topbar-bg)' }}>
-        <div className="mx-auto flex h-13 max-w-[1320px] items-center justify-between gap-2 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+    <div className={view === 'sessions' ? 'flex h-[100dvh] flex-col overflow-hidden' : 'te-chassis-bg min-h-screen pb-12'}>
+      <header className="sticky top-0 z-30 shrink-0 border-b border-[var(--border)] backdrop-blur-md" style={{ backgroundColor: 'var(--topbar-bg)' }}>
+        <div className="mx-auto flex min-h-13 max-w-[1320px] flex-wrap items-center justify-between gap-2 px-4 py-1.5 sm:px-6">
+          {/* Left Zone: Hardware Chassis ID + Mechanical Channel Selector */}
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5 sm:gap-3">
             <div className="flex min-w-0 items-center gap-2">
-              <LogoMark size={24} className="shrink-0" />
-              <span className="text-[15px] font-bold tracking-tight">nocap</span>
+              <HardwareLed tone="signal" size="sm" />
+              <LogoMark size={22} className="shrink-0 rounded-[5px]" />
+              <span className="font-mono-num text-[13.5px] font-bold tracking-[0.06em] uppercase">nocap</span>
             </div>
-            <nav className="flex items-center gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-1 text-xs">
+            <nav className="te-well flex items-center gap-0.5 p-0.5 text-xs" aria-label={t('주요 뷰', 'Primary views')}>
               {([
-                ['quotas', t('쿼터', 'Quotas'), counts.all > 0 ? String(counts.all) : null],
-                ['sessions', t('통합 세션', 'Sessions'), null],
-                ['api', t('API 스튜디오', 'API Studio'), apiNavBadge],
-              ] as const).map(([id, label, badge]) => {
+                ['quotas', '01', t('쿼터', 'Quotas'), counts.all > 0 ? { kind: 'text' as const, text: String(counts.all) } : null],
+                ['sessions', '02', t('통합 세션', 'Sessions'), null],
+                ['api', '03', t('API 스튜디오', 'API Studio'), apiNavBadge],
+              ] as const).map(([id, code, label, badge]) => {
                 const active = view === id;
                 return (
-                  <button key={id} type="button" onClick={() => setView(id)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${active ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs' : 'text-[var(--ink-muted)]'}`}>
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setView(id)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-semibold ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
+                  >
+                    <span className="hidden font-mono-num text-[10px] opacity-65 sm:inline">{code}</span>
                     <span>{label}</span>
                     {badge && (
-                      <span className="rounded px-1.5 py-0.2 font-mono-num text-[10px]"
-                        style={{ backgroundColor: active ? 'var(--surface-subtle)' : 'transparent', color: active ? 'var(--ink-secondary)' : 'var(--ink-muted)' }}>
-                        {badge}
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded-[3px] px-1 py-0.2 font-mono-num text-[10px]"
+                        style={active
+                          ? { backgroundColor: 'rgba(128,128,128,0.22)', color: 'var(--btn-primary-ink)' }
+                          : { backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
+                      >
+                        {badge.kind === 'key' && (
+                          <>
+                            <KeyRound className="h-2.5 w-2.5" aria-hidden />
+                            <span className="sr-only">{t('활성 API 키 ', 'active API keys ')}</span>
+                          </>
+                        )}
+                        {badge.text}
                       </span>
                     )}
                   </button>
@@ -949,50 +1072,66 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          {/* Right Zone: Tools, Alerts, Utility Switch Bank, and Primary Keycap */}
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setVaultOpen(true)}
               title={t('개인 AI 볼트 — Claude · Codex · Antigravity 대화를 로컬 Zstd로 자동 영구 보관', 'Personal AI Vault — Local auto-archiving & search across Claude, Codex & Antigravity')}
               className={topBtn}
             >
-              <Brain className="h-3.5 w-3.5 text-emerald-500" />
-              <span className="hidden sm:inline">{t('AI 볼트', 'Vault')}</span>
+              <Brain className="h-3.5 w-3.5 text-[var(--ok-ink)]" />
+              <span className="hidden sm:inline text-[var(--ink)]">{t('AI 볼트', 'Vault')}</span>
             </button>
             <button
               type="button"
               onClick={() => setRecapOpen(true)}
               title={t('이 컴퓨터의 Claude · Codex · Antigravity 통합 AI 결산 보기', 'View unified local AI recap across Claude, Codex & Antigravity')}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white shadow-xs transition hover:opacity-90"
-              style={{ background: 'linear-gradient(135deg, #ff7a2e, #e05a2b)' }}
+              className="te-key-signal inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-bold"
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t('AI 결산', 'Recap')}</span>
             </button>
+
             {activeIncidents.length > 0 && (
-              <a href={activeIncidents[0].url} target="_blank" rel="noreferrer"
+              <a
+                href={activeIncidents[0].url}
+                target="_blank"
+                rel="noreferrer"
                 title={activeIncidents.map(i => `${i.name}: ${i.description}`).join('\n')}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-xs font-semibold text-[var(--warn-ink)] transition hover:opacity-85">
+                className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-xs font-semibold text-[var(--warn-ink)] transition-colors hover:border-[var(--warn-ink)]"
+              >
                 <AlertTriangle className="h-3.5 w-3.5" />
                 <span className="hidden lg:inline">{activeIncidents.map(i => i.name.split('/')[0].trim()).join(' · ')} {t('장애', 'Incident')}</span>
               </a>
             )}
             {updateStatus?.update_available && (
-              <button type="button" onClick={() => openSettings('general', false)}
+              <button
+                type="button"
+                onClick={() => openSettings('general', false)}
                 title={t('새 버전이 있습니다 — 클릭해서 바로 업데이트', 'New nocap update available — click to update')}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--ok-bg)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ok-ink)] transition hover:opacity-85">
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--ok-border)] bg-[var(--ok-bg)] px-2.5 py-1.5 font-mono-num text-xs font-semibold text-[var(--ok-ink)] transition-colors hover:border-[var(--ok-ink)]"
+              >
                 <ArrowUpCircle className="h-3.5 w-3.5" />
                 <span>{updateStatus.update_kind === 'release' && updateStatus.latest_version ? `v${updateStatus.latest_version}` : t('업데이트', 'Update')}</span>
               </button>
             )}
-            <button type="button" onClick={() => setPairingOpen(true)} title={mobileLabel} aria-label={mobileLabel}
-              className="relative cursor-pointer rounded-lg border border-[var(--border)] p-2 text-[var(--ink-secondary)] transition hover:opacity-80">
+
+            <div className="hidden h-5 w-px bg-[var(--border)] md:block" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setPairingOpen(true)}
+              title={mobileLabel}
+              aria-label={mobileLabel}
+              className="te-key relative cursor-pointer rounded-[6px] p-1.5 text-[var(--ink-secondary)]"
+            >
               <Smartphone size={14} />
               {mobileState && <span aria-hidden="true" className={`absolute -right-1 -top-1 size-2.5 rounded-full border-2 border-[var(--bg)] ${mobileState[0]}`} />}
             </button>
             <button type="button" onClick={() => openSettings()} title={t('설정 (⌘,)', 'Settings (⌘,)')} className={`relative ${topBtn}`}>
               <Settings className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">{t('설정', 'Settings')}</span>
+              <span className="hidden xl:inline">{t('설정', 'Settings')}</span>
               {updateStatus?.update_available ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok-ink)]" />
                 : setupStatus?.accounts_count === 0 && <span className="h-1.5 w-1.5 rounded-full bg-[var(--warn-ink)]" />}
             </button>
@@ -1004,11 +1143,14 @@ export default function App() {
             )}
             <button type="button" onClick={handleRefreshAll} disabled={refreshingAll} title={txt.refresh} className={topBtn}>
               <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />
-              <span className="hidden md:inline">{txt.refresh}</span>
+              <span className="hidden lg:inline">{txt.refresh}</span>
             </button>
 
-            <div className="flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
-              <button type="button" onClick={() => setNotifHistoryOpen(o => !o)}
+            {/* Recessed Utility Switch Bank */}
+            <div className="te-well flex items-center gap-1 p-0.5">
+              <button
+                type="button"
+                onClick={() => setNotifHistoryOpen(o => !o)}
                 title={
                   unreadNotifs > 0
                     ? t(`알림 기록 (읽지 않음 ${unreadNotifs}건)`, `Notification History (${unreadNotifs} unread)`)
@@ -1022,42 +1164,75 @@ export default function App() {
                     : t('알림 기록 열기', 'Open notification history')
                 }
                 aria-expanded={notifHistoryOpen}
-                className="relative cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
-                style={notifHistoryOpen ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}>
+                className="relative cursor-pointer rounded-[4px] p-1.5 transition-colors hover:bg-[var(--surface-hover)]"
+                style={notifHistoryOpen ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}
+              >
                 {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
                 {unreadNotifs > 0 && (
-                  <span aria-hidden="true"
-                    className="font-mono-num absolute -right-1 -top-1 flex min-w-[15px] items-center justify-center rounded-full bg-[#ef4444] px-1 text-[9px] font-bold leading-[15px] text-white ring-2 ring-[var(--surface)]">
+                  <span
+                    aria-hidden="true"
+                    className="font-mono-num absolute -right-0.5 -top-0.5 flex min-w-[14px] items-center justify-center rounded-[3px] px-1 text-[8.5px] font-bold leading-[13px] ring-1 ring-[var(--surface)]"
+                    style={{ backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }}
+                  >
                     {unreadNotifs > 99 ? '99+' : unreadNotifs}
                   </span>
                 )}
               </button>
-              <button type="button" onClick={() => setPrivacy(p => !p)} title={privacy ? txt.privacyOn : txt.privacyOff}
-                className="cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
-                style={privacy ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: 'var(--ink-secondary)' }}>
+              <button
+                type="button"
+                onClick={() => setPrivacy(p => !p)}
+                title={privacy ? txt.privacyOn : txt.privacyOff}
+                className="cursor-pointer rounded-[4px] p-1.5 transition-colors hover:bg-[var(--surface-hover)]"
+                style={privacy ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: 'var(--ink-secondary)' }}
+              >
                 {privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
               </button>
-              <button type="button" onClick={() => setLang(l => (l === 'ko' ? 'en' : 'ko'))} title="KO / EN"
-                className="cursor-pointer rounded-md px-2 py-1 font-mono-num text-[11px] font-semibold text-[var(--ink-secondary)] transition hover:opacity-80">
+              <button
+                type="button"
+                onClick={() => setLang(l => (l === 'ko' ? 'en' : 'ko'))}
+                title="KO / EN"
+                className="cursor-pointer rounded-[4px] px-1.5 py-1 font-mono-num text-[10.5px] font-bold text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+              >
                 {lang.toUpperCase()}
               </button>
-              <button type="button" onClick={() => setDark(d => !d)} title={dark ? 'Light' : 'Dark'}
-                className="cursor-pointer rounded-md p-1.5 text-[var(--ink-secondary)] transition hover:opacity-80">
+              <button
+                type="button"
+                onClick={() => setDark(d => !d)}
+                title={dark ? 'Light (Anodized Stone)' : 'Dark (Matte Gunmetal)'}
+                className="cursor-pointer rounded-[4px] p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+              >
                 {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               </button>
+              {view !== 'sessions' && (
+                <button
+                  type="button"
+                  onClick={() => setCmdkOpen(true)}
+                  title={t('명령 팔레트 열기 (⌘K)', 'Open Command Palette (⌘K)')}
+                  aria-label={t('명령 팔레트 열기', 'Open Command Palette')}
+                  className="hidden cursor-pointer items-center gap-0.5 rounded-[4px] px-1.5 py-1 font-mono-num text-[10px] font-bold text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] md:inline-flex"
+                >
+                  <Command className="h-2.5 w-2.5" />K
+                </button>
+              )}
             </div>
 
-            <button type="button" onClick={openAddAccount}
-              className="ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] transition hover:opacity-90">
-              <Plus className="h-3.5 w-3.5" /><span className="hidden sm:inline">{txt.addAccount}</span>
+            <button
+              type="button"
+              onClick={openAddAccount}
+              aria-label={txt.addAccount}
+              title={txt.addAccount}
+              className="te-key-primary ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden /><span className="hidden sm:inline">{txt.addAccount}</span>
             </button>
           </div>
         </div>
       </header>
 
       {toast && (
-        <div className="fixed top-14 right-5 z-50 rounded-xl border border-[var(--border)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-medium text-[var(--btn-primary-ink)] shadow-lg">
-          {toast}
+        <div className="fixed top-15 right-5 z-50 flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
+          <HardwareLed tone="signal" size="xs" />
+          <span>{toast}</span>
         </div>
       )}
 
@@ -1154,28 +1329,33 @@ export default function App() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
                 <section className="space-y-3 lg:col-span-8">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                    <div className="flex flex-wrap items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {([
                         ['all', txt.all, counts.all], ['codex', 'Codex', counts.codex],
                         ['claude', 'Claude', counts.claude], ['antigravity', 'Antigravity', counts.antigravity],
                       ] as const).map(([id, label, count]) => (
-                        <button key={id} type="button" onClick={() => setFilter(id)}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition"
-                          style={filter === id
-                            ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }
-                            : { backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)', border: '1px solid var(--border)' }}>
-                          {id !== 'all' && <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: providerAccent[id] }} />}
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setFilter(id)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-semibold ${filter === id ? 'te-key-primary' : 'te-key text-[var(--ink-secondary)]'}`}
+                        >
+                          {id !== 'all' && <HardwareLed tone="custom" color={id === 'codex' && filter === id ? 'var(--btn-primary-ink)' : providerAccent[id]} size="xs" />}
                           <span>{label}</span>
-                          <span className="font-mono-num text-[11px] opacity-70">{count}</span>
+                          <span className="font-mono-num text-[10.5px] opacity-75">{count}</span>
                         </button>
                       ))}
                     </div>
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <PaceMarkerPopover lang={lang} />
-                      <div className="flex items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-[11px]">
+                      <div className="te-well flex items-center gap-0.5 p-0.5 text-[11px]">
                         {([[false, txt.byPriority], [true, txt.byService]] as const).map(([grouped, label]) => (
-                          <button key={label} type="button" onClick={() => setGroupByProvider(grouped)}
-                            className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${groupByProvider === grouped ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs' : 'text-[var(--ink-muted)]'}`}>
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => setGroupByProvider(grouped)}
+                            className={`cursor-pointer rounded-[5px] px-2.5 py-1 font-semibold ${groupByProvider === grouped ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
+                          >
                             {label}
                           </button>
                         ))}
@@ -1267,12 +1447,12 @@ export default function App() {
             lang={lang} dark={dark} privacy={privacy} menuBarMode={data?.menu_bar_mode ?? 'overall'}
             syncIntervalMins={data?.sync_interval_mins ?? 10} serviceStatus={data?.service_status ?? EMPTY_STATUS}
             notifications={data?.notifications ?? null} autoStart5h={data?.auto_start_5h ?? null}
-            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={data?.auto_redeem_status} autoFailoverCodex={data?.auto_failover_codex ?? true}
+            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={data?.auto_redeem_status} autoFailover={data?.auto_failover ?? null}
             updateStatus={updateStatus} onUpdateStatusChange={setUpdateStatus} onChangeLang={setLang}
             onToggleDark={setDark} onTogglePrivacy={setPrivacy} onChangeMenuBarMode={handleChangeMenuBarMode}
             onChangeSyncInterval={handleChangeSyncInterval} onUpdateNotifications={handleUpdateNotifications}
             onUpdateAutoStart5h={handleUpdateAutoStart5h} onUpdateAutoRedeemBanked={handleUpdateAutoRedeemBanked}
-            onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex} defaultCountry={data?.default_country ?? null}
+            onUpdateAutoFailover={handleUpdateAutoFailover} defaultCountry={data?.default_country ?? null}
             resolvedDefaultCountry={data?.resolved_default_country} onChangeDefaultCountry={handleChangeDefaultCountry}
             onClose={() => { localStorage.setItem('nocap-onboarding-done', '1'); setSetupOpen(false); }}
             onDiscover={handleDiscover} onOpenAddAccount={openAddAccount} onOpenNotificationHistory={() => setNotifHistoryOpen(true)} onStatusUpdated={setSetupStatus} onToast={showToast}
@@ -1281,15 +1461,15 @@ export default function App() {
       )}
 
       {confirmDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
-          onClick={() => !confirmBusy && setConfirmDialog(null)}>
-          <div role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-5 text-[var(--ink)] shadow-2xl">
-            <h3 className="text-sm font-bold">{confirmDialog.title}</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          onMouseDown={e => { if (e.target === e.currentTarget && !confirmBusy) setConfirmDialog(null); }}>
+          <div role="dialog" aria-modal="true"
+            className="w-full max-w-md rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-5 text-[var(--ink)] shadow-2xl">
+            <h3 className="text-sm font-bold tracking-tight">{confirmDialog.title}</h3>
             <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-[var(--ink-secondary)]">{confirmDialog.body}</p>
             <div className="mt-5 flex items-center justify-end gap-2">
               <button type="button" disabled={confirmBusy} onClick={() => setConfirmDialog(null)}
-                className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:opacity-80 disabled:opacity-45">
+                className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] disabled:opacity-45">
                 {t('취소', 'Cancel')}
               </button>
               <button type="button" autoFocus disabled={confirmBusy}
@@ -1300,14 +1480,15 @@ export default function App() {
                   catch (e) { showToast(e instanceof Error ? e.message : t('작업 실패', 'Action failed')); }
                   finally { setConfirmBusy(false); }
                 }}
-                className="cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50"
-                style={confirmDialog.danger ? { backgroundColor: '#dc2626', color: '#ffffff' } : { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }}>
+                className={`cursor-pointer rounded-[6px] px-3.5 py-1.5 text-xs font-bold disabled:opacity-50 ${confirmDialog.danger ? '' : 'te-key-signal'}`}
+                style={confirmDialog.danger ? { backgroundColor: '#c82323', color: '#ffffff' } : undefined}>
                 {confirmBusy ? t('처리 중...', 'Working...') : confirmDialog.confirmLabel}
               </button>
             </div>
           </div>
         </div>
       )}
+      <CommandPalette open={cmdkOpen} lang={lang} items={commandItems} onClose={() => setCmdkOpen(false)} />
       {recapOpen && (
         <LazySlot lang={lang}>
           <RecapModal open={recapOpen} onClose={() => setRecapOpen(false)} onToast={showToast} lang={lang} />

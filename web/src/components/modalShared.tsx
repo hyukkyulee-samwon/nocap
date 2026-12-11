@@ -9,7 +9,7 @@ export const inputStyle: CSSProperties = {
   borderColor: 'var(--border-strong)',
   color: 'var(--ink)',
 };
-export const INPUT_CLS = 'mt-1 w-full rounded-lg border px-2.5 py-2 text-xs';
+export const INPUT_CLS = 'mt-1 w-full rounded-[6px] border px-2.5 py-2 text-xs';
 export const primaryStyle: CSSProperties = { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' };
 
 /** Parses a non-empty numeric string, clamped to `min`. Empty / invalid -> null. */
@@ -47,16 +47,10 @@ export function useEscape(active: boolean, onClose: () => void, blocked?: () => 
 }
 
 type Tone = 'danger' | 'ok' | 'warn' | 'muted';
-const TONES: Record<Tone, CSSProperties> = {
-  danger: { backgroundColor: 'var(--danger-bg)', borderColor: 'var(--danger-border)', color: 'var(--danger-ink)' },
-  ok: { backgroundColor: 'var(--ok-bg)', borderColor: 'var(--border)', color: 'var(--ok-ink)' },
-  warn: { backgroundColor: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--warn-ink)' },
-  muted: { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)', color: 'var(--ink-muted)' },
-};
 
 export function Notice({ tone, children, className = 'mt-3' }: { tone: Tone; children: ReactNode; className?: string }) {
   return (
-    <div role={tone === 'danger' ? 'alert' : undefined} className={`${className} rounded-lg border px-3 py-2 text-xs`} style={TONES[tone]}>
+    <div role={tone === 'danger' ? 'alert' : undefined} data-tone={tone} className={`te-chip ${className} rounded-[6px] border px-3 py-2 text-xs`}>
       {children}
     </div>
   );
@@ -64,7 +58,7 @@ export function Notice({ tone, children, className = 'mt-3' }: { tone: Tone; chi
 
 export function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <span className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold" style={{ ...TONES[tone], borderColor: undefined }}>
+    <span data-tone={tone} className="te-chip rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold">
       {children}
     </span>
   );
@@ -111,22 +105,24 @@ export function Segmented<T extends string>({
   value,
   options,
   onChange,
-  className = 'inline-flex items-center gap-0.5 rounded-lg p-0.5 text-[11px]',
+  ariaLabel,
+  className = 'te-well inline-flex items-center gap-0.5 p-0.5 text-[11px]',
 }: {
   value: T;
   options: readonly { id: T; label: ReactNode }[];
   onChange: (v: T) => void;
+  ariaLabel?: string;
   className?: string;
 }) {
   return (
-    <div className={className} style={{ backgroundColor: 'var(--surface-subtle)', border: '1px solid var(--border)' }}>
+    <div role={ariaLabel ? 'group' : undefined} aria-label={ariaLabel} className={className}>
       {options.map((o) => (
         <button
           key={o.id}
           type="button"
+          aria-pressed={value === o.id}
           onClick={() => onChange(o.id)}
-          className="rounded-md px-2.5 py-1 font-semibold transition cursor-pointer"
-          style={value === o.id ? primaryStyle : { color: 'var(--ink-secondary)' }}
+          className={`rounded-[5px] px-2.5 py-1 font-semibold cursor-pointer ${value === o.id ? 'te-key-primary' : 'text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
         >
           {o.label}
         </button>
@@ -141,7 +137,7 @@ export function CloseButton({ onClick, label = 'Close' }: { onClick: () => void;
       type="button"
       onClick={onClick}
       aria-label={label}
-      className="rounded-md p-1 transition hover:opacity-70 cursor-pointer"
+      className="rounded-[5px] p-1 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
       style={{ color: 'var(--ink-muted)' }}
     >
       <X className="h-4 w-4" />
@@ -156,7 +152,7 @@ export function CloseButton({ onClick, label = 'Close' }: { onClick: () => void;
 export function ModalShell({
   onClose,
   children,
-  className = 'max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-5 shadow-xl',
+  className = 'max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[10px] border p-5 shadow-2xl',
   canClose,
 }: {
   onClose: () => void;
@@ -167,7 +163,7 @@ export function ModalShell({
   const pressed = useRef(false);
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         pressed.current = e.target === e.currentTarget;
       }}
@@ -176,7 +172,7 @@ export function ModalShell({
         pressed.current = false;
       }}
     >
-      <div role="dialog" aria-modal="true" className={className} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+      <div role="dialog" aria-modal="true" className={className} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
         {children}
       </div>
     </div>

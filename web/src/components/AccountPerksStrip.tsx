@@ -43,12 +43,12 @@ export const AccountPerksStrip = memo(function AccountPerksStrip({
   const claiming = apiPerk !== null && claimingPerkId === apiPerk.id;
 
   return (
-    <div className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] text-[var(--ink)]">
+    <div className="te-well flex w-full min-w-0 items-center gap-1.5 overflow-hidden px-2 py-1 text-[11px] text-[var(--ink)]">
       <button
         type="button"
         onClick={onOpenModal}
         aria-label={t('구독 혜택 자세히 보기', 'View subscription perks')}
-        className="group flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2 overflow-hidden whitespace-nowrap rounded-lg px-0.5 py-0.5 text-left transition hover:opacity-85"
+        className="group flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2 overflow-hidden whitespace-nowrap rounded-[5px] px-1 py-0.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
       >
         <Gift className="h-3.5 w-3.5 shrink-0 text-[var(--ink-secondary)]" aria-hidden />
         <span className="shrink-0 font-mono-num text-[10.5px] font-semibold text-[var(--ink-secondary)]">{countryShortBadge(perks.effective_country)}</span>
@@ -58,19 +58,19 @@ export const AccountPerksStrip = memo(function AccountPerksStrip({
         )}
         <span className="ml-auto flex min-w-0 items-center gap-1.5">
           {apiUnlinked && (
-            <span className="inline-flex min-w-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10.5px] font-semibold" style={warnPillStyle}>
+            <span className="inline-flex min-w-0 items-center gap-1 truncate rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold" style={warnPillStyle}>
               {claiming ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden /> : <TriangleAlert className="h-3 w-3 shrink-0" aria-hidden />}
               <span className="truncate">{t(`API ${perMonth(monthlyApi, true)} 미연동`, `API ${perMonth(monthlyApi, false)} unlinked`)}</span>
             </span>
           )}
           {apiLinked && (
-            <span className="inline-flex min-w-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10.5px] font-semibold" style={okPillStyle}>
+            <span className="inline-flex min-w-0 items-center gap-1 truncate rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold" style={okPillStyle}>
               <Check className="h-3 w-3 shrink-0" aria-hidden />
               <span className="truncate">{t(`API ${perMonth(monthlyApi, true)} 자동 지급`, `API ${perMonth(monthlyApi, false)} auto`)}</span>
             </span>
           )}
           {!canQuickLink && !apiLinked && (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-60 transition group-hover:translate-x-0.5 group-hover:opacity-100" aria-hidden />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:opacity-100" aria-hidden />
           )}
         </span>
       </button>
@@ -79,7 +79,7 @@ export const AccountPerksStrip = memo(function AccountPerksStrip({
         <button
           type="button"
           onClick={onOpenModal}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--ink)] transition hover:opacity-85"
+          className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold"
           title={t('API 키 발급 · 크레딧 사용 가이드 열기', 'Open API key & credit usage guide')}
         >
           <KeyRound className="h-3 w-3" aria-hidden />
@@ -91,7 +91,7 @@ export const AccountPerksStrip = memo(function AccountPerksStrip({
           type="button"
           onClick={() => onOpenPerkUrl(apiPerk.id)}
           disabled={opening}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-ink)] transition hover:opacity-85 disabled:cursor-default disabled:opacity-60"
+          className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold disabled:cursor-default disabled:opacity-60"
           title={apiPerk.title}
         >
           {opening ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}

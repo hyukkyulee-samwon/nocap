@@ -251,8 +251,8 @@ function PerksModalInner({
   const spin = <Loader2 className="h-3.5 w-3.5 animate-spin" style={S_MUTED} aria-hidden />;
 
   return (
-    <ModalShell onClose={onClose} canClose={() => !closeLocked} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border shadow-xl text-[var(--ink)]">
-      <div className="flex items-start justify-between gap-3 border-b px-5 pb-3.5 pt-4" style={S_BORDER}>
+    <ModalShell onClose={onClose} canClose={() => !closeLocked} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[10px] border shadow-xl text-[var(--ink)]">
+      <div className="flex items-start justify-between gap-3 border-b border-dashed px-5 pb-3.5 pt-4" style={S_BORDER}>
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Gift className="h-4 w-4 shrink-0" style={S_SEC} aria-hidden />
@@ -298,7 +298,7 @@ function PerksModalInner({
                     onClick={() => void startPreview(opt.code)}
                     aria-pressed={isSelected}
                     disabled={busy}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[11px] font-semibold transition hover:opacity-85 disabled:cursor-default disabled:opacity-50"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-0.5 font-mono-num text-[11px] font-semibold transition-colors disabled:cursor-default disabled:opacity-50"
                     style={isSelected ? primaryPill : outlineBtn}
                     title={isCurrent ? t('현재 적용 국가', 'Current country') : undefined}
                   >
@@ -365,7 +365,7 @@ function PerksModalInner({
           <div className={`space-y-4 transition-opacity ${preview.loading ? 'opacity-55' : ''}`}>
             <div className="grid grid-cols-3 gap-2">
               {kpis.map(({ label, value, sub, warn, muted }) => (
-                <div key={label} className="min-w-0 rounded-xl border px-3 py-2.5" style={S_CARD_SUBTLE}>
+                <div key={label} className="te-well min-w-0 rounded-[8px] px-3 py-2.5">
                   <div className="truncate text-[10.5px] font-medium" style={S_MUTED}>{label}</div>
                   <div className="mt-0.5 truncate font-mono-num text-lg font-semibold tracking-tight" style={muted ? S_MUTED : S_INK}>{value}</div>
                   <div className="truncate text-[10.5px]" style={warn ? { color: 'var(--warn-ink)' } : S_MUTED} title={sub}>{sub}</div>
@@ -375,7 +375,7 @@ function PerksModalInner({
 
             {(summary.unclaimed_action_count > 0 || unlinkedOnly) && (
               <button type="button" aria-pressed={unlinkedOnly} onClick={() => setUnlinkedOnly((v) => !v)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85" style={unlinkedOnly ? primaryPill : outlineBtn}>
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-0.5 text-[11px] font-semibold transition-colors" style={unlinkedOnly ? primaryPill : outlineBtn}>
                 {t('미연동만 보기', 'Unlinked only')}<span className="font-mono-num">{summary.unclaimed_action_count}</span>
               </button>
             )}
@@ -421,7 +421,7 @@ function PerksModalInner({
         )}
       </div>
 
-      <div className="flex items-center justify-between gap-3 border-t px-5 py-3" style={S_BORDER}>
+      <div className="flex items-center justify-between gap-3 border-t border-dashed px-5 py-3" style={S_BORDER}>
         <p className="min-w-0 text-[10.5px] leading-relaxed" style={S_MUTED}>
           {summary && (
             <span className="mr-1 inline-flex items-center gap-1 font-mono-num font-semibold" style={S_SEC}>
@@ -430,7 +430,7 @@ function PerksModalInner({
           )}
           {t('· 지역별 제공 정책은 예고 없이 바뀔 수 있으니 실제 적용 여부는 각 서비스에서 확인하세요.', '· Regional availability can change without notice — confirm on each provider’s page.')}
         </p>
-        <button type="button" disabled={closeLocked} onClick={() => !closeLocked && onClose()} className="shrink-0 cursor-pointer rounded-lg border px-4 py-2 text-xs font-medium transition hover:opacity-80 disabled:cursor-default disabled:opacity-40" style={{ borderColor: 'var(--border-strong)', ...S_SEC }}>
+        <button type="button" disabled={closeLocked} onClick={() => !closeLocked && onClose()} className="te-key shrink-0 cursor-pointer rounded-[6px] px-4 py-1.5 text-xs font-medium disabled:cursor-default disabled:opacity-40">
           {t('닫기', 'Close')}
         </button>
       </div>
@@ -439,7 +439,7 @@ function PerksModalInner({
 }
 
 function Badge({ children, style }: { children: ReactNode; style: CSSProperties }) {
-  return <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10.5px] font-semibold" style={style}>{children}</span>;
+  return <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={style}>{children}</span>;
 }
 
 function InlineSelect({ id, icon, label, value, disabled, loading, selectCls = '', onChange, children }: {

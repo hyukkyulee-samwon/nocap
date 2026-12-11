@@ -10,10 +10,10 @@ type CommentHandler = (payload: DiffLineComment) => void;
 const gitEsc: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\' };
 const utf8 = new TextDecoder(), gitHeader = /^diff --git ("(?:\\.|[^"\\])*"|.+?) ("(?:\\.|[^"\\])*"|b\/.*|\S+)$/, hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const PREVIEW_LINES = 400, statCache = new Map<string, StatData>(), parseCache = new Map<string, ParsedFile[]>();
-const iconBtn = 'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40 disabled:hover:bg-transparent';
-const plusBtn = 'grid size-4 place-items-center rounded bg-[var(--chat-accent)] text-[var(--chat-send-ink)] shadow-sm transition-opacity focus-visible:opacity-100 group-hover/line:opacity-100 ';
-const chipCls = 'inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 font-mono text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink)]';
-const hdrBar = 'shrink-0 border-b border-[var(--chat-header-border)] bg-[var(--chat-header-bg)]';
+const iconBtn = 'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[5px] px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40 disabled:hover:bg-transparent';
+const plusBtn = 'grid size-4 place-items-center rounded-[4px] bg-[var(--chat-accent)] text-[var(--chat-send-ink)] shadow-sm transition-opacity focus-visible:opacity-100 group-hover/line:opacity-100 ';
+const chipCls = 'inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 font-mono text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink)]';
+const hdrBar = 'shrink-0 border-b border-dashed border-[var(--chat-header-border)] bg-[var(--chat-header-bg)]';
 const rowTone: Record<DiffRow['kind'], string> = { add: 'bg-[var(--ok-bg)] text-[var(--ok-ink)]', remove: 'bg-[var(--danger-bg)] text-[var(--danger-ink)]', context: '', header: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]', meta: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]' };
 
 function lru<V>(cache: Map<string, V>, key: string, max: number, compute: () => V): V {

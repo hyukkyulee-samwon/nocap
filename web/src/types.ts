@@ -60,6 +60,7 @@ export interface NotificationHistoryMutationResponse {
 }
 export interface AutoStart5hSettings { enabled: boolean; active_start_hour: number; active_end_hour: number; claude: boolean; antigravity: boolean; codex: boolean; }
 export interface AutoRedeemBankedSettings { enabled: boolean; lead_minutes: number; claude: boolean; codex: boolean; }
+export interface AutoFailoverSettings { enabled: boolean; codex: boolean; claude: boolean; antigravity: boolean; }
 export interface AutoRedeemStatusSummary {
   armed_count: number; keep_awake_active: boolean; next_credit_label?: string | null; next_account_label?: string | null;
   next_provider?: ProviderKind | null; next_expires_at?: string | null; next_trigger_at?: string | null; next_usable_now?: boolean | null;
@@ -232,7 +233,7 @@ export interface UsageAnalytics {
 export interface DashboardResponse {
   generated_at: string; summary: DashboardSummary; recommendations: BurnRecommendation[]; timeline: TimelineEvent[];
   accounts: PublicAccount[]; news: NewsSnapshot; promo_events: PromoEvent[]; notifications: NotificationSettings;
-  auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; keep_awake_for_banked_redeem?: boolean;
+  auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; auto_failover?: AutoFailoverSettings; keep_awake_for_banked_redeem?: boolean;
   auto_redeem_status?: AutoRedeemStatusSummary | null;
   auto_failover_codex?: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; service_status: ServiceStatusItem[];
   default_country?: CountryCode | string | null; resolved_default_country?: CountryCode | string;
