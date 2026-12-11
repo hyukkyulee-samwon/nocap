@@ -263,6 +263,7 @@ data class RemoteRecentSession(
     @SerialName("message_count") val messageCount: Int = 0,
     val preview: String? = null,
     val status: String = "",
+    @SerialName("turn_completed") val turnCompleted: Boolean = false,
     @SerialName("live_activity") val liveActivity: String? = null,
 ) {
     /** Null when the Mac reports a provider this build does not know. */
@@ -276,7 +277,7 @@ data class RemoteRecentSession(
 
     /** True while the conversation has an active turn or subagent running on the Mac. */
     val isActive: Boolean
-        get() = status.equals("active", ignoreCase = true)
+        get() = status.equals("active", ignoreCase = true) && !turnCompleted
 }
 
 @Serializable
@@ -301,12 +302,15 @@ data class RemoteSessionTranscript(
     val project: String? = null,
     @SerialName("cli_resumable") val cliResumable: Boolean = true,
     val status: String = "",
+    @SerialName("turn_completed") val turnCompleted: Boolean = false,
     @SerialName("live_activity") val liveActivity: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
+    val revision: ULong = 0uL,
+    @SerialName("latest_plan") val latestPlan: List<PlanStep> = emptyList(),
     val items: List<ChatItem> = emptyList(),
 ) {
     val isActive: Boolean
-        get() = status.equals("active", ignoreCase = true)
+        get() = status.equals("active", ignoreCase = true) && !turnCompleted
 }
 
 @Serializable
@@ -346,6 +350,7 @@ data class MobileUiState(
     @SerialName("recent_cwds") val recentCwds: List<RecentWorkspace> = emptyList(),
     @SerialName("selected_thread_id") val selectedThreadId: String? = null,
     @SerialName("active_snapshot") val activeSnapshot: ThreadSnapshot? = null,
+    @SerialName("watched_session") val watchedSession: RemoteSessionTranscript? = null,
     @SerialName("pending_approvals_total") val pendingApprovalsTotal: ULong = 0uL,
     @SerialName("last_error") val lastError: String? = null,
     @SerialName("last_command_ack") val lastCommandAck: CommandAckState? = null,

@@ -61,6 +61,7 @@ pub type HarnessProvider = Provider;
 fn default_slash_trigger() -> String { "/".into() }
 fn default_true() -> bool { true }
 fn is_false(v: &bool) -> bool { !*v }
+fn is_zero(v: &u64) -> bool { *v == 0 }
 
 wire! {
     #[derive(Eq)]
@@ -288,19 +289,25 @@ wire! {
         pub resume_id: String, #[serde(default = "default_true")] pub cli_resumable: bool,
         #[serde(default)] pub message_count: u32, pub preview: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")] pub status: String,
+        #[serde(default, skip_serializing_if = "is_false")] pub turn_completed: bool,
         pub live_activity: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")] pub revision: u64,
     }
     #[derive(Eq)]
     pub struct RecentWorkspace { pub path: String, #[serde(default)] pub project: String, pub provider: HarnessProvider, }
     #[derive(Eq)]
     pub struct ContinueFrom { pub provider: HarnessProvider, pub session_id: String, }
-    /// Read-only transcript preview returned by `GET /api/remote/sessions/{provider}/{id}`.
+    /// Read-only transcript preview returned by `GET /api/remote/sessions/{provider}/{id}` and `WsServerMsg::SessionSnapshot`.
     pub struct RemoteSessionTranscript {
         pub id: String, pub provider: HarnessProvider, pub title: String,
         #[serde(default)] pub cwd: Option<String>, #[serde(default)] pub project: Option<String>,
         #[serde(default = "default_true")] pub cli_resumable: bool,
         #[serde(default, skip_serializing_if = "String::is_empty")] pub status: String,
+        #[serde(default, skip_serializing_if = "is_false")] pub turn_completed: bool,
+        #[serde(default, skip_serializing_if = "is_false")] pub active_run: bool,
         pub live_activity: Option<String>, pub updated_at: Option<String>,
+        #[serde(default)] pub revision: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub latest_plan: Vec<PlanStep>,
         #[serde(default)] pub items: Vec<ChatItem>,
     }
     pub struct RemotePairingInvite {
@@ -314,6 +321,8 @@ wire! {
 pub enum WsClientMsg {
     Subscribe { targets: Vec<SubscribeTarget> },
     Unsubscribe { thread_ids: Vec<String> },
+    WatchSession { provider: Provider, session_id: String },
+    UnwatchSession { provider: Provider, session_id: String },
     CreateThread {
         command_id: String, provider: Provider,
         #[serde(default, skip_serializing_if = "Option::is_none")] cwd: Option<String>,
@@ -353,6 +362,7 @@ pub enum WsServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")] turn_id: Option<String>,
     },
     CookOrderUpdated { cook_order: Vec<CookOrderProjection> },
+    SessionSnapshot { transcript: RemoteSessionTranscript },
     MobileAlert { alert: MobileAlert },
     Pong { ts: u64 },
     Error { #[serde(default, skip_serializing_if = "Option::is_none")] thread_id: Option<String>, code: String, message: String },
@@ -593,12 +603,24 @@ impl OrderedThreadState {
                 let failed = status == "failed";
                 let terminal = if failed || status == "interrupted" { status.as_str() } else { "completed" };
                 for item in &mut snap.items {
-                    if item.turn_id.as_deref() == Some(&turn_id) && item.status.as_deref().is_some_and(is_in_progress) {
-                        item.status = Some(terminal.into());
+                    if item.turn_id.as_deref() == Some(&turn_id) {
+                        if item.status.as_deref().is_some_and(is_in_progress) {
+                            item.status = Some(terminal.into());
+                        }
+                        for step in &mut item.plan_steps {
+                            if is_in_progress(&step.status) {
+                                step.status = terminal.into();
+                            }
+                        }
                     }
                 }
                 if thread.active_turn_id.as_ref().is_some_and(|id| *id != turn_id) {
                     return;
+                }
+                for step in &mut snap.latest_plan {
+                    if is_in_progress(&step.status) {
+                        step.status = terminal.into();
+                    }
                 }
                 thread.active_turn_id = None;
                 thread.status = if failed {
@@ -817,7 +839,7 @@ mod tests {
             cwd: Some("/work".into()), project: Some("work".into()), model: Some("m".into()),
             updated_at: Some("2026-12-05T00:00:00Z".into()), resume_id: "abc-1".into(),
             cli_resumable: true, message_count: 12, preview: Some("Last reply".into()),
-            status: "active".into(), live_activity: Some("Running cargo test".into()),
+            status: "active".into(), turn_completed: false, live_activity: Some("Running cargo test".into()), revision: 0,
         };
         let wire = to_value(&full).unwrap();
         assert_eq!(wire["provider"], "codex");

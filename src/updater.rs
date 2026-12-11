@@ -4,8 +4,11 @@ use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{cmp::Ordering, collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex, OnceLock}, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, sync::RwLock};
+use std::{cmp::Ordering, collections::HashMap, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex as StdMutex, OnceLock}, time::Duration};
+use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command, sync::RwLock};
+
+const DEPS_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const BUILD_APP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 pub const GITHUB_REPO: &str = "hyukkyulee-samwon/nocap";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -294,6 +297,79 @@ async fn verify_app_bundle(app: &Path, check_plist: bool) -> Result<(), String> 
     Ok(())
 }
 
+fn updater_target_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("nocap")
+        .join("updater-target")
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self { Self { pid, armed: true } }
+    fn disarm(&mut self) { self.armed = false; }
+    fn terminate_now(&mut self) {
+        self.armed = false;
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.filter(|&p| p > 1) {
+            let pg = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill").args(["-TERM", "--", &pg]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &pg]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed { self.terminate_now(); }
+    }
+}
+
+async fn run_bounded_output(op: &str, mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
+    #[cfg(unix)] cmd.process_group(0);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| format!("{op} failed: {e}"))?;
+    let mut guard = ProcessGroupGuard::new(child.id());
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(res) => { guard.disarm(); checked_output(op, res) }
+        Err(_) => {
+            guard.terminate_now();
+            Err(format!("{op} timed out after {}s", limit.as_secs()))
+        }
+    }
+}
+
+fn summarize_stderr(bytes: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(bytes);
+    stderr.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
+async fn prune_stale_updater_worktrees(repo: &Path) {
+    let Ok(out) = Command::from(update_git(repo)).args(["rev-parse", "--git-common-dir"]).output().await else { return };
+    if !out.status.success() { return; }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if raw.is_empty() { return; }
+    let common_dir = if Path::new(&raw).is_absolute() { PathBuf::from(raw) } else { repo.join(raw) };
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(mut rd) = tokio::fs::read_dir(&worktrees_dir).await else { return };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("nocap-updater-") { continue; }
+        let meta_dir = entry.path();
+        let target_exists = tokio::fs::read_to_string(meta_dir.join("gitdir")).await
+            .ok()
+            .and_then(|s| Path::new(s.trim()).parent().map(Path::exists))
+            .unwrap_or(false);
+        if !target_exists {
+            let _ = tokio::fs::remove_dir_all(&meta_dir).await;
+        }
+    }
+}
+
 impl UpdateManager {
     pub fn new() -> Self {
         let (repo, app) = (detect_repo_dir(), detect_app_bundle());
@@ -526,17 +602,29 @@ impl UpdateManager {
 
         self.set_progress("Installing locked web dependencies...").await;
         let web = tree.path.join("web");
-        let deps = match Command::new("bun").args(["install", "--frozen-lockfile"]).current_dir(&web).env("PATH", &path_env).output().await {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("npm").arg("ci").current_dir(&web).env("PATH", &path_env).output().await,
-            res => res,
-        };
-        checked_output("Installing locked web dependencies", deps)?;
+        let mut bun_cmd = Command::new("bun");
+        bun_cmd.args(["install", "--frozen-lockfile"]).current_dir(&web).env("PATH", &path_env);
+        let deps_res = run_bounded_output("Installing locked web dependencies", bun_cmd, DEPS_INSTALL_TIMEOUT).await;
+        match deps_res {
+            Ok(_) => {}
+            Err(err) if err.contains("No such file or directory") => {
+                let mut npm_cmd = Command::new("npm");
+                npm_cmd.arg("ci").current_dir(&web).env("PATH", &path_env);
+                run_bounded_output("Installing locked web dependencies", npm_cmd, DEPS_INSTALL_TIMEOUT).await?;
+            }
+            Err(err) => return Err(err),
+        }
 
         self.set_progress("Rebuilding nocap.app...").await;
-        checked_output("Building nocap.app", Command::new("/bin/bash").arg(tree.path.join("macos/build-app.sh"))
-            .env("PATH", &path_env).env("CARGO_TARGET_DIR", tree.path.join("target"))
+        let target_dir = updater_target_dir();
+        tokio::fs::create_dir_all(&target_dir).await.map_err(|e| format!("Creating updater cache directory: {e}"))?;
+        let mut build_cmd = Command::new("/bin/bash");
+        build_cmd.arg(tree.path.join("macos/build-app.sh"))
+            .env("PATH", &path_env).env("CARGO_TARGET_DIR", &target_dir)
+            .env("NOCAP_SKIP_QUIT", "1")
             .env("NOCAP_SKIP_APPLICATIONS_SYNC", "1").env("NOCAP_UPDATE_SOURCE_REPO", repo)
-            .current_dir(&tree.path).output().await)?;
+            .current_dir(&tree.path);
+        self.run_build_with_progress(build_cmd, BUILD_APP_TIMEOUT).await?;
         let built_app = tree.path.join("nocap.app");
         verify_app_bundle(&built_app, false).await?;
 
@@ -554,6 +642,52 @@ impl UpdateManager {
             return Err(err);
         }
         Ok("Updated from GitHub! Restarting nocap...".into())
+    }
+
+    async fn run_build_with_progress(&self, mut cmd: Command, limit: Duration) -> Result<(), String> {
+        #[cfg(unix)] cmd.process_group(0);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| format!("Building nocap.app failed: {e}"))?;
+        let mut guard = ProcessGroupGuard::new(child.id());
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+
+        let work = async {
+            let err_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf).await;
+                buf
+            });
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match stdout.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&raw);
+                        let trimmed = line.trim();
+                        if trimmed.starts_with('[') && trimmed.contains("/3]") {
+                            self.set_progress(&format!("Rebuilding nocap.app — {trimmed}")).await;
+                        }
+                    }
+                }
+            }
+            let status = child.wait().await.map_err(|e| format!("Building nocap.app failed: {e}"))?;
+            let err_bytes = err_task.await.unwrap_or_default();
+            if !status.success() {
+                return Err(format!("Building nocap.app failed ({status}): {}", summarize_stderr(&err_bytes)));
+            }
+            Ok(())
+        };
+
+        match tokio::time::timeout(limit, work).await {
+            Ok(res) => { guard.disarm(); res }
+            Err(_) => {
+                guard.terminate_now();
+                let _ = child.wait().await;
+                Err(format!("Building nocap.app timed out after {}s", limit.as_secs()))
+            }
+        }
     }
 }
 
@@ -594,6 +728,7 @@ struct UpdateWorktree<'a> { repo: &'a Path, path: PathBuf, cleaned: bool }
 
 impl<'a> UpdateWorktree<'a> {
     async fn checkout(repo: &'a Path) -> Result<Self, String> {
+        prune_stale_updater_worktrees(repo).await;
         let path = std::env::temp_dir().join(format!("nocap-updater-{}", uuid::Uuid::new_v4()));
         let pc = path.clone();
         tokio::task::spawn_blocking(move || {
@@ -629,14 +764,8 @@ async fn schedule_swap_and_relaunch_async(staged: Option<PathBuf>, cleanup: Opti
         .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
 }
 
-fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path) -> Result<(), String> {
-    if target_app.extension().and_then(|e| e.to_str()) != Some("app") {
-        return Err("Refusing swap on non-.app target path".into());
-    }
-    let script_path = std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
-    let log_dir = dirs::home_dir().map(|h| h.join("Library/Logs/nocap")).unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&log_dir);
-    let script = format!(
+fn render_relaunch_script(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path, log_path: &Path) -> String {
+    format!(
         r#"#!/bin/sh
 exec >'{log}' 2>&1
 set -x
@@ -644,15 +773,45 @@ APP='{app}'; STAGED='{staged}'; CLEANUP='{cleanup}'; UID_NUM="$(/usr/bin/id -u)"
 sleep 0.35
 PARENT_DIR="$(/usr/bin/dirname "$APP")"
 [ -n "$STAGED" ] && [ ! -w "$PARENT_DIR" ] && [ ! -w "$APP" ] && {{ echo "Target not writable"; exit 1; }}
-/usr/bin/pkill -u "$UID_NUM" -x nocap 2>/dev/null || true
-/usr/bin/pkill -u "$UID_NUM" -x nocap-server 2>/dev/null || true
+stop_app_guis() {{
+  sig="$1"
+  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap 2>/dev/null || true); do
+    cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
+    case "$cmd" in */Contents/MacOS/nocap*) /bin/kill "$sig" "$p" 2>/dev/null || true ;; esac
+  done
+}}
+has_app_gui() {{
+  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap 2>/dev/null || true); do
+    cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
+    case "$cmd" in */Contents/MacOS/nocap*) return 0 ;; esac
+  done
+  return 1
+}}
+stop_main_servers() {{
+  sig="$1"
+  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap-server 2>/dev/null || true); do
+    cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
+    case "$cmd" in *--tunnel-sidecar*) continue ;; esac
+    /bin/kill "$sig" "$p" 2>/dev/null || true
+  done
+}}
+has_main_server() {{
+  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap-server 2>/dev/null || true); do
+    cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
+    case "$cmd" in *--tunnel-sidecar*) continue ;; esac
+    return 0
+  done
+  return 1
+}}
+stop_app_guis -TERM
+stop_main_servers -TERM
 i=0
 while [ $i -lt 15 ]; do
-  ! /usr/bin/pgrep -u "$UID_NUM" -x nocap >/dev/null 2>&1 && ! /usr/bin/pgrep -u "$UID_NUM" -x nocap-server >/dev/null 2>&1 && break
+  ! has_app_gui && ! has_main_server && break
   sleep 0.2; i=$((i + 1))
 done
-/usr/bin/pkill -u "$UID_NUM" -9 -x nocap 2>/dev/null || true
-/usr/bin/pkill -u "$UID_NUM" -9 -x nocap-server 2>/dev/null || true
+stop_app_guis -9
+stop_main_servers -9
 sleep 0.25
 if [ -n "$STAGED" ] && [ -d "$STAGED" ] && [ "$STAGED" != "$APP" ]; then
   BACKUP="${{APP}}.prev.$$"
@@ -678,8 +837,18 @@ rm -f "$0"
         app = shell_escape_single(target_app),
         staged = staged_app.map(shell_escape_single).unwrap_or_default(),
         cleanup = cleanup_path.map(shell_escape_single).unwrap_or_default(),
-        log = shell_escape_single(&log_dir.join("relaunch.log")),
-    );
+        log = shell_escape_single(log_path),
+    )
+}
+
+fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path) -> Result<(), String> {
+    if target_app.extension().and_then(|e| e.to_str()) != Some("app") {
+        return Err("Refusing swap on non-.app target path".into());
+    }
+    let script_path = std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
+    let log_dir = dirs::home_dir().map(|h| h.join("Library/Logs/nocap")).unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let script = render_relaunch_script(staged_app, cleanup_path, target_app, &log_dir.join("relaunch.log"));
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -816,5 +985,22 @@ mod tests {
         // Once idle: allowed again.
         busy.store(false, Ordering::Relaxed);
         assert!(!mgr.is_busy() && mgr.should_auto_install(&st));
+    }
+
+    #[test]
+    fn relaunch_script_preserves_tunnel_sidecar_while_stopping_main_server() {
+        let script = render_relaunch_script(
+            Some(Path::new("/tmp/staged.app")),
+            Some(Path::new("/tmp/cleanup")),
+            Path::new("/Applications/nocap.app"),
+            Path::new("/tmp/relaunch.log"),
+        );
+        assert!(!script.contains("pkill -u \"$UID_NUM\" -x nocap"));
+        assert!(!script.contains("pkill -u \"$UID_NUM\" -9 -x nocap"));
+        assert!(script.contains("*/Contents/MacOS/nocap*)"));
+        assert!(script.contains("*--tunnel-sidecar*) continue ;;"));
+        assert!(script.contains("stop_app_guis -TERM"));
+        assert!(script.contains("stop_main_servers -TERM"));
+        assert!(script.contains("stop_main_servers -9"));
     }
 }

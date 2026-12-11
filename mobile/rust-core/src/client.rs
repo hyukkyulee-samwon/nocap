@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use chat_protocol::{
-    PROTOCOL_VERSION, RemoteActivateAccountReq, RemoteRefreshQuotasReq, RemoteStart5hReq,
+    PROTOCOL_VERSION, Provider, RemoteActivateAccountReq, RemoteRefreshQuotasReq, RemoteStart5hReq,
     RemoteToggleNotificationsReq, SubscribeTarget, WsClientMsg, WsServerMsg,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -72,7 +72,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(4);
 const BOOTSTRAP_IDLE_INTERVAL: Duration = Duration::from_secs(15);
-const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const GAP_REPAIR_DELAY: Duration = Duration::from_millis(500);
+const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOH_URL: &str = "https://cloudflare-dns.com/dns-query";
 const DOH_TIMEOUT: Duration = Duration::from_secs(6);
 const PIN_TTL: Duration = Duration::from_secs(120);
@@ -503,6 +504,25 @@ impl Shared {
         Ok(())
     }
 
+    async fn follow_watch(
+        &self,
+        generation: u64,
+        sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+        watched: &mut Option<(Provider, String)>,
+    ) -> Result<(), DisconnectReason> {
+        let next = self.current(generation, |_| self.state.watched_target())?;
+        if next != *watched {
+            if let Some((provider, session_id)) = watched.take() {
+                self.send(sock, WsClientMsg::UnwatchSession { provider, session_id }).await?;
+            }
+            if let Some((provider, session_id)) = next {
+                *watched = Some((provider, session_id.clone()));
+                self.send(sock, WsClientMsg::WatchSession { provider, session_id }).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn exchange(&self, generation: u64, mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, policy: &mut BackoffPolicy, bootstrap: &BootstrapSource) -> Result<(), DisconnectReason> {
         let greeting = timeout(HANDSHAKE_TIMEOUT, async {
             loop {
@@ -525,10 +545,13 @@ impl Shared {
         })?;
         policy.reset();
         let mut subscribed = targets.first().map(|t| t.thread_id.clone());
+        let mut watched: Option<(Provider, String)> = None;
         self.subscribe(&mut sock, targets).await?;
+        self.follow_watch(generation, &mut sock, &mut watched).await?;
         let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut next_poll, mut repoll, mut fetch) = (Instant::now(), false, None::<BootstrapFetch>);
+        let mut gap_repair_deadline: Option<Instant> = None;
         let mut liveness = SessionLiveness { idle_deadline: Instant::now() + IDLE_TIMEOUT, wake_probe: None };
         let (mut probe_id, mut last_seen) = (0u64, SystemTime::now());
         loop {
@@ -546,7 +569,7 @@ impl Shared {
                     }
                     let recv_at = Instant::now();
                     for f in &frames { if liveness.received(f, recv_at) { self.reset_backoff.store(false, Ordering::Release); } }
-                    let (targets, deselects, epoch_changed, ack_seen) = self.current(generation, |_| {
+                    let (targets, deselects, epoch_changed, ack_seen, has_gaps) = self.current(generation, |_| {
                         let (mut targets, mut deselects, mut epoch_changed, mut ack_seen) = (Vec::new(), false, false, false);
                         for f in frames {
                             match f {
@@ -561,21 +584,49 @@ impl Shared {
                                 Frame::UnreadableEvent(id) => targets.extend(self.state.resync_thread(&id)),
                             }
                         }
-                        (targets, deselects, epoch_changed, ack_seen)
+                        (targets, deselects, epoch_changed, ack_seen, self.state.has_gap_buffered())
                     })?;
+                    if has_gaps {
+                        gap_repair_deadline.get_or_insert_with(|| Instant::now() + GAP_REPAIR_DELAY);
+                    } else {
+                        gap_repair_deadline = None;
+                    }
                     if ack_seen { next_poll = Instant::now(); repoll = fetch.is_some(); }
                     if let Some(err) = trailing_err { return Err(err); }
                     self.subscribe(&mut sock, targets).await?;
-                    if epoch_changed { subscribed = None; }
+                    if epoch_changed {
+                        subscribed = None;
+                        watched = None;
+                        self.follow_watch(generation, &mut sock, &mut watched).await?;
+                    }
                     if deselects { self.follow_selection(generation, &mut sock, &mut subscribed).await?; }
                 }
+                _ = async { sleep_until(gap_repair_deadline.unwrap()).await }, if gap_repair_deadline.is_some() => {
+                    gap_repair_deadline = None;
+                    let targets = self.current(generation, |_| self.state.resync_gap_buffered())?;
+                    self.subscribe(&mut sock, targets).await?;
+                }
                 cmd = commands.recv() => self.send_raw_within(&mut sock, cmd.ok_or(DisconnectReason::ManualDisconnect)?, WRITE_TIMEOUT).await?,
-                changed = selected.changed() => { changed.map_err(|_| DisconnectReason::ManualDisconnect)?; self.follow_selection(generation, &mut sock, &mut subscribed).await?; }
+                changed = selected.changed() => {
+                    changed.map_err(|_| DisconnectReason::ManualDisconnect)?;
+                    self.follow_selection(generation, &mut sock, &mut subscribed).await?;
+                    self.follow_watch(generation, &mut sock, &mut watched).await?;
+                }
                 _ = ping.tick() => self.send(&mut sock, WsClientMsg::Ping { ts: unix_millis() }).await?,
                 _ = sleep_until(next_poll), if fetch.is_none() => { fetch = Some(bootstrap()); repoll = false; }
                 polled = in_flight(&mut fetch) => {
                     let changed = match polled {
-                        Ok(b) => { let c = self.current(generation, |_| self.state.apply_bootstrap(b))?; self.follow_selection(generation, &mut sock, &mut subscribed).await?; c }
+                        Ok(b) => {
+                            let (c, stale_targets) = self.current(generation, |_| {
+                                let c = self.state.apply_bootstrap(b);
+                                let stale = self.state.stale_selected_resync();
+                                (c, stale)
+                            })?;
+                            self.subscribe(&mut sock, stale_targets).await?;
+                            self.follow_selection(generation, &mut sock, &mut subscribed).await?;
+                            self.follow_watch(generation, &mut sock, &mut watched).await?;
+                            c
+                        }
                         Err(PollError::Unauthorized) => return Err(DisconnectReason::AuthRevoked),
                         Err(PollError::Unavailable) => false,
                     };
@@ -742,6 +793,29 @@ impl MobileCoreEngine {
         let control = self.shared.control();
         let before = self.shared.state.version();
         self.shared.state.select_thread((!thread_id.is_empty()).then(|| thread_id.into()));
+        let v = self.shared.state.version();
+        if v != before {
+            if let Some(sel) = &control.selection { sel.send_replace(()); }
+            drop(control);
+            (self.shared.on_change)(v);
+        }
+    }
+
+    pub fn watch_session(&self, provider: &str, session_id: &str) {
+        let target = if session_id.trim().is_empty() {
+            None
+        } else {
+            let p = match provider.trim().to_ascii_lowercase().as_str() {
+                "codex" => Some(Provider::Codex),
+                "claude" => Some(Provider::Claude),
+                "antigravity" => Some(Provider::Antigravity),
+                _ => None,
+            };
+            p.map(|p| (p, session_id.trim().to_owned()))
+        };
+        let control = self.shared.control();
+        let before = self.shared.state.version();
+        self.shared.state.watch_session(target);
         let v = self.shared.state.version();
         if v != before {
             if let Some(sel) = &control.selection { sel.send_replace(()); }

@@ -41,6 +41,10 @@ const CF_READY_WAIT: Duration = Duration::from_secs(25);
 const CF_REPROBE_WAIT: Duration = Duration::from_secs(10);
 const CF_POLL: Duration = Duration::from_millis(500);
 const CF_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const CF_TUNNEL_REVOKED_NEEDLE: &str = "Unauthorized: Tunnel not found";
+const CF_REVOKED_THRESHOLD: u32 = 3;
+const CF_REVOKED_MIN_SPAN: Duration = Duration::from_secs(5);
+const CF_MISSING_GRACE: Duration = Duration::from_secs(15);
 
 pub const REMOTE_CONFIG_FILE: &str = "remote_config.json";
 pub const TUNNEL_NOT_READY: &str = "Cloudflare tunnel has not reached the remote listener";
@@ -224,7 +228,40 @@ async fn read_cloudflare_url(stderr: &mut (impl tokio::io::AsyncBufRead + Unpin)
     found_url.ok_or_else(|| ("cloudflared did not publish a URL within 15 seconds".to_owned(), false))
 }
 
-async fn spawn_cloudflared_once(binary: &Path, origin: &str, metrics_addr: Option<&str>) -> Result<(Child, String), (String, bool)> {
+async fn watch_cloudflared_stderr(stderr: impl tokio::io::AsyncBufRead + Unpin, revoked: Arc<Notify>) {
+    watch_cloudflared_stderr_with_span(stderr, revoked, CF_REVOKED_MIN_SPAN).await;
+}
+
+async fn watch_cloudflared_stderr_with_span(
+    mut stderr: impl tokio::io::AsyncBufRead + Unpin,
+    revoked: Arc<Notify>,
+    min_span: Duration,
+) {
+    let (mut raw, mut revoked_hits, mut first_hit, mut notified) = (Vec::<u8>::new(), 0u32, None::<tokio::time::Instant>, false);
+    loop {
+        raw.clear();
+        match stderr.read_until(b'\n', &mut raw).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if notified { continue; }
+                let line = String::from_utf8_lossy(&raw);
+                if line.contains(CF_TUNNEL_REVOKED_NEEDLE) {
+                    revoked_hits = revoked_hits.saturating_add(1);
+                    let first = *first_hit.get_or_insert_with(tokio::time::Instant::now);
+                    if revoked_hits >= CF_REVOKED_THRESHOLD && first.elapsed() >= min_span {
+                        notified = true;
+                        revoked.notify_one();
+                    }
+                } else if line.contains("Registered tunnel connection") {
+                    revoked_hits = 0;
+                    first_hit = None;
+                }
+            }
+        }
+    }
+}
+
+async fn spawn_cloudflared_once(binary: &Path, origin: &str, metrics_addr: Option<&str>) -> Result<(Child, String, Arc<Notify>), (String, bool)> {
     let mut cmd = Command::new(binary);
     cmd.arg("tunnel");
     #[cfg(unix)] cmd.args(["--config", "/dev/null"]);
@@ -234,11 +271,12 @@ async fn spawn_cloudflared_once(binary: &Path, origin: &str, metrics_addr: Optio
         .spawn().map_err(|_| ("could not start cloudflared".to_owned(), false))?;
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let url = read_cloudflare_url(&mut stderr, Duration::from_secs(15)).await?;
-    tokio::spawn(async move { let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await; });
-    Ok((child, url))
+    let revoked = Arc::new(Notify::new());
+    tokio::spawn(watch_cloudflared_stderr(stderr, revoked.clone()));
+    Ok((child, url, revoked))
 }
 
-async fn spawn_cloudflared(binary: &Path, origin: &str, metrics_addr: Option<&str>) -> Result<(Child, String), String> {
+async fn spawn_cloudflared(binary: &Path, origin: &str, metrics_addr: Option<&str>) -> Result<(Child, String, Arc<Notify>), String> {
     match spawn_cloudflared_once(binary, origin, metrics_addr).await {
         Ok(ok) => Ok(ok),
         Err((_, true)) => {
@@ -555,6 +593,16 @@ async fn probe_local_quicktunnel_metrics(metrics_addr: &str, expected_url: &str)
     !host.is_empty() && format!("https://{host}") == expected_url
 }
 
+#[cfg(unix)]
+async fn is_pid_gone(pid: u32) -> bool {
+    if pid <= 1 { return true; }
+    let pid_s = pid.to_string();
+    matches!(
+        timeout(Duration::from_millis(500), Command::new("/bin/kill").args(["-0", &pid_s]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()).await,
+        Ok(Ok(st)) if !st.success()
+    )
+}
+
 async fn ps_matches(pid: u32, extra: &[&str], field: &str, pred: impl FnOnce(&str) -> bool) -> bool {
     #[cfg(unix)]
     {
@@ -599,13 +647,32 @@ async fn kill_persisted_cloudflare(sidecar_path: Option<&Path>) {
     }
 }
 
+fn is_http_101_upgrade(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"HTTP/1.1 101 ") { return false; }
+    let head_len = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(bytes.len().min(2048));
+    std::str::from_utf8(&bytes[..head_len])
+        .is_ok_and(|h| h.to_ascii_lowercase().contains("upgrade:"))
+}
+
+fn detect_101_upgrade(head: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    if is_http_101_upgrade(chunk) { return true; }
+    const MAX_HEAD: usize = 512;
+    if head.len() < MAX_HEAD {
+        let take = (MAX_HEAD - head.len()).min(chunk.len());
+        head.extend_from_slice(&chunk[..take]);
+        if is_http_101_upgrade(head) { return true; }
+    }
+    false
+}
+
 #[cfg(unix)]
 async fn forward_tcp_to_private_unix(tcp: &mut tokio::net::TcpStream, sock_path: &Path, expected_uid: u32) {
     use std::os::unix::fs::MetadataExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut buf, mut pending) = (vec![0u8; 16 * 1024], 0usize);
+    let (mut buf, mut pending, mut upgraded) = (vec![0u8; 16 * 1024], 0usize, false);
     // Keep the TCP socket open across app-side EOF so pooled HTTP/1.1 keep-alive requests are
     // replayed on a fresh unix connection or answered with a clean `503 Connection: close`.
+    // Never keep an upgraded WebSocket connection open or inject HTTP bytes into it after EOF.
     loop {
         let app = async {
             if !tokio::fs::symlink_metadata(sock_path).await.is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == expected_uid) { return None; }
@@ -616,7 +683,21 @@ async fn forward_tcp_to_private_unix(tcp: &mut tokio::net::TcpStream, sock_path:
         if pending > 0 && unix.write_all(&buf[..pending]).await.is_err() { break; }
         let next = {
             let ((mut tr, mut tw), (mut ur, mut uw)) = (tcp.split(), unix.split());
-            let mut down = std::pin::pin!(tokio::io::copy(&mut ur, &mut tw));
+            let down_upgraded = &mut upgraded;
+            let mut down = std::pin::pin!(async {
+                let (mut down_buf, mut head) = ([0u8; 16 * 1024], Vec::with_capacity(256));
+                loop {
+                    match ur.read(&mut down_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if !*down_upgraded && detect_101_upgrade(&mut head, &down_buf[..n]) {
+                                *down_upgraded = true;
+                            }
+                            if tw.write_all(&down_buf[..n]).await.is_err() { break; }
+                        }
+                    }
+                }
+            });
             let mut up = std::pin::pin!(async {
                 loop {
                     match tr.read(&mut buf).await {
@@ -630,6 +711,10 @@ async fn forward_tcp_to_private_unix(tcp: &mut tokio::net::TcpStream, sock_path:
                 _ = &mut down => Some(None),
             }
         };
+        if upgraded {
+            let _ = tcp.shutdown().await;
+            return;
+        }
         match next {
             None => { let _ = tcp.shutdown().await; return; }
             Some(Some(n)) => pending = n,
@@ -653,7 +738,7 @@ async fn run_tunnel_sidecar_inner(cloudflared_bin: &Path, sock_path: &Path, side
     let bridge_port = bridge.local_addr().map_err(|_| "could not read sidecar bridge port")?.port();
     let metrics_port = TcpListener::bind("127.0.0.1:0").await.and_then(|l| l.local_addr()).map_err(|_| "could not allocate metrics port")?.port();
     let metrics_addr = format!("127.0.0.1:{metrics_port}");
-    let (mut child, url) = spawn_cloudflared(cloudflared_bin, &format!("http://127.0.0.1:{bridge_port}"), Some(&metrics_addr)).await?;
+    let (mut child, url, revoked) = spawn_cloudflared(cloudflared_bin, &format!("http://127.0.0.1:{bridge_port}"), Some(&metrics_addr)).await?;
 
     let sidecar_pid = std::process::id();
     let record = QuickTunnelSidecar { pid: sidecar_pid, cloudflared_pid: child.id().unwrap_or(0), url, origin: format!("unix://{}", sock_path.display()), metrics_addr };
@@ -678,6 +763,12 @@ async fn run_tunnel_sidecar_inner(cloudflared_bin: &Path, sock_path: &Path, side
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
             },
             _ = child.wait() => break,
+            _ = revoked.notified() => {
+                eprintln!("cloudflared quick tunnel revoked by edge ({CF_TUNNEL_REVOKED_NEEDLE}); recycling sidecar");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
+            }
             _ = async { tokio::select! { _ = sigterm.recv() => {}, _ = sigint.recv() => {} } } => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -752,7 +843,7 @@ async fn start_or_adopt_cloudflare_unix(
 }
 
 enum CloudflareTunnel {
-    Ephemeral(Child),
+    Ephemeral { child: Child, revoked: Arc<Notify> },
     #[cfg(unix)] Detached { pid: u32, url: String, metrics_addr: String, sidecar: PathBuf },
 }
 
@@ -767,8 +858,8 @@ impl ManagedTunnel {
             TunnelMode::None => Ok((Self::None, None, false)),
             TunnelMode::Cloudflare => {
                 let bin = cf_bin.or_else(|| find_binary("cloudflared")).ok_or("cloudflared is not installed")?;
-                let (child, url) = spawn_cloudflared(&bin, &origin, None).await?;
-                Ok((Self::Cloudflare(CloudflareTunnel::Ephemeral(child)), Some(url), false))
+                let (child, url, revoked) = spawn_cloudflared(&bin, &origin, None).await?;
+                Ok((Self::Cloudflare(CloudflareTunnel::Ephemeral { child, revoked }), Some(url), false))
             }
             TunnelMode::TailscaleServe => {
                 let bin = find_binary("tailscale").ok_or(TAILSCALE_NOT_INSTALLED)?;
@@ -781,16 +872,37 @@ impl ManagedTunnel {
     async fn exited(&mut self, check_now: &Notify) -> String {
         match self {
             Self::None => std::future::pending().await,
-            Self::Cloudflare(CloudflareTunnel::Ephemeral(c)) => { let _ = c.wait().await; "cloudflared stopped unexpectedly".into() }
+            Self::Cloudflare(CloudflareTunnel::Ephemeral { child, revoked }) => {
+                tokio::select! {
+                    _ = child.wait() => "cloudflared stopped unexpectedly".into(),
+                    _ = revoked.notified() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        "Cloudflare quick tunnel expired on edge".into()
+                    }
+                }
+            }
             #[cfg(unix)]
             Self::Cloudflare(CloudflareTunnel::Detached { pid, url, metrics_addr, sidecar }) => {
-                let mut misses = 0u32;
+                let (mut misses, mut missing_since) = (0u32, None::<tokio::time::Instant>);
                 loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    if is_tunnel_sidecar_pid(*pid).await && probe_local_quicktunnel_metrics(metrics_addr, url).await { misses = 0; }
-                    else {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        () = check_now.notified() => {}
+                    }
+                    if is_tunnel_sidecar_pid(*pid).await && probe_local_quicktunnel_metrics(metrics_addr, url).await {
+                        misses = 0;
+                        missing_since = None;
+                    } else if is_pid_gone(*pid).await && read_sidecar(sidecar).await.is_none_or(|s| s.pid != *pid) {
+                        kill_persisted_cloudflare(Some(sidecar)).await;
+                        return "cloudflared stopped unexpectedly".into();
+                    } else {
                         misses += 1;
-                        if misses >= 3 { kill_persisted_cloudflare(Some(sidecar)).await; return "cloudflared stopped unexpectedly".into(); }
+                        let since = *missing_since.get_or_insert_with(tokio::time::Instant::now);
+                        if misses >= 3 && since.elapsed() >= CF_MISSING_GRACE {
+                            kill_persisted_cloudflare(Some(sidecar)).await;
+                            return "cloudflared stopped unexpectedly".into();
+                        }
                     }
                 }
             }
@@ -815,7 +927,7 @@ impl ManagedTunnel {
     async fn stop(&mut self) -> Result<(), String> {
         match std::mem::take(self) {
             Self::None => Ok(()),
-            Self::Cloudflare(CloudflareTunnel::Ephemeral(mut c)) => {
+            Self::Cloudflare(CloudflareTunnel::Ephemeral { child: mut c, .. }) => {
                 if c.id().is_some() { c.kill().await.map_err(|_| "could not stop cloudflared")?; }
                 Ok(())
             }
@@ -1234,16 +1346,90 @@ mod tunnel_tests {
         async fn cloudflared_is_reaped_on_stop_and_drop() {
             let cli = FakeCli::new("test \"$*\" = 'tunnel --config /dev/null --url http://127.0.0.1:54321 --no-autoupdate'\necho 'INF | https://unit-test.trycloudflare.com |' >&2\necho 'INF Registered tunnel connection connIndex=0' >&2\nexec sleep 60");
             for explicit_stop in [true, false] {
-                let (child, url) = spawn_cloudflared(&cli.0, "http://127.0.0.1:54321", None).await.unwrap();
+                let (child, url, revoked) = spawn_cloudflared(&cli.0, "http://127.0.0.1:54321", None).await.unwrap();
                 assert_eq!(url, "https://unit-test.trycloudflare.com");
                 let pid = child.id().unwrap().to_string();
                 let mut gw = RemoteGateway::default();
                 let (shutdown, mut stopped) = watch::channel(false);
-                *gw.running.get_mut() = Some(Running::spawn(async move { let _ = stopped.wait_for(|s| *s).await; Ok(()) }, shutdown, ManagedTunnel::Cloudflare(CloudflareTunnel::Ephemeral(child)), gw.status.clone(), gw.auth.clone(), gw.signals.clone()));
+                *gw.running.get_mut() = Some(Running::spawn(async move { let _ = stopped.wait_for(|s| *s).await; Ok(()) }, shutdown, ManagedTunnel::Cloudflare(CloudflareTunnel::Ephemeral { child, revoked }), gw.status.clone(), gw.auth.clone(), gw.signals.clone()));
                 if explicit_stop { timeout(Duration::from_secs(3), gw.stop()).await.expect("stop hung"); }
                 drop(gw);
                 timeout(Duration::from_secs(3), async { while Command::new("/bin/kill").args(["-0", &pid]).stderr(Stdio::null()).status().await.unwrap().success() { tokio::time::sleep(Duration::from_millis(15)).await; } }).await.expect("cloudflared survived");
             }
+        }
+
+        #[tokio::test]
+        async fn watch_cloudflared_stderr_debounces_revocation_across_time_and_handles_non_utf8() {
+            let (mut w, r) = tokio::io::duplex(1024);
+            let revoked = Arc::new(Notify::new());
+            let watcher = tokio::spawn(watch_cloudflared_stderr_with_span(BufReader::new(r), revoked.clone(), Duration::from_millis(80)));
+            // Invalid UTF-8 bytes must not kill the stderr drainer.
+            w.write_all(b"RAW \xff\xfe invalid utf8 line\n").await.unwrap();
+            // A single burst of 3 lines within <80ms must NOT trigger revocation.
+            for _ in 0..3 {
+                w.write_all(b"ERR Register tunnel error error=\"Unauthorized: Tunnel not found\"\n").await.unwrap();
+            }
+            assert!(timeout(Duration::from_millis(40), revoked.notified()).await.is_err());
+            // A successful registration resets both count and timer.
+            w.write_all(b"INF Registered tunnel connection connIndex=0\n").await.unwrap();
+            w.write_all(b"ERR Register tunnel error error=\"Unauthorized: Tunnel not found\"\n").await.unwrap();
+            w.write_all(b"ERR Connection terminated error=\"Unauthorized: Tunnel not found\"\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert!(timeout(Duration::from_millis(20), revoked.notified()).await.is_err());
+            // Third hit after min_span confirms persistent revocation.
+            w.write_all(b"ERR Register tunnel error error=\"Unauthorized: Tunnel not found\"\n").await.unwrap();
+            timeout(Duration::from_secs(1), revoked.notified()).await.expect("revocation missed");
+            // Pipe stays open and keeps draining after notify until EOF (no SIGPIPE).
+            w.write_all(b"INF trailing log line after notify\n").await.unwrap();
+            drop(w);
+            watcher.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn forward_tcp_to_private_unix_closes_upgraded_websocket_immediately_on_app_eof() {
+            assert!(is_http_101_upgrade(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
+            assert!(!is_http_101_upgrade(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+            let mut split_head = Vec::new();
+            assert!(!detect_101_upgrade(&mut split_head, b"HTTP/1.1 "));
+            assert!(detect_101_upgrade(&mut split_head, b"101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"));
+
+            let short = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let dir = PathBuf::from(format!("/tmp/nc-ws-{short}"));
+            let uid = ensure_private_socket_dir(&dir).unwrap();
+            let sock = dir.join("r.sock");
+            let unix_listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp_addr = tcp_listener.local_addr().unwrap();
+
+            let sock_for_proxy = sock.clone();
+            let proxy = tokio::spawn(async move {
+                let (mut tcp, _) = tcp_listener.accept().await.unwrap();
+                forward_tcp_to_private_unix(&mut tcp, &sock_for_proxy, uid).await;
+            });
+            let app = tokio::spawn(async move {
+                let (mut u, _) = unix_listener.accept().await.unwrap();
+                let mut req = [0u8; 512];
+                let _ = u.read(&mut req).await;
+                u.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+                // Immediately close the upstream WebSocket (e.g. server shutdown / WS drop).
+                let _ = u.shutdown().await;
+            });
+
+            let mut client = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+            client.write_all(b"GET /ws/chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let mut received = Vec::new();
+            let t0 = std::time::Instant::now();
+            timeout(Duration::from_secs(2), client.read_to_end(&mut received)).await
+                .expect("upgraded WebSocket TCP socket hung after upstream EOF")
+                .unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(1));
+            let text = String::from_utf8_lossy(&received);
+            assert!(text.starts_with("HTTP/1.1 101 Switching Protocols"));
+            assert!(!text.contains("503 Service Unavailable"), "leaked 503 into upgraded WebSocket stream: {text}");
+
+            app.await.unwrap();
+            proxy.await.unwrap();
+            let _ = fs::remove_dir_all(&dir);
         }
 
         #[tokio::test]

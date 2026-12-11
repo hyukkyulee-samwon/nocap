@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
-import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, ProviderCapabilities, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
+import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, ProviderCapabilities, ProviderKind, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
 
 export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
 const IMMEDIATE = new Set<HarnessEvent['payload']['kind']>(['turn_started', 'turn_completed', 'approval_opened', 'approval_resolved', 'thread_updated', 'error']);
@@ -204,13 +204,23 @@ const without = <T,>(rec: Record<string, T>, ids: string[]) => {
   const next = { ...rec }; for (const id of ids) delete next[id]; return next;
 };
 
-export function useHarnessStream(threadId: string | null, extraThreadIds?: string[] | ((id: string) => void), onMissing?: (id: string) => void, isVisible?: (thread: HarnessThreadSummary) => boolean) {
+export interface WatchedSessionTarget { provider: ProviderKind; sessionId: string; }
+
+export function useHarnessStream(
+  threadId: string | null,
+  extraThreadIds?: string[] | ((id: string) => void),
+  onMissing?: (id: string) => void,
+  isVisible?: (thread: HarnessThreadSummary) => boolean,
+  watchedSession?: WatchedSessionTarget | null,
+) {
   const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds, missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]), [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]), [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
   const [snapshotsById, setSnapshots] = useState<Record<string, StudioSnapshot>>({}), [syncedById, setSynced] = useState<Record<string, boolean>>({}), [errorsById, setErrors] = useState<Record<string, string>>({});
+  const [watchedTranscript, setWatchedTranscript] = useState<RemoteSessionTranscript | null>(null);
   const [connected, setConnected] = useState(false), [connectionError, setConnectionError] = useState(''), [indexLoaded, setIndexLoaded] = useState(false);
   const refreshRef = useRef<() => Promise<void>>(async () => {}), refresh = useCallback(() => refreshRef.current(), []);
   const linkRef = useRef<Link>(offline), sessionsRef = useRef(new Map<string, ReturnType<typeof openThread>>()), missingRef = useRef(missingHandler);
+  const watchTargetRef = useRef<WatchedSessionTarget | null>(null), sentWatchRef = useRef<WatchedSessionTarget | null>(null);
   useLayoutEffect(() => { missingRef.current = missingHandler; }, [missingHandler]);
   const listVersion = useRef(0), indexRef = useRef(new Map<string, HarnessThreadSummary>());
   const replaceIndex = useCallback((list: HarnessThreadSummary[]) => {
@@ -245,7 +255,7 @@ export function useHarnessStream(threadId: string | null, extraThreadIds?: strin
       }).catch(() => {}).finally(() => { indexReq = undefined; }));
     };
     const loadCaps = async () => { const v = ++capsVer; try { const c = await api.getHarnessCapabilities(); if (!disposed && v === capsVer) setCapabilities(c); } catch (e) { if (!disposed && v === capsVer) setConnectionError(String(e)); } };
-    const down = () => { greeted = false; for (const s of sessions.values()) s.disconnected(); setSynced({}); setConnected(false); };
+    const down = () => { greeted = false; sentWatchRef.current = null; for (const s of sessions.values()) s.disconnected(); setSynced({}); setConnected(false); };
     const connect = () => {
       if (disposed) return;
       const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/chat');
@@ -259,14 +269,25 @@ export function useHarnessStream(threadId: string | null, extraThreadIds?: strin
           serverEpoch = msg.epoch; retry = 0; ++listVersion.current; ++capsVer; greeted = true;
           setCapabilities(msg.capabilities); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
           for (const s of Array.from(sessions.values())) s.hello(msg.threads, changed);
+          const wt = watchTargetRef.current;
+          if (wt) { sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId }); }
         } else if (msg.op === 'snapshot') sessions.get(msg.snapshot.thread.thread_id)?.snapshot(msg.snapshot);
+        else if (msg.op === 'session_snapshot') {
+          const tr = msg.transcript, wt = watchTargetRef.current;
+          if (wt && wt.provider === tr.provider && wt.sessionId === tr.id) {
+            setWatchedTranscript(prev => {
+              if (prev && prev.provider === tr.provider && prev.id === tr.id && (tr.revision ?? 0) > 0 && (prev.revision ?? 0) > (tr.revision ?? 0)) return prev;
+              return tr;
+            });
+          }
+        }
         else if (msg.op === 'event') {
           const s = sessions.get(msg.event.thread_id);
           if (s) s.receive(msg.event); else if (msg.event.payload.kind === 'thread_updated') noteThread({ ...msg.event.payload.thread, last_seq: msg.event.seq });
         } else if (msg.op === 'history_expired') sessions.get(msg.thread_id)?.expired(msg.epoch);
         else if (msg.op === 'cook_order_updated') setCookOrder(msg.cook_order);
         else if (msg.op === 'command_ack' && !msg.ok) { const m = msg.error ?? msg.command_id; if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.error, m); else setConnectionError(m); }
-        else if (msg.op === 'error') { if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.code, msg.message, true); else setConnectionError(msg.message); }
+        else if (msg.op === 'error') { if (msg.code === 'session_not_found') return; if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.code, msg.message, true); else setConnectionError(msg.message); }
       };
       ws.onerror = () => ws.close();
       ws.onclose = () => { if (disposed || ws !== socket) return; down(); clearTimeout(reconnTimer); reconnTimer = window.setTimeout(connect, Math.min(15000, 500 * 2 ** retry++)); };
@@ -308,7 +329,22 @@ export function useHarnessStream(threadId: string | null, extraThreadIds?: strin
       sessions.set(id, s); if (linkRef.current.ready()) void s.sync();
     }
   }, [openIds, noteThread]);
-  useEffect(() => () => { const s = sessionsRef.current, ids = Array.from(s.keys()); for (const x of s.values()) x.dispose(); s.clear(); if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids }); }, []);
+  const watchProvider = watchedSession?.provider ?? null, watchId = watchedSession?.sessionId ?? null;
+  useEffect(() => {
+    const next: WatchedSessionTarget | null = watchProvider && watchId ? { provider: watchProvider, sessionId: watchId } : null;
+    watchTargetRef.current = next;
+    const prev = sentWatchRef.current;
+    if (prev && (!next || prev.provider !== next.provider || prev.sessionId !== next.sessionId)) {
+      if (linkRef.current.ready()) linkRef.current.send({ op: 'unwatch_session', provider: prev.provider, session_id: prev.sessionId });
+      sentWatchRef.current = null;
+    }
+    setWatchedTranscript(cur => (next && cur && cur.provider === next.provider && cur.id === next.sessionId ? cur : null));
+    if (next && linkRef.current.ready() && (!sentWatchRef.current || sentWatchRef.current.provider !== next.provider || sentWatchRef.current.sessionId !== next.sessionId)) {
+      sentWatchRef.current = next;
+      linkRef.current.send({ op: 'watch_session', provider: next.provider, session_id: next.sessionId });
+    }
+  }, [watchProvider, watchId]);
+  useEffect(() => () => { const s = sessionsRef.current, ids = Array.from(s.keys()); for (const x of s.values()) x.dispose(); s.clear(); if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids }); const w = sentWatchRef.current; if (w) { linkRef.current.send({ op: 'unwatch_session', provider: w.provider, session_id: w.sessionId }); sentWatchRef.current = null; } }, []);
   useEffect(() => { setConnectionError(''); }, [openKey]);
   const lastSeenSeq = useRef(new Map<string, { epoch: string; seq: number }>()), [unreadDoneIds, setUnread] = useState<Set<string>>(() => new Set());
   useLayoutEffect(() => {
@@ -332,5 +368,6 @@ export function useHarnessStream(threadId: string | null, extraThreadIds?: strin
   return {
     capabilities, threads, cookOrder, connected, refresh, remember, error: connectionError || (threadId ? errorsById[threadId] ?? '' : ''),
     synchronized: !!own && !!threadId && !!syncedById[threadId], snapshot: own, snapshotsById, synchronizedById: syncedById, errorsById, connectionError, indexLoaded, unreadDoneIds, markRead,
+    watchedTranscript,
   };
 }

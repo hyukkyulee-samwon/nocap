@@ -116,6 +116,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativePair", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativePair),
             m!("nativeSendCommand", "(JLjava/lang/String;)Z", Java_com_nocap_mobile_core_NativeCore_nativeSendCommand),
             m!("nativeSelectThread", "(JLjava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeSelectThread),
+            m!("nativeWatchSession", "(JLjava/lang/String;Ljava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeWatchSession),
             m!("nativeDrainState", "(J)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDrainState),
             m!("nativeDestroy", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDestroy),
             m!("nativeVersion", "()Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeVersion),
@@ -213,6 +214,11 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSendCommand(m
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSelectThread(mut env: JNIEnv, _c: JClass, handle: jlong, tid: JString) {
     with_handle(handle, (), |e| if let (Some(e), Some(id)) = (e, jstr(&mut env, &tid)) { e.select_thread(&id); });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeWatchSession(mut env: JNIEnv, _c: JClass, handle: jlong, provider: JString, sid: JString) {
+    with_handle(handle, (), |e| if let (Some(e), Some(p), Some(s)) = (e, jstr(&mut env, &provider), jstr(&mut env, &sid)) { e.watch_session(&p, &s); });
 }
 
 #[unsafe(no_mangle)]

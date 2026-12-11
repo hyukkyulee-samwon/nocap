@@ -130,7 +130,8 @@ internal object TranscriptRules {
      * only metadata; drawn, they are empty cards.
      */
     fun visible(item: ChatItem): Boolean =
-        (item.role != "system" || item.kind == "error") && !isFocus(item) &&
+        (item.role != "system" || item.kind == "error" || (item.kind == "artifact" && item.text.isNotBlank())) &&
+            !isFocus(item) &&
             !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
 
     private fun isFocus(item: ChatItem) = item.kind == "artifact" && item.title == "focus"
