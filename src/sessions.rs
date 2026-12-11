@@ -66,6 +66,7 @@ pub struct SessionSummary {
     pub updated_at: DateTime<Utc>,
     pub status: String,
     pub message_count: usize,
+    #[serde(default)] pub revision: u64,
     pub model: Option<String>,
     pub native_app: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_label: Option<String>,
@@ -211,6 +212,14 @@ fn slice_turn_tail(buf: &[u8], full_len: u64) -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
+fn read_turn_tail(mut file: File, len: u64) -> io::Result<String> {
+    let start = len.saturating_sub(TURN_TAIL_BYTES as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut buf)?;
+    Ok(slice_turn_tail(&buf, len))
+}
+
 fn scan_transcript(
     path: &Path, full_scan: bool, head_bytes: usize, tail_bytes: usize, want_tail: bool,
     mut pred: impl FnMut(&str) -> bool, mut on_line: impl FnMut(&str),
@@ -243,12 +252,7 @@ fn scan_transcript(
             if pred(&line) { on_line(&line); }
         }
         return Ok(if want_tail {
-            let mut file = reader.into_inner();
-            let start = len.saturating_sub(TURN_TAIL_BYTES as u64);
-            file.seek(SeekFrom::Start(start))?;
-            let mut buf = Vec::with_capacity((len - start) as usize);
-            file.take(len - start).read_to_end(&mut buf)?;
-            Some(slice_turn_tail(&buf, len))
+            Some(read_turn_tail(reader.into_inner(), len)?)
         } else { None });
     }
     let mut buf = vec![0u8; head_bytes];
@@ -461,55 +465,110 @@ fn claude_extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     trim_ne(&rest[..rest.find(&close)?])
 }
 
-fn claude_observe_task_notifications(value: &Value, pending: &mut HashMap<String, DateTime<Utc>>) {
+fn only_task_notifications(text: &str) -> bool {
+    let mut rest = text.trim();
+    while let Some(block) = rest.strip_prefix("<task-notification>") {
+        let Some((_, after)) = block.split_once("</task-notification>") else { return false };
+        rest = after.trim();
+        if rest.is_empty() { return true; }
+    }
+    false
+}
+
+fn claude_notification_content(content: &ContentField<'_>) -> bool {
+    match content {
+        ContentField::S(text) => only_task_notifications(text),
+        ContentField::A(items) => !items.is_empty() && items.iter().all(|item| {
+            matches!(item, ContentItem::B(b) if OptStr::get(&b.kind).is_none_or(|k| k == "text")
+                && OptStr::get(&b.text).is_some_and(only_task_notifications))
+        }),
+        _ => false,
+    }
+}
+
+fn claude_observe_task_notifications(value: &Value, work: &mut ClaudeWork) {
     match value {
-        Value::String(text) if text.contains("<task-notification>") => {
+        Value::String(text) => {
             for block in text.split("<task-notification>").skip(1) {
-                let block = block.split("</task-notification>").next().unwrap_or(block);
+                let Some((block, _)) = block.split_once("</task-notification>") else { continue };
                 if let Some(id) = claude_extract_xml_tag(block, "task-id")
-                    && !claude_extract_xml_tag(block, "status").is_some_and(|s| ["running", "in_progress", "pending", "started"].iter().any(|k| s.eq_ignore_ascii_case(k)))
-                { pending.remove(id); }
+                    && claude_extract_xml_tag(block, "status").is_some_and(|s| {
+                        matches!(s.to_ascii_lowercase().as_str(), "completed" | "failed" | "error" | "canceled" | "cancelled" | "killed" | "stopped" | "timed_out")
+                    })
+                {
+                    work.pending.remove(id);
+                    work.output_paths.remove(id);
+                    work.closed.insert(id.to_owned());
+                }
             }
         }
-        Value::Array(items) => items.iter().for_each(|v| claude_observe_task_notifications(v, pending)),
+        Value::Array(items) => items.iter().for_each(|v| claude_observe_task_notifications(v, work)),
         Value::Object(map) => for (k, v) in map {
-            if matches!(k.as_str(), "content" | "text" | "message") { claude_observe_task_notifications(v, pending); }
+            if matches!(k.as_str(), "content" | "text" | "message") { claude_observe_task_notifications(v, work); }
         },
         _ => {}
     }
 }
 
-fn claude_has_recent_subagent_file(path: &Path, now: DateTime<Utc>) -> bool {
+fn claude_has_recent_subagent_file(path: &Path, now: DateTime<Utc>, closed: &HashSet<String>) -> bool {
     fs::read_dir(path.with_extension("").join("subagents")).ok().is_some_and(|rd| {
-        rd.flatten().any(|e| { let p = e.path(); p.extension().is_some_and(|x| x == "jsonl") && file_modified_within(&p, now, LIVE_ACTIVITY_SECS) })
+        rd.flatten().any(|e| {
+            let p = e.path();
+            p.extension().is_some_and(|x| x == "jsonl")
+                && !p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("agent-")).is_some_and(|id| closed.contains(id))
+                && file_modified_within(&p, now, LIVE_ACTIVITY_SECS)
+        })
     })
 }
 
 #[derive(Default)]
-struct ClaudeWork { newest_pending: Option<DateTime<Utc>>, output_paths: Vec<PathBuf> }
+struct ClaudeWork {
+    pending: HashMap<String, DateTime<Utc>>,
+    output_paths: HashMap<String, Vec<PathBuf>>,
+    unkeyed_paths: Vec<PathBuf>,
+    closed: HashSet<String>,
+}
+
+impl ClaudeWork {
+    fn launch(&mut self, id: Option<&str>, path: Option<&str>, ts: DateTime<Utc>) {
+        if let Some(id) = id {
+            self.closed.remove(id);
+            self.pending.insert(id.to_owned(), ts);
+            if let Some(path) = path {
+                self.output_paths.entry(id.to_owned()).or_default().push(path.into());
+            }
+        } else if let Some(path) = path {
+            self.unkeyed_paths.push(path.into());
+        }
+    }
+}
 
 fn parse_claude_work(tail: &str, mtime: DateTime<Utc>) -> ClaudeWork {
-    let (mut pending, mut output_paths) = (HashMap::new(), Vec::new());
+    let mut work = ClaudeWork::default();
     for line in tail.lines() {
-        if !["toolUseResult", "<task-notification>", "backgroundTaskId", "async_launched"].iter().any(|k| line.contains(k)) { continue; }
+        if !line.contains("toolUseResult") && !line.contains("<task-notification>") { continue; }
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
+        if val_str(&obj, "type") == Some("assistant") || obj.pointer("/message/role").and_then(Value::as_str) == Some("assistant") { continue; }
         let ts = event_time(&obj, mtime);
         if let Some(tur) = obj.get("toolUseResult").filter(|v| v.is_object()) {
-            if tur.get("isAsync").and_then(Value::as_bool) == Some(true) || tur.get("status").and_then(Value::as_str) == Some("async_launched") {
-                if let Some(id) = val_str(tur, "agentId") { pending.insert(id.to_owned(), ts); }
-                if let Some(out) = val_str(tur, "outputFile") { output_paths.push(PathBuf::from(out)); }
+            let agent_id = val_str(tur, "agentId");
+            let task_id = val_str(tur, "backgroundTaskId");
+            if tur.get("isAsync").and_then(Value::as_bool) == Some(true) || val_str(tur, "status") == Some("async_launched") {
+                work.launch(agent_id.or(task_id), val_str(tur, "outputFile"), ts);
             }
-            if let Some(id) = val_str(tur, "backgroundTaskId") { pending.insert(id.to_owned(), ts); }
-            if let Some(out) = val_str(tur, "backgroundOutputPath") { output_paths.push(PathBuf::from(out)); }
+            if task_id.is_some() || tur.get("backgroundOutputPath").is_some() {
+                work.launch(task_id.or(agent_id), val_str(tur, "backgroundOutputPath"), ts);
+            }
         }
-        claude_observe_task_notifications(&obj, &mut pending);
+        claude_observe_task_notifications(&obj, &mut work);
     }
-    ClaudeWork { newest_pending: pending.into_values().max(), output_paths }
+    work
 }
 
 fn claude_pending_state(work: &ClaudeWork, recent_sub: bool, now: DateTime<Utc>, age: i64) -> (bool, bool) {
-    let bg = work.output_paths.iter().any(|p| file_modified_within(p, now, LIVE_ACTIVITY_SECS));
-    let pend = work.newest_pending.is_some_and(|t| (now - t).num_seconds() <= PENDING_TASK_MAX_SECS);
+    let bg = work.output_paths.values().flatten().chain(&work.unkeyed_paths)
+        .any(|p| file_modified_within(p, now, LIVE_ACTIVITY_SECS));
+    let pend = work.pending.values().any(|&t| (now - t).num_seconds() <= PENDING_TASK_MAX_SECS);
     (recent_sub || bg || (pend && age <= PENDING_TASK_MAX_SECS), pend || recent_sub || bg)
 }
 
@@ -623,10 +682,18 @@ fn extract_live_activity(provider: ProviderKind, tail: &str) -> Option<String> {
 fn latest_turn_event_from_line(provider: ProviderKind, line: &str, mtime: DateTime<Utc>) -> Option<TurnEvent> {
     if provider != ProviderKind::Antigravity && !line.contains("\"type\"") { return None; }
     let row: TranscriptRow<'_> = serde_json::from_str(line).ok()?;
+    turn_event_from_row(provider, &row, mtime)
+}
+
+fn turn_event_from_row(provider: ProviderKind, row: &TranscriptRow<'_>, mtime: DateTime<Utc>) -> Option<TurnEvent> {
     let kind = OptStr::get(&row.kind).unwrap_or("");
     let ts_raw = OptStr::get(&row.timestamp).or_else(|| OptStr::get(&row.created_at));
     let mut completed = false;
     let window = match provider {
+        ProviderKind::Claude if row.is_meta.as_ref().and_then(Value::as_bool) == Some(true)
+            || row.is_sidechain.as_ref().and_then(Value::as_bool) == Some(true)
+            || (kind == "user" && row.message.as_ref().and_then(|m| m.content.as_ref()).or(row.content.as_ref())
+                .is_some_and(claude_notification_content)) => return None,
         ProviderKind::Claude => match kind {
             "system" if matches!(OptStr::get(&row.subtype), Some("stop_hook_summary" | "turn_duration")) => { completed = true; None }
             "assistant" => {
@@ -640,26 +707,33 @@ fn latest_turn_event_from_line(provider: ProviderKind, line: &str, mtime: DateTi
         },
         ProviderKind::Codex => {
             let ptype = row.payload.as_ref().and_then(|p| OptStr::get(&p.kind)).unwrap_or("");
-            if matches!(kind, "token_usage_record" | "turn_context" | "session_meta")
-                || matches!(ptype, "token_count" | "thread_settings_applied" | "rate_limits")
-            { return None; }
             let phase = row.payload.as_ref().and_then(|p| OptStr::get(&p.phase));
-            completed = matches!(ptype, "task_complete" | "final_answer")
-                || (matches!((kind, ptype), ("response_item", "message") | ("event_msg", "agent_message")) && phase == Some("final_answer"));
-            (!completed && ptype != "turn_aborted").then_some(LIVE_ACTIVITY_SECS)
+            match (kind, ptype) {
+                ("event_msg", "task_complete" | "final_answer") | ("response_item", "final_answer") => { completed = true; None }
+                ("event_msg", "turn_aborted") => None,
+                ("response_item", "message") if row.payload.as_ref().and_then(|p| OptStr::get(&p.role))
+                    .is_some_and(|role| !matches!(role, "user" | "assistant")) => return None,
+                ("response_item", "message") | ("event_msg", "agent_message") => {
+                    completed = phase == Some("final_answer");
+                    (!completed).then_some(LIVE_ACTIVITY_SECS)
+                }
+                ("event_msg", "user_message" | "agent_reasoning")
+                | ("response_item", "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" | "reasoning") => Some(LIVE_ACTIVITY_SECS),
+                _ => return None,
+            }
         }
         ProviderKind::Antigravity => match kind {
             "" => return None,
             "ERROR_MESSAGE" => None,
             "PLANNER_RESPONSE" => {
-                let has_tools = row.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+                let has_tools = antigravity_has_non_notify_tool_calls(row.tool_calls.as_deref());
                 let has_text = row.content.as_ref().and_then(|c| c.extract_text(false)).is_some();
                 let blocking_notify = antigravity_is_blocking_notify(row.tool_calls.as_deref());
-                completed = (!has_tools && has_text) || blocking_notify;
+                completed = !antigravity_running(row) && ((!has_tools && has_text) || blocking_notify);
                 (!completed).then_some(LIVE_ACTIVITY_SECS)
             }
             "GENERIC" => Some(LIVE_ACTIVITY_SECS),
-            _ if OptStr::get(&row.status).is_some_and(|s| s.eq_ignore_ascii_case("RUNNING") || s.eq_ignore_ascii_case("PENDING")) => Some(LIVE_ACTIVITY_SECS),
+            _ if antigravity_running(row) => Some(LIVE_ACTIVITY_SECS),
             "USER_INPUT" => Some(20),
             _ => return None,
         },
@@ -667,45 +741,21 @@ fn latest_turn_event_from_line(provider: ProviderKind, line: &str, mtime: DateTi
     Some(TurnEvent { activity: window.map(|w| (parse_rfc3339_utc(ts_raw, mtime), w)), completed })
 }
 
-/// Returns true when the tail ends with `GENERIC` ack rows belonging to a completed blocking `notify_user` turn.
-fn antigravity_trailing_notify_completion(tail: &str) -> bool {
-    let mut trailing_generics = 0usize;
-    for line in tail.lines().rev() {
-        let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line) else { continue };
-        match OptStr::get(&row.kind).unwrap_or("") {
-            "" => continue,
-            "GENERIC" => {
-                if OptStr::get(&row.status).is_some_and(|s| s.eq_ignore_ascii_case("RUNNING") || s.eq_ignore_ascii_case("PENDING")) {
-                    return false;
-                }
-                if line.contains(TASK_START) {
-                    return false;
-                }
-                trailing_generics += 1;
-            }
-            "PLANNER_RESPONSE" => {
-                if trailing_generics == 0 { return false; }
-                let call_count = row.tool_calls.as_ref().map_or(0, Vec::len);
-                return trailing_generics <= call_count && antigravity_is_blocking_notify(row.tool_calls.as_deref());
-            }
-            _ => return false,
-        }
-    }
-    false
+fn antigravity_running(row: &TranscriptRow<'_>) -> bool {
+    OptStr::get(&row.status).is_some_and(|s| s.eq_ignore_ascii_case("RUNNING") || s.eq_ignore_ascii_case("PENDING"))
 }
 
 impl TurnFacts {
-    fn from_tail(provider: ProviderKind, tail: &str, mtime: SystemTime) -> Self {
+    fn from_tail(provider: ProviderKind, tail: &str, mtime: SystemTime, path: &Path) -> Self {
         let mtime = system_time_to_utc(mtime);
-        let pending = match provider {
-            ProviderKind::Codex => PendingWork::Codex,
-            ProviderKind::Claude => PendingWork::Claude(parse_claude_work(tail, mtime)),
-            ProviderKind::Antigravity => PendingWork::Antigravity(parse_antigravity_work(tail, mtime)),
-        };
-        let mut event = if provider == ProviderKind::Antigravity && antigravity_trailing_notify_completion(tail) {
-            TurnEvent { activity: None, completed: true }
+        let (pending, mut event) = if provider == ProviderKind::Antigravity {
+            let conv_id = path.ancestors().nth(3).filter(|_| path.ends_with(ANTIGRAVITY_TRANSCRIPT))
+                .and_then(Path::file_name).and_then(|s| s.to_str());
+            let (work, event) = parse_antigravity_work(tail, mtime, conv_id);
+            (PendingWork::Antigravity(work), event)
         } else {
-            tail.lines().rev().find_map(|l| latest_turn_event_from_line(provider, l, mtime)).unwrap_or_default()
+            let pending = if provider == ProviderKind::Claude { PendingWork::Claude(parse_claude_work(tail, mtime)) } else { PendingWork::Codex };
+            (pending, tail.lines().rev().find_map(|l| latest_turn_event_from_line(provider, l, mtime)).unwrap_or_default())
         };
         if provider == ProviderKind::Antigravity && event.completed && antigravity_is_cron_turn(tail) { event.completed = false; }
         let live_activity = (!event.completed).then(|| extract_live_activity(provider, tail)).flatten();
@@ -720,7 +770,7 @@ impl TurnFacts {
             PendingWork::Codex if age > LIVE_ACTIVITY_SECS => return inactive,
             PendingWork::Codex => (false, false),
             PendingWork::Claude(work) => {
-                let recent = claude_has_recent_subagent_file(path, now);
+                let recent = claude_has_recent_subagent_file(path, now, &work.closed);
                 if age > PENDING_TASK_MAX_SECS && !recent { return inactive; }
                 claude_pending_state(work, recent, now, age)
             }
@@ -730,7 +780,7 @@ impl TurnFacts {
                 {
                     return inactive;
                 }
-                antigravity_pending_state(work, path, now, age)
+                antigravity_pending_state(work, path, now, age, self.event.completed)
             }
         };
         let active_event = self.event.activity.is_some_and(|(ts, w)| age <= w && (now - ts).num_seconds() <= w);
@@ -902,9 +952,18 @@ fn antigravity_workspace_path(uris: &str) -> Option<String> {
 // --- Message accumulator, file version cache, and path hints ---
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileVersion { modified: SystemTime, len: u64 }
+struct FileVersion { modified: SystemTime, len: u64, identity: (u64, u64) }
 impl FileVersion {
-    fn from_metadata(m: fs::Metadata) -> io::Result<Self> { Ok(Self { modified: m.modified()?, len: m.len() }) }
+    fn from_metadata(m: fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev() as u64, m.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0);
+        Ok(Self { modified: m.modified()?, len: m.len(), identity })
+    }
     fn of(path: &Path) -> Option<Self> { fs::metadata(path).ok().and_then(|m| Self::from_metadata(m).ok()) }
 }
 
@@ -996,7 +1055,7 @@ impl MessageAcc {
                     last_user_message: Some(clean_snippet(&last_user, 140)),
                     last_assistant_message: self.last_assistant.map(|t| clean_snippet(&t, 160)),
                     updated_at: self.last_ts.unwrap_or_else(|| system_time_to_utc(mtime)),
-                    status: String::new(), message_count: self.count, model, native_app: native_app.into(),
+                    revision: 0, status: String::new(), message_count: self.count, model, native_app: native_app.into(),
                     profile_label: None, is_background_worker, turn_completed: false, cli_resumable, live_activity: None,
                 },
             },
@@ -1044,7 +1103,9 @@ fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -
     });
     let mut map = MAP.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     let key = (provider, id.to_owned());
-    if let Some((prev, rev)) = map.get(&key) && *prev == fp {
+    if let Some((prev, rev)) = map.get(&key)
+        && (*prev == fp || (fp.version.modified, fp.version.len) < (prev.version.modified, prev.version.len))
+    {
         return *rev;
     }
     let rev = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1615,39 +1676,74 @@ fn antigravity_cli_resumable(transcript: &Path, id: &str) -> bool {
     }
 }
 
+fn task_id_delimiter(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && !matches!(c, '/' | '-' | '_')
+}
+
 fn antigravity_task_id(text: &str) -> Option<&str> {
-    let id = text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '-' | '_')).next()?;
+    let id = text.split(task_id_delimiter).next()?;
     let (conv, num) = id.split_once("/task-")?;
     (is_valid_session_id(conv) && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
+const AG_TERMINAL_NOTICES: &[&str] = &[
+    "Tool execution was canceled", "Killed task", "killed task", "Task cancelled", "Task canceled", "terminated",
+];
+
 #[derive(Default)]
-struct AntigravityWork { tasks: HashMap<String, DateTime<Utc>>, children: HashMap<uuid::Uuid, DateTime<Utc>> }
+struct AntigravityWork {
+    tasks: HashMap<String, (DateTime<Utc>, usize)>,
+    turn: usize,
+    children: HashMap<uuid::Uuid, DateTime<Utc>>,
+}
 
 impl AntigravityWork {
-    fn record_child(&mut self, id: &str, ts: DateTime<Utc>) {
-        if let Ok(u) = uuid::Uuid::parse_str(id) { self.children.entry(u).and_modify(|t| *t = (*t).max(ts)).or_insert(ts); }
-    }
-    fn observe(&mut self, value: &Value, generic: bool, ts: DateTime<Utc>) {
-        match value {
-            Value::Object(fields) => {
-                if let Some(id) = fields.get("conversationId").and_then(Value::as_str) { self.record_child(id, ts); }
-                fields.values().for_each(|v| self.observe(v, generic, ts));
-            }
-            Value::Array(items) => items.iter().for_each(|v| self.observe(v, generic, ts)),
-            Value::String(text) => {
-                for f in text.split("\"conversationId\"").skip(1) {
-                    if let Some((id, _)) = f.trim_start().strip_prefix(':').and_then(|v| v.trim_start().strip_prefix('"')).and_then(|v| v.split_once('"')) { self.record_child(id, ts); }
-                }
-                if generic { for t in text.split(TASK_START).skip(1).filter_map(antigravity_task_id) { self.tasks.insert(t.to_owned(), ts); } }
-                for ev in text.split("Task id \"").skip(1) { if let Some((id, _)) = ev.split_once("\" finished") { self.tasks.remove(id); } }
-                if !text.contains("still running") && (text.contains("finished") || text.contains("Command exited") || text.contains("exited with")) {
-                    for s in text.split("sender=").skip(1) { if let Some(id) = antigravity_task_id(s.trim_start_matches(['"', '\''])) { self.tasks.remove(id); } }
-                }
-                if ["Killed task", "killed task", "Task cancelled", "terminated"].iter().any(|k| text.contains(k)) { self.tasks.retain(|id, _| !text.contains(id.as_str())); }
-            }
-            _ => {}
+    fn record_child(&mut self, value: &Value, ts: DateTime<Utc>) {
+        if let Some(id) = val_str(value, "conversationId").and_then(|s| uuid::Uuid::parse_str(s).ok()) {
+            self.children.entry(id).and_modify(|t| *t = (*t).max(ts)).or_insert(ts);
         }
+    }
+
+    fn observe(&mut self, row: &Value, kind: &str, ts: DateTime<Utc>, conv_id: Option<&str>) -> bool {
+        let generic = kind == "GENERIC";
+        if generic && let Some(result) = row.get("tool_result") {
+            self.record_child(result, ts);
+        }
+        let mut launched = false;
+        for text in ["content", "tool_result"].iter().filter_map(|key| row.get(key)?.as_str()) {
+            let output = text.trim();
+            let output = output.strip_prefix("Tool result:").or_else(|| output.strip_prefix("Tool output:"))
+                .unwrap_or(output).trim_start();
+            if generic {
+                if let Some(id) = output.strip_prefix(TASK_START).and_then(antigravity_task_id)
+                    && conv_id.filter(|s| !s.is_empty()).is_none_or(|expected| id.split_once('/').is_some_and(|(c, _)| c == expected))
+                {
+                    self.tasks.insert(id.to_owned(), (ts, self.turn));
+                    launched = true;
+                }
+                if output.starts_with('{') && output.contains("conversationId")
+                    && let Ok(result) = serde_json::from_str::<Value>(output)
+                {
+                    self.record_child(&result, ts);
+                }
+            }
+            for notice in output.split("Task id \"").skip(1) {
+                if let Some((id, suffix)) = notice.split_once('"')
+                    && [" finished", " was canceled", " was cancelled", " failed", " timed out"].iter().any(|s| suffix.starts_with(s))
+                {
+                    self.tasks.remove(id);
+                }
+            }
+            if !output.contains("still running") && (output.contains("finished") || output.contains("Command exited") || output.contains("exited with")) {
+                for sender in output.split("sender=").skip(1) {
+                    if let Some(id) = antigravity_task_id(sender.trim_start_matches(['"', '\''])) { self.tasks.remove(id); }
+                }
+            }
+            if AG_TERMINAL_NOTICES.iter().any(|k| output.contains(k)) {
+                for token in output.split(task_id_delimiter) { self.tasks.remove(token); }
+            }
+        }
+        launched
     }
 }
 
@@ -1660,7 +1756,7 @@ fn antigravity_is_cron_turn(tail: &str) -> bool {
         let content = match &row.content { Some(ContentField::S(s)) => s.as_ref(), _ => "" };
         if let Some(ref tid) = initiator {
             match kind {
-                "SYSTEM_MESSAGE" if content.contains(tid.as_str()) => return true,
+                "SYSTEM_MESSAGE" if content.split(task_id_delimiter).any(|token| token == tid) => return true,
                 "PLANNER_RESPONSE" if !row.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) && !content.trim().is_empty() => saw_prior = true,
                 "USER_INPUT" => return saw_prior,
                 _ => {}
@@ -1676,24 +1772,84 @@ fn antigravity_is_cron_turn(tail: &str) -> bool {
     initiator.is_some() && saw_prior
 }
 
-fn parse_antigravity_work(tail: &str, mtime: DateTime<Utc>) -> AntigravityWork {
+fn parse_antigravity_work(tail: &str, mtime: DateTime<Utc>, conv_id: Option<&str>) -> (AntigravityWork, TurnEvent) {
     let mut work = AntigravityWork::default();
+    let mut event = TurnEvent::default();
+    let mut notify_slot: Option<usize> = None;
+    let mut planner_completed = false;
     for line in tail.lines() {
-        if ![TASK_START, "Task id ", "sender=", "conversationId", "Killed task", "killed task", "Task cancelled", "terminated"].iter().any(|s| line.contains(s)) { continue; }
-        if let Ok(ev) = serde_json::from_str::<Value>(line) { work.observe(&ev, ev.get("type").and_then(Value::as_str) == Some("GENERIC"), event_time(&ev, mtime)); }
+        let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line) else { continue };
+        let kind = OptStr::get(&row.kind).unwrap_or("");
+        let mut launched = false;
+        if matches!(kind, "GENERIC" | "USER_INPUT" | "SYSTEM_MESSAGE")
+            && [TASK_START, "Task id ", "sender=", "conversationId"].iter().chain(AG_TERMINAL_NOTICES).any(|s| line.contains(s))
+            && let Ok(obj) = serde_json::from_str::<Value>(line)
+        {
+            launched = work.observe(&obj, kind, event_time(&obj, mtime), conv_id);
+        }
+        let mut next = match turn_event_from_row(ProviderKind::Antigravity, &row, mtime) {
+            Some(event) => event,
+            None => continue,
+        };
+        if kind == "GENERIC" {
+            if !antigravity_running(&row) {
+                if notify_slot == Some(0) && OptStr::get(&row.status)
+                    .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "DENIED" | "ERROR" | "FAILED"))
+                {
+                    planner_completed = false;
+                }
+                notify_slot = notify_slot.and_then(|slot| slot.checked_sub(1));
+                if planner_completed && !launched { next = TurnEvent { completed: true, activity: None }; }
+            }
+        } else {
+            if kind == "USER_INPUT" && let Some(text) = row.content.as_ref().and_then(|c| c.extract_text(true)) {
+                let explicit = match OptStr::get(&row.source) {
+                    Some(source) => source == "USER_EXPLICIT",
+                    None => !text.starts_with("Task id \"") && !AG_TERMINAL_NOTICES.iter().any(|s| text.starts_with(s)),
+                };
+                if explicit { work.turn += 1; }
+            }
+            planner_completed = next.completed;
+            notify_slot = row.tool_calls.as_deref().filter(|calls| antigravity_is_blocking_notify(Some(calls)))
+                .and_then(|calls| calls.iter().position(|tc| OptStr::get(&tc.name) == Some("notify_user")));
+        }
+        event = next;
     }
-    work
+    (work, event)
 }
 
-fn antigravity_pending_state(work: &AntigravityWork, path: &Path, now: DateTime<Utc>, age: i64) -> (bool, bool) {
-    let unclosed = work.tasks.values().any(|&t| (now - t).num_seconds() <= PENDING_TASK_MAX_SECS);
+fn antigravity_task_state(work: &AntigravityWork, dir: Option<&Path>, now: DateTime<Utc>, age: i64, completed: bool) -> (bool, bool) {
+    let unclosed = work.tasks.values().any(|&(ts, turn)| (!completed || turn == work.turn)
+        && (now - ts).num_seconds() <= PENDING_TASK_MAX_SECS);
     if unclosed && age <= PENDING_TASK_MAX_SECS { return (true, true); }
-    let Some(brain_dir) = path.ancestors().nth(3).filter(|_| path.ends_with(ANTIGRAVITY_TRANSCRIPT)) else { return (false, unclosed) };
-    if work.tasks.keys().filter_map(|id| id.split_once('/').map(|(_, n)| brain_dir.join(".system_generated/tasks").join(format!("{n}.log")))).any(|p| file_modified_within(&p, now, LIVE_ACTIVITY_SECS)) {
-        return (true, true);
-    }
-    let child = brain_dir.parent().is_some_and(|root| work.children.iter().any(|(id, ts)| {
-        (now - *ts).num_seconds() <= CHILD_REFERENCE_SECS && { let sib = root.join(id.to_string()); sib != brain_dir && file_modified_within(&sib.join(ANTIGRAVITY_TRANSCRIPT), now, LIVE_ACTIVITY_SECS) }
+    let recent_log = dir.is_some_and(|dir| work.tasks.keys().any(|id| {
+        let Some((_, task)) = id.split_once('/') else { return false };
+        file_modified_within(&dir.join(".system_generated/tasks").join(format!("{task}.log")), now, LIVE_ACTIVITY_SECS)
+    }));
+    (recent_log, unclosed || recent_log)
+}
+
+fn antigravity_child_live(dir: &Path, now: DateTime<Utc>) -> bool {
+    let path = dir.join(ANTIGRAVITY_TRANSCRIPT);
+    let Ok(meta) = fs::symlink_metadata(&path) else { return false };
+    let Ok(modified) = meta.modified() else { return false };
+    let mtime = system_time_to_utc(modified);
+    let age = (now - mtime).num_seconds();
+    if !meta.is_file() || age > LIVE_ACTIVITY_SECS { return false; }
+    if !path.ancestors().skip(1).take(3).all(real_dir) { return false; }
+    if meta.len() == 0 { return true; }
+    let Ok(tail) = open_transcript(&path).and_then(|f| read_turn_tail(f, meta.len())) else { return true };
+    let (work, event) = parse_antigravity_work(&tail, mtime, dir.file_name().and_then(|s| s.to_str()));
+    !event.completed || antigravity_task_state(&work, Some(dir), now, age, true).1
+}
+
+fn antigravity_pending_state(work: &AntigravityWork, path: &Path, now: DateTime<Utc>, age: i64, completed: bool) -> (bool, bool) {
+    let dir = path.ancestors().nth(3).filter(|_| path.ends_with(ANTIGRAVITY_TRANSCRIPT));
+    let (live, unclosed) = antigravity_task_state(work, dir, now, age, completed);
+    if live { return (true, true); }
+    let child = dir.and_then(Path::parent).is_some_and(|root| work.children.iter().any(|(id, ts)| {
+        let sibling = root.join(id.to_string());
+        (now - *ts).num_seconds() <= CHILD_REFERENCE_SECS && Some(sibling.as_path()) != dir && antigravity_child_live(&sibling, now)
     }));
     (child, unclosed || child)
 }
@@ -1809,6 +1965,13 @@ impl SessionIndexes {
 }
 
 impl TranscriptFile {
+    fn watch_stamp(&self, active_run: bool) -> crate::harness::ws::SessionStamp {
+        crate::harness::ws::SessionStamp {
+            path: self.path.clone(), modified: self.version.modified, len: self.version.len,
+            identity: self.version.identity, active_run,
+        }
+    }
+
     fn parse(&self, provider: ProviderKind, id: &str, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
         match provider {
             ProviderKind::Codex => parse_codex_file(&self.path, self.version.modified, mode, want_tail),
@@ -1821,7 +1984,7 @@ impl TranscriptFile {
         let entry = cache_entry(self);
         let (facts, turn) = entry.read(&entry.summary, || {
             let Some(p) = self.parse(provider, id, ParseMessages::SummaryOnly, true)? else { return Ok(None) };
-            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified);
+            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
             Ok(Some((p.facts, turn)))
         }).ok()?.as_ref()?;
         let s = self.present(facts, turn, indexes, tracker, now).0;
@@ -1833,7 +1996,7 @@ impl TranscriptFile {
         let entry = cache_entry(self);
         let cached = entry.read(&entry.detail, || {
             let Some(p) = self.parse(provider, id, ParseMessages::DetailCapped, true)? else { return Ok(None) };
-            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified);
+            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
             Ok(Some(CachedDetail {
                 facts: p.facts,
                 turn,
@@ -1847,13 +2010,7 @@ impl TranscriptFile {
         let mut items = cached.items.to_vec();
         let mut latest_plan = cached.latest_plan.to_vec();
         crate::session_rich::finalize_items_for_state(&mut items, &mut latest_plan, is_live, summary.turn_completed);
-        let revision = next_session_revision(provider, &summary.id, RevFingerprint {
-            version: self.version,
-            status: summary.status.clone(),
-            turn_completed: summary.turn_completed,
-            live_activity: summary.live_activity.clone(),
-            active_run,
-        });
+        let revision = summary.revision;
         Some(SessionDetail { summary, messages: cached.messages.to_vec(), items, latest_plan, revision, active_run, last_run_error })
     }
 
@@ -1893,6 +2050,13 @@ impl TranscriptFile {
         s.status = compute_status(s.updated_at, live, now);
         s.live_activity = live.then(|| turn.live_activity.clone()).flatten();
         s.turn_completed = state.turn_completed && !(s.provider == ProviderKind::Claude && live);
+        s.revision = next_session_revision(s.provider, &s.id, RevFingerprint {
+            version: self.version,
+            status: s.status.clone(),
+            turn_completed: s.turn_completed,
+            live_activity: s.live_activity.clone(),
+            active_run,
+        });
         (s, active_run, last_error)
     }
 }
@@ -1989,7 +2153,7 @@ fn find_jsonl_by_id(provider: ProviderKind, root: PathBuf, depth: usize, id: &st
 
 /// Fast `stat()`-based stamp for WebSocket session watchers: changes whenever the transcript file
 /// grows, its mtime changes, or an active local CLI run starts/stops.
-pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<(u128, u64, bool)> {
+pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<crate::harness::ws::SessionStamp> {
     if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains("..") { return None; }
     let file = match provider {
         ProviderKind::Antigravity => {
@@ -2006,9 +2170,8 @@ pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<(u128, u6
             find_jsonl_by_id(provider, home.join(".claude/projects"), 2, id, |_| true)?
         }
     };
-    let mtime_ns = file.version.modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let (active_run, _) = TrackerSnapshot::capture().for_session(provider, id);
-    Some((mtime_ns, file.version.len, active_run))
+    Some(file.watch_stamp(active_run))
 }
 
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
@@ -2378,7 +2541,7 @@ mod tests {
             file.seek(SeekFrom::Start(start)).unwrap();
             let mut buf = Vec::new();
             file.take(len - start).read_to_end(&mut buf).unwrap();
-            TurnFacts::from_tail(provider, &slice_turn_tail(&buf, len), mtime).evaluate(path, mtime, self.now, false)
+            TurnFacts::from_tail(provider, &slice_turn_tail(&buf, len), mtime, path).evaluate(path, mtime, self.now, false)
         }
         fn is_live(&self, p: ProviderKind, path: &Path) -> bool { self.turn_state(p, path).is_live }
         fn sqlite(&self, rel: &str, sql: &str) -> PathBuf {
@@ -2721,6 +2884,247 @@ mod tests {
             assert_eq!(d.summary.is_background_worker, exp);
             rows.push(json!({"type":"assistant","isSidechain":false,"message":{"content":"Done"}}));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_refreshes_watch_stamp_cached_detail_and_shared_revision() {
+        let f = Fixture::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let rows = |text: &str| [json!({"type":"USER_INPUT","content":"Hello"}), json!({"type":"PLANNER_RESPONSE","content":text})];
+        let rel = format!(".gemini/antigravity/brain/{id}/{ANTIGRAVITY_TRANSCRIPT}");
+        let original = f.file(f.write(&rel, &rows("one"), 0));
+        let idx = SessionIndexes::default();
+        let provider = ProviderKind::Antigravity;
+        let detail = |file: &TranscriptFile| file.detail(provider, &id, &idx).unwrap();
+        let initial = detail(&original);
+        let tmp = f.write("replacement", &rows("two"), 0);
+        fs::rename(tmp, &original.path).unwrap();
+        let replacement = f.file(original.path.clone());
+        assert_eq!(original.version.modified, replacement.version.modified);
+        assert_eq!(original.version.len, replacement.version.len);
+        assert_ne!(original.watch_stamp(false), replacement.watch_stamp(false));
+        let updated = detail(&replacement);
+        assert_eq!(updated.messages.last().unwrap().text, "two");
+        assert!(updated.revision > initial.revision);
+        let summary = replacement.summary(provider, &id, &idx, &TrackerSnapshot::default(), Utc::now()).unwrap();
+        assert_eq!(summary.revision, updated.revision);
+        assert_eq!(updated.summary.revision, updated.revision);
+        f.write(&rel.replace("/antigravity/", "/antigravity-cli/"), &rows("cli"), 0);
+        let switched = find_antigravity_transcript(&f.root, &id).unwrap();
+        assert_ne!(switched.watch_stamp(false), replacement.watch_stamp(false));
+    }
+
+    #[test]
+    fn older_reads_cannot_advance_or_replace_newer_revisions() {
+        let f = Fixture::new();
+        let file = f.file(f.write("inversion", &[], 0));
+        let id = uuid::Uuid::new_v4().to_string();
+        let revision = |age, len| next_session_revision(ProviderKind::Claude, &id, RevFingerprint {
+            version: FileVersion { modified: f.time(age).into(), len, ..file.version },
+            status: "recent".into(), turn_completed: true, live_activity: None, active_run: false,
+        });
+        let current = revision(0, 100);
+        for (age, len) in [(1, 200), (0, 99), (0, 100)] { assert_eq!(revision(age, len), current); }
+        assert!(revision(0, 101) > current);
+    }
+
+    #[test]
+    fn antigravity_launches_only_from_local_tool_results() {
+        let f = Fixture::new();
+        let launch = format!("{TASK_START}conv/task-4854");
+        let reply = json!({"type":"PLANNER_RESPONSE","content":"Done"});
+        for source in [
+            json!(format!("const ROW: &str = \"{launch}\";")),
+            json!(format!("Tool result:\n```text\n{launch}\n```")),
+            json!(json!({"content":launch}).to_string()),
+            json!(format!("{TASK_START}other/task-4854")),
+            json!({"file_contents":launch}),
+        ] {
+            let output = json!({"type":"GENERIC","tool_result":source});
+            for rows in [[output.clone(), reply.clone()], [reply.clone(), output]] {
+                let state = f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &rows, 0));
+                assert!(state.turn_completed && !state.is_live, "{source}");
+            }
+        }
+        let real = json!({"type":"GENERIC","tool_result":format!("Tool result:\n  {launch}")});
+        let prose = json!({"type":"PLANNER_RESPONSE","content":"Task id \"conv/task-4854\" finished"});
+        assert!(f.is_live(ProviderKind::Antigravity, &f.write(PARENT, &[real, prose], 0)));
+    }
+
+    #[test]
+    fn antigravity_terminal_notices_close_only_the_named_task() {
+        let f = Fixture::new();
+        let launch = |n| json!({"type":"GENERIC","content":format!("{TASK_START}conv/task-{n}")});
+        let mut notices = ["finished", "was canceled", "was cancelled", "failed", "timed out"].map(|status| {
+            format!("Task id \"conv/task-70\" {status} with result:")
+        }).to_vec();
+        notices.extend(AG_TERMINAL_NOTICES.iter().map(|status| format!("{status}: conv/task-70.")));
+        for notice in notices {
+            for kind in ["SYSTEM_MESSAGE", "GENERIC", "USER_INPUT"] {
+                let result = json!({"type":kind,"content":notice});
+                let reply = json!({"type":"PLANNER_RESPONSE","content":"Done"});
+                let state = |rows: &[Value]| f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, rows, 0));
+                assert!(state(&[launch(70), result.clone(), reply.clone()]).turn_completed, "{notice}");
+                assert!(state(&[launch(7), launch(70), result, reply]).is_live, "{notice}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_new_turn_checks_prior_task_log_before_reporting_work() {
+        let f = Fixture::new();
+        let parent = f.write(PARENT, &[
+            json!({"type":"GENERIC","created_at":f.time(600),"content":format!("{TASK_START}conv/task-7")}),
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"One more question"}),
+            json!({"type":"PLANNER_RESPONSE","content":"Answered"}),
+        ], 0);
+        let log = "brain/conv/.system_generated/tasks/task-7.log";
+        f.write(log, &[], LIVE_ACTIVITY_SECS + 1);
+        assert!(f.turn_state(ProviderKind::Antigravity, &parent).turn_completed);
+        f.write(log, &[], LIVE_ACTIVITY_SECS);
+        assert!(f.is_live(ProviderKind::Antigravity, &parent));
+    }
+
+    #[test]
+    fn antigravity_children_require_a_direct_result_and_unfinished_transcript() {
+        let f = Fixture::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let child = format!("brain/{id}/{ANTIGRAVITY_TRANSCRIPT}");
+        let result = json!({"conversationId":id});
+        let reply = json!({"type":"PLANNER_RESPONSE","content":"Done"});
+        let state = |reference: Value| f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, &[reference, reply.clone()], 0));
+        f.write(&child, &[], 0);
+        for reference in [
+            json!({"type":"PLANNER_RESPONSE","content":result.to_string()}),
+            json!({"type":"USER_INPUT","content":result.to_string()}),
+            json!({"type":"GENERIC","tool_result":{"file":result}}),
+            json!({"type":"GENERIC","content":format!("Tool result:\nfn fixture() {{\n{result}\n}}")}),
+        ] { assert!(state(reference).turn_completed); }
+        let reference = json!({"type":"GENERIC","content":result.to_string()});
+        f.write(&child, &[json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]})], 0);
+        assert!(state(reference.clone()).is_live);
+        f.write(&child, &[reply.clone(), json!({"type":"GENERIC","status":"DONE"})], 0);
+        assert!(state(reference).turn_completed);
+    }
+
+    #[test]
+    fn antigravity_planner_status_and_trailing_acknowledgements() {
+        let f = Fixture::new();
+        let reply = json!({"type":"PLANNER_RESPONSE","content":"Done","tool_calls":[{"name":"update_steps"},{"name":"update_focus"}]});
+        let state = |rows: &[Value]| f.turn_state(ProviderKind::Antigravity, &f.write(PARENT, rows, 0));
+        assert!(state(&[reply.clone(), json!({"type":"GENERIC","status":"DONE"}),
+            json!({"type":"GENERIC","content":"Task id \"conv/task-7\" was canceled with result:"})]).turn_completed);
+        for status in ["RUNNING", "PENDING"] {
+            let mut running = reply.clone();
+            running["status"] = json!(status);
+            assert!(state(&[running]).is_live);
+            let progress = json!({"type":"GENERIC","status":status});
+            assert!(state(&[reply.clone(), progress.clone()]).is_live);
+            assert!(state(&[reply.clone(), progress, json!({"type":"GENERIC","status":"DONE"})]).turn_completed);
+        }
+        let notify = json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps"},
+            {"name":"notify_user","args":{"Message":"Ready for review","BlockedOnUser":true}}]});
+        for status in ["DENIED", "ERROR", "FAILED"] {
+            let denied = state(&[notify.clone(), json!({"type":"GENERIC","status":"DONE"}), json!({"type":"GENERIC","status":status})]);
+            assert!(!denied.turn_completed);
+        }
+    }
+
+    #[test]
+    fn claude_only_terminal_notifications_retire_tasks_and_their_output_files() {
+        let f = Fixture::new();
+        let path = f.write("task-output", &[], 0);
+        let launch = json!({"type":"user","toolUseResult":{"backgroundTaskId":"job","backgroundOutputPath":path}});
+        let end = json!({"type":"assistant","message":{"content":"Done","stop_reason":"end_turn"}});
+        let state = |rows: &[Value]| f.turn_state(ProviderKind::Claude, &f.write("claude.jsonl", rows, 0));
+        let notice = |status: &str| format!("<task-notification><task-id>job</task-id>{status}</task-notification>");
+        for status in ["", "<status>running</status>", "<status>unknown</status>"] {
+            let msg = json!({"type":"user","message":{"content":notice(status)}});
+            assert!(state(&[launch.clone(), end.clone(), msg]).is_live);
+        }
+        let spoof = json!({"type":"assistant","message":{"content":notice("<status>completed</status>"),"stop_reason":"end_turn"}});
+        assert!(state(&[launch.clone(), spoof]).is_live);
+        for status in ["completed", "failed", "error", "canceled", "cancelled", "killed", "stopped", "timed_out"] {
+            let text = notice(&format!("<status>{status}</status>"));
+            for content in [json!(text), json!([{"type":"text","text":text}])] {
+                let notification = json!({"type":"user","message":{"content":content}});
+                let settled = state(&[launch.clone(), end.clone(), notification,
+                    json!({"type":"progress","isSidechain":true}), json!({"type":"user","isMeta":true})]);
+                assert!(settled.turn_completed && !settled.is_live, "{status}");
+            }
+            assert!(state(&[end.clone(), json!({"type":"user","message":{"content":format!("{text}\nContinue")}})]).is_live);
+        }
+        let subagent_path = f.write("claude/subagents/agent-job.jsonl", &[], 0);
+        let agent = json!({"type":"user","toolUseResult":{"agentId":"job","isAsync":true,"outputFile":subagent_path}});
+        let closed = json!({"type":"user","message":{"content":notice("<status>completed</status>")}});
+        assert!(state(&[agent, end.clone(), closed]).turn_completed);
+        fs::remove_file(subagent_path).unwrap();
+        let unkeyed = json!({"type":"user","toolUseResult":{"backgroundOutputPath":path}});
+        assert!(state(&[unkeyed, end]).is_live);
+    }
+
+    #[test]
+    fn codex_bookkeeping_preserves_completion_and_repeated_prompts_keep_their_turns() {
+        let f = Fixture::new();
+        let prompt = json!({"type":"event_msg","payload":{"type":"user_message","message":"again"}});
+        let echoed = json!({"type":"response_item","payload":{"type":"message","role":"user","content":"again"}});
+        let answer = json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"OK"}});
+        let mut rows = vec![prompt.clone(), echoed.clone(), answer.clone(), prompt, echoed, answer];
+        for terminal in [json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+            json!({"type":"response_item","payload":{"type":"message","phase":"final_answer"}})] {
+            rows.push(terminal);
+            rows.extend([json!({"type":"compacted"}), json!({"type":"event_msg","payload":{"type":"bookkeeping"}}),
+                json!({"type":"unknown","payload":{"type":"function_call"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"developer"}})]);
+            let file = f.file(f.write("again.jsonl", &rows, 0));
+            let det = file.detail(ProviderKind::Codex, "again", &SessionIndexes::default()).unwrap();
+            assert!(det.summary.turn_completed && det.summary.status != "active");
+            let timeline: Vec<_> = det.items.iter().map(|i| (i.turn_id.as_deref().unwrap(), i.text.as_str())).collect();
+            assert_eq!(timeline, [("turn-1", "again"), ("turn-1", "OK"), ("turn-2", "again"), ("turn-2", "OK")]);
+        }
+    }
+
+    #[test]
+    fn codex_tool_exit_codes_preserve_failures_in_both_output_formats() {
+        let mut rich = crate::session_rich::RichItemAcc::new("fixture".into(), "now".into());
+        let failure = json!({"metadata":{"exit_code":2}});
+        let outputs = [failure.clone(), json!(failure.to_string()), json!("Process exited with code 01"),
+            json!("Command exited with code -1"), json!("Process exited with code 00")];
+        for (i, output) in outputs.into_iter().enumerate() {
+            let id = i.to_string();
+            for row in [
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":id}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":output}}),
+            ] { rich.observe_codex_line(&row.to_string()); }
+        }
+        let (items, _) = rich.finish();
+        assert_eq!(items.iter().map(|i| i.status.as_deref().unwrap()).collect::<Vec<_>>(),
+            ["failed", "failed", "failed", "failed", "completed"]);
+    }
+
+    #[test]
+    fn antigravity_progress_preserves_fifo_and_finalization_preserves_pending_steps() {
+        let f = Fixture::new();
+        let file = f.file(f.write(PARENT, &[
+            json!({"type":"USER_INPUT","content":"Run checks"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":[
+                {"title":"Build","status":"running"},{"title":"Publish","status":"pending"}]}},
+                {"name":"run_command","args":{"CommandLine":"first"}},{"name":"run_command","args":{"CommandLine":"second"}}]}),
+            json!({"type":"GENERIC","status":"DONE"}),
+            json!({"type":"GENERIC","status":"RUNNING","content":"first progress"}),
+            json!({"type":"GENERIC","status":"PENDING","content":"first progress again"}),
+            json!({"type":"GENERIC","status":"FAILED","content":"first failed"}),
+            json!({"type":"GENERIC","status":"DONE","content":"second done"}),
+            json!({"type":"PLANNER_RESPONSE","content":"Checked"}),
+        ], 0));
+        let det = file.detail(ProviderKind::Antigravity, "conv", &SessionIndexes::default()).unwrap();
+        let commands: Vec<_> = det.items.iter().filter(|i| i.command.is_some())
+            .map(|i| (i.status.as_deref().unwrap(), i.text.as_str())).collect();
+        assert_eq!(commands, [("failed", "first failed"), ("completed", "second done")]);
+        let plan = det.items.iter().find(|i| !i.plan_steps.is_empty()).unwrap();
+        assert_eq!(plan.plan_steps, det.latest_plan);
+        assert_eq!(det.latest_plan.iter().map(|s| s.status.as_str()).collect::<Vec<_>>(), ["completed", "pending"]);
     }
 
     #[test]
