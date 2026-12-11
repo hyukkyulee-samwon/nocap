@@ -172,7 +172,7 @@ fn classify_error(error: WsError) -> DisconnectReason {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
-enum Frame { Msg(WsServerMsg), UnreadableEvent(String), Skip }
+enum Frame { Msg(WsServerMsg), UnreadableEvent(String), UnreadableSessionSnapshot, Skip }
 
 #[derive(Deserialize)]
 struct RawFrame<'a> { op: Option<&'a str>, event: Option<RawEvent<'a>> }
@@ -184,6 +184,7 @@ fn unreadable(data: &[u8]) -> Result<Frame, DisconnectReason> {
     match raw.op {
         Some("hello") => Err(DisconnectReason::UpdateRequired),
         Some("event") => Ok(raw.event.and_then(|e| e.thread_id).map_or(Frame::Skip, |id| Frame::UnreadableEvent(id.into()))),
+        Some("session_snapshot") => Ok(Frame::UnreadableSessionSnapshot),
         _ => Ok(Frame::Skip),
     }
 }
@@ -197,13 +198,10 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
         Message::Close(_) => return Err(DisconnectReason::ServerClose),
         _ => return Ok(Frame::Skip),
     };
-    let Ok(mut msg) = serde_json::from_slice::<WsServerMsg>(data) else { return unreadable(data); };
-    match &mut msg {
+    let Ok(msg) = serde_json::from_slice::<WsServerMsg>(data) else { return unreadable(data); };
+    match &msg {
         WsServerMsg::Hello { v, .. } if *v != PROTOCOL_VERSION => return Err(DisconnectReason::UpdateRequired),
         WsServerMsg::Error { code, .. } if matches!(code.as_str(), "auth_revoked" | "unauthorized") => return Err(DisconnectReason::AuthRevoked),
-        WsServerMsg::Error { code, message, thread_id } if code == "thread_not_found" => {
-            if let Some(id) = thread_id.as_deref() { *message = id.into(); }
-        }
         _ => {}
     }
     Ok(Frame::Msg(msg))
@@ -508,15 +506,15 @@ impl Shared {
         &self,
         generation: u64,
         sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
-        watched: &mut Option<(Provider, String)>,
+        watched: &mut Option<(Provider, String, u64)>,
     ) -> Result<(), DisconnectReason> {
-        let next = self.current(generation, |_| self.state.watched_target())?;
+        let next = self.current(generation, |_| self.state.watch_subscription())?;
         if next != *watched {
-            if let Some((provider, session_id)) = watched.take() {
+            if let Some((provider, session_id, _)) = watched.take() {
                 self.send(sock, WsClientMsg::UnwatchSession { provider, session_id }).await?;
             }
-            if let Some((provider, session_id)) = next {
-                *watched = Some((provider, session_id.clone()));
+            if let Some((provider, session_id, version)) = next {
+                *watched = Some((provider, session_id.clone(), version));
                 self.send(sock, WsClientMsg::WatchSession { provider, session_id }).await?;
             }
         }
@@ -529,7 +527,7 @@ impl Shared {
                 match decode(sock.next().await)? {
                     Frame::Msg(m @ WsServerMsg::Hello { .. }) => return Ok(m),
                     Frame::Msg(_) => return Err(DisconnectReason::ServerClose),
-                    Frame::UnreadableEvent(_) | Frame::Skip => {}
+                    Frame::UnreadableEvent(_) | Frame::UnreadableSessionSnapshot | Frame::Skip => {}
                 }
             }
         });
@@ -545,7 +543,7 @@ impl Shared {
         })?;
         policy.reset();
         let mut subscribed = targets.first().map(|t| t.thread_id.clone());
-        let mut watched: Option<(Provider, String)> = None;
+        let mut watched = None;
         self.subscribe(&mut sock, targets).await?;
         self.follow_watch(generation, &mut sock, &mut watched).await?;
         let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -574,6 +572,11 @@ impl Shared {
                         for f in frames {
                             match f {
                                 Frame::Msg(WsServerMsg::Pong { .. }) | Frame::Skip => {}
+                                Frame::Msg(msg) if matches!(&msg, WsServerMsg::Error { code, .. } if code == "session_not_found") => {
+                                    if let Some(previous) = watched.take() && Some(previous) == self.state.watch_subscription() {
+                                        self.state.apply_server_msg(msg);
+                                    }
+                                }
                                 Frame::Msg(msg) => {
                                     let prev_epoch = matches!(msg, WsServerMsg::Hello { .. }).then(|| self.state.current_epoch());
                                     if matches!(&msg, WsServerMsg::Hello { .. }) || matches!(&msg, WsServerMsg::Error { code, .. } if code == "thread_not_found") { deselects = true; }
@@ -582,6 +585,11 @@ impl Shared {
                                     if let Some(prev) = prev_epoch && prev != self.state.current_epoch() { epoch_changed = true; }
                                 }
                                 Frame::UnreadableEvent(id) => targets.extend(self.state.resync_thread(&id)),
+                                Frame::UnreadableSessionSnapshot => {
+                                    if watched.is_some() && watched == self.state.watch_subscription() {
+                                        self.state.end_session_watch();
+                                    }
+                                }
                             }
                         }
                         (targets, deselects, epoch_changed, ack_seen, self.state.has_gap_buffered())
@@ -595,6 +603,8 @@ impl Shared {
                     if let Some(err) = trailing_err { return Err(err); }
                     self.subscribe(&mut sock, targets).await?;
                     if epoch_changed {
+                        fetch = None;
+                        next_poll = Instant::now();
                         subscribed = None;
                         watched = None;
                         self.follow_watch(generation, &mut sock, &mut watched).await?;
@@ -1225,6 +1235,66 @@ mod tests {
             engine.select_thread("t");
             assert_eq!(incoming(&mut peer).await, cold("t"));
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_and_missing_watches_publish_fallback_and_recover() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.watch_session("claude", "s");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![])).await;
+        let watch = WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "s".into() };
+        assert_eq!(incoming(&mut peer).await, watch);
+        let active = json!({"op": "session_snapshot", "transcript": {
+            "provider": "claude", "id": "s", "title": "Fixture", "status": "active", "revision": 1
+        }});
+        push_raw(&mut peer, active.clone()).await;
+        eventually(&engine, |u| u["watched_session"]["revision"] == 1).await;
+        push_raw(&mut peer, json!({"op": "session_snapshot", "transcript": {"revision": "invalid"}})).await;
+        let failed = eventually(&engine, |u| u["watched_session_ended"] == true).await;
+        assert!(failed["last_error"].is_null());
+        push_raw(&mut peer, active.clone()).await;
+        eventually(&engine, |u| u.get("watched_session_ended").is_none()).await;
+
+        push_raw(&mut peer, json!({"op": "session_snapshot", "transcript": null})).await;
+        eventually(&engine, |u| u["watched_session_ended"] == true).await;
+        engine.watch_session("", "");
+        engine.watch_session("claude", "s");
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::UnwatchSession { provider: Provider::Claude, session_id: "s".into() });
+        assert_eq!(incoming(&mut peer).await, watch);
+        push_raw(&mut peer, active).await;
+        eventually(&engine, |u| u["watched_session"]["revision"] == 1).await;
+
+        push_raw(&mut peer, json!({"op": "error", "code": "session_not_found", "message": "Session is gone"})).await;
+        eventually(&engine, |u| u["watched_session_ended"] == true).await;
+        // Navigation can coalesce before exchange observes the intermediate unwatch.
+        engine.watch_session("", "");
+        engine.watch_session("claude", "s");
+        assert_eq!(incoming(&mut peer).await, watch);
+        assert!(ui(&engine).get("watched_session_ended").is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn epoch_change_discards_in_flight_bootstrap() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let (requests, mut polls) = mpsc::unbounded_channel();
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let (tx, rx) = oneshot::channel();
+            requests.send(tx).unwrap();
+            Box::pin(async { rx.await.map_err(|_| PollError::Unavailable) })
+        });
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![])).await;
+        let previous = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let mut restart = hello(vec![]);
+        if let WsServerMsg::Hello { epoch, .. } = &mut restart { *epoch = "b".into(); }
+        push(&mut peer, restart).await;
+        let fresh = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        assert!(previous.is_closed());
+        fresh.send(serde_json::from_value(json!({"device": {"allow_write": true}})).unwrap()).unwrap();
+        eventually(&engine, |u| u["epoch"] == "b" && u["allow_write"] == true).await;
+        task.abort();
     }
 
     #[tokio::test]
