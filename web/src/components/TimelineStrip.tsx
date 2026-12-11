@@ -18,7 +18,7 @@ type Horizon = (typeof horizons)[number];
 type SortMode = 'heat' | 'deadline';
 const STORAGE_KEY = 'nocap-timeline-horizon', SORT_KEY = 'nocap-timeline-sort', DAY_MS = 86_400_000;
 const LABEL_COL = 'w-[228px] sm:w-[272px] shrink-0', TRACK_OFFSET = 'left-[228px] sm:left-[272px]';
-const PILL = 'inline-flex items-center gap-1.5 rounded-full border border-(--border) bg-(--surface) px-2 py-0.5 text-[10px] font-medium leading-4';
+const PILL = 'inline-flex items-center gap-1.5 rounded-[4px] border border-(--border) bg-(--surface) px-2 py-0.5 font-mono-num text-[10px] font-semibold leading-4';
 const DANGER = 'var(--danger-ink)', WARN = 'var(--warn-ink)', MUTED = 'var(--ink-muted)', BLUE = 'light-dark(#1d4ed8, #93c5fd)';
 const SWITCH_TARGET: Record<ProviderKind, string> = { codex: 'Codex CLI', claude: 'Claude CLI', antigravity: 'Antigravity' };
 
@@ -261,7 +261,7 @@ function ProviderBadge({ provider }: { provider: ProviderKind | null }) {
   if (!provider) return null;
   const meta = providerMeta(provider);
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 rounded border border-(--border) bg-(--surface) px-1 text-[9px] font-bold tracking-wide text-(--ink-secondary)" title={meta.name}>
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-(--border) bg-(--surface-subtle) px-1.5 py-px font-mono-num text-[9.5px] font-bold tracking-wide text-(--ink)" title={meta.name}>
       <span className="size-1.5 rounded-full" style={{ background: meta.dotColor }} />{meta.short}
     </span>
   );
@@ -274,9 +274,9 @@ function ActivePill({ acc, lang }: { acc: PublicAccount; lang: Lang }) {
   const target = SWITCH_TARGET[acc.provider];
   return (
     <span title={pick(lang, `현재 활성 ${target} 계정`, `Currently active in ${target}`)}
-      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-(--ok-bg) px-1.5 py-px text-[10px] leading-4 font-semibold text-(--ok-ink)">
+      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[4px] border border-(--ok-border) bg-(--ok-bg) px-1.5 py-px font-mono-num text-[9.5px] leading-4 font-semibold text-(--ok-ink)">
       <span aria-hidden="true" className="size-1.5 rounded-full bg-(--ok-ink)" />
-      {pick(lang, '활성', 'Active')}<span className="sr-only"> · {target}</span>
+      {pick(lang, '활성', 'ACTIVE')}<span className="sr-only"> · {target}</span>
     </span>
   );
 }
@@ -295,7 +295,7 @@ function SwitchButton({ acc, name, lang, activatingId, onActivateAccount, verbos
     <button type="button" disabled={Boolean(activatingId)} onClick={() => onActivateAccount?.(acc)}
       title={title} aria-label={busy ? t(`${name} 계정으로 ${target} 전환 중`, `Switching ${target} to ${name}`) : title}
       aria-busy={busy || undefined}
-      className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-(--border-strong) bg-(--surface) px-1.5 py-px text-[10px] font-semibold text-(--ink) transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45">
+      className="te-key inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-px text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45">
       {busy ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin" /> : <ArrowLeftRight aria-hidden="true" className="size-3" />}
       {verbose ? (busy ? t('전환 중', 'Switching') : t(`${target} 전환`, `Switch ${target}`)) : <span className="hidden sm:inline">{t('전환', 'Switch')}</span>}
     </button>
@@ -310,9 +310,9 @@ const Legend = memo(function Legend({ lang, hasFinalCycle }: { lang: Lang; hasFi
         <span>{t('여유', 'Calm')}</span>
         <span className="flex items-center gap-0.5" aria-hidden="true">
           {TIMELINE_HEAT_STEPS.map((mix, idx) => (
-            <i key={mix} className="h-2 w-2.5 rounded-[2px] border" style={{
-              background: `color-mix(in srgb, #10b981 ${mix}%, var(--surface))`,
-              borderColor: `color-mix(in srgb, #10b981 ${Math.min(100, mix + 18)}%, var(--surface))`,
+            <i key={mix} className="h-2.5 w-2.5 rounded-[2px] border" style={{
+              background: `color-mix(in srgb, var(--ink) ${mix}%, var(--surface))`,
+              borderColor: `color-mix(in srgb, var(--ink) ${Math.min(100, mix + 20)}%, var(--surface))`,
               opacity: 0.85 + idx * 0.03,
             }} />
           ))}
@@ -321,15 +321,15 @@ const Legend = memo(function Legend({ lang, hasFinalCycle }: { lang: Lang; hasFi
       </span>
       <span className={PILL} title={t('바 두께 = 하루 소진 필요량($/일) · 길이 = 남은 기간 · 면적 = 총 소진 대상($)', 'Bar thickness = required daily burn ($/day) · length = days left · area = total $ to burn')}>
         <span className="flex items-end gap-0.5" aria-hidden="true">
-          <i className="h-[3px] w-2.5 rounded-full bg-(--ink-muted) opacity-55" />
-          <i className="h-[7px] w-2.5 rounded-full bg-(--ink-muted) opacity-75" />
-          <i className="h-[12px] w-2.5 rounded-full bg-(--ink-secondary)" />
+          <i className="h-[4px] w-2 rounded-[1px] bg-(--ink-muted) opacity-65" />
+          <i className="h-[8px] w-2 rounded-[1px] bg-(--ink-secondary) opacity-85" />
+          <i className="h-[12px] w-2 rounded-[1px] bg-(--signal)" />
         </span>
         <span>{t('두께 = 하루 소진량($/일) · 면적 = 총액', 'Thickness = $/day · Area = Total $')}</span>
       </span>
       <span className={PILL}><i className="size-2 rotate-45 bg-(--warn-ink)" />{t('리셋권 만료', 'Banked reset')}</span>
       <span className={PILL}><i className="h-3 w-0.5 bg-(--danger-ink)" />{t('구독 종료', 'Ends')}</span>
-      <span className={PILL}><i className="size-2 rotate-45 border-2 border-[#0d9488]" />{t('재구독 시 유지', 'Survives resubscribe')}</span>
+      <span className={PILL}><i className="size-2 rotate-45 border-2 border-(--ok-ink)" />{t('재구독 시 유지', 'Survives resubscribe')}</span>
       {hasFinalCycle && (
         <span className={PILL} title={t('주간 리셋 직후 새로 충전되었다가 구독 종료로 소멸하는 마지막 구간', 'Fresh weekly refill unlocking at reset before subscription cutoff')}>
           <i className="h-2.5 w-3.5 rounded-[2px] border border-dashed border-(--ink-secondary)"
@@ -342,7 +342,9 @@ const Legend = memo(function Legend({ lang, hasFinalCycle }: { lang: Lang; hasFi
   );
 });
 
-function EventButton({ item, inspect, lang, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { item: Item; inspect: Inspect; lang: Lang }) {
+function EventButton({ item, inspect, lang, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  item: Item; inspect: Inspect; lang: Lang; 'data-graph'?: string; 'data-graph-provider'?: ProviderKind;
+}) {
   const original = item.nominal_at && pick(lang, '원래 만료 ', 'Original expiry ') + when(item.nominal_at, lang);
   const desc = [item.provider && providerMeta(item.provider).name, item.account_label, item.title,
     when(item.at, lang), item.day, item.value || item.detail, original, item.policy_note].filter(Boolean).join(' · ');
@@ -372,21 +374,39 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
   const flags = stack(guides, item => { const x = position(item.time); return x > 50 ? [x - 31, x] : [x, x + 31]; });
   return (
     <div className="relative z-10 flex border-b border-(--border-strong) bg-(--surface-subtle)">
-      <div className={LABEL_COL + ' sticky left-0 z-20 flex items-end bg-(--surface-subtle) px-4 py-2 text-[11px] font-semibold text-(--ink-secondary)'}>{t('계정', 'Account')}</div>
-      <div className="relative mr-4 min-w-0 flex-1 text-[10px] tabular-nums text-(--ink-muted)" style={{ height: 34 + flags.rows * 23 }}>
-        <span className="absolute top-2 left-0 font-bold text-(--ink)">{t('오늘', 'Now')} · D-0</span>
+      <div className={LABEL_COL + ' sticky left-0 z-20 flex items-center justify-between border-r border-(--border) bg-(--surface-subtle) px-4 py-2 font-mono-num text-[10px] font-bold tracking-wider uppercase text-(--ink-muted)'}>
+        <span>{t('채널 / 계정', 'CHANNEL / ACCOUNT')}</span>
+        <span>TAPE</span>
+      </div>
+      <div className="relative mr-4 min-w-0 flex-1 font-mono-num text-[10px] tabular-nums text-(--ink-muted)" style={{ height: 36 + flags.rows * 23 }}>
+        {/* Precision tape ruler micro-ticks along bottom edge */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[5px] opacity-45"
+          style={{ backgroundImage: 'repeating-linear-gradient(to right, var(--border-strong) 0px 1px, transparent 1px 10px)' }}
+        />
+        <span
+          className="absolute top-1.5 left-0 inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-bold leading-none"
+          style={{ backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }}
+        >
+          {t('오늘', 'NOW')} · D-0
+        </span>
         {ticks.map(day => {
           const d = new Date(now + day * DAY_MS);
-          return <span key={day} className="absolute top-2 -translate-x-1/2" style={{ left: (day / horizon) * 100 + '%' }}>{d.getMonth() + 1}/{d.getDate()}</span>;
+          return (
+            <span key={day} className="absolute top-2 -translate-x-1/2 font-semibold" style={{ left: (day / horizon) * 100 + '%' }}>
+              {d.getMonth() + 1}/{d.getDate()}
+            </span>
+          );
         })}
-        <span className="absolute top-2 right-0 font-semibold">D+{horizon}</span>
+        <span className="absolute top-2 right-0 font-bold text-(--ink-secondary)">D+{horizon}</span>
         {flags.placed.map(({ value: item, row }) => {
           const x = position(item.time);
           return (
-            <div key={item.id} className="pointer-events-none absolute bottom-0 border-l border-dashed" style={{ left: x + '%', top: 30 + row * 23, color: colorFor(item) }}>
+            <div key={item.id} className="pointer-events-none absolute bottom-0 border-l border-dashed" style={{ left: x + '%', top: 32 + row * 23, color: colorFor(item) }}>
               <EventButton item={item} inspect={inspect} lang={lang}
-                className={'pointer-events-auto top-0 rounded-full border bg-(--surface) px-2 py-px text-[10px] font-semibold whitespace-nowrap ' + (x > 50 ? '-translate-x-full' : '')}>
-                {item.kind === 'global_reset' ? t('🚨 글로벌 리셋', '🚨 Global reset') : t('프로모션 종료', 'Promo ends')} {item.day}
+                className={'pointer-events-auto top-0 rounded-[4px] border bg-(--surface) px-2 py-px font-mono-num text-[10px] font-bold whitespace-nowrap ' + (x > 50 ? '-translate-x-full' : '')}>
+                {item.kind === 'global_reset' ? t('글로벌 리셋', 'Global reset') : t('프로모션 종료', 'Promo ends')} {item.day}
               </EventButton>
             </div>
           );
@@ -396,8 +416,8 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
   );
 });
 
-const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAutoRenew, horizon, activatingId, onActivateAccount }: {
-  lane: Lane; position: Position; lang: Lang; inspect: Inspect; horizon: Horizon;
+const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selectedId, onSelectAccount, onToggleAutoRenew, horizon, activatingId, onActivateAccount }: {
+  lane: Lane; position: Position; lang: Lang; inspect: Inspect; selectedId?: string; horizon: Horizon;
 } & Pick<Props, 'onSelectAccount' | 'onToggleAutoRenew'> & SwitchProps) {
   const t = tr(lang);
   const acc = lane.account;
@@ -431,17 +451,19 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSel
     : mustBurnTokens > 0 ? `~${formatTokens(mustBurnTokens)}` : '';
   const poolBadge = poolAmount ? `${deadlineDay ? t(`${deadlineDay}까지 `, `By ${deadlineDay} · `) : ''}${poolAmount}${reason ? ` (${reason})` : ''}` : '';
   const hasFinalCycle = finalCycles.length > 0;
-  const statusCls = 'shrink-0 rounded-full px-1.5 py-px font-medium ' + (ending ? 'bg-(--danger-bg) text-(--danger-ink)' : 'bg-(--surface-subtle) text-(--ink-secondary)');
+  const statusCls = 'shrink-0 rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold '
+    + (ending ? 'border-(--danger-border) bg-(--danger-bg) text-(--danger-ink)' : 'border-(--border) bg-(--surface-subtle) text-(--ink-secondary)');
   const statusText = `${ending ? t('해지 예정', 'Ends') : t('재결제', 'Renews')} ${statusDay}`;
 
   return (
-    <div className="relative flex border-b border-(--border) last:border-b-0"
-      style={{ background: heatLevel >= 3 ? `color-mix(in srgb, ${accent} ${heatLevel === 4 ? 7 : 4}%, transparent)` : undefined }}>
-      <div className={LABEL_COL + ' sticky left-0 z-20 flex flex-col items-start justify-center gap-1 bg-(--surface) py-2 pr-3 pl-4 text-left hover:bg-(--surface-subtle)'}
-        style={{
-          boxShadow: `inset 3.5px 0 0 color-mix(in srgb, ${accent} ${fillMix}%, var(--surface))`
-            + (acc?.is_active_local ? ', inset -2px 0 0 var(--ok-ink)' : ''),
-        }}>
+    <div className="relative flex border-b border-dashed border-(--border) last:border-b-0"
+      style={{ background: heatLevel >= 3 ? `color-mix(in srgb, ${accent} ${heatLevel === 4 ? 5 : 2.5}%, transparent)` : undefined }}>
+      <div
+        className={LABEL_COL + ' sticky left-0 z-20 flex flex-col items-start justify-center gap-1 border-r border-(--border) py-2 pr-3 pl-4 text-left transition-colors hover:bg-(--surface-hover)'}
+        style={acc?.is_active_local
+          ? { backgroundColor: 'color-mix(in srgb, var(--ok-ink) 7%, var(--surface))', boxShadow: 'inset 3px 0 0 var(--ok-ink)' }
+          : { backgroundColor: 'var(--surface)' }}
+      >
         <div className="flex w-full min-w-0 items-center gap-1.5">
           <button type="button" onClick={() => onSelectAccount(lane.id)} title={t(`${lane.name} 계정 설정`, `Account settings · ${lane.name}`)}
             className="group flex min-h-6 min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left">
@@ -453,29 +475,32 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSel
         </div>
         <span className="flex w-full flex-wrap items-center gap-1 text-[10px]">
           {statusDay && (acc && onToggleAutoRenew ? (
-            <button type="button" onClick={() => onToggleAutoRenew(acc)} className={statusCls + ' cursor-pointer transition hover:opacity-80'}
+            <button type="button" onClick={() => onToggleAutoRenew(acc)} className={statusCls + ' cursor-pointer transition-colors hover:bg-(--surface-hover)'}
               title={ending ? t('클릭해서 자동 갱신으로 전환', 'Click to switch back to auto-renew') : t('클릭해서 해지 예정(미갱신)으로 전환', 'Click to mark as non-renewing')}>
               {statusText}
             </button>
           ) : <span className={statusCls}>{statusText}</span>)}
           {poolBadge ? (
             <span title={formatBurnBreakdown(lane.burn, lang, true)}
-              className="max-w-full truncate rounded-full px-1.5 py-px font-mono-num text-[9.5px] font-semibold"
-              style={{ background: `color-mix(in srgb, ${accent} ${Math.max(12, Math.round(fillMix * 0.28))}%, var(--surface))`, color: heatLevel >= 3 ? accent : 'var(--ink-secondary)' }}>
+              className="max-w-full truncate rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold text-(--ink-secondary)"
+              style={{
+                borderColor: `color-mix(in srgb, ${accent} ${Math.max(18, Math.round(fillMix * 0.36))}%, var(--border))`,
+                background: `color-mix(in srgb, ${accent} ${Math.max(9, Math.round(fillMix * 0.18))}%, var(--surface-subtle))`,
+              }}>
               {poolBadge}
             </span>
-          ) : lane.tier && <span className="truncate text-(--ink-muted)">{lane.tier}</span>}
+          ) : lane.tier && <span className="truncate font-mono-num text-(--ink-muted)">{lane.tier}</span>}
         </span>
       </div>
 
-      <div className="relative mr-4 min-h-[58px] min-w-0 flex-1" style={{ minHeight: Math.max(58, markerTop + placed.rows * 22 + 8) }}>
+      <div className="relative mr-4 min-h-[60px] min-w-0 flex-1 bg-(--surface-subtle)/25" style={{ minHeight: Math.max(60, markerTop + placed.rows * 22 + 8) }}>
         {end && wall != null && (
           <>
             <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0"
               style={{ left: wall + '%', backgroundImage: 'repeating-linear-gradient(-45deg, var(--danger-bg) 0px 3px, transparent 3px 8px)' }} />
             <EventButton item={end} lang={lang} inspect={inspect} className="z-[2] inset-y-0 w-2 -translate-x-1/2" style={{ left: wall + '%' }}>
               <i className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-(--danger-ink)" />
-              <span className={'absolute top-0.5 left-1/2 rounded-sm bg-(--danger-ink) px-1.5 text-[10px] font-semibold whitespace-nowrap text-(--surface) ' + (wall > 50 ? '-translate-x-full' : '')}>
+              <span className={'absolute top-0.5 left-1/2 rounded-[3px] bg-(--danger-ink) px-1.5 font-mono-num text-[9.5px] font-bold whitespace-nowrap text-(--surface) ' + (wall > 50 ? '-translate-x-full' : '')}>
                 {t('종료', 'End')} {end.day}
               </span>
             </EventButton>
@@ -489,27 +514,41 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSel
           const barLabel = mustBurnUsd >= 1
             ? [pctStr, `$${usdRounded}${(!hasFinalCycle || x >= 24) && perDayRounded >= 1 ? ` ($${perDayRounded}/${t('일', 'd')})` : ''}`].filter(Boolean).join(' · ')
             : item.quota;
-          const dotSize = barHeight >= 26 ? 12 : 10;
+          const isSelected = selectedId === item.id;
+          const showInside = !(hasFinalCycle && x < 16) && x >= 24;
+          const barColor = 'var(--graph-fill)';
           return (
             <div key={item.id}>
               {nominal > x && nominal <= 100 && <span aria-hidden="true" className="absolute border-t border-dashed opacity-70" style={{ left: x + '%', width: nominal - x + '%', top: y + barHeight / 2, borderColor: accent }} />}
               <EventButton item={item} lang={lang} inspect={inspect}
-                className={'z-10 left-0 border transition-all ' + (hasFinalCycle ? 'rounded-l-full rounded-r-sm' : 'rounded-full')}
+                data-graph="timeline-bar"
+                data-graph-provider={lane.provider ?? undefined}
+                className={
+                  'te-bar-h z-10 left-0 overflow-visible border transition-shadow '
+                  + (hasFinalCycle ? 'rounded-l-[4px] rounded-r-[2px] ' : 'rounded-[4px] ')
+                  + (isSelected ? 'ring-2 ring-(--signal) ring-offset-1 ring-offset-(--surface)' : '')
+                }
                 style={{
-                  width: x + '%', height: barHeight, top: y,
-                  background: `color-mix(in srgb, ${accent} ${fillMix}%, var(--surface))`,
-                  borderColor: `color-mix(in srgb, ${accent} ${borderMix}%, var(--surface))`,
-                  boxShadow: heatLevel >= 3 ? `0 1px 5px color-mix(in srgb, ${accent} 34%, transparent)` : undefined,
+                  width: Math.max(0.8, x) + '%', height: barHeight, top: y,
+                  backgroundColor: `color-mix(in srgb, ${barColor} ${Math.max(22, Math.round(fillMix * 0.78))}%, var(--surface))`,
+                  borderColor: `color-mix(in srgb, ${barColor} ${borderMix}%, var(--border-strong))`,
+                  boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.24)',
                 }}>
                 <span className={
-                  'absolute top-1/2 -translate-y-1/2 rounded-sm px-2 font-semibold whitespace-nowrap tabular-nums '
-                  + (barHeight >= 26 ? 'text-[11px] leading-4 ' : barHeight >= 18 ? 'text-[10px] leading-3.5 ' : 'text-[9.5px] leading-none ')
-                  + (!hasFinalCycle && x < 24 ? 'left-full ml-2 bg-(--surface) text-(--ink)' : fillMix >= 58 ? 'left-1 text-white drop-shadow-[0_1px_1px_rgba(0,0,0,0.38)]' : 'left-1 text-(--ink)')
+                  'absolute top-1/2 -translate-y-1/2 rounded-[3px] px-1.5 py-[1px] font-mono-num font-bold whitespace-nowrap tabular-nums '
+                  + (barHeight >= 24 ? 'text-[10.5px] leading-4 ' : 'text-[9.5px] leading-3.5 ')
+                  + (showInside
+                    ? 'left-2 border border-(--border) bg-(--surface)/92 text-(--ink) shadow-xs'
+                    : 'left-full ml-2 border border-(--border) bg-(--surface) text-(--ink)')
                 }>
                   {hasFinalCycle && x < 16 ? (pctStr || `$${usdRounded}`) : barLabel}
                 </span>
-                <i className="absolute top-1/2 right-0 translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-(--surface)"
-                  style={{ width: dotSize, height: dotSize, background: accent }} />
+                {/* Machined OP-1 tape end-stop marker (Signal Orange cap on peak priority) */}
+                <i
+                  aria-hidden="true"
+                  className="absolute top-1/2 right-0 translate-x-1/2 -translate-y-1/2 rounded-[1.5px] border border-(--surface)"
+                  style={{ width: 5, height: Math.max(12, barHeight - 2), background: heatLevel === 4 ? 'var(--signal)' : barColor }}
+                />
               </EventButton>
             </div>
           );
@@ -525,11 +564,13 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSel
           const fits = segW >= 22;
           return (
             <EventButton key={fc.id} item={fc} lang={lang} inspect={inspect}
-              className="z-[9] rounded-r-full border border-dashed transition-all"
+              data-graph="timeline-refill"
+              data-graph-provider={lane.provider ?? undefined}
+              className="z-[9] rounded-r-[4px] border border-dashed transition-colors"
               style={{
                 left: startX + '%', width: segW + '%', height: barHeight, top,
-                backgroundImage: `repeating-linear-gradient(-45deg, color-mix(in srgb, ${accent} 34%, var(--surface)) 0px 4px, color-mix(in srgb, ${accent} 10%, var(--surface)) 4px 8px)`,
-                borderColor: `color-mix(in srgb, ${accent} 82%, var(--surface))`,
+                backgroundImage: 'repeating-linear-gradient(-45deg, color-mix(in srgb, var(--graph-fill) 34%, var(--surface)) 0px 4px, color-mix(in srgb, var(--graph-fill) 10%, var(--surface)) 4px 8px)',
+                borderColor: 'color-mix(in srgb, var(--graph-fill) 82%, var(--surface))',
               }}>
               <span className={'absolute top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums '
                 + (fits ? 'left-2 bg-(--surface)/90 text-(--ink)' : (endX <= 74 ? 'left-full ml-1.5' : 'right-full mr-2') + ' border border-(--border-strong) bg-(--surface) text-(--ink) shadow-xs')}>
@@ -617,7 +658,7 @@ const Agenda = memo(function Agenda({ items, lang, onSelectAccount }: { items: I
   return (
     <div className="border-t border-(--border)">
       <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(o => !o)}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-b-2xl px-4 py-3 text-left text-xs font-semibold hover:bg-(--surface-subtle)">
+        className="flex w-full cursor-pointer items-center gap-2 rounded-b-[9px] px-4 py-3 text-left text-xs font-semibold transition-colors hover:bg-(--surface-hover)">
         <List className="size-4 text-(--ink-muted)" />
         {t(`상세 일정 목록 (${items.length}건) ${expanded ? '접기' : '보기'}`, `${expanded ? 'Hide' : 'Show'} detailed agenda (${items.length})`)}
         <ChevronDown className={'ml-auto size-4 text-(--ink-muted) ' + (expanded ? 'rotate-180' : '')} />
@@ -692,26 +733,26 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
 
   return (
     <section data-swimlane-timeline="" aria-labelledby={heading} className="bento-card col-span-full w-full min-w-0 text-(--ink)">
-      <header className="space-y-3 border-b border-(--border) px-4 py-3">
+      <header className="space-y-3 border-b border-dashed border-(--border) bg-(--surface-subtle)/45 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <ChartGantt aria-hidden="true" className="size-4 text-(--ink-secondary)" />
-            <h2 id={heading} className="text-sm font-semibold">{txt.timelineTitle}</h2>
-            <span className="rounded-full bg-(--surface-subtle) px-2 py-0.5 text-[11px] font-semibold tabular-nums text-(--ink-secondary)">{items.length}</span>
+            <ChartGantt aria-hidden="true" className="size-4 text-(--signal)" />
+            <h2 id={heading} className="text-sm font-bold tracking-tight">{txt.timelineTitle}</h2>
+            <span className="rounded-[4px] border border-(--border) bg-(--surface) px-1.5 py-0.5 font-mono-num text-[10.5px] font-bold tabular-nums text-(--ink-secondary)">{items.length}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div role="group" aria-label={t('정렬 기준', 'Sort lanes')} className="flex rounded-lg border border-(--border) bg-(--surface-subtle) p-0.5">
+            <div role="group" aria-label={t('정렬 기준', 'Sort lanes')} className="te-well flex gap-0.5 p-0.5">
               {([['heat', t('소진 우선', 'Burn priority')], ['deadline', t('마감일 순', 'Soonest')]] as const).map(([id, label]) => (
                 <button key={id} type="button" aria-pressed={sortMode === id} onClick={() => chooseSort(id)}
-                  className={'cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold ' + (sortMode === id ? 'bg-(--surface) text-(--ink) shadow-sm' : 'text-(--ink-muted) hover:text-(--ink)')}>
+                  className={'cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-semibold ' + (sortMode === id ? 'te-key-primary' : 'text-(--ink-muted) transition-colors hover:bg-(--surface-hover) hover:text-(--ink)')}>
                   {label}
                 </button>
               ))}
             </div>
-            <div role="group" aria-label={t('표시 기간', 'Timeline horizon')} className="flex rounded-lg border border-(--border) bg-(--surface-subtle) p-0.5">
+            <div role="group" aria-label={t('표시 기간', 'Timeline horizon')} className="te-well flex gap-0.5 p-0.5">
               {horizons.map(days => (
                 <button key={days} type="button" aria-pressed={horizon === days} onClick={() => choose(days)}
-                  className={'cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-semibold tabular-nums ' + (horizon === days ? 'bg-(--surface) text-(--ink) shadow-sm' : 'text-(--ink-muted) hover:text-(--ink)')}>
+                  className={'cursor-pointer rounded-[5px] px-2.5 py-1 font-mono-num text-[11px] font-semibold tabular-nums ' + (horizon === days ? 'te-key-primary' : 'text-(--ink-muted) transition-colors hover:bg-(--surface-hover) hover:text-(--ink)')}>
                   {days}{t('일', 'd')}
                 </button>
               ))}
@@ -740,7 +781,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
               <div className="relative isolate min-h-5">
                 <div aria-hidden="true" className={'pointer-events-none absolute inset-y-0 right-4 ' + TRACK_OFFSET}
                   style={{ backgroundImage: 'linear-gradient(to right, var(--border) 1px, transparent 1px)', backgroundSize: 100 / horizon + '% 100%' }}>
-                  <i className="absolute inset-y-0 left-0 w-0.5 bg-(--ink-secondary)" />
+                  <i className="absolute inset-y-0 left-0 z-10 w-[2px] bg-(--signal)" />
                   <i className="absolute inset-y-0 right-0 border-r border-(--border-strong)" />
                 </div>
                 <div className={'pointer-events-none absolute inset-y-0 right-4 z-[1] ' + TRACK_OFFSET}>
@@ -753,7 +794,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
                 </div>
                 {lanes.map(lane => (
                   <LaneTrack key={lane.id} lane={lane} position={position} lang={lang} horizon={horizon}
-                    inspect={inspect} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew}
+                    inspect={inspect} selectedId={inspected?.id} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew}
                     activatingId={activatingId} onActivateAccount={onActivateAccount} />
                 ))}
               </div>

@@ -8,7 +8,7 @@ import { api } from '../api';
 import { TEXT, type Lang } from '../i18n';
 import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import type {
-  AutoRedeemBankedSettings, AutoRedeemStatusSummary, AutoStart5hSettings, MenuBarMode, NotificationSettings,
+  AutoFailoverSettings, AutoRedeemBankedSettings, AutoRedeemStatusSummary, AutoStart5hSettings, MenuBarMode, NotificationSettings,
   ServiceStatusItem, SetupStatus, TelegramStatus, UpdateStatus,
 } from '../types';
 import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
@@ -33,7 +33,7 @@ interface Props {
   autoStart5h: AutoStart5hSettings | null;
   autoRedeemBanked: AutoRedeemBankedSettings | null;
   autoRedeemStatus?: AutoRedeemStatusSummary | null;
-  autoFailoverCodex: boolean;
+  autoFailover: AutoFailoverSettings | null;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
   onChangeLang: (lang: Lang) => void;
@@ -44,7 +44,7 @@ interface Props {
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
   onUpdateAutoRedeemBanked: (next: AutoRedeemBankedSettings) => Promise<void>;
-  onToggleAutoFailoverCodex: (enabled: boolean) => Promise<void>;
+  onUpdateAutoFailover: (next: AutoFailoverSettings) => Promise<void>;
   defaultCountry?: string | null;
   resolvedDefaultCountry?: string;
   onChangeDefaultCountry?: (country: string | null) => Promise<void>;
@@ -80,14 +80,15 @@ const DEFAULT_NOTIF: NotificationSettings = {
 };
 const DEFAULT_AUTO5H: AutoStart5hSettings = { enabled: true, active_start_hour: 7, active_end_hour: 22, claude: true, antigravity: true, codex: true };
 const DEFAULT_REDEEM: AutoRedeemBankedSettings = { enabled: true, lead_minutes: 3, claude: true, codex: true };
+const DEFAULT_FAILOVER: AutoFailoverSettings = { enabled: false, codex: false, claude: false, antigravity: false };
 
-const CARD_CLS = 'rounded-xl border border-(--border) bg-(--surface-subtle) p-4';
+const CARD_CLS = 'rounded-[9px] border border-(--border) bg-(--surface-subtle) p-4';
 const SURFACE_CLS = 'border border-(--border) bg-(--surface)';
-const BTN_STYLES: Record<BtnVariant, CSSProperties> = {
-  primary: primaryStyle,
-  secondary: { backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' },
-  subtle: { backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-secondary)' },
-  danger: { backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--danger-ink)' },
+const BTN_VARS: Record<BtnVariant, CSSProperties | undefined> = {
+  primary: undefined,
+  secondary: undefined,
+  subtle: { '--te-key-ink': 'var(--ink-secondary)' } as CSSProperties,
+  danger: { '--te-key-ink': 'var(--danger-ink)', '--te-key-border': 'var(--danger-border)' } as CSSProperties,
 };
 
 const MENU_BAR_MODES: readonly RuleTuple<MenuBarMode>[] = [
@@ -101,24 +102,29 @@ const UPDATE_PREFS: readonly RuleTuple<UpdatePrefKey>[] = [
   ['auto_install_releases', '새 릴리즈 자동 설치', 'Auto-install GitHub releases', '정식 릴리즈가 올라오면 다운로드 후 자동으로 업데이트·재시작합니다.', 'Automatically downloads and installs tagged GitHub releases.'],
 ];
 const AUTO5H_PROVIDERS: readonly ['claude' | 'antigravity' | 'codex', string, string, string][] = [
-  ['claude', 'Claude', 'Claude', '#d97706'],
-  ['antigravity', 'Antigravity', 'Antigravity', '#2563eb'],
-  ['codex', 'Codex (5h 플랜)', 'Codex (5h plans)', '#10b981'],
+  ['claude', 'Claude', 'Claude', 'var(--provider-claude)'],
+  ['antigravity', 'Antigravity', 'Antigravity', 'var(--provider-antigravity)'],
+  ['codex', 'Codex (5h 플랜)', 'Codex (5h plans)', 'var(--provider-codex)'],
 ];
 const REDEEM_PROVIDERS: readonly ['claude' | 'codex', string, string, string][] = [
-  ['claude', 'Claude', 'Claude', '#d97706'],
-  ['codex', 'Codex', 'Codex', '#10b981'],
+  ['claude', 'Claude', 'Claude', 'var(--provider-claude)'],
+  ['codex', 'Codex', 'Codex', 'var(--provider-codex)'],
+];
+const FAILOVER_PROVIDERS: readonly ['codex' | 'claude' | 'antigravity', string, string, string][] = [
+  ['codex', 'Codex', 'Codex', 'var(--provider-codex)'],
+  ['claude', 'Claude', 'Claude', 'var(--provider-claude)'],
+  ['antigravity', 'Antigravity', 'Antigravity', 'var(--provider-antigravity)'],
 ];
 const COUNTDOWN_STEPS: readonly [number, string, string][] = [
   [60, '1시간 전', '1h'], [30, '30분 전', '30m'], [15, '15분 전', '15m'],
   [5, '5분 전', '5m'], [1, '1분 전', '1m'], [0, '완료', 'Done'],
 ];
 const NOTIF_RULES: readonly [BoolNotifKey, string, string, string, string, boolean?][] = [
-  ['codex_reset_signal', '🚨 공식 글로벌 리셋 예고 · 2시간 전 리마인더', '🚨 Official Global Reset announcements (+2h reminder)', 'Codex(@thsottiaux)·Antigravity(@_mohansolo)·Claude(@ClaudeDevs) 공식 리셋 예고 감지 즉시 로컬 시간과 함께 알리고, 2시간 전 한 번 더 알려드립니다.', 'Alerts immediately in your local timezone when Codex, Antigravity, or Claude announces a global reset, plus a 2h final reminder.'],
-  ['priority_change', '🔥 소진 우선순위 1순위 변경 알림', '🔥 #1 Burn Priority shift alert', '글로벌 리셋 예고·임박한 만료·5h 병목 등으로 지금 최우선으로 소진할 #1 계정이 바뀌면 바로 알려드립니다.', 'Notifies you when the #1 account to burn first switches due to a reset announcement, expiry cliff, or bottleneck.'],
-  ['session_done', '✅ 에이전트 작업 완료 알림 (Claude · Codex · Antigravity)', '✅ Agent session finished alert (Claude · Codex · Antigravity)', '실행 중이던 코딩 에이전트 세션이 응답을 마치면 배너(및 텔레그램)로 바로 알려주고 클릭 시 세션 탭으로 이동합니다.', 'Alerts you when an active coding agent session finishes working; click to jump straight to the Sessions tab.'],
-  ['service_outage', '⚠️ AI 서비스 장애 · 복구 알림', '⚠️ AI service outage & recovery alerts', 'OpenAI · Claude · Google Gemini 서버에 장애가 발생하거나 정상 복구되면 즉시 알려드립니다.', 'Notifies you immediately when OpenAI, Claude, or Google Gemini degrades or recovers.'],
-  ['banked_expiry_24h', '🎁 리셋권(Banked Reset) 만료 임박 · 신규 지급', '🎁 Banked Reset expiring (<24h) & new grants', '새 리셋권이 지급되거나 보유한 리셋권이 24시간 안에 소멸되기 전에 알림을 보냅니다.', 'Alerts when a new Banked Reset credit is granted or before one expires within 24 hours.'],
+  ['codex_reset_signal', '공식 글로벌 리셋 예고 · 2시간 전 리마인더', 'Official Global Reset announcements (+2h reminder)', 'Codex(@thsottiaux)·Antigravity(@_mohansolo)·Claude(@ClaudeDevs) 공식 리셋 예고 감지 즉시 로컬 시간과 함께 알리고, 2시간 전 한 번 더 알려드립니다.', 'Alerts immediately in your local timezone when Codex, Antigravity, or Claude announces a global reset, plus a 2h final reminder.'],
+  ['priority_change', '소진 우선순위 1순위 변경 알림', '#1 Burn Priority shift alert', '글로벌 리셋 예고·임박한 만료·5h 병목 등으로 지금 최우선으로 소진할 #1 계정이 바뀌면 바로 알려드립니다.', 'Notifies you when the #1 account to burn first switches due to a reset announcement, expiry cliff, or bottleneck.'],
+  ['session_done', '에이전트 작업 완료 알림 (Claude · Codex · Antigravity)', 'Agent session finished alert (Claude · Codex · Antigravity)', '실행 중이던 코딩 에이전트 세션이 응답을 마치면 배너(및 텔레그램)로 바로 알려주고 클릭 시 세션 탭으로 이동합니다.', 'Alerts you when an active coding agent session finishes working; click to jump straight to the Sessions tab.'],
+  ['service_outage', 'AI 서비스 장애 · 복구 알림', 'AI service outage & recovery alerts', 'OpenAI · Claude · Google Gemini 서버에 장애가 발생하거나 정상 복구되면 즉시 알려드립니다.', 'Notifies you immediately when OpenAI, Claude, or Google Gemini degrades or recovers.'],
+  ['banked_expiry_24h', '리셋권(Banked Reset) 만료 임박 · 신규 지급', 'Banked Reset expiring (<24h) & new grants', '새 리셋권이 지급되거나 보유한 리셋권이 24시간 안에 소멸되기 전에 알림을 보냅니다.', 'Alerts when a new Banked Reset credit is granted or before one expires within 24 hours.'],
   ['perk_credit_expiry', '월간 API 크레딧 소멸 D-3', 'Monthly API credit expiry (D-3)', 'OpenAI Pro와 Claude Max/Ultra의 월간 API 크레딧은 이월되지 않습니다. 소멸 3일 전에 알려드립니다.', 'Get a reminder 3 days before unused monthly API credits expire on OpenAI Pro and Claude Max/Ultra. Credits do not roll over.'],
   ['renewal_d3', '구독 재결제 D-3 리마인더', 'Subscription renewal D-3 reminder', '월간 구독 갱신일 3일 전에 남은 쿼터를 미리 소진하도록 알려줍니다.', 'Reminds you 3 days before billing renewal so unused capacity is not wasted.'],
   ['reset_countdown_enabled', '한도 소진(≤5%) 리셋 카운트다운', 'Depleted (≤5%) reset countdown', '세션·주간 한도가 바닥나서 기다릴 때만 선택한 간격으로 예고 및 복구 완료 알림을 보냅니다.', 'When a window hits ≤5% and you are waiting, sends countdown alerts at your chosen intervals plus completion.', true],
@@ -126,7 +132,7 @@ const NOTIF_RULES: readonly [BoolNotifKey, string, string, string, string, boole
   ['session_recovery', '5시간 세션 한도 복구 알림', '5-hour session window recovery', '소진됐던 5시간 세션 쿼터가 다시 열리면 바로 알려드립니다.', 'Notifies you as soon as a depleted 5h rolling session recovers.'],
 ];
 const TG_TOGGLES: readonly RuleTuple<TgToggleKey>[] = [
-  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', `글로벌 리셋 예고(${getLocalTimeZoneShort()}), 1순위 변경, 5h 타이머, 자동 페일오버, 서비스 장애 알림 전송`, 'Global reset alerts, #1 priority shifts, 5h timers, failover, and service outages.'],
+  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', `글로벌 리셋 예고(${getLocalTimeZoneShort()}), 1순위 변경, 5h 타이머, 한도 소진 페일오버(자동/수동 전환 제안), 서비스 장애 알림 전송`, 'Global reset alerts, #1 priority shifts, 5h timers, failover alerts (auto or manual switch suggestion), and service outages.'],
   ['notify_sessions', '에이전트 작업 완료 알림', 'Agent session finished alerts', 'Claude · Codex · Antigravity 세션이 응답을 마치면 휴대폰으로 즉시 푸시', 'Push to Telegram whenever a coding agent session completes.'],
   ['allow_remote_commands', '원격 명령어 허용 (/cook · /start5h · /switch)', 'Allow remote commands', '내 페어링된 chat_id에서 보낸 명령어만 허용하며 타인 메시지는 모두 무시합니다.', 'Only accepts commands from your paired chat_id; strangers are ignored.'],
 ];
@@ -164,9 +170,9 @@ function usePoll(active: boolean, ms: number, tick: (cancelled: () => boolean) =
 export default function SetupGuideModal({
   open, initialTab = 'general', autoCheckUpdateSeq = 0, lang, dark, privacy,
   menuBarMode, syncIntervalMins, serviceStatus, notifications, autoStart5h,
-  autoRedeemBanked, autoRedeemStatus, autoFailoverCodex, updateStatus, onUpdateStatusChange,
+  autoRedeemBanked, autoRedeemStatus, autoFailover, updateStatus, onUpdateStatusChange,
   onChangeLang, onToggleDark, onTogglePrivacy, onChangeMenuBarMode, onChangeSyncInterval,
-  onUpdateNotifications, onUpdateAutoStart5h, onUpdateAutoRedeemBanked, onToggleAutoFailoverCodex,
+  onUpdateNotifications, onUpdateAutoStart5h, onUpdateAutoRedeemBanked, onUpdateAutoFailover,
   defaultCountry, resolvedDefaultCountry, onChangeDefaultCountry,
   onClose, onDiscover, onOpenAddAccount, onOpenNotificationHistory, onStatusUpdated, onToast,
 }: Props) {
@@ -267,7 +273,7 @@ export default function SetupGuideModal({
       setTelegram(next);
       if (next.connected && !next.pairing) {
         const label = privacy ? 'Paired' : (next.chat_label ?? next.bot_username ?? 'Paired');
-        onToastRef.current(t(`🎉 텔레그램 연결 완료! (${label})`, `🎉 Telegram connected (${label})!`));
+        onToastRef.current(t(`텔레그램 연결 완료! (${label})`, `Telegram connected (${label})!`));
       }
     } catch { /* ignore */ }
   }, true);
@@ -314,6 +320,10 @@ export default function SetupGuideModal({
   };
   const auto5hState: AutoStart5hSettings = { ...DEFAULT_AUTO5H, ...autoStart5h };
   const autoRedeemState: AutoRedeemBankedSettings = { ...DEFAULT_REDEEM, ...autoRedeemBanked };
+  const failoverState: AutoFailoverSettings = { ...DEFAULT_FAILOVER, ...autoFailover };
+  const activeFailoverProviders = failoverState.enabled
+    ? FAILOVER_PROVIDERS.filter(([k]) => failoverState[k]).map(([, kLbl, eLbl]) => t(kLbl, eLbl))
+    : [];
 
   const openMacPane = (pane: 'accessibility' | 'notifications') =>
     api.openMacSettings(pane).catch(() => onToast(t('시스템 설정을 열지 못했습니다.', 'Failed to open System Settings')));
@@ -371,6 +381,9 @@ export default function SetupGuideModal({
   const saveAutoRedeem = (patch: Partial<AutoRedeemBankedSettings>) =>
     withBusy('redeem', () => onUpdateAutoRedeemBanked({ ...autoRedeemState, ...patch }), t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings'));
 
+  const saveFailover = (patch: Partial<AutoFailoverSettings>) =>
+    withBusy('failover', () => onUpdateAutoFailover({ ...failoverState, ...patch }), t('자동 페일오버 설정 저장 실패', 'Failed to save auto-failover settings'));
+
   const handlePairTelegram = () => {
     if (!tgTokenInput.trim()) return;
     setTgError(null);
@@ -408,8 +421,8 @@ export default function SetupGuideModal({
   ];
 
   return (
-    <ModalShell onClose={onClose} className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border shadow-2xl">
-      <div className="border-b border-(--border) px-6 pt-5 pb-3">
+    <ModalShell onClose={onClose} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[10px] border shadow-2xl">
+      <div className="border-b border-dashed border-(--border) px-6 pt-5 pb-3.5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <LogoMark size={32} className="shrink-0" />
@@ -419,7 +432,7 @@ export default function SetupGuideModal({
                   <Settings className="h-4 w-4 opacity-75" />{t('설정', 'Settings')}
                 </h2>
                 {updateStatus && (
-                  <span className="rounded-full border border-(--border) bg-(--surface-subtle) px-2 py-0.5 font-mono-num text-[10px] font-medium text-(--ink-secondary)">
+                  <span className="rounded-[4px] border border-(--border) bg-(--surface-subtle) px-1.5 py-0.5 font-mono-num text-[10px] font-medium text-(--ink-secondary)">
                     v{updateStatus.current_version} · {updateStatus.current_commit}
                   </span>
                 )}
@@ -432,13 +445,15 @@ export default function SetupGuideModal({
           <CloseButton onClick={onClose} label={t('닫기', 'Close')} />
         </div>
 
-        <div role="tablist" className="mt-4 grid grid-cols-3 gap-1 rounded-xl border border-(--border) bg-(--surface-subtle) p-1">
+        <div role="tablist" className="te-well mt-4 grid grid-cols-3 gap-1 rounded-[7px] p-1">
           {tabs.map(([id, label, Icon, dot]) => {
             const active = activeTab === id;
             return (
               <button
                 key={id} role="tab" type="button" aria-selected={active} onClick={() => setActiveTab(id)}
-                className={`relative flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer ${active ? 'bg-(--surface) text-(--ink) shadow-[0_1px_2px_rgba(0,0,0,0.06)]' : 'text-(--ink-secondary)'}`}
+                className={active
+                  ? 'te-key-primary relative flex items-center justify-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold cursor-pointer'
+                  : 'relative flex items-center justify-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-medium text-(--ink-secondary) transition-colors hover:text-(--ink) cursor-pointer'}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{label}</span>
@@ -583,28 +598,49 @@ export default function SetupGuideModal({
 
             <SectionCard
               icon={Zap} iconClassName="h-3.5 w-3.5"
-              title={t('Codex 0% 도달 시 자동 페일오버', 'Codex 0% Auto-Failover')}
-              pill={[autoFailoverCodex, t('자동 전환 ON', 'Auto ON'), t('수동', 'Manual')]}
-              description={t('현재 활성 Codex CLI 계정이 0%에 도달하면 여분이 남은 다음 Codex 계정으로 ~/.codex/auth.json을 자동 전환하고 백그라운드 서버를 재시작합니다. (터미널에서 nocap run으로 1순위 자동 실행도 가능)', 'When your active Codex CLI account hits 0%, automatically switches ~/.codex/auth.json to the best spare Codex account and restarts the local Codex daemon (or run `nocap run` in terminal).')}
-              toggle={{ checked: autoFailoverCodex, disabled: busy.failover, onChange: () => withBusy('failover', () => onToggleAutoFailoverCodex(!autoFailoverCodex), t('자동 페일오버 설정 저장 실패', 'Failed to save auto-failover setting')) }}
-            />
+              title={t('한도 0% 도달 시 자동 페일오버', '0% Quota Auto-Failover')}
+              pill={[
+                activeFailoverProviders.length > 0,
+                t(`자동 전환 (${activeFailoverProviders.join(' · ')})`, `Auto (${activeFailoverProviders.join(' · ')})`),
+                failoverState.enabled ? t('수동 · 서비스 선택 필요', 'Manual · Select providers') : t('수동만', 'Manual only'),
+              ]}
+              description={t('켜고 선택한 서비스만 활성 계정이 0%에 도달했을 때 여분이 남은 예비 계정으로 자동 전환합니다. 끄거나 선택하지 않은 서비스는 절대 자동 전환하지 않으며, 0% 도달 시 1클릭 수동 전환 제안 알림만 보냅니다.', 'Automatically switches to a spare account when an active account hits 0% — only for the providers you enable below. Disabled providers stay strictly manual and only send a one-click switch suggestion alert.')}
+              subtext={t('수동 모드에서도 대시보드 카드의 전환 버튼, 알림 클릭, 텔레그램 /switch로 언제든 직접 전환할 수 있습니다.', 'Even in manual mode, you can switch anytime via account cards, notification actions, or Telegram /switch.')}
+              toggle={{ checked: failoverState.enabled, disabled: busy.failover, onChange: () => saveFailover({ enabled: !failoverState.enabled }) }}
+            >
+              {failoverState.enabled && (
+                <div className="mt-3.5 space-y-2 border-t border-(--border) pt-3">
+                  <ProviderPills
+                    label={t('자동 전환 대상 서비스', 'Auto-failover providers')}
+                    disabled={busy.failover}
+                    items={FAILOVER_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: failoverState[key] }))}
+                    onToggle={(key, next) => saveFailover({ [key]: next })}
+                  />
+                  {activeFailoverProviders.length === 0 && (
+                    <p className="text-[11px] text-(--ink-muted)">
+                      {t('자동 전환할 서비스를 선택하세요. 선택하지 않은 서비스는 0% 도달 시 알림만 받고 수동으로 전환합니다.', 'Select at least one provider to enable auto-switching. Unselected providers stay manual (alert-only).')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </SectionCard>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--border) bg-(--surface-subtle) px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-(--border) bg-(--surface-subtle) px-4 py-3">
               <span className="text-xs font-bold">{t('AI 서비스 실시간 상태', 'Live AI Service Status')}</span>
               <div className="flex flex-wrap items-center gap-2">
                 {liveServiceStatus.length === 0 ? (
                   busy.svc
                     ? <span className="text-[11px] text-(--ink-muted)">{t('상태 확인 중...', 'Checking status...')}</span>
-                    : <button type="button" onClick={refreshServiceStatus} className={`rounded-md px-2 py-0.5 text-[11px] font-medium text-(--ink-secondary) transition hover:opacity-80 cursor-pointer ${SURFACE_CLS}`}>{t('다시 확인', 'Retry')}</button>
+                    : <button type="button" onClick={refreshServiceStatus} className="te-key rounded-[5px] px-2 py-0.5 text-[11px] font-medium cursor-pointer">{t('다시 확인', 'Retry')}</button>
                 ) : (
                   <>
                     {liveServiceStatus.map((item) => (
-                      <a key={item.name} href={item.url} target="_blank" rel="noreferrer" title={item.description} className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-(--ink-secondary) transition hover:opacity-80 ${SURFACE_CLS}`}>
+                      <a key={item.name} href={item.url} target="_blank" rel="noreferrer" title={item.description} className={`inline-flex items-center gap-1.5 rounded-[5px] px-2 py-0.5 text-[11px] font-medium text-(--ink-secondary) transition-colors hover:border-(--border-strong) hover:text-(--ink) ${SURFACE_CLS}`}>
                         <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: indicatorDotColor(item.indicator) }} />
                         <span>{item.name}</span>
                       </a>
                     ))}
-                    <button type="button" onClick={refreshServiceStatus} disabled={busy.svc} title={t('실시간 상태 새로고침', 'Refresh live status')} className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-(--ink-muted) transition hover:opacity-80 cursor-pointer disabled:opacity-50 ${SURFACE_CLS}`}>
+                    <button type="button" onClick={refreshServiceStatus} disabled={busy.svc} title={t('실시간 상태 새로고침', 'Refresh live status')} className="te-key inline-flex h-5 w-5 items-center justify-center rounded-[5px] cursor-pointer disabled:opacity-50">
                       <RefreshCw className={`h-2.5 w-2.5 ${busy.svc ? 'animate-spin' : ''}`} />
                     </button>
                   </>
@@ -697,7 +733,7 @@ export default function SetupGuideModal({
 
             <SectionCard
               icon={Send} iconClassName="h-3.5 w-3.5"
-              title={t('📱 텔레그램 모바일 알림 · 원격 제어', '📱 Telegram Mobile Alerts & Remote Bot')}
+              title={t('텔레그램 모바일 알림 · 원격 제어', 'Telegram Mobile Alerts & Remote Bot')}
               pill={[Boolean(telegram?.connected), privacy ? t('연결됨', 'Connected') : telegram?.bot_username ? `@${telegram.bot_username}` : t('연결됨', 'Connected'), telegram?.pairing ? t('Start 대기 중...', 'Waiting for Start...') : t('미연결', 'Not connected')]}
               description={t('외출 중에도 아이폰으로 글로벌 리셋 예고·작업 완료 알림을 받고, 텔레그램에서 /cook · /start5h · /switch 로 원격 제어합니다. (100% 아웃바운드 폴링 · 포트 개방 불필요)', 'Receive push alerts on your phone and run /cook, /start5h, /switch, /sessions remotely via your own private Telegram bot (zero open ports).')}
               toggle={telegram?.connected ? { checked: telegram.enabled, disabled: busy.tg, onChange: () => patchTg({ enabled: !telegram.enabled }) } : undefined}
@@ -857,12 +893,12 @@ export default function SetupGuideModal({
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-(--border) px-6 py-3.5">
+      <div className="flex items-center justify-between border-t border-dashed border-(--border) px-6 py-3.5">
         <div className="flex items-center gap-3">
-          <button type="button" onClick={checkStatus} className="inline-flex items-center gap-1.5 text-xs font-medium text-(--ink-secondary) transition hover:opacity-80 cursor-pointer">
+          <button type="button" onClick={checkStatus} className="inline-flex items-center gap-1.5 text-xs font-medium text-(--ink-secondary) transition-colors hover:text-(--ink) cursor-pointer">
             <RefreshCw className={`h-3.5 w-3.5 ${busy.check ? 'animate-spin' : ''}`} />{t('상태 새로고침', 'Refresh Status')}
           </button>
-          <span className="hidden font-mono-num text-[10px] text-(--ink-muted) sm:inline">⌘,</span>
+          <span className="hidden rounded-[4px] border border-(--border) px-1.5 py-0.5 font-mono-num text-[10px] text-(--ink-muted) sm:inline">⌘,</span>
         </div>
         <ActionBtn variant="primary" onClick={onClose} className="px-4">{t('완료', 'Done')}</ActionBtn>
       </div>
@@ -871,7 +907,7 @@ export default function SetupGuideModal({
 }
 
 function IconBox({ icon: Icon, className = 'h-4 w-4', offset }: { icon: IconCmp; className?: string; offset?: boolean }) {
-  return <div className={`${offset ? 'mt-0.5 ' : ''}flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${SURFACE_CLS}`}><Icon className={className} /></div>;
+  return <div className={`${offset ? 'mt-0.5 ' : ''}flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] ${SURFACE_CLS}`}><Icon className={className} /></div>;
 }
 
 function SectionCard({
@@ -881,8 +917,15 @@ function SectionCard({
   subtext?: string; toggle?: ToggleSpec; toggleAriaLabel?: string; highlight?: boolean;
   alignCenter?: boolean; indentBody?: boolean; children?: ReactNode;
 }) {
+  const isActive = Boolean(highlight || toggle?.checked);
   return (
-    <div className={`rounded-xl border bg-(--surface-subtle) p-4 ${highlight ? 'border-(--ok-ink)' : 'border-(--border)'}`}>
+    <div
+      data-active={isActive ? 'true' : undefined}
+      className="rounded-[9px] border p-4 transition-colors"
+      style={isActive
+        ? { borderColor: 'color-mix(in srgb, var(--ok-ink) 55%, var(--border))', backgroundColor: 'color-mix(in srgb, var(--ok-ink) 5.5%, var(--surface-subtle))' }
+        : { borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+    >
       <div className={`flex ${alignCenter ? 'items-center' : 'items-start'} justify-between gap-3`}>
         <div className={`flex ${alignCenter ? 'items-center' : 'items-start'} gap-3 ${indentBody ? 'flex-1' : ''}`}>
           <IconBox icon={icon} className={iconClassName} offset={!alignCenter} />
@@ -907,9 +950,10 @@ function ActionBtn({ variant, compact, disabled, onClick, href, className = '', 
   variant: BtnVariant; compact?: boolean; disabled?: boolean; onClick?: () => void; href?: string; className?: string; children: ReactNode;
 }) {
   const pad = compact ? 'px-2.5 py-1.5 gap-1 font-medium' : variant === 'primary' || variant === 'secondary' ? 'px-3 py-1.5 gap-1.5 font-semibold' : 'px-3 py-1.5 gap-1 font-medium';
-  const cls = `inline-flex items-center rounded-lg text-xs transition ${variant === 'primary' ? 'hover:opacity-90' : 'border hover:opacity-80'} ${pad} ${className}`;
-  if (href) return <a href={href} target="_blank" rel="noreferrer" className={cls} style={BTN_STYLES[variant]}>{children}</a>;
-  return <button type="button" disabled={disabled} onClick={onClick} className={`${cls} cursor-pointer disabled:opacity-50`} style={BTN_STYLES[variant]}>{children}</button>;
+  const keyCls = variant === 'primary' ? 'te-key-primary' : 'te-key';
+  const cls = `${keyCls} inline-flex items-center rounded-[6px] text-xs ${pad} ${className}`;
+  if (href) return <a href={href} target="_blank" rel="noreferrer" className={cls} style={BTN_VARS[variant]}>{children}</a>;
+  return <button type="button" disabled={disabled} onClick={onClick} className={`${cls} cursor-pointer disabled:opacity-50`} style={BTN_VARS[variant]}>{children}</button>;
 }
 
 function OptionGroup<T extends string | number>({ value, options, onChange, disabled, mono, wrap, wide }: {
@@ -917,12 +961,13 @@ function OptionGroup<T extends string | number>({ value, options, onChange, disa
   disabled?: boolean; mono?: boolean; wrap?: boolean; wide?: boolean;
 }) {
   return (
-    <div className={`${wrap ? 'flex flex-wrap' : 'inline-flex shrink-0'} items-center gap-0.5 rounded-lg p-0.5 text-[11px] ${SURFACE_CLS}`}>
+    <div className={`te-well ${wrap ? 'flex flex-wrap' : 'inline-flex shrink-0'} items-center gap-0.5 rounded-[7px] p-0.5 text-[11px]`}>
       {options.map((opt) => (
         <button
           key={String(opt.id)} type="button" disabled={disabled} onClick={() => onChange(opt.id)}
-          className={`rounded-md ${wide ? 'px-2.5' : 'px-2'} py-1 ${mono ? 'font-mono-num ' : ''}font-semibold transition cursor-pointer disabled:opacity-50 ${value === opt.id ? '' : 'text-(--ink-secondary)'}`}
-          style={value === opt.id ? primaryStyle : undefined}
+          className={value === opt.id
+            ? `te-key-primary rounded-[5px] ${wide ? 'px-2.5' : 'px-2'} py-1 ${mono ? 'font-mono-num ' : ''}font-semibold cursor-pointer disabled:opacity-50`
+            : `rounded-[5px] ${wide ? 'px-2.5' : 'px-2'} py-1 ${mono ? 'font-mono-num ' : ''}font-medium text-(--ink-secondary) transition-colors hover:text-(--ink) cursor-pointer disabled:opacity-50`}
         >
           {opt.label}
         </button>
@@ -942,10 +987,12 @@ function ProviderPills<K extends string>({ label, items, disabled, onToggle }: {
         {items.map((p) => (
           <button
             key={p.key} type="button" disabled={disabled} onClick={() => onToggle(p.key, !p.active)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${p.active ? '' : 'border-(--border) bg-(--surface) text-(--ink-muted)'}`}
-            style={p.active ? { ...primaryStyle, borderColor: 'var(--btn-primary-bg)' } : undefined}
+            className={p.active
+              ? 'te-key-primary inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50'
+              : 'te-key inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50'}
+            style={p.active ? undefined : ({ '--te-key-ink': 'var(--ink-muted)' } as CSSProperties)}
           >
-            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: p.active ? 'currentColor' : p.dot }} />
+            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: p.active && p.key === 'codex' ? 'currentColor' : p.dot }} />
             {p.label}
           </button>
         ))}
@@ -959,9 +1006,9 @@ function ToggleSwitch({ checked, disabled, onChange, ariaLabel }: ToggleSpec & {
     <button
       type="button" role="switch" aria-checked={checked} aria-label={ariaLabel} disabled={disabled} onClick={onChange}
       className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-45"
-      style={{ backgroundColor: checked ? 'var(--btn-primary-bg)' : 'var(--border-strong)' }}
+      style={{ backgroundColor: checked ? 'var(--ok-ink)' : 'var(--border-strong)' }}
     >
-      <span className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform ${checked ? 'translate-x-4.5' : 'translate-x-1'}`} style={{ backgroundColor: checked ? 'var(--btn-primary-ink)' : 'var(--surface)' }} />
+      <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${checked ? 'translate-x-4.5' : 'translate-x-1'}`} />
     </button>
   );
 }
@@ -983,7 +1030,7 @@ function ToggleRow({ icon: Icon, title, description, checked, disabled, onChange
 
 function StatusPill({ ok, okLabel, todoLabel }: { ok: boolean; okLabel: string; todoLabel: string }) {
   return (
-    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${ok ? 'bg-(--ok-bg) text-(--ok-ink)' : 'bg-(--warn-bg) text-(--warn-ink)'}`}>
+    <span className={`inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${ok ? 'border-(--ok-border) bg-(--ok-bg) text-(--ok-ink)' : 'border-(--warn-border) bg-(--warn-bg) text-(--warn-ink)'}`}>
       {ok && <CheckCircle2 className="h-2.5 w-2.5" />}
       {ok ? okLabel : todoLabel}
     </span>

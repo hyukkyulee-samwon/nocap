@@ -51,7 +51,7 @@ const RENEWAL_BADGE: Record<string, { tone: 'ok' | 'warn' | 'muted'; ko: string;
   none: { tone: 'muted', ko: '미연동', en: 'Not synced' },
 };
 
-const Section = ({ children, className = 'space-y-3 border-t pt-4' }: { children: ReactNode; className?: string }) => (
+const Section = ({ children, className = 'space-y-3 border-t border-dashed pt-4' }: { children: ReactNode; className?: string }) => (
   <div className={className} style={BORDER}>{children}</div>
 );
 
@@ -241,8 +241,8 @@ function EditAccountInner({
         : t('Google Play 정기 결제 열기 ↗', 'Open Google Play ↗');
 
   return (
-    <ModalShell onClose={onClose} canClose={() => !saving}>
-      <div className="flex items-center justify-between">
+    <ModalShell onClose={onClose} canClose={() => !saving} className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-[10px] border shadow-2xl">
+      <div className="flex shrink-0 items-center justify-between border-b border-dashed border-[var(--border)] px-5 py-4">
         <div>
           <h2 className="text-base font-semibold">{t('계정 설정', 'Account Settings')}</h2>
           <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
@@ -252,9 +252,9 @@ function EditAccountInner({
         <CloseButton onClick={() => !saving && onClose()} label={t('닫기', 'Close')} />
       </div>
 
-      {saveError && <Notice tone="danger" className="mt-3 rounded-xl font-medium">{saveError}</Notice>}
-
-      <form onSubmit={handleSave} className="mt-5 space-y-5">
+      <form onSubmit={handleSave} className="flex min-h-0 flex-1 flex-col">
+        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          {saveError && <Notice tone="danger" className="rounded-xl font-medium">{saveError}</Notice>}
         <div className="space-y-3">
           <h3 className="text-xs font-semibold">{t('기본 정보', 'General')}</h3>
           <LabeledInput label={t('계정 별칭', 'Label')} value={label} onChange={setLabel} />
@@ -502,11 +502,13 @@ function EditAccountInner({
           </div>
         </Section>
 
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" disabled={saving} onClick={() => !saving && onClose()} className="rounded-lg border px-4 py-2 text-xs font-medium cursor-pointer disabled:opacity-50" style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }}>
+        </div>
+
+        <div className="flex shrink-0 justify-end gap-2 border-t border-dashed border-[var(--border)] bg-[var(--surface-subtle)]/55 px-5 py-3">
+          <button type="button" disabled={saving} onClick={() => !saving && onClose()} className="te-key rounded-[6px] px-4 py-1.5 text-xs font-medium text-[var(--ink-secondary)] cursor-pointer disabled:opacity-50">
             {t('취소', 'Cancel')}
           </button>
-          <button type="submit" disabled={saving} className="rounded-lg px-4 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50" style={primaryStyle}>
+          <button type="submit" disabled={saving} className="te-key-primary rounded-[6px] px-4 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50">
             {saving ? t('저장 중...', 'Saving...') : t('저장', 'Save')}
           </button>
         </div>

@@ -5,9 +5,9 @@ import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings 
 import { providerAccent } from '../../utils';
 
 export const providerStyle = {
-  codex: { name: 'OpenAI Codex', short: 'Codex', color: 'var(--ink)', composer: 'rounded-[26px]', send: 'rounded-full', pill: 'rounded-full' },
-  claude: { name: 'Claude Code', short: 'Claude', color: '#D97757', composer: 'rounded-[20px]', send: 'rounded-xl', pill: 'rounded-lg' },
-  antigravity: { name: 'Antigravity', short: 'Antigravity', color: '#4285F4', composer: 'rounded-[22px]', send: 'rounded-full', pill: 'rounded-full' },
+  codex: { name: 'OpenAI Codex', short: 'Codex', color: 'var(--provider-codex)', composer: 'rounded-[10px]', send: 'rounded-[7px]', pill: 'rounded-[5px]' },
+  claude: { name: 'Claude Code', short: 'Claude', color: 'var(--provider-claude)', composer: 'rounded-[10px]', send: 'rounded-[7px]', pill: 'rounded-[5px]' },
+  antigravity: { name: 'Antigravity', short: 'Antigravity', color: 'var(--provider-antigravity)', composer: 'rounded-[10px]', send: 'rounded-[7px]', pill: 'rounded-[5px]' },
 } satisfies Record<ProviderKind, object>;
 export const accentStyle = (provider: ProviderKind) => ({ '--accent': providerAccent[provider] }) as CSSProperties;
 
@@ -28,7 +28,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
 }) {
   if (!cap || (cap.available && !desktopOnly)) return null;
   const t = (k: string, e: string) => (ko ? k : e), agy = cap.provider === 'antigravity', link = 'inline-flex cursor-pointer items-center gap-1 font-medium hover:underline';
-  return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+  return <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[7px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
     {desktopOnly && cap.available ? <span>{t('Antigravity 앱 대화 (CLI 직접 이어쓰기 미지원) · 전송 시 프롬프트 복사 후 앱으로 이동', 'Antigravity Desktop chat (CLI resume unsupported) · Copies prompt & opens app')}</span>
       : <span title={privacy ? t('CLI 상태를 확인할 수 없습니다.', 'Could not verify CLI availability.') : cap.install_hint || cap.unavailable_reason}>
         {agy && cap.unavailable_reason === 'cli_missing' ? t('agy CLI 미설치', 'agy CLI not installed') : t('라이브 CLI 사용 불가', 'Live CLI unavailable')}{safeCopy && t(' · 안전 복사 모드', ' · Safe copy mode')}
@@ -102,9 +102,9 @@ export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, 
 type Choice = { id: string; label: string };
 const BORDERLESS = 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 const TRIGGER: Record<ProviderKind, { shape: string; tone: string }> = {
-  codex: { shape: 'rounded-full px-2 py-1 text-[12px]', tone: BORDERLESS },
-  claude: { shape: 'rounded-lg px-2 py-1 text-[12px]', tone: BORDERLESS },
-  antigravity: { shape: 'rounded-full px-2 py-[3px] text-[12px]', tone: 'border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]' },
+  codex: { shape: 'rounded-[5px] px-2 py-1 text-[11.5px]', tone: BORDERLESS },
+  claude: { shape: 'rounded-[5px] px-2 py-1 text-[11.5px]', tone: BORDERLESS },
+  antigravity: { shape: 'rounded-[5px] px-2 py-[3px] text-[11.5px]', tone: 'border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]' },
 };
 const TINTED = 'border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] text-[var(--chat-accent-ink)]';
 

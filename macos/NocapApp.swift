@@ -1586,11 +1586,12 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 // MARK: - AppDelegate
 
 private enum PendingWebAction {
-    case openThread(String), newChat, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
+    case openThread(String), switchAccount(String), newChat, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
         let (h, a): (String, String) = switch self {
         case .openThread(let id): ("__nocapOpenThread", lit(id))
+        case .switchAccount(let id): ("__nocapSwitchAccount", lit(id))
         case .newChat: ("__nocapNewChat", "")
         case .pairing: ("__nocapOpenPairing", "")
         case .sessions: ("__nocapOpenView", "'sessions'")
@@ -1813,7 +1814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let center = UNUserNotificationCenter.current(); center.delegate = self
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "NOCAP_UPDATE", actions: [UNNotificationAction(identifier: "OPEN_UPDATE", title: "Open Update Settings", options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: "nocap에서 보기", options: [.foreground])], intentIdentifiers: [], options: [])
+            UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: "nocap에서 보기", options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: "전환 확인", options: [.foreground])], intentIdentifiers: [], options: [])
         ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
@@ -1841,6 +1843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                     }
                     c.categoryIdentifier = "NOCAP_SESSION"
                 } else if item.action == "open_update" { c.categoryIdentifier = "NOCAP_UPDATE" }
+                else if Self.switchAccountID(fromAction: item.action) != nil { c.categoryIdentifier = "NOCAP_FAILOVER" }
                 c.userInfo = info
                 center.add(UNNotificationRequest(identifier: item.id, content: c, trigger: nil), withCompletionHandler: nil)
             }
@@ -1875,6 +1878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 if self.mainWindow?.isVisible == true { self.mainWindow?.orderBack(nil) }
                 self.openSessionChatInNativeApp(userInfo: info, completion: done)
             } else if aid == "OPEN_UPDATE" || action == "open_update" { self.enqueueWebAction(.settings("general", checkUpdate: true)); done() }
+            else if let accId = Self.switchAccountID(fromAction: action) { self.enqueueWebAction(.switchAccount(accId)); done() }
             else if let tid = Self.threadID(fromAction: action) { self.enqueueWebAction(.openThread(tid)); done() }
             else if action == "open_sessions" || aid == "OPEN_IN_NOCAP" { self.enqueueWebAction(.sessions); done() }
             else { self.openDashboardWindow(); done() }
@@ -1886,6 +1890,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         guard a.hasPrefix("open_thread:") else { return nil }
         let raw = a.dropFirst("open_thread:".count).trimmingCharacters(in: .whitespacesAndNewlines)
         return (!raw.isEmpty && raw.count <= 128 && raw.unicodeScalars.allSatisfy(tidChars.contains)) ? raw : nil
+    }
+    static func switchAccountID(fromAction a: String) -> String? {
+        guard a.hasPrefix("switch_account:") else { return nil }
+        var rest = String(a.dropFirst("switch_account:".count))
+        if let idx = rest.firstIndex(of: ":") {
+            let prefix = rest[..<idx]
+            if prefix == "codex" || prefix == "claude" || prefix == "antigravity" {
+                rest = String(rest[rest.index(after: idx)...])
+            }
+        }
+        let raw = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!raw.isEmpty && raw.count <= 160 && raw.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }) ? raw : nil
     }
 
     private func enqueueWebAction(_ action: PendingWebAction) {
@@ -2270,6 +2286,11 @@ private func testNativeShell() throws {
     guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }; actions.finishDelivery(handled: true)
     guard case .newChat? = actions.beginDelivery() else { preconditionFailure() }; actions.finishDelivery(handled: true)
     precondition(actions.beginDelivery() == nil)
+    precondition(AppDelegate.switchAccountID(fromAction: "switch_account:claude:claude-bak") == "claude-bak")
+    precondition(AppDelegate.switchAccountID(fromAction: "switch_account:codex:acc-1") == "acc-1")
+    precondition(AppDelegate.switchAccountID(fromAction: "switch_account:") == nil)
+    precondition(AppDelegate.switchAccountID(fromAction: "open_dashboard") == nil)
+    precondition(PendingWebAction.switchAccount("claude-bak").script.contains("__nocapSwitchAccount"))
 
     let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: dir, withIntermediateDirectories: false); defer { try? fm.removeItem(at: dir) }

@@ -1,8 +1,8 @@
 import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpRight, Bot, ChevronDown, Columns2, Copy, Download, FileText,
+  ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpRight, Bot, ChevronDown, Columns2, Copy, Download, FileText, Flame,
   Folder, FolderOpen, GitBranch, GitFork, KeyRound, Maximize2, MessageSquareDashed, Mic, MicOff, Minimize2,
-  PanelLeftClose, Plus, RefreshCw, Search, Smartphone, Square, Volume2, VolumeX, X,
+  PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, Volume2, VolumeX, X,
 } from 'lucide-react';
 import { api, HttpError } from '../api';
 import type { Lang } from '../i18n';
@@ -33,14 +33,13 @@ const compactNum = new Intl.NumberFormat('en', { notation: 'compact', maximumFra
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
 const sideTitle = (p: ProviderKind, ko: boolean) => (p === 'codex' ? L(ko, 'Side conversation', '사이드 대화') : L(ko, 'Side question', '사이드 질문')) + ` (/${sideCommandFor(p)})`;
 const LATEST_THRESHOLD = 80;
-const fieldCls = 'w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none transition-shadow focus:border-[var(--ink-muted)] focus:ring-2 focus:ring-[var(--ink)]/10';
-const headerPill = 'inline-flex shrink-0 items-center gap-1.5 border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]';
-const paneTool = 'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent aria-pressed:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-pressed:text-[var(--ink)]';
-const barTool = 'cursor-pointer rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
-const warnBox = 'rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]';
-const dangerBox = 'rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-xs text-[var(--danger-ink)]';
-const primaryBtn = 'cursor-pointer rounded-lg bg-[var(--btn-primary-bg)] text-[var(--btn-primary-ink)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:cursor-default disabled:opacity-40';
-const chipBase = 'min-w-0 shrink items-center gap-1 rounded-[5px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
+const fieldCls = 'w-full rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none transition-shadow focus:border-[var(--ink-muted)] focus:ring-2 focus:ring-[var(--ink)]/10';
+const headerPill = 'inline-flex shrink-0 items-center gap-1.5 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]';
+const paneTool = 'inline-flex h-7 min-w-7 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent aria-pressed:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-pressed:text-[var(--ink)]';
+const barTool = 'cursor-pointer rounded-[6px] p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
+const warnBox = 'rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-ink)]';
+const dangerBox = 'rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-xs text-[var(--danger-ink)]';
+const chipBase = 'min-w-0 shrink items-center gap-1 rounded-[4px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
 const metaChip = 'hidden ' + chipBase;
 
 export type SessionsNavigation = { kind: 'new' | 'pairing' } | { kind: 'thread'; threadId: string };
@@ -232,11 +231,11 @@ const GitBadge = memo(function GitBadge({ cwd, refreshKey, privacy, ko }: { cwd?
     <button type="button" aria-haspopup="menu" aria-expanded={open} onClick={() => { if (open) setMenu(null); else { setMenu({}); void load(); } }}
       title={(iso ? L(ko, 'Isolated Git worktree', '격리된 Git Worktree') : L(ko, 'Git branch', 'Git 브랜치')) + (privacy ? '' : ' · ' + branch) + (dirty ? L(ko, ` · ${dirty} uncommitted`, ` · 미커밋 ${dirty}개`) : '')}
       className={`${chipBase} inline-flex max-w-44 cursor-pointer hover:bg-[var(--surface-hover)]`}>
-      {iso ? <span aria-hidden="true" className="text-[10px]">🌿</span> : <GitBranch size={11} aria-hidden="true" className="shrink-0"/>}
+      {iso ? <GitBranch size={11} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/> : <GitBranch size={11} aria-hidden="true" className="shrink-0"/>}
       <span className="truncate font-mono-num">{privacy ? (iso ? 'worktree' : 'branch') : branch}</span>
       {dirty > 0 && <span className="shrink-0 font-mono-num text-[var(--warn-ink)]">±{dirty}</span>}
     </button>
-    {menu && <div role="menu" className="absolute left-0 top-full z-30 mt-1 w-60 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 text-[11px] text-[var(--ink)] shadow-lg">
+    {menu && <div role="menu" className="absolute left-0 top-full z-30 mt-1 w-60 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] p-1 text-[11px] text-[var(--ink)] shadow-lg">
       {wtPath && <button type="button" role="menuitem" disabled={off || dirty > 0} className={item} title={dirty > 0 ? L(ko, 'Commit changes first', '먼저 변경 사항을 커밋하세요') : undefined}
         onClick={() => act(async () => { const r = await api.mergeWorktree(wtPath); return privacy ? L(ko, 'Merged into base branch.', '기준 브랜치에 병합했습니다.') : r.message || `${r.merged_branch} → ${r.base_branch}`; })}>
         {L(ko, 'Merge worktree into base', 'Worktree를 기준 브랜치에 병합')}<GitFork size={12} aria-hidden="true" className="shrink-0 rotate-180"/>
@@ -295,8 +294,8 @@ function PaneHeader({ chrome, ko, privacy, provider, title, cwd, project, gitKey
   chrome: PaneChrome; ko: boolean; privacy: boolean; provider?: ProviderKind; title: string; cwd?: string | null; project?: string | null; gitKey?: unknown; status?: React.ReactNode; nativeApi?: boolean; diff?: string; children?: React.ReactNode; onError?: (e: unknown) => void;
 }) {
   const folder = project?.trim() || baseName(cwd), sideLbl = provider ? sideTitle(provider, ko) : '';
-  return <header className="@container relative flex h-11 shrink-0 items-center gap-2 border-b border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] pl-3 pr-1.5">
-    {chrome.split && chrome.focused && <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-px bg-[var(--chat-accent)] opacity-70"/>}
+  return <header className="@container relative flex h-11 shrink-0 items-center gap-2 border-b border-dashed border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] pl-3 pr-1.5">
+    {chrome.split && chrome.focused && <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-[var(--signal)]"/>}
     {chrome.pane === 'a' && !chrome.sidebarOpen && <SidebarReopen ko={ko} onOpen={chrome.onOpenSidebar} onNewChat={chrome.onNewChat}/>}
     {provider && <ProviderMark provider={provider} size={16} className="text-[var(--ink)]"/>}
     <h2 title={title} className={'min-w-0 truncate text-[13px] font-semibold tracking-[-0.01em] ' + (chrome.split && !chrome.focused ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink)]')}>{title}</h2>
@@ -342,7 +341,7 @@ const PaneViewport = ({ scroll, chrome, ko, contentRef, className = '', children
   scroll: ReturnType<typeof usePaneScroll>; chrome: PaneChrome; ko: boolean; contentRef?: React.RefObject<HTMLDivElement | null>; className?: string; children: React.ReactNode;
 }) => <div className="relative min-h-0 flex-1">
   <div ref={scroll.viewport} onScroll={scroll.onScroll} className="h-full overflow-y-auto px-4"><div ref={contentRef} className={`mx-auto ${className} ${readingWidth(chrome.wide)}`}>{children}</div></div>
-  {scroll.behind && <button type="button" onClick={() => scroll.jumpBottom(true)} className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-md hover:bg-[var(--surface-hover)]"><ArrowDown size={13}/>{L(ko, 'Latest messages', '최신 메시지')}</button>}
+  {scroll.behind && <button type="button" onClick={() => scroll.jumpBottom(true)} className="te-key absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1 rounded-[6px] px-3 py-1.5 text-xs font-medium"><ArrowDown size={13}/>{L(ko, 'Latest messages', '최신 메시지')}</button>}
   {scroll.far && <ScrollTopButton ko={ko} onClick={scroll.jumpTop}/>}
   {chrome.find.open && <ConversationSearch scope={scroll.viewport} focusNonce={chrome.find.nonce} onClose={chrome.closeFind} onReveal={scroll.unfollow} ko={ko}/>}
 </div>;
@@ -739,11 +738,12 @@ export default function SessionsView({
     }
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts} cookProvider={cookProvider} onNewChat={pane === 'a' ? newChatInA : newChatInB}/>;
   }
-  const cookPill = 'inline-flex h-[22px] min-w-0 shrink items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)]';
+  const cookPill = 'inline-flex h-[22px] min-w-0 shrink overflow-hidden items-center gap-1 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)]';
   const canSwitchTop = topAccount?.has_credentials && !topAccount.is_active_local, activate = { codex: onActivateCodex, claude: onActivateClaude, antigravity: onActivateAntigravity };
   const cookHint = top ? `${L(ko, 'Cook order', '소진 순서')} #1 · ${maskIdentity(top.label, privacy)} · ${quotaHint}` : '';
-  const cookBody = top && <><span aria-hidden="true" className="text-[10px] leading-none">🔥</span><strong className="font-mono-num font-semibold text-[var(--ink)]">#1</strong><span className="truncate text-[var(--ink)]">{top.provider === 'antigravity' ? 'AGY' : providerStyle[top.provider].short}</span><span className="shrink-0 font-mono-num">· {topRemaining}</span></>;
-  return <div ref={rootRef} className="relative flex h-[calc(100vh-53px)] w-full overflow-hidden" style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}>
+  const cookCode = top ? (top.provider === 'codex' ? 'CDX' : top.provider === 'claude' ? 'CLD' : 'AGY') : '';
+  const cookBody = top && <><Flame size={11} aria-hidden="true" className="shrink-0 text-[var(--signal)]"/><strong className="font-mono-num font-bold text-[var(--ink)]">#1</strong><span className="shrink-0 font-mono text-[10px] font-semibold text-[var(--ink)]">{cookCode}</span><span className="truncate font-mono-num text-[10px]">· {topRemaining}</span></>;
+  return <div ref={rootRef} className="relative flex min-h-0 flex-1 w-full overflow-hidden" style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}>
     {(apiLaunchError || apiLaunchBusy) && <div role={apiLaunchError ? 'alert' : 'status'} className={`absolute inset-x-3 top-2 z-30 mx-auto flex w-fit items-center gap-3 ${warnBox}`}>
       {apiLaunchError ? <>{L(ko, 'Could not start the API credit chat.', 'API 크레딧 대화를 시작하지 못했습니다.')}
         <button type="button" className="font-semibold underline" onClick={() => void launchApiSession({ ...apiLaunchError.request, commandId: globalThis.crypto?.randomUUID?.() ?? `api-retry-${Date.now()}` }, apiLaunchError.cwd)}>{L(ko, 'Retry', '다시 시도')}</button>
@@ -752,25 +752,25 @@ export default function SessionsView({
     </div>}
     <aside aria-label={L(ko, 'Sessions', '통합 세션')} aria-hidden={!sidebarOpen} inert={!sidebarOpen} className={'shrink-0 overflow-hidden motion-reduce:transition-none ' + (resize.dragging ? '' : 'transition-[width] duration-150 ease-out')} style={{ width: sidebarOpen ? `var(${SIDEBAR_WIDTH_VAR})` : 0 }}>
       <div className="flex h-full flex-col border-r border-[var(--border)] bg-[var(--bg)]" style={{ width: `var(${SIDEBAR_WIDTH_VAR})` }}>
-        <div className="flex h-11 shrink-0 items-center gap-1 px-2">
+        <div className="flex h-11 shrink-0 items-center gap-1 border-b border-dashed border-[var(--border)] px-2">
           <ToolBtn label={L(ko, 'Close sidebar', '사이드바 닫기')} title={L(ko, 'Close sidebar (⌘\\)', '사이드바 닫기 (⌘\\)')} onClick={() => setSidebarOpen(false)} className={barTool}><PanelLeftClose size={16}/></ToolBtn>
-          <h2 className="shrink-0 pr-0.5 text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink)]">Sessions</h2>
-          {top && (canSwitchTop ? <button type="button" onClick={() => activate[topAccount.provider](topAccount)} title={cookHint + L(ko, ' — click to switch', ' — 눌러서 전환')} className={cookPill + ' cursor-pointer transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'}>{cookBody}</button> : <span title={cookHint} className={cookPill}>{cookBody}</span>)}
+          <h2 className="shrink-0 pr-0.5 font-mono text-[11.5px] font-bold uppercase tracking-[0.06em] text-[var(--ink)]">Sessions</h2>
+          {top && (canSwitchTop ? <button type="button" onClick={() => activate[topAccount.provider](topAccount)} title={cookHint + L(ko, ' — click to switch', ' — 눌러서 전환')} className={cookPill + ' cursor-pointer transition-colors hover:border-[var(--signal)] hover:bg-[var(--surface-hover)]'}>{cookBody}</button> : <span title={cookHint} className={cookPill}>{cookBody}</span>)}
           <div className="ml-auto flex shrink-0 items-center">
             <ToolBtn label={L(ko, 'Show background agents', '에이전트 작업 표시')} pressed={showAgents} onClick={() => setShowAgents(v => !v)} className={barTool + ' aria-pressed:bg-[var(--surface-hover)] aria-pressed:text-[var(--ink)]'}><Bot size={14}/></ToolBtn>
             <ToolBtn label={L(ko, 'Refresh', '새로고침')} disabled={refreshing} onClick={() => { void loadSessions(true); void stream.refresh(); }} className={barTool}><RefreshCw size={13} className={refreshing ? 'animate-spin' : ''}/></ToolBtn>
             <ToolBtn label={L(ko, 'Mobile Pair', '모바일 페어링')} onClick={onOpenPairing} className={barTool}><Smartphone size={13}/></ToolBtn>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 px-2.5 pb-2.5">
-          <div className="flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
+        <div className="flex items-center gap-1.5 px-2.5 py-2.5">
+          <div className="te-well flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
             <input ref={searchInputRef} type="text" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); if (query) setQuery(''); else e.currentTarget.blur(); } }}
               aria-label={L(ko, 'Search chats', '대화 검색')} placeholder={L(ko, 'Search (⌘K)', '검색 (⌘K)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
             {searching && <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, `${rows.length} found`, `${rows.length}건`)}</span>}
-            {query && <ToolBtn label={L(ko, 'Clear search', '검색 지우기')} onClick={() => { setQuery(''); searchInputRef.current?.focus(); }} className="-mr-1 shrink-0 cursor-pointer rounded-md p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={13}/></ToolBtn>}
+            {query && <ToolBtn label={L(ko, 'Clear search', '검색 지우기')} onClick={() => { setQuery(''); searchInputRef.current?.focus(); }} className="-mr-1 shrink-0 cursor-pointer rounded-[4px] p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={13}/></ToolBtn>}
           </div>
-          <button type="button" onClick={() => openNewChat()} title={L(ko, 'New agent (⌘N)', '새 에이전트 (⌘N)')} className={`inline-flex h-[30px] shrink-0 items-center gap-1 pl-2 pr-2.5 text-[11.5px] font-semibold ${primaryBtn}`}><Plus size={13} strokeWidth={2.5} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>
+          <button type="button" onClick={() => openNewChat()} title={L(ko, 'New agent (⌘N)', '새 에이전트 (⌘N)')} className="te-key-signal inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] pl-2 pr-2.5 text-[11.5px] font-semibold"><Plus size={13} strokeWidth={2.5} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
           {loading ? <p className="py-10 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p> : (
@@ -832,16 +832,20 @@ function NewChatModal({ seed, ko, privacy, capabilities, connectionError, observ
     finally { setStarting(false); }
   };
   return <ModalDialog labelledBy="new-chat-title" locked={starting} onClose={() => onClose(settings)}>
-    <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-      <div><h3 id="new-chat-title" className="text-sm font-semibold tracking-[-0.01em]">{L(ko, 'New agent', '새 에이전트')}</h3><p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{L(ko, 'Pick a provider, a project and a model.', '제공자 · 프로젝트 · 모델을 고르면 바로 시작합니다.')}</p></div>
+    <div className="flex items-center justify-between border-b border-dashed border-[var(--border)] px-5 py-3.5">
+      <div>
+        <span className="te-label">02 · LAUNCH AGENT</span>
+        <h3 id="new-chat-title" className="mt-0.5 text-sm font-semibold tracking-[-0.01em]">{L(ko, 'New agent', '새 에이전트')}</h3>
+        <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{L(ko, 'Pick a provider, a project and a model.', '제공자 · 프로젝트 · 모델을 고르면 바로 시작합니다.')}</p>
+      </div>
       <ToolBtn label={L(ko, 'Close (Esc)', '닫기 (Esc)')} disabled={starting} onClick={() => onClose(settings)} className={iconButton + ' cursor-pointer'}><X className="h-4 w-4"/></ToolBtn>
     </div>
     <form {...guard.formEvents} onSubmit={e => guard.submit(e, () => void submit())} className="space-y-4 p-5">
       <div className="grid grid-cols-3 gap-2">{providerOrder.map(id => (
         <button key={id} type="button" aria-pressed={settings.provider === id} style={accentStyle(id)} disabled={starting} onClick={() => setSettings(defaultSettingsFor(id))}
-          className="relative flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] py-2.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)] aria-pressed:font-semibold aria-pressed:text-[var(--ink)]">
+          className="relative flex cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-[var(--border)] py-2.5 text-xs font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[color-mix(in_srgb,var(--accent)_8%,transparent)] aria-pressed:font-semibold aria-pressed:text-[var(--ink)]">
           <ProviderMark provider={id} size={15} className="text-[var(--ink)]"/><span>{providerStyle[id].short}</span>
-          {cookProvider === id && <span title={L(ko, 'First in cook order', '소진 순서 1순위')} className="absolute -top-2 right-2 rounded-full bg-[var(--btn-primary-bg)] px-1.5 text-[9px] font-bold leading-4 text-[var(--btn-primary-ink)]">🔥 #1</span>}
+          {cookProvider === id && <span title={L(ko, 'First in cook order', '소진 순서 1순위')} className="absolute -top-2 right-2 inline-flex items-center gap-0.5 rounded-[4px] bg-[var(--signal)] px-1.5 font-mono-num text-[9px] font-bold leading-4 text-[var(--signal-ink)]"><Flame size={9} aria-hidden="true"/>#1</span>}
         </button>
       ))}</div>
       <ProviderControlsBar settings={settings} cap={cap} onChange={setSettings} ko={ko} privacy={privacy} allowModelInput observedModels={observedModels} disabled={starting} billingDisabled={starting} {...creditControlsFor(settings)}/>
@@ -852,13 +856,13 @@ function NewChatModal({ seed, ko, privacy, capabilities, connectionError, observ
         <input id="new-chat-cwd" type={privacy ? 'password' : 'text'} autoComplete="off" disabled={starting} value={cwd} onChange={e => { setCwd(e.target.value); setCwdError(''); }} placeholder="~/Documents/my-project"
           aria-required={usesNativeApi(settings)} aria-invalid={!!cwdError} aria-describedby={cwdError ? 'new-chat-cwd-error' : undefined} className={fieldCls + ' font-mono-num aria-invalid:border-[var(--danger-border)]'}/>
         {cwdError && <p id="new-chat-cwd-error" role="alert" className="text-[11px] text-[var(--danger-ink)]">{cwdError}</p>}
-        {recentCwds.length > 0 && !privacy && <div className="flex flex-wrap gap-1 pt-0.5">{recentCwds.slice(0, 5).map(dir => <button key={dir} type="button" aria-pressed={cwd === dir} onClick={() => { setCwd(dir); setCwdError(''); }} title={dir} className="cursor-pointer rounded-full border border-[var(--border)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]">{baseName(dir) || dir}</button>)}</div>}
+        {recentCwds.length > 0 && !privacy && <div className="flex flex-wrap gap-1 pt-0.5">{recentCwds.slice(0, 5).map(dir => <button key={dir} type="button" aria-pressed={cwd === dir} onClick={() => { setCwd(dir); setCwdError(''); }} title={dir} className="cursor-pointer rounded-[5px] border border-[var(--border)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]">{baseName(dir) || dir}</button>)}</div>}
         {gitCwd === typedCwd && git?.is_git_repo && git.has_commits === false && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{harnessErrors.git_repo_has_no_commits[ko ? 1 : 0]}</p>}
         {isoBlocked && !checkingGit && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{L(ko, 'Choose a Git folder with a commit, or uncheck isolation.', '커밋이 있는 Git 폴더를 선택하거나 격리 옵션을 해제해 주세요.')}</p>}
-        {(canIsolate || isolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
+        {(canIsolate || isolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-[8px] border border-[var(--border)] px-3 py-2.5 hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
           <input type="checkbox" checked={isolate} disabled={starting} onChange={e => setIsolate(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
-          <span className="min-w-0"><span className="block text-xs font-medium text-[var(--ink)]">{L(ko, '🌿 Run isolated in a new Git worktree', '🌿 새 Git Worktree로 격리 실행')}</span>
-            {canIsolate && git && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]"><GitBranch size={11} aria-hidden="true" className="shrink-0"/>{L(ko, 'Base', '기준')} <code className="rounded bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">{privacy ? 'branch' : git.branch || L(ko, 'detached HEAD', '분리된 HEAD')}</code>{git.dirty_files > 0 && <span className="text-[var(--warn-ink)]">· {L(ko, `${git.dirty_files} uncommitted stay behind`, `미커밋 ${git.dirty_files}개 원본 유지`)}</span>}{git.worktrees.length > 1 && <span>· {L(ko, `${git.worktrees.length} worktrees`, `worktree ${git.worktrees.length}개`)}</span>}</span>}
+          <span className="min-w-0"><span className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]"><GitBranch size={12} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>{L(ko, 'Run isolated in a new Git worktree', '새 Git Worktree로 격리 실행')}</span>
+            {canIsolate && git && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]"><GitBranch size={11} aria-hidden="true" className="shrink-0"/>{L(ko, 'Base', '기준')} <code className="rounded-[4px] bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">{privacy ? 'branch' : git.branch || L(ko, 'detached HEAD', '분리된 HEAD')}</code>{git.dirty_files > 0 && <span className="text-[var(--warn-ink)]">· {L(ko, `${git.dirty_files} uncommitted stay behind`, `미커밋 ${git.dirty_files}개 원본 유지`)}</span>}{git.worktrees.length > 1 && <span>· {L(ko, `${git.worktrees.length} worktrees`, `worktree ${git.worktrees.length}개`)}</span>}</span>}
           </span>
         </label>}
       </div>
@@ -866,10 +870,10 @@ function NewChatModal({ seed, ko, privacy, capabilities, connectionError, observ
         <label htmlFor="new-chat-prompt" className="block text-[11px] font-medium text-[var(--ink-secondary)]">{L(ko, 'First prompt (optional)', '첫 프롬프트 (선택)')}</label>
         <textarea id="new-chat-prompt" rows={3} data-autofocus disabled={starting} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (!guard.blocked() && e.key === 'Enter' && !e.shiftKey && (prompt.trim() || e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} placeholder={L(ko, 'What would you like to cook?', '어떤 작업을 시작할까요?')} className={fieldCls + ' resize-none leading-relaxed'}/>
       </div>
-      <div className="flex items-center justify-end gap-2 pt-1">
-        <span className="mr-auto text-[10.5px] text-[var(--ink-muted)]">{L(ko, '↵ start · ⇧↵ new line · Esc close', '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기')}</span>
-        <button type="button" disabled={starting} onClick={() => onClose(settings)} className="cursor-pointer rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]">{L(ko, 'Cancel', '취소')}</button>
-        <button type="submit" disabled={starting || !cap?.available || isoBlocked} className={`px-4 py-1.5 text-xs font-semibold ${primaryBtn}`}>{starting ? L(ko, 'Starting...', '시작 중...') : isolate && checkingGit ? L(ko, 'Checking Git…', 'Git 확인 중…') : isolate ? L(ko, 'Start in worktree', 'Worktree에서 시작') : L(ko, 'Start agent', '에이전트 시작')}</button>
+      <div className="flex items-center justify-end gap-2 border-t border-dashed border-[var(--border)] pt-3">
+        <span className="mr-auto font-mono text-[10px] text-[var(--ink-muted)]">{L(ko, '↵ start · ⇧↵ new line · Esc close', '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기')}</span>
+        <button type="button" disabled={starting} onClick={() => onClose(settings)} className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium">{L(ko, 'Cancel', '취소')}</button>
+        <button type="submit" disabled={starting || !cap?.available || isoBlocked} className="te-key-signal cursor-pointer rounded-[6px] px-4 py-1.5 text-xs font-semibold disabled:cursor-default disabled:opacity-40">{starting ? L(ko, 'Starting...', '시작 중...') : isolate && checkingGit ? L(ko, 'Checking Git…', 'Git 확인 중…') : isolate ? L(ko, 'Start in worktree', 'Worktree에서 시작') : L(ko, 'Start agent', '에이전트 시작')}</button>
       </div>
     </form>
   </ModalDialog>;
@@ -879,12 +883,12 @@ const EmptyPane = memo(function EmptyPane({ chrome, ko, loading, counts, cookPro
   return <section onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col bg-[var(--surface)]">
     <PaneHeader chrome={chrome} ko={ko} privacy={false} title={chrome.pane === 'b' ? L(ko, 'Split pane', '분할 창') : L(ko, 'New chat', '새 대화')}/>
     <div className="min-h-0 flex-1 overflow-y-auto px-4">
-      {loading ? <p className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p>
+      {loading ? <p className="py-24 text-center font-mono text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p>
         : chrome.pane === 'b' ? <div className="mx-auto flex min-h-[60vh] max-w-xs flex-col items-center justify-center py-12 text-center">
           <Columns2 size={22} aria-hidden="true" className="text-[var(--ink-muted)]"/>
           <h3 className="mt-4 text-[14px] font-semibold tracking-[-0.01em] text-[var(--ink)]">{L(ko, 'Pick a chat to run alongside', '나란히 볼 대화를 고르세요')}</h3>
           <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--ink-muted)]">{L(ko, 'Click a chat in the sidebar, or ⌥+Click / ◫ from anywhere to open it here.', '사이드바에서 대화를 클릭하거나, 어느 창에서든 ⌥+클릭 · ◫ 로 이 창에 엽니다.')}</p>
-          <button type="button" onClick={() => onNewChat()} className="mt-5 inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] pl-2 pr-2.5 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"><Plus size={13} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>
+          <button type="button" onClick={() => onNewChat()} className="te-key mt-5 inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-[6px] pl-2 pr-2.5 text-[11.5px] font-medium"><Plus size={13} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>
         </div> : <WorkspaceLanding ko={ko} order={providerOrder} counts={counts} cookProvider={cookProvider} onNewChat={onNewChat}/>}
     </div>
   </section>;
@@ -1004,17 +1008,17 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
         : <div className="space-y-5">
           <Transcript messages={detail.messages} provider={provider} ko={ko} redacted={privacy} streaming={detail.active_run}/>
           {detail.active_run && <div className="flex flex-wrap items-center gap-2 pl-10">
-            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-3 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
-            <button type="button" disabled={stopping} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
+            <div className="inline-flex items-center gap-2 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
+            <button type="button" disabled={stopping} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
           </div>}
           {detail.last_run_error && <div className={`flex flex-wrap items-center justify-between gap-2 ${dangerBox}`}>
             <span className="min-w-0 flex-1 leading-relaxed">{activeWriter ? L(ko, 'Thread is active in Codex Desktop. Open it there or close it first.', 'Codex 앱에서 이미 열려 있어 충돌했습니다. Codex 앱에서 열거나 닫은 뒤 다시 시도해 주세요.') : privacy ? L(ko, 'Run failed', '실행 실패') : detail.last_run_error}</span>
-            {!settings.api_credit_account_id && provider === 'codex' && activeWriter && <button type="button" onClick={() => void openNativeWithToast({ provider: 'codex', prompt: draft, resumeId: summary.resume_id, cwd: summary.cwd, ko, privacyRef, onToast }).catch(() => onToast(L(ko, 'Failed to open Codex', 'Codex 열기 실패')))} className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--danger-border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:underline"><ArrowUpRight className="h-3 w-3"/>{L(ko, 'Open Thread in Codex', 'Codex 해당 스레드 열기')}</button>}
+            {!settings.api_credit_account_id && provider === 'codex' && activeWriter && <button type="button" onClick={() => void openNativeWithToast({ provider: 'codex', prompt: draft, resumeId: summary.resume_id, cwd: summary.cwd, ko, privacyRef, onToast }).catch(() => onToast(L(ko, 'Failed to open Codex', 'Codex 열기 실패')))} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold"><ArrowUpRight className="h-3 w-3"/>{L(ko, 'Open Thread in Codex', 'Codex 해당 스레드 열기')}</button>}
           </div>}
         </div>}
     </PaneViewport>
     {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
-      <button type="button" onClick={() => enterLive(linkedThread, detail?.messages ?? [])} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><span aria-hidden="true">🔐</span>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
+      <button type="button" onClick={() => enterLive(linkedThread, detail?.messages ?? [])} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
     <StudioComposer workspace={workspace} chrome={chrome} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? summary.model} cap={cap} allowModelInput={!linkedThread}
@@ -1075,7 +1079,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         <span className="hidden @[300px]:inline">{connected ? statusLabel(thread.status, ko) : L(ko, 'Reconnecting', '재연결 중')}</span>
       </span>}>
       {thread && <>
-        {apiMode ? <span className={headerPill + ' rounded-full'}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={snapshot?.rate_limit}/>}
+        {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={snapshot?.rate_limit}/>}
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected} title={shareLbl} aria-label={shareLbl} onClick={() => void perform(async () => { rememberThread(await api.setThreadRemoteShared(threadId, !thread.remote_shared)); })} className={paneTool + ' aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]'}>
           <Smartphone size={13} aria-hidden="true"/><span className="hidden font-mono-num text-[10.5px] @[600px]:inline">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
@@ -1112,14 +1116,14 @@ function ModalDialog({ labelledBy, locked, onClose, children }: { labelledBy: st
   const ref = useRef<HTMLDialogElement>(null), bg = useRef(false);
   useEffect(() => { const d = ref.current; if (d && !d.open) d.showModal(); d?.querySelector<HTMLElement>('[data-autofocus]')?.focus(); }, []);
   return <dialog ref={ref} aria-labelledby={labelledBy} onClose={onClose} onCancel={e => { if (locked) e.preventDefault(); }} onPointerDown={e => { bg.current = e.target === ref.current; }} onClick={e => { if (bg.current && e.target === ref.current && !locked) onClose(); }}
-    className="fixed inset-0 m-auto max-h-[90dvh] w-[min(32rem,94vw)] overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-2xl backdrop:bg-black/45">{children}</dialog>;
+    className="fixed inset-0 m-auto max-h-[90dvh] w-[min(32rem,94vw)] overflow-y-auto rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-2xl backdrop:bg-black/45">{children}</dialog>;
 }
 
 function CodexAccountPill({ accounts, privacy, ko, onActivate }: { accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void }) {
   const codex = accounts.filter(a => a.provider === 'codex' && a.enabled), cur = codex.find(a => a.is_active_local), others = codex.filter(a => a !== cur && a.has_credentials);
   if (!cur && !others.length) return null;
   const name = L(ko, 'Switch Codex account', 'Codex 계정 전환');
-  return <label title={name} className={headerPill + ' relative hidden rounded-full focus-within:ring-2 focus-within:ring-current xl:inline-flex ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
+  return <label title={name} className={headerPill + ' relative hidden focus-within:ring-2 focus-within:ring-current xl:inline-flex ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
     <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="max-w-32 truncate">{cur ? maskIdentity(cur.label, privacy) : L(ko, 'Choose account', '계정 선택')}</span>
     {others.length > 0 && <><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-60"/>
       <select aria-label={name} value={cur?.id ?? ''} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" onChange={e => { const n = others.find(a => a.id === e.target.value); if (n) onActivate(n); }}>
@@ -1272,15 +1276,15 @@ const StudioComposer = memo(function StudioComposer({
   return <div className="shrink-0 px-4 pb-3 pt-2">
     <form {...guard.formEvents} {...(!hiddenDraft && images.events)} onSubmit={e => guard.submit(e, () => void submit())} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
-      {onContinueInCli ? <div role="status" className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+      {onContinueInCli ? <div role="status" className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[7px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
         <span>{L(ko, 'Antigravity desktop chat · Sending continues in CLI with context', 'Antigravity 앱 대화 · 메시지를 보내면 맥락을 담아 CLI로 이어갑니다')}</span>
         <button type="button" disabled={continueDisabled || hiddenDraft || images.pending || submitting} onClick={() => { if (parsed.text || images.hasImages) void submit(); else onContinueInCli(); }} className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45">{L(ko, 'Continue in CLI', 'CLI에서 이어가기')} <ArrowUpRight size={12}/></button>
       </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
       {images.previews}
-      {listening && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-full border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-3 pr-1.5 text-xs text-[var(--ink-secondary)]">
+      {listening && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-[6px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-3 pr-1.5 text-xs text-[var(--ink-secondary)]">
         <VoiceWaveform voice={voice}/><span role="status">{voice.starting ? L(ko, 'Starting mic…', '마이크 준비 중…') : L(ko, 'Listening…', '듣고 있어요…')}</span>
-        <button type="button" className={paneTool + ' ml-auto rounded-full'} onClick={() => { voice.cancelListening(); field.current?.focus(); }}>{L(ko, '✕ Cancel', '✕ 취소')}</button>
-        <button type="button" className={paneTool + ' rounded-full font-medium text-[var(--chat-accent-ink)]'} onClick={() => { voice.finishListening(); field.current?.focus(); }}>{L(ko, '✓ Done', '✓ 완료')}</button>
+        <button type="button" className={paneTool + ' ml-auto'} onClick={() => { voice.cancelListening(); field.current?.focus(); }}>{L(ko, 'Cancel', '취소')}</button>
+        <button type="button" className={paneTool + ' font-medium text-[var(--chat-accent-ink)]'} onClick={() => { voice.finishListening(); field.current?.focus(); }}>{L(ko, 'Done', '완료')}</button>
       </div>}
       <textarea ref={field} data-composer rows={1} value={visibleDraft} readOnly={hiddenDraft} aria-label={L(ko, 'Message', '메시지')} {...picker.aria}
         placeholder={hiddenDraft ? L(ko, 'Turn off privacy mode to edit this draft.', '프라이버시 모드를 꺼 주세요.') : placeholder}
@@ -1295,8 +1299,8 @@ const StudioComposer = memo(function StudioComposer({
           {cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill + (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}><FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span></span>}
         </div>
         <div className="flex shrink-0 gap-1.5">
-          <ToolBtn label={L(ko, 'Voice mode', '음성 모드')} pressed={voice.voiceMode} disabled={!voice.sttSupported && !voice.ttsSupported} onClick={() => { if (voice.voiceMode) voice.stopSpeaking(); voice.setVoiceMode(!voice.voiceMode); }} className={paneTool + ' size-9 rounded-full aria-pressed:bg-[var(--chat-pill-bg)] aria-pressed:text-[var(--chat-accent-ink)]'}>{voice.voiceMode ? <Volume2 size={16}/> : <VolumeX size={16}/>}</ToolBtn>
-          <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft, activeTurnId ?? null); field.current?.focus(); }} className={paneTool + ' size-9 rounded-full aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
+          <ToolBtn label={L(ko, 'Voice mode', '음성 모드')} pressed={voice.voiceMode} disabled={!voice.sttSupported && !voice.ttsSupported} onClick={() => { if (voice.voiceMode) voice.stopSpeaking(); voice.setVoiceMode(!voice.voiceMode); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--chat-pill-bg)] aria-pressed:text-[var(--chat-accent-ink)]'}>{voice.voiceMode ? <Volume2 size={16}/> : <VolumeX size={16}/>}</ToolBtn>
+          <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft, activeTurnId ?? null); field.current?.focus(); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
           {onStop && <ToolBtn label={L(ko, 'Stop', '중단')} disabled={stopDisabled} onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></ToolBtn>}
           {sending && <button type="submit" title={action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
         </div>
@@ -1304,7 +1308,7 @@ const StudioComposer = memo(function StudioComposer({
     </form>
     <div className={'mx-auto mt-1.5 flex flex-wrap items-center justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)] ' + readingWidth(wide)}>
       {cap?.cli_version && <span className="font-mono-num">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
-      {tokTotal && <span title={tokDetail} aria-label={tokTotal + ' tok · ' + tokDetail} className="rounded-full border border-[var(--border)] px-2 py-0.5 font-mono tabular-nums">{tokTotal} tok{tokPct && ' · ' + tokPct}</span>}
+      {tokTotal && <span title={tokDetail} aria-label={tokTotal + ' tok · ' + tokDetail} className="rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 font-mono tabular-nums">{tokTotal} tok{tokPct && ' · ' + tokPct}</span>}
     </div>
   </div>;
 });

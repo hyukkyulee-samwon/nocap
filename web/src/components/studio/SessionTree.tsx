@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react';
-import { Archive, ArrowUpRight, ChevronRight, Columns2, FolderGit2, Plus, Trash2 } from 'lucide-react';
+import { Archive, ArrowUpRight, ChevronRight, Columns2, FolderGit2, GitBranch, Plus, Trash2 } from 'lucide-react';
 import type { HarnessThreadSummary, ProviderKind, SessionSummary } from '../../types';
 import { ProviderMark, providerStyle } from './ProviderControlsBar';
 import { formatRelativeTime, StatusDot, useStoredState } from './sessionChrome';
@@ -72,15 +72,15 @@ export function countChats(sessions: SessionSummary[], linked: Map<string, Harne
 export const ClaudeProfilePill = memo(function ClaudeProfilePill({ session, privacy, ko, variant = 'header' }: { session: SessionSummary; privacy: boolean; ko: boolean; variant?: 'header' | 'row' }) {
   const label = session.profile_label?.trim(); if (session.provider !== 'claude' || !label) return null;
   const display = privacy ? (ko ? '전용 프로필' : 'Isolated profile') : label;
-  return <span title={display} className={'min-w-0 truncate rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] ' + (variant === 'row' ? 'max-w-[38%] shrink-0 px-1.5 text-[10px] font-normal leading-4' : 'block w-fit max-w-48 px-2 py-0.5 text-[11.5px]')}>{display}</span>;
+  return <span title={display} className={'min-w-0 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] font-mono text-[var(--ink-secondary)] ' + (variant === 'row' ? 'max-w-[38%] shrink-0 px-1.5 text-[10px] font-normal leading-4' : 'block w-fit max-w-48 px-2 py-0.5 text-[11px]')}>{display}</span>;
 });
 
 const Chev = ({ open, size = 12 }: { open: boolean; size?: number }) => <ChevronRight size={size} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform ' + (open ? 'rotate-90' : '')}/>;
-const hoverRow = 'cursor-pointer rounded-md transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
-const pill = 'shrink-0 truncate rounded-[5px] border border-[var(--border)] px-1 text-[10px] font-normal leading-4 text-[var(--ink-muted)]';
-const rowBtn = `flex w-full items-center gap-1.5 py-[5px] px-1.5 text-left text-[12.5px] leading-snug text-[var(--ink-secondary)] ${hoverRow} aria-[current=true]:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-[current=true]:font-medium aria-[current=true]:text-[var(--ink)] data-[split]:text-[var(--ink)]`;
-const actBtn = 'cursor-pointer rounded p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
-const hoverBar = 'opacity-0 transition-opacity focus-visible:opacity-100 [@media(hover:none)]:opacity-100 pointer-events-none group-hover/row:pointer-events-auto group-focus-within/row:pointer-events-auto [@media(hover:none)]:pointer-events-auto absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-md bg-[var(--bg)] group-focus-within/row:opacity-100 group-hover/row:opacity-100';
+const hoverRow = 'cursor-pointer rounded-[6px] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
+const pill = 'inline-flex shrink-0 items-center gap-0.5 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1 font-mono text-[10px] font-normal leading-4 text-[var(--ink-muted)]';
+const rowBtn = `flex w-full items-center gap-1.5 rounded-[6px] border border-transparent py-[5px] px-1.5 text-left text-[12.5px] leading-snug text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] aria-[current=true]:border-[var(--border-strong)] aria-[current=true]:bg-[var(--surface)] aria-[current=true]:font-medium aria-[current=true]:text-[var(--ink)] aria-[current=true]:shadow-[0_1px_0_rgba(0,0,0,0.04)] data-[split]:text-[var(--ink)]`;
+const actBtn = 'cursor-pointer rounded-[5px] p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
+const hoverBar = 'opacity-0 transition-opacity focus-visible:opacity-100 [@media(hover:none)]:opacity-100 pointer-events-none group-hover/row:pointer-events-auto group-focus-within/row:pointer-events-auto [@media(hover:none)]:pointer-events-auto absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-[5px] border border-[var(--border)] bg-[var(--bg)] px-0.5 shadow-xs group-focus-within/row:opacity-100 group-hover/row:opacity-100';
 
 interface ActionsRef { onOpen: (r: ChatRow) => void; onOpenSplit?: (r: ChatRow) => void; onOpenNative: (s: SessionSummary) => void; onRemoveWorktree?: (root: string) => void; rowByKey: Map<string, ChatRow>; }
 interface RowProps { row: ChatRow; status: AgentStatus; timeLabel: string; selected: boolean; split: boolean; hasSplit: boolean; cleanupRoot: string | null; projectLabel?: string; inbox?: boolean; ko: boolean; privacy: boolean; actionsRef: RefObject<ActionsRef>; }
@@ -97,7 +97,7 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
       <ProviderMark provider={row.provider} size={13} className="text-[var(--ink)]"/>
       <span className="min-w-0 flex-1 truncate">{title}</span>
       {projectLabel && <span className={pill + ' max-w-[34%]'}>{projectLabel}</span>}
-      {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}>🌿 {privacy ? 'worktree' : wt.slug}</span>}
+      {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? 'worktree' : wt.slug}</span></span>}
       {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}>{ko ? 'Mac 앱' : 'Mac app'}</span>}
       {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row"/>}
       {row.approvals > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{row.approvals}</span>}
@@ -177,24 +177,28 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
     <WorkspaceRow key={row.key} row={row} status={status} timeLabel={formatRelativeTime(row.time || row.updatedAt, ko, now)} selected={selectedKeys.has(row.key)} split={splitKeys.has(row.key)}
       hasSplit={hasSplit} cleanupRoot={inbox ? null : index.cleanupByKey.get(row.key) ?? null} projectLabel={projectLabel} inbox={inbox} ko={ko} privacy={privacy} actionsRef={actionsRef}/>
   );
-  const tabCls = 'flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md px-1 py-1 text-[11.5px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] aria-pressed:bg-[color-mix(in_srgb,var(--ink)_8%,transparent)] aria-pressed:text-[var(--ink)]';
-  const addBtnCls = 'mr-0.5 shrink-0 cursor-pointer rounded p-1 text-[var(--ink-muted)] opacity-60 transition hover:bg-[var(--surface)] hover:text-[var(--ink)] hover:opacity-100 focus-visible:opacity-100 group-hover/proj:opacity-100';
+  const activeTabCls = 'te-key-primary flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] px-1 py-1 text-[11px] font-semibold';
+  const idleTabCls = 'flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] px-1 py-1 text-[11px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]';
+  const addBtnCls = 'mr-0.5 shrink-0 cursor-pointer rounded-[5px] p-1 text-[var(--ink-muted)] opacity-60 transition hover:bg-[var(--surface)] hover:text-[var(--ink)] hover:opacity-100 focus-visible:opacity-100 group-hover/proj:opacity-100';
   return <div className="space-y-3">
-    {inboxTotal > 0 && <section aria-label={ko ? '인박스' : 'Inbox'} className="sticky top-0 z-10 -mx-2 border-b border-[var(--border)] bg-[var(--bg)] px-2 pb-1.5">
-      <button type="button" aria-expanded={inboxOpen} onClick={() => setInboxOpen(v => !v)} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md p-1.5 text-left">
-        <span className="text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">{ko ? '인박스' : 'Inbox'} · <span className="font-mono-num">{inboxTotal}</span></span>
+    {inboxTotal > 0 && <section aria-label={ko ? '인박스' : 'Inbox'} className="sticky top-0 z-10 -mx-2 border-b border-dashed border-[var(--border)] bg-[var(--bg)] px-2 pb-1.5">
+      <button type="button" aria-expanded={inboxOpen} onClick={() => setInboxOpen(v => !v)} className="flex w-full cursor-pointer items-center gap-1.5 rounded-[5px] p-1.5 text-left">
+        <span className="te-label">{ko ? '인박스' : 'Inbox'} · <span className="font-mono-num">{inboxTotal}</span></span>
         <span className="ml-auto flex items-center gap-2">{inboxSecs.map(([s, l]) => l.length > 0 && <span key={s} className="inline-flex items-center gap-1 font-mono-num text-[10.5px] text-[var(--ink-secondary)]"><StatusDot status={s} ko={ko} still/>{l.length}</span>)}</span>
         <Chev open={inboxOpen}/>
       </button>
       {inboxOpen && <ul className="max-h-56 overflow-y-auto">{inboxSecs.flatMap(([s, l]) => l.map(r => { const root = index.rootByKey.get(r.key) ?? null; return renderRow(r, s, true, (!privacy && index.labels.get(root)?.pathHint) || labelFor(root)); }))}</ul>}
     </section>}
     <section aria-label={ko ? '프로젝트' : 'Projects'}>
-      <div role="group" aria-label={ko ? '제공자 필터' : 'Provider filter'} className="mb-2 flex items-center gap-px rounded-lg border border-[var(--border)] p-0.5">
-        {(['all', ...WS_PROVIDERS] as ProviderFilter[]).map(id => <button key={id} type="button" aria-pressed={active === id} onClick={() => setFilter(id)} className={tabCls}>
-          <span className="truncate">{filterLbl[id][ko ? 1 : 0]}</span><span className="font-mono-num text-[10px] font-normal text-[var(--ink-secondary)]">{index.counts[id]}</span>
-        </button>)}
+      <div role="group" aria-label={ko ? '제공자 필터' : 'Provider filter'} className="te-well mb-2.5 flex items-center gap-0.5 rounded-[7px] p-0.5">
+        {(['all', ...WS_PROVIDERS] as ProviderFilter[]).map(id => {
+          const isAct = active === id;
+          return <button key={id} type="button" aria-pressed={isAct} onClick={() => setFilter(id)} className={isAct ? activeTabCls : idleTabCls}>
+            <span className="truncate">{filterLbl[id][ko ? 1 : 0]}</span><span className={`font-mono-num text-[10px] font-normal ${isAct ? 'opacity-80' : 'text-[var(--ink-muted)]'}`}>{index.counts[id]}</span>
+          </button>;
+        })}
       </div>
-      {!groups.length && <p className="py-8 text-center text-[11.5px] text-[var(--ink-muted)]">{searching ? (ko ? '검색 결과가 없습니다.' : 'No chats match your search.') : (ko ? '대화 없음' : 'No chats yet')}</p>}
+      {!groups.length && <p className="te-well rounded-[7px] border-dashed py-8 text-center font-mono text-[11px] text-[var(--ink-muted)]">{searching ? (ko ? '검색 결과가 없습니다.' : 'No chats match your search.') : (ko ? '대화 없음' : 'No chats yet')}</p>}
       <div className="space-y-0.5">{groups.map((g, rank) => {
         const name = labelFor(g.root), hasSel = selectedKeys.size > 0 && g.rows.some(r => selectedKeys.has(r.key)), reveal = searching || hasSel;
         const open = reveal ? !autoFolded.has(g.key) : !(folded[g.key] ?? !(rank < OPEN_DEFAULT || g.status !== 'idle'));
@@ -202,25 +206,25 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
         const revArch = searching || (selectedKeys.size > 0 && g.archived.some(r => selectedKeys.has(r.key))), archKey = 'archive:' + g.key, archOpen = revArch ? !autoFolded.has(archKey) : archives.has(g.key);
         const provider = newChatProvider ?? g.rows[0].provider, loc = (!privacy && g.pathHint) || name, addLbl = ko ? `${loc}에서 ${providerStyle[provider].short} 새 대화` : `New ${providerStyle[provider].short} chat in ${loc}`;
         return <div key={g.key}>
-          <div className="group/proj flex items-center rounded-md transition-colors hover:bg-[var(--surface-hover)]">
-            <button type="button" aria-expanded={open} onClick={() => (reveal ? setAutoFolded(toggleIn(g.key)) : setFolded(p => ({ ...p, [g.key]: open })))} title={g.key === GENERAL_KEY || privacy ? undefined : g.cwd ?? g.name} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1.5 text-left">
+          <div className="group/proj flex items-center rounded-[6px] transition-colors hover:bg-[var(--surface-hover)]">
+            <button type="button" aria-expanded={open} onClick={() => (reveal ? setAutoFolded(toggleIn(g.key)) : setFolded(p => ({ ...p, [g.key]: open })))} title={g.key === GENERAL_KEY || privacy ? undefined : g.cwd ?? g.name} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[6px] px-1 py-1.5 text-left">
               <Chev open={open}/><FolderGit2 size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
               <span className={'truncate text-[12.5px] text-[var(--ink)] ' + (hasSel && !open ? 'font-semibold' : 'font-medium')}>{name}</span>
-              {!privacy && g.pathHint && <span className="truncate text-[10px] text-[var(--ink-secondary)]">{g.pathHint}</span>}
+              {!privacy && g.pathHint && <span className="truncate font-mono text-[10px] text-[var(--ink-secondary)]">{g.pathHint}</span>}
               {g.status !== 'idle' && <StatusDot status={g.status} ko={ko}/>}
               {g.needsYouCount > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{g.needsYouCount}</span>}
               <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{g.rows.length}</span>
             </button>
             <button type="button" onClick={() => onNewChat(provider, g.cwd)} title={addLbl} aria-label={addLbl} className={addBtnCls}><Plus size={13}/></button>
           </div>
-          {open && <ul className="mb-1.5 ml-[11px] border-l border-[var(--border)] pl-1.5">
+          {open && <ul className="mb-1.5 ml-[11px] space-y-px border-l border-dashed border-[var(--border)] pl-1.5">
             {shown.map(r => renderRow(r, index.statusByKey.get(r.key) ?? 'idle'))}
-            {!showAll && <li><button type="button" onClick={() => setUnfolded(p => (p.has(g.key) ? p : new Set(p).add(g.key)))} className={`w-full py-1 pl-[26px] pr-1.5 text-left text-[11.5px] text-[var(--ink-muted)] ${hoverRow}`}>{ko ? `더 보기 (+${g.recent.length - shown.length})` : `Show more (+${g.recent.length - shown.length})`}</button></li>}
+            {!showAll && <li><button type="button" onClick={() => setUnfolded(p => (p.has(g.key) ? p : new Set(p).add(g.key)))} className={`w-full py-1 pl-[26px] pr-1.5 text-left font-mono text-[11px] text-[var(--ink-muted)] ${hoverRow}`}>{ko ? `더 보기 (+${g.recent.length - shown.length})` : `Show more (+${g.recent.length - shown.length})`}</button></li>}
             {g.archived.length > 0 && <li>
               <button type="button" aria-expanded={archOpen} onClick={() => (revArch ? setAutoFolded(toggleIn(archKey)) : setArchives(toggleIn(g.key)))} className={`flex w-full items-center gap-1.5 px-1.5 py-1 text-left text-[11.5px] text-[var(--ink-muted)] ${hoverRow}`}>
                 <span className="flex w-2 shrink-0 justify-center"><Chev open={archOpen} size={11}/></span><Archive size={12} aria-hidden="true" className="shrink-0"/><span className="truncate">{ko ? '과거 아카이브' : 'Archive'}</span><span className="ml-auto font-mono-num text-[10.5px]">{g.archived.length}</span>
               </button>
-              {archOpen && <ul>{g.archived.map(r => renderRow(r, 'idle'))}</ul>}
+              {archOpen && <ul className="space-y-px">{g.archived.map(r => renderRow(r, 'idle'))}</ul>}
             </li>}
           </ul>}
         </div>;

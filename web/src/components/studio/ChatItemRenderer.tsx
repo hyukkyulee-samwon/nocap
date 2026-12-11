@@ -37,8 +37,8 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko }: { steps: Pla
   const cur = states.includes('active') ? states.indexOf('active') : states.indexOf('pending');
   const first = all ? 0 : Math.min(Math.max(cur - 3, 0), hidden), rows = all ? steps : steps.slice(first, first + 7);
   return <section className={card + ' space-y-2 px-3.5 py-3 text-[13px]'}>
-    <header className="flex flex-wrap items-baseline gap-x-2 text-[11px] font-medium text-[var(--ink-muted)]">
-      <h3 className="uppercase tracking-wide">{L(ko, 'Plan', '계획')}</h3>
+    <header className="flex flex-wrap items-baseline gap-x-2 border-b border-dashed border-[var(--border)] pb-2 text-[11px] font-medium text-[var(--ink-muted)]">
+      <h3 className="te-label">{L(ko, 'Plan', '계획')}</h3>
       {steps.length > 0 && <span className="font-mono-num text-[var(--ink-secondary)]">{L(ko, `${count('done')}/${steps.length} steps`, `${count('done')}/${steps.length} 단계`)}</span>}
       {skipped > 0 && <span>· {L(ko, `${skipped} skipped`, `건너뜀 ${skipped}`)}</span>}
       {failed > 0 && <span className="text-[var(--danger-ink)]">· {L(ko, `${failed} failed`, `실패 ${failed}`)}</span>}
@@ -114,7 +114,7 @@ export const ChatMessage = memo(function ChatMessage({ messageId, archived, role
   </footer>;
   if (user) {
     return <article className="group flex flex-col items-end gap-1">
-      <div className="max-w-[80%] min-w-0 rounded-2xl border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 whitespace-pre-wrap break-words text-[14.5px] leading-[1.6] text-[var(--chat-user-ink)]">
+      <div className="max-w-[80%] min-w-0 rounded-[10px] border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 whitespace-pre-wrap break-words text-[14.5px] leading-[1.6] text-[var(--chat-user-ink)]">
         {redacted ? L(ko, '[Prompt hidden in privacy mode]', '[프라이버시 모드에서 프롬프트를 숨겼습니다]') : shown}
       </div>{footer}
     </article>;
@@ -128,10 +128,10 @@ export const ChatMessage = memo(function ChatMessage({ messageId, archived, role
 });
 
 const EarlierBtn = ({ hidden, ko, onMore, onAll }: { hidden: number; ko: boolean; onMore: () => void; onAll: () => void }) => <div className="flex items-center justify-center gap-2 py-1">
-  <button type="button" onClick={onMore} className="cursor-pointer rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
+  <button type="button" onClick={onMore} className="te-key cursor-pointer rounded-[6px] px-3 py-1 text-[11.5px] font-medium">
     {L(ko, `Show earlier (${Math.min(WINDOW_STEP, hidden)} of ${hidden})`, `이전 메시지 보기 (${hidden}건 남음)`)}
   </button>
-  {hidden > WINDOW_STEP && <button type="button" onClick={onAll} className="cursor-pointer rounded-full px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)]">{L(ko, 'All', '전체')}</button>}
+  {hidden > WINDOW_STEP && <button type="button" onClick={onAll} className="cursor-pointer rounded-[5px] px-2 py-1 font-mono text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">{L(ko, 'All', '전체')}</button>}
 </div>;
 
 export const Transcript = memo(function Transcript({ messages, provider, ko, redacted, streaming }: {
@@ -172,7 +172,7 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
   return { prior: count === prior.length ? prior : prior.slice(0, count), items: dupes.size ? items.filter(it => !dupes.has(it.id)) : items };
 }
 
-const Divider = ({ children }: { children: ReactNode }) => <div role="separator" className="flex items-center gap-3 text-[10.5px] font-medium text-[var(--ink-muted)]"><span className="h-px flex-1 bg-[var(--border)]"/>{children}<span className="h-px flex-1 bg-[var(--border)]"/></div>;
+const Divider = ({ children }: { children: ReactNode }) => <div role="separator" className="flex items-center gap-3 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--ink-muted)]"><span className="flex-1 border-t border-dashed border-[var(--border)]"/>{children}<span className="flex-1 border-t border-dashed border-[var(--border)]"/></div>;
 
 export const PriorConversation = memo(function PriorConversation({ messages, provider, ko }: { messages: SessionMessage[]; provider: ProviderKind; ko: boolean }) {
   return messages.length ? <div className="space-y-5"><Transcript messages={messages} provider={provider} ko={ko}/><Divider>{L(ko, 'Live conversation continues here', '여기서부터 라이브 대화')}</Divider></div> : null;
@@ -326,8 +326,8 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, children }: { item
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
   const content: ReactNode = patch ? <UnifiedDiff diff={patch} ko={ko}/>
-    : (item.kind === 'command' || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-lg border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
-      {command && <p className="whitespace-pre-wrap break-all border-b border-[var(--chat-term-border)] px-3 py-2"><span aria-hidden="true" className="select-none text-[var(--chat-term-muted)]">$ </span>{command}</p>}
+    : (item.kind === 'command' || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
+      {command && <p className="whitespace-pre-wrap break-all border-b border-dashed border-[var(--chat-term-border)] px-3 py-2"><span aria-hidden="true" className="select-none text-[var(--chat-term-muted)]">$ </span>{command}</p>}
       {item.cwd && <p className={'truncate px-3 pt-2 text-[var(--chat-term-muted)] ' + (text ? '' : 'pb-2')}>{item.cwd}</p>}
       {text && <pre className="max-h-96 overflow-auto p-3">{text}</pre>}
     </div> : text ? (item.kind === 'subagent' || item.kind === 'reasoning' ? <LazyMarkdownContent compact text={text}/> : <pre className={outCls + ' max-h-60'}>{text}</pre>) : undefined;

@@ -1,6 +1,6 @@
 import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
-  AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
+  AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
   DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
   NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
   ProviderCapabilities, ProviderKind, ProviderSettings, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
@@ -13,7 +13,7 @@ import type { Lang } from './i18n';
 
 type ActivateResp = { ok: boolean; activated_label: string; daemon_restarted: boolean; daemon_note?: string | null; dashboard: DashboardResponse };
 type CreditResp = { ok: boolean; status: ApiCreditsStatusResponse; dashboard: DashboardResponse };
-type PrefsResp = { ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover_codex: boolean };
+type PrefsResp = { ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover?: AutoFailoverSettings; auto_failover_codex: boolean };
 type CommandBody<Op extends WsClientMsg['op']> = Omit<Extract<WsClientMsg, { op: Op }>, 'op' | 'thread_id' | 'command_id'> & { command_id?: string };
 
 export class HttpError extends Error {
@@ -131,6 +131,7 @@ export const api = {
   updateNotifications: (settings: NotificationSettings) => request<NotificationSettings>('/api/notifications', patch(settings)),
   updateAutoStart5h: (settings: AutoStart5hSettings) => request<AutoStart5hSettings>('/api/auto-start-5h', patch(settings)),
   updateAutoRedeemBanked: (settings: AutoRedeemBankedSettings) => request<AutoRedeemBankedSettings>('/api/auto-redeem-banked', patch(settings)),
+  updateAutoFailover: (settings: AutoFailoverSettings) => request<AutoFailoverSettings>('/api/auto-failover', patch(settings)),
   start5hWindow: (accountId: string, windowId: string | undefined, lang: Lang = 'en') => request<{ ok: boolean; via: string; window_label: string; dashboard: DashboardResponse }>(ap(accountId, `/start-5h?lang=${lang}`), post({ window_id: windowId ?? null }), SLOW),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', post()),
   getNotificationHistory: (category?: NotificationCategory | 'all', limit = 500, signal?: AbortSignal) => {

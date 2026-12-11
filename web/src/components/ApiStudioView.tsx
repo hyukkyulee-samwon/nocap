@@ -13,6 +13,7 @@ import type {
 import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 import { primaryStyle, Segmented, tr, useLatest } from './modalShared';
+import { HardwareLed, HorizontalVuBar } from './InstrumentPrimitives';
 
 type StudioMode = 'chat' | 'compare' | 'image';
 type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl' | 'gemini';
@@ -51,9 +52,12 @@ const EMPTY_CALLS: RecentApiCall[] = [];
 
 const OK_PILL: CSSProperties = { backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' };
 const WARN_PILL: CSSProperties = { backgroundColor: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-ink)' };
+const OK_KEY = { '--te-key-bg': 'var(--ok-bg)', '--te-key-border': 'var(--ok-border)', '--te-key-ink': 'var(--ok-ink)' } as CSSProperties;
+const WARN_KEY = { '--te-key-bg': 'var(--warn-bg)', '--te-key-border': 'var(--warn-border)', '--te-key-ink': 'var(--warn-ink)' } as CSSProperties;
+const MUTED_KEY = { '--te-key-ink': 'var(--ink-muted)' } as CSSProperties;
+const SIGNAL_BADGE: CSSProperties = { backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' };
 const SUBTLE_BOX: CSSProperties = { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' };
 const SUBTLE_CTRL: CSSProperties = { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border-strong)', color: 'var(--ink)' };
-const SUBTLE_SEC: CSSProperties = { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' };
 const BORDER_SEC: CSSProperties = { borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' };
 const BORDER_MUTED: CSSProperties = { borderColor: 'var(--border)', color: 'var(--ink-muted)' };
 const MUTED: CSSProperties = { color: 'var(--ink-muted)' };
@@ -61,10 +65,9 @@ const SECONDARY: CSSProperties = { color: 'var(--ink-secondary)' };
 const INK: CSSProperties = { color: 'var(--ink)' };
 const B_COLOR: CSSProperties = { borderColor: 'var(--border)' };
 
-const C_XS_BTN = 'inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition hover:opacity-80 disabled:opacity-50';
-const C_HDR_BTN = 'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50';
-const C_SEL = 'rounded-lg border px-2.5 py-1.5 text-xs';
-const C_DOT = 'h-2 w-2 shrink-0 rounded-full';
+const C_XS_BTN = 'te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium disabled:opacity-50';
+const C_HDR_BTN = 'te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-50';
+const C_SEL = 'rounded-[6px] border px-2.5 py-1.5 text-xs outline-none focus-visible:border-[var(--ink-muted)]';
 
 const STATUS_STALE_MS = 15_000;
 let cachedStatus: ApiCreditsStatusResponse | null = null;
@@ -123,7 +126,7 @@ function buildRunRequest(
 }
 
 function SmBtn({
-  onClick, disabled, busy, style = BORDER_SEC, title, ariaLabel, ariaPressed, className = C_XS_BTN, children,
+  onClick, disabled, busy, style, title, ariaLabel, ariaPressed, className = C_XS_BTN, children,
 }: {
   onClick: () => void; disabled?: boolean; busy?: boolean; style?: CSSProperties;
   title?: string; ariaLabel?: string; ariaPressed?: boolean; className?: string; children: ReactNode;
@@ -137,10 +140,10 @@ function SmBtn({
 
 const CopyBtn = memo(function CopyBtn({
   text, ko, label, title, onError, iconOnly = false, className,
-  borderVar = 'var(--border-strong)', idleColor = 'var(--ink-secondary)', iconCls = 'h-3 w-3',
+  idleColor = 'var(--ink-secondary)', iconCls = 'h-3 w-3',
 }: {
   text: string; ko: boolean; label?: string; title?: string; onError: () => void;
-  iconOnly?: boolean; className: string; borderVar?: string; idleColor?: string; iconCls?: string;
+  iconOnly?: boolean; className: string; idleColor?: string; iconCls?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -153,8 +156,9 @@ const CopyBtn = memo(function CopyBtn({
       timerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch { onError(); }
   };
+  const keyTone = copied ? OK_KEY : ({ '--te-key-ink': idleColor } as CSSProperties);
   return (
-    <button type="button" onClick={() => void onCopy()} title={title} className={className} style={{ borderColor: borderVar, color: copied ? 'var(--ok-ink)' : idleColor }}>
+    <button type="button" onClick={() => void onCopy()} title={title} className={className} style={keyTone}>
       {copied ? <Check className={iconCls} aria-hidden /> : <Copy className={iconCls} aria-hidden />}
       {!iconOnly && (copied ? (ko ? '복사됨' : 'Copied') : (label ?? (ko ? '복사' : 'Copy')))}
     </button>
@@ -292,7 +296,7 @@ const AccountCard = memo(function AccountCard({
 
   const pinButton = (isPinned || acc.monthly_allowance_usd > 0) && (
     <SmBtn ariaPressed={isPinned} busy={pinBusy} disabled={!isPinned && (acc.exhausted || acc.over_allowance)}
-      onClick={() => void actions.onPinChange(acc.account_id, !isPinned)} style={isPinned ? OK_PILL : BORDER_SEC}>
+      onClick={() => void actions.onPinChange(acc.account_id, !isPinned)} style={isPinned ? OK_KEY : undefined}>
       {isPinned ? t('고정 해제', 'Unpin') : t('우선 고정', 'Pin priority')}
     </SmBtn>
   );
@@ -301,55 +305,62 @@ const AccountCard = memo(function AccountCard({
     <div className="flex items-center gap-1.5">
       <select aria-label={t('발급 페이지를 열 브라우저 선택', 'Select browser to open key page')} value={chosenBrowser} disabled={savingBrowser}
         onChange={(e) => void handleSelectBrowser(e.target.value)}
-        className="min-w-0 flex-1 cursor-pointer rounded-lg border px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-60" style={SUBTLE_CTRL}>
+        className="min-w-0 flex-1 cursor-pointer rounded-[6px] border px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-60" style={SUBTLE_CTRL}>
         <option value="default">{t('시스템 기본 브라우저', 'System default')}</option>
         {installedBrowsers.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
         {chosenBrowser !== 'default' && !installedBrowsers.some((b) => b.id === chosenBrowser) && <option value={chosenBrowser}>{chosenBrowser}</option>}
       </select>
       <button type="button" onClick={() => void handleOpenKeyPage()} disabled={busy === 'open' || savingBrowser}
-        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition hover:opacity-85 disabled:opacity-50"
-        style={SUBTLE_CTRL} title={t('선택한 브라우저에서 이 서비스의 API 키 발급 페이지 열기', 'Open API keys page in the selected browser')}>
+        className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+        title={t('선택한 브라우저에서 이 서비스의 API 키 발급 페이지 열기', 'Open API keys page in the selected browser')}>
         {busy === 'open' ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}
         {t('발급 열기', 'Open')}
       </button>
-      <CopyBtn text={acc.keys_url} ko={ko} label="URL" onError={actions.onCopyError} borderVar="var(--border)" idleColor="var(--ink-muted)"
-        className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-lg border px-1.5 py-1 text-[10.5px] font-medium transition hover:opacity-80"
+      <CopyBtn text={acc.keys_url} ko={ko} label="URL" onError={actions.onCopyError} idleColor="var(--ink-muted)"
+        className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[6px] px-1.5 py-1 text-[10.5px] font-medium"
         title={t('발급 페이지 URL 복사 (특정 브라우저 프로필에 직접 열 때)', 'Copy API keys URL (for pasting into a specific browser profile)')} />
     </div>
   );
 
+  const isActiveCard = Boolean((isPinned || acc.is_active_api_credit) && acc.has_key && !acc.exhausted);
   return (
-    <div ref={cardRefCb} className="flex flex-col justify-between rounded-xl border p-3"
-      style={{ backgroundColor: 'var(--surface)', borderColor: acc.has_key && !acc.exhausted ? 'var(--ok-border)' : acc.exhausted ? 'var(--warn-border)' : 'var(--border)' }}>
+    <div ref={cardRefCb} data-active={isActiveCard ? 'true' : undefined} className="te-module flex flex-col justify-between overflow-hidden rounded-[9px] border"
+      style={isActiveCard ? undefined : { backgroundColor: 'var(--surface)', borderColor: acc.exhausted ? 'var(--warn-border)' : 'var(--border)' }}>
       <div>
-        <div className="flex items-start justify-between gap-2">
+        {/* Channel Faceplate Strip */}
+        <div className="te-faceplate flex items-start justify-between gap-2 border-b border-dashed px-3.5 py-2.5" style={{ borderColor: 'var(--border)', backgroundColor: isActiveCard ? undefined : 'color-mix(in srgb, var(--surface-subtle) 55%, var(--surface))' }}>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              {acc.cook_rank && <span className="rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-bold" style={primaryStyle}>#{acc.cook_rank}</span>}
-              <span className={C_DOT} style={{ backgroundColor: meta.dotColor }} />
-              <span className="text-xs font-semibold">{acc.provider_name}</span>
-              <span className="text-[11px]" style={MUTED}>{acc.tier_label}</span>
-              {acc.claimed && <span className="inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.2 text-[9.5px] font-semibold" style={OK_PILL}><Check className="h-2.5 w-2.5" />{t('연동됨', 'Linked')}</span>}
-              {isPinned && <span className="rounded-full border px-1.5 text-[9.5px] font-semibold" style={OK_PILL}>{t('API 우선', 'API priority')}</span>}
+              {acc.cook_rank && (
+                <span className="rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10px] font-bold leading-none" style={acc.cook_rank === 1 ? SIGNAL_BADGE : primaryStyle}>
+                  #{acc.cook_rank}
+                </span>
+              )}
+              <HardwareLed tone="custom" color={meta.dotColor} size="sm" />
+              <span className="text-xs font-semibold tracking-tight">{acc.provider_name}</span>
+              <span className="font-mono text-[10.5px]" style={MUTED}>{acc.tier_label}</span>
+              {acc.claimed && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-px font-mono text-[9.5px] font-semibold" style={OK_PILL}><Check className="h-2.5 w-2.5" />{t('연동됨', 'Linked')}</span>}
+              {isPinned && <span className="rounded-[4px] border px-1.5 py-px font-mono text-[9.5px] font-semibold" style={OK_PILL}>{t('API 우선', 'API priority')}</span>}
             </div>
-            <div className="mt-0.5 truncate text-[11px]" style={SECONDARY}>{maskIdentity(acc.label, privacy)}</div>
+            <div className="mt-1 truncate text-[11px]" style={SECONDARY}>{maskIdentity(acc.label, privacy)}</div>
           </div>
           <div className="shrink-0 text-right">
-            <div className="font-mono-num text-xs font-semibold">{fmtUsd(acc.monthly_allowance_usd)}<span className="text-[10px] font-normal" style={MUTED}>/{t('월', 'mo')}</span></div>
+            <div className="font-mono-num text-xs font-bold leading-tight">{fmtUsd(acc.monthly_allowance_usd)}<span className="text-[10px] font-normal" style={MUTED}>/{t('월', 'mo')}</span></div>
             {expiryDays != null && (acc.resets_monthly || expired) ? (
-              <span className="inline-block rounded-full border px-1.5 py-0.2 font-mono-num text-[10px] font-semibold" style={expiryDays <= 7 ? WARN_PILL : BORDER_MUTED}>
+              <span className="mt-1 inline-block rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold" style={expiryDays <= 7 ? WARN_PILL : BORDER_MUTED}>
                 {expired ? t('구독 만료', 'Expired') : `D-${expiryDays} ${t('소멸', 'exp')}`}
               </span>
-            ) : <span className="text-[10px]" style={acc.resets_monthly ? MUTED : { color: 'var(--ok-ink)' }}>{acc.resets_monthly ? t('매달 소멸', 'Resets monthly') : t('12개월 누적', '12mo rollover')}</span>}
+            ) : <span className="mt-0.5 block font-mono text-[10px]" style={acc.resets_monthly ? MUTED : { color: 'var(--ok-ink)' }}>{acc.resets_monthly ? t('매달 소멸', 'Resets monthly') : t('12개월 누적', '12mo rollover')}</span>}
           </div>
         </div>
 
-        <div className="mt-2.5 space-y-1.5">
+        {/* Spend Gauge & Balance Sync */}
+        <div className="space-y-2 px-3.5 py-3">
           <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
             <span className="inline-flex items-center gap-1" style={MUTED}>
               {spentLabel}: <span className="font-mono-num font-semibold" style={INK}>{fmtUsd(acc.spent_usd, true)}</span>
               {isLiveBalance(acc.balance_source) && (
-                <span className="rounded-full border px-1.5 py-0 text-[9px] font-semibold" style={OK_PILL}
+                <span className="rounded-[4px] border px-1.5 py-px font-mono text-[9px] font-semibold" style={OK_PILL}
                   title={acc.live_synced_at ? `${t('마지막 동기화', 'Last synced')}: ${formatRelativeTime(acc.live_synced_at, lang)}` : undefined}>
                   {acc.balance_source === 'web_console' ? t('웹 잔액', 'Live web') : 'Admin API'}{acc.live_synced_at ? ` · ${formatRelativeTime(acc.live_synced_at, lang)}` : ''}
                 </span>
@@ -357,12 +368,15 @@ const AccountCard = memo(function AccountCard({
             </span>
             <span className="font-mono-num font-semibold" style={SECONDARY}>{fmtUsd(acc.remaining_usd, acc.remaining_usd % 1 !== 0)} {t('남음', 'left')}</span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--surface-subtle)' }}>
-            <div className="h-full rounded-full transition-all" style={{ width: `${Math.max(pct, acc.spent_usd > 0 ? 3 : 0)}%`, backgroundColor: acc.exhausted ? 'var(--warn-ink)' : meta.dotColor }} />
-          </div>
+          <HorizontalVuBar
+            pct={Math.max(pct, acc.spent_usd > 0 ? 3 : 0)}
+            provider={acc.provider}
+            color={acc.exhausted ? 'var(--warn-ink)' : undefined}
+            height="sm"
+          />
 
           <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px]">
-            <SmBtn disabled={syncingBalance} onClick={() => actions.onSyncWebBalance(acc)} style={{ ...SUBTLE_BOX, color: 'var(--ink-secondary)' }}
+            <SmBtn disabled={syncingBalance} onClick={() => actions.onSyncWebBalance(acc)}
               title={canNativeWebBalanceSync
                 ? t('콘솔에 1회 로그인하면 실제 남은 크레딧 잔액을 바로 읽어오고 이후 30분마다 백그라운드 자동 갱신합니다', 'Sign in once to read actual credit balance; auto-refreshes silently every 30m afterwards')
                 : t('결제 콘솔에서 실제 잔액 확인', 'Open billing console to check actual balance')}>
@@ -371,20 +385,20 @@ const AccountCard = memo(function AccountCard({
             </SmBtn>
             {acc.has_admin_key ? (
               <>
-                <SmBtn disabled={syncingBalance} onClick={() => void actions.onSyncAdminCosts(acc)} style={OK_PILL} className={`${C_XS_BTN} font-mono`}
+                <SmBtn disabled={syncingBalance} onClick={() => void actions.onSyncAdminCosts(acc)} style={OK_KEY} className={`${C_XS_BTN} font-mono`}
                   title={t('공식 Costs API로 이번 주기 실사용액 즉시 동기화 (평소엔 10분마다 자동 갱신)', 'Sync cycle spend via official Costs API (auto-refreshes every 10m)')}>
                   <RefreshCw className={`h-2.5 w-2.5 ${syncingBalance ? 'animate-spin' : ''}`} aria-hidden />
                   {privacy ? 'Admin ✓' : (acc.admin_key_hint ?? 'Admin API')}
                 </SmBtn>
                 <SmBtn disabled={busy === 'adminDel'} title={t('Admin 키 삭제', 'Remove Admin key')} ariaLabel={t('Admin 키 삭제', 'Remove Admin key')}
-                  style={confirming === 'admin' ? WARN_PILL : BORDER_MUTED} className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border px-1 py-0.5 hover:opacity-80 disabled:opacity-50"
+                  style={confirming === 'admin' ? WARN_KEY : MUTED_KEY} className={C_XS_BTN}
                   onClick={handleDeleteAdminKey}>
                   {busy === 'adminDel' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
                   {confirming === 'admin' && t('삭제 확인', 'Confirm')}
                 </SmBtn>
               </>
             ) : (acc.provider === 'codex' || acc.provider === 'claude') && (
-              <SmBtn onClick={() => setAdminOpen((v) => !v)} style={BORDER_MUTED}
+              <SmBtn onClick={() => setAdminOpen((v) => !v)} style={MUTED_KEY}
                 title={t('조직 Admin 키를 등록하면 웹 로그인 없이 공식 Costs API로 10분마다 자동 갱신합니다', 'Add an org Admin key to auto-refresh actual API spend every 10m without browser cookies')}>
                 <ShieldCheck className="h-2.5 w-2.5" aria-hidden />{t('Admin 키 자동', 'Admin key')}
               </SmBtn>
@@ -392,7 +406,7 @@ const AccountCard = memo(function AccountCard({
           </div>
 
           {adminOpen && !acc.has_admin_key && (
-            <div className="mt-1.5 space-y-1.5 rounded-lg border p-2" style={SUBTLE_BOX}>
+            <div className="te-well mt-1.5 space-y-1.5 rounded-[7px] p-2.5">
               <div className="flex items-center justify-between gap-2 text-[10px]">
                 <span style={SECONDARY}>{t('공식 Costs API 자동 동기화 (Keychain 보관 · 일반 키와 별도)', 'Official Costs API auto-sync (Keychain · separate from inference key)')}</span>
                 {acc.admin_keys_url && (
@@ -405,44 +419,45 @@ const AccountCard = memo(function AccountCard({
                 <input type="password" autoComplete="off" spellCheck={false} value={adminDraft} onChange={(e) => setAdminDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') handleSaveAdminKey(); if (e.key === 'Escape') setAdminOpen(false); }}
                   placeholder={acc.provider === 'codex' ? 'sk-admin-...' : 'sk-ant-admin...'}
-                  className="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-[10.5px] outline-none"
+                  className="min-w-0 flex-1 rounded-[5px] border px-2 py-1 font-mono text-[10.5px] outline-none"
                   style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }} />
-                <SmBtn busy={busy === 'adminSave'} disabled={!adminDraft.trim()} onClick={handleSaveAdminKey} style={primaryStyle}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold disabled:opacity-45">
+                <SmBtn busy={busy === 'adminSave'} disabled={!adminDraft.trim()} onClick={handleSaveAdminKey}
+                  className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-45">
                   {t('연동', 'Link')}
                 </SmBtn>
               </div>
-              {adminError && <p className="rounded-md px-1.5 py-1 text-[10px]" style={WARN_PILL}>{adminError}</p>}
+              {adminError && <p className="rounded-[5px] border px-1.5 py-1 text-[10px]" style={WARN_PILL}>{adminError}</p>}
             </div>
           )}
 
           {acc.live_sync_error && (
-            <p className="rounded-md px-2 py-1 text-[10px]" style={WARN_PILL}>
+            <p className="rounded-[5px] border px-2 py-1 text-[10px]" style={WARN_PILL}>
               {t('자동 잔액 동기화 오류: ', 'Balance sync error: ')}
               {privacy ? t('프라이버시 모드 해제 시 확인', 'disable privacy mode for details') : acc.live_sync_error}
             </p>
           )}
-        </div>
 
-        {acc.last_error && (
-          <p className="mt-2 flex items-start gap-1 rounded-lg px-2 py-1 text-[10.5px]" style={WARN_PILL}>
-            <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
-            <span className="line-clamp-2">{privacy ? t('최근 호출 오류 (프라이버시 모드 해제 시 상세 확인)', 'Recent call error (disable privacy mode for details)') : acc.last_error}</span>
-          </p>
-        )}
+          {acc.last_error && (
+            <p className="flex items-start gap-1 rounded-[5px] border px-2 py-1 text-[10.5px]" style={WARN_PILL}>
+              <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
+              <span className="line-clamp-2">{privacy ? t('최근 호출 오류 (프라이버시 모드 해제 시 상세 확인)', 'Recent call error (disable privacy mode for details)') : acc.last_error}</span>
+            </p>
+          )}
+        </div>
       </div>
 
-      <div className="mt-3 border-t pt-2.5" style={B_COLOR}>
+      {/* Footer Keychain Slot */}
+      <div className="border-t border-dashed px-3.5 py-2.5" style={{ borderColor: 'var(--border)', backgroundColor: 'color-mix(in srgb, var(--surface-subtle) 45%, var(--surface))' }}>
         {acc.has_key && !editing ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={acc.exhausted || pct >= 80 ? WARN_PILL : OK_PILL}>
+            <span className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={acc.exhausted || pct >= 80 ? WARN_PILL : OK_PILL}>
               <KeyRound className="h-2.5 w-2.5" />
               {acc.over_allowance ? t('한도 도달 (자동 제외)', 'At allowance') : acc.exhausted ? t('한도 소진', 'Exhausted') : privacy ? 'Keychain ✓' : (acc.key_hint ?? 'Keychain')}
             </span>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
               {pinButton}
               {acc.exhausted && !acc.over_allowance && !expired && (
-                <SmBtn busy={busy === 'reset'} style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
+                <SmBtn busy={busy === 'reset'}
                   onClick={() => void exec('reset', () => api.resetAccountApiKeyExhausted(acc.account_id, lang), () => t('소진 상태를 해제했습니다.', 'Cleared exhausted flag.'), ['초기화 실패', 'Reset failed'], { refreshOnErr: true })}>
                   {t('재활성화', 'Reset')}
                 </SmBtn>
@@ -452,7 +467,7 @@ const AccountCard = memo(function AccountCard({
                 {t('테스트', 'Test')}
               </SmBtn>
               <SmBtn onClick={() => { setEditing(true); setKeyDraft(''); setKeyError(null); setConfirming(null); }}>{t('교체', 'Replace')}</SmBtn>
-              <SmBtn disabled={busy === 'delete'} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirming === 'key' ? WARN_PILL : BORDER_MUTED}>
+              <SmBtn disabled={busy === 'delete'} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirming === 'key' ? WARN_KEY : MUTED_KEY}>
                 {busy === 'delete' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
                 {confirming === 'key' && t('삭제 확인', 'Confirm')}
               </SmBtn>
@@ -470,29 +485,29 @@ const AccountCard = memo(function AccountCard({
                   if (editing && e.key === 'Escape') cancelEdit();
                 }}
                 placeholder={editing ? KEY_PREFIX[acc.provider] : t(`${KEY_PREFIX[acc.provider]} 키 붙여넣기`, `Paste ${KEY_PREFIX[acc.provider]} key`)}
-                className={`${editing ? 'w-full px-2.5 py-1.5' : 'min-w-0 flex-1 px-2 py-1'} rounded-lg border font-mono text-[11px] outline-none`} style={SUBTLE_CTRL} />
+                className={`${editing ? 'w-full px-2.5 py-1.5' : 'min-w-0 flex-1 px-2 py-1'} rounded-[6px] border font-mono text-[11px] outline-none`} style={SUBTLE_CTRL} />
               {editing ? (
                 <div className="flex items-center justify-between gap-2 text-[10.5px]">
                   <label className="inline-flex cursor-pointer items-center gap-1" style={SECONDARY}>
-                    <input type="checkbox" checked={verifyBeforeSave} onChange={(e) => setVerifyBeforeSave(e.target.checked)} />
+                    <input type="checkbox" checked={verifyBeforeSave} onChange={(e) => setVerifyBeforeSave(e.target.checked)} className="accent-[var(--ink)]" />
                     {t('저장 전 연결 검증', 'Verify before saving')}
                   </label>
                   <div className="flex items-center gap-1">
-                    <button type="button" onClick={cancelEdit} className="cursor-pointer rounded-md border px-2 py-1 text-[10.5px] font-medium" style={BORDER_MUTED}>{t('취소', 'Cancel')}</button>
+                    <button type="button" onClick={cancelEdit} className="te-key cursor-pointer rounded-[5px] px-2 py-1 text-[10.5px] font-medium" style={MUTED_KEY}>{t('취소', 'Cancel')}</button>
                     <button type="button" onClick={() => handleSaveKey(verifyBeforeSave)} disabled={busy === 'save'}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-50" style={primaryStyle}>
+                      className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-50">
                       {busy === 'save' && <Loader2 className="h-3 w-3 animate-spin" />}{t('Keychain 저장', 'Save')}
                     </button>
                   </div>
                 </div>
               ) : (
                 <button type="button" onClick={() => handleSaveKey(true)} disabled={busy === 'save' || !keyDraft.trim()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:cursor-default disabled:opacity-45" style={primaryStyle}>
+                  className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold disabled:cursor-default disabled:opacity-45">
                   {busy === 'save' ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <KeyRound className="h-3 w-3" aria-hidden />}{t('저장', 'Save')}
                 </button>
               )}
             </div>
-            {keyError && <p className="rounded-lg px-2 py-1 text-[10.5px]" style={WARN_PILL}>{keyError}</p>}
+            {keyError && <p className="rounded-[5px] border px-2 py-1 text-[10.5px]" style={WARN_PILL}>{keyError}</p>}
           </div>
         )}
         {isPinned && (!acc.has_key || editing) && <div className="mt-1.5 flex justify-end">{pinButton}</div>}
@@ -511,21 +526,21 @@ const TurnRow = memo(function TurnRow({
   return (
     <div className="space-y-2.5">
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed" style={primaryStyle}>{turn.userPrompt}</div>
+        <div className="max-w-[85%] rounded-[8px] px-3.5 py-2 text-xs leading-relaxed" style={primaryStyle}>{turn.userPrompt}</div>
       </div>
       <div className={`grid gap-3 ${gridColsFor(turn.results.length)}`}>
         {turn.results.map((r, ri) => (
-          <div key={`${r.account_id}-${ri}`} className="rounded-xl border p-3.5" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: r.error ? 'var(--warn-border)' : 'var(--border)' }}>
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b pb-2 text-[11px]" style={B_COLOR}>
+          <div key={`${r.account_id}-${ri}`} className="rounded-[9px] border p-3.5" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: r.error ? 'var(--warn-border)' : 'var(--border)' }}>
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-dashed pb-2 text-[11px]" style={B_COLOR}>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className={C_DOT} style={{ backgroundColor: providerMeta(r.provider).dotColor }} />
+                <HardwareLed tone="custom" color={providerMeta(r.provider).dotColor} size="sm" />
                 <span className="font-semibold">{maskIdentity(r.account_label, privacy)}</span>
-                {r.model && <code className="rounded px-1.5 py-0.5 font-mono text-[10px]" style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}>{r.model}</code>}
-                {r.failovers > 0 && <span className="rounded-full border px-1.5 py-0.5 text-[10px] font-semibold" style={WARN_PILL}><Zap className="mr-0.5 inline h-2.5 w-2.5" />{t(`자동 전환 ${r.failovers}회`, `${r.failovers} failover`)}</span>}
+                {r.model && <code className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-secondary)' }}>{r.model}</code>}
+                {r.failovers > 0 && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={WARN_PILL}><Zap className="h-2.5 w-2.5" />{t(`자동 전환 ${r.failovers}회`, `${r.failovers} failover`)}</span>}
               </div>
               <div className="flex items-center gap-2 font-mono-num text-[10.5px]" style={MUTED}>
                 {!r.error && <><span>{fmtTokens(r.input_tokens + r.output_tokens)} tok</span><span className="font-semibold" style={{ color: 'var(--ok-ink)' }}>{fmtUsd(r.est_cost_usd, true)}</span><span>{(r.latency_ms / 1000).toFixed(1)}s</span></>}
-                {r.text && <CopyBtn text={r.text} ko={ko} iconOnly onError={onCopyError} className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1 py-0.5 hover:opacity-80" />}
+                {r.text && <CopyBtn text={r.text} ko={ko} iconOnly onError={onCopyError} className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[5px] px-1.5 py-1" />}
               </div>
             </div>
             {r.error ? (
@@ -538,10 +553,9 @@ const TurnRow = memo(function TurnRow({
                   <div className="mb-2.5 space-y-2">
                     {r.images.map((src, ii) => (
                       <div key={ii} className="space-y-1.5">
-                        <img src={src} alt={r.text || 'Generated image'} className="max-h-[420px] rounded-xl border object-contain" style={B_COLOR} />
+                        <img src={src} alt={r.text || 'Generated image'} className="max-h-[420px] rounded-[8px] border object-contain" style={B_COLOR} />
                         <button type="button" onClick={() => onDownloadImage(src, turn.id, ii)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-85"
-                          style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}>
+                          className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold">
                           <Download className="h-3 w-3" />{t('이미지 다운로드', 'Download image')}
                         </button>
                       </div>
@@ -550,10 +564,10 @@ const TurnRow = memo(function TurnRow({
                 )}
                 {r.text && <div className="text-xs leading-relaxed"><LazyMarkdownContent text={r.text} ko={ko} compact /></div>}
                 {r.citations.length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap gap-1.5 border-t pt-2" style={B_COLOR}>
+                  <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-dashed pt-2" style={B_COLOR}>
                     {r.citations.filter((c) => /^https?:\/\//i.test(c.url)).map((c, ci) => (
                       <a key={ci} href={c.url} target="_blank" rel="noreferrer"
-                        className="inline-flex max-w-[16rem] items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10.5px] hover:underline" style={BORDER_SEC}>
+                        className="inline-flex max-w-[16rem] items-center gap-1 truncate rounded-[4px] border px-2 py-0.5 text-[10.5px] hover:underline" style={BORDER_SEC}>
                         <Globe className="h-2.5 w-2.5 shrink-0" /><span className="truncate">{c.title}</span>
                       </a>
                     ))}
@@ -585,10 +599,10 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
 
   return (
     <div className="space-y-2.5">
-      <div className="flex justify-end"><div className="max-w-[85%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed opacity-90" style={primaryStyle}>{run.prompt}</div></div>
+      <div className="flex justify-end"><div className="max-w-[85%] rounded-[8px] px-3.5 py-2 text-xs leading-relaxed opacity-90" style={primaryStyle}>{run.prompt}</div></div>
       <div className={`grid gap-3 ${gridColsFor(run.cols)}`}>
         {Array.from({ length: run.cols }, (_, i) => (
-          <div key={i} className="flex items-center justify-between rounded-xl border p-3.5 text-xs" style={SUBTLE_BOX}>
+          <div key={i} className="te-well flex items-center justify-between rounded-[9px] p-3.5 text-xs">
             <span className="inline-flex items-center gap-2" style={SECONDARY}>
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
               {run.mode === 'image' ? t('이미지 생성 중…', 'Generating image…') : t('응답 생성 중…', 'Generating response…')}
@@ -634,19 +648,18 @@ const PromptComposer = memo(function PromptComposer({
         : t('프롬프트를 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)...', 'Enter prompt (Enter to send, Shift+Enter for newline)...');
 
   return (
-    <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex items-end gap-2 rounded-2xl border p-2.5"
-      style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border-strong)' }}>
+    <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="te-well flex items-end gap-2 rounded-[9px] p-2.5 transition-colors focus-within:border-[var(--border-strong)]">
       <textarea ref={textareaRef} rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
         readOnly={running} disabled={disabled} placeholder={placeholder}
         className="min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none disabled:opacity-50" style={INK} />
       {running ? (
-        <button type="button" onClick={onAbort} className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:opacity-85" style={WARN_PILL}>
+        <button type="button" onClick={onAbort} className="te-key inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold" style={WARN_KEY}>
           <Square className="h-3 w-3 fill-current" />{t('중단', 'Stop')}
         </button>
       ) : (
         <button type="submit" disabled={!prompt.trim() || disabled || (mode === 'compare' && compareCount === 0)}
-          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:opacity-90 disabled:cursor-default disabled:opacity-45" style={primaryStyle}>
+          className="te-key-signal inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold disabled:cursor-default disabled:opacity-45">
           <Send className="h-3.5 w-3.5" />{t('실행', 'Run')}
         </button>
       )}
@@ -697,18 +710,19 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
   }, [tab, ko, privacy, openaiProxyUrl, anthropicProxyUrl, proxyToken, t]);
 
   return (
-    <div className="bento-card p-4 lg:col-span-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="bento-card p-4 sm:p-5 lg:col-span-3">
+      <div className="flex flex-wrap items-start justify-between gap-2.5 border-b border-dashed pb-3" style={B_COLOR}>
         <div>
-          <h2 className="flex items-center gap-1.5 text-xs font-semibold"><Terminal className="h-3.5 w-3.5" />{t('로컬 통합 프록시 · 외부 앱/에이전트 연결', 'Local Auto-Rotating Proxy · External Tools')}</h2>
+          <span className="te-label">LOCAL PROXY · ENDPOINTS</span>
+          <h2 className="mt-1 flex items-center gap-1.5 text-xs font-semibold"><Terminal className="h-3.5 w-3.5" />{t('로컬 통합 프록시 · 외부 앱/에이전트 연결', 'Local Auto-Rotating Proxy · External Tools')}</h2>
           <p className="mt-0.5 text-[11px]" style={MUTED}>{t('127.0.0.1 로컬 전용 · 실제 API 키 대신 nocap이 만료 임박 순으로 자동 로테이션 및 429 페일오버합니다.', 'Localhost-only · nocap injects Keychain keys in expiry-first order with automatic 429 failover.')}</p>
         </div>
         <Segmented value={tab} options={tabOptions} onChange={setTab} />
       </div>
-      <div className="mt-3 overflow-hidden rounded-xl border" style={SUBTLE_BOX}>
-        <div className="flex items-center justify-between border-b px-3 py-1.5 text-[10.5px]" style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
-          <span className="truncate">{cur.title}</span>
-          <CopyBtn key={tab} text={cur.copyCode} ko={ko} onError={onCopyError} className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-semibold" />
+      <div className="te-well mt-3 overflow-hidden rounded-[8px]">
+        <div className="flex items-center justify-between gap-2 border-b border-dashed px-3 py-1.5 text-[10.5px]" style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
+          <span className="truncate font-mono">{cur.title}</span>
+          <CopyBtn key={tab} text={cur.copyCode} ko={ko} onError={onCopyError} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold" />
         </div>
         <pre className="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed" style={INK}><code>{cur.code}</code></pre>
       </div>
@@ -719,24 +733,27 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
 const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { calls: RecentApiCall[]; ko: boolean; privacy: boolean }) {
   const t = tr(ko);
   return (
-    <div className="bento-card p-4 lg:col-span-2">
-      <h2 className="text-xs font-semibold">{t('최근 API 크레딧 호출 로그', 'Recent API Credit Calls')}</h2>
-      <p className="mt-0.5 text-[11px]" style={MUTED}>{t('스튜디오 · 로컬 프록시 · Claude 세션 API 모드 호출 집계 (프롬프트 미저장)', 'Tracked across Studio, Local Proxy, and Claude API mode (no prompts saved)')}</p>
+    <div className="bento-card p-4 sm:p-5 lg:col-span-2">
+      <div className="border-b border-dashed pb-3" style={B_COLOR}>
+        <span className="te-label">TELEMETRY · CALL LOG</span>
+        <h2 className="mt-1 text-xs font-semibold">{t('최근 API 크레딧 호출 로그', 'Recent API Credit Calls')}</h2>
+        <p className="mt-0.5 text-[11px]" style={MUTED}>{t('스튜디오 · 로컬 프록시 · Claude 세션 API 모드 호출 집계 (프롬프트 미저장)', 'Tracked across Studio, Local Proxy, and Claude API mode (no prompts saved)')}</p>
+      </div>
       <div className="mt-3 max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
         {calls.length === 0 ? (
-          <p className="rounded-xl border border-dashed px-3 py-6 text-center text-[11px]" style={BORDER_MUTED}>{t('아직 기록된 API 호출이 없습니다.', 'No API credit calls recorded yet.')}</p>
+          <p className="te-well rounded-[8px] border-dashed px-3 py-8 text-center font-mono text-[11px]" style={MUTED}>{t('아직 기록된 API 호출이 없습니다.', 'No API credit calls recorded yet.')}</p>
         ) : calls.map((call) => (
-          <div key={call.id} className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]" style={SUBTLE_BOX}>
+          <div key={call.id} className="flex items-center justify-between gap-2 rounded-[7px] border px-2.5 py-1.5 text-[11px]" style={SUBTLE_BOX}>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: providerMeta(call.provider).dotColor }} />
+                <HardwareLed tone="custom" color={providerMeta(call.provider).dotColor} size="xs" />
                 <span className="truncate font-mono text-[10.5px] font-semibold">{call.model || maskIdentity(call.account_label, privacy)}</span>
-                <span className="rounded px-1 py-0.5 text-[9.5px]" style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-muted)' }}>
+                <span className="rounded-[4px] border px-1 py-px font-mono text-[9.5px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
                   {call.source === 'claude_harness' ? t('Claude 세션', 'Session') : call.source === 'proxy' ? t('프록시', 'Proxy') : t('스튜디오', 'Studio')}
                 </span>
-                {call.failovers > 0 && <span className="rounded px-1 py-0.5 text-[9.5px] font-semibold" style={WARN_PILL}>⚡{call.failovers}</span>}
+                {call.failovers > 0 && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1 py-px font-mono text-[9.5px] font-semibold" style={WARN_PILL}><Zap className="h-2.5 w-2.5" />{call.failovers}</span>}
               </div>
-              <div className="truncate text-[10px]" style={MUTED}>{maskIdentity(call.account_label, privacy)} · {fmtTokens(call.input_tokens + call.output_tokens)} tok</div>
+              <div className="mt-0.5 truncate font-mono-num text-[10px]" style={MUTED}>{maskIdentity(call.account_label, privacy)} · {fmtTokens(call.input_tokens + call.output_tokens)} tok</div>
             </div>
             <div className="shrink-0 text-right font-mono-num">
               <div className="text-[11px] font-semibold" style={{ color: call.status >= 400 ? 'var(--warn-ink)' : 'var(--ok-ink)' }}>
@@ -1044,71 +1061,85 @@ export default function ApiStudioView({
     ? [t('다크 모드 macOS 메뉴바 앱을 위한 미니멀한 아이소메트릭 에너지 크리스탈 아이콘', 'Minimal isometric energy crystal icon for a dark-mode macOS app'), t('서울 야경을 배경으로 한 깔끔한 미래형 개발자 데스크 셋업 일러스트', 'Clean futuristic developer desk setup overlooking Seoul night skyline')]
     : [t('지금 바로 실무에서 쓰기 좋은 AI 에이전트 자동화 아이디어 3가지를 ROI 순으로 정리해줘', 'Rank 3 high-ROI AI agent automations I can ship this week'), t('OpenAI Responses API, Claude Agent SDK, Gemini API의 강점과 최적 조합 아키텍처를 비교해줘', 'Compare strengths of OpenAI Responses API, Claude Agent SDK, and Gemini API')]), [mode, t]);
   const modeTabs = useMemo(() => [
-    { id: 'chat' as const, icon: MessageSquare, label: t('채팅 · Responses', 'Chat · Responses'), disabled: false },
-    { id: 'compare' as const, icon: Columns2, label: t('멀티 비교 (병렬)', 'Multi-Compare'), disabled: false },
-    { id: 'image' as const, icon: ImageIcon, label: t('이미지 생성 (OpenAI)', 'Image Gen'), disabled: readyAccounts.length > 0 && !hasCodexReady },
+    { id: 'chat' as const, code: '01', icon: MessageSquare, label: t('채팅 · Responses', 'Chat · Responses'), disabled: false },
+    { id: 'compare' as const, code: '02', icon: Columns2, label: t('멀티 비교 (병렬)', 'Multi-Compare'), disabled: false },
+    { id: 'image' as const, code: '03', icon: ImageIcon, label: t('이미지 생성 (OpenAI)', 'Image Gen'), disabled: readyAccounts.length > 0 && !hasCodexReady },
   ], [t, readyAccounts.length, hasCodexReady]);
   const running = activeRun !== null;
 
   return (
     <main className="mx-auto max-w-[1320px] space-y-5 px-4 pb-16 pt-5 sm:px-6">
       <section className="bento-card p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-dashed pb-4" style={B_COLOR}>
           <div>
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4" style={INK} aria-hidden />
-              <h1 className="text-base font-semibold tracking-tight">{t('API 크레딧 스튜디오 · 로컬 자동 로테이션', 'API Credit Studio · Local Auto-Router')}</h1>
-              <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold" style={OK_PILL}><ShieldCheck className="h-3 w-3" aria-hidden />macOS Keychain</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <HardwareLed tone="signal" size="sm" />
+              <span className="te-label">03 · API CREDIT ROUTER</span>
+              <span className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={OK_PILL}><ShieldCheck className="h-3 w-3" aria-hidden />macOS Keychain</span>
             </div>
-            <p className="mt-1 text-xs" style={SECONDARY}>{t('만료 임박한 무료 API 크레딧부터 우선 소진하고 한도 도달 시 자동 제외·전환합니다. 사용액은 추정치이며 결제 카드가 등록된 조직은 초과분 과금에 주의하세요.', 'Burns soonest-expiring monthly API credits first and pauses accounts at allowance/exhaustion. Spend is estimated — check provider billing if a card is on file.')}</p>
+            <h1 className="mt-1.5 flex items-center gap-2 text-[15px] font-semibold tracking-tight">
+              <Sparkles className="h-4 w-4 shrink-0" style={INK} aria-hidden />
+              <span>{t('API 크레딧 스튜디오 · 로컬 자동 로테이션', 'API Credit Studio · Local Auto-Router')}</span>
+            </h1>
+            <p className="mt-1 text-xs leading-relaxed" style={SECONDARY}>{t('만료 임박한 무료 API 크레딧부터 우선 소진하고 한도 도달 시 자동 제외·전환합니다. 사용액은 추정치이며 결제 카드가 등록된 조직은 초과분 과금에 주의하세요.', 'Burns soonest-expiring monthly API credits first and pauses accounts at allowance/exhaustion. Spend is estimated — check provider billing if a card is on file.')}</p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <button type="button" onClick={() => void handleDiscoverLocalKeys()} disabled={discoveringKeys} className={C_HDR_BTN} style={SUBTLE_CTRL}
+            <button type="button" onClick={() => void handleDiscoverLocalKeys()} disabled={discoveringKeys} className={C_HDR_BTN}
               title={t('환경변수 및 셸 설정(~/.zshrc 등)의 API 키를 자동 감지해 macOS Keychain에 등록합니다', 'Scan env vars & shell profiles (~/.zshrc, etc.) and auto-import valid API keys into Keychain')}>
               {discoveringKeys ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Radar className="h-3.5 w-3.5" aria-hidden />}{t('로컬 키 자동 감지', 'Auto-detect local keys')}
             </button>
             {onOpenSessions && (
-              <button type="button" onClick={onOpenSessions} className={C_HDR_BTN} style={SUBTLE_CTRL}>
+              <button type="button" onClick={onOpenSessions} className={C_HDR_BTN}>
                 <Terminal className="h-3.5 w-3.5" aria-hidden />{t('Claude 통합 세션 API 모드 →', 'Claude Sessions API mode →')}
               </button>
             )}
-            <button type="button" onClick={() => void handleRefreshAllCredits()} disabled={refreshing || syncingAllBalances} className={C_HDR_BTN} style={BORDER_SEC}>
+            <button type="button" onClick={() => void handleRefreshAllCredits()} disabled={refreshing || syncingAllBalances} className={C_HDR_BTN}>
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing || syncingAllBalances ? 'animate-spin' : ''}`} aria-hidden />{t('잔액 새로고침', 'Refresh')}
             </button>
           </div>
         </div>
 
+        {/* 4-Column Recessed Telemetry Strip */}
         <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           {[
-            { label: t('월간 크레딧 풀', 'Monthly credit pool'), value: status ? `${fmtUsd(status.total_monthly_allowance_usd)}/${t('월', 'mo')}` : '—', sub: t(`총 ${accounts.length}개 대상 계정`, `${accounts.length} eligible accounts`) },
-            { label: t('바로 사용 가능 (Keychain)', 'Ready to spend'), value: status ? fmtUsd(status.total_remaining_ready_usd) : '—', color: (status?.ready_key_count ?? 0) > 0 ? 'var(--ok-ink)' : 'var(--ink)', sub: t(`활성 키 ${status?.ready_key_count ?? 0}개`, `${status?.ready_key_count ?? 0} active key(s)`) },
-            { label: kpiStats.liveCount > 0 ? t('이번 주기 소진 (실제+추정)', 'Burned this cycle (live+est.)') : t('이번 주기 추정 소진', 'Est. burned this cycle'), value: status ? fmtUsd(status.total_spent_usd, true) : '—', sub: kpiStats.liveCount > 0 ? t(`실제 동기화 ${kpiStats.liveCount}개 · 로컬 ${kpiStats.callCount}건`, `${kpiStats.liveCount} live synced · ${kpiStats.callCount} local calls`) : t(`호출 ${kpiStats.callCount}건 집계`, `${kpiStats.callCount} tracked calls`) },
+            { code: 'POOL', label: t('월간 크레딧 풀', 'Monthly credit pool'), value: status ? `${fmtUsd(status.total_monthly_allowance_usd)}/${t('월', 'mo')}` : '—', sub: t(`총 ${accounts.length}개 대상 계정`, `${accounts.length} eligible accounts`) },
+            { code: 'READY', label: t('바로 사용 가능 (Keychain)', 'Ready to spend'), value: status ? fmtUsd(status.total_remaining_ready_usd) : '—', color: (status?.ready_key_count ?? 0) > 0 ? 'var(--ok-ink)' : 'var(--ink)', sub: t(`활성 키 ${status?.ready_key_count ?? 0}개`, `${status?.ready_key_count ?? 0} active key(s)`) },
+            { code: 'BURNED', label: kpiStats.liveCount > 0 ? t('이번 주기 소진 (실제+추정)', 'Burned this cycle (live+est.)') : t('이번 주기 추정 소진', 'Est. burned this cycle'), value: status ? fmtUsd(status.total_spent_usd, true) : '—', sub: kpiStats.liveCount > 0 ? t(`실제 동기화 ${kpiStats.liveCount}개 · 로컬 ${kpiStats.callCount}건`, `${kpiStats.liveCount} live synced · ${kpiStats.callCount} local calls`) : t(`호출 ${kpiStats.callCount}건 집계`, `${kpiStats.callCount} tracked calls`) },
           ].map((kpi) => (
-            <div key={kpi.label} className="rounded-xl border px-3 py-2.5" style={SUBTLE_BOX}>
-              <div className="text-[10.5px] font-medium" style={MUTED}>{kpi.label}</div>
-              <div className="mt-0.5 font-mono-num text-lg font-semibold" style={kpi.color ? { color: kpi.color } : undefined}>{kpi.value}</div>
-              <div className="text-[10.5px]" style={MUTED}>{kpi.sub}</div>
+            <div key={kpi.code} className="te-well rounded-[8px] px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="truncate text-[10.5px] font-medium" style={MUTED}>{kpi.label}</span>
+                <span className="te-label shrink-0">{kpi.code}</span>
+              </div>
+              <div className="mt-1 font-mono-num text-[20px] font-bold leading-tight tracking-tight" style={kpi.color ? { color: kpi.color } : undefined}>{kpi.value}</div>
+              <div className="mt-0.5 font-mono-num text-[10.5px]" style={MUTED}>{kpi.sub}</div>
             </div>
           ))}
-          <div className="rounded-xl border px-3 py-2.5" style={SUBTLE_BOX}>
-            <div className="text-[10.5px] font-medium" style={MUTED}>{t('로컬 통합 프록시', 'Local proxy URL')}</div>
-            <div className="mt-1 flex items-center justify-between gap-1.5">
-              <code className="truncate font-mono text-[11px] font-semibold">{openaiProxyUrl.replace(/^https?:\/\//, '')}</code>
-              <CopyBtn text={openaiProxyUrl} ko={ko} onError={handleCopyError} iconCls="h-2.5 w-2.5" className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition hover:opacity-80" />
+          <div className="te-well rounded-[8px] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="truncate text-[10.5px] font-medium" style={MUTED}>{t('로컬 통합 프록시', 'Local proxy URL')}</span>
+              <span className="te-label shrink-0">127.0.0.1</span>
             </div>
-            <div className="mt-0.5 text-[10.5px]" style={MUTED}>{t('토큰 인증 · 자동 페일오버', 'Token-authenticated · failover')}</div>
+            <div className="mt-1.5 flex items-center justify-between gap-1.5">
+              <code className="truncate font-mono text-[11.5px] font-semibold">{openaiProxyUrl.replace(/^https?:\/\//, '')}</code>
+              <CopyBtn text={openaiProxyUrl} ko={ko} onError={handleCopyError} iconCls="h-2.5 w-2.5" className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px] font-semibold" />
+            </div>
+            <div className="mt-1 text-[10.5px]" style={MUTED}>{t('토큰 인증 · 자동 페일오버', 'Token-authenticated · failover')}</div>
           </div>
         </div>
 
-        <div className="mt-4">
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-xs font-semibold" style={SECONDARY}>{t('계정별 API 키 금고 · 소진 우선순위 (만료 임박 순)', 'Account API Key Vault · Burn Priority (Soonest Expiry First)')}</h2>
+        <div className="mt-5">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="te-label">VAULT</span>
+              <h2 className="text-xs font-semibold" style={SECONDARY}>{t('계정별 API 키 금고 · 소진 우선순위 (만료 임박 순)', 'Account API Key Vault · Burn Priority (Soonest Expiry First)')}</h2>
+            </div>
             {loading && <Loader2 role="status" aria-label={t('불러오는 중', 'Loading')} className="h-3.5 w-3.5 animate-spin" style={MUTED} />}
           </div>
           {loadError && !status && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-3 text-xs" style={WARN_PILL}>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-3.5 py-3 text-xs" style={WARN_PILL}>
               <span>{loadError}</span>
-              <button type="button" onClick={() => void loadStatus(false, true)} className="cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-semibold" style={{ borderColor: 'currentColor' }}>{t('다시 시도', 'Retry')}</button>
+              <button type="button" onClick={() => void loadStatus(false, true)} className="te-key cursor-pointer rounded-[6px] px-2.5 py-1 text-[11px] font-semibold" style={WARN_KEY}>{t('다시 시도', 'Retry')}</button>
             </div>
           )}
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
@@ -1124,14 +1155,17 @@ export default function ApiStudioView({
       </section>
 
       <section className="bento-card p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b pb-3.5" style={B_COLOR}>
-          <div className="inline-flex items-center gap-0.5 rounded-xl border p-0.5 text-xs" style={SUBTLE_BOX}>
-            {modeTabs.map(({ id, icon: Icon, label, disabled }) => (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-dashed pb-3.5" style={B_COLOR}>
+          <div className="te-well inline-flex items-center gap-1 rounded-[7px] p-1 text-xs">
+            {modeTabs.map(({ id, code, icon: Icon, label, disabled }) => (
               <button key={id} type="button" disabled={disabled} aria-pressed={mode === id}
                 title={disabled ? t('OpenAI API 키 등록 필요', 'Requires an OpenAI API key') : undefined}
                 onClick={() => setMode(id)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40"
-                style={mode === id ? { backgroundColor: 'var(--surface)', color: 'var(--ink)', boxShadow: '0 1px 2px rgba(0,0,0,0.08)' } : MUTED}>
+                className={mode === id
+                  ? 'te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40'
+                  : 'inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-medium transition-colors hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-40'}
+                style={mode === id ? undefined : MUTED}>
+                <span className="font-mono text-[10px] opacity-70">{code}</span>
                 <Icon className="h-3.5 w-3.5" />{label}
               </button>
             ))}
@@ -1141,7 +1175,7 @@ export default function ApiStudioView({
             {mode === 'chat' && (
               <>
                 <select aria-label={t('라우팅 계정', 'Routing account')} value={selectedRoute} onChange={(e) => setSelectedRoute(e.target.value)} className={`${C_SEL} font-medium`} style={SUBTLE_CTRL}>
-                  <option value="auto">{t('⚡ 자동 (고정 우선 · 만료 임박 순)', '⚡ Auto (pinned first · soonest expiry)')}</option>
+                  <option value="auto">{t('자동 (고정 우선 · 만료 임박 순)', 'Auto (pinned first · soonest expiry)')}</option>
                   {PROVIDERS.map((p) => readyByProvider[p] > 0 && <option key={`provider:${p}`} value={`provider:${p}`}>{providerMeta(p).name} ({t(`자동 · ${readyByProvider[p]}계정`, `auto · ${readyByProvider[p]}`)})</option>)}
                   {readyAccounts.map((a) => <option key={a.account_id} value={a.account_id}>{a.provider_name} · {a.tier_label} ({maskIdentity(a.label, privacy)})</option>)}
                 </select>
@@ -1149,8 +1183,9 @@ export default function ApiStudioView({
                   <option value="">{t('기본 권장 모델', 'Default model')}</option>
                   {modelChoices.map((m) => <option key={m} value={m}>{m}</option>)}
                 </select>
-                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition"
-                  style={webSearch ? OK_PILL : SUBTLE_SEC} title={t('OpenAI Responses 웹 검색 / Google Search Grounding 활성화', 'Enable OpenAI Web Search / Google Grounding')}>
+                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch}
+                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-xs font-medium"
+                  style={webSearch ? OK_KEY : undefined} title={t('OpenAI Responses 웹 검색 / Google Search Grounding 활성화', 'Enable OpenAI Web Search / Google Grounding')}>
                   <Globe className="h-3.5 w-3.5" />{t('웹 검색', 'Web search')}
                 </button>
               </>
@@ -1160,15 +1195,18 @@ export default function ApiStudioView({
                 {PROVIDERS.map((p) => {
                   const hasKey = readyByProvider[p] > 0; const on = compareProviders.includes(p) && hasKey; const meta = providerMeta(p);
                   return (
-                    <button key={p} type="button" disabled={!hasKey}
+                    <button key={p} type="button" disabled={!hasKey} aria-pressed={on}
                       onClick={() => setCompareProviders((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]))}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40"
-                      style={on ? { backgroundColor: 'var(--surface)', borderColor: 'var(--ink)', color: 'var(--ink)' } : { ...SUBTLE_BOX, color: 'var(--ink-muted)' }}>
-                      <span className={C_DOT} style={{ backgroundColor: meta.dotColor }} />{meta.short}
+                      className={on
+                        ? 'te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40'
+                        : 'te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40'}
+                      style={on ? undefined : MUTED_KEY}>
+                      <HardwareLed tone="custom" color={on && p === 'codex' ? 'var(--btn-primary-ink)' : meta.dotColor} size="xs" />{meta.short}
                     </button>
                   );
                 })}
-                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium" style={webSearch ? OK_PILL : SUBTLE_SEC}>
+                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch}
+                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs font-medium" style={webSearch ? OK_KEY : undefined}>
                   <Globe className="h-3.5 w-3.5" />{t('웹 검색', 'Web')}
                 </button>
               </div>
@@ -1184,12 +1222,13 @@ export default function ApiStudioView({
               </>
             )}
             {mode !== 'image' && (
-              <button type="button" aria-pressed={showSystem} onClick={() => setShowSystem((v) => !v)} className="cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium" style={showSystem || systemPrompt.trim() ? OK_PILL : BORDER_MUTED}>
+              <button type="button" aria-pressed={showSystem} onClick={() => setShowSystem((v) => !v)}
+                className="te-key cursor-pointer rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium" style={showSystem || systemPrompt.trim() ? OK_KEY : MUTED_KEY}>
                 {t('시스템 지시', 'System')}{systemPrompt.trim() ? ' •' : ''}
               </button>
             )}
             {turns.length > 0 && (
-              <button type="button" onClick={() => setTurns([])} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium" style={BORDER_MUTED}>
+              <button type="button" onClick={() => setTurns([])} className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-medium" style={MUTED_KEY}>
                 <RotateCcw className="h-3 w-3" />{t('비우기', 'Clear')}
               </button>
             )}
@@ -1200,27 +1239,31 @@ export default function ApiStudioView({
           <div className="mt-3">
             <input type="text" value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)}
               placeholder={t('시스템 프롬프트 (선택 사항)', 'Optional system instructions')}
-              className="w-full rounded-xl border px-3 py-2 text-xs outline-none" style={SUBTLE_CTRL} />
+              className="w-full rounded-[7px] border px-3 py-2 text-xs outline-none" style={SUBTLE_CTRL} />
           </div>
         )}
 
         <div className="mt-4 space-y-4">
           {turns.length === 0 && !activeRun ? (
-            <div className="rounded-xl border border-dashed px-4 py-8 text-center" style={{ borderColor: 'var(--border-strong)', backgroundColor: 'var(--surface-subtle)' }}>
+            <div className="te-well rounded-[9px] border-dashed px-4 py-8 text-center">
               {readyAccounts.length === 0 ? (
                 <div className="mx-auto max-w-md space-y-2">
-                  <KeyRound className="mx-auto h-6 w-6" style={MUTED} />
+                  <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-[7px] border" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
+                    <KeyRound className="h-4.5 w-4.5" style={MUTED} />
+                  </div>
                   <p className="text-sm font-semibold">{t('위 카드에서 계정에 맞는 브라우저를 골라 [발급 열기] 후 API 키를 붙여넣으세요', 'Pick each account’s browser above, click Open, and paste its API key')}</p>
-                  <p className="text-xs" style={SECONDARY}>{t('계정마다 사용하는 브라우저(Firefox·Comet·Chrome·Safari·Brave 등)를 선택해 열고 키를 붙여넣으면 자동 검증 후 macOS Keychain에 저장됩니다.', 'Choose the browser signed into each account (Firefox, Comet, Chrome, Safari, Brave, etc.), open the key page, or copy its URL, then paste directly into the matching card.')}</p>
+                  <p className="text-xs leading-relaxed" style={SECONDARY}>{t('계정마다 사용하는 브라우저(Firefox·Comet·Chrome·Safari·Brave 등)를 선택해 열고 키를 붙여넣으면 자동 검증 후 macOS Keychain에 저장됩니다.', 'Choose the browser signed into each account (Firefox, Comet, Chrome, Safari, Brave, etc.), open the key page, or copy its URL, then paste directly into the matching card.')}</p>
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <p className="text-xs font-medium" style={SECONDARY}>{t(`지금 바로 무료 크레딧(${fmtUsd(status?.total_remaining_ready_usd ?? 0)} 남음)으로 실행해 보세요`, `Ready to run with ${fmtUsd(status?.total_remaining_ready_usd ?? 0)} in free API credits`)}</p>
-                  <div className="flex flex-wrap justify-center gap-2">
+                  <p className="font-mono text-xs font-medium" style={SECONDARY}>{t(`지금 바로 무료 크레딧(${fmtUsd(status?.total_remaining_ready_usd ?? 0)} 남음)으로 실행해 보세요`, `Ready to run with ${fmtUsd(status?.total_remaining_ready_usd ?? 0)} in free API credits`)}</p>
+                  <div className="mx-auto grid max-w-2xl grid-cols-1 gap-2 sm:grid-cols-2">
                     {quickPrompts.map((q, i) => (
                       <button key={i} type="button" onClick={() => void handleRun(q)} disabled={running}
-                        className="cursor-pointer rounded-full border px-3 py-1.5 text-xs transition hover:opacity-85 disabled:opacity-50"
-                        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }}>{q}</button>
+                        className="te-key cursor-pointer rounded-[7px] px-3 py-2 text-left text-xs leading-snug disabled:opacity-50">
+                        <span className="te-label block">PRESET 0{i + 1}</span>
+                        <span className="mt-0.5 block font-medium" style={INK}>{q}</span>
+                      </button>
                     ))}
                   </div>
                 </div>

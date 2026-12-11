@@ -104,7 +104,7 @@ function tokenAt(draft: string, caret: number, provider: ProviderKind, filesAllo
   return { token, start: caret - token.length, end: caret + (draft.slice(caret).match(/^\S*/)?.[0].length ?? 0) };
 }
 
-const TOOL_CLS = 'inline-flex size-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] focus-visible:outline-current disabled:opacity-35';
+const TOOL_CLS = 'inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] focus-visible:outline-current disabled:opacity-35';
 const toolLabels = (ko: boolean) => ({ slash: ko ? '슬래시 명령' : 'Slash commands', skill: ko ? '스킬 ($)' : 'Skills ($)', file: ko ? '파일 언급' : 'Mention file' });
 
 export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | null>, draft: string, setDraft: (value: string) => void, provider: ProviderKind, cwd: string | null | undefined, cap: ProviderCapabilities | undefined, privacy: boolean, ko: boolean, locked: boolean) {
@@ -163,11 +163,11 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
     aria: { 'aria-autocomplete': 'list' as const, 'aria-controls': open ? id : undefined, 'aria-activedescendant': selected >= 0 ? `${id}-${selected}` : undefined },
     tools: { provider, locked, privacy, filesAllowed, ko, trigger },
     popup: open && <div role="listbox" id={id} aria-label={fileToken ? labels.file : token.startsWith('$') ? labels.skill : labels.slash}
-      className="absolute bottom-full left-2 z-20 mb-2 max-h-64 w-96 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-lg">
+      className="absolute bottom-full left-2 z-20 mb-2 max-h-64 w-96 max-w-[calc(100%-1rem)] overflow-auto rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-lg">
       {options.map((o, i) => <div key={o.text}>
-        {o.group !== 'file' && options[i - 1]?.group !== o.group && <div className="px-2 pb-0.5 pt-1.5"><span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ink-muted)]">{SOURCE_LABEL[o.group][ko ? 1 : 0]}</span></div>}
+        {o.group !== 'file' && options[i - 1]?.group !== o.group && <div className="px-2 pb-0.5 pt-1.5"><span className="rounded-[4px] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-muted)]">{SOURCE_LABEL[o.group][ko ? 1 : 0]}</span></div>}
         <button type="button" role="option" id={`${id}-${i}`} aria-selected={i === selected} tabIndex={-1} onMouseDown={e => e.preventDefault()} onClick={() => complete(o)} title={o.description || o.text}
-          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]">
+          className="flex w-full items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-xs hover:bg-[var(--surface-hover)] aria-selected:bg-[var(--surface-hover)]">
           {o.group === 'file' && (o.directory ? <Folder size={13} className="shrink-0"/> : <File size={13} className="shrink-0"/>)}
           <span className="break-all font-mono">{fileToken ? o.text.slice(1) : o.alias ?? o.text}</span>
           {o.alias && <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">→ {o.text}</span>}
@@ -222,8 +222,8 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     },
     button: <><button type="button" title={label} aria-label={label} onClick={() => input.current?.click()} className={TOOL_CLS}><Paperclip size={15}/></button>
       <input hidden ref={input} type="file" multiple accept="image/*" onChange={e => { Array.from(e.currentTarget.files ?? []).forEach(f => void upload(f)); e.currentTarget.value = ''; }}/></>,
-    previews: chips.length > 0 && <ul className="mb-2 flex flex-wrap gap-1.5">{chips.map(c => <li key={c.id} aria-busy={!c.path} className="flex max-w-52 items-center gap-1.5 rounded-lg border border-[var(--border)] px-1.5 py-1 text-xs">
-      {privacy ? <ImageIcon size={14}/> : <img src={c.preview} alt="" className="size-7 rounded object-cover"/>}
+    previews: chips.length > 0 && <ul className="mb-2 flex flex-wrap gap-1.5">{chips.map(c => <li key={c.id} aria-busy={!c.path} className="flex max-w-52 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-1 text-xs">
+      {privacy ? <ImageIcon size={14}/> : <img src={c.preview} alt="" className="size-7 rounded-[4px] object-cover"/>}
       <span className="truncate">{privacy ? (ko ? '이미지' : 'Image') : c.name}</span>
       {!c.path && <span role="status" aria-label={ko ? '업로드 중' : 'Uploading'}>…</span>}
       <button type="button" aria-label={ko ? '첨부 제거' : 'Remove attachment'} onClick={() => remove(c.id)} className="rounded p-1 hover:bg-[var(--surface-hover)]"><X size={12}/></button>

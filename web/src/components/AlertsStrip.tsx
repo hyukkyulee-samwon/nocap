@@ -1,7 +1,9 @@
 import { memo } from 'react';
+import { ArrowUpRight } from 'lucide-react';
 import type { DashboardSummary, UsageAnalytics } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import { formatMoney, formatTokens } from '../utils';
+import { HardwareLed } from './InstrumentPrimitives';
 
 interface Props {
   summary: DashboardSummary;
@@ -80,23 +82,29 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
           <Tag
             key={cell.label}
             {...(cell.clickable ? { type: 'button' as const, onClick: onJumpToValue } : {})}
-            className={`flex flex-col justify-between p-4 text-left sm:p-5 ${cell.clickable ? 'cursor-pointer transition hover:opacity-80' : ''}`}
+            className={`group flex flex-col justify-between p-4 text-left sm:p-4.5 ${cell.clickable ? 'cursor-pointer transition-colors hover:bg-[var(--surface-hover)]' : ''}`}
             style={{
-              borderRight: idx % 2 === 0 ? '1px solid var(--border)' : undefined,
-              borderBottom: idx < 2 ? '1px solid var(--border)' : undefined,
+              borderRight: idx % 2 === 0 ? '1px dashed var(--border)' : undefined,
+              borderBottom: idx < 2 ? '1px dashed var(--border)' : undefined,
             }}
           >
-            <div className="text-[11px] font-medium tracking-wide text-[var(--ink-muted)]">{cell.label}</div>
-            <div className="mt-2">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-mono-num text-[10.5px] font-semibold tracking-wide text-[var(--ink-muted)]">{cell.label}</span>
+              {cell.clickable && (
+                <ArrowUpRight className="h-3 w-3 shrink-0 text-[var(--ink-muted)] transition-colors group-hover:text-[var(--signal)]" aria-hidden />
+              )}
+            </div>
+            <div className="mt-2.5">
               <div className="flex items-baseline gap-1">
-                <span className="font-mono-num text-2xl font-bold tracking-tight">{cell.value}</span>
-                {cell.unit && <span className="text-xs font-medium text-[var(--ink-muted)]">{cell.unit}</span>}
+                <span className="font-mono-num text-2xl font-bold leading-none tracking-tight text-[var(--ink)]">{cell.value}</span>
+                {cell.unit && <span className="font-mono-num text-[11px] font-medium text-[var(--ink-muted)]">{cell.unit}</span>}
               </div>
               <div
-                className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-medium"
+                className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium leading-snug"
                 style={{ color: cell.alert ? 'var(--danger-ink)' : cell.positive ? 'var(--ok-ink)' : 'var(--ink-secondary)' }}
               >
-                {cell.alert && <span className="h-1.5 w-1.5 rounded-full bg-[var(--danger-ink)]" />}
+                {cell.alert && <HardwareLed tone="danger" size="xs" />}
+                {!cell.alert && cell.positive && <HardwareLed tone="ok" size="xs" />}
                 <span>{cell.sub}</span>
               </div>
             </div>

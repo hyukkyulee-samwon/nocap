@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { ArrowUp, ChevronDown, ChevronUp, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronUp, Flame, PanelLeftOpen, Search, SquarePen, X } from 'lucide-react';
 import type { ProviderKind } from '../../types';
 import type { AgentStatus } from './SessionTree';
 import { accentStyle, ProviderMark, providerStyle } from './ProviderControlsBar';
+import { HardwareLed } from '../InstrumentPrimitives';
 
-export const iconButton = 'rounded-lg p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
+export const iconButton = 'rounded-[6px] p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
 export const SIDEBAR_WIDTH_VAR = '--sessions-sidebar-width';
 const W = { key: 'nocap-sessions-sidebar-width', init: 304, min: 220, max: 560, step: 16 };
 const capW = () => Math.max(W.min, Math.min(W.max, Math.floor(window.innerWidth * 0.5)));
@@ -62,7 +63,7 @@ export const SidebarReopen = memo(function SidebarReopen({ ko, onOpen, onNewChat
 
 export const ScrollTopButton = memo(function ScrollTopButton({ ko, onClick }: { ko: boolean; onClick: () => void }) {
   const lbl = ko ? '맨 위로' : 'Top';
-  return <button type="button" onClick={onClick} title={lbl} aria-label={lbl} className="absolute bottom-3 right-4 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink-secondary)] shadow-md transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><ArrowUp size={14}/></button>;
+  return <button type="button" onClick={onClick} title={lbl} aria-label={lbl} className="te-key absolute bottom-3 right-4 z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px]"><ArrowUp size={14}/></button>;
 });
 
 interface FindHit { card: HTMLElement; range: Range; }
@@ -125,8 +126,8 @@ export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }:
     root.scrollTo({ top: root.scrollTop + rect.top - view.top - root.clientHeight * 0.35, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }, [scope, hits, current]);
   const step = (d: number) => { if (hits.length) { reveal.current = true; setActive((Math.max(current, 0) + d + hits.length) % hits.length); } };
-  const lbl = ko ? '대화에서 찾기' : 'Find in conversation', ctrl = 'rounded-md p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-35 disabled:hover:bg-transparent';
-  return <div role="search" className="absolute right-4 top-2 z-20 flex max-w-[calc(100%-2rem)] items-center gap-0.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] py-1 pl-2.5 pr-1 shadow-lg">
+  const lbl = ko ? '대화에서 찾기' : 'Find in conversation', ctrl = 'rounded-[5px] p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-35 disabled:hover:bg-transparent';
+  return <div role="search" className="absolute right-4 top-2 z-20 flex max-w-[calc(100%-2rem)] items-center gap-0.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] py-1 pl-2.5 pr-1 shadow-lg">
     <Search size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
     <input ref={field} type="text" value={query} spellCheck={false} autoComplete="off" aria-label={lbl} placeholder={lbl} className="mx-1.5 w-44 min-w-0 bg-transparent text-[12.5px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
       onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); step(e.shiftKey ? -1 : 1); } }}/>
@@ -137,20 +138,35 @@ export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }:
 }
 
 const LANDING_KEYS: [string, string, string][] = [['⌘⇧O', 'New chat', '새 대화'], ['⌘K', 'Search chats', '대화 검색'], ['⌘\\', 'Sidebar', '사이드바']];
-const cardCls = 'group/card relative flex cursor-pointer flex-col items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left shadow-xs transition hover:-translate-y-px hover:border-[var(--accent)] hover:shadow-md motion-reduce:hover:translate-y-0';
+const cardCls = 'group/card relative flex cursor-pointer flex-col overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-left shadow-xs transition-colors hover:border-[var(--signal)] hover:bg-[var(--surface-hover)]';
 export const WorkspaceLanding = memo(function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }: { ko: boolean; order: ProviderKind[]; counts: Record<ProviderKind, number>; cookProvider?: ProviderKind; onNewChat: (p: ProviderKind) => void }) {
   return <div className="mx-auto flex min-h-[60vh] max-w-2xl flex-col items-center justify-center px-2 py-12 text-center">
+    <div className="mb-2.5 inline-flex items-center gap-2 rounded-[5px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1">
+      <HardwareLed tone="signal" size="xs"/>
+      <span className="te-label">02 · UNIFIED AGENT DECK</span>
+    </div>
     <h2 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">{ko ? '어디서 시작할까요?' : 'Where do you want to start?'}</h2>
-    <p className="mt-2 text-[13px] text-[var(--ink-secondary)]">{ko ? 'Antigravity · Claude · Codex 대화를 한곳에서 이어가세요.' : 'Pick up your Antigravity, Claude and Codex chats in one place.'}</p>
-    <div className="mt-7 grid w-full gap-3 sm:grid-cols-3">{order.map(p => <button key={p} type="button" style={accentStyle(p)} onClick={() => onNewChat(p)} className={cardCls}>
-      {cookProvider === p && <span title={ko ? '소진 순서 1순위' : 'First in cook order'} className="absolute right-3 top-3 rounded-full bg-[var(--btn-primary-bg)] px-1.5 text-[9.5px] font-bold leading-4 text-[var(--btn-primary-ink)]">#1</span>}
-      <ProviderMark provider={p} size={26} className="text-[var(--ink)]"/>
-      <span><span className="block text-[14px] font-semibold text-[var(--ink)]">{providerStyle[p].short}</span>
-        <span className="mt-0.5 block text-[11.5px] text-[var(--ink-muted)]">{counts[p] > 0 ? (ko ? `대화 ${counts[p]}개` : `${counts[p]} chat${counts[p] > 1 ? 's' : ''}`) : (ko ? '아직 대화 없음' : 'No chats yet')}</span></span>
-      <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors group-hover/card:text-[var(--ink)]"><SquarePen size={13} aria-hidden="true"/>{ko ? '새 대화 시작' : 'Start a new chat'}</span>
+    <p className="mt-1.5 text-[13px] text-[var(--ink-secondary)]">{ko ? 'Antigravity · Claude · Codex 대화를 한곳에서 이어가세요.' : 'Pick up your Antigravity, Claude and Codex chats in one place.'}</p>
+    <div className="mt-7 grid w-full gap-3 sm:grid-cols-3">{order.map((p, idx) => <button key={p} type="button" style={accentStyle(p)} onClick={() => onNewChat(p)} className={cardCls}>
+      <div className="flex w-full items-center justify-between border-b border-dashed border-[var(--border)] bg-[var(--surface-subtle)]/55 px-3.5 py-2">
+        <span className="te-label">CH-0{idx + 1}</span>
+        {cookProvider === p ? (
+          <span title={ko ? '소진 순서 1순위' : 'First in cook order'} className="inline-flex items-center gap-0.5 rounded-[4px] bg-[var(--signal)] px-1.5 py-0.5 font-mono-num text-[9.5px] font-bold leading-none text-[var(--signal-ink)]">
+            <Flame size={9.5} aria-hidden="true"/>#1
+          </span>
+        ) : (
+          <span className="font-mono-num text-[10px] text-[var(--ink-muted)]">{counts[p]}</span>
+        )}
+      </div>
+      <div className="flex flex-1 flex-col items-start gap-3 p-4">
+        <ProviderMark provider={p} size={24} className="text-[var(--ink)]"/>
+        <span><span className="block text-[14px] font-semibold tracking-tight text-[var(--ink)]">{providerStyle[p].short}</span>
+          <span className="mt-0.5 block font-mono-num text-[11px] text-[var(--ink-muted)]">{counts[p] > 0 ? (ko ? `대화 ${counts[p]}개` : `${counts[p]} chat${counts[p] > 1 ? 's' : ''}`) : (ko ? '아직 대화 없음' : 'No chats yet')}</span></span>
+        <span className="mt-auto inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--ink-secondary)] transition-colors group-hover/card:text-[var(--ink)]"><SquarePen size={13} aria-hidden="true"/>{ko ? '새 대화 시작' : 'Start a new chat'}</span>
+      </div>
     </button>)}</div>
     <p className="mt-7 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] text-[var(--ink-muted)]">
-      {LANDING_KEYS.map(([k, en, kr]) => <span key={k} className="inline-flex items-center gap-1.5"><kbd className="rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">{k}</kbd>{ko ? kr : en}</span>)}
+      {LANDING_KEYS.map(([k, en, kr]) => <span key={k} className="inline-flex items-center gap-1.5"><kbd className="rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)] shadow-[0_1px_0_var(--border-strong)]">{k}</kbd>{ko ? kr : en}</span>)}
     </p>
   </div>;
 });

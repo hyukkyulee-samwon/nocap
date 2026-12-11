@@ -52,6 +52,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
   const [savingText, setSavingText] = useState<string | null>(null);
   const [iframeReady, setIframeReady] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const bgPressed = useRef(false);
 
   const loadRecap = useCallback(async (targetRange: RecapRange) => {
     setLoading(true);
@@ -208,25 +209,29 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
       style={{ backgroundColor: 'rgba(10, 9, 9, 0.82)', backdropFilter: 'blur(10px)' }}
+      onMouseDown={(e) => { bgPressed.current = e.target === e.currentTarget; }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (bgPressed.current && e.target === e.currentTarget) onClose();
+        bgPressed.current = false;
       }}
     >
       <div
-        className="relative flex max-h-[95vh] w-full max-w-[1040px] flex-col overflow-hidden rounded-2xl border shadow-2xl lg:flex-row"
+        role="dialog"
+        aria-modal="true"
+        aria-label={ko ? '나의 AI 통합 결산' : 'Unified Local AI Recap'}
+        className="relative flex max-h-[92vh] w-full max-w-[1040px] flex-col overflow-y-auto rounded-[10px] border shadow-2xl lg:flex-row lg:overflow-hidden"
         style={{
           backgroundColor: 'var(--surface)',
-          borderColor: 'var(--border)',
+          borderColor: 'var(--border-strong)',
           color: 'var(--ink)',
         }}
       >
         {/* Left: Interactive 9:16 Stage */}
         <div
-          className="relative flex flex-1 items-center justify-center px-4 py-4 sm:py-5"
+          className="relative flex flex-1 items-center justify-center px-4 py-4 sm:py-5 min-h-[380px] lg:min-h-[520px]"
           style={{
             background:
               'radial-gradient(circle at 50% 35%, rgba(255,122,46,0.14), rgba(14,12,11,0.96) 72%)',
-            minHeight: '520px',
           }}
         >
           <button
@@ -303,8 +308,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               onClick={onClose}
               aria-label={ko ? '닫기' : 'Close'}
-              className="rounded-lg border p-1.5 text-[var(--ink-muted)] transition hover:opacity-80 cursor-pointer"
-              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
+              className="te-key rounded-[6px] p-1.5 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -312,13 +316,10 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
 
           {/* Period Selector */}
           <div>
-            <div className="mb-1.5 text-[11px] font-semibold text-[var(--ink-secondary)]">
+            <div className="te-label mb-1.5">
               {ko ? '집계 기간' : 'Period'}
             </div>
-            <div
-              className="grid grid-cols-4 gap-1 rounded-xl border p-1"
-              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
-            >
+            <div className="te-well grid grid-cols-4 gap-1 rounded-[7px] p-1">
               {RANGES.map((r) => {
                 const active = range === r.id;
                 return (
@@ -326,16 +327,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
                     key={r.id}
                     type="button"
                     onClick={() => setRange(r.id)}
-                    className="rounded-lg px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer"
-                    style={
-                      active
-                        ? {
-                            backgroundColor: 'var(--surface)',
-                            color: 'var(--ink)',
-                            boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
-                          }
-                        : { color: 'var(--ink-muted)' }
-                    }
+                    className={active ? 'te-key-primary rounded-[5px] px-2 py-1.5 text-[11px] font-semibold cursor-pointer' : 'rounded-[5px] px-2 py-1.5 text-[11px] font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] cursor-pointer'}
                   >
                     {ko ? r.ko : r.en}
                   </button>
@@ -346,10 +338,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
 
           {/* Local Scan Breakdown */}
           {scan && payload && (
-            <div
-              className="rounded-xl border p-3 text-[11px]"
-              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
-            >
+            <div className="te-well rounded-[8px] p-3 text-[11px]">
               <div className="flex items-center justify-between font-semibold">
                 <span>
                   {ko
@@ -365,7 +354,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
                 <span>·</span>
                 <span>
                   Codex {scan.codex}
-                  {scan.codex_archived > 0 ? ` (+아카이브 ${scan.codex_archived})` : ''}
+                  {scan.codex_archived > 0 ? (ko ? ` (+아카이브 ${scan.codex_archived})` : ` (+${scan.codex_archived} archived)`) : ''}
                 </span>
                 <span>·</span>
                 <span>Antigravity {scan.antigravity + scan.antigravity_cli}</span>
@@ -396,7 +385,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
 
           {/* Privacy & Security Controls */}
           <div
-            className="rounded-xl border p-3 text-xs"
+            className="rounded-[8px] border p-3 text-xs"
             style={{
               borderColor: 'var(--ok-border, var(--border))',
               backgroundColor: 'var(--ok-bg)',
@@ -419,7 +408,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
                   type="checkbox"
                   checked={includeQuote}
                   onChange={(e) => setIncludeQuote(e.target.checked)}
-                  className="accent-[#ff7a2e] cursor-pointer"
+                  className="accent-[var(--signal)] cursor-pointer"
                 />
               </label>
               <label className="flex items-center justify-between gap-2 cursor-pointer">
@@ -428,7 +417,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
                   type="checkbox"
                   checked={includeMoney}
                   onChange={(e) => setIncludeMoney(e.target.checked)}
-                  className="accent-[#ff7a2e] cursor-pointer"
+                  className="accent-[var(--signal)] cursor-pointer"
                 />
               </label>
             </div>
@@ -469,8 +458,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               disabled={!shareUrl}
               onClick={handleCopyShareLink}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold text-white transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              style={{ background: 'linear-gradient(135deg, #ff7a2e, #e05a2b)' }}
+              className="te-key-signal inline-flex w-full items-center justify-center gap-2 rounded-[7px] px-4 py-2.5 text-xs font-bold disabled:opacity-50 cursor-pointer"
             >
               {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               <span>
@@ -488,12 +476,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
               type="button"
               disabled={!data || !!savingText}
               onClick={handleRequestCapture}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-semibold transition hover:opacity-85 disabled:opacity-50 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--surface-subtle)',
-                borderColor: 'var(--border)',
-                color: 'var(--ink)',
-              }}
+              className="te-key inline-flex w-full items-center justify-center gap-2 rounded-[7px] px-4 py-2.5 text-xs font-semibold disabled:opacity-50 cursor-pointer"
             >
               {savingText ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -509,8 +492,7 @@ export default function RecapModal({ open, onClose, onToast, lang }: Props) {
               href={shareUrl || shareBase}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:opacity-85"
-              style={{ borderColor: 'var(--border)' }}
+              className="te-key inline-flex w-full items-center justify-center gap-1.5 rounded-[7px] px-3 py-2 text-[11.5px] font-medium"
             >
               <ExternalLink className="h-3.5 w-3.5" />
               <span>{ko ? 'GitHub Pages 새 탭에서 열기 (바로 공유)' : 'Open Public Share Page in New Tab'}</span>

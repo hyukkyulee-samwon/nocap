@@ -1235,6 +1235,7 @@ mod tests {
             }],
             accounts: vec![account], news: NewsSnapshot::default(), promo_events: vec![], notifications: NotificationSettings::default(),
             auto_start_5h: AutoStart5hSettings::default(), auto_redeem_banked: AutoRedeemBankedSettings::default(),
+            auto_failover: AutoFailoverSettings::default(),
             keep_awake_for_banked_redeem: false, auto_failover_codex: false, menu_bar_mode: String::new(), sync_interval_mins: 5,
             service_status: vec![], default_country: None, resolved_default_country: "OTHER".into(),
             active_api_accounts: std::collections::HashMap::new(), api_credit_summaries: vec![],

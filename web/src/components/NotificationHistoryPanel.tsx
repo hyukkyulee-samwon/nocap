@@ -25,7 +25,7 @@ import type {
   NotificationHistoryItem,
 } from '../types';
 import { formatRelativeTime, maskIdentity } from '../utils';
-import { CloseButton, primaryStyle, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, tr, useEscape, useLatest } from './modalShared';
 
 type FilterTab = 'all' | NotificationCategory;
 
@@ -92,6 +92,7 @@ function formatDayGroupLabel(iso: string, lang: Lang): string {
 }
 
 function actionHint(item: NotificationHistoryItem, ko: boolean): string | null {
+  if (item.action.startsWith('switch_account:')) return ko ? '예비 계정으로 전환' : 'Switch to backup';
   if (item.action.startsWith('open_thread:')) return ko ? '스레드 열기' : 'Open thread';
   if (item.action === 'open_session_chat' && item.session_target) {
     return ko ? '앱에서 열기' : 'Open in app';
@@ -475,7 +476,7 @@ export default function NotificationHistoryPanel({
         role="dialog"
         aria-modal="true"
         aria-label={t('알림 기록', 'Notification History')}
-        className="fixed top-14 right-3 sm:right-5 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(450px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border shadow-2xl outline-none"
+        className="fixed top-14 right-3 sm:right-5 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(450px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-[10px] border shadow-2xl outline-none"
         style={{
           backgroundColor: 'var(--surface)',
           borderColor: 'var(--border-strong)',
@@ -484,13 +485,13 @@ export default function NotificationHistoryPanel({
       >
         {/* Header */}
         <div
-          className="flex items-center justify-between gap-2 border-b px-4 py-3"
+          className="flex items-center justify-between gap-2 border-b border-dashed px-4 py-3"
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2 min-w-0">
             <div
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-              style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink)' }}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border"
+              style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)', color: 'var(--ink)' }}
             >
               {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" style={{ color: 'var(--ink-muted)' }} />}
             </div>
@@ -501,8 +502,8 @@ export default function NotificationHistoryPanel({
                 </h2>
                 {unreadCount > 0 && (
                   <span
-                    className="font-mono-num rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none"
-                    style={{ backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }}
+                    className="font-mono-num rounded-[4px] px-1.5 py-0.5 text-[10px] font-bold leading-none"
+                    style={{ backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }}
                   >
                     {unreadCount}
                   </span>
@@ -529,19 +530,15 @@ export default function NotificationHistoryPanel({
                   ? t('macOS 배너 알림 끄기', 'Mute macOS alerts')
                   : t('macOS 배너 알림 켜기', 'Enable macOS alerts')
               }
-              className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+              className="te-key inline-flex items-center gap-1 rounded-[5px] px-2 py-1 font-mono text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
               style={
                 notifEnabled
-                  ? {
-                      backgroundColor: 'var(--ok-bg)',
-                      borderColor: 'var(--ok-border)',
-                      color: 'var(--ok-ink)',
-                    }
-                  : {
-                      backgroundColor: 'var(--surface-subtle)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--ink-muted)',
-                    }
+                  ? ({
+                      '--te-key-bg': 'var(--ok-bg)',
+                      '--te-key-border': 'var(--ok-border)',
+                      '--te-key-ink': 'var(--ok-ink)',
+                    } as React.CSSProperties)
+                  : ({ '--te-key-ink': 'var(--ink-muted)' } as React.CSSProperties)
               }
             >
               {notifEnabled ? <Bell className="h-3 w-3" /> : <BellOff className="h-3 w-3" />}
@@ -554,7 +551,7 @@ export default function NotificationHistoryPanel({
                 disabled={bulkBusy}
                 onClick={handleMarkAllRead}
                 title={t('모두 읽음 처리', 'Mark all as read')}
-                className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer disabled:opacity-40"
+                className="rounded-[6px] p-1.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer disabled:opacity-40"
                 style={{ color: 'var(--ink-secondary)' }}
               >
                 <CheckCheck className="h-3.5 w-3.5" />
@@ -566,7 +563,7 @@ export default function NotificationHistoryPanel({
               onClick={() => void loadHistory(false)}
               disabled={refreshing}
               title={t('새로고침', 'Refresh')}
-              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer disabled:opacity-40"
+              className="rounded-[6px] p-1.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer disabled:opacity-40"
               style={{ color: 'var(--ink-secondary)' }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
@@ -579,7 +576,7 @@ export default function NotificationHistoryPanel({
                 onOpenSettings();
               }}
               title={t('알림 설정 열기', 'Notification settings')}
-              className="rounded-lg p-1.5 transition hover:opacity-75 cursor-pointer"
+              className="rounded-[6px] p-1.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
               style={{ color: 'var(--ink-secondary)' }}
             >
               <Settings className="h-3.5 w-3.5" />
@@ -591,7 +588,7 @@ export default function NotificationHistoryPanel({
 
         {/* Category Filter & Search / Bulk Actions */}
         <div
-          className="space-y-2 border-b px-3.5 py-2.5"
+          className="space-y-2 border-b border-dashed px-3.5 py-2.5"
           style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
         >
           <div className="flex flex-wrap items-center gap-1">
@@ -606,21 +603,12 @@ export default function NotificationHistoryPanel({
                     setCategory(tab.id);
                     setConfirmClear(null);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition cursor-pointer"
-                  style={
-                    active
-                      ? primaryStyle
-                      : {
-                          backgroundColor: 'var(--surface)',
-                          color: 'var(--ink-secondary)',
-                          border: '1px solid var(--border)',
-                        }
-                  }
+                  className={active
+                    ? 'te-key-primary inline-flex items-center gap-1 rounded-[5px] px-2 py-1 text-[11px] font-semibold cursor-pointer'
+                    : 'te-key inline-flex items-center gap-1 rounded-[5px] px-2 py-1 text-[11px] font-medium cursor-pointer'}
                 >
                   <span>{tab.label}</span>
-                  <span
-                    className="font-mono-num text-[10px] opacity-80"
-                  >
+                  <span className="font-mono-num text-[10px] opacity-80">
                     {tab.count}
                   </span>
                 </button>
@@ -639,19 +627,15 @@ export default function NotificationHistoryPanel({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t('알림 내용 검색...', 'Search notifications...')}
-                className="w-full rounded-lg border py-1.5 pl-7 pr-7 text-[11.5px] outline-none"
-                style={{
-                  backgroundColor: 'var(--surface)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--ink)',
-                }}
+                className="te-well w-full rounded-[6px] py-1.5 pl-7 pr-7 text-[11.5px] outline-none focus:border-[var(--border-strong)]"
+                style={{ color: 'var(--ink)' }}
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery('')}
                   aria-label={t('검색어 지우기', 'Clear search')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 hover:opacity-70 cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[4px] p-0.5 hover:bg-[var(--surface-hover)] cursor-pointer"
                   style={{ color: 'var(--ink-muted)' }}
                 >
                   <X className="h-3 w-3" />
@@ -667,12 +651,7 @@ export default function NotificationHistoryPanel({
                     setSelectMode(true);
                     setConfirmClear(null);
                   }}
-                  className="shrink-0 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--surface)',
-                    borderColor: 'var(--border)',
-                    color: 'var(--ink-secondary)',
-                  }}
+                  className="te-key shrink-0 rounded-[6px] px-2 py-1.5 text-[11px] font-medium cursor-pointer"
                 >
                   {t('선택', 'Select')}
                 </button>
@@ -680,12 +659,12 @@ export default function NotificationHistoryPanel({
                   <button
                     type="button"
                     onClick={() => setConfirmClear(category)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer"
+                    className="te-key inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-semibold cursor-pointer"
                     style={{
-                      backgroundColor: 'var(--danger-bg)',
-                      borderColor: 'var(--danger-border)',
-                      color: 'var(--danger-ink)',
-                    }}
+                      '--te-key-bg': 'var(--danger-bg)',
+                      '--te-key-border': 'var(--danger-border)',
+                      '--te-key-ink': 'var(--danger-ink)',
+                    } as React.CSSProperties}
                   >
                     <Trash2 className="h-3 w-3" />
                     <span>{category === 'all' ? t('전체 삭제', 'Clear all') : t('탭 비우기', 'Clear tab')}</span>
@@ -701,12 +680,7 @@ export default function NotificationHistoryPanel({
                   setSelectMode(false);
                   setSelectedIds(new Set());
                 }}
-                className="shrink-0 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--surface)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--ink-secondary)',
-                }}
+                className="te-key shrink-0 rounded-[6px] px-2 py-1.5 text-[11px] font-medium cursor-pointer"
               >
                 {t('완료', 'Done')}
               </button>
@@ -836,7 +810,7 @@ export default function NotificationHistoryPanel({
           ) : filteredItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-14 text-center">
               <div
-                className="flex h-10 w-10 items-center justify-center rounded-2xl border"
+                className="flex h-10 w-10 items-center justify-center rounded-[8px] border"
                 style={{
                   backgroundColor: 'var(--surface-subtle)',
                   borderColor: 'var(--border)',
@@ -868,12 +842,7 @@ export default function NotificationHistoryPanel({
                   type="button"
                   disabled={testing}
                   onClick={() => void handleSendTest()}
-                  className="mt-1 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer disabled:opacity-50"
-                  style={{
-                    backgroundColor: 'var(--surface-subtle)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--ink)',
-                  }}
+                  className="te-key mt-1 inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                 >
                   {testing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Bell className="h-3 w-3" />}
                   <span>{t('테스트 알림 보내기', 'Send Test Alert')}</span>
@@ -885,12 +854,7 @@ export default function NotificationHistoryPanel({
                     setCategory('all');
                     setQuery('');
                   }}
-                  className="mt-1 rounded-lg border px-3 py-1.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--surface-subtle)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--ink)',
-                  }}
+                  className="te-key mt-1 rounded-[6px] px-3 py-1.5 text-[11px] font-semibold cursor-pointer"
                 >
                   {t('필터 초기화', 'Reset filters')}
                 </button>
@@ -902,15 +866,16 @@ export default function NotificationHistoryPanel({
                 <section key={group.key} className="space-y-1.5">
                   <div className="sticky top-0 z-10 flex items-center gap-2 py-0.5 backdrop-blur-sm">
                     <span
-                      className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+                      className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold"
                       style={{
                         backgroundColor: 'var(--surface-subtle)',
+                        borderColor: 'var(--border)',
                         color: 'var(--ink-muted)',
                       }}
                     >
                       {group.label}
                     </span>
-                    <span className="h-px flex-1" style={{ backgroundColor: 'var(--border)' }} />
+                    <span className="flex-1 border-t border-dashed" style={{ borderColor: 'var(--border)' }} />
                   </div>
 
                   {group.items.map((item) => {
@@ -927,15 +892,15 @@ export default function NotificationHistoryPanel({
                           : Flame;
                     const catColor =
                       item.category === 'session'
-                        ? '#6366f1'
+                        ? '#2362db'
                         : item.category === 'system'
                           ? 'var(--warn-ink)'
-                          : '#10b981';
+                          : 'var(--ok-ink)';
 
                     return (
                       <div
                         key={item.id}
-                        className="group relative flex items-start gap-2.5 rounded-xl border p-2.5 transition"
+                        className="group relative flex items-start gap-2.5 rounded-[7px] border p-2.5 transition-colors"
                         style={{
                           backgroundColor: isSelected
                             ? 'var(--surface-hover)'
@@ -965,7 +930,7 @@ export default function NotificationHistoryPanel({
                             )}
                           </button>
                         ) : (
-                          <div className="relative mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
+                          <div className="relative mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px]"
                             style={{
                               backgroundColor: 'var(--surface)',
                               border: '1px solid var(--border)',
@@ -978,7 +943,7 @@ export default function NotificationHistoryPanel({
                                 role="status"
                                 aria-label={t('읽지 않음', 'Unread')}
                                 className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface)]"
-                                style={{ backgroundColor: '#10b981' }}
+                                style={{ backgroundColor: 'var(--signal)' }}
                               />
                             )}
                           </div>
@@ -1062,12 +1027,7 @@ export default function NotificationHistoryPanel({
                                   void handleMarkOneRead(item);
                                   onAction(item);
                                 }}
-                                className="ml-auto inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 font-semibold transition hover:opacity-80 cursor-pointer"
-                                style={{
-                                  backgroundColor: 'var(--surface)',
-                                  borderColor: 'var(--border)',
-                                  color: 'var(--ink)',
-                                }}
+                                className="te-key ml-auto inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 font-semibold cursor-pointer"
                               >
                                 <span>{hint}</span>
                                 <ArrowUpRight className="h-2.5 w-2.5" />
@@ -1107,7 +1067,7 @@ export default function NotificationHistoryPanel({
 
         {/* Footer */}
         <div
-          className="flex items-center justify-between gap-2 border-t px-3.5 py-2 text-[10.5px]"
+          className="flex items-center justify-between gap-2 border-t border-dashed px-3.5 py-2 text-[10.5px]"
           style={{
             backgroundColor: 'var(--surface-subtle)',
             borderColor: 'var(--border)',
@@ -1121,8 +1081,7 @@ export default function NotificationHistoryPanel({
             type="button"
             disabled={testing}
             onClick={() => void handleSendTest()}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold transition hover:opacity-80 cursor-pointer disabled:opacity-40"
-            style={{ color: 'var(--ink-secondary)' }}
+            className="te-key inline-flex items-center gap-1 rounded-[5px] px-2 py-1 font-semibold cursor-pointer disabled:opacity-40"
           >
             {testing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Bell className="h-3 w-3" />}
             <span>{t('테스트 알림', 'Send Test')}</span>

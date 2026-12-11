@@ -66,7 +66,7 @@ pub fn classify_notification(
     {
         return NotificationCategory::Session;
     }
-    if action == "open_update" {
+    if action == "open_update" || action.starts_with("switch_account:") {
         return NotificationCategory::System;
     }
     if title.contains("작업 완료") || title.contains("승인 필요") || title.contains("에이전트 작업") {
@@ -75,6 +75,7 @@ pub fn classify_notification(
     if title.contains("서비스 장애")
         || title.contains("서비스 정상 복구")
         || title.contains("자동 페일오버")
+        || title.contains("수동 전환 가능")
         || title.contains("Remote Control")
         || title.contains("알림 테스트")
         || title.to_ascii_lowercase().contains("available")
@@ -1415,6 +1416,10 @@ mod tests {
         );
         assert_eq!(
             classify_notification("nocap 알림 테스트", "open_dashboard", None),
+            NotificationCategory::System
+        );
+        assert_eq!(
+            classify_notification("⚡ Claude 0% 한도 소진 · 수동 전환 가능", "switch_account:claude:acc-2", None),
             NotificationCategory::System
         );
     }
