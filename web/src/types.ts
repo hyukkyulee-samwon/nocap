@@ -42,6 +42,22 @@ export interface NotificationSettings {
   service_outage: boolean; session_recovery: boolean; session_done?: boolean; reset_countdown_enabled: boolean;
   reset_countdown_minutes: number[]; unused_quota_warning: boolean; perk_credit_expiry?: boolean;
 }
+export type NotificationCategory = 'quota' | 'session' | 'system';
+export interface NotificationSessionTarget {
+  provider: ProviderKind; session_id: string; resume_id?: string | null; cwd?: string | null;
+  bundle_id?: string | null; deep_link_url?: string | null; claude_profile_dir?: string | null;
+}
+export interface NotificationHistoryItem {
+  id: string; title: string; body: string; action: string; category: NotificationCategory;
+  created_at: string; read: boolean; session_target?: NotificationSessionTarget | null;
+}
+export interface NotificationCategoryCounts { quota: number; session: number; system: number; }
+export interface NotificationHistoryResponse {
+  items: NotificationHistoryItem[]; total: number; unread_count: number; category_counts: NotificationCategoryCounts;
+}
+export interface NotificationHistoryMutationResponse {
+  ok: boolean; deleted: number; total: number; unread_count: number; category_counts: NotificationCategoryCounts;
+}
 export interface AutoStart5hSettings { enabled: boolean; active_start_hour: number; active_end_hour: number; claude: boolean; antigravity: boolean; codex: boolean; }
 export interface AutoRedeemBankedSettings { enabled: boolean; lead_minutes: number; claude: boolean; codex: boolean; }
 export interface AutoRedeemStatusSummary {
@@ -221,6 +237,7 @@ export interface DashboardResponse {
   auto_failover_codex?: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; service_status: ServiceStatusItem[];
   default_country?: CountryCode | string | null; resolved_default_country?: CountryCode | string;
   active_api_accounts?: Partial<Record<ProviderKind, string>>; api_credit_summaries?: ApiCreditAccountSummary[];
+  unread_notifications_count?: number;
 }
 export interface OAuthSessionView {
   id: string; provider: ProviderKind; workflow: 'browser_callback' | 'manual_code'; auth_url: string;

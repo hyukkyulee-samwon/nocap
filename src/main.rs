@@ -111,6 +111,7 @@ struct AppState {
     status_fetch_lock: Mutex<()>,
     oauth: Arc<OAuthManager>,
     notifier: Arc<Notifier>,
+    notification_history: Arc<notifier::NotificationHistoryStore>,
     updater: Arc<updater::UpdateManager>,
     harness: harness::HarnessManager,
     remote: Arc<remote::RemoteGateway>,
@@ -211,7 +212,7 @@ impl AppState {
         self.bump_auto_redeem_gen();
     }
     fn dashboard_gen(&self) -> u64 {
-        mix_gen(&[self.store.generation(), self.news_gen.load(Ordering::Acquire), self.status_gen.load(Ordering::Acquire), self.auto_redeem_gen.load(Ordering::Acquire)])
+        mix_gen(&[self.store.generation(), self.news_gen.load(Ordering::Acquire), self.status_gen.load(Ordering::Acquire), self.auto_redeem_gen.load(Ordering::Acquire), self.notification_history.generation()])
     }
 }
 
@@ -488,6 +489,14 @@ async fn run_server() {
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
     if let Some(msg) = grants_error { remote_gw.set_storage_error(msg); }
 
+    let notification_history_path = store
+        .store_path()
+        .parent()
+        .map(|dir| dir.join("notification_history.json"))
+        .unwrap_or_else(|| PathBuf::from("notification_history.json"));
+    let notification_history = Arc::new(notifier::NotificationHistoryStore::load_at(notification_history_path));
+    notifier::init_history_store(Arc::clone(&notification_history));
+
     let state = Arc::new(AppState {
         store, api_credits, http: shared_http().clone(),
         news: RwLock::new(NewsSnapshot::default()), news_gen: AtomicU64::new(0),
@@ -495,6 +504,7 @@ async fn run_server() {
         status_updated_at: StdMutex::new(None), status_fetch_lock: Mutex::new(()),
         oauth: Arc::new(OAuthManager::new()),
         notifier: Arc::new(Notifier::with_mobile_alerts(harness_mgr.mobile_alerts().clone())),
+        notification_history,
         updater: Arc::new(updater::UpdateManager::new()),
         harness: harness_mgr, remote: remote_gw,
         notification_settings_lock: Mutex::default(), account_locks: AccountLocks::default(),
@@ -836,6 +846,10 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/notifications", patch(patch_notifications))
         .route("/notifications/test", post(post_test_notification))
         .route("/notifications/drain", get(get_drain_notifications))
+        .route("/notifications/history", get(get_notification_history).delete(delete_all_notification_history))
+        .route("/notifications/history/read", post(post_mark_notifications_read))
+        .route("/notifications/history/delete-batch", post(post_delete_notification_history_batch))
+        .route("/notifications/history/{id}", delete(delete_notification_history_item))
         .route("/telegram/status", get(get_telegram_status))
         .route("/telegram/pair", post(post_telegram_pair))
         .route("/telegram/settings", patch(patch_telegram_settings))
@@ -1446,6 +1460,7 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardOut {
     dash.service_status = state.service_status.read().await.clone();
     let (redeem_states, now) = (state.auto_redeem_state.lock().await, Utc::now());
     dash.keep_awake_for_banked_redeem = should_keep_awake_for_banked_redeem(&persisted, &redeem_states, now);
+    dash.unread_notifications_count = state.notification_history.unread_count();
     let last = state.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let auto_redeem_status = auto_redeem_status_summary(&persisted, &redeem_states, last, dash.keep_awake_for_banked_redeem, lang, now);
     DashboardOut { dash, auto_redeem_status }
@@ -1871,6 +1886,64 @@ async fn patch_notifications(State(state): State<Arc<AppState>>, Json(req): Json
 }
 async fn post_test_notification(State(state): State<Arc<AppState>>) -> Resp { ok_or_err(state.notifier.send_test().await.map(|()| serde_json::json!({ "ok": true })), StatusCode::INTERNAL_SERVER_ERROR) }
 async fn get_drain_notifications() -> impl IntoResponse { Json(notifier::drain_pending_notifications()) }
+
+#[derive(Deserialize, Default)]
+struct NotificationHistoryQuery { category: Option<String>, limit: Option<usize> }
+
+fn parse_optional_notification_category(raw: Option<&str>) -> Result<Option<notifier::NotificationCategory>, &'static str> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) else { return Ok(None); };
+    notifier::NotificationCategory::parse(val).map(Some).ok_or("Invalid notification category; expected quota, session, or system")
+}
+
+async fn get_notification_history(State(state): State<Arc<AppState>>, Query(q): Query<NotificationHistoryQuery>) -> Resp {
+    let category = match parse_optional_notification_category(q.category.as_deref()) {
+        Ok(cat) => cat,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+    };
+    Json(state.notification_history.list(category, q.limit.unwrap_or(notifier::NOTIFICATION_HISTORY_LIMIT))).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct MarkNotificationsReadReq { #[serde(default)] id: Option<String>, #[serde(default)] all: bool }
+
+async fn post_mark_notifications_read(State(state): State<Arc<AppState>>, Json(req): Json<MarkNotificationsReadReq>) -> Resp {
+    ok_or_err(
+        state.notification_history.mark_read(req.id.as_deref(), req.all).await
+            .map(|(updated, unread_count)| serde_json::json!({ "ok": true, "updated": updated, "unread_count": unread_count })),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+}
+
+async fn delete_notification_history_item(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Resp {
+    match state.notification_history.delete_one(&id).await {
+        Ok(Some((total, unread_count, category_counts))) => Json(serde_json::json!({ "ok": true, "deleted": 1, "total": total, "unread_count": unread_count, "category_counts": category_counts })).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "Notification not found"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteNotificationBatchReq { ids: Vec<String> }
+
+async fn post_delete_notification_history_batch(State(state): State<Arc<AppState>>, Json(req): Json<DeleteNotificationBatchReq>) -> Resp {
+    ok_or_err(
+        state.notification_history.delete_many(&req.ids).await
+            .map(|(deleted, total, unread_count, category_counts)| serde_json::json!({ "ok": true, "deleted": deleted, "total": total, "unread_count": unread_count, "category_counts": category_counts })),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+}
+
+async fn delete_all_notification_history(State(state): State<Arc<AppState>>, Query(q): Query<NotificationHistoryQuery>) -> Resp {
+    let category = match parse_optional_notification_category(q.category.as_deref()) {
+        Ok(cat) => cat,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+    };
+    ok_or_err(
+        state.notification_history.clear(category).await
+            .map(|(deleted, total, unread_count, category_counts)| serde_json::json!({ "ok": true, "deleted": deleted, "total": total, "unread_count": unread_count, "category_counts": category_counts })),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+}
 
 #[derive(Deserialize)] struct StartOAuthReq { provider: ProviderKind, label: Option<String> }
 #[derive(Deserialize)] struct SubmitCodeReq { code: String }

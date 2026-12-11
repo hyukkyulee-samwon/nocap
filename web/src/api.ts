@@ -2,7 +2,7 @@ import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
   AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
   DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
-  NewsSnapshot, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
+  NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
   ProviderCapabilities, ProviderKind, ProviderSettings, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
   SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse, ThreadSnapshot,
@@ -133,6 +133,22 @@ export const api = {
   updateAutoRedeemBanked: (settings: AutoRedeemBankedSettings) => request<AutoRedeemBankedSettings>('/api/auto-redeem-banked', patch(settings)),
   start5hWindow: (accountId: string, windowId: string | undefined, lang: Lang = 'en') => request<{ ok: boolean; via: string; window_label: string; dashboard: DashboardResponse }>(ap(accountId, `/start-5h?lang=${lang}`), post({ window_id: windowId ?? null }), SLOW),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', post()),
+  getNotificationHistory: (category?: NotificationCategory | 'all', limit = 500) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (category && category !== 'all') params.set('category', category);
+    return request<NotificationHistoryResponse>(`/api/notifications/history?${params.toString()}`);
+  },
+  markNotificationsRead: (payload: { id?: string; all?: boolean }) =>
+    request<{ ok: boolean; updated: number; unread_count: number }>('/api/notifications/history/read', post(payload)),
+  deleteNotificationHistoryItem: (id: string) =>
+    request<NotificationHistoryMutationResponse>(`/api/notifications/history/${enc(id)}`, del()),
+  deleteNotificationHistoryBatch: (ids: string[]) =>
+    request<NotificationHistoryMutationResponse>('/api/notifications/history/delete-batch', post({ ids })),
+  clearNotificationHistory: (category?: NotificationCategory | 'all') =>
+    request<NotificationHistoryMutationResponse>(
+      `/api/notifications/history${category && category !== 'all' ? `?category=${enc(category)}` : ''}`,
+      del(),
+    ),
 
   getSessions: (limit = 120, includeAgents = false) => request<SessionSummary[]>(`/api/sessions?limit=${limit}&include_agents=${includeAgents}`),
   getSessionDetail: (provider: ProviderKind, id: string) => request<SessionDetail>(`/api/sessions/${enc(provider)}/${enc(id)}`),

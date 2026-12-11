@@ -6,14 +6,20 @@ use crate::models::{
 };
 use chat_protocol::{MobileAlertCategory, MobileAlertTarget};
 use chrono::{DateTime, Duration, Local, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration as StdDuration, Instant},
 };
 
-#[derive(Debug, Clone, Serialize)]
+pub const NOTIFICATION_HISTORY_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NotificationSessionTarget {
     pub provider: ProviderKind,
     pub session_id: String,
@@ -27,6 +33,399 @@ pub struct NotificationSessionTarget {
     pub deep_link_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_profile_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationCategory {
+    Quota,
+    Session,
+    System,
+}
+
+impl NotificationCategory {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quota" => Some(Self::Quota),
+            "session" => Some(Self::Session),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+pub fn classify_notification(
+    title: &str,
+    action: &str,
+    session_target: Option<&NotificationSessionTarget>,
+) -> NotificationCategory {
+    if session_target.is_some()
+        || action == "open_session_chat"
+        || action == "open_sessions"
+        || action.starts_with("open_thread:")
+    {
+        return NotificationCategory::Session;
+    }
+    if action == "open_update" {
+        return NotificationCategory::System;
+    }
+    if title.contains("작업 완료") || title.contains("승인 필요") || title.contains("에이전트 작업") {
+        return NotificationCategory::Session;
+    }
+    if title.contains("서비스 장애")
+        || title.contains("서비스 정상 복구")
+        || title.contains("자동 페일오버")
+        || title.contains("Remote Control")
+        || title.contains("알림 테스트")
+        || title.to_ascii_lowercase().contains("available")
+    {
+        return NotificationCategory::System;
+    }
+    NotificationCategory::Quota
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationHistoryItem {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub action: String,
+    pub category: NotificationCategory,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_target: Option<NotificationSessionTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct NotificationCategoryCounts {
+    pub quota: usize,
+    pub session: usize,
+    pub system: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationHistoryResponse {
+    pub items: Vec<NotificationHistoryItem>,
+    pub total: usize,
+    pub unread_count: usize,
+    pub category_counts: NotificationCategoryCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedNotificationHistory {
+    #[serde(default)]
+    items: Vec<NotificationHistoryItem>,
+}
+
+#[derive(Default)]
+struct NotificationHistoryInner {
+    items: VecDeque<NotificationHistoryItem>,
+}
+
+impl NotificationHistoryInner {
+    fn unread_count(&self) -> usize {
+        self.items.iter().filter(|item| !item.read).count()
+    }
+
+    fn category_counts(&self) -> NotificationCategoryCounts {
+        let mut counts = NotificationCategoryCounts::default();
+        for item in &self.items {
+            match item.category {
+                NotificationCategory::Quota => counts.quota += 1,
+                NotificationCategory::Session => counts.session += 1,
+                NotificationCategory::System => counts.system += 1,
+            }
+        }
+        counts
+    }
+}
+
+pub struct NotificationHistoryStore {
+    path: Option<PathBuf>,
+    inner: StdMutex<NotificationHistoryInner>,
+    revision: AtomicU64,
+    write_seq: AtomicU64,
+    persist_gate: Arc<StdMutex<u64>>,
+}
+
+impl NotificationHistoryStore {
+    pub fn load_at(path: PathBuf) -> Self {
+        let mut items = VecDeque::new();
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => match serde_json::from_str::<PersistedNotificationHistory>(&raw) {
+                    Ok(mut parsed) => {
+                        parsed.items.truncate(NOTIFICATION_HISTORY_LIMIT);
+                        items = VecDeque::from(parsed.items);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to parse notification_history.json: {e}; backing up corrupt file"
+                        );
+                        let bak = path.with_extension(format!(
+                            "json.corrupt.{}.bak",
+                            Utc::now().timestamp()
+                        ));
+                        let _ = std::fs::copy(&path, &bak);
+                    }
+                },
+                Err(e) => tracing::error!("Failed to read notification_history.json: {e}"),
+            }
+        }
+        Self {
+            path: Some(path),
+            inner: StdMutex::new(NotificationHistoryInner { items }),
+            revision: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            persist_gate: Arc::new(StdMutex::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            inner: StdMutex::new(NotificationHistoryInner::default()),
+            revision: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            persist_gate: Arc::new(StdMutex::new(0)),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn record(&self, item: NotificationHistoryItem) {
+        let snapshot = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.items.push_front(item);
+            guard.items.truncate(NOTIFICATION_HISTORY_LIMIT);
+            self.revision.fetch_add(1, Ordering::Release);
+            self.path.as_ref().map(|_| guard.items.iter().cloned().collect::<Vec<_>>())
+        };
+        let (Some(path), Some(items)) = (self.path.clone(), snapshot) else {
+            return;
+        };
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let gate = Arc::clone(&self.persist_gate);
+        let write_job = move || {
+            if let Err(e) = persist_history_snapshot(&path, seq, &gate, items) {
+                tracing::warn!("Failed to persist notification_history.json: {e}");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(write_job);
+        } else {
+            write_job();
+        }
+    }
+
+    async fn flush_snapshot(&self, items: Vec<NotificationHistoryItem>) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let gate = Arc::clone(&self.persist_gate);
+        tokio::task::spawn_blocking(move || persist_history_snapshot(&path, seq, &gate, items))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unread_count()
+    }
+
+    pub fn list(
+        &self,
+        category: Option<NotificationCategory>,
+        limit: usize,
+    ) -> NotificationHistoryResponse {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = limit.clamp(1, NOTIFICATION_HISTORY_LIMIT);
+        let items = guard
+            .items
+            .iter()
+            .filter(|item| category.is_none_or(|cat| item.category == cat))
+            .take(cap)
+            .cloned()
+            .collect();
+        NotificationHistoryResponse {
+            items,
+            total: guard.items.len(),
+            unread_count: guard.unread_count(),
+            category_counts: guard.category_counts(),
+        }
+    }
+
+    pub async fn mark_read(
+        &self,
+        id: Option<&str>,
+        all: bool,
+    ) -> Result<(usize, usize), String> {
+        let (updated, unread, snapshot) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut updated = 0usize;
+            if all {
+                for item in &mut guard.items {
+                    if !item.read {
+                        item.read = true;
+                        updated += 1;
+                    }
+                }
+            } else if let Some(target_id) = id {
+                for item in &mut guard.items {
+                    if item.id == target_id && !item.read {
+                        item.read = true;
+                        updated += 1;
+                    }
+                }
+            }
+            if updated > 0 {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            let unread = guard.unread_count();
+            let snapshot = if updated > 0 {
+                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (updated, unread, snapshot)
+        };
+        if let Some(items) = snapshot {
+            self.flush_snapshot(items).await?;
+        }
+        Ok((updated, unread))
+    }
+
+    pub async fn delete_one(
+        &self,
+        id: &str,
+    ) -> Result<Option<(usize, usize, NotificationCategoryCounts)>, String> {
+        let outcome = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.items.len();
+            guard.items.retain(|item| item.id != id);
+            if guard.items.len() == before {
+                None
+            } else {
+                self.revision.fetch_add(1, Ordering::Release);
+                Some((
+                    guard.items.len(),
+                    guard.unread_count(),
+                    guard.category_counts(),
+                    guard.items.iter().cloned().collect::<Vec<_>>(),
+                ))
+            }
+        };
+        let Some((total, unread, counts, snapshot)) = outcome else {
+            return Ok(None);
+        };
+        self.flush_snapshot(snapshot).await?;
+        Ok(Some((total, unread, counts)))
+    }
+
+    pub async fn delete_many(
+        &self,
+        ids: &[String],
+    ) -> Result<(usize, usize, usize, NotificationCategoryCounts), String> {
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let (deleted, total, unread, counts, snapshot) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.items.len();
+            if !id_set.is_empty() {
+                guard.items.retain(|item| !id_set.contains(item.id.as_str()));
+            }
+            let deleted = before.saturating_sub(guard.items.len());
+            if deleted > 0 {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            let snapshot = if deleted > 0 {
+                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (
+                deleted,
+                guard.items.len(),
+                guard.unread_count(),
+                guard.category_counts(),
+                snapshot,
+            )
+        };
+        if let Some(items) = snapshot {
+            self.flush_snapshot(items).await?;
+        }
+        Ok((deleted, total, unread, counts))
+    }
+
+    pub async fn clear(
+        &self,
+        category: Option<NotificationCategory>,
+    ) -> Result<(usize, usize, usize, NotificationCategoryCounts), String> {
+        let (deleted, total, unread, counts, snapshot) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.items.len();
+            match category {
+                Some(cat) => guard.items.retain(|item| item.category != cat),
+                None => guard.items.clear(),
+            }
+            let deleted = before.saturating_sub(guard.items.len());
+            if deleted > 0 {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            let snapshot = if deleted > 0 {
+                Some(guard.items.iter().cloned().collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (
+                deleted,
+                guard.items.len(),
+                guard.unread_count(),
+                guard.category_counts(),
+                snapshot,
+            )
+        };
+        if let Some(items) = snapshot {
+            self.flush_snapshot(items).await?;
+        }
+        Ok((deleted, total, unread, counts))
+    }
+}
+
+fn persist_history_snapshot(
+    path: &std::path::Path,
+    seq: u64,
+    gate: &StdMutex<u64>,
+    items: Vec<NotificationHistoryItem>,
+) -> Result<(), String> {
+    let mut latest = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if seq < *latest {
+        return Ok(());
+    }
+    let payload = PersistedNotificationHistory { items };
+    crate::store::write_json_atomic_0600(path, &payload)?;
+    *latest = seq;
+    Ok(())
+}
+
+fn history_sink() -> &'static StdMutex<Option<Arc<NotificationHistoryStore>>> {
+    static SINK: OnceLock<StdMutex<Option<Arc<NotificationHistoryStore>>>> = OnceLock::new();
+    SINK.get_or_init(|| StdMutex::new(None))
+}
+
+/// Registers the persistent in-app notification history store so every emitted notification
+/// is automatically logged into nocap's history.
+pub fn init_history_store(store: Arc<NotificationHistoryStore>) {
+    if let Ok(mut guard) = history_sink().lock() {
+        *guard = Some(store);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,7 +462,7 @@ pub fn enqueue_session_notification(title: &str, body: &str, target: Notificatio
 }
 
 fn enqueue_notification_with_target(title: &str, body: &str, action: &str, session_target: Option<NotificationSessionTarget>) {
-    let emit = {
+    let emitted = {
         let mut q = pending_queue().lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if q.recent.len() > 64 {
@@ -71,18 +470,36 @@ fn enqueue_notification_with_target(title: &str, body: &str, action: &str, sessi
         }
         let key = (action.to_owned(), title.to_owned(), body.to_owned());
         if q.recent.get(&key).is_some_and(|t| now.duration_since(*t) < BURST_DEDUP_WINDOW) {
-            false
+            None
         } else {
+            let id = uuid::Uuid::new_v4().to_string();
             q.recent.insert(key, now);
             if q.items.len() >= QUEUE_LIMIT { q.items.pop_front(); }
             q.items.push_back(PendingNotification {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: title.to_owned(), body: body.to_owned(), action: action.to_owned(), session_target,
+                id: id.clone(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                action: action.to_owned(),
+                session_target: session_target.clone(),
             });
-            true
+            Some((id, session_target))
         }
     };
-    if emit {
+    if let Some((id, session_target)) = emitted {
+        let sink = history_sink().lock().ok().and_then(|g| g.clone());
+        if let Some(history) = sink {
+            let category = classify_notification(title, action, session_target.as_ref());
+            history.record(NotificationHistoryItem {
+                id,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                action: action.to_owned(),
+                category,
+                created_at: Utc::now(),
+                read: false,
+                session_target,
+            });
+        }
         crate::telegram::forward_notification(title, body, action);
     }
 }
@@ -827,5 +1244,162 @@ mod tests {
         assert_ne!(st.prev_top_rec.as_ref().map(|(id, _)| id.as_str()), Some("acc-del"));
         assert!(!st.sent.contains_key("recovery-acc-del::w1") && !st.sent.contains_key("extra-credits-burn-acc-del") && !st.sent.contains_key("countdown-acc-del-w1-1-5"));
         assert!(st.sent.contains_key("recovery-acc-keep::w1") && st.sent.contains_key("codex-prob-50"));
+    }
+
+    #[test]
+    fn classify_notification_covers_quota_session_and_system() {
+        assert_eq!(
+            classify_notification("🚨 Codex 공식 글로벌 리셋 예고", "open_dashboard", None),
+            NotificationCategory::Quota
+        );
+        assert_eq!(
+            classify_notification("⏱️ 5h 타이머 자동 시동 · Claude", "open_dashboard", None),
+            NotificationCategory::Quota
+        );
+        assert_eq!(
+            classify_notification("✅ Codex 작업 완료 · nocap", "open_session_chat", None),
+            NotificationCategory::Session
+        );
+        assert_eq!(
+            classify_notification("🔐 승인 필요", "open_thread:abc-123", None),
+            NotificationCategory::Session
+        );
+        assert_eq!(
+            classify_notification("✅ 에이전트 작업 4건 완료", "open_sessions", None),
+            NotificationCategory::Session
+        );
+        assert_eq!(
+            classify_notification("nocap v1.9.0 available", "open_update", None),
+            NotificationCategory::System
+        );
+        assert_eq!(
+            classify_notification("⚠️ OpenAI 서비스 장애 감지", "open_dashboard", None),
+            NotificationCategory::System
+        );
+        assert_eq!(
+            classify_notification("nocap 알림 테스트", "open_dashboard", None),
+            NotificationCategory::System
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_history_persists_reads_and_deletes_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("nocap-notif-hist-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("notification_history.json");
+        let store = NotificationHistoryStore::load_at(path.clone());
+
+        let t0 = Utc::now() - Duration::minutes(10);
+        let mk = |id: &str, title: &str, action: &str, cat: NotificationCategory, mins: i64| {
+            NotificationHistoryItem {
+                id: id.into(),
+                title: title.into(),
+                body: format!("body-{id}"),
+                action: action.into(),
+                category: cat,
+                created_at: t0 + Duration::minutes(mins),
+                read: false,
+                session_target: None,
+            }
+        };
+
+        store.record(mk("n1", "Quota reset", "open_dashboard", NotificationCategory::Quota, 1));
+        store.record(mk("n2", "Session done", "open_thread:t1", NotificationCategory::Session, 2));
+        store.record(mk("n3", "Service outage", "open_dashboard", NotificationCategory::System, 3));
+        store.record(mk("n4", "5h recovery", "open_dashboard", NotificationCategory::Quota, 4));
+        assert!(store.generation() >= 4);
+
+        let listed = store.list(None, 50);
+        assert_eq!(listed.total, 4);
+        assert_eq!(listed.unread_count, 4);
+        assert_eq!(
+            listed.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["n4", "n3", "n2", "n1"]
+        );
+        assert_eq!(listed.category_counts.quota, 2);
+        assert_eq!(listed.category_counts.session, 1);
+        assert_eq!(listed.category_counts.system, 1);
+
+        let only_quota = store.list(Some(NotificationCategory::Quota), 50);
+        assert_eq!(only_quota.items.len(), 2);
+        assert_eq!(only_quota.total, 4);
+
+        let gen_before_read = store.generation();
+        let (updated, unread) = store.mark_read(Some("n4"), false).await.unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(unread, 3);
+        assert!(store.generation() > gen_before_read);
+
+        let del = store.delete_one("n3").await.unwrap().expect("n3 existed");
+        assert_eq!(del.0, 3);
+        assert_eq!(del.1, 2);
+        assert_eq!(del.2.system, 0);
+        assert!(store.delete_one("missing").await.unwrap().is_none());
+
+        let reloaded = NotificationHistoryStore::load_at(path.clone());
+        let after_reload = reloaded.list(None, 50);
+        assert_eq!(
+            after_reload.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["n4", "n2", "n1"]
+        );
+        assert!(after_reload.items[0].read);
+        assert_eq!(after_reload.unread_count, 2);
+
+        let (all_updated, unread_after) = reloaded.mark_read(None, true).await.unwrap();
+        assert_eq!(all_updated, 2);
+        assert_eq!(unread_after, 0);
+
+        let (batch_del, total_after_batch, _, _) = reloaded
+            .delete_many(&["n2".into(), "nonexistent".into()])
+            .await
+            .unwrap();
+        assert_eq!(batch_del, 1);
+        assert_eq!(total_after_batch, 2);
+
+        let (cat_del, total_after_cat, _, _) = reloaded
+            .clear(Some(NotificationCategory::Quota))
+            .await
+            .unwrap();
+        assert_eq!(cat_del, 2);
+        assert_eq!(total_after_cat, 0);
+
+        let reloaded_empty = NotificationHistoryStore::load_at(path.clone());
+        assert_eq!(reloaded_empty.list(None, 50).total, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_history_enforces_ring_limit_and_recovers_corrupt_file() {
+        let store = NotificationHistoryStore::in_memory();
+        for idx in 0..(NOTIFICATION_HISTORY_LIMIT + 25) {
+            store.record(NotificationHistoryItem {
+                id: format!("id-{idx}"),
+                title: format!("Title {idx}"),
+                body: "body".into(),
+                action: "open_dashboard".into(),
+                category: NotificationCategory::Quota,
+                created_at: Utc::now(),
+                read: false,
+                session_target: None,
+            });
+        }
+        let res = store.list(None, NOTIFICATION_HISTORY_LIMIT + 10);
+        assert_eq!(res.total, NOTIFICATION_HISTORY_LIMIT);
+        assert_eq!(res.items.first().unwrap().id, format!("id-{}", NOTIFICATION_HISTORY_LIMIT + 24));
+        assert_eq!(res.items.last().unwrap().id, "id-25");
+
+        let dir = std::env::temp_dir().join(format!("nocap-notif-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notification_history.json");
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let recovered = NotificationHistoryStore::load_at(path);
+        assert_eq!(recovered.list(None, 10).total, 0);
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

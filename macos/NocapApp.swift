@@ -22,6 +22,7 @@ struct TRDashboard: Decodable {
     let recommendations: [TRRec]; let accounts: [TRAccount]
     let menu_bar_mode: String?; let service_status: [TRServiceStatus]?
     let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
+    let unread_notifications_count: Int?
 }
 struct TRRec: Decodable, Identifiable { var id: String { account_id }; let account_id, provider, label, tier_label, headline: String; let weekly_remaining: Double? }
 struct TRBillingInfo: Decodable { let plan_name, renewal_source: String? }
@@ -602,7 +603,7 @@ private struct AccountPopoverRow: View {
 
 struct MenuBarPopoverView: View {
     @ObservedObject var store: RadarStore
-    let onOpenWindow, onOpenSettings, onOpenBrowser, onOpenPairing, onQuit: () -> Void
+    let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onQuit: () -> Void
     let onOpenThread: (String) -> Void
     private static let modes = [("overall", "All %"), ("providers", "C·L·A"), ("cook_first", "#1"), ("urgent_reset", "Timer")]
     private var remoteIsOn: Bool { store.remote?.enabled ?? false }
@@ -629,6 +630,10 @@ struct MenuBarPopoverView: View {
                 if let dash = store.dashboard, let pct = computeOverallRemainingPercent(dash) {
                     Text("\(pct)% left").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundColor(.secondary)
                 }
+                let unreadNotifs = store.dashboard?.unread_notifications_count ?? 0
+                Button(action: onOpenNotifications) {
+                    Image(systemName: unreadNotifs > 0 ? "bell.badge.fill" : "bell").font(.system(size: 11, weight: .medium)).foregroundColor(unreadNotifs > 0 ? .red : .primary)
+                }.buttonStyle(.plain).help(unreadNotifs > 0 ? "Notification History (\(unreadNotifs) unread)" : "Notification History")
                 Button(action: onOpenSettings) { Image(systemName: "gearshape").font(.system(size: 11, weight: .medium)) }.buttonStyle(.plain).help("Settings & Updates (⌘,)")
                 Button(action: { store.refresh(forceBackend: true) }) { Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium)) }
                     .buttonStyle(.plain).disabled(store.loading).help("Refresh all")
@@ -1579,7 +1584,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 // MARK: - AppDelegate
 
 private enum PendingWebAction {
-    case openThread(String), newChat, pairing, sessions, settings(String, checkUpdate: Bool)
+    case openThread(String), newChat, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
         let (h, a): (String, String) = switch self {
@@ -1587,6 +1592,7 @@ private enum PendingWebAction {
         case .newChat: ("__nocapNewChat", "")
         case .pairing: ("__nocapOpenPairing", "")
         case .sessions: ("__nocapOpenView", "'sessions'")
+        case .notifications: ("__nocapOpenNotifications", "")
         case .settings(let t, let c): ("__nocapOpenSettings", "\(lit(t)), \(c)")
         }
         return "typeof window.\(h) === 'function' ? (window.\(h)(\(a)), true) : false"
@@ -2043,6 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             popover.contentViewController = NSHostingController(rootView: MenuBarPopoverView(
                 store: store,
                 onOpenWindow: { [weak self] in self?.popover.performClose(nil); self?.openDashboardWindow() },
+                onOpenNotifications: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.notifications) },
                 onOpenSettings: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.settings("general", checkUpdate: false)) },
                 onOpenBrowser: { [weak self] in self?.popover.performClose(nil); NSWorkspace.shared.open(NocapEndpoint.base) },
                 onOpenPairing: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) },

@@ -464,6 +464,7 @@ pub struct DashboardResponse {
     pub resolved_default_country: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub active_api_accounts: HashMap<ProviderKind, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub api_credit_summaries: Vec<ApiCreditAccountSummary>,
+    #[serde(default)] pub unread_notifications_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

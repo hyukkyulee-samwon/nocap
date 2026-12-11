@@ -7,7 +7,7 @@ import { TEXT, tr, type Lang } from './i18n';
 import { countryLabel, type PerkActionTarget } from './perksMeta';
 import type {
   AnalyticsRange, ApiCreditAccountSummary, ApiCreditBalanceSyncPayload, AutoRedeemBankedSettings, AutoStart5hSettings,
-  BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationSettings, ProviderKind,
+  BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationHistoryItem, NotificationSettings, ProviderKind,
   PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics,
 } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
@@ -28,6 +28,7 @@ const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel'));
 const PerksModal = lazy(() => import('./components/PerksModal'));
 const RecapModal = lazy(() => import('./components/RecapModal'));
 const VaultModal = lazy(() => import('./components/VaultModal'));
+const NotificationHistoryPanel = lazy(() => import('./components/NotificationHistoryPanel'));
 
 const scopedKey = (accountId: string, itemId: string) => `${accountId}:${itemId}`;
 const scopedId = (key: string | null, accountId: string) => {
@@ -61,6 +62,7 @@ declare global {
   interface Window {
     __nocapNativeGoogleBilling?: boolean; __nocapNativeClaudeBilling?: boolean; __nocapNativeApiCreditBalance?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
+    __nocapOpenNotifications?: () => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
     __nocapOpenThread?: (threadId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
@@ -85,7 +87,7 @@ const DASH_KEYS = [
   'summary', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
   'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
-const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country'] as const;
+const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count'] as const;
 
 /** Preserves unchanged panel & per-account references so unchanged memo'd cards skip re-rendering. */
 function reconcileDashboard(prev: DashboardResponse | null, next: DashboardResponse): DashboardResponse {
@@ -187,6 +189,8 @@ export default function App() {
   const [refreshingNews, setRefreshingNews] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(false);
+  const [notifHistoryOpen, setNotifHistoryOpen] = useState(false);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
   const [sessionsNavigation, setSessionsNavigation] = useState<SessionsNavigation | null>(null);
   const [remoteBadge, setRemoteBadge] = useState<'online' | 'waiting' | 'off' | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -360,10 +364,14 @@ export default function App() {
 
   // Native macOS bridge + Cmd+, shortcut
   useEffect(() => {
+    if (typeof data?.unread_notifications_count === 'number') setUnreadNotifs(data.unread_notifications_count);
+  }, [data?.unread_notifications_count]);
+
+  useEffect(() => {
     const navigate = (req: SessionsNavigation) => {
       refs.current.nativeNav = true;
       setSetupOpen(o => (o === null ? null : false));
-      setAddOpen(false); setEditing(null); setConfirmDialog(null);
+      setAddOpen(false); setEditing(null); setConfirmDialog(null); setNotifHistoryOpen(false);
       setPairingOpen(req.kind === 'pairing');
       if (req.kind !== 'pairing') setView('sessions');
       setSessionsNavigation(req);
@@ -372,7 +380,12 @@ export default function App() {
       window.dispatchEvent(new CustomEvent(eventName, { detail: payload }));
       if (payload?.status === 'matched') void loadDashboard();
     };
-    window.__nocapOpenSettings = (tab, checkUpdate) => openSettings(tab ?? 'general', Boolean(checkUpdate));
+    window.__nocapOpenSettings = (tab, checkUpdate) => { setNotifHistoryOpen(false); openSettings(tab ?? 'general', Boolean(checkUpdate)); };
+    window.__nocapOpenNotifications = () => {
+      setSetupOpen(o => (o === null ? null : false));
+      setAddOpen(false); setEditing(null); setConfirmDialog(null); setPairingOpen(false);
+      setNotifHistoryOpen(true);
+    };
     window.__nocapOpenView = v => setView(v);
     window.__nocapNewChat = () => navigate({ kind: 'new' });
     window.__nocapOpenPairing = () => navigate({ kind: 'pairing' });
@@ -383,7 +396,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); openSettings('general', false); } };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      delete window.__nocapOpenSettings; delete window.__nocapOpenView; delete window.__nocapOpenThread;
+      delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenThread;
       delete window.__nocapNewChat; delete window.__nocapOpenPairing; delete window.__nocapOnGoogleBillingSynced;
       delete window.__nocapOnClaudeBillingSynced; delete window.__nocapOnApiCreditBalanceSynced;
       window.removeEventListener('keydown', onKeyDown);
@@ -458,7 +471,7 @@ export default function App() {
   }, [lang, applyDashboard, showToast, safeErrorMessage]);
 
   // Cmd+Enter quick-switch to #1 (properly scoped deps!)
-  const shortcutBlocked = view !== 'quotas' || addOpen || Boolean(setupOpen) || pairingOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog) || Boolean(activatingId);
+  const shortcutBlocked = view !== 'quotas' || addOpen || Boolean(setupOpen) || pairingOpen || notifHistoryOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog) || Boolean(activatingId);
   const topRecId = data?.recommendations[0]?.account_id;
   useEffect(() => {
     if (shortcutBlocked || !topRecId) return;
@@ -783,6 +796,25 @@ export default function App() {
         : t('만료 직전 리셋권 자동 사용을 껐습니다 (수동 사용은 언제든 가능).', 'Auto-redeem disabled (manual redeem still available).'),
       t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings')), [lang, savePref]);
 
+  const handleNotificationAction = useCallback((item: NotificationHistoryItem) => {
+    setNotifHistoryOpen(false);
+    if (item.action.startsWith('open_thread:')) {
+      const threadId = item.action.slice('open_thread:'.length).trim();
+      if (threadId) { setView('sessions'); setSessionsNavigation({ kind: 'thread', threadId }); return; }
+    }
+    if (item.action === 'open_session_chat' && item.session_target) {
+      const target = item.session_target;
+      void api.openNativeApp({
+        provider: target.provider, resume_id: target.resume_id ?? target.session_id,
+        cwd: target.cwd ?? undefined, auto_paste: false, auto_send: false,
+      }).catch(() => setView('sessions'));
+      return;
+    }
+    if (item.action === 'open_sessions') { setView('sessions'); return; }
+    if (item.action === 'open_update') { openSettings('general', true); return; }
+    if (view !== 'quotas') setView('quotas');
+  }, [openSettings, setView, view]);
+
   const handleToggleNotifications = useCallback(async () => {
     if (!data || togglingNotif) return;
     setTogglingNotif(true);
@@ -961,11 +993,24 @@ export default function App() {
             </button>
 
             <div className="flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
-              <button type="button" onClick={handleToggleNotifications}
-                title={notifEnabled ? t('macOS 알림 ON', 'macOS Alerts ON') : t('macOS 알림 OFF', 'macOS Alerts OFF')}
-                className="cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
-                style={{ color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}>
+              <button type="button" onClick={() => setNotifHistoryOpen(o => !o)}
+                title={
+                  unreadNotifs > 0
+                    ? t(`알림 기록 (읽지 않음 ${unreadNotifs}건)`, `Notification History (${unreadNotifs} unread)`)
+                    : notifEnabled
+                      ? t('알림 기록 · macOS 알림 ON', 'Notification History · macOS Alerts ON')
+                      : t('알림 기록 · macOS 알림 OFF', 'Notification History · macOS Alerts OFF')
+                }
+                aria-label={t('알림 기록 열기', 'Open notification history')}
+                className="relative cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
+                style={notifHistoryOpen ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}>
                 {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+                {unreadNotifs > 0 && (
+                  <span aria-hidden="true"
+                    className="font-mono-num absolute -right-1 -top-1 flex min-w-[15px] items-center justify-center rounded-full bg-[#ef4444] px-1 text-[9px] font-bold leading-[15px] text-white ring-2 ring-[var(--surface)]">
+                    {unreadNotifs > 99 ? '99+' : unreadNotifs}
+                  </span>
+                )}
               </button>
               <button type="button" onClick={() => setPrivacy(p => !p)} title={privacy ? txt.privacyOn : txt.privacyOff}
                 className="cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
@@ -1210,7 +1255,7 @@ export default function App() {
             onToggleAutoFailoverCodex={handleToggleAutoFailoverCodex} defaultCountry={data?.default_country ?? null}
             resolvedDefaultCountry={data?.resolved_default_country} onChangeDefaultCountry={handleChangeDefaultCountry}
             onClose={() => { localStorage.setItem('nocap-onboarding-done', '1'); setSetupOpen(false); }}
-            onDiscover={handleDiscover} onOpenAddAccount={openAddAccount} onStatusUpdated={setSetupStatus} onToast={showToast}
+            onDiscover={handleDiscover} onOpenAddAccount={openAddAccount} onOpenNotificationHistory={() => setNotifHistoryOpen(true)} onStatusUpdated={setSetupStatus} onToast={showToast}
           />
         </LazySlot>
       )}
@@ -1251,6 +1296,16 @@ export default function App() {
       {vaultOpen && (
         <LazySlot lang={lang}>
           <VaultModal open={vaultOpen} onClose={() => setVaultOpen(false)} onToast={showToast} lang={lang} />
+        </LazySlot>
+      )}
+      {notifHistoryOpen && (
+        <LazySlot lang={lang}>
+          <NotificationHistoryPanel
+            open={notifHistoryOpen} lang={lang} privacy={privacy} notifEnabled={notifEnabled} togglingNotif={togglingNotif}
+            onClose={() => setNotifHistoryOpen(false)} onToggleNotifications={handleToggleNotifications}
+            onOpenSettings={() => openSettings('notifications', false)} onUnreadCountChange={setUnreadNotifs}
+            onAction={handleNotificationAction} onToast={showToast}
+          />
         </LazySlot>
       )}
     </div>

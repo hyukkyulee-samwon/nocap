@@ -1155,6 +1155,7 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
         service_status: Vec::new(), default_country: store.default_country.clone(),
         resolved_default_country: crate::perks::resolve_default_country(store.default_country.as_deref(), host_tz).to_owned(),
         active_api_accounts: store.active_api_accounts.clone(), api_credit_summaries,
+        unread_notifications_count: 0,
     }
 }
 
