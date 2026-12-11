@@ -5,8 +5,8 @@ use std::{
     ptr,
     sync::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, ThreadId},
 };
@@ -18,11 +18,9 @@ use jni::{
 };
 use crate::{client::MobileCoreEngine, mobile_core_version};
 
-type Wake = (i64, u64);
-static DISPATCH: OnceLock<SyncSender<Wake>> = OnceLock::new();
+static DISPATCH: OnceLock<SyncSender<()>> = OnceLock::new();
 static HANDLES: LazyLock<Mutex<HashMap<i64, Arc<HandleSlot>>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
-static OVERFLOWED: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|e| e.into_inner()) }
 fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T { catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback) }
@@ -91,15 +89,13 @@ fn json_call(mut env: JNIEnv, fallback: &str, call: impl FnOnce(&mut JNIEnv) -> 
     })
 }
 
-fn dispatch(vm: JavaVM, rx: Receiver<Wake>, ready: SyncSender<bool>) {
+fn dispatch(vm: JavaVM, rx: Receiver<()>, ready: SyncSender<bool>) {
     let Ok(mut env) = vm.attach_current_thread_permanently() else { let _ = ready.send(false); return; };
     if ready.send(true).is_err() { return; }
-    while let Ok((id, _)) = rx.recv() {
-        if let Some(s) = slot(id) { s.deliver(&mut env, id); }
-        if OVERFLOWED.swap(false, Ordering::AcqRel) {
-            let pending: Vec<_> = lock(&HANDLES).iter().map(|(&id, s)| (id, s.clone())).collect();
-            for (id, s) in pending { s.deliver(&mut env, id); }
-        }
+    while rx.recv().is_ok() {
+        // A single queued wake covers every handle, including concurrent producers.
+        let pending: Vec<_> = lock(&HANDLES).iter().map(|(&id, s)| (id, s.clone())).collect();
+        for (id, s) in pending { s.deliver(&mut env, id); }
     }
 }
 
@@ -145,9 +141,7 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeCreate(mut en
         let pending = latest.clone();
         let Ok(engine) = MobileCoreEngine::new(Arc::new(move |version| {
             pending.fetch_max(version, Ordering::Release);
-            if matches!(tx.try_send((id, version)), Err(TrySendError::Full(_))) {
-                OVERFLOWED.store(true, Ordering::Release);
-            }
+            let _ = tx.try_send(());
         })) else { return 0 };
         lock(&HANDLES).insert(id, Arc::new(HandleSlot {
             engine, callback, method: CallbackMethod(mid.into_raw()), latest, delivery: Mutex::default(), finished: Condvar::new(),
@@ -228,7 +222,10 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDrainState(en
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDestroy(_env: JNIEnv, _c: JClass, handle: jlong) {
-    guarded((), || if let Some(s) = lock(&HANDLES).remove(&handle) { s.retire(); });
+    guarded((), || {
+        let removed = lock(&HANDLES).remove(&handle);
+        if let Some(s) = removed { s.retire(); }
+    });
 }
 
 #[unsafe(no_mangle)]
