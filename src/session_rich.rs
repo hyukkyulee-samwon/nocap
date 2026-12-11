@@ -20,7 +20,7 @@ fn is_active_status(status: Option<&str>) -> bool {
     let Some(raw) = status else { return false };
     matches!(
         raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str(),
-        "inprogress" | "running" | "started" | "active" | "streaming" | "pending"
+        "inprogress" | "running" | "active"
     )
 }
 
@@ -283,17 +283,20 @@ fn value_to_output_text(val: &Value) -> Option<String> {
 }
 
 fn codex_output_failed(val: &Value) -> bool {
-    let Some(raw) = val.as_str() else { return false };
-    let t = raw.trim();
-    if t.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(t) {
-        if obj.pointer("/metadata/exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0) {
-            return true;
-        }
+    let exit_failed = |obj: &Value| obj.pointer("/metadata/exit_code")
+        .and_then(Value::as_i64).is_some_and(|code| code != 0);
+    let Some(raw) = val.as_str() else { return exit_failed(val) };
+    let text = raw.trim();
+    if text.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(text) {
+        return exit_failed(&obj);
     }
-    t.lines().take(3).any(|l| {
-        let low = l.trim().to_ascii_lowercase();
-        low.starts_with("process exited with code ") && !low.starts_with("process exited with code 0")
-            || low.starts_with("command exited with code ") && !low.starts_with("command exited with code 0")
+    text.lines().take(3).any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.strip_prefix("process exited with code ")
+            .or_else(|| line.strip_prefix("command exited with code "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|code| code.parse::<i64>().ok())
+            .is_some_and(|code| code != 0)
     })
 }
 
@@ -315,6 +318,7 @@ fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
         .collect()
 }
 
+#[derive(Clone)]
 enum PendingAgCall {
     Item(String),
     Ignored,
@@ -372,6 +376,7 @@ impl RichItemAcc {
     }
 
     fn push_item(&mut self, item: ChatItem) -> String {
+        if item.role != ChatRole::User { self.last_user_text = None; }
         let id = item.id.clone();
         self.items.push(item);
         // Keep bounded memory on huge transcripts while retaining plenty of recent context.
@@ -731,7 +736,12 @@ impl RichItemAcc {
                     .get("content")
                     .and_then(value_to_output_text)
                     .or_else(|| obj.get("tool_result").and_then(value_to_output_text));
-                if let Some(PendingAgCall::Item(item_id)) = self.pending_ag_calls.pop_front()
+                let call = if status == "in_progress" {
+                    self.pending_ag_calls.front().cloned()
+                } else {
+                    self.pending_ag_calls.pop_front()
+                };
+                if let Some(PendingAgCall::Item(item_id)) = call
                     && let Some(item) = self.find_item_mut(&item_id)
                 {
                     item.status = Some(status.to_owned());

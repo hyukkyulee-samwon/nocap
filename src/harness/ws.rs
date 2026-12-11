@@ -13,17 +13,30 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
+const WATCH_MISS_TOLERANCE: u32 = 3;
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
 const MAX_COMMANDS: usize = 32;
 const CLOSE_AUTH_REVOKED: u16 = 4401;
 
-pub type SessionStamp = (u128, u64, bool);
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionStamp {
+    pub path: PathBuf,
+    pub modified: std::time::SystemTime,
+    pub len: u64,
+    pub identity: (u64, u64),
+    pub active_run: bool,
+}
+
+pub struct WatchedTranscript {
+    pub transcript: RemoteSessionTranscript,
+    pub resume_id: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct SessionWatcher {
     pub stamp: Arc<dyn Fn(Provider, &str) -> Option<SessionStamp> + Send + Sync>,
-    pub load: Arc<dyn Fn(&HarnessManager, Provider, &str, bool) -> Option<RemoteSessionTranscript> + Send + Sync>,
+    pub load: Arc<dyn Fn(&HarnessManager, Provider, &str, bool) -> Option<WatchedTranscript> + Send + Sync>,
 }
 
 pub struct WsDevice {
@@ -34,7 +47,17 @@ pub struct WsDevice {
 
 enum Outgoing {
     Msg(WsServerMsg),
+    Watch { generation: u64, resume_id: Option<String>, msg: WsServerMsg },
     Wire { thread_id: Arc<str>, frame: Utf8Bytes },
+}
+
+fn watch_frame_visible(view: &HarnessManager, current: u64, generation: u64, resume_id: Option<&str>, msg: &WsServerMsg) -> bool {
+    if generation != current { return false; }
+    if view.is_remote() && let WsServerMsg::SessionSnapshot { transcript } = msg {
+        return view.may_resume(transcript.provider, &transcript.id)
+            && resume_id.is_none_or(|id| id == transcript.id || view.may_resume(transcript.provider, id));
+    }
+    true
 }
 
 fn ws_err(thread_id: Option<String>, code: &str, msg: &str) -> WsServerMsg {
@@ -88,6 +111,7 @@ pub async fn serve_ws_with_watcher(
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<WsServerMsg>(8);
     let heard = Mutex::new(Instant::now());
+    let watch_generation = AtomicU64::new(0);
 
     let revoked = async {
         let (Some(rev), Some(dev)) = (revocations.as_mut(), &device_id) else {
@@ -125,7 +149,7 @@ pub async fn serve_ws_with_watcher(
         if control_tx.send(hello(caps, &order)).await.is_err() { return; }
 
         let mut subs = HashMap::<String, AbortHandle>::new();
-        let mut session_watch: Option<AbortHandle> = None;
+        let mut session_watch: Option<(Provider, String, AbortHandle)> = None;
         let slots = Arc::new(Semaphore::new(MAX_COMMANDS));
         'socket: loop {
             let frame = tokio::select! {
@@ -165,22 +189,29 @@ pub async fn serve_ws_with_watcher(
                 Ok(WsClientMsg::Unsubscribe { thread_ids }) => {
                     for id in thread_ids { if let Some(t) = subs.remove(&id) { t.abort(); } }
                 }
-                Ok(WsClientMsg::UnwatchSession { .. }) => {
-                    if let Some(h) = session_watch.take() { h.abort(); }
+                Ok(WsClientMsg::UnwatchSession { provider, session_id }) => {
+                    if session_watch.as_ref().is_some_and(|(p, id, _)| *p == provider && *id == session_id)
+                        && let Some((_, _, handle)) = session_watch.take()
+                    {
+                        watch_generation.fetch_add(1, Ordering::Relaxed);
+                        handle.abort();
+                    }
                 }
                 Ok(WsClientMsg::WatchSession { provider, session_id }) => {
-                    if let Some(h) = session_watch.take() { h.abort(); }
+                    let generation = watch_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some((_, _, handle)) = session_watch.take() { handle.abort(); }
                     if session_id.is_empty() || session_id.len() > MAX_THREAD_ID {
                         replies.push(ws_err(None, "session_not_found", "Invalid session id"));
                     } else if let Some(w) = watcher.clone() {
-                        session_watch = Some(tasks.spawn(watch_session(
+                        let handle = tasks.spawn(watch_session(
                             view.clone(),
                             tx.clone(),
                             w,
                             provider,
-                            session_id,
-                            view.is_remote(),
-                        )));
+                            session_id.clone(),
+                            generation,
+                        ));
+                        session_watch = Some((provider, session_id, handle));
                     } else {
                         replies.push(ws_err(None, "session_not_found", "Session watching unavailable"));
                     }
@@ -246,6 +277,13 @@ pub async fn serve_ws_with_watcher(
                 Some(Outgoing::Wire { thread_id, frame }) => {
                     if view.is_remote() && view.ensure_visible(&thread_id).is_err() { continue; }
                     Message::Text(frame)
+                }
+                Some(Outgoing::Watch { generation, resume_id, msg }) => {
+                    if !watch_frame_visible(&view, watch_generation.load(Ordering::Relaxed), generation, resume_id.as_deref(), &msg) {
+                        continue;
+                    }
+                    let Ok(data) = serde_json::to_string(&msg) else { break };
+                    Message::Text(data.into())
                 }
                 Some(Outgoing::Msg(mut msg)) => {
                     if view.is_remote() {
@@ -340,61 +378,44 @@ async fn watch_session(
     watcher: SessionWatcher,
     provider: Provider,
     session_id: String,
-    is_remote: bool,
+    generation: u64,
 ) {
-    let fetch = |w: SessionWatcher, v: HarnessManager, sid: String| {
-        tokio::task::spawn_blocking(move || {
-            let stamp = (w.stamp)(provider, &sid);
-            let transcript = (w.load)(&v, provider, &sid, is_remote);
-            (stamp, transcript)
-        })
-    };
-
-    let Ok((mut last_stamp, Some(initial))) = fetch(watcher.clone(), view.clone(), session_id.clone()).await else {
-        let _ = tx.send(Outgoing::Msg(ws_err(None, "session_not_found", "Session not found or no longer shared"))).await;
-        return;
-    };
-    let fingerprint = |tr: &RemoteSessionTranscript| {
-        (tr.revision, tr.status.clone(), tr.turn_completed, tr.live_activity.clone(), tr.items.len())
-    };
-    let mut last_fp = fingerprint(&initial);
-    let mut last_was_active = initial.status == "active" || !initial.turn_completed;
-    if tx.send(Outgoing::Msg(WsServerMsg::SessionSnapshot { transcript: initial })).await.is_err() {
-        return;
-    }
-
-    let mut tick = tokio::time::interval_at(Instant::now() + WATCH_POLL_INTERVAL, WATCH_POLL_INTERVAL);
+    let mut last_stamp = None;
+    let mut last_fp = None;
+    let mut last_was_active = false;
+    let mut ticks_since_refresh = 0u32;
+    let mut misses = 0;
+    let mut tick = tokio::time::interval(WATCH_POLL_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut ticks_since_refresh: u32 = 0;
-
     loop {
         tick.tick().await;
         ticks_since_refresh = ticks_since_refresh.saturating_add(1);
         let stamp_fn = watcher.stamp.clone();
-        let sid_clone = session_id.clone();
-        let Ok(stamp) = tokio::task::spawn_blocking(move || (stamp_fn)(provider, &sid_clone)).await else {
-            return;
-        };
-        let should_reload = stamp != last_stamp || (last_was_active && ticks_since_refresh >= WATCH_ACTIVE_RECHECK_TICKS);
-        if !should_reload {
-            continue;
-        }
+        let sid = session_id.clone();
+        let Ok(stamp) = tokio::task::spawn_blocking(move || stamp_fn(provider, &sid)).await else { return };
+        let changed = stamp != last_stamp;
+        let refresh_due = last_was_active && ticks_since_refresh >= WATCH_ACTIVE_RECHECK_TICKS;
+        if last_fp.is_some() && misses == 0 && !changed && !refresh_due { continue; }
         ticks_since_refresh = 0;
-        last_stamp = stamp;
-        let load_fn = watcher.load.clone();
-        let v_clone = view.clone();
-        let sid_clone = session_id.clone();
-        let Ok(Some(tr)) = tokio::task::spawn_blocking(move || (load_fn)(&v_clone, provider, &sid_clone, is_remote)).await else {
-            let _ = tx.send(Outgoing::Msg(ws_err(None, "session_not_found", "Session not found or no longer shared"))).await;
+        let load = watcher.load.clone();
+        let v = view.clone();
+        let sid = session_id.clone();
+        let Ok(result) = tokio::task::spawn_blocking(move || load(&v, provider, &sid, v.is_remote())).await else { return };
+        let Some(WatchedTranscript { transcript, resume_id }) = result else {
+            misses += 1;
+            if misses <= WATCH_MISS_TOLERANCE { continue; }
+            let msg = ws_err(None, "session_not_found", "Session not found or no longer shared");
+            let _ = tx.send(Outgoing::Watch { generation, resume_id: None, msg }).await;
             return;
         };
-        last_was_active = tr.status == "active" || !tr.turn_completed;
-        let fp = fingerprint(&tr);
-        if fp != last_fp {
-            last_fp = fp;
-            if tx.send(Outgoing::Msg(WsServerMsg::SessionSnapshot { transcript: tr })).await.is_err() {
-                return;
-            }
+        misses = 0;
+        last_stamp = stamp;
+        last_was_active = transcript.status == "active" || !transcript.turn_completed;
+        let fp = (transcript.revision, transcript.status.clone(), transcript.turn_completed, transcript.live_activity.clone(), transcript.items.len());
+        if changed || last_fp.as_ref() != Some(&fp) {
+            last_fp = Some(fp);
+            let msg = WsServerMsg::SessionSnapshot { transcript };
+            if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
         }
     }
 }
@@ -509,7 +530,13 @@ mod mobile_alert_tests {
         assert!(matches!(next(&mut socket).await,
             WsServerMsg::MobileAlert { alert } if alert.category == MobileAlertCategory::SessionDone && alert.seq == 1));
 
+        let frame = WsServerMsg::SessionSnapshot { transcript: fixture_transcript(Provider::Claude, "transcript", 2).transcript };
+        let remote = manager.remote_only();
+        assert!(watch_frame_visible(&remote, 2, 2, Some("native-id"), &frame));
+        assert!(!watch_frame_visible(&remote, 2, 1, Some("native-id"), &frame));
         manager.set_remote_shared("chat", false).unwrap();
+        assert!(!watch_frame_visible(&remote, 2, 2, Some("native-id"), &frame));
+        assert!(watch_frame_visible(&manager, 2, 2, Some("native-id"), &frame));
         manager.finish("chat", "private", "completed", None);
         manager.mobile_alerts().publish(
             MobileAlertCategory::ApprovalNeeded, None, "private", "",
@@ -518,6 +545,51 @@ mod mobile_alert_tests {
         let quota = manager.mobile_alerts().publish(MobileAlertCategory::QuotaReset, None, "reset", "", MobileAlertTarget::Quotas);
         assert!(matches!(next(&mut socket).await, WsServerMsg::MobileAlert { alert } if alert == quota && alert.seq == 3));
         serving.abort();
+    }
+
+    fn fixture_stamp(id: &str, version: u64) -> SessionStamp {
+        SessionStamp { path: id.into(), modified: std::time::UNIX_EPOCH, len: version, identity: (0, 1), active_run: false }
+    }
+
+    fn fixture_transcript(provider: Provider, id: &str, revision: u64) -> WatchedTranscript {
+        WatchedTranscript {
+            resume_id: Some(id.into()),
+            transcript: RemoteSessionTranscript {
+                id: id.into(), provider, title: "Watch test".into(), cwd: None, project: None,
+                cli_resumable: false, status: if revision == 1 { "active" } else { "recent" }.into(),
+                turn_completed: revision > 1, active_run: false, live_activity: (revision == 1).then(|| "Running".into()),
+                updated_at: Some("2026-12-11T00:00:00Z".into()), revision, latest_plan: vec![], items: vec![],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_session_retries_consecutive_misses_and_resets_budget_on_success() {
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        let attempts = Arc::new(AtomicU64::new(0));
+        let loads = attempts.clone();
+        let stamp_attempts = attempts.clone();
+        let watcher = SessionWatcher {
+            // Each replacement has one stamp across all three misses and its successful retry.
+            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, stamp_attempts.load(Ordering::Relaxed) / 4))),
+            load: Arc::new(move |_, provider, id, _| {
+                match loads.fetch_add(1, Ordering::Relaxed) {
+                    3 => Some(fixture_transcript(provider, id, 1)),
+                    7 => Some(fixture_transcript(provider, id, 2)),
+                    _ => None,
+                }
+            }),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12));
+        for revision in [1, 2] {
+            let frame = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+            assert!(matches!(frame, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::SessionSnapshot { transcript }, .. }) if transcript.revision == revision));
+        }
+        let error = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(error, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::Error { code, .. }, .. }) if code == "session_not_found"));
+        watch.await.unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 12);
     }
 
     #[tokio::test]
@@ -529,17 +601,8 @@ mod mobile_alert_tests {
         let rev_stamp = rev.clone();
         let rev_load = rev.clone();
         let watcher = SessionWatcher {
-            stamp: Arc::new(move |_, id| (id == "conv-1").then(|| (rev_stamp.load(Ordering::SeqCst) as u128, 100, false))),
-            load: Arc::new(move |_, p, id, _| {
-                if id != "conv-1" { return None; }
-                let r = rev_load.load(Ordering::SeqCst);
-                Some(RemoteSessionTranscript {
-                    id: id.into(), provider: p, title: "Watch test".into(), cwd: None, project: None,
-                    cli_resumable: false, status: if r == 1 { "active" } else { "recent" }.into(),
-                    turn_completed: r > 1, active_run: false, live_activity: (r == 1).then(|| "Running".into()),
-                    updated_at: Some("2026-12-11T00:00:00Z".into()), revision: r, latest_plan: vec![], items: vec![],
-                })
-            }),
+            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, rev_stamp.load(Ordering::SeqCst)))),
+            load: Arc::new(move |_, p, id, _| Some(fixture_transcript(p, id, rev_load.load(Ordering::SeqCst)))),
         };
         let app = Router::new().route("/ws/chat", get({
             let m = manager.clone();
@@ -556,11 +619,22 @@ mod mobile_alert_tests {
             serde_json::from_str(f.to_text().unwrap()).unwrap()
         };
         assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
-        let watch_msg = serde_json::to_string(&WsClientMsg::WatchSession { provider: Provider::Antigravity, session_id: "conv-1".into() }).unwrap();
-        socket.send(tokio_tungstenite::tungstenite::Message::Text(watch_msg.into())).await.unwrap();
-        assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.revision == 1 && !transcript.turn_completed));
+        let send = async |s: &mut tokio_tungstenite::WebSocketStream<DuplexStream>, cmd: WsClientMsg| {
+            let data = serde_json::to_string(&cmd).unwrap();
+            s.send(tokio_tungstenite::tungstenite::Message::Text(data.into())).await.unwrap();
+        };
+        let provider = Provider::Antigravity;
+        for id in ["conv-1", "conv-2"] {
+            send(&mut socket, WsClientMsg::WatchSession { provider, session_id: id.into() }).await;
+            assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript }
+                if transcript.id == id && transcript.revision == 1 && !transcript.turn_completed));
+        }
+        send(&mut socket, WsClientMsg::UnwatchSession { provider, session_id: "conv-1".into() }).await;
+        send(&mut socket, WsClientMsg::UnwatchSession { provider: Provider::Claude, session_id: "conv-2".into() }).await;
+        send(&mut socket, WsClientMsg::Ping { ts: 1 }).await;
+        assert!(matches!(next(&mut socket).await, WsServerMsg::Pong { ts: 1 }));
         rev.store(2, Ordering::SeqCst);
-        assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.revision == 2 && transcript.turn_completed && transcript.status == "recent"));
+        assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.id == "conv-2" && transcript.revision == 2 && transcript.turn_completed && transcript.status == "recent"));
         serving.abort();
     }
 }
