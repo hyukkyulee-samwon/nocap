@@ -52,12 +52,16 @@ class NocapConnectionService : Service() {
     }
 
     private var watchingNetwork = false
+    private var lastNetwork: Network? = null
     private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            if (lastNetwork == network) return
+            lastNetwork = network
             (application as? NocapApplication)?.coreRuntime?.onNetworkChanged()
         }
 
         override fun onLost(network: Network) {
+            if (lastNetwork == network) lastNetwork = null
             (application as? NocapApplication)?.coreRuntime?.onNetworkChanged()
         }
     }
@@ -66,6 +70,7 @@ class NocapConnectionService : Service() {
         super.onCreate()
         val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
         try {
+            lastNetwork = connectivity.activeNetwork
             connectivity.registerDefaultNetworkCallback(networkWatcher, Handler(Looper.getMainLooper()))
             watchingNetwork = true
         } catch (_: RuntimeException) {
@@ -114,6 +119,7 @@ class NocapConnectionService : Service() {
         isRunning = false
         if (watchingNetwork) {
             watchingNetwork = false
+            lastNetwork = null
             try {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkWatcher)
             } catch (_: IllegalArgumentException) {

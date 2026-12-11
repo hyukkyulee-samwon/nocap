@@ -199,12 +199,36 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         } else studio.watchExternalMacSession(null, null)
     }
     DisposableEffect(studio) { onDispose { studio.watchExternalMacSession(null, null) } }
-    val syncedMac = session.syncedMacTranscript?.takeIf { session.syncedMacThreadId == thread?.threadId }
-    val externalMacWorking = thread != null && thread.status == "idle" && (matchingMacSession?.isActive == true || syncedMac?.isActive == true)
+    val watched = state.watchedSession
+    val previewTranscript = remember(preview, previewProvider, watched, session.previewTranscript) {
+        val live = watched?.takeIf { preview != null && previewProvider != null && it.provider == previewProvider && it.id == preview.id }
+        val http = session.previewTranscript
+        when {
+            live == null -> http
+            http == null -> live
+            live.revision >= http.revision -> live
+            else -> http
+        }
+    }
+    val syncedMac = remember(thread?.threadId, matchingMacSession, watched, session.syncedMacThreadId, session.syncedMacTranscript) {
+        val live = watched?.takeIf {
+            thread != null && matchingMacSession != null &&
+                it.provider == matchingMacSession.providerKind && it.id == matchingMacSession.id
+        }
+        val http = session.syncedMacTranscript?.takeIf { session.syncedMacThreadId == thread?.threadId }
+        when {
+            live == null -> http
+            http == null -> live
+            live.revision >= http.revision -> live
+            else -> http
+        }
+    }
+    val externalMacWorking = thread != null && thread.status == "idle" &&
+        (syncedMac?.isActive ?: (matchingMacSession?.isActive == true))
     val externalMacActivity = syncedMac?.liveActivity ?: matchingMacSession?.liveActivity
     val displaySnapshot = remember(snapshot, syncedMac, thread?.status, thread?.activeTurnId) {
         if (snapshot != null && syncedMac != null && thread?.status == "idle" && thread.activeTurnId == null && syncedMac.items.isNotEmpty()) {
-            snapshot.withMacHistory(syncedMac.items)
+            snapshot.withMacHistory(syncedMac)
         } else snapshot
     }
     // Until the Mac confirms a selection, and once an open chat is closed, the inbox stays on screen.
@@ -266,7 +290,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val opening = studio.opening
     // Codex reports one diff per turn. Claude and Antigravity report edits as items (Claude as
     // Edit/Write tool calls), so the latest turn's items stand in when there is no turn diff.
-    val items = displaySnapshot?.items.orEmpty()
+    val items = if (preview != null) previewTranscript?.items.orEmpty() else displaySnapshot?.items.orEmpty()
     val changes = remember(items) { items.filter(ChangeRules::isChange) }
     val diffs = remember(snapshot?.latestDiff, changes) {
         val turnDiff = snapshot?.latestDiff?.takeIf { it.isNotBlank() }
@@ -380,7 +404,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     macLive = externalMacWorking, activity = externalMacActivity, usage = snapshot?.tokenUsage,
                                     cwd = thread.cwd, lastUpdated = lastUpdated)
                             } else if (preview != null) {
-                                val transcript = session.previewTranscript
+                                val transcript = previewTranscript
                                 ChatRuntimeBanner(skin, items = transcript?.items.orEmpty(), macLive = transcript?.isActive ?: preview.isActive,
                                     activity = transcript?.liveActivity ?: preview.liveActivity, cwd = transcript?.cwd ?: preview.cwd,
                                     lastUpdated = transcript?.updatedAt ?: preview.updatedAt)
@@ -422,14 +446,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         }
                         if (preview != null && previewProvider != null) {
                             key(preview.rowKey) {
-                                SessionPreview(preview, previewProvider, session.previewTranscript, session.previewError, skin,
+                                SessionPreview(preview, previewProvider, previewTranscript, session.previewError.takeIf { previewTranscript == null }, skin,
                                     effectiveAllowWrite, canWrite, onRetry = { studio.openSessionPreview(preview) },
                                     onResumeInCli = { studio.resumeInCli(it) })
                             }
                         } else if (thread != null) {
                             key(thread.threadId) {
                                 ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
-                                    externalActivity = externalMacActivity)
+                                    externalActivity = externalMacActivity, showWorkingFooter = false)
                             }
                             UnavailableBanner(capability)
                             val liveSettings = capability?.supportsLiveSettings == true
@@ -525,17 +549,37 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     }
 }
 
-/** Keep mobile turns intact and append only Mac items after their last shared message. */
-private fun ThreadSnapshot.withMacHistory(macItems: List<ChatItem>): ThreadSnapshot {
+/** Keep mobile turns intact and merge newer rich Mac transcript items & plan without dropping updates. */
+private fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): ThreadSnapshot {
+    val macItems = syncedMac.items
+    val mergedPlan = if (syncedMac.latestPlan.isNotEmpty()) syncedMac.latestPlan else latestPlan
     if (items.filter(TranscriptRules::visible).all { it.id.startsWith("hist:") }) {
-        return copy(items = macItems.distinctBy { it.id })
+        return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
     }
-    val anchor = items.lastOrNull { it.kind == "message" && (it.role == "user" || it.role == "assistant") } ?: return this
+    val anchor = items.lastOrNull { it.kind == "message" && (it.role == "user" || it.role == "assistant") }
+        ?: return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
     val text = anchor.text.trim()
-    val idx = macItems.indexOfLast { it.kind == "message" && it.role == anchor.role && it.text.trim() == text }
-    if (idx < 0 || idx == macItems.lastIndex) return this
-    val tail = macItems.subList(idx + 1, macItems.size).map { item -> item.copy(id = "macsync:${item.id}") }
-    return copy(items = (items + tail).distinctBy { it.id })
+    val exactIdx = macItems.indexOfLast { it.kind == "message" && it.role == anchor.role && it.text.trim() == text }
+    val idx = if (exactIdx >= 0) exactIdx else {
+        val prefix = text.take(120)
+        if (prefix.length >= 24) {
+            macItems.indexOfLast { it.kind == "message" && it.role == anchor.role && it.text.trim().startsWith(prefix) }
+        } else -1
+    }
+    if (idx >= 0) {
+        if (idx == macItems.lastIndex) {
+            return if (mergedPlan != latestPlan) copy(latestPlan = mergedPlan) else this
+        }
+        val tail = macItems.subList(idx + 1, macItems.size).map { item -> item.copy(id = "macsync:${item.id}") }
+        return copy(items = (items + tail).distinctBy { it.id }, latestPlan = mergedPlan)
+    }
+    // Anchor fell outside the transcript window or formatting diverged: if Mac has newer activity, show Mac's full timeline.
+    val macMillis = GroupingText.millis(syncedMac.updatedAt)
+    val threadMillis = GroupingText.millis(thread.updatedAt)
+    if (macMillis > threadMillis || macItems.size > items.size) {
+        return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
+    }
+    return this
 }
 
 @Composable
@@ -1206,16 +1250,17 @@ private fun ColumnScope.SessionPreview(
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
     val previewWorking = transcript?.isActive ?: source.isActive
     val previewActivity = transcript?.liveActivity ?: source.liveActivity
-    if (previewWorking) Notice(stringResource(R.string.mac_live_watch_banner), StatusColors.ink(AgentInboxStatus.Working, skin.dark))
-    else if (!cliResumable) Notice(stringResource(R.string.desktop_only_banner), skin.accentInk)
+    if (!previewWorking && !cliResumable) Notice(stringResource(R.string.desktop_only_banner), skin.accentInk)
 
     val snapshot = remember(source, transcript, provider, previewWorking) {
         if (transcript == null && !previewWorking) null else {
+            val items = transcript?.items.orEmpty().distinctBy { it.id }
+            val activeTurn = if (previewWorking) items.lastOrNull()?.turnId else null
             val thread = HarnessThreadSummary(threadId = "preview:" + source.rowKey, provider = provider,
                 title = transcript?.title ?: source.title, cwd = transcript?.cwd ?: source.cwd, status = "idle",
-                settings = provider.defaultSettings(), epoch = "preview", lastSeq = 0uL,
+                activeTurnId = activeTurn, settings = provider.defaultSettings(), epoch = "preview", lastSeq = 0uL,
                 updatedAt = (transcript?.updatedAt ?: source.updatedAt).orEmpty())
-            ThreadSnapshot(thread, items = transcript?.items.orEmpty().distinctBy { it.id }, epoch = "preview", seq = 0uL)
+            ThreadSnapshot(thread, items = items, latestPlan = transcript?.latestPlan.orEmpty(), epoch = "preview", seq = 0uL)
         }
     }
     if (error != null) {
@@ -1226,7 +1271,8 @@ private fun ColumnScope.SessionPreview(
     }
     when {
         snapshot != null || (transcript == null && error == null) -> {
-            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking, externalActivity = previewActivity)
+            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking,
+                externalActivity = previewActivity, showWorkingFooter = false)
         }
         else -> Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {

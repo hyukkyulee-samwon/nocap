@@ -1,8 +1,8 @@
 use std::{cmp::Reverse, collections::{HashMap, HashSet}, sync::{Arc, Mutex, MutexGuard}};
 use chat_protocol::{
-    AlertCursor, ApplyOutcome, CookOrderProjection, HarnessThreadSummary, MobileAlert,
-    OrderedThreadState, ProviderCapabilities, SubscribeTarget, ThreadRunStatus, ThreadSnapshot,
-    WsServerMsg,
+    AlertCursor, ApplyOutcome, ChatItemKind, CookOrderProjection, HarnessThreadSummary, MobileAlert,
+    OrderedThreadState, Provider, ProviderCapabilities, RemoteSessionTranscript, SubscribeTarget,
+    ThreadRunStatus, ThreadSnapshot, WsServerMsg,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -38,6 +38,7 @@ pub struct RemoteRecentSession {
     #[serde(default)] pub message_count: u32,
     #[serde(default)] pub preview: Option<String>,
     #[serde(default)] pub status: String,
+    #[serde(default)] pub turn_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_activity: Option<String>,
 }
 fn yes() -> bool { true }
@@ -88,6 +89,7 @@ pub struct MobileUiState {
     #[serde(default)] pub recent_alerts: Vec<MobileAlert>,
     pub selected_thread_id: Option<String>,
     pub active_snapshot: Option<ThreadSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub watched_session: Option<RemoteSessionTranscript>,
     pub pending_approvals_total: usize,
     pub last_error: Option<String>,
     pub last_command_ack: Option<CommandAckState>,
@@ -111,6 +113,7 @@ struct UiSnapshotView<'a> {
     recent_alerts: &'a [MobileAlert],
     selected_thread_id: &'a Option<String>,
     active_snapshot: Option<&'a ThreadSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")] watched_session: &'a Option<RemoteSessionTranscript>,
     pending_approvals_total: usize,
     last_error: &'a Option<String>,
     last_command_ack: &'a Option<CommandAckState>,
@@ -189,7 +192,9 @@ struct Inner {
     ui: MobileUiState,
     ordered: HashMap<String, OrderedThreadState>,
     awaiting_snapshot: HashSet<String>,
+    gap_buffered: HashSet<String>,
     discovered: HashSet<String>,
+    watch_target: Option<(Provider, String)>,
     threads_dirty: bool,
     cwds_dirty: bool,
     derived_cwds: Vec<RecentWorkspace>,
@@ -234,6 +239,7 @@ impl Inner {
         self.ui.threads.retain(|t| t.thread_id != id);
         self.ordered.remove(id);
         self.awaiting_snapshot.remove(id);
+        self.gap_buffered.remove(id);
         self.discovered.remove(id);
         if self.ui.selected_thread_id.as_deref() == Some(id) { self.ui.selected_thread_id = None; }
         self.threads_dirty = true;
@@ -243,6 +249,51 @@ impl Inner {
 
 #[derive(Default)]
 pub struct MobileStateStore(Mutex<Inner>);
+
+fn sync_recent_session_from_transcript(sessions: &mut [RemoteRecentSession], tr: &RemoteSessionTranscript) {
+    let provider_str = tr.provider.as_str();
+    let Some(row) = sessions.iter_mut().find(|r| {
+        r.provider.eq_ignore_ascii_case(provider_str) && (r.id == tr.id || r.resume_id == tr.id)
+    }) else {
+        return;
+    };
+    row.status = tr.status.clone();
+    row.turn_completed = tr.turn_completed;
+    row.live_activity = tr.live_activity.clone();
+    if tr.updated_at.is_some() {
+        row.updated_at = tr.updated_at.clone();
+    }
+    if let Some(last_msg) = tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty()) {
+        let preview: String = last_msg.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        if !preview.is_empty() {
+            row.preview = Some(preview);
+        }
+    }
+}
+
+fn preserve_watched_freshness(sessions: &mut [RemoteRecentSession], watched: &RemoteSessionTranscript) {
+    let provider_str = watched.provider.as_str();
+    let Some(row) = sessions.iter_mut().find(|r| {
+        r.provider.eq_ignore_ascii_case(provider_str) && (r.id == watched.id || r.resume_id == watched.id)
+    }) else {
+        return;
+    };
+    let w_ts = watched.updated_at.as_deref().map(Timestamp::of);
+    let r_ts = row.updated_at.as_deref().map(Timestamp::of);
+    let watched_not_older = match (w_ts, r_ts) {
+        (Some(w), Some(r)) => w >= r,
+        (Some(_), None) => true,
+        _ => watched.turn_completed && !row.turn_completed,
+    };
+    if watched_not_older {
+        row.status = watched.status.clone();
+        row.turn_completed = watched.turn_completed;
+        row.live_activity = watched.live_activity.clone();
+        if watched.updated_at.is_some() {
+            row.updated_at = watched.updated_at.clone();
+        }
+    }
+}
 
 impl MobileStateStore {
     fn lock(&self) -> MutexGuard<'_, Inner> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -294,9 +345,11 @@ impl MobileStateStore {
                 if inner.ui.epoch.as_ref().is_some_and(|old| *old != epoch) {
                     inner.ordered.clear();
                     inner.awaiting_snapshot.clear();
+                    inner.gap_buffered.clear();
                 } else {
                     let heads: HashMap<_, _> = threads.iter().map(|t| (&t.thread_id, t)).collect();
                     inner.awaiting_snapshot.retain(|id| heads.contains_key(id));
+                    inner.gap_buffered.retain(|id| heads.contains_key(id));
                     inner.ordered.retain(|id, st| heads.get(id).is_some_and(|t| t.epoch == st.epoch()));
                 }
                 inner.discovered.clear();
@@ -308,6 +361,7 @@ impl MobileStateStore {
             WsServerMsg::Snapshot { snapshot } => {
                 let id = snapshot.thread.thread_id.clone();
                 let resync = inner.awaiting_snapshot.remove(&id);
+                inner.gap_buffered.remove(&id);
                 if !resync && let Some(st) = inner.ordered.get_mut(&id) && st.epoch() == snapshot.epoch {
                     if st.last_seq() > snapshot.seq || st.snapshot == snapshot { return Vec::new(); }
                     if st.last_seq() == snapshot.seq {
@@ -324,19 +378,53 @@ impl MobileStateStore {
                 }
                 inner.ordered.insert(id, OrderedThreadState::from_snapshot(snapshot));
             }
+            WsServerMsg::SessionSnapshot { transcript } => {
+                let matches_target = inner
+                    .watch_target
+                    .as_ref()
+                    .is_some_and(|(p, id)| *p == transcript.provider && id == &transcript.id);
+                if !matches_target {
+                    return Vec::new();
+                }
+                if let Some(existing) = &inner.ui.watched_session
+                    && existing.provider == transcript.provider
+                    && existing.id == transcript.id
+                {
+                    if transcript.revision > 0 && existing.revision > transcript.revision {
+                        return Vec::new();
+                    }
+                    if *existing == transcript {
+                        return Vec::new();
+                    }
+                }
+                sync_recent_session_from_transcript(&mut inner.ui.recent_sessions, &transcript);
+                inner.ui.watched_session = Some(transcript);
+            }
             WsServerMsg::Event { event } => {
                 if inner.awaiting_snapshot.contains(&event.thread_id) { return Vec::new(); }
                 if !inner.ordered.contains_key(&event.thread_id) { return inner.resync(event.thread_id); }
-                let Inner { ui, ordered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
+                let Inner { ui, ordered, gap_buffered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
                 let st = ordered.get_mut(&event.thread_id).unwrap();
                 match st.apply_event(event) {
-                    ApplyOutcome::Applied(_) => update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &st.snapshot.thread),
-                    ApplyOutcome::NeedsResync => { let id = st.snapshot.thread.thread_id.clone(); return inner.resync(id); }
-                    ApplyOutcome::BufferedOutOfOrder => {}
+                    ApplyOutcome::Applied(_) => {
+                        if st.buffered_gap_len() == 0 {
+                            gap_buffered.remove(&st.snapshot.thread.thread_id);
+                        }
+                        update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &st.snapshot.thread);
+                    }
+                    ApplyOutcome::NeedsResync => {
+                        let id = st.snapshot.thread.thread_id.clone();
+                        gap_buffered.remove(&id);
+                        return inner.resync(id);
+                    }
+                    ApplyOutcome::BufferedOutOfOrder => {
+                        gap_buffered.insert(st.snapshot.thread.thread_id.clone());
+                    }
                     ApplyOutcome::DuplicateIgnored => return Vec::new(),
                 }
             }
             WsServerMsg::HistoryExpired { thread_id, epoch, earliest_seq } => {
+                inner.gap_buffered.remove(&thread_id);
                 if inner.ordered.get(&thread_id).is_some_and(|s| s.epoch() != epoch || s.last_seq() < earliest_seq) {
                     return inner.resync(thread_id);
                 }
@@ -349,6 +437,7 @@ impl MobileStateStore {
             WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
             WsServerMsg::MobileAlert { alert } => if !inner.ui.merge_alert(alert) { return Vec::new(); },
             WsServerMsg::Error { code, message, .. } => {
+                if code == "session_not_found" { return Vec::new(); }
                 if code == "thread_not_found" { inner.forget(&message); }
                 inner.ui.last_error = Some(if code.is_empty() { message } else { code });
             }
@@ -384,13 +473,17 @@ impl MobileStateStore {
         for alert in bootstrap.recent_alerts {
             if Some(&alert.stream_id) == stream_id.as_ref() { alerts_changed |= inner.ui.merge_alert(alert); }
         }
-        let (tc, sc, cc) = (inner.ui.threads != threads, inner.ui.recent_sessions != bootstrap.recent_sessions, inner.ui.recent_cwds != bootstrap.recent_cwds);
+        let mut recent_sessions = bootstrap.recent_sessions;
+        if let Some(watched) = inner.ui.watched_session.as_ref() {
+            preserve_watched_freshness(&mut recent_sessions, watched);
+        }
+        let (tc, sc, cc) = (inner.ui.threads != threads, inner.ui.recent_sessions != recent_sessions, inner.ui.recent_cwds != bootstrap.recent_cwds);
         if alerts_changed || !gone.is_empty() || tc || sc || cc || inner.ui.capabilities != bootstrap.capabilities
             || inner.ui.cook_order != bootstrap.cook_order || inner.ui.allow_write != allow_write || inner.ui.allow_approvals != allow_approvals
         {
             (inner.ui.threads, inner.ui.pending_approvals_total, inner.threads_dirty) = (threads, pending_total, false);
             (inner.ui.capabilities, inner.ui.cook_order, inner.ui.recent_sessions, inner.ui.recent_cwds) =
-                (bootstrap.capabilities, bootstrap.cook_order, bootstrap.recent_sessions, bootstrap.recent_cwds);
+                (bootstrap.capabilities, bootstrap.cook_order, recent_sessions, bootstrap.recent_cwds);
             (inner.ui.allow_write, inner.ui.allow_approvals) = (allow_write, allow_approvals);
             if tc || sc || cc || !gone.is_empty() { inner.cwds_dirty = true; }
             inner.bump();
@@ -402,7 +495,56 @@ impl MobileStateStore {
     pub(crate) fn busy(&self) -> bool {
         let inner = self.lock();
         inner.ui.threads.iter().any(|t| !matches!(t.status, ThreadRunStatus::Idle | ThreadRunStatus::Error))
-            || inner.ui.recent_sessions.iter().any(|s| s.status.eq_ignore_ascii_case("active"))
+            || inner.ui.recent_sessions.iter().any(|s| s.status.eq_ignore_ascii_case("active") && !s.turn_completed)
+    }
+
+    pub fn watch_session(&self, target: Option<(Provider, String)>) {
+        let mut inner = self.lock();
+        if inner.watch_target != target {
+            let keep_cached = target.as_ref().is_some_and(|(p, id)| {
+                inner.ui.watched_session.as_ref().is_some_and(|w| w.provider == *p && w.id == *id)
+            });
+            if !keep_cached {
+                inner.ui.watched_session = None;
+            }
+            inner.watch_target = target;
+            inner.bump();
+        }
+    }
+
+    pub fn watched_target(&self) -> Option<(Provider, String)> {
+        self.lock().watch_target.clone()
+    }
+
+    pub fn has_gap_buffered(&self) -> bool {
+        !self.lock().gap_buffered.is_empty()
+    }
+
+    pub fn resync_gap_buffered(&self) -> Vec<SubscribeTarget> {
+        let mut inner = self.lock();
+        let buffered: Vec<String> = inner.gap_buffered.drain().collect();
+        let selected = inner.ui.selected_thread_id.clone();
+        let mut targets = Vec::new();
+        for id in buffered {
+            if selected.as_deref() == Some(id.as_str()) {
+                targets.extend(inner.resync(id));
+            }
+        }
+        targets
+    }
+
+    /// Detects when HTTP bootstrap reports a newer head (`last_seq`, `epoch`, or settled `Idle` status)
+    /// than the cached live snapshot for the currently selected thread, and triggers a resync.
+    pub fn stale_selected_resync(&self) -> Vec<SubscribeTarget> {
+        let mut inner = self.lock();
+        let Some(id) = inner.ui.selected_thread_id.clone() else { return Vec::new() };
+        if inner.awaiting_snapshot.contains(&id) { return Vec::new(); }
+        let Some(summary) = inner.ui.threads.iter().find(|t| t.thread_id == id) else { return Vec::new() };
+        let Some(st) = inner.ordered.get(&id) else { return Vec::new() };
+        let behind = summary.epoch != st.epoch()
+            || summary.last_seq > st.last_seq()
+            || (summary.status == ThreadRunStatus::Idle && st.snapshot.thread.status != ThreadRunStatus::Idle);
+        if behind { inner.resync(id) } else { Vec::new() }
     }
 
     pub fn resync_thread(&self, thread_id: &str) -> Vec<SubscribeTarget> {
@@ -450,6 +592,7 @@ impl MobileStateStore {
             alert_head: &ui.alert_head, recent_alerts: &ui.recent_alerts,
             selected_thread_id: &ui.selected_thread_id,
             active_snapshot: ui.selected_thread_id.as_deref().and_then(|id| inner.ordered.get(id)).map(|s| &s.snapshot),
+            watched_session: &ui.watched_session,
             pending_approvals_total: ui.pending_approvals_total, last_error: &ui.last_error, last_command_ack: &ui.last_command_ack,
         };
         let arc = Arc::new(serde_json::to_string(&view).unwrap_or_else(|_| "{}".into()));
@@ -712,5 +855,79 @@ mod tests {
             store.apply_server_msg(next);
             assert!(store.lock().ui.selected_thread_id.is_none() && store.subscriptions_for_reconnect().is_empty());
         }
+    }
+
+    #[test]
+    fn watched_session_snapshot_syncs_recent_row_guards_revisions_and_survives_stale_bootstrap() {
+        let store = MobileStateStore::default();
+        store.apply_bootstrap(serde_json::from_value(json!({
+            "recent_sessions": [{
+                "id": "conv-1", "provider": "antigravity", "title": "AG Chat", "resume_id": "conv-1",
+                "status": "active", "turn_completed": false, "live_activity": "Running build",
+                "updated_at": "2026-12-11T10:00:00Z"
+            }]
+        })).unwrap());
+        assert!(store.busy());
+
+        store.watch_session(Some((Provider::Antigravity, "conv-1".into())));
+        let mk_tr = |rev: u64, status: &str, done: bool| RemoteSessionTranscript {
+            id: "conv-1".into(), provider: Provider::Antigravity, title: "AG Chat".into(),
+            cwd: None, project: None, cli_resumable: false, status: status.into(),
+            turn_completed: done, active_run: false, live_activity: None, updated_at: Some("2026-12-11T10:00:05Z".into()),
+            revision: rev, latest_plan: vec![], items: vec![],
+        };
+        store.apply_server_msg(WsServerMsg::SessionSnapshot { transcript: mk_tr(20, "recent", true) });
+        let ui = view(&store);
+        assert_eq!(ui["watched_session"]["revision"], 20);
+        assert_eq!(ui["recent_sessions"][0]["status"], "recent");
+        assert_eq!(ui["recent_sessions"][0]["turn_completed"], true);
+        assert!(!store.busy());
+
+        // Older revision is rejected.
+        store.apply_server_msg(WsServerMsg::SessionSnapshot { transcript: mk_tr(10, "active", false) });
+        assert_eq!(view(&store)["watched_session"]["revision"], 20);
+
+        // Stale HTTP bootstrap cannot revert watched_session back to active.
+        store.apply_bootstrap(serde_json::from_value(json!({
+            "recent_sessions": [{
+                "id": "conv-1", "provider": "antigravity", "title": "AG Chat", "resume_id": "conv-1",
+                "status": "active", "turn_completed": false, "live_activity": "Old step",
+                "updated_at": "2026-12-11T10:00:00Z"
+            }]
+        })).unwrap());
+        assert_eq!(view(&store)["recent_sessions"][0]["status"], "recent");
+        assert_eq!(view(&store)["recent_sessions"][0]["turn_completed"], true);
+    }
+
+    #[test]
+    fn stale_bootstrap_head_and_gap_buffer_trigger_resync() {
+        let store = MobileStateStore::default();
+        let mut s = snapshot("t1");
+        (s.seq, s.thread.last_seq, s.thread.status) = (2, 2, ThreadRunStatus::Running);
+        store.apply_server_msg(hello(vec![s.thread.clone()]));
+        store.select_thread(Some("t1".into()));
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: s.clone() });
+
+        // Out-of-order event seq=4 buffers and arms gap_buffered.
+        let ev4 = chat_protocol::HarnessEvent {
+            v: 1, epoch: s.epoch.clone(), seq: 4, thread_id: "t1".into(), provider: Provider::Codex,
+            turn_id: None, item_id: None, timestamp: "now".into(),
+            payload: chat_protocol::HarnessEventPayload::TurnCompleted { turn_id: "turn-1".into(), status: "completed".into(), error: None },
+        };
+        store.apply_server_msg(WsServerMsg::Event { event: ev4 });
+        assert!(store.has_gap_buffered());
+        let repair = store.resync_gap_buffered();
+        assert_eq!(repair.len(), 1);
+        assert_eq!(repair[0].thread_id, "t1");
+        assert!(!store.has_gap_buffered());
+
+        // Clear awaiting_snapshot with fresh snapshot at seq=2, then bootstrap reports seq=5 idle.
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: s.clone() });
+        let mut head = s.thread.clone();
+        (head.last_seq, head.status) = (5, ThreadRunStatus::Idle);
+        store.apply_bootstrap(serde_json::from_value(json!({ "threads": [head] })).unwrap());
+        let stale = store.stale_selected_resync();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].thread_id, "t1");
     }
 }

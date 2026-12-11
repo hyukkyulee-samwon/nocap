@@ -11,10 +11,20 @@ use tokio::{
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_BUDGET: Duration = Duration::from_millis(750);
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
 const MAX_COMMANDS: usize = 32;
 const CLOSE_AUTH_REVOKED: u16 = 4401;
+
+pub type SessionStamp = (u128, u64, bool);
+
+#[derive(Clone)]
+pub struct SessionWatcher {
+    pub stamp: Arc<dyn Fn(Provider, &str) -> Option<SessionStamp> + Send + Sync>,
+    pub load: Arc<dyn Fn(&HarnessManager, Provider, &str, bool) -> Option<RemoteSessionTranscript> + Send + Sync>,
+}
 
 pub struct WsDevice {
     pub id: String,
@@ -44,11 +54,22 @@ pub async fn handle_harness_ws(
     serve_ws(socket, manager, std::future::ready(cook_order), device).await;
 }
 
+#[allow(dead_code)]
 pub async fn serve_ws(
     socket: WebSocket,
     manager: HarnessManager,
     cook_order: impl Future<Output = Vec<CookOrderProjection>> + Send,
     device: Option<WsDevice>,
+) {
+    serve_ws_with_watcher(socket, manager, cook_order, device, None).await;
+}
+
+pub async fn serve_ws_with_watcher(
+    socket: WebSocket,
+    manager: HarnessManager,
+    cook_order: impl Future<Output = Vec<CookOrderProjection>> + Send,
+    device: Option<WsDevice>,
+    watcher: Option<SessionWatcher>,
 ) {
     let (device_id, mut revocations, scope) = match device {
         Some(d) => (Some(d.id), Some(d.revocations), Some(d.scope)),
@@ -104,6 +125,7 @@ pub async fn serve_ws(
         if control_tx.send(hello(caps, &order)).await.is_err() { return; }
 
         let mut subs = HashMap::<String, AbortHandle>::new();
+        let mut session_watch: Option<AbortHandle> = None;
         let slots = Arc::new(Semaphore::new(MAX_COMMANDS));
         'socket: loop {
             let frame = tokio::select! {
@@ -123,7 +145,8 @@ pub async fn serve_ws(
                         Ok(alert) => {
                             if tx.send(Outgoing::Msg(WsServerMsg::MobileAlert { alert })).await.is_err() { break; }
                         }
-                        Err(_) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                     continue;
                 }
@@ -141,6 +164,26 @@ pub async fn serve_ws(
                 Ok(WsClientMsg::Ping { ts }) => replies.push(WsServerMsg::Pong { ts }),
                 Ok(WsClientMsg::Unsubscribe { thread_ids }) => {
                     for id in thread_ids { if let Some(t) = subs.remove(&id) { t.abort(); } }
+                }
+                Ok(WsClientMsg::UnwatchSession { .. }) => {
+                    if let Some(h) = session_watch.take() { h.abort(); }
+                }
+                Ok(WsClientMsg::WatchSession { provider, session_id }) => {
+                    if let Some(h) = session_watch.take() { h.abort(); }
+                    if session_id.is_empty() || session_id.len() > MAX_THREAD_ID {
+                        replies.push(ws_err(None, "session_not_found", "Invalid session id"));
+                    } else if let Some(w) = watcher.clone() {
+                        session_watch = Some(tasks.spawn(watch_session(
+                            view.clone(),
+                            tx.clone(),
+                            w,
+                            provider,
+                            session_id,
+                            view.is_remote(),
+                        )));
+                    } else {
+                        replies.push(ws_err(None, "session_not_found", "Session watching unavailable"));
+                    }
                 }
                 Ok(WsClientMsg::Subscribe { targets }) => {
                     for target in targets {
@@ -291,6 +334,71 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
     let _ = tx.send(Outgoing::Msg(thread_gone(id))).await;
 }
 
+async fn watch_session(
+    view: HarnessManager,
+    tx: mpsc::Sender<Outgoing>,
+    watcher: SessionWatcher,
+    provider: Provider,
+    session_id: String,
+    is_remote: bool,
+) {
+    let fetch = |w: SessionWatcher, v: HarnessManager, sid: String| {
+        tokio::task::spawn_blocking(move || {
+            let stamp = (w.stamp)(provider, &sid);
+            let transcript = (w.load)(&v, provider, &sid, is_remote);
+            (stamp, transcript)
+        })
+    };
+
+    let Ok((mut last_stamp, Some(initial))) = fetch(watcher.clone(), view.clone(), session_id.clone()).await else {
+        let _ = tx.send(Outgoing::Msg(ws_err(None, "session_not_found", "Session not found or no longer shared"))).await;
+        return;
+    };
+    let fingerprint = |tr: &RemoteSessionTranscript| {
+        (tr.revision, tr.status.clone(), tr.turn_completed, tr.live_activity.clone(), tr.items.len())
+    };
+    let mut last_fp = fingerprint(&initial);
+    let mut last_was_active = initial.status == "active" || !initial.turn_completed;
+    if tx.send(Outgoing::Msg(WsServerMsg::SessionSnapshot { transcript: initial })).await.is_err() {
+        return;
+    }
+
+    let mut tick = tokio::time::interval_at(Instant::now() + WATCH_POLL_INTERVAL, WATCH_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ticks_since_refresh: u32 = 0;
+
+    loop {
+        tick.tick().await;
+        ticks_since_refresh = ticks_since_refresh.saturating_add(1);
+        let stamp_fn = watcher.stamp.clone();
+        let sid_clone = session_id.clone();
+        let Ok(stamp) = tokio::task::spawn_blocking(move || (stamp_fn)(provider, &sid_clone)).await else {
+            return;
+        };
+        let should_reload = stamp != last_stamp || (last_was_active && ticks_since_refresh >= WATCH_ACTIVE_RECHECK_TICKS);
+        if !should_reload {
+            continue;
+        }
+        ticks_since_refresh = 0;
+        last_stamp = stamp;
+        let load_fn = watcher.load.clone();
+        let v_clone = view.clone();
+        let sid_clone = session_id.clone();
+        let Ok(Some(tr)) = tokio::task::spawn_blocking(move || (load_fn)(&v_clone, provider, &sid_clone, is_remote)).await else {
+            let _ = tx.send(Outgoing::Msg(ws_err(None, "session_not_found", "Session not found or no longer shared"))).await;
+            return;
+        };
+        last_was_active = tr.status == "active" || !tr.turn_completed;
+        let fp = fingerprint(&tr);
+        if fp != last_fp {
+            last_fp = fp;
+            if tx.send(Outgoing::Msg(WsServerMsg::SessionSnapshot { transcript: tr })).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
     match cmd {
         WsClientMsg::CreateThread { command_id, .. } | WsClientMsg::ResolveApproval { command_id, .. } => {
@@ -409,6 +517,50 @@ mod mobile_alert_tests {
         );
         let quota = manager.mobile_alerts().publish(MobileAlertCategory::QuotaReset, None, "reset", "", MobileAlertTarget::Quotas);
         assert!(matches!(next(&mut socket).await, WsServerMsg::MobileAlert { alert } if alert == quota && alert.seq == 3));
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_session_pushes_initial_and_live_session_snapshots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
+        let rev = Arc::new(AtomicU64::new(1));
+        let rev_stamp = rev.clone();
+        let rev_load = rev.clone();
+        let watcher = SessionWatcher {
+            stamp: Arc::new(move |_, id| (id == "conv-1").then(|| (rev_stamp.load(Ordering::SeqCst) as u128, 100, false))),
+            load: Arc::new(move |_, p, id, _| {
+                if id != "conv-1" { return None; }
+                let r = rev_load.load(Ordering::SeqCst);
+                Some(RemoteSessionTranscript {
+                    id: id.into(), provider: p, title: "Watch test".into(), cwd: None, project: None,
+                    cli_resumable: false, status: if r == 1 { "active" } else { "recent" }.into(),
+                    turn_completed: r > 1, active_run: false, live_activity: (r == 1).then(|| "Running".into()),
+                    updated_at: Some("2026-12-11T00:00:00Z".into()), revision: r, latest_plan: vec![], items: vec![],
+                })
+            }),
+        };
+        let app = Router::new().route("/ws/chat", get({
+            let m = manager.clone();
+            move |upgrade: WebSocketUpgrade| {
+                let (m, w) = (m.clone(), watcher.clone());
+                async move { upgrade.on_upgrade(move |ws| serve_ws_with_watcher(ws, m, std::future::ready(vec![]), None, Some(w))) }
+            }
+        }));
+        let (client, server) = tokio::io::duplex(8192);
+        let serving = tokio::spawn(async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() });
+        let (mut socket, _) = tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client).await.unwrap();
+        let next = async |s: &mut tokio_tungstenite::WebSocketStream<DuplexStream>| -> WsServerMsg {
+            let f = timeout(Duration::from_secs(3), s.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(f.to_text().unwrap()).unwrap()
+        };
+        assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
+        let watch_msg = serde_json::to_string(&WsClientMsg::WatchSession { provider: Provider::Antigravity, session_id: "conv-1".into() }).unwrap();
+        socket.send(tokio_tungstenite::tungstenite::Message::Text(watch_msg.into())).await.unwrap();
+        assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.revision == 1 && !transcript.turn_completed));
+        rev.store(2, Ordering::SeqCst);
+        assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.revision == 2 && transcript.turn_completed && transcript.status == "recent"));
         serving.abort();
     }
 }

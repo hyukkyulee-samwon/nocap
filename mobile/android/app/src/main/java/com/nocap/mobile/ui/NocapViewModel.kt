@@ -243,7 +243,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // failure in its state, so the dismissal is remembered until something new happens.
     internal var dismissedProblem by mutableStateOf<String?>(null)
         private set
-    private var networkSignal: Job? = null
     private val manualDisconnect get() = runtime.manualDisconnect
     private var vaultLoadFailed = false
     private var previewJob: Job? = null
@@ -524,16 +523,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             if (current.ready && !current.busy && vaultLoadFailed) restorePairing()
             return
         }
-        if (networkSignal?.isActive == true || networkRecovery(state.value.connection.status, manualDisconnect) == NetworkRecovery.Ignore) return
-        networkSignal = viewModelScope.launch {
-            delay(250)
-            if (!session.value.paired) return@launch
-            when (networkRecovery(state.value.connection.status, manualDisconnect)) {
-                NetworkRecovery.Ignore -> Unit
-                NetworkRecovery.Restart -> reconnect()
-                NetworkRecovery.Wake -> signal { NativeCore.nativeNetworkChanged(it) }
-            }
-        }
+        runtime.onNetworkChanged()
     }
 
     private fun signal(call: (Long) -> Unit) = runtime.signal(call)
@@ -550,8 +540,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun retireHandle() {
-        networkSignal?.cancel()
-        networkSignal = null
         resetQuotasState()
         runtime.retireHandle()
         ackTimeout?.cancel()
@@ -878,6 +866,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         null
     }
 
+    private fun watchNativeSession(provider: Provider?, sessionId: String?) {
+        signal { NativeCore.nativeWatchSession(it, provider?.wireName.orEmpty(), sessionId.orEmpty()) }
+    }
+
+    private fun hasLiveWatchedSession(provider: Provider, sessionId: String): Boolean {
+        val w = state.value.watchedSession ?: return false
+        return state.value.connection.status == "connected" && w.provider == provider && w.id == sessionId
+    }
+
     private fun pollSessionTranscript(
         recent: RemoteRecentSession,
         provider: Provider,
@@ -889,24 +886,28 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         var firstFetch = true
         while (isCurrent()) {
             val paired = device
-            if (paired != null && (firstFetch || (foreground && state.value.connection.status == "connected"))) {
+            val liveWs = hasLiveWatchedSession(provider, recent.id)
+            if (paired != null && !liveWs && (firstFetch || (foreground && state.value.connection.status == "connected"))) {
                 val reply = fetchSessionTranscriptOnce(paired, provider, recent.id)
                 if (!isCurrent()) break
                 onResult(reply?.transcript?.takeIf { reply.ok }, reply?.error)
                 firstFetch = false
+            } else if (liveWs) {
+                firstFetch = false
             }
-            delay(if (isLive()) 2_500L else idleDelayMs)
+            delay(if (liveWs) 10_000L else if (isLive()) 2_500L else idleDelayMs)
         }
     }
 
     /**
-     * Shows a Mac session's transcript and keeps polling while open so actively-running
-     * desktop/CLI turns update live on screen.
+     * Shows a Mac session's transcript and streams live updates over WebSocket (`WatchSession`)
+     * with an automatic HTTP fallback when the socket hasn't pushed a snapshot yet.
      */
     fun openSessionPreview(recent: RemoteRecentSession) {
         val provider = recent.providerKind ?: return
         cancelNavigation()
         previewJob?.cancel()
+        watchNativeSession(provider, recent.id)
         sessionState.update {
             it.copy(
                 previewSource = recent,
@@ -916,7 +917,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             )
         }
         previewJob = pollSessionTranscript(
-            recent, provider, idleDelayMs = 5_000L,
+            recent, provider, idleDelayMs = 6_000L,
             isCurrent = { sessionState.value.previewSource?.rowKey == recent.rowKey },
             isLive = { sessionState.value.previewTranscript?.isActive == true || sessionState.value.previewSource?.isActive == true },
         ) { transcript, error ->
@@ -926,7 +927,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 cur.copy(
                     previewSource = latestRecent ?: cur.previewSource,
                     previewTranscript = shown,
-                    previewError = if (shown != null) null else error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable),
+                    previewError = if (shown != null || hasLiveWatchedSession(provider, recent.id)) null else error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable),
                 )
             }
         }
@@ -939,6 +940,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun watchExternalMacSession(threadId: String?, macSession: RemoteRecentSession?) {
         macThreadSyncJob?.cancel()
         if (threadId == null || macSession == null) {
+            if (sessionState.value.previewSource == null) {
+                watchNativeSession(null, null)
+            }
             sessionState.update {
                 if (it.syncedMacThreadId == null && it.syncedMacTranscript == null) it
                 else it.copy(syncedMacThreadId = null, syncedMacTranscript = null)
@@ -946,11 +950,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             return
         }
         val provider = macSession.providerKind ?: return
+        watchNativeSession(provider, macSession.id)
         if (sessionState.value.syncedMacThreadId != threadId) {
             sessionState.update { it.copy(syncedMacThreadId = threadId, syncedMacTranscript = null) }
         }
         macThreadSyncJob = pollSessionTranscript(
-            macSession, provider, idleDelayMs = 6_000L,
+            macSession, provider, idleDelayMs = 8_000L,
             isCurrent = { sessionState.value.syncedMacThreadId == threadId },
             isLive = {
                 sessionState.value.syncedMacTranscript?.isActive == true ||
@@ -963,6 +968,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun closeSessionPreview() {
         previewJob?.cancel()
+        if (sessionState.value.syncedMacThreadId == null) {
+            watchNativeSession(null, null)
+        }
         sessionState.update {
             if (it.previewSource == null) it
             else it.copy(

@@ -314,6 +314,7 @@ final class RadarStore: ObservableObject {
     var onStatusChange: ((String) -> Void)?
     var onConnectionLost, onRemoteNeedsPairing: (() -> Void)?
     var onKeepAwakeChange: ((Bool) -> Void)?
+    var onUpdatingChange: ((Bool) -> Void)?
 
     private let cache = ConditionalFetchCache(), failureLimit = 4
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
@@ -446,12 +447,12 @@ final class RadarStore: ObservableObject {
             guard let self, case .updated(let d) = out else { return }
             if self.updateAvailable != d.update_available { self.updateAvailable = d.update_available }
             if self.latestVersion != d.latest_version { self.latestVersion = d.latest_version }
-            if self.isUpdating != d.updating { self.isUpdating = d.updating }
+            if self.isUpdating != d.updating { self.isUpdating = d.updating; self.onUpdatingChange?(d.updating) }
         }
     }
 
     func applyUpdate() {
-        isUpdating = true
+        if !isUpdating { isUpdating = true; onUpdatingChange?(true) }
         sendJSON("update/apply") { [weak self] _, _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { self?.cache.invalidate("update"); self?.fetchUpdateStatus() }
         }
@@ -1616,7 +1617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var mainWindow: NSWindow?, webView: WKWebView?
     private let webDelegate = WebNavigationDelegate(), store = RadarStore()
     private let backendQueue = DispatchQueue(label: "local.nocap.backend"), backendStateLock = NSLock()
-    private var backendProcess: Process?, isTerminating = false, lastBackendRestart = Date.distantPast, lastUnreachableRecovery = Date.distantPast
+    private var backendProcess: Process?, isTerminating = false, isUpdateInProgress = false, lastBackendRestart = Date.distantPast, lastUnreachableRecovery = Date.distantPast
     private var notificationTimer, billingSyncTimer, apiCreditSyncTimer: Timer?, notificationInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isDrainingNotifications = false, isSystemAsleep = false, isScreenAsleep = false, isSessionLocked = false
@@ -1640,6 +1641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             self.backendQueue.async { if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 { self.lastBackendRestart = Date(); self.ensureBackendRunningLocked() } }
         }
         store.onKeepAwakeChange = { [weak self] keep in self?.updateSleepAssertion(keepAwake: keep); self?.refreshAdaptivePolling() }
+        store.onUpdatingChange = { [weak self] upd in guard let self else { return }; self.backendStateLock.lock(); self.isUpdateInProgress = upd; self.backendStateLock.unlock() }
         store.onRemoteNeedsPairing = { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) }
 
         backendQueue.asyncAfter(deadline: .now() + (hadDuplicates ? 0.25 : 0.0)) { [weak self] in
@@ -2206,7 +2208,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         switch health {
         case .ready, .portConflict: return
         case .stale(let pid):
-            backendStateLock.lock(); let cur = backendProcess; backendStateLock.unlock()
+            backendStateLock.lock(); let cur = backendProcess; let updating = isUpdateInProgress; backendStateLock.unlock()
+            if updating { return }
+            let upd = syncGet(NocapEndpoint.api("update/status"), timeout: 1.0)
+            if upd.status == 200, let d = upd.data, let s = try? JSONDecoder().decode(TRUpdateStatus.self, from: d), s.updating { return }
             if let proc = cur, proc.isRunning {
                 proc.terminate()
                 for _ in 0..<15 where proc.isRunning && !shouldAbortBackendWork() { Thread.sleep(forTimeInterval: 0.1) }

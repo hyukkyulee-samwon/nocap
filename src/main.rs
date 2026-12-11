@@ -1,6 +1,6 @@
 mod advisor; mod analytics; mod api_credits; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
-mod oauth; mod perks; mod providers; mod recap; mod remote; mod sessions;
+mod oauth; mod perks; mod providers; mod recap; mod remote; mod session_rich; mod sessions;
 mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
 
 use axum::{
@@ -560,16 +560,16 @@ async fn run_server() {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
-            let parent_exited = {
+            {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-                tokio::select! { _ = tokio::signal::ctrl_c() => false, _ = term.recv() => false, _ = wait_for_parent_exit() => true }
-            };
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {}, _ = wait_for_parent_exit() => {} }
+            }
             #[cfg(not(unix))]
-            let parent_exited = { let _ = tokio::signal::ctrl_c().await; false };
+            { let _ = tokio::signal::ctrl_c().await; }
             if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
             shutdown_state.harness.shutdown().await;
-            if parent_exited { shutdown_state.remote.stop().await; } else { shutdown_state.remote.shutdown_for_process_exit().await; }
+            shutdown_state.remote.shutdown_for_process_exit().await;
             shutdown_state.harness.shutdown().await;
         })
         .await

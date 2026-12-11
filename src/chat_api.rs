@@ -81,11 +81,12 @@ pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
 
 const RECENT_SESSIONS: usize = 90;
 const RECENT_CANDIDATES: usize = 1_200;
-const RECENT_SESSIONS_TTL: Duration = Duration::from_secs(3);
+const RECENT_SESSIONS_TTL: Duration = Duration::from_millis(1_500);
 const RECENT_WORKSPACES: usize = 24;
 const PREVIEW_CHARS: usize = 160;
-const TRANSCRIPT_MESSAGES: usize = 200;
-const TRANSCRIPT_MESSAGE_CHARS: usize = 16_000;
+const TRANSCRIPT_MESSAGES: usize = 300;
+const TRANSCRIPT_MESSAGE_CHARS: usize = 64_000;
+const TRANSCRIPT_TOOL_CHARS: usize = 4_000;
 
 #[derive(Default)]
 struct RecentCache(tokio::sync::Mutex<Option<(Instant, Arc<Vec<RemoteRecentSession>>)>>);
@@ -128,7 +129,8 @@ fn project_recent_session(s: crate::sessions::SessionSummary) -> Option<RemoteRe
         id: s.id, provider, title: s.title, cwd: s.cwd, project: s.project, model: s.model,
         updated_at: Some(s.updated_at.to_rfc3339()), resume_id, cli_resumable: s.cli_resumable,
         message_count: u32::try_from(s.message_count).unwrap_or(u32::MAX), preview,
-        status: s.status, live_activity: s.live_activity.map(|t| clip(&t, 96)),
+        status: s.status, turn_completed: s.turn_completed, live_activity: s.live_activity.map(|t| clip(&t, 96)),
+        revision: 0,
     })
 }
 
@@ -162,27 +164,69 @@ fn project_recent_cwds(sessions: &[RemoteRecentSession]) -> Vec<RecentWorkspace>
     out
 }
 
-fn project_transcript(detail: crate::sessions::SessionDetail, may_resume: impl Fn(Provider, &str) -> bool) -> Result<RemoteSessionTranscript, String> {
+pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_resume: impl Fn(Provider, &str) -> bool) -> Result<RemoteSessionTranscript, String> {
     let summary = detail.summary;
     let provider = map_provider(summary.provider);
     if summary.is_background_worker || summary.resume_id.as_deref().is_some_and(|id| !may_resume(provider, id)) {
         return Err("not_found".into());
     }
     let fallback_time = summary.updated_at.to_rfc3339();
-    let skipped = detail.messages.len().saturating_sub(TRANSCRIPT_MESSAGES);
-    let items = detail.messages.into_iter().enumerate().skip(skipped).filter(|(_, m)| !m.text.trim().is_empty()).map(|(i, m)| ChatItem {
-        id: format!("{}-{i}", summary.id), turn_id: None,
-        role: if m.role == "user" { ChatRole::User } else { ChatRole::Assistant },
-        kind: ChatItemKind::Message, text: clip(&m.text, TRANSCRIPT_MESSAGE_CHARS),
-        title: None, status: None, tool_name: None, command: None, cwd: None, diff: None,
-        parent_tool_use_id: None, plan_steps: Vec::new(), metadata: serde_json::Value::Null,
-        timestamp: m.timestamp.unwrap_or_else(|| fallback_time.clone()),
-    }).collect();
+    let items: Vec<ChatItem> = if !detail.items.is_empty() {
+        let skipped = detail.items.len().saturating_sub(TRANSCRIPT_MESSAGES);
+        detail.items.into_iter().skip(skipped).map(|mut it| {
+            let max_chars = match it.kind {
+                ChatItemKind::Message => TRANSCRIPT_MESSAGE_CHARS,
+                ChatItemKind::Reasoning => 16_000,
+                ChatItemKind::FileChange | ChatItemKind::Diff => 12_000,
+                _ => TRANSCRIPT_TOOL_CHARS,
+            };
+            if it.text.chars().count() > max_chars {
+                it.text = clip(&it.text, max_chars);
+            }
+            if it.timestamp.trim().is_empty() {
+                it.timestamp = fallback_time.clone();
+            }
+            it
+        }).collect()
+    } else {
+        let skipped = detail.messages.len().saturating_sub(TRANSCRIPT_MESSAGES);
+        detail.messages.into_iter().enumerate().skip(skipped).filter(|(_, m)| !m.text.trim().is_empty()).map(|(i, m)| ChatItem {
+            id: format!("{}-{i}", summary.id), turn_id: None,
+            role: if m.role == "user" { ChatRole::User } else { ChatRole::Assistant },
+            kind: ChatItemKind::Message, text: clip(&m.text, TRANSCRIPT_MESSAGE_CHARS),
+            title: None, status: None, tool_name: None, command: None, cwd: None, diff: None,
+            parent_tool_use_id: None, plan_steps: Vec::new(), metadata: serde_json::Value::Null,
+            timestamp: m.timestamp.unwrap_or_else(|| fallback_time.clone()),
+        }).collect()
+    };
     Ok(RemoteSessionTranscript {
         id: summary.id, provider, title: summary.title, cwd: summary.cwd, project: summary.project,
-        cli_resumable: summary.cli_resumable, status: summary.status,
-        live_activity: summary.live_activity.map(|s| clip(&s, 96)), updated_at: Some(fallback_time), items,
+        cli_resumable: summary.cli_resumable, status: summary.status, turn_completed: summary.turn_completed,
+        active_run: detail.active_run, live_activity: summary.live_activity.map(|s| clip(&s, 96)), updated_at: Some(fallback_time),
+        revision: detail.revision, latest_plan: detail.latest_plan, items,
     })
+}
+
+pub(crate) fn load_watched_transcript(
+    harness: &harness::HarnessManager,
+    provider: Provider,
+    session_id: &str,
+    enforce_remote_scope: bool,
+) -> Option<RemoteSessionTranscript> {
+    let kind = provider_kind(provider);
+    let detail = crate::sessions::get_session_detail(kind, session_id)?;
+    if enforce_remote_scope {
+        project_transcript(detail, |p, id| harness.may_resume(p, id)).ok()
+    } else {
+        let mut detail = detail;
+        // Desktop local WS can inspect any session including background/subagent transcripts.
+        detail.summary.is_background_worker = false;
+        project_transcript(detail, |_, _| true).ok()
+    }
+}
+
+pub(crate) fn watch_session_stamp(provider: Provider, session_id: &str) -> Option<(u128, u64, bool)> {
+    crate::sessions::session_watch_stamp(provider_kind(provider), session_id)
 }
 
 mod quota_projection {
@@ -342,6 +386,13 @@ fn remote_start_5h_error(error: crate::Start5hError) -> Result<RemoteActionReply
     }
 }
 
+fn native_session_watcher() -> harness::ws::SessionWatcher {
+    harness::ws::SessionWatcher {
+        stamp: Arc::new(watch_session_stamp),
+        load: Arc::new(load_watched_transcript),
+    }
+}
+
 impl RemoteBridge for AppRemoteBridge {
     fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async move { self.harness.probe_capabilities().await }) }
     fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> {
@@ -495,8 +546,9 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             let (auth, id) = (self.auth.clone(), dev.device_id.clone());
             let scope = move || auth.device(&id).map(|d| harness::RemoteScope { write: d.allow_write, approvals: d.allow_approvals });
-            harness::ws::serve_ws(socket, self.harness.clone(), self.cook_order(),
-                Some(harness::ws::WsDevice { id: dev.device_id, revocations: revoke_rx, scope: Box::new(scope) })).await;
+            harness::ws::serve_ws_with_watcher(socket, self.harness.clone(), self.cook_order(),
+                Some(harness::ws::WsDevice { id: dev.device_id, revocations: revoke_rx, scope: Box::new(scope) }),
+                Some(native_session_watcher())).await;
         })
     }
 }
@@ -506,7 +558,7 @@ pub async fn ws_chat(State(state): App, headers: HeaderMap, ws: WebSocketUpgrade
         return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
     }
     ws.max_message_size(2 * 1024 * 1024).on_upgrade(move |socket| async move {
-        harness::ws::serve_ws(socket, state.harness.clone(), project_cook_order(&state), None).await;
+        harness::ws::serve_ws_with_watcher(socket, state.harness.clone(), project_cook_order(&state), None, Some(native_session_watcher())).await;
     }).into_response()
 }
 
@@ -1016,7 +1068,9 @@ mod tests {
         crate::sessions::SessionMessage { role: role.into(), text: text.into(), timestamp: None, model: None }
     }
     fn detail(summary: SessionSummary, messages: Vec<crate::sessions::SessionMessage>) -> crate::sessions::SessionDetail {
-        crate::sessions::SessionDetail { summary, messages, active_run: false, last_run_error: None }
+        crate::sessions::SessionDetail {
+            summary, messages, items: Vec::new(), latest_plan: Vec::new(), revision: 0, active_run: false, last_run_error: None,
+        }
     }
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nocap-chat-api-{}", Uuid::new_v4()));
@@ -1114,7 +1168,7 @@ mod tests {
             id: "a".into(), provider: Provider::Codex, title: "title a".into(), cwd: Some("/work".into()),
             project: Some("project".into()), model: Some("m".into()), updated_at: Some("2023-11-14T22:13:20+00:00".into()),
             resume_id: "0199-abc".into(), cli_resumable: true, message_count: 3,
-            preview: Some("private assistant text".into()), status: "idle".into(), live_activity: None,
+            preview: Some("private assistant text".into()), status: "idle".into(), turn_completed: true, live_activity: None, revision: 0,
         });
         let preview = p[1].preview.as_deref().unwrap();
         assert!(!p[1].cli_resumable && p[1].project.as_deref() == Some("project") && preview.starts_with("line one 가") && preview.chars().count() == PREVIEW_CHARS + 1);

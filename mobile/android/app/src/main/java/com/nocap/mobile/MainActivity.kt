@@ -55,9 +55,17 @@ class MainActivity : ComponentActivity() {
 
     // A Wi-Fi/cellular switch leaves the old socket dead until a ping times out.
     // Telling the core right away lets it reconnect on the new network.
+    private var lastNetwork: Network? = null
     private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = studio.onNetworkChanged()
-        override fun onLost(network: Network) = studio.onNetworkChanged()
+        override fun onAvailable(network: Network) {
+            if (lastNetwork == network) return
+            lastNetwork = network
+            studio.onNetworkChanged()
+        }
+        override fun onLost(network: Network) {
+            if (lastNetwork == network) lastNetwork = null
+            studio.onNetworkChanged()
+        }
     }
     private var watchingNetwork = false
 
@@ -102,6 +110,9 @@ class MainActivity : ComponentActivity() {
         studio.onNetworkChanged()
         val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
         try {
+            // Seed with the current active network so an immediate callback for the already-active
+            // network is skipped, while an offline-to-online transition (null -> network) still wakes.
+            lastNetwork = connectivity.activeNetwork
             // Callbacks arrive on the main thread, where the view model keeps its state.
             connectivity.registerDefaultNetworkCallback(networkWatcher, Handler(Looper.getMainLooper()))
             watchingNetwork = true
@@ -114,6 +125,7 @@ class MainActivity : ComponentActivity() {
         studio.setForeground(false)
         if (watchingNetwork) {
             watchingNetwork = false
+            lastNetwork = null
             try {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkWatcher)
             } catch (_: IllegalArgumentException) {

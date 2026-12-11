@@ -14,7 +14,11 @@ if [[ "${1:-}" == --self-test ]]; then
   echo 'version = "0.0.1"' > "$fixture/Cargo.toml"
   bun() { :; }
   cargo() { :; }
-  osascript() { :; }
+  osascript_marker="$fixture/osascript.called"
+  osascript() {
+    touch "$osascript_marker"
+    return 0
+  }
   security() { return 1; }
   swiftc() {
     [[ "$1" == -target && "$2" == "$(uname -m)-apple-macos13.0" ]] || return 1
@@ -36,14 +40,14 @@ if [[ "${1:-}" == --self-test ]]; then
     esac
   }
   export -f bun cargo osascript security swiftc codesign
-  export NOCAP_CODESIGN_ID="" NOCAP_SKIP_APPLICATIONS_SYNC=1 fail_step
+  export NOCAP_CODESIGN_ID="" NOCAP_SKIP_APPLICATIONS_SYNC=1 fail_step osascript_marker
   for fail_step in compile server-sign sign verify; do
     if bash "$fixture/macos/build-app.sh"; then exit 1; fi
     [[ -f "$fixture/nocap.app/original" ]]
   done
   fail_step=none
   bash "$fixture/macos/build-app.sh"
-  [[ -f "$fixture/nocap.app/Contents/MacOS/nocap" && ! -e "$fixture/nocap.app/original" ]]
+  [[ -f "$fixture/nocap.app/Contents/MacOS/nocap" && ! -e "$fixture/nocap.app/original" && ! -e "$osascript_marker" ]]
   exit 0
 fi
 
@@ -63,7 +67,7 @@ trap 'rm -rf "$STAGING"' EXIT
 STAGED_APP="$STAGING/nocap.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources/web"
 
-cp "$ROOT/target/release/nocap" "$STAGED_APP/Contents/Resources/nocap-server"
+cp "${CARGO_TARGET_DIR:-$ROOT/target}/release/nocap" "$STAGED_APP/Contents/Resources/nocap-server"
 cp -R "$ROOT/web/dist" "$STAGED_APP/Contents/Resources/web/dist"
 if [ -f "$ROOT/macos/AppIcon.icns" ]; then
   cp "$ROOT/macos/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
@@ -159,7 +163,9 @@ if renamex_np(source, destination, UInt32(RENAME_SWAP)) != 0 {
 SWIFT
 }
 
-osascript -e 'if application id "local.nocap.app" is running then tell application id "local.nocap.app" to quit' 2>/dev/null || true
+if [ "${NOCAP_SKIP_QUIT:-0}" != "1" ] && [ "${NOCAP_SKIP_APPLICATIONS_SYNC:-0}" != "1" ]; then
+  osascript -e 'if application id "local.nocap.app" is running then tell application id "local.nocap.app" to quit' 2>/dev/null || true
+fi
 install_bundle "$STAGED_APP" "$APP"
 
 echo "Done! Built: $APP"

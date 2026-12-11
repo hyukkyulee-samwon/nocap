@@ -67,14 +67,19 @@ internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     speakingItemId: String? = null, onSpeakItem: ((ChatItem) -> Unit)? = null,
     externalWorking: Boolean = false, externalActivity: String? = null,
+    showWorkingFooter: Boolean = true,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
     val activeTurnId = snapshot?.thread?.activeTurnId
     val threadStatus = snapshot?.thread?.status?.lowercase().orEmpty()
-    val threadWorking = activeTurnId != null ||
+    val threadWorking = (activeTurnId != null && threadStatus != "idle") ||
         threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
     val isWorking = threadWorking || externalWorking
+    val fallbackPlan = remember(snapshot?.latestPlan, rows) {
+        val plan = snapshot?.latestPlan.orEmpty()
+        if (plan.isNotEmpty() && rows.none { group -> group.any { it.kind == "plan" } }) plan else emptyList()
+    }
     // Previews and side chats share the open screen's player, so only one reply can play at a time.
     val voice = LocalReplyVoice.current
     val playing = if (onSpeakItem != null) speakingItemId else voice?.speakingItemId
@@ -103,7 +108,8 @@ internal fun ChatCanvas(
 
     val list = rememberLazyListState()
     var expandedGroups by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 }
+    val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 } +
+        if (fallbackPlan.isNotEmpty()) 1 else 0
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
     var following by rememberSaveable { mutableStateOf(true) }
@@ -146,25 +152,50 @@ internal fun ChatCanvas(
                     val expanded = steps.size > 1 && id in expandedGroups
                     item(key = "row:$id") {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
-                            expanded = expanded, replyActions = replyActions) {
+                            expanded = expanded, isWorking = isWorking, replyActions = replyActions) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
                     }
                     if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
-                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, replyActions) }
+                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, isWorking, replyActions) }
+                    }
+                }
+                if (fallbackPlan.isNotEmpty()) {
+                    item(key = "fallback:plan") {
+                        ChatCard(skin) {
+                            Text(stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
+                            fallbackPlan.forEachIndexed { index, step -> PlanRow(index + 1, step, skin, isWorking) }
+                        }
                     }
                 }
                 item(key = 0) {
                     if (!isWorking && liveSummary == null) {
                         Spacer(Modifier.height(1.dp))
-                    } else {
+                    } else if (showWorkingFooter) {
                         LiveWorkingFooterCard(
                             skin = skin,
                             macLive = externalWorking && !threadWorking,
                             stopping = threadStatus == "stopping",
                             summary = liveSummary,
                         )
+                    } else if (isWorking && !focus.isNullOrBlank()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PulseDot(skin.accent, active = true)
+                            Text(
+                                focus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = skin.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.height(1.dp))
                     }
                 }
             }
@@ -303,7 +334,7 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin, speaking: Boole
 @Composable
 private fun ChatRow(
     steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
-    replyActions: @Composable (ChatItem) -> Unit, onToggle: () -> Unit,
+    isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit, onToggle: () -> Unit,
 ) {
     val item = steps.first()
     if (item.isFromUser) {
@@ -316,7 +347,7 @@ private fun ChatRow(
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin, replyActions) else StepGroup(steps, skin, expanded, onToggle)
+        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions) else StepGroup(steps, skin, expanded, onToggle)
     }
 }
 
@@ -351,7 +382,7 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
 }
 
 @Composable
-private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, replyActions: @Composable (ChatItem) -> Unit) {
+private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit) {
     when (item.kind) {
         "message" -> {
             if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
@@ -366,7 +397,7 @@ private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, replyActions: @
         "plan" -> ChatCard(skin) {
             Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
             if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
-            item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin) }
+            item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin, isWorking) }
         }
         else -> ChatCard(skin) {
             val error = item.kind == "error"
@@ -680,14 +711,14 @@ private fun RawDetails(metadata: JsonElement) {
 }
 
 @Composable
-private fun PlanRow(number: Int, step: PlanStep, skin: ProviderChatSkin) {
+private fun PlanRow(number: Int, step: PlanStep, skin: ProviderChatSkin, isWorking: Boolean) {
     val done = step.status.lowercase() in completedStatuses
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         // Marker and number sit in fixed-width slots so every step text starts on the same column.
         Box(Modifier.padding(top = 2.dp).size(18.dp), contentAlignment = Alignment.Center) {
             when {
                 done -> Icon(Icons.Default.Check, stringResource(R.string.status_done), Modifier.size(16.dp), tint = skin.accentInk)
-                isRunningStatus(step.status) -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = skin.accentInk)
+                isWorking && isRunningStatus(step.status) -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = skin.accentInk)
                 else -> Box(Modifier.size(9.dp).border(1.5.dp, skin.inkMuted, CircleShape))
             }
         }

@@ -164,7 +164,9 @@ impl RemoteBridge for Spy {
                 message_count: 4,
                 preview: None,
                 status: "idle".into(),
+                turn_completed: true,
                 live_activity: None,
+                revision: 0,
             }]
         })
     }
@@ -197,8 +199,12 @@ impl RemoteBridge for Spy {
                 project: Some("app".into()),
                 cli_resumable: false,
                 status: "idle".into(),
+                turn_completed: true,
+                active_run: false,
                 live_activity: None,
                 updated_at: Some("2026-12-05T00:00:00+00:00".into()),
+                revision: 1,
+                latest_plan: vec![],
                 items: vec![ChatItem {
                     id: "native-1-0".into(),
                     turn_id: None,
@@ -1304,7 +1310,7 @@ async fn bootstrap_and_sessions_list_recent_desktop_sessions_for_any_paired_devi
         "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
         "cwd": "/work/app", "project": "app", "model": "opus",
         "updated_at": "2026-12-05T00:00:00+00:00", "resume_id": "session-1",
-        "cli_resumable": true, "message_count": 4, "status": "idle"
+        "cli_resumable": true, "message_count": 4, "status": "idle", "turn_completed": true
     }]);
     let bootstrap = app
         .request("GET", "/api/remote/bootstrap", &headers, "")
@@ -1623,7 +1629,8 @@ async fn a_paired_device_reads_a_session_transcript_and_nothing_else_can() {
         json!({
             "id": "native-1", "provider": "claude", "title": "Fix the flaky test",
             "cwd": "/work/app", "project": "app", "cli_resumable": false,
-            "status": "idle", "updated_at": "2026-12-05T00:00:00+00:00",
+            "status": "idle", "turn_completed": true, "updated_at": "2026-12-05T00:00:00+00:00",
+            "revision": 1,
             "items": [{
                 "id": "native-1-0", "role": "user", "kind": "message",
                 "text": "why does it flake?", "timestamp": "2026-12-05T00:00:00+00:00"

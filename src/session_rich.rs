@@ -1,0 +1,1329 @@
+use crate::sessions::{clean_content_piece, extract_content_text, short_activity_path, unquote_json_str};
+use chat_protocol::{ChatItem, ChatItemKind, ChatRole, PlanStep};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
+
+pub(crate) const NATIVE_RICH_ITEMS_CAP: usize = 300;
+pub(crate) const NATIVE_MESSAGE_MAX_CHARS: usize = 64_000;
+pub(crate) const NATIVE_TOOL_OUTPUT_MAX_CHARS: usize = 4_000;
+pub(crate) const NATIVE_DIFF_MAX_CHARS: usize = 12_000;
+pub(crate) const NATIVE_REASONING_MAX_CHARS: usize = 16_000;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+fn is_active_status(status: Option<&str>) -> bool {
+    let Some(raw) = status else { return false };
+    matches!(
+        raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str(),
+        "inprogress" | "running" | "started" | "active" | "streaming" | "pending"
+    )
+}
+
+fn normalize_plan_status(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("pending").trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match s.as_str() {
+        "done" | "complete" | "completed" | "success" | "succeeded" => "completed".into(),
+        "in_progress" | "inprogress" | "running" | "active" | "started" => "in_progress".into(),
+        "failed" | "error" | "errored" => "failed".into(),
+        "skipped" | "cancelled" | "canceled" => "skipped".into(),
+        _ => "pending".into(),
+    }
+}
+
+/// Finalizes lingering in-progress steps and plan statuses when a native session is no longer live.
+pub(crate) fn finalize_items_for_state(
+    items: &mut [ChatItem],
+    latest_plan: &mut [PlanStep],
+    is_live: bool,
+    turn_completed: bool,
+) {
+    if is_live {
+        return;
+    }
+    let item_status = if turn_completed { "completed" } else { "stopped" };
+    let plan_status = if turn_completed { "completed" } else { "pending" };
+    for item in items.iter_mut() {
+        if is_active_status(item.status.as_deref()) {
+            item.status = Some(item_status.to_owned());
+        }
+        for step in &mut item.plan_steps {
+            if is_active_status(Some(&step.status)) {
+                step.status = plan_status.to_owned();
+            }
+        }
+    }
+    for step in latest_plan.iter_mut() {
+        if is_active_status(Some(&step.status)) {
+            step.status = plan_status.to_owned();
+        }
+    }
+}
+
+fn parse_maybe_json_value(v: &Value) -> Value {
+    if let Some(raw) = v.as_str() {
+        let t = raw.trim();
+        if (t.starts_with('[') || t.starts_with('{') || t.starts_with('"'))
+            && let Ok(parsed) = serde_json::from_str::<Value>(t)
+        {
+            return parsed;
+        }
+    }
+    v.clone()
+}
+
+fn ag_arg_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(unquote_json_str)
+}
+
+fn ag_arg_num(args: &Value, key: &str) -> Option<u64> {
+    match args.get(key)? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().trim_matches('"').parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn compact_params(obj: &Value, keys: &[&str]) -> Value {
+    let mut out = Map::new();
+    let Some(map) = obj.as_object() else { return Value::Object(out) };
+    for &k in keys {
+        let Some(v) = map.get(k) else { continue };
+        if let Some(s) = unquote_json_str(v) {
+            out.insert(k.to_owned(), Value::String(clip_chars(&s, 400)));
+        } else if let Some(n) = v.as_u64() {
+            out.insert(k.to_owned(), Value::Number(n.into()));
+        } else if let Some(b) = v.as_bool() {
+            out.insert(k.to_owned(), Value::Bool(b));
+        } else if let Some(arr) = v.as_array()
+            && k == "command"
+        {
+            let joined = arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+            if !joined.is_empty() {
+                out.insert(k.to_owned(), Value::String(clip_chars(&joined, 400)));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn build_hunk(old: &str, new: &str) -> Vec<String> {
+    fn split_lines(s: &str) -> Vec<&str> {
+        if s.is_empty() { Vec::new() } else { s.strip_suffix('\n').unwrap_or(s).split('\n').collect() }
+    }
+    let removed = split_lines(old);
+    let added = split_lines(new);
+    if removed.is_empty() && added.is_empty() {
+        return Vec::new();
+    }
+    let from = if removed.is_empty() { 0 } else { 1 };
+    let mut out = Vec::with_capacity(1 + removed.len() + added.len());
+    out.push(format!("@@ -{from},{} +1,{} @@", removed.len(), added.len()));
+    for line in removed {
+        out.push(format!("-{line}"));
+    }
+    for line in added {
+        out.push(format!("+{line}"));
+    }
+    out
+}
+
+fn build_unified_diff(path: &str, hunks: &[Vec<String>]) -> Option<String> {
+    if path.trim().is_empty() || hunks.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let mut lines = vec![format!("--- {path}"), format!("+++ {path}")];
+    for h in hunks {
+        lines.extend(h.iter().cloned());
+    }
+    let joined = lines.join("\n");
+    Some(clip_chars(&joined, NATIVE_DIFF_MAX_CHARS))
+}
+
+fn build_claude_structured_patch(result: &Value) -> Option<String> {
+    let path = result.get("filePath").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
+    let hunks = result.get("structuredPatch").and_then(Value::as_array)?;
+    let mut out = vec![format!("--- {path}"), format!("+++ {path}")];
+    for h in hunks {
+        let Some(lines) = h.get("lines").and_then(Value::as_array) else { continue };
+        let os = h.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
+        let ol = h.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
+        let ns = h.get("newStart").and_then(Value::as_u64).unwrap_or(1);
+        let nl = h.get("newLines").and_then(Value::as_u64).unwrap_or(0);
+        out.push(format!("@@ -{os},{ol} +{ns},{nl} @@"));
+        for l in lines {
+            if let Some(s) = l.as_str() {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    (out.len() > 2).then(|| clip_chars(&out.join("\n"), NATIVE_DIFF_MAX_CHARS))
+}
+
+fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut files = Vec::new();
+    let mut saw_header = false;
+    for line in raw.lines() {
+        if line == "*** Begin Patch" || line == "*** End Patch" || line == "*** End of File" {
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("*** Update File: ") {
+            let p = p.trim();
+            if !p.is_empty() {
+                files.push(p.to_owned());
+                out.push(format!("--- {p}"));
+                out.push(format!("+++ {p}"));
+                saw_header = true;
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("*** Add File: ") {
+            let p = p.trim();
+            if !p.is_empty() {
+                files.push(p.to_owned());
+                out.push("--- /dev/null".to_owned());
+                out.push(format!("+++ {p}"));
+                saw_header = true;
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("*** Delete File: ") {
+            let p = p.trim();
+            if !p.is_empty() {
+                files.push(p.to_owned());
+                out.push(format!("--- {p}"));
+                out.push("+++ /dev/null".to_owned());
+                saw_header = true;
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("*** Move to: ") {
+            let p = p.trim();
+            if !p.is_empty() {
+                if let Some(last) = out.last_mut().filter(|l| l.starts_with("+++ ")) {
+                    *last = format!("+++ {p}");
+                }
+                files.push(p.to_owned());
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            if line.trim() == "@@" || !line.contains("@@ -") {
+                out.push("@@ -1,1 +1,1 @@".to_owned());
+            } else {
+                out.push(line.to_owned());
+            }
+            continue;
+        }
+        if saw_header || line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
+            out.push(line.to_owned());
+        }
+    }
+    let diff = (!out.is_empty()).then(|| clip_chars(&out.join("\n"), NATIVE_DIFF_MAX_CHARS));
+    (diff, files)
+}
+
+fn value_to_output_text(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            // Codex often wraps command output inside a JSON string like {"output": "...", "metadata": {"exit_code": 0}}
+            if t.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(t) {
+                if let Some(inner) = obj.get("output").and_then(Value::as_str) {
+                    let inner_t = inner.trim();
+                    return (!inner_t.is_empty()).then(|| inner_t.to_owned());
+                }
+            }
+            Some(t.to_owned())
+        }
+        Value::Array(arr) => {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_owned());
+                    }
+                } else if let Some(s) = item.as_str() {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        parts.push(s.to_owned());
+                    }
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(map) => {
+            let stdout = map.get("stdout").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let stderr = map.get("stderr").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            if stdout.is_some() || stderr.is_some() {
+                let mut parts = Vec::new();
+                if let Some(s) = stdout { parts.push(s); }
+                if let Some(s) = stderr { parts.push(s); }
+                return Some(parts.join("\n"));
+            }
+            for k in ["output", "content", "text", "result", "error", "message"] {
+                if let Some(s) = map.get(k).and_then(value_to_output_text) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn codex_output_failed(val: &Value) -> bool {
+    let Some(raw) = val.as_str() else { return false };
+    let t = raw.trim();
+    if t.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(t) {
+        if obj.pointer("/metadata/exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0) {
+            return true;
+        }
+    }
+    t.lines().take(3).any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low.starts_with("process exited with code ") && !low.starts_with("process exited with code 0")
+            || low.starts_with("command exited with code ") && !low.starts_with("command exited with code 0")
+    })
+}
+
+fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
+    let parsed = parse_maybe_json_value(val);
+    let Some(arr) = parsed.as_array() else { return Vec::new() };
+    arr.iter()
+        .filter_map(|entry| {
+            let step = entry
+                .get("title")
+                .or_else(|| entry.get("step"))
+                .or_else(|| entry.get("content"))
+                .and_then(unquote_json_str)?;
+            let status = normalize_plan_status(
+                entry.get("status").and_then(unquote_json_str).as_deref(),
+            );
+            Some(PlanStep { step: clip_chars(&step, 240), status })
+        })
+        .collect()
+}
+
+enum PendingAgCall {
+    Item(String),
+    Ignored,
+}
+
+pub(crate) struct RichItemAcc {
+    session_id: String,
+    fallback_ts: String,
+    items: Vec<ChatItem>,
+    latest_plan: Vec<PlanStep>,
+    next_seq: usize,
+    turn_idx: usize,
+    pending_ag_calls: VecDeque<PendingAgCall>,
+    tool_id_map: HashMap<String, String>,
+    last_user_text: Option<String>,
+    last_assistant_text: Option<String>,
+}
+
+impl RichItemAcc {
+    pub(crate) fn new(session_id: String, fallback_ts: String) -> Self {
+        Self {
+            session_id,
+            fallback_ts,
+            items: Vec::with_capacity(64),
+            latest_plan: Vec::new(),
+            next_seq: 0,
+            turn_idx: 0,
+            pending_ag_calls: VecDeque::new(),
+            tool_id_map: HashMap::new(),
+            last_user_text: None,
+            last_assistant_text: None,
+        }
+    }
+
+    fn next_id(&mut self) -> String {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        format!("{}-r-{seq}", self.session_id)
+    }
+
+    fn current_turn_id(&self) -> String {
+        format!("turn-{}", self.turn_idx)
+    }
+
+    fn ts_or(&self, raw: Option<&str>) -> String {
+        raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| self.fallback_ts.clone())
+    }
+
+    fn finalize_earlier_in_progress(&mut self) {
+        for item in &mut self.items {
+            if is_active_status(item.status.as_deref()) {
+                item.status = Some("completed".into());
+            }
+        }
+    }
+
+    fn push_item(&mut self, item: ChatItem) -> String {
+        let id = item.id.clone();
+        self.items.push(item);
+        // Keep bounded memory on huge transcripts while retaining plenty of recent context.
+        const HARD_LIMIT: usize = NATIVE_RICH_ITEMS_CAP * 2;
+        if self.items.len() > HARD_LIMIT {
+            let drop_count = self.items.len() - NATIVE_RICH_ITEMS_CAP;
+            self.items.drain(..drop_count);
+        }
+        id
+    }
+
+    fn find_item_mut(&mut self, id: &str) -> Option<&mut ChatItem> {
+        self.items.iter_mut().rev().find(|it| it.id == id)
+    }
+
+    fn push_user_message(&mut self, text: String, ts: String, dedup: bool) {
+        if dedup && self.last_user_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.last_user_text = Some(text.clone());
+        self.last_assistant_text = None;
+        self.finalize_earlier_in_progress();
+        self.turn_idx += 1;
+        let id = self.next_id();
+        let turn_id = Some(self.current_turn_id());
+        self.push_item(ChatItem {
+            id,
+            turn_id,
+            role: ChatRole::User,
+            kind: ChatItemKind::Message,
+            text: clip_chars(&text, NATIVE_MESSAGE_MAX_CHARS),
+            title: None,
+            status: None,
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: Vec::new(),
+            metadata: Value::Null,
+            timestamp: ts,
+        });
+    }
+
+    fn push_assistant_message(&mut self, text: String, ts: String, dedup: bool) {
+        if dedup && self.last_assistant_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.last_assistant_text = Some(text.clone());
+        let id = self.next_id();
+        let turn_id = Some(self.current_turn_id());
+        self.push_item(ChatItem {
+            id,
+            turn_id,
+            role: ChatRole::Assistant,
+            kind: ChatItemKind::Message,
+            text: clip_chars(&text, NATIVE_MESSAGE_MAX_CHARS),
+            title: None,
+            status: Some("completed".into()),
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: Vec::new(),
+            metadata: Value::Null,
+            timestamp: ts,
+        });
+    }
+
+    fn push_plan(&mut self, steps: Vec<PlanStep>, ts: String) {
+        if steps.is_empty() {
+            return;
+        }
+        self.latest_plan = steps.clone();
+        // Update the existing Plan item in the current turn in-place if one exists (avoids 10 duplicate plan cards).
+        let turn_id = self.current_turn_id();
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .rev()
+            .take_while(|it| it.turn_id.as_deref() == Some(turn_id.as_str()))
+            .find(|it| it.kind == ChatItemKind::Plan)
+        {
+            existing.plan_steps = steps;
+            existing.timestamp = ts;
+            return;
+        }
+        let id = self.next_id();
+        self.push_item(ChatItem {
+            id,
+            turn_id: Some(turn_id),
+            role: ChatRole::Assistant,
+            kind: ChatItemKind::Plan,
+            text: String::new(),
+            title: Some("Plan".into()),
+            status: Some("completed".into()),
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: steps,
+            metadata: Value::Null,
+            timestamp: ts,
+        });
+    }
+
+    pub(crate) fn observe_antigravity_line(&mut self, line: &str) {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = self.ts_or(obj.get("created_at").or_else(|| obj.get("timestamp")).and_then(Value::as_str));
+
+        match kind {
+            "USER_INPUT" => {
+                if obj.get("source").and_then(Value::as_str).is_some_and(|s| s != "USER_EXPLICIT") {
+                    return;
+                }
+                if let Some(text) = obj.get("content").and_then(|c| extract_content_text(c, true)) {
+                    self.pending_ag_calls.clear();
+                    self.push_user_message(text, ts, false);
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                // 1) Reasoning / thinking
+                if let Some(thought) = obj.get("thinking").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
+                    let id = self.next_id();
+                    let turn_id = Some(self.current_turn_id());
+                    self.push_item(ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::Reasoning,
+                        text: clip_chars(&thought, NATIVE_REASONING_MAX_CHARS),
+                        title: Some("Thought".into()),
+                        status: Some("completed".into()),
+                        tool_name: None,
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: Value::Null,
+                        timestamp: ts.clone(),
+                    });
+                }
+
+                // 2) Tool calls
+                if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+                    const AG_PARAM_KEYS: &[&str] = &[
+                        "CommandLine", "toolSummary", "Path", "TargetFile", "StartLine", "EndLine",
+                        "Query", "Pattern", "query", "Url", "Role", "Action", "TaskId", "SearchPath",
+                        "DirectoryPath", "Description",
+                    ];
+                    for tc in calls {
+                        let name = tc.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let args = tc.get("args").unwrap_or(&Value::Null);
+                        match name {
+                            "update_focus" => {
+                                if let Some(focus) = ag_arg_str(args, "focus") {
+                                    let id = self.next_id();
+                                    let turn_id = Some(self.current_turn_id());
+                                    self.push_item(ChatItem {
+                                        id,
+                                        turn_id,
+                                        role: ChatRole::Assistant,
+                                        kind: ChatItemKind::Artifact,
+                                        text: clip_chars(&focus, 200),
+                                        title: Some("focus".into()),
+                                        status: Some("completed".into()),
+                                        tool_name: Some("update_focus".into()),
+                                        command: None,
+                                        cwd: None,
+                                        diff: None,
+                                        parent_tool_use_id: None,
+                                        plan_steps: Vec::new(),
+                                        metadata: json!({ "focus": true }),
+                                        timestamp: ts.clone(),
+                                    });
+                                }
+                                self.pending_ag_calls.push_back(PendingAgCall::Ignored);
+                            }
+                            "update_steps" => {
+                                if let Some(steps_val) = args.get("steps") {
+                                    let steps = parse_plan_steps(steps_val);
+                                    self.push_plan(steps, ts.clone());
+                                }
+                                self.pending_ag_calls.push_back(PendingAgCall::Ignored);
+                            }
+                            "notify_user" => {
+                                if let Some(msg) = ag_arg_str(args, "Message")
+                                    .or_else(|| ag_arg_str(args, "message"))
+                                    .and_then(|s| clean_content_piece(&s, false))
+                                {
+                                    self.push_assistant_message(msg, ts.clone(), true);
+                                }
+                                self.pending_ag_calls.push_back(PendingAgCall::Ignored);
+                            }
+                            "run_command" => {
+                                let cmd = ag_arg_str(args, "CommandLine");
+                                let summary = ag_arg_str(args, "toolSummary");
+                                let params = compact_params(args, AG_PARAM_KEYS);
+                                let id = self.next_id();
+                                let turn_id = Some(self.current_turn_id());
+                                let pushed = self.push_item(ChatItem {
+                                    id,
+                                    turn_id,
+                                    role: ChatRole::Assistant,
+                                    kind: ChatItemKind::Command,
+                                    text: String::new(),
+                                    title: summary.or_else(|| Some("run_command".into())),
+                                    status: Some("in_progress".into()),
+                                    tool_name: Some("run_command".into()),
+                                    command: cmd.map(|c| clip_chars(&c, 2000)),
+                                    cwd: ag_arg_str(args, "Cwd"),
+                                    diff: None,
+                                    parent_tool_use_id: None,
+                                    plan_steps: Vec::new(),
+                                    metadata: json!({ "tool_info": { "name": "run_command", "parameters": params } }),
+                                    timestamp: ts.clone(),
+                                });
+                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                            }
+                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+                                let path = ag_arg_str(args, "Path").or_else(|| ag_arg_str(args, "TargetFile"));
+                                let diff = path.as_deref().and_then(|p| {
+                                    if name == "multi_replace_file_content" {
+                                        let chunks = args.get("ReplacementChunks").map(parse_maybe_json_value);
+                                        let hunks: Vec<Vec<String>> = chunks
+                                            .as_ref()
+                                            .and_then(Value::as_array)
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .map(|c| {
+                                                        let old = ag_arg_str(c, "TargetContent").unwrap_or_default();
+                                                        let new = ag_arg_str(c, "ReplacementContent").unwrap_or_default();
+                                                        build_hunk(&old, &new)
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        build_unified_diff(p, &hunks)
+                                    } else {
+                                        let old = ag_arg_str(args, "Target")
+                                            .or_else(|| ag_arg_str(args, "TargetContent"))
+                                            .unwrap_or_default();
+                                        let new = ag_arg_str(args, "Replacement")
+                                            .or_else(|| ag_arg_str(args, "ReplacementContent"))
+                                            .or_else(|| ag_arg_str(args, "Content"))
+                                            .or_else(|| ag_arg_str(args, "CodeContent"))
+                                            .unwrap_or_default();
+                                        build_unified_diff(p, &[build_hunk(&old, &new)])
+                                    }
+                                });
+                                let params = compact_params(args, AG_PARAM_KEYS);
+                                let changes = path.as_deref().map(|p| vec![json!({ "path": p })]).unwrap_or_default();
+                                let id = self.next_id();
+                                let turn_id = Some(self.current_turn_id());
+                                let pushed = self.push_item(ChatItem {
+                                    id,
+                                    turn_id,
+                                    role: ChatRole::Assistant,
+                                    kind: ChatItemKind::FileChange,
+                                    text: String::new(),
+                                    title: path.as_deref().map(short_activity_path),
+                                    status: Some("in_progress".into()),
+                                    tool_name: Some(name.to_owned()),
+                                    command: None,
+                                    cwd: None,
+                                    diff,
+                                    parent_tool_use_id: None,
+                                    plan_steps: Vec::new(),
+                                    metadata: json!({
+                                        "tool_info": { "name": name, "parameters": params },
+                                        "changes": changes,
+                                    }),
+                                    timestamp: ts.clone(),
+                                });
+                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                            }
+                            "invoke_subagent" | "browser_subagent" => {
+                                let role = ag_arg_str(args, "Role")
+                                    .or_else(|| ag_arg_str(args, "TaskName"))
+                                    .unwrap_or_else(|| name.to_owned());
+                                let prompt = ag_arg_str(args, "Prompt").or_else(|| ag_arg_str(args, "Task")).unwrap_or_default();
+                                let params = compact_params(args, AG_PARAM_KEYS);
+                                let id = self.next_id();
+                                let turn_id = Some(self.current_turn_id());
+                                let pushed = self.push_item(ChatItem {
+                                    id,
+                                    turn_id,
+                                    role: ChatRole::Assistant,
+                                    kind: ChatItemKind::Subagent,
+                                    text: clip_chars(&prompt, 1600),
+                                    title: Some(clip_chars(&role, 120)),
+                                    status: Some("in_progress".into()),
+                                    tool_name: Some(name.to_owned()),
+                                    command: None,
+                                    cwd: None,
+                                    diff: None,
+                                    parent_tool_use_id: None,
+                                    plan_steps: Vec::new(),
+                                    metadata: json!({ "tool_info": { "name": name, "parameters": params } }),
+                                    timestamp: ts.clone(),
+                                });
+                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                            }
+                            _ => {
+                                let mut params = compact_params(args, AG_PARAM_KEYS);
+                                if let Some(m) = params.as_object_mut() {
+                                    if let Some(s) = ag_arg_num(args, "StartLine") { m.insert("StartLine".into(), s.into()); }
+                                    if let Some(e) = ag_arg_num(args, "EndLine") { m.insert("EndLine".into(), e.into()); }
+                                }
+                                let id = self.next_id();
+                                let turn_id = Some(self.current_turn_id());
+                                let pushed = self.push_item(ChatItem {
+                                    id,
+                                    turn_id,
+                                    role: ChatRole::Assistant,
+                                    kind: ChatItemKind::ToolCall,
+                                    text: String::new(),
+                                    title: None,
+                                    status: Some("in_progress".into()),
+                                    tool_name: Some(name.to_owned()),
+                                    command: None,
+                                    cwd: None,
+                                    diff: None,
+                                    parent_tool_use_id: None,
+                                    plan_steps: Vec::new(),
+                                    metadata: json!({ "tool_info": { "name": name, "parameters": params } }),
+                                    timestamp: ts.clone(),
+                                });
+                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                            }
+                        }
+                    }
+                }
+
+                // 3) Assistant visible prose content
+                if let Some(text) = obj.get("content").and_then(|c| extract_content_text(c, false)) {
+                    self.push_assistant_message(text, ts, true);
+                }
+            }
+            "GENERIC" => {
+                let raw_status = obj.get("status").and_then(Value::as_str).unwrap_or("DONE");
+                let status = match raw_status.to_ascii_uppercase().as_str() {
+                    "ERROR" | "FAILED" => "failed",
+                    "DENIED" => "denied",
+                    "CANCELLED" | "CANCELED" => "stopped",
+                    "RUNNING" | "PENDING" => "in_progress",
+                    _ => "completed",
+                };
+                let output = obj
+                    .get("content")
+                    .and_then(value_to_output_text)
+                    .or_else(|| obj.get("tool_result").and_then(value_to_output_text));
+                if let Some(PendingAgCall::Item(item_id)) = self.pending_ag_calls.pop_front()
+                    && let Some(item) = self.find_item_mut(&item_id)
+                {
+                    item.status = Some(status.to_owned());
+                    if let Some(out) = output {
+                        let clipped = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                        if item.kind == ChatItemKind::FileChange && item.diff.is_some() && status != "failed" {
+                            // Keep unified diff clean without cluttering with boilerplate "Edited file" text.
+                        } else if item.kind == ChatItemKind::Subagent && !item.text.is_empty() {
+                            item.text = clip_chars(&format!("{}\n\n---\n{clipped}", item.text), NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                        } else {
+                            item.text = clipped;
+                        }
+                    }
+                }
+            }
+            "ERROR_MESSAGE" => {
+                if let Some(text) = obj.get("content").and_then(value_to_output_text) {
+                    let id = self.next_id();
+                    let turn_id = Some(self.current_turn_id());
+                    self.push_item(ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::System,
+                        kind: ChatItemKind::Error,
+                        text: clip_chars(&text, NATIVE_TOOL_OUTPUT_MAX_CHARS),
+                        title: Some("Error".into()),
+                        status: Some("failed".into()),
+                        tool_name: None,
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: Value::Null,
+                        timestamp: ts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe_claude_line(&mut self, line: &str) {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
+        if obj.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = self.ts_or(obj.get("timestamp").and_then(Value::as_str));
+
+        if kind == "system" {
+            if obj.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                let id = self.next_id();
+                self.push_item(ChatItem {
+                    id,
+                    turn_id: Some(self.current_turn_id()),
+                    role: ChatRole::System,
+                    kind: ChatItemKind::Artifact,
+                    text: String::new(),
+                    title: Some("compact_boundary".into()),
+                    status: None,
+                    tool_name: None,
+                    command: None,
+                    cwd: None,
+                    diff: None,
+                    parent_tool_use_id: None,
+                    plan_steps: Vec::new(),
+                    metadata: Value::Null,
+                    timestamp: ts,
+                });
+            }
+            return;
+        }
+
+        if !matches!(kind, "user" | "assistant") {
+            return;
+        }
+        let Some(msg) = obj.get("message") else { return };
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or(kind);
+        let content = msg.get("content").unwrap_or(&Value::Null);
+        let parent_tool_use_id = obj.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_owned);
+
+        if role == "user" {
+            if let Some(arr) = content.as_array() {
+                let tool_use_result = obj.get("toolUseResult");
+                for block in arr {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(tuid) = block.get("tool_use_id").and_then(Value::as_str) else { continue };
+                    let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                    let output = block
+                        .get("content")
+                        .and_then(value_to_output_text)
+                        .or_else(|| tool_use_result.and_then(value_to_output_text));
+                    if let Some(item_id) = self.tool_id_map.get(tuid).cloned()
+                        && let Some(item) = self.find_item_mut(&item_id)
+                    {
+                        item.status = Some(if is_err { "failed" } else { "completed" }.into());
+                        if let Some(tur) = tool_use_result
+                            && let Some(patch) = build_claude_structured_patch(tur)
+                        {
+                            item.diff = Some(patch);
+                        }
+                        if let Some(out) = output
+                            && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || is_err)
+                        {
+                            item.text = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                        }
+                    }
+                }
+            }
+            if let Some(text) = extract_content_text(content, true) {
+                self.push_user_message(text, ts, false);
+            }
+            return;
+        }
+
+        // Assistant turn
+        const CLAUDE_INPUT_KEYS: &[&str] = &[
+            "file_path", "notebook_path", "path", "command", "pattern", "query", "url",
+            "description", "skill", "prompt", "subagent_type",
+        ];
+        if let Some(s) = content.as_str() {
+            if let Some(text) = clean_content_piece(s, false) {
+                self.push_assistant_message(text, ts, false);
+            }
+            return;
+        }
+        let Some(arr) = content.as_array() else { return };
+        for block in arr {
+            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+            match btype {
+                "thinking" => {
+                    if let Some(thought) = block
+                        .get("thinking")
+                        .or_else(|| block.get("text"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| clean_content_piece(s, false))
+                    {
+                        let id = self.next_id();
+                        let turn_id = Some(self.current_turn_id());
+                        self.push_item(ChatItem {
+                            id,
+                            turn_id,
+                            role: ChatRole::Assistant,
+                            kind: ChatItemKind::Reasoning,
+                            text: clip_chars(&thought, NATIVE_REASONING_MAX_CHARS),
+                            title: Some("Thinking".into()),
+                            status: Some("completed".into()),
+                            tool_name: None,
+                            command: None,
+                            cwd: None,
+                            diff: None,
+                            parent_tool_use_id: parent_tool_use_id.clone(),
+                            plan_steps: Vec::new(),
+                            metadata: Value::Null,
+                            timestamp: ts.clone(),
+                        });
+                    }
+                }
+                "tool_use" => {
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let tool_use_id = block.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let input = block.get("input").unwrap_or(&Value::Null);
+                    if name == "TodoWrite" {
+                        if let Some(todos) = input.get("todos") {
+                            let steps = parse_plan_steps(todos);
+                            self.push_plan(steps, ts.clone());
+                        }
+                        continue;
+                    }
+                    let compact_in = compact_params(input, CLAUDE_INPUT_KEYS);
+                    let meta = json!({
+                        "tool_use_id": tool_use_id,
+                        "input": compact_in,
+                        "tool_input": compact_in,
+                    });
+                    let id = self.next_id();
+                    let turn_id = Some(self.current_turn_id());
+                    let item = match name {
+                        "Bash" => ChatItem {
+                            id,
+                            turn_id,
+                            role: ChatRole::Assistant,
+                            kind: ChatItemKind::Command,
+                            text: String::new(),
+                            title: input.get("description").and_then(Value::as_str).map(|s| clip_chars(s, 120)),
+                            status: Some("in_progress".into()),
+                            tool_name: Some("Bash".into()),
+                            command: input.get("command").and_then(Value::as_str).map(|s| clip_chars(s, 2000)),
+                            cwd: None,
+                            diff: None,
+                            parent_tool_use_id: parent_tool_use_id.clone(),
+                            plan_steps: Vec::new(),
+                            metadata: meta,
+                            timestamp: ts.clone(),
+                        },
+                        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+                            let fp = input
+                                .get("file_path")
+                                .or_else(|| input.get("notebook_path"))
+                                .and_then(Value::as_str);
+                            let diff = fp.and_then(|p| {
+                                let hunks: Vec<Vec<String>> = if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+                                    edits
+                                        .iter()
+                                        .map(|e| {
+                                            build_hunk(
+                                                e.get("old_string").and_then(Value::as_str).unwrap_or(""),
+                                                e.get("new_string").and_then(Value::as_str).unwrap_or(""),
+                                            )
+                                        })
+                                        .collect()
+                                } else {
+                                    let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
+                                    let new = input
+                                        .get("new_string")
+                                        .or_else(|| input.get("content"))
+                                        .or_else(|| input.get("new_source"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    vec![build_hunk(old, new)]
+                                };
+                                build_unified_diff(p, &hunks)
+                            });
+                            let changes = fp.map(|p| vec![json!({ "path": p })]).unwrap_or_default();
+                            ChatItem {
+                                id,
+                                turn_id,
+                                role: ChatRole::Assistant,
+                                kind: ChatItemKind::FileChange,
+                                text: String::new(),
+                                title: fp.map(short_activity_path),
+                                status: Some("in_progress".into()),
+                                tool_name: Some(name.to_owned()),
+                                command: None,
+                                cwd: None,
+                                diff,
+                                parent_tool_use_id: parent_tool_use_id.clone(),
+                                plan_steps: Vec::new(),
+                                metadata: json!({
+                                    "tool_use_id": tool_use_id,
+                                    "input": compact_in,
+                                    "tool_input": compact_in,
+                                    "changes": changes,
+                                }),
+                                timestamp: ts.clone(),
+                            }
+                        }
+                        "Task" | "Agent" => ChatItem {
+                            id,
+                            turn_id,
+                            role: ChatRole::Assistant,
+                            kind: ChatItemKind::Subagent,
+                            text: input.get("prompt").and_then(Value::as_str).map(|s| clip_chars(s, 1600)).unwrap_or_default(),
+                            title: input.get("description").and_then(Value::as_str).map(|s| clip_chars(s, 120)),
+                            status: Some("in_progress".into()),
+                            tool_name: Some(name.to_owned()),
+                            command: None,
+                            cwd: None,
+                            diff: None,
+                            parent_tool_use_id: parent_tool_use_id.clone(),
+                            plan_steps: Vec::new(),
+                            metadata: meta,
+                            timestamp: ts.clone(),
+                        },
+                        _ => ChatItem {
+                            id,
+                            turn_id,
+                            role: ChatRole::Assistant,
+                            kind: ChatItemKind::ToolCall,
+                            text: String::new(),
+                            title: None,
+                            status: Some("in_progress".into()),
+                            tool_name: Some(name.to_owned()),
+                            command: None,
+                            cwd: None,
+                            diff: None,
+                            parent_tool_use_id: parent_tool_use_id.clone(),
+                            plan_steps: Vec::new(),
+                            metadata: meta,
+                            timestamp: ts.clone(),
+                        },
+                    };
+                    let pushed = self.push_item(item);
+                    if let Some(tuid) = tool_use_id {
+                        self.tool_id_map.insert(tuid, pushed);
+                    }
+                }
+                "text" => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
+                        self.push_assistant_message(text, ts.clone(), false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn observe_codex_line(&mut self, line: &str) {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(p) = obj.get("payload") else { return };
+        let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = self.ts_or(obj.get("timestamp").and_then(Value::as_str));
+
+        const CODEX_ARG_KEYS: &[&str] = &[
+            "cmd", "command", "workdir", "cwd", "path", "file_path", "query", "pattern",
+            "description", "toolSummary", "prompt", "url",
+        ];
+
+        match (kind, ptype) {
+            ("event_msg", "user_message") => {
+                if let Some(text) = p.get("message").and_then(Value::as_str).and_then(|s| clean_content_piece(s, true)) {
+                    self.push_user_message(text, ts, true);
+                }
+            }
+            ("response_item", "message") => {
+                let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+                if (role == "user" || role == "assistant")
+                    && let Some(text) = p.get("content").and_then(|c| extract_content_text(c, role == "user"))
+                {
+                    if role == "user" {
+                        self.push_user_message(text, ts, true);
+                    } else {
+                        self.push_assistant_message(text, ts, true);
+                    }
+                }
+            }
+            ("event_msg", "agent_message") => {
+                if let Some(text) = p.get("message").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
+                    self.push_assistant_message(text, ts, true);
+                }
+            }
+            ("response_item", "reasoning") | ("event_msg", "agent_reasoning") => {
+                let mut parts = Vec::new();
+                if let Some(sum) = p.get("summary").and_then(Value::as_array) {
+                    for s in sum {
+                        if let Some(t) = s.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            parts.push(t.to_owned());
+                        }
+                    }
+                }
+                if parts.is_empty()
+                    && let Some(t) = p
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| clean_content_piece(s, false))
+                        .or_else(|| p.get("content").and_then(value_to_output_text))
+                {
+                    parts.push(t);
+                }
+                if !parts.is_empty() {
+                    let id = self.next_id();
+                    let turn_id = Some(self.current_turn_id());
+                    self.push_item(ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::Reasoning,
+                        text: clip_chars(&parts.join("\n\n"), NATIVE_REASONING_MAX_CHARS),
+                        title: Some("Thought".into()),
+                        status: Some("completed".into()),
+                        tool_name: None,
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: Value::Null,
+                        timestamp: ts,
+                    });
+                }
+            }
+            ("response_item", "function_call" | "custom_tool_call") => {
+                let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if name.is_empty() {
+                    return;
+                }
+                let call_id = p.get("call_id").and_then(Value::as_str).map(str::to_owned);
+                let raw_args = p.get("arguments").or_else(|| p.get("input")).unwrap_or(&Value::Null);
+                let parsed_args = parse_maybe_json_value(raw_args);
+
+                if name == "update_plan" {
+                    if let Some(plan) = parsed_args.get("plan") {
+                        let steps = parse_plan_steps(plan);
+                        self.push_plan(steps, ts);
+                    }
+                    return;
+                }
+
+                let id = self.next_id();
+                let turn_id = Some(self.current_turn_id());
+                let item = if name == "apply_patch" {
+                    let raw_patch = raw_args
+                        .as_str()
+                        .or_else(|| parsed_args.get("input").and_then(Value::as_str))
+                        .or_else(|| parsed_args.get("patch").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let (diff, files) = codex_patch_to_unified_diff(raw_patch);
+                    let changes: Vec<Value> = files.iter().map(|f| json!({ "path": f })).collect();
+                    let title = files.first().map(|f| short_activity_path(f));
+                    ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::FileChange,
+                        text: String::new(),
+                        title,
+                        status: Some("in_progress".into()),
+                        tool_name: Some("apply_patch".into()),
+                        command: None,
+                        cwd: None,
+                        diff,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: json!({ "changes": changes }),
+                        timestamp: ts,
+                    }
+                } else if matches!(name, "exec_command" | "shell" | "shell_command" | "run_command" | "local_shell") {
+                    let cmd = parsed_args
+                        .get("cmd")
+                        .or_else(|| parsed_args.get("command"))
+                        .and_then(|v| match v {
+                            Value::String(s) => Some(s.clone()),
+                            Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                            _ => None,
+                        });
+                    let cwd = parsed_args
+                        .get("workdir")
+                        .or_else(|| parsed_args.get("cwd"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let compact = compact_params(&parsed_args, CODEX_ARG_KEYS);
+                    ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::Command,
+                        text: String::new(),
+                        title: parsed_args.get("description").and_then(Value::as_str).map(|s| clip_chars(s, 120)),
+                        status: Some("in_progress".into()),
+                        tool_name: Some(name.to_owned()),
+                        command: cmd.map(|c| clip_chars(&c, 2000)),
+                        cwd,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: json!({ "arguments": compact }),
+                        timestamp: ts,
+                    }
+                } else if matches!(name, "spawn_agent" | "subagent" | "invoke_subagent") {
+                    let prompt = parsed_args
+                        .get("message")
+                        .or_else(|| parsed_args.get("prompt"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let compact = compact_params(&parsed_args, CODEX_ARG_KEYS);
+                    ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::Subagent,
+                        text: clip_chars(prompt, 1600),
+                        title: parsed_args.get("agent_type").and_then(Value::as_str).map(str::to_owned),
+                        status: Some("in_progress".into()),
+                        tool_name: Some(name.to_owned()),
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: json!({ "arguments": compact }),
+                        timestamp: ts,
+                    }
+                } else {
+                    let compact = compact_params(&parsed_args, CODEX_ARG_KEYS);
+                    ChatItem {
+                        id,
+                        turn_id,
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::ToolCall,
+                        text: String::new(),
+                        title: None,
+                        status: Some("in_progress".into()),
+                        tool_name: Some(name.to_owned()),
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: json!({ "arguments": compact }),
+                        timestamp: ts,
+                    }
+                };
+                let pushed = self.push_item(item);
+                if let Some(cid) = call_id {
+                    self.tool_id_map.insert(cid, pushed);
+                }
+            }
+            ("response_item", "local_shell_call") => {
+                let call_id = p.get("call_id").and_then(Value::as_str).map(str::to_owned);
+                let cmd = p.pointer("/action/command").and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                    _ => None,
+                });
+                let cwd = p.pointer("/action/working_directory").and_then(Value::as_str).map(str::to_owned);
+                let id = self.next_id();
+                let pushed = self.push_item(ChatItem {
+                    id,
+                    turn_id: Some(self.current_turn_id()),
+                    role: ChatRole::Assistant,
+                    kind: ChatItemKind::Command,
+                    text: String::new(),
+                    title: None,
+                    status: Some("in_progress".into()),
+                    tool_name: Some("local_shell".into()),
+                    command: cmd.map(|c| clip_chars(&c, 2000)),
+                    cwd,
+                    diff: None,
+                    parent_tool_use_id: None,
+                    plan_steps: Vec::new(),
+                    metadata: Value::Null,
+                    timestamp: ts,
+                });
+                if let Some(cid) = call_id {
+                    self.tool_id_map.insert(cid, pushed);
+                }
+            }
+            ("response_item", "web_search_call") => {
+                let query = p.pointer("/action/query").and_then(Value::as_str).unwrap_or("");
+                if !query.is_empty() {
+                    let id = self.next_id();
+                    self.push_item(ChatItem {
+                        id,
+                        turn_id: Some(self.current_turn_id()),
+                        role: ChatRole::Assistant,
+                        kind: ChatItemKind::ToolCall,
+                        text: String::new(),
+                        title: None,
+                        status: Some("completed".into()),
+                        tool_name: Some("web_search".into()),
+                        command: None,
+                        cwd: None,
+                        diff: None,
+                        parent_tool_use_id: None,
+                        plan_steps: Vec::new(),
+                        metadata: json!({ "type": "webSearch", "query": clip_chars(query, 240) }),
+                        timestamp: ts,
+                    });
+                }
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                let Some(cid) = p.get("call_id").and_then(Value::as_str) else { return };
+                let out_val = p.get("output").unwrap_or(&Value::Null);
+                let failed = codex_output_failed(out_val);
+                let output = value_to_output_text(out_val);
+                if let Some(item_id) = self.tool_id_map.get(cid).cloned()
+                    && let Some(item) = self.find_item_mut(&item_id)
+                {
+                    item.status = Some(if failed { "failed" } else { "completed" }.into());
+                    if let Some(out) = output
+                        && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || failed)
+                    {
+                        item.text = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                    }
+                }
+            }
+            ("event_msg", "task_complete") => {
+                self.finalize_earlier_in_progress();
+            }
+            ("event_msg", "turn_aborted") => {
+                for item in &mut self.items {
+                    if is_active_status(item.status.as_deref()) {
+                        item.status = Some("stopped".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> (Vec<ChatItem>, Vec<PlanStep>) {
+        if self.items.len() > NATIVE_RICH_ITEMS_CAP {
+            let drop_count = self.items.len() - NATIVE_RICH_ITEMS_CAP;
+            self.items.drain(..drop_count);
+        }
+        (self.items, self.latest_plan)
+    }
+}

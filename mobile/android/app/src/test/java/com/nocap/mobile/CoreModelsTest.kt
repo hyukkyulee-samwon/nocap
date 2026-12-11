@@ -1547,6 +1547,22 @@ class CoreModelsTest {
         assertFalse(legacy.isActive)
         assertNull(legacy.liveActivity)
         assertNull(legacy.updatedAt)
+
+        val completed = WireJson.decodeFromString<RemoteSessionTranscript>("""{
+            "id":"transcript","provider":"antigravity","title":"Mac chat",
+            "status":"active","turn_completed":true,"revision":42,
+            "latest_plan":[{"step":"Verify","status":"completed"}]
+        }""")
+        assertFalse(completed.isActive)
+        assertEquals(42uL, completed.revision)
+        assertEquals(1, completed.latestPlan.size)
+
+        val ui = WireJson.decodeFromString<MobileUiState>("""{
+            "version":5,"watched_session":{"id":"conv-1","provider":"antigravity","title":"AG","status":"recent","turn_completed":true,"revision":9}
+        }""")
+        assertEquals("conv-1", ui.watchedSession?.id)
+        assertEquals(9uL, ui.watchedSession?.revision)
+        assertFalse(ui.watchedSession?.isActive == true)
     }
 
     @Test fun inboxPromotesOnlyActiveSameProviderTwinsAndKeepsApprovalsFirst() {

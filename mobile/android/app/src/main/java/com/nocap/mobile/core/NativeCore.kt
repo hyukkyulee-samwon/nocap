@@ -15,6 +15,7 @@ object NativeCore {
     @JvmStatic external fun nativePairReplacing(endpoint: String, inviteCode: String, deviceName: String, replaceBearer: String): String
     @JvmStatic external fun nativeSendCommand(handle: Long, commandJson: String): Boolean
     @JvmStatic external fun nativeSelectThread(handle: Long, threadId: String)
+    @JvmStatic external fun nativeWatchSession(handle: Long, provider: String, sessionId: String)
     @JvmStatic external fun nativeDrainState(handle: Long): String
     @JvmStatic external fun nativeDestroy(handle: Long)
     // Wakes the reconnect loop after a Wi-Fi/cellular change or a return to foreground.
