@@ -71,31 +71,34 @@ internal fun ChatCanvas(
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
-    val activeTurnId = snapshot?.thread?.activeTurnId
+    val latestTurnId = remember(snapshot?.items) { snapshot?.items?.lastOrNull { it.turnId != null }?.turnId }
+    val activeTurnId = if (externalWorking) latestTurnId else snapshot?.thread?.activeTurnId
     val threadStatus = snapshot?.thread?.status?.lowercase().orEmpty()
-    val threadWorking = (activeTurnId != null && threadStatus != "idle") ||
+    val threadWorking = (activeTurnId != null && threadStatus !in setOf("idle", "error")) ||
         threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
     val isWorking = threadWorking || externalWorking
-    val fallbackPlan = remember(snapshot?.latestPlan, rows) {
+    val planTurnId = if (isWorking) activeTurnId ?: latestTurnId else latestTurnId
+    val fallbackPlan = remember(snapshot?.latestPlan, rows, planTurnId) {
         val plan = snapshot?.latestPlan.orEmpty()
-        if (plan.isNotEmpty() && rows.none { group -> group.any { it.kind == "plan" } }) plan else emptyList()
+        plan.takeUnless { rows.any { group ->
+            group.any { it.kind == "plan" && it.planSteps.isNotEmpty() && it.turnId == planTurnId }
+        } }.orEmpty()
     }
     // Previews and side chats share the open screen's player, so only one reply can play at a time.
     val voice = LocalReplyVoice.current
     val playing = if (onSpeakItem != null) speakingItemId else voice?.speakingItemId
     val speak = onSpeakItem ?: voice?.let { controller -> { item: ChatItem -> controller.speak(item.id, item.text) } }
     val replyActions: @Composable (ChatItem) -> Unit = { item ->
-        val streaming = item.status.isNullOrBlank() && item.turnId == activeTurnId &&
+        val streaming = isWorking && item.status.isNullOrBlank() && item.turnId == activeTurnId &&
             (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping"))
         if (!streaming && VoiceText.isCompletedReply(item)) {
             ReplyActions(item, skin, speaking = playing == item.id, onSpeak = speak)
         }
     }
-    val focus = remember(snapshot?.items, activeTurnId) { TranscriptRules.activeFocus(snapshot?.items.orEmpty(), activeTurnId) }
-    val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking) {
-        if (isWorking) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else focus
+    val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking, showWorkingFooter) {
+        if (isWorking && showWorkingFooter) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else null
     }
-    if (rows.isEmpty() && !isWorking && liveSummary == null) {
+    if (rows.isEmpty() && fallbackPlan.isEmpty() && !isWorking) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -148,17 +151,20 @@ internal fun ChatCanvas(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 rows.forEachIndexed { index, steps ->
-                    val id = steps.first().id
+                    val first = steps.first()
+                    val id = first.id
+                    // groupSteps only combines items from the same turn.
+                    val stepWorking = isWorking && (activeTurnId == null || first.turnId == null || first.turnId == activeTurnId)
                     val expanded = steps.size > 1 && id in expandedGroups
                     item(key = "row:$id") {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
-                            expanded = expanded, isWorking = isWorking, replyActions = replyActions) {
+                            expanded = expanded, isWorking = stepWorking, replyActions = replyActions) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
                     }
                     if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
-                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, isWorking, replyActions) }
+                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, stepWorking, replyActions) }
                     }
                 }
                 if (fallbackPlan.isNotEmpty()) {
@@ -170,30 +176,13 @@ internal fun ChatCanvas(
                     }
                 }
                 item(key = 0) {
-                    if (!isWorking && liveSummary == null) {
-                        Spacer(Modifier.height(1.dp))
-                    } else if (showWorkingFooter) {
+                    if (showWorkingFooter && isWorking) {
                         LiveWorkingFooterCard(
                             skin = skin,
                             macLive = externalWorking && !threadWorking,
                             stopping = threadStatus == "stopping",
                             summary = liveSummary,
                         )
-                    } else if (isWorking && !focus.isNullOrBlank()) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            PulseDot(skin.accent, active = true)
-                            Text(
-                                focus,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = skin.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     } else {
                         Spacer(Modifier.height(1.dp))
                     }
@@ -347,14 +336,14 @@ private fun ChatRow(
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions) else StepGroup(steps, skin, expanded, onToggle)
+        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions) else StepGroup(steps, skin, expanded, isWorking, onToggle)
     }
 }
 
 @Composable
-private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, onToggle: () -> Unit) {
+private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, isWorking: Boolean, onToggle: () -> Unit) {
     val counts = remember(steps) { ToolCallRules.countSteps(steps) }
-    val active = steps.lastOrNull { isRunningStatus(it.status) }
+    val active = if (isWorking) steps.lastOrNull { isRunningStatus(it.status) } else null
     val finished = steps.all { it.status?.lowercase() in completedStatuses }
     val parts = listOfNotNull(
         pluralStringResource(if (finished) R.plurals.chat_steps_done else R.plurals.chat_steps, steps.size, steps.size),
@@ -369,7 +358,8 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
         shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PulseDot(if (steps.any { it.status?.lowercase() in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse, active != null)
+            PulseDot(if (steps.any { it.status?.lowercase() in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse,
+                active = isWorking && !expanded && active != null)
             Column(Modifier.weight(1f)) {
                 Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelLarge)
                 if (active != null) Text(active.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(active)
@@ -390,10 +380,10 @@ private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Bool
             MarkdownText(item.text, style = skin.prose, skin = skin)
             replyActions(item)
         }
-        "reasoning" -> ReasoningStep(item, skin)
-        "tool_call", "subagent" -> ToolStep(item, skin)
-        "command" -> CommandStep(item, skin)
-        "diff", "file_change" -> ChangeStep(item, skin)
+        "reasoning" -> ReasoningStep(item, skin, isWorking)
+        "tool_call", "subagent" -> ToolStep(item, skin, isWorking)
+        "command" -> CommandStep(item, skin, isWorking)
+        "diff", "file_change" -> ChangeStep(item, skin, isWorking)
         "plan" -> ChatCard(skin) {
             Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
             if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
@@ -466,9 +456,9 @@ private fun Chevron(expanded: Boolean, tint: Color) {
 
 /** A spinner while the step runs, otherwise a status word. Failures are tinted. */
 @Composable
-private fun StepStatus(status: String?, skin: ProviderChatSkin, spinner: Boolean = true) {
+private fun StepStatus(status: String?, skin: ProviderChatSkin, isWorking: Boolean, spinner: Boolean = true) {
     if (isRunningStatus(status)) {
-        if (spinner) CircularProgressIndicator(Modifier.padding(horizontal = 2.dp).size(12.dp), strokeWidth = 1.5.dp, color = skin.inkMuted)
+        if (isWorking && spinner) CircularProgressIndicator(Modifier.padding(horizontal = 2.dp).size(12.dp), strokeWidth = 1.5.dp, color = skin.inkMuted)
     } else statusLabel(status)?.let {
         Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 1,
             color = if (status?.lowercase() in failedStatuses) MaterialTheme.colorScheme.error else skin.inkMuted)
@@ -492,7 +482,7 @@ private fun InlineBody(skin: ProviderChatSkin, content: @Composable ColumnScope.
 @Composable
 private fun StepCard(
     skin: ProviderChatSkin, title: String, detail: String?, status: String?, expanded: Boolean?, onToggle: () -> Unit,
-    monoDetail: Boolean = false, body: @Composable ColumnScope.() -> Unit,
+    isWorking: Boolean, monoDetail: Boolean = false, body: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(onClick = onToggle, enabled = expanded != null, modifier = Modifier.fillMaxWidth(), shape = skin.cardShape, color = skin.card,
         contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
@@ -502,12 +492,12 @@ private fun StepCard(
                 PulseDot(when (status?.lowercase()) {
                     in failedStatuses -> MaterialTheme.colorScheme.error
                     else -> skin.pulse
-                }, active = isRunningStatus(status))
+                }, active = isWorking && isRunningStatus(status))
                 Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Text(detail.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelMedium, fontFamily = if (monoDetail) FontFamily.Monospace else null)
-                StepStatus(status, skin, spinner = false)
+                StepStatus(status, skin, isWorking, spinner = false)
                 if (expanded != null) Chevron(expanded, skin.inkMuted)
             }
             if (expanded == true) {
@@ -525,7 +515,7 @@ private fun StepCard(
 @Composable
 private fun TreeStep(
     skin: ProviderChatSkin, tool: String, argument: String?, status: String?, result: String?, expanded: Boolean?,
-    onToggle: () -> Unit, body: @Composable ColumnScope.() -> Unit,
+    onToggle: () -> Unit, isWorking: Boolean, body: @Composable ColumnScope.() -> Unit,
 ) {
     val failed = status?.lowercase() in failedStatuses
     val dot = when {
@@ -537,7 +527,7 @@ private fun TreeStep(
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null, onClick = onToggle)
             .padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PulseDot(dot, active = isRunningStatus(status), Modifier.padding(top = 3.dp))
+                PulseDot(dot, active = isWorking && isRunningStatus(status), Modifier.padding(top = 3.dp))
                 Text(buildAnnotatedString {
                     withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(tool) }
                     if (!argument.isNullOrEmpty()) withStyle(SpanStyle(color = skin.inkMuted)) { append("($argument)") }
@@ -556,14 +546,14 @@ private fun TreeStep(
 
 /** The line under a Claude Code tool call: its state while running, else the first line of what came back. */
 @Composable
-private fun treeResult(status: String?, output: String): String? {
-    if (isRunningStatus(status)) return statusLabel(status)
+private fun treeResult(status: String?, output: String, isWorking: Boolean): String? {
+    if (isRunningStatus(status)) return if (isWorking) statusLabel(status) else null
     val (line, more) = remember(output) { ToolCallRules.firstLine(output) } ?: return statusLabel(status)
     return if (more > 0) "$line  … +$more" else line
 }
 
 @Composable
-private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
+private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val label = thoughtLabel(skin.provider)
     val detail = item.title?.takeIf { it !in genericReasoningTitles }
@@ -578,7 +568,7 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
                     Text(it, Modifier.weight(1f, fill = false), color = skin.inkMuted.copy(alpha = .75f), maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
                 }
-                StepStatus(item.status.takeIf { isRunningStatus(it) }, skin)
+                StepStatus(item.status.takeIf { isRunningStatus(it) }, skin, isWorking)
                 if (expanded != null) Chevron(expanded, skin.inkMuted)
             }
             if (expanded == true) InlineBody(skin, body)
@@ -594,32 +584,32 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin) {
                     Text(label, color = skin.accentInk, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont)
                     Text(detail.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelMedium)
-                    StepStatus(item.status.takeIf { isRunningStatus(it) }, skin)
+                    StepStatus(item.status.takeIf { isRunningStatus(it) }, skin, isWorking)
                     if (expanded != null) Chevron(expanded, skin.inkMuted)
                 }
                 if (expanded == true) CompositionLocalProvider(LocalContentColor provides skin.inkMuted) { body() }
             }
         }
-        StepStyle.Card -> StepCard(skin, label, detail, item.status.takeIf { isRunningStatus(it) }, expanded, { open = !open }, body = body)
+        StepStyle.Card -> StepCard(skin, label, detail, item.status.takeIf { isRunningStatus(it) }, expanded, { open = !open }, isWorking, body = body)
     }
 }
 
 @Composable
-private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
+private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
     val name = item.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(item)
         ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
     // Claude reports an edit as a tool call. It reads as the change it made, like any other provider's diff.
     val patch = remember(item) { ToolCallRules.itemDiff(item) }
     val details = remember(item) { ToolCallRules.details(item) }
     if (patch != null && details.output.isBlank() && details.durationSeconds == null) {
-        ChangeBlock(patch, name, item.status, skin, treeVerb = if (item.toolName == "Write") "Write" else "Update")
+        ChangeBlock(patch, name, item.status, skin, isWorking, treeVerb = if (item.toolName == "Write") "Write" else "Update")
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val argument = remember(item) { ToolCallRules.argument(details.command, item.metadata) }
     val expanded = open.takeIf { item.hasStepBody }
     val body: @Composable ColumnScope.() -> Unit = {
-        patch?.let { ChangeBlock(it, name, item.status, skin) }
+        patch?.let { ChangeBlock(it, name, item.status, skin, isWorking) }
         StepBody(item, name, details)
     }
     when (skin.stepStyle) {
@@ -632,18 +622,18 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin) {
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Text(argument.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                StepStatus(item.status, skin)
+                StepStatus(item.status, skin, isWorking)
                 if (expanded != null) Chevron(expanded, skin.inkMuted)
             }
             if (expanded == true) InlineBody(skin, body)
         }
-        StepStyle.Tree -> TreeStep(skin, name, argument, item.status, treeResult(item.status, details.output), expanded, { open = !open }, body)
-        StepStyle.Card -> StepCard(skin, name, argument, item.status, expanded, { open = !open }, body = body)
+        StepStyle.Tree -> TreeStep(skin, name, argument, item.status, treeResult(item.status, details.output, isWorking), expanded, { open = !open }, isWorking, body)
+        StepStyle.Card -> StepCard(skin, name, argument, item.status, expanded, { open = !open }, isWorking, body = body)
     }
 }
 
 @Composable
-private fun CommandStep(item: ChatItem, skin: ProviderChatSkin) {
+private fun CommandStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
     val details = remember(item) { ToolCallRules.details(item) }
     val command = details.command ?: item.title ?: stringResource(R.string.command)
     val body: @Composable ColumnScope.() -> Unit = {
@@ -660,19 +650,19 @@ private fun CommandStep(item: ChatItem, skin: ProviderChatSkin) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val line = remember(command) { command.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: command }
     if (skin.stepStyle == StepStyle.Tree) {
-        TreeStep(skin, "Bash", line, item.status, treeResult(item.status, details.output), open, { open = !open }, body)
-    } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, monoDetail = true, body = body)
+        TreeStep(skin, "Bash", line, item.status, treeResult(item.status, details.output, isWorking), open, { open = !open }, isWorking, body)
+    } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, isWorking, monoDetail = true, body = body)
 }
 
 @Composable
-private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
+private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
     val detail = remember(item) { ToolCallRules.details(item) }
     val diff = remember(item) { ToolCallRules.itemDiff(item) }
     val title = item.title ?: stringResource(if (item.kind == "file_change") R.string.file_change else R.string.diff)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         detail.summary?.takeIf { it != title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         ToolOperands(detail)
-        if (diff != null) ChangeBlock(diff, title, item.status, skin) else Text(title, style = MaterialTheme.typography.labelLarge)
+        if (diff != null) ChangeBlock(diff, title, item.status, skin, isWorking) else Text(title, style = MaterialTheme.typography.labelLarge)
         detail.output.takeIf { it.isNotBlank() && it != diff }?.let { CodeBlock(it) }
         detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
     }
@@ -680,7 +670,7 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin) {
 
 /** A change in the active skin's form. [treeVerb] is Claude Code's word for it: "Update" for an edit, "Write" for a new file. */
 @Composable
-private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, treeVerb: String = "Update") {
+private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, isWorking: Boolean, treeVerb: String = "Update") {
     when (skin.stepStyle) {
         StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = "Edited") }
         StepStyle.Tree -> {
@@ -691,7 +681,7 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
                 else -> stringResource(R.string.diff_files, summary.files.size)
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}) {}
+                TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}, isWorking) {}
                 Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffText(diff, summary) } }
             }
         }

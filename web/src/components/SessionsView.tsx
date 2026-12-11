@@ -81,7 +81,7 @@ const sessionKey = (s: SessionSummary) => `${s.provider}:${s.id}`;
 const baseName = (p?: string | null) => p?.split('/').filter(Boolean).pop() ?? '';
 const holds = (r: ChatRow, k: string | null, lid: string | null) => r.key === k || (!!lid && r.thread?.thread_id === lid);
 const usesNativeApi = (s?: ProviderSettings) => !!s?.api_credit_account_id && s.provider !== 'claude';
-const isActiveThread = (t: HarnessThreadSummary) => !!t.active_turn_id || t.status === 'running' || t.status === 'needs_approval' || t.status === 'stopping';
+const isActiveThread = (t: HarnessThreadSummary) => (!!t.active_turn_id && t.status !== 'idle' && t.status !== 'error') || t.status === 'running' || t.status === 'needs_approval' || t.status === 'stopping';
 const steerTurnId = (t?: HarnessThreadSummary, c?: ProviderCapabilities) => (c?.supports_steer && (t?.status === 'running' || t?.status === 'needs_approval') ? t.active_turn_id : undefined);
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 class Notice extends Error {}
@@ -353,6 +353,22 @@ const ProviderPills = ({ provider, accounts, privacy, ko, onActivateCodex, rate 
   </span>
 );
 
+function mergeWatchedSession(row: SessionSummary, watched: RemoteSessionTranscript | null): SessionSummary {
+  if (!watched || row.provider !== watched.provider || row.id !== watched.id || (row.revision ?? 0) > (watched.revision ?? 0)) return row;
+  const status = (watched.status === 'active' && watched.turn_completed ? 'recent' : watched.status) as SessionSummary['status'];
+  const updated = watched.updated_at ?? row.updated_at, activity = watched.live_activity ?? null;
+  const completed = !!watched.turn_completed;
+  if (row.status === status && row.updated_at === updated && (row.live_activity ?? null) === activity &&
+      row.turn_completed === completed && row.revision === watched.revision) return row;
+  return { ...row, revision: watched.revision, status, updated_at: updated, live_activity: activity, turn_completed: completed };
+}
+
+function hasCurrentPlan(items: ChatItem[], activeTurnId?: string) {
+  let turn = activeTurnId;
+  for (let i = items.length - 1; !turn && i >= 0; i--) turn = items[i].turn_id;
+  return items.some(item => item.turn_id === turn && item.kind === 'plan' && item.plan_steps?.length);
+}
+
 interface Workspace {
   voice: ReturnType<typeof useVoice>; voiceSubmit: React.RefObject<((id: string | null) => void) | null>;
   voiceSteerHandoff: React.RefObject<HarnessThreadSummary | null>; ko: boolean; privacy: boolean; onToast: (m: string) => void;
@@ -363,6 +379,7 @@ interface Workspace {
   setDraftsByKey: React.Dispatch<React.SetStateAction<Record<string, string>>>; setDraftFor: (k: string, u: React.SetStateAction<string>) => void;
   rememberPrior: (id: string, m: SessionMessage[]) => void; privacyRef: React.RefObject<boolean>; command: ReturnType<typeof useCommandId>; reloadSessions: () => void;
   watchedTranscript: RemoteSessionTranscript | null;
+  watchEnded: boolean;
 }
 const CLOSED_FIND: FindState = { open: false, nonce: 0, pane: 'a', key: null };
 
@@ -444,22 +461,19 @@ export default function SessionsView({
     return s ? { provider: s.provider, sessionId: s.id } : null;
   }, [focusKey, primaryKey, sessionByKey]);
   const stream = useHarnessStream(liveA, extraThreads, clearMissingThread, isVisible, watchedArchive), command = useCommandId();
-  useEffect(() => {
-    const wt = stream.watchedTranscript;
-    if (!wt) return;
+  const watchedRef = useRef(stream.watchedTranscript);
+  useLayoutEffect(() => {
+    const watched = stream.watchedTranscript;
+    watchedRef.current = watched;
+    if (!watched) return;
     setSessions(prev => {
-      let changed = false;
-      const next = prev.map(s => {
-        if (s.provider !== wt.provider || s.id !== wt.id) return s;
-        const nextStatus = (wt.status === 'active' && !wt.turn_completed ? 'active' : wt.status === 'active' ? 'recent' : wt.status) as SessionSummary['status'];
-        const nextUpdated = wt.updated_at ?? s.updated_at;
-        const nextActivity = wt.live_activity ?? null;
-        const nextDone = wt.turn_completed ?? s.turn_completed;
-        if (s.status === nextStatus && s.updated_at === nextUpdated && (s.live_activity ?? null) === nextActivity && s.turn_completed === nextDone) return s;
-        changed = true;
-        return { ...s, status: nextStatus, updated_at: nextUpdated, live_activity: nextActivity, turn_completed: nextDone };
-      });
-      return changed ? next : prev;
+      const index = prev.findIndex(s => s.provider === watched.provider && s.id === watched.id);
+      if (index < 0) return prev;
+      const merged = mergeWatchedSession(prev[index], watched);
+      if (merged === prev[index]) return prev;
+      const next = prev.slice();
+      next[index] = merged;
+      return next;
     });
   }, [stream.watchedTranscript]);
   const threadById = useMemo(() => new Map(stream.threads.map(t => [t.thread_id, t])), [stream.threads]);
@@ -507,7 +521,8 @@ export default function SessionsView({
     const req = { showAgents }; sessionsRequest.current = req;
     try {
       const all = await api.getSessions(120, showAgents); if (req !== sessionsRequest.current) return;
-      const list = showAgents ? all : all.filter(s => !s.is_background_worker); setSessions(list);
+      const list = (showAgents ? all : all.filter(s => !s.is_background_worker)).map(s => mergeWatchedSession(s, watchedRef.current));
+      setSessions(list);
       if (!didInitialSelectRef.current) {
         didInitialSelectRef.current = true;
         setPrimaryKey(p => (liveIdOf(p) || (p && list.some(s => sessionKey(s) === p)) ? p : (() => { const r = list.find(s => s.status === 'active') ?? list[0]; return r ? sessionKey(r) : null; })()));
@@ -628,8 +643,8 @@ export default function SessionsView({
     voice, voiceSubmit, voiceSteerHandoff, ko, privacy, onToast, accounts, onActivateCodex, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, setDraftsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
-    watchedTranscript: stream.watchedTranscript,
-  }), [voice, ko, privacy, onToast, accounts, onActivateCodex, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, observedModels, creditControlsFor, archivedSettingsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+    watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
+  }), [voice, ko, privacy, onToast, accounts, onActivateCodex, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusDiff = useMemo(() => (diffOpen && !sideVisible && !privacy ? turnDiff(focusSnapshot) : ''), [diffOpen, sideVisible, privacy, focusSnapshot]);
   const commentOnLine = useCallback(({ file, line, comment }: DiffLineComment) => {
@@ -941,19 +956,23 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   useEffect(() => { void loadDetail(!opened.current); opened.current = true; }, [summary.updated_at, loadDetail]);
   const liveTranscript = workspace.watchedTranscript && workspace.watchedTranscript.provider === provider && workspace.watchedTranscript.id === sessionId
     ? workspace.watchedTranscript : null;
-  const preferLive = !!liveTranscript && (liveTranscript.revision ?? 0) >= (detail?.revision ?? 0);
+  const liveRevision = liveTranscript?.revision ?? 0, detailRevision = detail?.revision ?? 0;
+  const preferLive = !!liveTranscript && (!detail || liveRevision > detailRevision ||
+    (liveRevision === detailRevision && !workspace.watchEnded));
   const richItems = preferLive ? liveTranscript.items : (detail?.items ?? []);
   const latestPlan = preferLive ? (liveTranscript.latest_plan ?? []) : (detail?.latest_plan ?? []);
   const liveStatus = preferLive ? liveTranscript.status : (detail?.summary.status ?? summary.status);
   const liveTurnCompleted = preferLive ? !!liveTranscript.turn_completed : !!(detail?.summary.turn_completed ?? summary.turn_completed);
-  const detailIsLive = (liveStatus === 'active' && !liveTurnCompleted) || !!detail?.active_run;
+  const effectiveActiveRun = preferLive ? !!liveTranscript.active_run : !!detail?.active_run;
+  const detailIsLive = (liveStatus === 'active' && !liveTurnCompleted) || effectiveActiveRun;
   const activeTurnId = detailIsLive ? richItems[richItems.length - 1]?.turn_id : undefined;
-  const wsActive = !!liveTranscript && workspace.connected;
+  const wsActive = !!liveTranscript && workspace.connected && !workspace.watchEnded;
   useEffect(() => {
     const sync = () => { if (!document.hidden && !wsActive) void loadDetail(false); };
-    const timer = detailIsLive && !wsActive ? window.setInterval(sync, 2500) : undefined;
+    const timer = !wsActive && (detailIsLive || workspace.watchEnded)
+      ? window.setInterval(sync, detailIsLive ? 2500 : 6000) : undefined;
     window.addEventListener('focus', sync); return () => { clearInterval(timer); window.removeEventListener('focus', sync); };
-  }, [detailIsLive, wsActive, loadDetail]);
+  }, [detailIsLive, wsActive, workspace.watchEnded, loadDetail]);
   useEffect(() => {
     if (!detail && !liveTranscript) return;
     const first = !painted.current; painted.current = true;
@@ -1008,7 +1027,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const handleStopRun = async () => {
     if (stopping) return; setStopping(true);
     try {
-      if (linkedThread?.active_turn_id && cap?.supports_interrupt) { await interruptThread(command, linkedThread, ko); await refreshStream(); return; }
+      if (linkedActive && linkedThread?.active_turn_id && cap?.supports_interrupt) { await interruptThread(command, linkedThread, ko); await refreshStream(); return; }
       await api.stopSessionRun({ provider, session_id: sessionId }); if (!mounted.current) return;
       setDetail(p => (p ? { ...p, active_run: false } : p)); onToast(L(ko, 'Stopped active run.', '실행을 중단했습니다.'));
       window.setTimeout(() => { if (mounted.current) void loadDetail(false); }, 500);
@@ -1021,7 +1040,17 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     return w?.remaining_percent != null ? { status: maskIdentity(acc.label, privacy), window_label: `${wk ? L(ko, 'Wk', '주간') : L(ko, '5h remaining', '5시간 잔여')} ${Math.round(w.remaining_percent)}%`, resets_at: w.resets_at ?? undefined } : undefined;
   }, [provider, accounts, privacy, ko]);
   const activeWriter = !!detail?.last_run_error && (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') || detail.last_run_error.includes('already has an active writer'));
-  const sessionMd = () => (detail ? formatMd(detail.summary.title, detail.summary.provider_name, detail.messages, privacy, { project: detail.summary.project, model: detail.summary.model, updatedAt: detail.summary.updated_at }) : '');
+  const messages = useMemo(() => {
+    if (preferLive) {
+      const liveMessages = richItems.flatMap((item): SessionMessage[] =>
+        item.kind === 'message' && (item.role === 'user' || item.role === 'assistant')
+          ? [{ role: item.role, text: item.text, timestamp: item.timestamp, model: null }] : []);
+      if (liveMessages.length && (liveRevision > detailRevision || liveMessages.length >= (detail?.messages.length ?? 0))) return liveMessages;
+    }
+    return detail?.messages ?? [];
+  }, [preferLive, richItems, liveRevision, detailRevision, detail?.messages]);
+  const sessionMd = () => formatMd(preferLive ? liveTranscript.title : summary.title, summary.provider_name, messages, privacy,
+    { project: summary.project, model: summary.model, updatedAt: (preferLive && liveTranscript.updated_at) || summary.updated_at });
   return <section data-provider-skin={provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col">
     <PaneHeader chrome={chrome} ko={ko} privacy={privacy} provider={provider} nativeApi={usesNativeApi(settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
       title={privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title)} cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at}
@@ -1029,9 +1058,9 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
         {linkedThread && <button type="button" disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detail.messages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/>{L(ko, 'View live', '라이브 보기')} <ArrowUpRight size={11}/></button>}</>}>
       {!settings.api_credit_account_id && <ProviderPills provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={provider === 'claude' ? archiveRate : undefined}/>}
       <TranscriptTools chrome={chrome} ko={ko}/>
-      {detail && detail.messages.length > 0 && <>
+      {messages.length > 0 && <>
         <ToolBtn label={L(ko, 'Copy as Markdown', 'Markdown 복사')} className={paneTool + ' hidden @[600px]:inline-flex'} onClick={async () => { const md = sessionMd(); if (!md) return; try { await navigator.clipboard.writeText(md); onToast(L(ko, 'Copied as Markdown.', '대화를 Markdown으로 복사했습니다.')); } catch { onToast(L(ko, 'Copy failed', '복사 실패')); } }}><FileText size={14}/></ToolBtn>
-        <ToolBtn label={L(ko, 'Download .md', '.md 내보내기')} className={paneTool + ' hidden @[600px]:inline-flex'} onClick={() => { const md = sessionMd(); if (!detail || !md) return; const n = fileNameFor(privacy ? detail.summary.provider : detail.summary.title); downloadMd(n, md); onToast(L(ko, `Saved ${n}.md`, `${n}.md 저장됨`)); }}><Download size={14}/></ToolBtn>
+        <ToolBtn label={L(ko, 'Download .md', '.md 내보내기')} className={paneTool + ' hidden @[600px]:inline-flex'} onClick={() => { const md = sessionMd(); if (!md) return; const n = fileNameFor(privacy ? provider : summary.title); downloadMd(n, md); onToast(L(ko, `Saved ${n}.md`, `${n}.md 저장됨`)); }}><Download size={14}/></ToolBtn>
       </>}
       <ToolBtn label={L(ko, 'Sync conversation', '새로고침')} className={paneTool + ' hidden @[480px]:inline-flex'} onClick={() => { workspace.reloadSessions(); void loadDetail(false); }}><RefreshCw size={13}/></ToolBtn>
       {!settings.api_credit_account_id && <ToolBtn label={provider === 'antigravity' ? L(ko, 'Open Antigravity app', 'Antigravity 앱 열기') : L(ko, `Open in ${summary.provider_name}`, `${summary.provider_name}에서 열기`)} disabled={launching} onClick={() => void handleOpenApp()}><ArrowUpRight size={15}/></ToolBtn>}
@@ -1039,13 +1068,13 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="py-6 pb-10">
       {loadingDetail && !detail && !liveTranscript ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading conversation...', '대화 불러오는 중...')}</div>
         : loadError && !detail && !liveTranscript ? <div role="alert" className="py-24 text-center text-xs text-[var(--danger-ink)]"><p>{L(ko, 'Could not load this conversation.', '대화를 불러올 수 없습니다.')}</p><button type="button" className={paneTool} onClick={() => void loadDetail(true)}>{L(ko, 'Retry', '다시 시도')}</button></div>
-        : !richItems.length && !(detail?.messages.length) ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'No messages found.', '표시할 메시지가 없습니다.')}</div>
+        : !richItems.length && !messages.length ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'No messages found.', '표시할 메시지가 없습니다.')}</div>
         : <div className="space-y-5">
           {!privacy && richItems.length > 0 ? <>
             <ChatItemRenderer items={richItems} provider={provider} ko={ko} streaming={detailIsLive} activeTurnId={activeTurnId}/>
-            {latestPlan.length > 0 && !richItems.some(i => i.kind === 'plan') && <div className="pl-10"><PlanCard steps={latestPlan} ko={ko}/></div>}
-          </> : <Transcript messages={detail?.messages ?? []} provider={provider} ko={ko} redacted={privacy} streaming={detailIsLive}/>}
-          {detail?.active_run && <div className="flex flex-wrap items-center gap-2 pl-10">
+            {latestPlan.length > 0 && !hasCurrentPlan(richItems, activeTurnId) && <div className="pl-10"><PlanCard steps={latestPlan} ko={ko} streaming={detailIsLive}/></div>}
+          </> : <Transcript messages={messages} provider={provider} ko={ko} redacted={privacy} streaming={detailIsLive}/>}
+          {effectiveActiveRun && <div className="flex flex-wrap items-center gap-2 pl-10">
             <div className="inline-flex items-center gap-2 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
             <button type="button" disabled={stopping} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
           </div>}
@@ -1060,12 +1089,12 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     </div>}
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
     <StudioComposer workspace={workspace} chrome={chrome} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? summary.model} cap={cap} allowModelInput={!linkedThread}
-      billingDisabled={linkedActive || !!detail?.active_run || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
+      billingDisabled={linkedActive || effectiveActiveRun || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
       onContinueInCli={canContinueInCli ? () => { if (!launching) { setLaunching(true); void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(() => { if (mounted.current) setLaunching(false); }); } } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       onSettingsChange={async next => { if (linkedThread) rememberThread(await api.updateHarnessSettings(linkedThread.thread_id, next)); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: next })); }}
       canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={handleOpenApp}
-      onStop={detail?.active_run || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined} stopDisabled={stopping || launching || linkedThread?.status === 'stopping'}/>
+      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined} stopDisabled={stopping || launching || linkedThread?.status === 'stopping'}/>
   </section>;
 });
 
@@ -1133,7 +1162,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         : <>
           {!timeline.prior.length && !snapshot.items.length && !pendingApprovals.length && thread && <div className="py-16 text-center"><ProviderMark provider={thread.provider} size={32} className="mx-auto mb-4 text-[var(--ink)]"/><h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || L(ko, 'New conversation', '새 대화')}</p></div>}
           <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
-          {!!snapshot.latest_plan.length && !snapshot.items.some(i => i.kind === 'plan') && <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko}/></div>}
+          {!!snapshot.latest_plan.length && !hasCurrentPlan(snapshot.items, active ? thread?.active_turn_id : undefined) && <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko} streaming={active}/></div>}
           {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
     </PaneViewport>

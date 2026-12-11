@@ -6,6 +6,7 @@ import com.nocap.mobile.core.HarnessThreadSummary
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.ProviderSettings
 import com.nocap.mobile.core.RecentWorkspace
+import com.nocap.mobile.core.RemoteSessionTranscript
 import com.nocap.mobile.core.RemoteRecentSession
 import java.text.Normalizer
 import java.time.Instant
@@ -154,7 +155,7 @@ internal object TranscriptRules {
         activeFocus(items, activeTurnId)?.let { return it }
         val runningStates = setOf("in_progress", "inprogress", "running", "active")
         val candidate = items.lastOrNull { item ->
-            item.kind in stepKinds && (
+            item.kind in stepKinds && (activeTurnId == null || item.turnId == null || item.turnId == activeTurnId) && (
                 item.status?.lowercase() in runningStates ||
                     (activeTurnId != null && item.turnId == activeTurnId)
                 )
@@ -168,7 +169,10 @@ internal object TranscriptRules {
                     ToolCallRules.argument(candidate.command, candidate.metadata)?.let { "$tool · $it" } ?: tool
                 }
                 ?: detail.command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
-            if (!text.isNullOrBlank()) return text.trim().lineSequence().first().take(96)
+            if (!text.isNullOrBlank()) {
+                val line = text.trim().lineSequence().first()
+                return line.substring(0, line.offsetByCodePoints(0, minOf(96, line.codePointCount(0, line.length))))
+            }
         }
         return externalActivity?.trim()?.lineSequence()?.firstOrNull { it.isNotBlank() }
     }
@@ -627,6 +631,30 @@ internal object GroupingText {
     }
 }
 
+internal fun freshestMacTranscript(
+    watched: RemoteSessionTranscript?, http: RemoteSessionTranscript?, watchEnded: Boolean,
+): RemoteSessionTranscript? = when {
+    watched == null -> http
+    http == null -> watched
+    watched.revision == http.revision -> if (watchEnded) http else watched
+    watched.revision > http.revision -> watched
+    else -> http
+}
+
+private fun preferMacRow(row: RemoteRecentSession?, transcript: RemoteSessionTranscript?): Boolean {
+    if (row == null) return false
+    if (transcript == null) return true
+    if (row.revision > 0uL && transcript.revision > 0uL) return row.revision > transcript.revision
+    return row.turnCompleted && !transcript.turnCompleted &&
+        GroupingText.millis(row.updatedAt) >= GroupingText.millis(transcript.updatedAt)
+}
+
+internal fun resolveMacLiveness(row: RemoteRecentSession?, transcript: RemoteSessionTranscript?): Boolean =
+    if (preferMacRow(row, transcript)) row?.isActive == true else transcript?.isActive == true
+
+internal fun resolveMacActivity(row: RemoteRecentSession?, transcript: RemoteSessionTranscript?): String? =
+    if (preferMacRow(row, transcript)) row?.liveActivity else transcript?.liveActivity
+
 internal object InboxRules {
     private val busy = setOf("running", "in_progress", "inProgress", "stopping", "starting", "initializing")
     private val worktree = Regex("/(?:\\.nocap-worktrees|\\.claude/worktrees)/([^/]+)")
@@ -643,7 +671,8 @@ internal object InboxRules {
         macActiveThreadIds: Set<String> = emptySet(),
     ): AgentInboxStatus = when {
         thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
-        thread.status in busy || thread.activeTurnId != null || thread.threadId in macActiveThreadIds -> AgentInboxStatus.Working
+        thread.status in busy || (thread.activeTurnId != null && thread.status !in setOf("idle", "error")) ||
+            (thread.status == "idle" && thread.threadId in macActiveThreadIds) -> AgentInboxStatus.Working
         thread.threadId in unreadDoneIds -> AgentInboxStatus.DoneUnread
         else -> AgentInboxStatus.Idle
     }

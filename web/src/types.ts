@@ -247,7 +247,7 @@ export interface OAuthSessionView {
 export interface SessionSummary {
   id: string; resume_id: string | null; provider: ProviderKind; provider_name: string; profile_label?: string | null;
   title: string; project: string | null; cwd: string | null; last_user_message: string | null; last_assistant_message: string | null;
-  updated_at: string; status: 'active' | 'recent' | 'idle'; live_activity?: string | null; turn_completed?: boolean;
+  updated_at: string; revision?: number; status: 'active' | 'recent' | 'idle'; live_activity?: string | null; turn_completed?: boolean;
   message_count: number; model: string | null; native_app: string; is_background_worker?: boolean; cli_resumable?: boolean;
 }
 export interface SessionMessage { role: 'user' | 'assistant'; text: string; timestamp: string | null; model: string | null; }
@@ -257,7 +257,7 @@ export interface SessionDetail {
 }
 export interface RemoteSessionTranscript {
   id: string; provider: ProviderKind; title: string; cwd?: string | null; project?: string | null;
-  cli_resumable: boolean; status: 'active' | 'recent' | 'idle' | string; turn_completed?: boolean;
+  cli_resumable: boolean; status: 'active' | 'recent' | 'idle' | string; turn_completed?: boolean; active_run?: boolean;
   live_activity?: string | null; updated_at?: string | null; revision?: number;
   latest_plan?: PlanStep[]; items: ChatItem[];
 }
