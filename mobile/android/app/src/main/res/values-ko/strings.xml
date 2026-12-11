@@ -264,7 +264,7 @@
     <string name="status_open_idle">열림 · 대기 중</string>
     <string name="status_archived_idle">대기</string>
     <string name="chat_banner_working">작업 진행 중</string>
-    <string name="chat_banner_working_mac">Mac에서 실시간 작업 중</string>
+    <string name="chat_banner_working_mac">Mac에서 작업 중</string>
     <string name="chat_banner_working_sub">생각하며 도구를 실행하고 응답을 작성하고 있습니다…</string>
     <string name="chat_banner_working_mac_sub">Mac 앱/터미널 대화를 실시간으로 동기화하고 있습니다</string>
     <string name="chat_banner_needs_approval">승인 대기 중 · 확인 후 작업을 이어갑니다</string>
