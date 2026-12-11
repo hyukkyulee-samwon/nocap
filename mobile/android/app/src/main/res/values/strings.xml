@@ -265,7 +265,7 @@
     <string name="status_open_idle">Open · Idle</string>
     <string name="status_archived_idle">Idle</string>
     <string name="chat_banner_working">Working now</string>
-    <string name="chat_banner_working_mac">Working live on Mac</string>
+    <string name="chat_banner_working_mac">Working on Mac</string>
     <string name="chat_banner_working_sub">Thinking, running tools, and preparing a reply…</string>
     <string name="chat_banner_working_mac_sub">Syncing live updates from your Mac app or terminal</string>
     <string name="chat_banner_needs_approval">Waiting for approval · Paused until you respond</string>
