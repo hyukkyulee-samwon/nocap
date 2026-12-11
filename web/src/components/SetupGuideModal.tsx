@@ -51,6 +51,7 @@ interface Props {
   onClose: () => void;
   onDiscover: () => Promise<void>;
   onOpenAddAccount: () => void;
+  onOpenNotificationHistory?: () => void;
   onStatusUpdated: (s: SetupStatus) => void;
   onToast: (msg: string) => void;
 }
@@ -167,7 +168,7 @@ export default function SetupGuideModal({
   onChangeLang, onToggleDark, onTogglePrivacy, onChangeMenuBarMode, onChangeSyncInterval,
   onUpdateNotifications, onUpdateAutoStart5h, onUpdateAutoRedeemBanked, onToggleAutoFailoverCodex,
   defaultCountry, resolvedDefaultCountry, onChangeDefaultCountry,
-  onClose, onDiscover, onOpenAddAccount, onStatusUpdated, onToast,
+  onClose, onDiscover, onOpenAddAccount, onOpenNotificationHistory, onStatusUpdated, onToast,
 }: Props) {
   const ko = lang === 'ko';
   const t = tr(ko);
@@ -780,6 +781,17 @@ export default function SetupGuideModal({
             </SectionCard>
 
             <div className="flex flex-wrap items-center gap-2">
+              {onOpenNotificationHistory && (
+                <ActionBtn
+                  variant="secondary"
+                  onClick={() => {
+                    onClose();
+                    onOpenNotificationHistory();
+                  }}
+                >
+                  <Bell className="h-3.5 w-3.5" />{t('알림 기록 보기', 'View Notification History')}
+                </ActionBtn>
+              )}
               <ActionBtn variant="secondary" onClick={() => api.testNotification().then(() => onToast(t('테스트 알림을 보냈습니다.', 'Sent a macOS test notification.'))).catch(() => onToast(t('알림 전송 실패', 'Notification failed')))}>
                 <Bell className="h-3.5 w-3.5" />{t('테스트 알림 보내기', 'Send Test Alert')}
               </ActionBtn>
