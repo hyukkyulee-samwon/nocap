@@ -11,6 +11,11 @@ import com.nocap.mobile.ui.CreateDialogState
 import com.nocap.mobile.ui.CreateNavigation
 import com.nocap.mobile.ui.Day
 import com.nocap.mobile.ui.DrawerRules
+import com.nocap.mobile.ui.freshestMacTranscript
+import com.nocap.mobile.ui.MacSessionWatch
+import com.nocap.mobile.ui.resolveMacActivity
+import com.nocap.mobile.ui.resolveMacLiveness
+import com.nocap.mobile.ui.withMacHistory
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
 import com.nocap.mobile.ui.ThreadLink
@@ -1220,7 +1225,7 @@ class CoreModelsTest {
             live("ask", Provider.Claude, status = "running", approvals = 2uL, turn = "t2"),
             live("ask-status", Provider.Codex, status = "needs_approval"),
             // An active turn counts as working even before the status catches up.
-            live("turn", Provider.Codex, turn = "t3"),
+            live("turn", Provider.Codex, status = "unknown", turn = "t3"),
         )
         val unread = setOf("done", "ask", "run")
         assertEquals(AgentInboxStatus.NeedsYou, InboxRules.statusOf(threads[3], unread))
@@ -1620,6 +1625,107 @@ class CoreModelsTest {
         assertEquals(mapOf(thread.threadId to twin), group.macActiveByThreadId)
         assertEquals(listOf(thread), group.liveThreads)
         assertTrue(group.recentSessions.isEmpty())
+    }
+
+    @Test fun macLivenessAndActivityFollowTheNewestRevisionWithTranscriptWinningTies() {
+        val row = recent("chat", "codex", null).copy(status = "active", liveActivity = "list step")
+        val transcript = RemoteSessionTranscript("chat", Provider.Codex, "Chat", status = "active", liveActivity = "watched step")
+        assertFalse(resolveMacLiveness(null, null))
+        assertTrue(resolveMacLiveness(row, null))
+        assertTrue(resolveMacLiveness(null, transcript))
+        for (rowRevision in listOf(1uL, 2uL)) for (transcriptRevision in listOf(1uL, 2uL)) {
+            for (rowDone in listOf(false, true)) for (transcriptDone in listOf(false, true)) {
+                val r = row.copy(revision = rowRevision, turnCompleted = rowDone)
+                val t = transcript.copy(revision = transcriptRevision, turnCompleted = transcriptDone)
+                val useRow = rowRevision > transcriptRevision
+                assertEquals(if (useRow) !rowDone else !transcriptDone, resolveMacLiveness(r, t))
+                assertEquals(if (useRow) r.liveActivity else t.liveActivity, resolveMacActivity(r, t))
+            }
+        }
+    }
+
+    @Test fun legacyMacCompletionRequiresAnEqualOrNewerListTimestamp() {
+        val row = recent("chat", "codex", null).copy(status = "active", turnCompleted = true, updatedAt = time)
+        val transcript = RemoteSessionTranscript("chat", Provider.Codex, "Chat", status = "active", updatedAt = time,
+            liveActivity = "old step")
+        for ((rowRev, transcriptRev) in listOf(0uL to 0uL, 1uL to 0uL, 0uL to 1uL)) {
+            val r = row.copy(revision = rowRev)
+            val t = transcript.copy(revision = transcriptRev)
+            assertFalse(resolveMacLiveness(r, t))
+            assertNull(resolveMacActivity(r, t))
+            assertFalse(resolveMacLiveness(r.copy(updatedAt = "2026-12-06T00:00:00Z"), t))
+            assertTrue(resolveMacLiveness(r.copy(updatedAt = "2026-12-04T00:00:00Z"), t))
+            assertFalse(resolveMacLiveness(r.copy(turnCompleted = false), t.copy(turnCompleted = true)))
+        }
+    }
+
+    @Test fun endedWatchHandsEqualRevisionOverToHttp() {
+        val ws = RemoteSessionTranscript("s", Provider.Codex, "Chat", status = "active", revision = 7uL)
+        val http = ws.copy(turnCompleted = true)
+        assertSame(ws, freshestMacTranscript(ws, http, watchEnded = false))
+        assertSame(http, freshestMacTranscript(ws, http, watchEnded = true))
+        assertSame(ws, freshestMacTranscript(ws, http.copy(revision = 6uL), watchEnded = true))
+        assertSame(http, freshestMacTranscript(ws.copy(revision = 6uL), http, watchEnded = false))
+    }
+
+    @Test fun readsWatchTerminationRunAndListRevisionWithLegacyDefaults() {
+        val ui = WireJson.decodeFromString<MobileUiState>("""{
+            "watched_session_ended":true,
+            "recent_sessions":[{"id":"s","provider":"codex","title":"Chat","resume_id":"s","revision":31}],
+            "watched_session":{"id":"s","provider":"codex","title":"Chat","active_run":true}
+        }""")
+        assertTrue(ui.watchedSessionEnded)
+        assertEquals(31uL, ui.recentSessions.single().revision)
+        assertTrue(ui.watchedSession!!.activeRun)
+        assertFalse(WireJson.decodeFromString<MobileUiState>("{}").watchedSessionEnded)
+        assertEquals(0uL, recent("s", "codex", null).revision)
+        assertFalse(RemoteSessionTranscript("s", Provider.Codex, "Chat").activeRun)
+    }
+
+    @Test fun explicitIdleAndErrorIgnoreDanglingTurnIds() {
+        for (status in listOf("idle", "error")) {
+            val thread = live("thread", Provider.Codex, status = status, turn = "old")
+            assertEquals(AgentInboxStatus.Idle, InboxRules.statusOf(thread, emptySet()))
+            assertEquals(AgentInboxStatus.DoneUnread, InboxRules.statusOf(thread, setOf("thread")))
+        }
+    }
+
+    @Test fun workingStepSummaryKeepsTheEntireLastCodePoint() {
+        val expected = "a".repeat(95) + "🚀"
+        for (title in listOf(expected, expected + "x")) {
+            val step = chatItem("step", "assistant", "reasoning", title = title, status = "running")
+            assertEquals(expected, TranscriptRules.liveWorkSummary(listOf(step), null))
+        }
+    }
+
+    @Test fun previewOwnsTheWatchUntilClosedAndHomeReleasesIt() {
+        val linked = MacSessionWatch(Provider.Codex, "native", "thread", "epoch")
+        val chat = SessionUi(homeVisible = false, syncedMacKey = linked)
+        val preview = chat.copy(previewSource = recent("preview", "claude", null))
+        val remapped = preview.copy(syncedMacKey = linked.copy(sessionId = "other", epoch = "next"))
+        assertEquals(linked, chat.desiredWatch)
+        assertEquals(MacSessionWatch(Provider.Claude, "preview"), preview.desiredWatch)
+        assertEquals(preview.desiredWatch, remapped.desiredWatch)
+        assertEquals(remapped.syncedMacKey, remapped.copy(previewSource = null).desiredWatch)
+        assertNull(preview.copy(homeVisible = true).desiredWatch)
+    }
+
+    @Test fun macHistoryAppendsLaterTurnsEvenWhenTheAnchorReplyRepeats() {
+        val thread = live("thread", Provider.Codex)
+        val macItems = (1..3).flatMap { n -> listOf(
+            chatItem("u$n", "user", "message", text = "Prompt $n"),
+            chatItem("a$n", "assistant", "message", text = "OK"),
+        ) }
+        val mac = RemoteSessionTranscript("native", Provider.Codex, "Chat", items = macItems, updatedAt = "2026-12-06T00:00:00Z")
+        for (count in listOf(2, 4)) {
+            val local = macItems.take(count).map { it.copy(id = "local:" + it.id) }
+            val snapshot = ThreadSnapshot(thread, items = local, epoch = thread.epoch, seq = thread.lastSeq)
+            val merged = snapshot.withMacHistory(mac)
+            assertEquals(local, merged.items.take(count))
+            assertEquals(macItems.map { it.text }, merged.items.map { it.text })
+            val unmatched = snapshot.copy(items = listOf(local.last().copy(text = "Different reply")))
+            assertEquals(macItems, unmatched.withMacHistory(mac).items)
+        }
     }
 
     @Test fun liveWorkSummaryPrefersFocusThenRunningStepThenExternalActivity() {

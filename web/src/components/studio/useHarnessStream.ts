@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
-import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, ProviderCapabilities, ProviderKind, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
+import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
 
 export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
 const IMMEDIATE = new Set<HarnessEvent['payload']['kind']>(['turn_started', 'turn_completed', 'approval_opened', 'approval_resolved', 'thread_updated', 'error']);
@@ -21,10 +21,21 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
       break;
     case 'turn_completed': {
       const terminal = p.status === 'failed' || p.status === 'interrupted' ? p.status : 'completed', arr = items();
-      for (let i = 0; i < arr.length; i++) if (arr[i].turn_id === p.turn_id && /^(in_?progress|running|active)$/i.test(arr[i].status ?? '')) arr[i] = { ...arr[i], status: terminal };
+      const running = /^(in_?progress|running|active)$/i;
+      const settlePlan = (steps: PlanStep[]) => steps.some(s => running.test(s.status))
+        ? steps.map(s => running.test(s.status) ? { ...s, status: terminal } : s)
+        : steps;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (item.turn_id !== p.turn_id) continue;
+        const status = running.test(item.status ?? '') ? terminal : item.status;
+        const plan = item.plan_steps && settlePlan(item.plan_steps);
+        if (status !== item.status || plan !== item.plan_steps) arr[i] = { ...item, status, plan_steps: plan };
+      }
       next.pending_approvals = next.pending_approvals.filter(a => a.turn_id !== p.turn_id);
       thread.pending_approval_count = next.pending_approvals.length;
       if (!thread.active_turn_id || thread.active_turn_id === p.turn_id) {
+        next.latest_plan = settlePlan(next.latest_plan);
         delete thread.active_turn_id;
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
         if (terminal === 'completed') thread.last_completed_seq = ev.seq;
@@ -142,13 +153,15 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     gaps.clear(); clearTimers(); unsynced(); sinks.snapshot(null);
   }
   function install(value: ThreadSnapshot) {
-    if (disposed || value.thread.thread_id !== threadId) return;
-    if ((threadEpoch && value.epoch !== threadEpoch) || (current && value.seq < current.seq)) resetCursor(value.epoch);
+    if (disposed || value.thread.thread_id !== threadId) return false;
+    if (current && !pendingReset && current.epoch === value.epoch && value.seq < current.seq) return false;
+    if (threadEpoch && value.epoch !== threadEpoch) resetCursor(value.epoch);
     retired.delete(value.epoch); if (pendingReset) gaps.clear();
     threadEpoch = value.epoch; current = value; itemIndex = new Map(value.items.map((it, i) => [it.id, i]));
     dirtyItems.clear(); frameCommitted = true; cursorTarget = value.seq; synced = true;
     for (const [seq, ev] of gaps) if (seq <= value.seq || ev.epoch !== value.epoch) gaps.delete(seq);
     sinks.error(''); pendingMeta = true; drainGaps(true);
+    return true;
   }
   function sync(): Promise<void> {
     if (disposed) return Promise.resolve();
@@ -190,7 +203,12 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
         else if (lagTimer === undefined) { const { epoch, last_seq } = head; lagTimer = window.setTimeout(() => { lagTimer = undefined; if (!disposed && current?.epoch === epoch && current.seq < last_seq) void sync(); }, 2500); }
       } else sinks.remember(current.thread, false, true);
     },
-    snapshot(v: ThreadSnapshot) { generation++; fetching = undefined; const resub = pendingReset || current?.epoch !== v.epoch || current.seq > v.seq; install(v); if (resub) subscribe(); },
+    snapshot(v: ThreadSnapshot) {
+      const resub = pendingReset || current?.epoch !== v.epoch;
+      if (!install(v)) return;
+      generation++; fetching = undefined;
+      if (resub) subscribe();
+    },
     error(code: string | undefined, message: string, subFail = false) { if (subFail) unsynced(); if (code === 'thread_not_found') sinks.missing(threadId); else sinks.error(message); },
     expired(epoch: string) { if (!disposed) { resetCursor(epoch); void sync(); } },
     disconnected() { if (!disposed) { generation++; fetching = undefined; clearTimers(); sinks.synchronized(false); } },
@@ -216,6 +234,7 @@ export function useHarnessStream(
   const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds, missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]), [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]), [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
   const [snapshotsById, setSnapshots] = useState<Record<string, StudioSnapshot>>({}), [syncedById, setSynced] = useState<Record<string, boolean>>({}), [errorsById, setErrors] = useState<Record<string, string>>({});
+  const [watchEnded, setWatchEnded] = useState(false);
   const [watchedTranscript, setWatchedTranscript] = useState<RemoteSessionTranscript | null>(null);
   const [connected, setConnected] = useState(false), [connectionError, setConnectionError] = useState(''), [indexLoaded, setIndexLoaded] = useState(false);
   const refreshRef = useRef<() => Promise<void>>(async () => {}), refresh = useCallback(() => refreshRef.current(), []);
@@ -266,17 +285,19 @@ export function useHarnessStream(
         if (msg.op === 'hello') {
           if (msg.v !== 1) { setConnectionError('Unsupported chat protocol v' + msg.v); ws.close(); return; }
           const changed = serverEpoch !== undefined && serverEpoch !== msg.epoch;
+          if (changed) { setWatchedTranscript(null); setWatchEnded(false); }
           serverEpoch = msg.epoch; retry = 0; ++listVersion.current; ++capsVer; greeted = true;
           setCapabilities(msg.capabilities); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
           for (const s of Array.from(sessions.values())) s.hello(msg.threads, changed);
           const wt = watchTargetRef.current;
-          if (wt) { sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId }); }
+          if (wt) { setWatchEnded(false); sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId }); }
         } else if (msg.op === 'snapshot') sessions.get(msg.snapshot.thread.thread_id)?.snapshot(msg.snapshot);
         else if (msg.op === 'session_snapshot') {
           const tr = msg.transcript, wt = watchTargetRef.current;
           if (wt && wt.provider === tr.provider && wt.sessionId === tr.id) {
+            setWatchEnded(false);
             setWatchedTranscript(prev => {
-              if (prev && prev.provider === tr.provider && prev.id === tr.id && (tr.revision ?? 0) > 0 && (prev.revision ?? 0) > (tr.revision ?? 0)) return prev;
+              if (prev && prev.provider === tr.provider && prev.id === tr.id && (prev.revision ?? 0) > (tr.revision ?? 0)) return prev;
               return tr;
             });
           }
@@ -287,7 +308,7 @@ export function useHarnessStream(
         } else if (msg.op === 'history_expired') sessions.get(msg.thread_id)?.expired(msg.epoch);
         else if (msg.op === 'cook_order_updated') setCookOrder(msg.cook_order);
         else if (msg.op === 'command_ack' && !msg.ok) { const m = msg.error ?? msg.command_id; if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.error, m); else setConnectionError(m); }
-        else if (msg.op === 'error') { if (msg.code === 'session_not_found') return; if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.code, msg.message, true); else setConnectionError(msg.message); }
+        else if (msg.op === 'error') { if (msg.code === 'session_not_found') { setWatchEnded(true); return; } if (msg.thread_id) sessions.get(msg.thread_id)?.error(msg.code, msg.message, true); else setConnectionError(msg.message); }
       };
       ws.onerror = () => ws.close();
       ws.onclose = () => { if (disposed || ws !== socket) return; down(); clearTimeout(reconnTimer); reconnTimer = window.setTimeout(connect, Math.min(15000, 500 * 2 ** retry++)); };
@@ -333,6 +354,7 @@ export function useHarnessStream(
   useEffect(() => {
     const next: WatchedSessionTarget | null = watchProvider && watchId ? { provider: watchProvider, sessionId: watchId } : null;
     watchTargetRef.current = next;
+    setWatchEnded(false);
     const prev = sentWatchRef.current;
     if (prev && (!next || prev.provider !== next.provider || prev.sessionId !== next.sessionId)) {
       if (linkRef.current.ready()) linkRef.current.send({ op: 'unwatch_session', provider: prev.provider, session_id: prev.sessionId });
@@ -368,6 +390,6 @@ export function useHarnessStream(
   return {
     capabilities, threads, cookOrder, connected, refresh, remember, error: connectionError || (threadId ? errorsById[threadId] ?? '' : ''),
     synchronized: !!own && !!threadId && !!syncedById[threadId], snapshot: own, snapshotsById, synchronizedById: syncedById, errorsById, connectionError, indexLoaded, unreadDoneIds, markRead,
-    watchedTranscript,
+    watchedTranscript, watchEnded,
   };
 }

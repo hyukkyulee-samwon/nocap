@@ -30,7 +30,7 @@ const stepLooks: Record<'done' | 'active' | 'skipped' | 'failed' | 'pending', [L
   pending: [Circle, 'text-[var(--ink-muted)]', '', 'Pending', '대기'],
 };
 
-export const PlanCard = memo(function PlanCard({ steps, text, ko }: { steps: PlanStep[]; text?: string; ko: boolean }) {
+export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = true }: { steps: PlanStep[]; text?: string; ko: boolean; streaming?: boolean }) {
   const [all, setAll] = useState(false);
   const states = steps.map(s => stepPhase(s.status)), count = (st: typeof states[number]) => states.filter(s => s === st).length;
   const skipped = count('skipped'), failed = count('failed'), hidden = Math.max(0, steps.length - 7);
@@ -45,7 +45,7 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko }: { steps: Pla
     </header>
     {text && <p className="whitespace-pre-wrap">{text}</p>}
     <ol className="space-y-1.5">{rows.map((s, i) => {
-      const [Icon, tone, style, en, kr] = stepLooks[states[first + i]];
+      const [Icon, tone, style, en, kr] = stepLooks[!streaming && states[first + i] === 'active' ? 'pending' : states[first + i]];
       return <li key={first + i} className="flex items-start gap-2">
         {Icon ? <Icon role="img" aria-label={L(ko, en, kr)} size={14} className={'mt-0.5 shrink-0 ' + tone}/>
           : <span role="img" aria-label={L(ko, en, kr)} className="mt-0.5 grid size-3.5 shrink-0 place-items-center"><span className={`size-2 rounded-full bg-[var(--chat-accent)] ${pulse}`}/></span>}
@@ -248,10 +248,10 @@ const AGY_TOOLS: Record<string, [string, string, ('file' | 'search' | 'web' | 'u
   manage_subagents: ['Managed agents', '에이전트 관리'], update_steps: ['Updated plan', '계획 업데이트'], update_focus: ['Updated focus', '작업 초점 변경'],
 };
 
-function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean): StepSummary {
+function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean, streaming: boolean): StepSummary {
   const meta = rec(item.metadata), subagent = item.kind === 'subagent';
   const generic = item.title || item.tool_name || (subagent ? L(ko, 'Subagent', '하위 에이전트') : L(ko, 'Tool call', '도구 호출'));
-  if (item.kind === 'reasoning') return { icon: Brain, name: isActivePhase(phaseOf(item.status)) ? L(ko, 'Thinking', '생각하는 중') : L(ko, 'Thought', '생각함') };
+  if (item.kind === 'reasoning') return { icon: Brain, name: streaming && isActivePhase(phaseOf(item.status)) ? L(ko, 'Thinking', '생각하는 중') : L(ko, 'Thought', '생각함') };
   if (provider === 'antigravity') {
     const info = rec(meta?.tool_info) ?? rec(meta?.subagent_info), params = rec(info?.parameters);
     const tool = str(info?.name) ?? str(item.tool_name) ?? (item.kind === 'command' ? 'run_command' : item.title);
@@ -266,7 +266,7 @@ function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean): StepS
     if (item.kind === 'tool_call' || subagent) return { ...base, name: item.title || tool || generic, detail: hint };
   }
   const claude = provider === 'claude';
-  if (item.kind === 'command') return { icon: Terminal, name: claude ? 'Bash' : isActivePhase(phaseOf(item.status)) ? L(ko, 'Running', '실행 중') : L(ko, 'Ran', '실행함'), call: claude, detail: item.command ?? item.title ?? L(ko, 'Terminal', '터미널'), runsCommand: true, command: item.command };
+  if (item.kind === 'command') return { icon: Terminal, name: claude ? 'Bash' : streaming && isActivePhase(phaseOf(item.status)) ? L(ko, 'Running', '실행 중') : L(ko, 'Ran', '실행함'), call: claude, detail: item.command ?? item.title ?? L(ko, 'Terminal', '터미널'), runsCommand: true, command: item.command };
   if (item.kind === 'file_change' || item.kind === 'diff') {
     const files = (Array.isArray(meta?.changes) ? meta.changes.flatMap(c => str(rec(c)?.path) ?? []) : []).map(p => p.split('/').pop()).join(', ');
     return { icon: Pencil, name: item.title || (files ? (claude ? 'Update' : L(ko, 'Edited', '수정함')) : L(ko, 'File changes', '파일 변경')), call: claude && !item.title && !!files, detail: item.title ? undefined : files || undefined };
@@ -291,11 +291,11 @@ const phaseLabel: Record<Phase, [string, string]> = {
   failed: ['Failed', '실패'], stopped: ['Stopped', '중단됨'], skipped: ['Skipped', '건너뜀'], other: ['', ''],
 };
 
-function Step({ ko, icon: Icon, name, detail, call, status, denied, duration, stat, open, onToggle, preview, children }: {
-  ko: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string; denied?: boolean;
+function Step({ ko, streaming, icon: Icon, name, detail, call, status, denied, duration, stat, open, onToggle, preview, children }: {
+  ko: boolean; streaming: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string; denied?: boolean;
   duration?: number; stat?: ReactNode; open: boolean; onToggle: () => void; preview?: ReactNode; children?: ReactNode;
 }) {
-  const phase = phaseOf(status), deniedTxt = L(ko, 'Auto-denied', '자동 거부됨');
+  const phase = !streaming && isActivePhase(phaseOf(status)) ? undefined : phaseOf(status), deniedTxt = L(ko, 'Auto-denied', '자동 거부됨');
   const state = denied ? deniedTxt : phase && phase !== 'other' ? phaseLabel[phase][ko ? 1 : 0] : undefined;
   const brief = detail?.trim().slice(0, 160).split('\n', 1)[0], body = Children.toArray(children).length > 0 ? children : null, below = open ? body : preview;
   const dot = denied ? 'bg-[var(--warn-ink)]' : isActivePhase(phase) ? `${pulse} bg-[var(--chat-accent)]` : phase === 'failed' ? 'bg-[var(--danger-ink)]' : phase === 'done' ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]';
@@ -318,11 +318,11 @@ function Step({ ko, icon: Icon, name, detail, call, status, denied, duration, st
 }
 
 const outCls = 'overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]';
-const WorkStep = memo(function WorkStep({ item, provider, ko, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; children?: ReactNode }) {
+const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; streaming: boolean; children?: ReactNode }) {
   const [choice, setChoice] = useState<boolean>(), [raw, setRaw] = useState(false), hasChildren = Children.count(children) > 0;
-  const { icon, name, detail, call, command, output: legacyOut } = toolSummary(item, provider, ko);
+  const { icon, name, detail, call, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
   const text = item.text || legacyOut || '', phase = phaseOf(item.status), patch = itemDiff(item), stats = subagentStats(item, ko);
-  const open = choice ?? (hasChildren || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && (isActivePhase(phase) || phase === 'failed')));
+  const open = choice ?? (hasChildren || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase)) || phase === 'failed')));
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
   const content: ReactNode = patch ? <UnifiedDiff diff={patch} ko={ko}/>
@@ -331,7 +331,7 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, children }: { item
       {item.cwd && <p className={'truncate px-3 pt-2 text-[var(--chat-term-muted)] ' + (text ? '' : 'pb-2')}>{item.cwd}</p>}
       {text && <pre className="max-h-96 overflow-auto p-3">{text}</pre>}
     </div> : text ? (item.kind === 'subagent' || item.kind === 'reasoning' ? <LazyMarkdownContent compact text={text}/> : <pre className={outCls + ' max-h-60'}>{text}</pre>) : undefined;
-  return <Step ko={ko} icon={icon} name={name} detail={detail} call={call} status={item.status} denied={isAutoDenied(item, provider)}
+  return <Step ko={ko} streaming={streaming} icon={icon} name={name} detail={detail} call={call} status={item.status} denied={isAutoDenied(item, provider)}
     duration={stats ? undefined : durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : stats && <span className="shrink-0 whitespace-nowrap font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
     open={open} onToggle={() => setChoice(!open)} preview={preview}>
     {content}{hasChildren && <div className="space-y-2">{children}</div>}
@@ -342,15 +342,15 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, children }: { item
   </Step>;
 });
 
-const Block = memo(function Block({ item, provider, ko, bare, lead, streaming, activeTurnId, children }: {
-  item: ChatItem; provider: ProviderKind; ko: boolean; bare?: boolean; lead?: boolean; streaming?: boolean; activeTurnId?: string; children?: ReactNode;
+const Block = memo(function Block({ item, provider, ko, bare, lead, live, streaming, activeTurnId, children }: {
+  item: ChatItem; provider: ProviderKind; ko: boolean; bare?: boolean; lead?: boolean; live?: boolean; streaming: boolean; activeTurnId?: string; children?: ReactNode;
 }) {
   const { kind, text, title } = item;
-  if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko} bare={bare} lead={lead} streaming={streaming} incomplete={isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
-  if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko}/> : null;
+  if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
+  if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
   if (kind === 'error') return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]"><strong><TriangleAlert size={14} className="mr-2 inline"/>{title || L(ko, 'Error', '오류')}</strong><p className="whitespace-pre-wrap break-words">{text}</p></section>;
-  return <WorkStep item={item} provider={provider} ko={ko}>{children}</WorkStep>;
+  return <WorkStep streaming={streaming} item={item} provider={provider} ko={ko}>{children}</WorkStep>;
 });
 
 const isPrompt = (it: ChatItem) => it.kind === 'message' && it.role === 'user';
@@ -362,19 +362,19 @@ const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_chang
 
 function activityRuns(items: ChatItem[]) {
   const rows: ChatItem[][] = []; let run: ChatItem[] | undefined;
-  for (const it of items) { if (stepKinds.has(it.kind)) { if (!run) rows.push(run = []); run.push(it); } else { run = undefined; rows.push([it]); } }
+  for (const it of items) { if (stepKinds.has(it.kind)) { if (!run || it.turn_id !== run[0].turn_id) rows.push(run = []); run.push(it); } else { run = undefined; rows.push([it]); } }
   return rows;
 }
 
-function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, ko: boolean) {
+function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, ko: boolean, streaming: boolean) {
   let count = 0, cmds = 0, reads = 0, searches = 0, edits = 0, failed = 0, denied = 0, stopped = 0, duration: number | undefined;
   let active: { position: number; summary: StepSummary } | undefined;
   const patches: string[] = [];
   const visit = (item: ChatItem) => {
     if (!stepKinds.has(item.kind)) return;
-    const s = toolSummary(item, provider, ko), p = phaseOf(item.status), sec = durationOf(item), patch = itemDiff(item);
+    const s = toolSummary(item, provider, ko, streaming), p = phaseOf(item.status), sec = durationOf(item), patch = itemDiff(item);
     count++; if (s.runsCommand) cmds++; if (s.icon === FileText) reads++; if (s.icon === Search) searches++; if (s.icon === Pencil) edits++;
-    if (isActivePhase(p)) active = { position: count, summary: s };
+    if (streaming && isActivePhase(p)) active = { position: count, summary: s };
     if (p === 'failed') failed++; if (isAutoDenied(item, provider)) denied++; else if (p === 'stopped') stopped++;
     if (sec !== undefined) duration = (duration ?? 0) + sec; if (patch) patches.push(patch);
     descendants.get(item.id)?.forEach(visit);
@@ -388,16 +388,16 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
   return { count, active, failed, denied, stopped, breakdown, duration, diff: patches.join('\n') };
 }
 
-const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider, ko, children }: {
-  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; children: ReactNode;
+const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider, ko, streaming, children }: {
+  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; streaming: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState<boolean>(), panel = useId();
-  const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko), [items, descendants, provider, ko]);
+  const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
   const halted = failed || denied || stopped, Icon = halted ? TriangleAlert : Check;
   const outcome = items.every(isSubagentCall) ? subagentsLabel(items.length, ko) : L(ko, `${count} steps`, `${count}개 단계${halted ? '' : ' 완료'}`);
   return <section className={card}>
     <button type="button" aria-expanded={!!open} aria-controls={panel} onClick={() => setOpen(v => !v)} className="flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
-      {active ? <span aria-label={L(ko, 'In progress', '진행 중')} role="img" className={`mx-1 size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ${pulse}`}/>
+      {active ? <span aria-label={L(ko, 'In progress', '진행 중')} role="img" className={`mx-1 size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ${open ? '' : pulse}`}/>
         : <Icon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : denied ? 'text-[var(--warn-ink)]' : stopped ? 'text-[var(--ink-muted)]' : 'text-[var(--ok-ink)]')}/>}
       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
         <span className="max-w-full truncate font-medium text-[var(--ink)]">{active ? active.summary.name : outcome}</span>
@@ -414,10 +414,10 @@ const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider
   </section>;
 });
 
-const SubagentFold = memo(function SubagentFold({ items, ko, children }: { items: ChatItem[]; ko: boolean; children: ReactNode }) {
+const SubagentFold = memo(function SubagentFold({ items, ko, streaming, children }: { items: ChatItem[]; ko: boolean; streaming: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(false), phases = items.map(it => phaseOf(it.status));
   const status = phases.some(isActivePhase) ? 'in_progress' : phases.includes('failed') ? 'failed' : phases.every(p => p === 'done') ? 'completed' : undefined;
-  return <Step ko={ko} icon={Bot} name={subagentsLabel(items.length, ko)} status={status} open={open} onToggle={() => setOpen(v => !v)}>{children}</Step>;
+  return <Step ko={ko} streaming={streaming} icon={Bot} name={subagentsLabel(items.length, ko)} status={status} open={open} onToggle={() => setOpen(v => !v)}>{children}</Step>;
 });
 
 function sameDescendants(id: string, a: Map<string, ChatItem[]>, b: Map<string, ChatItem[]>): boolean {
@@ -427,24 +427,25 @@ function sameDescendants(id: string, a: Map<string, ChatItem[]>, b: Map<string, 
   return true;
 }
 
-const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live, gap, activeTurnId }: {
-  run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; lead: boolean; live: boolean; gap: string; activeTurnId?: string;
+const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live, streaming, gap, activeTurnId }: {
+  run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; lead: boolean; live: boolean; streaming: boolean; gap: string; activeTurnId?: string;
 }) {
+  const stepStreaming = (it: ChatItem) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
   const renderItem = (it: ChatItem, bare: boolean, iLead?: boolean, iLive?: boolean): ReactNode => {
     const nested = childrenMap.get(it.id);
-    return <Block key={it.id} item={it} provider={provider} ko={ko} bare={bare} lead={iLead} streaming={iLive} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block>;
+    return <Block key={it.id} item={it} provider={provider} ko={ko} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block>;
   };
   const renderRun = (items: ChatItem[], bare: boolean, rLead?: boolean, rLive?: boolean): ReactNode => {
     if (items.length === 1) return renderItem(items[0], bare, rLead, rLive);
     const parts: ChatItem[][] = [];
     for (const it of items) { const last = parts[parts.length - 1]; if (last && isSubagentCall(it) && isSubagentCall(last[0])) last.push(it); else parts.push([it]); }
-    return <ActivityGroup key={items[0].id} items={items} descendants={childrenMap} provider={provider} ko={ko}>
-      {parts.map(p => p.length === 1 || p.length === items.length ? p.map(it => renderItem(it, true)) : <SubagentFold key={p[0].id} items={p} ko={ko}>{p.map(it => renderItem(it, true))}</SubagentFold>)}
+    return <ActivityGroup streaming={stepStreaming(items[0])} key={items[0].id} items={items} descendants={childrenMap} provider={provider} ko={ko}>
+      {parts.map(p => p.length === 1 || p.length === items.length ? p.map(it => renderItem(it, true)) : <SubagentFold streaming={stepStreaming(p[0])} key={p[0].id} items={p} ko={ko}>{p.map(it => renderItem(it, true))}</SubagentFold>)}
     </ActivityGroup>;
   };
   const block = renderRun(run, false, lead, live);
   return <div className={gap}>{run[0].kind === 'message' || isCompactBoundary(run[0]) ? block : <AssistantRow provider={provider} lead={lead} streaming={live}>{block}</AssistantRow>}</div>;
-}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.lead === b.lead && a.live === b.live && a.gap === b.gap &&
+}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
 export default memo(function ChatItemRenderer({ items, provider, ko, streaming, activeTurnId }: {
@@ -474,8 +475,8 @@ export default memo(function ChatItemRenderer({ items, provider, ko, streaming, 
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
     {visible.map((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
-      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest}
-        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId && run.some(x => x.turn_id === activeTurnId) ? activeTurnId : undefined}/>;
+      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
+        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>;
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}
   </div>;

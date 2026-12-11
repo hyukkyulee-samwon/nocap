@@ -265,6 +265,7 @@ data class RemoteRecentSession(
     val status: String = "",
     @SerialName("turn_completed") val turnCompleted: Boolean = false,
     @SerialName("live_activity") val liveActivity: String? = null,
+    val revision: ULong = 0uL,
 ) {
     /** Null when the Mac reports a provider this build does not know. */
     val providerKind: Provider?
@@ -308,6 +309,7 @@ data class RemoteSessionTranscript(
     val revision: ULong = 0uL,
     @SerialName("latest_plan") val latestPlan: List<PlanStep> = emptyList(),
     val items: List<ChatItem> = emptyList(),
+    @SerialName("active_run") val activeRun: Boolean = false,
 ) {
     val isActive: Boolean
         get() = status.equals("active", ignoreCase = true) && !turnCompleted
@@ -358,4 +360,5 @@ data class MobileUiState(
     @SerialName("allow_approvals") val allowApprovals: Boolean? = null,
     @SerialName("alert_head") val alertHead: AlertCursor? = null,
     @SerialName("recent_alerts") val recentAlerts: List<MobileAlert> = emptyList(),
+    @SerialName("watched_session_ended") val watchedSessionEnded: Boolean = false,
 )

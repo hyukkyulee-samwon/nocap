@@ -182,54 +182,45 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val canWrite = online && effectiveAllowWrite && !studio.commandPending
     val canApprove = online && effectiveAllowApprovals && !studio.commandPending
     // The inbox is home. A chat, or a read-only transcript of a Mac session, opens over it and Back returns to it.
-    val preview = session.previewSource?.takeUnless { session.homeVisible }
+    val preview = session.previewSource?.takeUnless { session.homeVisible }?.let { opened ->
+        state.recentSessions.firstOrNull { it.rowKey == opened.rowKey && it.revision >= opened.revision } ?: opened
+    }
     val previewProvider = preview?.providerKind
     val side = studio.sideChat
     val mainId = side?.parent?.threadId ?: state.selectedThreadId
-    val snapshot = if (session.homeVisible || preview != null) null else
-        state.activeSnapshot?.takeIf { it.thread.threadId == mainId } ?: side?.parentSnapshot
-    val thread = if (session.homeVisible || preview != null) null
-    else state.threads.find { it.threadId == mainId } ?: side?.parent ?: snapshot?.thread
-    val matchingMacSession = remember(thread, state.recentSessions) {
-        if (thread == null) null else state.recentSessions.firstOrNull { listOf(thread).liveThreadFor(it) != null }
+    val selectedSnapshot = state.activeSnapshot?.takeIf { it.thread.threadId == mainId } ?: side?.parentSnapshot
+    val listed = state.threads.find { it.threadId == mainId } ?: side?.parent
+    val linkedThread = if (session.homeVisible) null else selectedSnapshot?.thread?.takeIf {
+        listed == null || (listed.epoch == it.epoch && it.lastSeq > listed.lastSeq)
+    } ?: listed
+    val thread = linkedThread?.takeIf { preview == null }
+    val snapshot = selectedSnapshot?.takeIf { thread != null && it.epoch == thread.epoch }
+    val matchingMacSession = remember(linkedThread, state.recentSessions) {
+        linkedThread?.let { t -> state.recentSessions.firstOrNull { listOf(t).liveThreadFor(it) != null } }
     }
-    LaunchedEffect(thread?.threadId, thread?.status, matchingMacSession?.rowKey) {
-        if (thread != null && thread.status == "idle" && matchingMacSession != null) {
-            studio.watchExternalMacSession(thread.threadId, matchingMacSession)
-        } else studio.watchExternalMacSession(null, null)
+    val macKey = if (linkedThread?.status == "idle" && matchingMacSession != null)
+        MacSessionWatch(linkedThread.provider, matchingMacSession.id, linkedThread.threadId, linkedThread.epoch) else null
+    LaunchedEffect(studio, linkedThread?.threadId, linkedThread?.epoch, linkedThread?.status, linkedThread?.provider, matchingMacSession?.id) {
+        studio.watchExternalMacSession(macKey)
     }
-    DisposableEffect(studio) { onDispose { studio.watchExternalMacSession(null, null) } }
+    DisposableEffect(studio) { onDispose { studio.watchExternalMacSession(null) } }
     val watched = state.watchedSession
-    val previewTranscript = remember(preview, previewProvider, watched, session.previewTranscript) {
-        val live = watched?.takeIf { preview != null && previewProvider != null && it.provider == previewProvider && it.id == preview.id }
-        val http = session.previewTranscript
-        when {
-            live == null -> http
-            http == null -> live
-            live.revision >= http.revision -> live
-            else -> http
+    val previewTranscript = freshestMacTranscript(
+        watched?.takeIf { preview != null && it.provider == previewProvider && it.id == preview.id },
+        session.previewTranscript, state.watchedSessionEnded,
+    )
+    val syncedMac = freshestMacTranscript(
+        watched?.takeIf { macKey != null && it.provider == macKey.provider && it.id == macKey.sessionId },
+        session.syncedMacTranscript?.takeIf { macKey != null && session.syncedMacKey == macKey }, state.watchedSessionEnded,
+    )
+    val externalMacWorking = thread?.status == "idle" && resolveMacLiveness(matchingMacSession, syncedMac)
+    val externalMacActivity = if (externalMacWorking) resolveMacActivity(matchingMacSession, syncedMac) else null
+    val displaySnapshot = remember(snapshot, syncedMac, thread) {
+        if (thread == null || snapshot == null) null else {
+            val current = if (snapshot.thread == thread) snapshot else snapshot.copy(thread = thread)
+            if (syncedMac != null && thread.status == "idle" && syncedMac.items.isNotEmpty()) current.withMacHistory(syncedMac)
+            else current
         }
-    }
-    val syncedMac = remember(thread?.threadId, matchingMacSession, watched, session.syncedMacThreadId, session.syncedMacTranscript) {
-        val live = watched?.takeIf {
-            thread != null && matchingMacSession != null &&
-                it.provider == matchingMacSession.providerKind && it.id == matchingMacSession.id
-        }
-        val http = session.syncedMacTranscript?.takeIf { session.syncedMacThreadId == thread?.threadId }
-        when {
-            live == null -> http
-            http == null -> live
-            live.revision >= http.revision -> live
-            else -> http
-        }
-    }
-    val externalMacWorking = thread != null && thread.status == "idle" &&
-        (syncedMac?.isActive ?: (matchingMacSession?.isActive == true))
-    val externalMacActivity = syncedMac?.liveActivity ?: matchingMacSession?.liveActivity
-    val displaySnapshot = remember(snapshot, syncedMac, thread?.status, thread?.activeTurnId) {
-        if (snapshot != null && syncedMac != null && thread?.status == "idle" && thread.activeTurnId == null && syncedMac.items.isNotEmpty()) {
-            snapshot.withMacHistory(syncedMac)
-        } else snapshot
     }
     // Until the Mac confirms a selection, and once an open chat is closed, the inbox stays on screen.
     val detail = previewProvider != null || thread != null
@@ -405,8 +396,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     cwd = thread.cwd, lastUpdated = lastUpdated)
                             } else if (preview != null) {
                                 val transcript = previewTranscript
-                                ChatRuntimeBanner(skin, items = transcript?.items.orEmpty(), macLive = transcript?.isActive ?: preview.isActive,
-                                    activity = transcript?.liveActivity ?: preview.liveActivity, cwd = transcript?.cwd ?: preview.cwd,
+                                ChatRuntimeBanner(skin, items = transcript?.items.orEmpty(), macLive = resolveMacLiveness(preview, transcript),
+                                    activity = resolveMacActivity(preview, transcript), cwd = transcript?.cwd ?: preview.cwd,
                                     lastUpdated = transcript?.updatedAt ?: preview.updatedAt)
                             }
                         }
@@ -550,7 +541,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 }
 
 /** Keep mobile turns intact and merge newer rich Mac transcript items & plan without dropping updates. */
-private fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): ThreadSnapshot {
+internal fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): ThreadSnapshot {
     val macItems = syncedMac.items
     val mergedPlan = if (syncedMac.latestPlan.isNotEmpty()) syncedMac.latestPlan else latestPlan
     if (items.filter(TranscriptRules::visible).all { it.id.startsWith("hist:") }) {
@@ -559,12 +550,16 @@ private fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): T
     val anchor = items.lastOrNull { it.kind == "message" && (it.role == "user" || it.role == "assistant") }
         ?: return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
     val text = anchor.text.trim()
-    val exactIdx = macItems.indexOfLast { it.kind == "message" && it.role == anchor.role && it.text.trim() == text }
-    val idx = if (exactIdx >= 0) exactIdx else {
+    // Repeated replies like "OK" must line up with the same occurrence on both sides.
+    fun occurrence(matchesText: (String) -> Boolean): Int {
+        fun matches(item: ChatItem) = item.kind == "message" && item.role == anchor.role && matchesText(item.text.trim())
+        val ordinal = items.count(::matches)
+        return macItems.indices.asSequence().filter { matches(macItems[it]) }.drop(ordinal - 1).firstOrNull() ?: -1
+    }
+    val exactIdx = occurrence { it == text }
+    val idx = if (exactIdx >= 0 || text.length < 24) exactIdx else {
         val prefix = text.take(120)
-        if (prefix.length >= 24) {
-            macItems.indexOfLast { it.kind == "message" && it.role == anchor.role && it.text.trim().startsWith(prefix) }
-        } else -1
+        occurrence { it.startsWith(prefix) }
     }
     if (idx >= 0) {
         if (idx == macItems.lastIndex) {
@@ -1248,8 +1243,8 @@ private fun ColumnScope.SessionPreview(
     allowWrite: Boolean, canWrite: Boolean, onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
 ) {
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
-    val previewWorking = transcript?.isActive ?: source.isActive
-    val previewActivity = transcript?.liveActivity ?: source.liveActivity
+    val previewWorking = resolveMacLiveness(source, transcript)
+    val previewActivity = resolveMacActivity(source, transcript)
     if (!previewWorking && !cliResumable) Notice(stringResource(R.string.desktop_only_banner), skin.accentInk)
 
     val snapshot = remember(source, transcript, provider, previewWorking) {
@@ -1328,26 +1323,23 @@ private fun ChatRuntimeBanner(
         working -> R.string.chat_banner_working
         else -> R.string.chat_banner_idle
     }
-    val liveStep = remember(working, items, thread?.activeTurnId, activity) {
-        if (working) TranscriptRules.liveWorkSummary(items, thread?.activeTurnId, activity) else null
+    val activeTurnId = if (macLive) items.lastOrNull { it.turnId != null }?.turnId else thread?.activeTurnId
+    val liveStep = remember(working, items, activeTurnId, activity) {
+        if (working) TranscriptRules.liveWorkSummary(items, activeTurnId, activity) else null
     }
     Surface(Modifier.fillMaxWidth(), color = StatusColors.of(bannerStatus).copy(alpha = .10f), contentColor = tone) {
-        Column {
-            if (working) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = StatusColors.Working)
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PulseDot(if (bannerStatus == AgentInboxStatus.Idle) StatusColors.Done else StatusColors.of(bannerStatus), active = working)
-                    Text(stringResource(label), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold)
-                    if (working && macLive) Pill(stringResource(R.string.chat_live_sync_badge), tone)
-                }
-                if (!liveStep.isNullOrBlank()) Text(liveStep, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
-                if (bannerStatus == AgentInboxStatus.Idle) relativeTime(lastUpdated)?.let {
-                    Text(stringResource(R.string.chat_last_active, it), color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
-                }
-                RuntimeMetadata(usage, cwd, skin.inkMuted)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PulseDot(if (bannerStatus == AgentInboxStatus.Idle) StatusColors.Done else StatusColors.of(bannerStatus), active = working)
+                Text(stringResource(label), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold)
             }
+            if (!liveStep.isNullOrBlank()) Text(liveStep, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                overflow = TextOverflow.Ellipsis)
+            if (bannerStatus == AgentInboxStatus.Idle) relativeTime(lastUpdated)?.let {
+                Text(stringResource(R.string.chat_last_active, it), color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
+            }
+            RuntimeMetadata(usage, cwd, skin.inkMuted)
         }
     }
 }
