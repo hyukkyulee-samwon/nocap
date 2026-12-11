@@ -133,10 +133,13 @@ export const api = {
   updateAutoRedeemBanked: (settings: AutoRedeemBankedSettings) => request<AutoRedeemBankedSettings>('/api/auto-redeem-banked', patch(settings)),
   start5hWindow: (accountId: string, windowId: string | undefined, lang: Lang = 'en') => request<{ ok: boolean; via: string; window_label: string; dashboard: DashboardResponse }>(ap(accountId, `/start-5h?lang=${lang}`), post({ window_id: windowId ?? null }), SLOW),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', post()),
-  getNotificationHistory: (category?: NotificationCategory | 'all', limit = 500) => {
+  getNotificationHistory: (category?: NotificationCategory | 'all', limit = 500, signal?: AbortSignal) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (category && category !== 'all') params.set('category', category);
-    return request<NotificationHistoryResponse>(`/api/notifications/history?${params.toString()}`);
+    return request<NotificationHistoryResponse>(
+      `/api/notifications/history?${params.toString()}`,
+      signal ? { signal } : undefined,
+    );
   },
   markNotificationsRead: (payload: { id?: string; all?: boolean }) =>
     request<{ ok: boolean; updated: number; unread_count: number }>('/api/notifications/history/read', post(payload)),

@@ -24,8 +24,8 @@ import type {
   NotificationCategoryCounts,
   NotificationHistoryItem,
 } from '../types';
-import { formatRelativeTime } from '../utils';
-import { CloseButton, primaryStyle, tr, useEscape } from './modalShared';
+import { formatRelativeTime, maskIdentity } from '../utils';
+import { CloseButton, primaryStyle, tr, useEscape, useLatest } from './modalShared';
 
 type FilterTab = 'all' | NotificationCategory;
 
@@ -33,6 +33,7 @@ interface Props {
   open: boolean;
   lang: Lang;
   privacy: boolean;
+  accountLabels?: string[];
   notifEnabled: boolean;
   togglingNotif: boolean;
   onClose: () => void;
@@ -44,11 +45,18 @@ interface Props {
 }
 
 const EMPTY_COUNTS: NotificationCategoryCounts = { quota: 0, session: 0, system: 0 };
+const EMPTY_LABELS: string[] = [];
 
-function maskNotificationText(text: string, privacy: boolean): string {
+function maskNotificationText(text: string, privacy: boolean, accountLabels: string[] = EMPTY_LABELS): string {
   if (!privacy || !text) return text;
+  let masked = text;
+  for (const label of accountLabels) {
+    if (label && masked.includes(label)) {
+      masked = masked.split(label).join(maskIdentity(label, true));
+    }
+  }
   // Mask email addresses and local user paths without mangling normal prose.
-  return text
+  return masked
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '•••@example.com')
     .replace(/\/(?:Users|home)\/[^\s"')]+/g, '~/•••');
 }
@@ -97,6 +105,7 @@ export default function NotificationHistoryPanel({
   open,
   lang,
   privacy,
+  accountLabels = EMPTY_LABELS,
   notifEnabled,
   togglingNotif,
   onClose,
@@ -126,15 +135,41 @@ export default function NotificationHistoryPanel({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [testing, setTesting] = useState(false);
 
+  const panelRef = useRef<HTMLElement | null>(null);
   const loadSeqRef = useRef(0);
+  const inFlightLoadsRef = useRef(0);
+  const mutationsInFlightRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const unreadRef = useRef(0);
   const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
+  const koRef = useLatest(ko);
+  const privacyRef = useLatest(privacy);
+  const onUnreadCountChangeRef = useLatest(onUnreadCountChange);
+
+  const syncUnread = useCallback((next: number) => {
+    unreadRef.current = next;
+    setUnreadCount(next);
+    onUnreadCountChangeRef.current(next);
+  }, [onUnreadCountChangeRef]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loadAbortRef.current?.abort();
     };
   }, []);
+
+  // Move keyboard focus into the dialog on open and restore the trigger on close.
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus();
+    return () => {
+      if (previous && typeof previous.focus === 'function') previous.focus();
+    };
+  }, [open]);
 
   useEscape(open, () => {
     if (confirmClear !== null) {
@@ -149,73 +184,72 @@ export default function NotificationHistoryPanel({
     onClose();
   });
 
-  const loadHistory = useCallback(
-    async (silent = false) => {
-      const seq = ++loadSeqRef.current;
-      if (!silent) setRefreshing(true);
-      try {
-        const res = await api.getNotificationHistory('all', 500);
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        setItems(res.items);
-        setTotal(res.total);
-        setUnreadCount(res.unread_count);
-        setCategoryCounts(res.category_counts);
-        setError(null);
-        onUnreadCountChange(res.unread_count);
-      } catch (e) {
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        setError(
-          e instanceof Error
-            ? e.message
-            : t('알림 기록을 불러오지 못했습니다.', 'Failed to load notification history.'),
-        );
-      } finally {
-        if (mountedRef.current && seq === loadSeqRef.current) {
-          setLoading(false);
-          setRefreshing(false);
-        }
+  const loadHistory = useCallback(async (silent = false) => {
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadAbortRef.current = ctrl;
+    inFlightLoadsRef.current += 1;
+    if (!silent) setRefreshing(true);
+    try {
+      const res = await api.getNotificationHistory('all', 500, ctrl.signal);
+      if (!mountedRef.current || seq !== loadSeqRef.current || mutationsInFlightRef.current > 0) return;
+      hasLoadedRef.current = true;
+      setItems(res.items);
+      setTotal(res.total);
+      setCategoryCounts(res.category_counts);
+      setError(null);
+      syncUnread(res.unread_count);
+    } catch (e) {
+      if (ctrl.signal.aborted || !mountedRef.current || seq !== loadSeqRef.current) return;
+      const fallback = koRef.current
+        ? '알림 기록을 불러오지 못했습니다.'
+        : 'Failed to load notification history.';
+      setError(!privacyRef.current && e instanceof Error && e.message ? e.message : fallback);
+    } finally {
+      inFlightLoadsRef.current = Math.max(0, inFlightLoadsRef.current - 1);
+      if (mountedRef.current && (inFlightLoadsRef.current === 0 || seq === loadSeqRef.current)) {
+        setLoading(false);
+        setRefreshing(false);
       }
-    },
-    [onUnreadCountChange, t],
-  );
+    }
+  }, [koRef, privacyRef, syncUnread]);
 
   useEffect(() => {
     if (!open) return;
-    setLoading((prev) => (items.length === 0 ? true : prev));
+    if (!hasLoadedRef.current) setLoading(true);
     void loadHistory(false);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void loadHistory(true);
+      if (!document.hidden && mutationsInFlightRef.current === 0) void loadHistory(true);
     }, 10_000);
     return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, loadHistory]);
-
-  // Drop stale selections whenever items change
-  useEffect(() => {
-    if (selectedIds.size === 0) return;
-    const valid = new Set(items.map((i) => i.id));
-    setSelectedIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      prev.forEach((id) => {
-        if (valid.has(id)) next.add(id);
-        else changed = true;
-      });
-      return changed ? next : prev;
-    });
-  }, [items, selectedIds.size]);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((item) => {
       if (category !== 'all' && item.category !== category) return false;
       if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.body.toLowerCase().includes(q)
-      );
+      const title = maskNotificationText(item.title, privacy, accountLabels).toLowerCase();
+      const body = maskNotificationText(item.body, privacy, accountLabels).toLowerCase();
+      return title.includes(q) || body.includes(q);
     });
-  }, [items, category, query]);
+  }, [items, category, query, privacy, accountLabels]);
+
+  // Keep selections scoped to currently visible filtered items so hidden alerts are never deleted accidentally.
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const visible = new Set(filteredItems.map((i) => i.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredItems, selectedIds.size]);
 
   const grouped = useMemo(() => {
     const groups: { key: string; label: string; items: NotificationHistoryItem[] }[] = [];
@@ -233,102 +267,131 @@ export default function NotificationHistoryPanel({
     return groups;
   }, [filteredItems, lang]);
 
+  const beginMutation = useCallback(() => {
+    mutationsInFlightRef.current += 1;
+    ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+  }, []);
+
+  const endMutation = useCallback(() => {
+    mutationsInFlightRef.current = Math.max(0, mutationsInFlightRef.current - 1);
+    ++loadSeqRef.current;
+  }, []);
+
   const handleMarkOneRead = useCallback(
     async (item: NotificationHistoryItem) => {
       if (item.read) return;
-      // Optimistic update
+      beginMutation();
       setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, read: true } : it)));
-      setUnreadCount((prev) => {
-        const next = Math.max(0, prev - 1);
-        onUnreadCountChange(next);
-        return next;
-      });
+      syncUnread(Math.max(0, unreadRef.current - 1));
+      let failed = false;
       try {
         const res = await api.markNotificationsRead({ id: item.id });
-        setUnreadCount(res.unread_count);
-        onUnreadCountChange(res.unread_count);
+        if (!mountedRef.current) return;
+        setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, read: true } : it)));
+        syncUnread(res.unread_count);
       } catch {
-        void loadHistory(true);
+        failed = true;
+      } finally {
+        endMutation();
       }
+      if (failed && mountedRef.current) void loadHistory(true);
     },
-    [loadHistory, onUnreadCountChange],
+    [beginMutation, endMutation, loadHistory, syncUnread],
   );
 
   const handleMarkAllRead = async () => {
     if (unreadCount === 0 || bulkBusy) return;
+    beginMutation();
     setBulkBusy(true);
     try {
       const res = await api.markNotificationsRead({ all: true });
+      if (!mountedRef.current) return;
       setItems((prev) => prev.map((it) => ({ ...it, read: true })));
-      setUnreadCount(res.unread_count);
-      onUnreadCountChange(res.unread_count);
+      syncUnread(res.unread_count);
       onToast(t('모든 알림을 읽음 처리했습니다.', 'Marked all notifications as read.'));
     } catch {
       onToast(t('읽음 처리에 실패했습니다.', 'Failed to mark notifications as read.'));
     } finally {
-      setBulkBusy(false);
+      endMutation();
+      if (mountedRef.current) setBulkBusy(false);
     }
   };
 
   const handleDeleteOne = async (item: NotificationHistoryItem) => {
     if (deletingIds.has(item.id)) return;
+    beginMutation();
     setDeletingIds((prev) => new Set(prev).add(item.id));
+    setItems((prev) => prev.filter((it) => it.id !== item.id));
+    setTotal((prev) => Math.max(0, prev - 1));
+    setCategoryCounts((prev) => ({ ...prev, [item.category]: Math.max(0, prev[item.category] - 1) }));
+    if (!item.read) syncUnread(Math.max(0, unreadRef.current - 1));
+    let failed = false;
     try {
       const res = await api.deleteNotificationHistoryItem(item.id);
-      setItems((prev) => prev.filter((it) => it.id !== item.id));
+      if (!mountedRef.current) return;
       setTotal(res.total);
-      setUnreadCount(res.unread_count);
       setCategoryCounts(res.category_counts);
-      onUnreadCountChange(res.unread_count);
+      syncUnread(res.unread_count);
     } catch {
+      failed = true;
       onToast(t('알림을 삭제하지 못했습니다.', 'Failed to delete notification.'));
-      void loadHistory(true);
     } finally {
-      setDeletingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(item.id);
-        return next;
-      });
+      endMutation();
+      if (mountedRef.current) {
+        setDeletingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(item.id);
+          return next;
+        });
+      }
     }
+    if (failed && mountedRef.current) void loadHistory(true);
   };
 
   const handleDeleteSelected = async () => {
-    if (selectedIds.size === 0 || bulkBusy) return;
+    const visibleIds = filteredItems.filter((it) => selectedIds.has(it.id)).map((it) => it.id);
+    if (visibleIds.length === 0 || bulkBusy) return;
+    beginMutation();
     setBulkBusy(true);
-    const ids = Array.from(selectedIds);
+    let failed = false;
     try {
-      const res = await api.deleteNotificationHistoryBatch(ids);
-      const removed = new Set(ids);
+      const res = await api.deleteNotificationHistoryBatch(visibleIds);
+      if (!mountedRef.current) return;
+      const removed = new Set(visibleIds);
       setItems((prev) => prev.filter((it) => !removed.has(it.id)));
       setTotal(res.total);
-      setUnreadCount(res.unread_count);
       setCategoryCounts(res.category_counts);
-      onUnreadCountChange(res.unread_count);
+      syncUnread(res.unread_count);
       setSelectedIds(new Set());
       setSelectMode(false);
       onToast(
         t(`알림 ${res.deleted}건을 삭제했습니다.`, `Deleted ${res.deleted} notification${res.deleted === 1 ? '' : 's'}.`),
       );
     } catch {
+      failed = true;
       onToast(t('선택한 알림을 삭제하지 못했습니다.', 'Failed to delete selected notifications.'));
-      void loadHistory(true);
     } finally {
-      setBulkBusy(false);
+      endMutation();
+      if (mountedRef.current) setBulkBusy(false);
     }
+    if (failed && mountedRef.current) void loadHistory(true);
   };
 
   const handleConfirmClear = async (scope: FilterTab) => {
     if (bulkBusy) return;
+    beginMutation();
     setBulkBusy(true);
+    let failed = false;
     try {
       const res = await api.clearNotificationHistory(scope === 'all' ? undefined : scope);
+      if (!mountedRef.current) return;
       setItems((prev) =>
         scope === 'all' ? [] : prev.filter((it) => it.category !== scope),
       );
       setTotal(res.total);
-      setUnreadCount(res.unread_count);
       setCategoryCounts(res.category_counts);
-      onUnreadCountChange(res.unread_count);
+      syncUnread(res.unread_count);
       setConfirmClear(null);
       setSelectMode(false);
       setSelectedIds(new Set());
@@ -336,11 +399,13 @@ export default function NotificationHistoryPanel({
         t(`알림 ${res.deleted}건을 삭제했습니다.`, `Cleared ${res.deleted} notification${res.deleted === 1 ? '' : 's'}.`),
       );
     } catch {
+      failed = true;
       onToast(t('알림 기록을 비우지 못했습니다.', 'Failed to clear notification history.'));
-      void loadHistory(true);
     } finally {
-      setBulkBusy(false);
+      endMutation();
+      if (mountedRef.current) setBulkBusy(false);
     }
+    if (failed && mountedRef.current) void loadHistory(true);
   };
 
   const handleSendTest = async () => {
@@ -405,10 +470,12 @@ export default function NotificationHistoryPanel({
         aria-hidden="true"
       />
       <aside
+        ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={t('알림 기록', 'Notification History')}
-        className="fixed top-14 right-3 sm:right-5 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(450px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+        className="fixed top-14 right-3 sm:right-5 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(450px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border shadow-2xl outline-none"
         style={{
           backgroundColor: 'var(--surface)',
           borderColor: 'var(--border-strong)',
@@ -444,7 +511,7 @@ export default function NotificationHistoryPanel({
               <p className="text-[10.5px] leading-tight" style={{ color: 'var(--ink-muted)' }}>
                 {notifEnabled
                   ? t('macOS 알림 + 앱 내 영구 기록', 'macOS alerts + in-app history')
-                  : t('macOS 배너 꺼짐 · 과거 기록 보관 중', 'macOS alerts muted · past history saved')}
+                  : t('알림 일시 정지됨 · 이전 기록 보관 중', 'Alerts paused · past history kept')}
               </p>
             </div>
           </div>
@@ -534,6 +601,7 @@ export default function NotificationHistoryPanel({
                 <button
                   key={tab.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => {
                     setCategory(tab.id);
                     setConfirmClear(null);
@@ -848,8 +916,8 @@ export default function NotificationHistoryPanel({
                   {group.items.map((item) => {
                     const isDeleting = deletingIds.has(item.id);
                     const isSelected = selectedIds.has(item.id);
-                    const title = maskNotificationText(item.title, privacy);
-                    const body = maskNotificationText(item.body, privacy);
+                    const title = maskNotificationText(item.title, privacy, accountLabels);
+                    const body = maskNotificationText(item.body, privacy, accountLabels);
                     const hint = actionHint(item, ko);
                     const CatIcon =
                       item.category === 'session'
@@ -907,6 +975,7 @@ export default function NotificationHistoryPanel({
                             <CatIcon className="h-3.5 w-3.5" />
                             {!item.read && (
                               <span
+                                role="status"
                                 aria-label={t('읽지 않음', 'Unread')}
                                 className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface)]"
                                 style={{ backgroundColor: '#10b981' }}
@@ -916,8 +985,22 @@ export default function NotificationHistoryPanel({
                         )}
 
                         <div
-                          className="min-w-0 flex-1 cursor-pointer"
+                          role="button"
+                          tabIndex={0}
+                          className="min-w-0 flex-1 cursor-pointer rounded-md focus-visible:outline-2"
                           onClick={() => {
+                            if (selectMode) {
+                              toggleSelectItem(item.id);
+                              return;
+                            }
+                            void handleMarkOneRead(item);
+                            if (hint) {
+                              onAction(item);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key !== 'Enter' && e.key !== ' ') return;
+                            e.preventDefault();
                             if (selectMode) {
                               toggleSelectItem(item.id);
                               return;

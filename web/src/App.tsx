@@ -393,7 +393,7 @@ export default function App() {
     window.__nocapOnGoogleBillingSynced = billingBridge('nocap-google-billing-synced');
     window.__nocapOnClaudeBillingSynced = billingBridge('nocap-claude-billing-synced');
     window.__nocapOnApiCreditBalanceSynced = billingBridge('nocap-api-credit-balance-synced');
-    const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); openSettings('general', false); } };
+    const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); setNotifHistoryOpen(false); openSettings('general', false); } };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenThread;
@@ -796,6 +796,21 @@ export default function App() {
         : t('만료 직전 리셋권 자동 사용을 껐습니다 (수동 사용은 언제든 가능).', 'Auto-redeem disabled (manual redeem still available).'),
       t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings')), [lang, savePref]);
 
+  const accountLabels = useMemo(() => {
+    const labels = (data?.accounts ?? []).map(a => a.label).filter(Boolean);
+    return Array.from(new Set(labels)).sort((a, b) => b.length - a.length);
+  }, [data?.accounts]);
+
+  const handleUnreadNotifsChange = useCallback((count: number) => {
+    setUnreadNotifs(count);
+    setData(prev => (prev && prev.unread_notifications_count !== count ? { ...prev, unread_notifications_count: count } : prev));
+  }, []);
+
+  const handleCloseNotifHistory = useCallback(() => {
+    setNotifHistoryOpen(false);
+    void loadDashboard();
+  }, [loadDashboard]);
+
   const handleNotificationAction = useCallback((item: NotificationHistoryItem) => {
     setNotifHistoryOpen(false);
     if (item.action.startsWith('open_thread:')) {
@@ -1001,7 +1016,12 @@ export default function App() {
                       ? t('알림 기록 · macOS 알림 ON', 'Notification History · macOS Alerts ON')
                       : t('알림 기록 · macOS 알림 OFF', 'Notification History · macOS Alerts OFF')
                 }
-                aria-label={t('알림 기록 열기', 'Open notification history')}
+                aria-label={
+                  unreadNotifs > 0
+                    ? t(`알림 기록 열기 (읽지 않음 ${unreadNotifs}건)`, `Open notification history (${unreadNotifs} unread)`)
+                    : t('알림 기록 열기', 'Open notification history')
+                }
+                aria-expanded={notifHistoryOpen}
                 className="relative cursor-pointer rounded-md p-1.5 transition hover:opacity-80"
                 style={notifHistoryOpen ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: notifEnabled ? 'var(--ink)' : 'var(--ink-muted)' }}>
                 {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
@@ -1301,9 +1321,9 @@ export default function App() {
       {notifHistoryOpen && (
         <LazySlot lang={lang}>
           <NotificationHistoryPanel
-            open={notifHistoryOpen} lang={lang} privacy={privacy} notifEnabled={notifEnabled} togglingNotif={togglingNotif}
-            onClose={() => setNotifHistoryOpen(false)} onToggleNotifications={handleToggleNotifications}
-            onOpenSettings={() => openSettings('notifications', false)} onUnreadCountChange={setUnreadNotifs}
+            open={notifHistoryOpen} lang={lang} privacy={privacy} accountLabels={accountLabels} notifEnabled={notifEnabled} togglingNotif={togglingNotif}
+            onClose={handleCloseNotifHistory} onToggleNotifications={handleToggleNotifications}
+            onOpenSettings={() => openSettings('notifications', false)} onUnreadCountChange={handleUnreadNotifsChange}
             onAction={handleNotificationAction} onToast={showToast}
           />
         </LazySlot>
