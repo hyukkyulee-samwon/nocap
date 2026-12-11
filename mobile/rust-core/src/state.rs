@@ -40,8 +40,10 @@ pub struct RemoteRecentSession {
     #[serde(default)] pub status: String,
     #[serde(default)] pub turn_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_activity: Option<String>,
+    #[serde(default)] pub revision: u64,
 }
 fn yes() -> bool { true }
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentWorkspace {
@@ -90,6 +92,7 @@ pub struct MobileUiState {
     pub selected_thread_id: Option<String>,
     pub active_snapshot: Option<ThreadSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub watched_session: Option<RemoteSessionTranscript>,
+    #[serde(default, skip_serializing_if = "is_false")] pub watched_session_ended: bool,
     pub pending_approvals_total: usize,
     pub last_error: Option<String>,
     pub last_command_ack: Option<CommandAckState>,
@@ -114,6 +117,7 @@ struct UiSnapshotView<'a> {
     selected_thread_id: &'a Option<String>,
     active_snapshot: Option<&'a ThreadSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")] watched_session: &'a Option<RemoteSessionTranscript>,
+    #[serde(default, skip_serializing_if = "is_false")] pub watched_session_ended: bool,
     pending_approvals_total: usize,
     last_error: &'a Option<String>,
     last_command_ack: &'a Option<CommandAckState>,
@@ -195,10 +199,62 @@ struct Inner {
     gap_buffered: HashSet<String>,
     discovered: HashSet<String>,
     watch_target: Option<(Provider, String)>,
+    watch_version: u64,
+    accepted_sessions: HashMap<(String, String), AcceptedSessionStatus>,
     threads_dirty: bool,
     cwds_dirty: bool,
     derived_cwds: Vec<RecentWorkspace>,
     cached_json: Option<(u64, Arc<String>)>,
+}
+
+const MAX_ACCEPTED_SESSIONS: usize = 256;
+
+#[derive(Clone)]
+struct AcceptedSessionStatus {
+    revision: u64,
+    // A newer legacy poll can advance the status without supplying a new revision.
+    highest_revision: u64,
+    status: String,
+    turn_completed: bool,
+    live_activity: Option<String>,
+    updated_at: Option<String>,
+    last_watched: u64,
+}
+
+impl AcceptedSessionStatus {
+    fn from_row(row: &RemoteRecentSession, highest_revision: u64, last_watched: u64) -> Self {
+        Self {
+            revision: row.revision, highest_revision: highest_revision.max(row.revision),
+            status: row.status.clone(), turn_completed: row.turn_completed,
+            live_activity: row.live_activity.clone(), updated_at: row.updated_at.clone(), last_watched,
+        }
+    }
+
+    fn apply_to(&self, row: &mut RemoteRecentSession) {
+        row.revision = self.revision;
+        row.status.clone_from(&self.status);
+        row.turn_completed = self.turn_completed;
+        row.live_activity.clone_from(&self.live_activity);
+        if self.updated_at.is_some() { row.updated_at.clone_from(&self.updated_at); }
+    }
+
+    fn supersedes_poll(&self, row: &RemoteRecentSession) -> bool {
+        if row.revision > 0 { return self.highest_revision >= row.revision; }
+        match (&self.updated_at, &row.updated_at) {
+            (Some(accepted), Some(polled)) => Timestamp::of(accepted) >= Timestamp::of(polled),
+            (Some(_), None) => true,
+            (None, None) if self.highest_revision > 0 => true,
+            (None, _) => self.turn_completed && !row.turn_completed,
+        }
+    }
+}
+
+impl RemoteRecentSession {
+    fn keys(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        std::iter::once(&self.id)
+            .chain(Some(&self.resume_id).filter(|id| !id.is_empty() && *id != &self.id))
+            .map(|id| (self.provider.to_ascii_lowercase(), id.clone()))
+    }
 }
 
 fn update_summary_in(
@@ -245,55 +301,81 @@ impl Inner {
         self.threads_dirty = true;
         self.cwds_dirty = true;
     }
+
+    fn remember_session(&mut self, key: (String, String), status: &AcceptedSessionStatus) {
+        if self.accepted_sessions.len() == MAX_ACCEPTED_SESSIONS && !self.accepted_sessions.contains_key(&key) {
+            // A long inbox poll must not evict the history of sessions the user watched.
+            if status.last_watched == 0 { return; }
+            if let Some((oldest, _)) = self.accepted_sessions.iter().min_by_key(|(_, s)| s.last_watched) {
+                let oldest = oldest.clone();
+                self.accepted_sessions.remove(&oldest);
+            }
+        }
+        self.accepted_sessions.insert(key, status.clone());
+    }
+
+    fn reconcile_recent(&mut self, row: &mut RemoteRecentSession) {
+        let prior = row.keys().filter_map(|key| self.accepted_sessions.get(&key))
+            .max_by_key(|s| (s.highest_revision, s.last_watched));
+        let accepted = match prior {
+            Some(prior) if prior.supersedes_poll(row) => {
+                prior.apply_to(row);
+                prior.clone()
+            }
+            Some(prior) => AcceptedSessionStatus::from_row(row, prior.highest_revision, prior.last_watched),
+            None if row.revision > 0 => AcceptedSessionStatus::from_row(row, 0, 0),
+            None => return,
+        };
+        for key in row.keys() { self.remember_session(key, &accepted); }
+    }
+
+    fn accept_transcript(&mut self, tr: RemoteSessionTranscript) -> bool {
+        if !self.watch_target.as_ref().is_some_and(|(p, id)| *p == tr.provider && id == &tr.id) {
+            return false;
+        }
+        let key = (tr.provider.as_str().to_owned(), tr.id.clone());
+        let row = self.ui.recent_sessions.iter_mut().find(|row| {
+            row.provider.eq_ignore_ascii_case(&key.0) && (row.id == tr.id || row.resume_id == tr.id)
+        });
+        let prior = self.accepted_sessions.get(&key);
+        let floor = prior.map_or(0, |s| s.highest_revision).max(row.as_ref().map_or(0, |r| r.revision));
+        if tr.revision < floor { return false; }
+        if let Some(prior) = prior
+            && prior.revision == 0 && tr.revision == prior.highest_revision
+            && let (Some(previous), Some(incoming)) = (&prior.updated_at, &tr.updated_at)
+            && Timestamp::of(previous) > Timestamp::of(incoming)
+        {
+            return false;
+        }
+
+        let accepted = AcceptedSessionStatus {
+            revision: tr.revision, highest_revision: tr.revision, status: tr.status.clone(),
+            turn_completed: tr.turn_completed, live_activity: tr.live_activity.clone(),
+            updated_at: tr.updated_at.clone().or_else(|| row.as_ref()?.updated_at.clone())
+                .or_else(|| prior?.updated_at.clone()),
+            last_watched: self.ui.version + 1,
+        };
+        let mut changed = self.ui.watched_session_ended || self.ui.watched_session.as_ref() != Some(&tr);
+        if let Some(row) = row {
+            let before = row.clone();
+            accepted.apply_to(row);
+            if let Some(msg) = tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty()) {
+                row.preview = Some(msg.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect());
+            }
+            changed |= *row != before;
+            self.cwds_dirty |= row.updated_at != before.updated_at;
+            let alias = row.keys().find(|alias| *alias != key);
+            if let Some(alias) = alias { self.remember_session(alias, &accepted); }
+        }
+        self.remember_session(key, &accepted);
+        self.ui.watched_session_ended = false;
+        self.ui.watched_session = Some(tr);
+        changed
+    }
 }
 
 #[derive(Default)]
 pub struct MobileStateStore(Mutex<Inner>);
-
-fn sync_recent_session_from_transcript(sessions: &mut [RemoteRecentSession], tr: &RemoteSessionTranscript) {
-    let provider_str = tr.provider.as_str();
-    let Some(row) = sessions.iter_mut().find(|r| {
-        r.provider.eq_ignore_ascii_case(provider_str) && (r.id == tr.id || r.resume_id == tr.id)
-    }) else {
-        return;
-    };
-    row.status = tr.status.clone();
-    row.turn_completed = tr.turn_completed;
-    row.live_activity = tr.live_activity.clone();
-    if tr.updated_at.is_some() {
-        row.updated_at = tr.updated_at.clone();
-    }
-    if let Some(last_msg) = tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty()) {
-        let preview: String = last_msg.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
-        if !preview.is_empty() {
-            row.preview = Some(preview);
-        }
-    }
-}
-
-fn preserve_watched_freshness(sessions: &mut [RemoteRecentSession], watched: &RemoteSessionTranscript) {
-    let provider_str = watched.provider.as_str();
-    let Some(row) = sessions.iter_mut().find(|r| {
-        r.provider.eq_ignore_ascii_case(provider_str) && (r.id == watched.id || r.resume_id == watched.id)
-    }) else {
-        return;
-    };
-    let w_ts = watched.updated_at.as_deref().map(Timestamp::of);
-    let r_ts = row.updated_at.as_deref().map(Timestamp::of);
-    let watched_not_older = match (w_ts, r_ts) {
-        (Some(w), Some(r)) => w >= r,
-        (Some(_), None) => true,
-        _ => watched.turn_completed && !row.turn_completed,
-    };
-    if watched_not_older {
-        row.status = watched.status.clone();
-        row.turn_completed = watched.turn_completed;
-        row.live_activity = watched.live_activity.clone();
-        if watched.updated_at.is_some() {
-            row.updated_at = watched.updated_at.clone();
-        }
-    }
-}
 
 impl MobileStateStore {
     fn lock(&self) -> MutexGuard<'_, Inner> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -343,6 +425,10 @@ impl MobileStateStore {
         match msg {
             WsServerMsg::Hello { epoch, capabilities, cook_order, threads, .. } => {
                 if inner.ui.epoch.as_ref().is_some_and(|old| *old != epoch) {
+                    inner.ui.watched_session = None;
+                    inner.ui.watched_session_ended = false;
+                    inner.accepted_sessions.clear();
+                    for row in &mut inner.ui.recent_sessions { row.revision = 0; }
                     inner.ordered.clear();
                     inner.awaiting_snapshot.clear();
                     inner.gap_buffered.clear();
@@ -360,10 +446,12 @@ impl MobileStateStore {
             }
             WsServerMsg::Snapshot { snapshot } => {
                 let id = snapshot.thread.thread_id.clone();
+                if inner.ordered.get(&id).is_some_and(|st| st.epoch() == snapshot.epoch && st.last_seq() > snapshot.seq) {
+                    return Vec::new();
+                }
                 let resync = inner.awaiting_snapshot.remove(&id);
-                inner.gap_buffered.remove(&id);
                 if !resync && let Some(st) = inner.ordered.get_mut(&id) && st.epoch() == snapshot.epoch {
-                    if st.last_seq() > snapshot.seq || st.snapshot == snapshot { return Vec::new(); }
+                    if st.snapshot == snapshot { return Vec::new(); }
                     if st.last_seq() == snapshot.seq {
                         st.snapshot = snapshot;
                         let Inner { ui, ordered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
@@ -372,6 +460,7 @@ impl MobileStateStore {
                         return Vec::new();
                     }
                 }
+                inner.gap_buffered.remove(&id);
                 {
                     let Inner { ui, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
                     update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &snapshot.thread);
@@ -379,26 +468,7 @@ impl MobileStateStore {
                 inner.ordered.insert(id, OrderedThreadState::from_snapshot(snapshot));
             }
             WsServerMsg::SessionSnapshot { transcript } => {
-                let matches_target = inner
-                    .watch_target
-                    .as_ref()
-                    .is_some_and(|(p, id)| *p == transcript.provider && id == &transcript.id);
-                if !matches_target {
-                    return Vec::new();
-                }
-                if let Some(existing) = &inner.ui.watched_session
-                    && existing.provider == transcript.provider
-                    && existing.id == transcript.id
-                {
-                    if transcript.revision > 0 && existing.revision > transcript.revision {
-                        return Vec::new();
-                    }
-                    if *existing == transcript {
-                        return Vec::new();
-                    }
-                }
-                sync_recent_session_from_transcript(&mut inner.ui.recent_sessions, &transcript);
-                inner.ui.watched_session = Some(transcript);
+                if !inner.accept_transcript(transcript) { return Vec::new(); }
             }
             WsServerMsg::Event { event } => {
                 if inner.awaiting_snapshot.contains(&event.thread_id) { return Vec::new(); }
@@ -436,9 +506,11 @@ impl MobileStateStore {
             }
             WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
             WsServerMsg::MobileAlert { alert } => if !inner.ui.merge_alert(alert) { return Vec::new(); },
-            WsServerMsg::Error { code, message, .. } => {
-                if code == "session_not_found" { return Vec::new(); }
-                if code == "thread_not_found" { inner.forget(&message); }
+            WsServerMsg::Error { code, .. } if code == "session_not_found" => {
+                inner.ui.watched_session_ended = true;
+            }
+            WsServerMsg::Error { thread_id, code, message } => {
+                if code == "thread_not_found" { inner.forget(thread_id.as_deref().unwrap_or(&message)); }
                 inner.ui.last_error = Some(if code.is_empty() { message } else { code });
             }
             WsServerMsg::Pong { .. } => return Vec::new(),
@@ -474,9 +546,7 @@ impl MobileStateStore {
             if Some(&alert.stream_id) == stream_id.as_ref() { alerts_changed |= inner.ui.merge_alert(alert); }
         }
         let mut recent_sessions = bootstrap.recent_sessions;
-        if let Some(watched) = inner.ui.watched_session.as_ref() {
-            preserve_watched_freshness(&mut recent_sessions, watched);
-        }
+        for row in &mut recent_sessions { inner.reconcile_recent(row); }
         let (tc, sc, cc) = (inner.ui.threads != threads, inner.ui.recent_sessions != recent_sessions, inner.ui.recent_cwds != bootstrap.recent_cwds);
         if alerts_changed || !gone.is_empty() || tc || sc || cc || inner.ui.capabilities != bootstrap.capabilities
             || inner.ui.cook_order != bootstrap.cook_order || inner.ui.allow_write != allow_write || inner.ui.allow_approvals != allow_approvals
@@ -507,13 +577,26 @@ impl MobileStateStore {
             if !keep_cached {
                 inner.ui.watched_session = None;
             }
+            inner.ui.watched_session_ended = false;
             inner.watch_target = target;
             inner.bump();
+            inner.watch_version = inner.ui.version;
         }
+    }
+
+    pub(crate) fn end_session_watch(&self) {
+        let mut inner = self.lock();
+        inner.ui.watched_session_ended = true;
+        inner.bump();
     }
 
     pub fn watched_target(&self) -> Option<(Provider, String)> {
         self.lock().watch_target.clone()
+    }
+
+    pub(crate) fn watch_subscription(&self) -> Option<(Provider, String, u64)> {
+        let inner = self.lock();
+        inner.watch_target.as_ref().map(|(p, id)| (*p, id.clone(), inner.watch_version))
     }
 
     pub fn has_gap_buffered(&self) -> bool {
@@ -592,7 +675,7 @@ impl MobileStateStore {
             alert_head: &ui.alert_head, recent_alerts: &ui.recent_alerts,
             selected_thread_id: &ui.selected_thread_id,
             active_snapshot: ui.selected_thread_id.as_deref().and_then(|id| inner.ordered.get(id)).map(|s| &s.snapshot),
-            watched_session: &ui.watched_session,
+            watched_session: &ui.watched_session, watched_session_ended: ui.watched_session_ended,
             pending_approvals_total: ui.pending_approvals_total, last_error: &ui.last_error, last_command_ack: &ui.last_command_ack,
         };
         let arc = Arc::new(serde_json::to_string(&view).unwrap_or_else(|_| "{}".into()));
@@ -745,7 +828,9 @@ mod tests {
         store.apply_server_msg(hello(vec![snapshot("stale").thread, snapshot("kept").thread, snapshot("other").thread]));
         store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("stale") });
         store.select_thread(Some("stale".into()));
-        store.apply_server_msg(nf("stale"));
+        store.apply_server_msg(WsServerMsg::Error {
+            thread_id: Some("stale".into()), code: "thread_not_found".into(), message: "Thread is gone".into()
+        });
         assert!(ids(&view(&store)) == ["kept", "other"] && view(&store)["selected_thread_id"].is_null() && view(&store)["last_error"] == "thread_not_found");
         assert_eq!(store.select_thread(Some("stale".into())).unwrap().epoch, None);
         store.select_thread(Some("kept".into()));
@@ -899,6 +984,173 @@ mod tests {
         assert_eq!(view(&store)["recent_sessions"][0]["turn_completed"], true);
     }
 
+    const EARLIER: &str = "2026-12-11T10:00:00Z";
+    const ENDED: &str = "2026-12-11T10:00:05Z";
+    const LATER: &str = "2026-12-11T19:00:06+09:00";
+
+    fn active_poll(revision: u64, updated_at: &str) -> RemoteBootstrap {
+        serde_json::from_value(json!({"recent_sessions": [{
+            "id": "listed", "provider": "ClAuDe", "title": "Fixture", "resume_id": "resume",
+            "status": "active", "live_activity": "Reading", "updated_at": updated_at, "revision": revision
+        }]})).unwrap()
+    }
+
+    fn completed(id: &str, revision: u64) -> WsServerMsg {
+        serde_json::from_value(json!({"op": "session_snapshot", "transcript": {
+            "id": id, "provider": "claude", "title": "Fixture", "status": "recent",
+            "turn_completed": true, "updated_at": ENDED, "revision": revision
+        }})).unwrap()
+    }
+
+    fn watch(store: &MobileStateStore, id: &str) {
+        store.watch_session(Some((Provider::Claude, id.into())));
+    }
+
+    #[test]
+    fn unwatched_completion_survives_delayed_polls_and_stale_rewatch() {
+        for (done_rev, poll_rev, poll_time) in [(20, 19, LATER), (20, 0, ENDED), (0, 0, EARLIER)] {
+            let store = MobileStateStore::default();
+            store.apply_bootstrap(active_poll(0, EARLIER));
+            watch(&store, "resume");
+            store.apply_server_msg(completed("resume", done_rev));
+            assert!(!store.busy());
+            let row = view(&store)["recent_sessions"][0].clone();
+            assert_eq!(row["status"], "recent");
+            assert_eq!(row["revision"], done_rev);
+            assert_eq!(row["turn_completed"], true);
+            assert_eq!(row["updated_at"], ENDED);
+            assert!(row.get("live_activity").is_none());
+
+            store.watch_session(None);
+            store.apply_bootstrap(active_poll(poll_rev, poll_time));
+            let ui = view(&store);
+            assert!(ui.get("watched_session").is_none());
+            assert_eq!(ui["recent_sessions"][0], row);
+            if done_rev > 0 {
+                watch(&store, "listed");
+                let version = store.version();
+                for msg in [completed("listed", 19), completed("listed", 0), completed("other", 30)] {
+                    store.apply_server_msg(msg);
+                    assert_eq!(store.version(), version);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newer_polled_turn_replaces_completion_and_fences_late_frames() {
+        for (revision, updated_at) in [(21, EARLIER), (0, LATER)] {
+            let store = MobileStateStore::default();
+            watch(&store, "resume");
+            store.apply_server_msg(completed("resume", 20));
+            store.watch_session(None);
+            let newer = active_poll(revision, updated_at);
+            store.apply_bootstrap(newer.clone());
+            assert!(store.busy());
+            let active = view(&store)["recent_sessions"][0].clone();
+            assert_eq!(active, json!(newer.recent_sessions[0]));
+            assert!(!store.apply_bootstrap(newer));
+            store.apply_bootstrap(active_poll(0, "2026-12-11T09:59:00Z"));
+            assert_eq!(view(&store)["recent_sessions"][0], active);
+            watch(&store, "listed");
+            for stale in [0, 19, 20] {
+                store.apply_server_msg(completed("listed", stale));
+                assert!(view(&store).get("watched_session").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn watch_failure_wakes_ui_and_resets_on_recovery_or_navigation() {
+        let store = MobileStateStore::default();
+        watch(&store, "resume");
+        store.apply_server_msg(completed("resume", 10));
+        let missing = WsServerMsg::Error {
+            thread_id: None, code: "session_not_found".into(), message: "Session unavailable".into()
+        };
+        let version = store.version();
+        store.apply_server_msg(missing.clone());
+        assert!(store.version() > version);
+        let failed = view(&store);
+        assert_eq!(failed["watched_session_ended"], true);
+        assert!(failed["last_error"].is_null());
+        store.apply_server_msg(completed("resume", 0));
+        assert_eq!(view(&store), failed);
+        store.apply_server_msg(completed("resume", 10));
+        assert!(view(&store).get("watched_session_ended").is_none());
+        store.report_error("existing_error");
+        store.apply_server_msg(missing.clone());
+        assert_eq!(view(&store)["last_error"], "existing_error");
+        watch(&store, "other");
+        assert!(view(&store).get("watched_session_ended").is_none());
+        store.apply_server_msg(missing);
+        store.watch_session(None);
+        assert!(view(&store).get("watched_session_ended").is_none());
+    }
+
+    #[test]
+    fn revision_history_is_bounded_and_scoped_to_epoch_endpoint_and_authorization() {
+        let store = MobileStateStore::default();
+        store.begin_connection("https://one.example".into());
+        store.apply_server_msg(hello(vec![]));
+        for i in 0..=MAX_ACCEPTED_SESSIONS {
+            let id = format!("session-{i}");
+            watch(&store, &id);
+            store.apply_server_msg(completed(&id, 20));
+        }
+        assert_eq!(store.lock().accepted_sessions.len(), MAX_ACCEPTED_SESSIONS);
+        store.apply_bootstrap(active_poll(0, EARLIER));
+        watch(&store, "resume");
+        store.apply_server_msg(completed("resume", 20));
+        store.apply_server_msg(hello(vec![]));
+        assert_eq!(view(&store)["watched_session"]["revision"], 20);
+        store.end_session_watch();
+
+        let mut restart = hello(vec![]);
+        if let WsServerMsg::Hello { epoch, .. } = &mut restart { *epoch = "b".into(); }
+        store.apply_server_msg(restart);
+        assert!(store.lock().accepted_sessions.is_empty());
+        let ui = view(&store);
+        assert!(ui.get("watched_session").is_none() && ui.get("watched_session_ended").is_none());
+        store.apply_server_msg(completed("resume", 1));
+        assert_eq!(view(&store)["watched_session"]["revision"], 1);
+        assert_eq!(view(&store)["recent_sessions"][0]["revision"], 1);
+
+        store.begin_connection("https://one.example".into());
+        assert!(!store.lock().accepted_sessions.is_empty());
+        store.begin_connection("https://two.example".into());
+        assert!(store.lock().accepted_sessions.is_empty());
+        watch(&store, "resume");
+        store.apply_server_msg(completed("resume", 2));
+        store.set_connection(ConnectionStatus::AuthRevoked);
+        assert!(store.lock().accepted_sessions.is_empty());
+    }
+
+    #[test]
+    fn older_thread_snapshot_does_not_consume_pending_resync() {
+        let store = MobileStateStore::default();
+        let mut head = snapshot("t");
+        head.seq = 5;
+        head.thread.last_seq = 5;
+        store.select_thread(Some("t".into()));
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: head.clone() });
+        store.resync_thread("t");
+        let version = store.version();
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("t") });
+        assert_eq!(store.version(), version);
+        assert_eq!(view(&store)["active_snapshot"]["seq"], 5);
+        assert_eq!(store.subscriptions_for_reconnect()[0].epoch, None);
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: head });
+        assert_eq!(store.subscriptions_for_reconnect()[0].after_seq, 5);
+        store.resync_thread("t");
+        let mut restarted = snapshot("t");
+        restarted.epoch = "b".into();
+        restarted.thread.epoch = "b".into();
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: restarted });
+        let cursor = &store.subscriptions_for_reconnect()[0];
+        assert_eq!((cursor.epoch.as_deref(), cursor.after_seq), (Some("b"), 0));
+    }
+
     #[test]
     fn stale_bootstrap_head_and_gap_buffer_trigger_resync() {
         let store = MobileStateStore::default();
@@ -915,6 +1167,8 @@ mod tests {
             payload: chat_protocol::HarnessEventPayload::TurnCompleted { turn_id: "turn-1".into(), status: "completed".into(), error: None },
         };
         store.apply_server_msg(WsServerMsg::Event { event: ev4 });
+        assert!(store.has_gap_buffered());
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: s.clone() });
         assert!(store.has_gap_buffered());
         let repair = store.resync_gap_buffered();
         assert_eq!(repair.len(), 1);
