@@ -130,7 +130,7 @@ fn project_recent_session(s: crate::sessions::SessionSummary) -> Option<RemoteRe
         updated_at: Some(s.updated_at.to_rfc3339()), resume_id, cli_resumable: s.cli_resumable,
         message_count: u32::try_from(s.message_count).unwrap_or(u32::MAX), preview,
         status: s.status, turn_completed: s.turn_completed, live_activity: s.live_activity.map(|t| clip(&t, 96)),
-        revision: 0,
+        revision: s.revision,
     })
 }
 
@@ -212,20 +212,19 @@ pub(crate) fn load_watched_transcript(
     provider: Provider,
     session_id: &str,
     enforce_remote_scope: bool,
-) -> Option<RemoteSessionTranscript> {
-    let kind = provider_kind(provider);
-    let detail = crate::sessions::get_session_detail(kind, session_id)?;
-    if enforce_remote_scope {
-        project_transcript(detail, |p, id| harness.may_resume(p, id)).ok()
-    } else {
-        let mut detail = detail;
-        // Desktop local WS can inspect any session including background/subagent transcripts.
+) -> Option<harness::ws::WatchedTranscript> {
+    if enforce_remote_scope && !harness.may_resume(provider, session_id) { return None; }
+    let mut detail = crate::sessions::get_session_detail(provider_kind(provider), session_id)?;
+    let resume_id = detail.summary.resume_id.clone();
+    if !enforce_remote_scope {
+        // Local desktop watches include background sessions.
         detail.summary.is_background_worker = false;
-        project_transcript(detail, |_, _| true).ok()
     }
+    let transcript = project_transcript(detail, |p, id| !enforce_remote_scope || harness.may_resume(p, id)).ok()?;
+    Some(harness::ws::WatchedTranscript { transcript, resume_id })
 }
 
-pub(crate) fn watch_session_stamp(provider: Provider, session_id: &str) -> Option<(u128, u64, bool)> {
+pub(crate) fn watch_session_stamp(provider: Provider, session_id: &str) -> Option<harness::ws::SessionStamp> {
     crate::sessions::session_watch_stamp(provider_kind(provider), session_id)
 }
 
@@ -1060,7 +1059,7 @@ mod tests {
             title: format!("title {id}"), project: Some("project".into()), cwd: Some("/work".into()),
             last_user_message: Some("private user text".into()), last_assistant_message: Some("private assistant text".into()),
             updated_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(), status: "idle".into(),
-            message_count: 3, model: Some("m".into()), native_app: "fixture".into(), profile_label: None,
+            revision: 42, message_count: 3, model: Some("m".into()), native_app: "fixture".into(), profile_label: None,
             is_background_worker: false, turn_completed: true, cli_resumable: true, live_activity: None,
         }
     }
@@ -1069,7 +1068,7 @@ mod tests {
     }
     fn detail(summary: SessionSummary, messages: Vec<crate::sessions::SessionMessage>) -> crate::sessions::SessionDetail {
         crate::sessions::SessionDetail {
-            summary, messages, items: Vec::new(), latest_plan: Vec::new(), revision: 0, active_run: false, last_run_error: None,
+            revision: summary.revision, summary, messages, items: Vec::new(), latest_plan: Vec::new(), active_run: false, last_run_error: None,
         }
     }
     fn temp_dir() -> PathBuf {
@@ -1168,7 +1167,7 @@ mod tests {
             id: "a".into(), provider: Provider::Codex, title: "title a".into(), cwd: Some("/work".into()),
             project: Some("project".into()), model: Some("m".into()), updated_at: Some("2023-11-14T22:13:20+00:00".into()),
             resume_id: "0199-abc".into(), cli_resumable: true, message_count: 3,
-            preview: Some("private assistant text".into()), status: "idle".into(), turn_completed: true, live_activity: None, revision: 0,
+            preview: Some("private assistant text".into()), status: "idle".into(), turn_completed: true, live_activity: None, revision: 42,
         });
         let preview = p[1].preview.as_deref().unwrap();
         assert!(!p[1].cli_resumable && p[1].project.as_deref() == Some("project") && preview.starts_with("line one 가") && preview.chars().count() == PREVIEW_CHARS + 1);
