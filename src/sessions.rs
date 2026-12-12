@@ -275,11 +275,19 @@ fn scan_transcript(
     let mut buf = vec![0u8; head_bytes];
     file.read_exact(&mut buf)?;
     for_each_lossy_line(&buf, false, true, |l| if pred(l) { on_line(l); });
-    file.seek(SeekFrom::Start(len - tail_bytes as u64))?;
+    let tail_start = len - tail_bytes as u64;
+    let skip_first = if tail_start > 0 {
+        file.seek(SeekFrom::Start(tail_start - 1))?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev)?;
+        prev[0] != b'\n'
+    } else {
+        false
+    };
     buf.clear();
     buf.reserve(tail_bytes);
     file.take(tail_bytes as u64).read_to_end(&mut buf)?;
-    for_each_lossy_line(&buf, true, false, |l| if pred(l) { on_line(l); });
+    for_each_lossy_line(&buf, skip_first, false, |l| if pred(l) { on_line(l); });
     Ok(want_tail.then(|| slice_turn_tail(&buf, len)))
 }
 
@@ -812,20 +820,24 @@ fn compute_status(updated_at: DateTime<Utc>, is_live: bool, now: DateTime<Utc>) 
 // --- Text cleanup, Hangul composition, and path/URI helpers ---
 
 fn clean_snippet(raw: &str, max_chars: usize) -> String {
+    clean_snippet_with_clip(raw, max_chars).0
+}
+
+fn clean_snippet_with_clip(raw: &str, max_chars: usize) -> (String, bool) {
     let (mut out, mut count) = (String::with_capacity(raw.len().min(max_chars.saturating_mul(4) + 4)), 0);
     for word in raw.split_whitespace() {
         if count > 0 {
-            if count == max_chars { out.push('…'); return out; }
+            if count == max_chars { out.push('…'); return (out, true); }
             out.push(' ');
             count += 1;
         }
         for ch in word.chars() {
-            if count == max_chars { out.push('…'); return out; }
+            if count == max_chars { out.push('…'); return (out, true); }
             out.push(ch);
             count += 1;
         }
     }
-    out
+    (out, false)
 }
 
 const BOILERPLATE_PREFIXES: &[&str] = &[
@@ -989,7 +1001,8 @@ struct TranscriptFile { path: PathBuf, version: FileVersion }
 struct SearchCorpus {
     user_prompts: Vec<String>,
     assistant_chunks: Vec<String>,
-    evicted: bool,
+    user_evicted: bool,
+    assistant_evicted: bool,
 }
 struct SummaryFacts { base: SessionSummary, sdk_worker: bool, search: SearchCorpus }
 struct ParsedTranscript {
@@ -1006,13 +1019,13 @@ enum ParseMessages { SummaryOnly, SearchFull, DetailCapped, #[cfg(test)] All }
 enum LastRole { None, User, Assistant }
 enum MessageStore { None, Capped(VecDeque<SessionMessage>, usize), #[cfg(test)] All(Vec<SessionMessage>) }
 
-const SUMMARY_USER_HEAD_KEEP: usize = 16;
-const SUMMARY_USER_TAIL_KEEP: usize = 48;
+const SUMMARY_USER_HEAD_KEEP: usize = 24;
+const SUMMARY_USER_TAIL_KEEP: usize = 64;
 const SUMMARY_ASSISTANT_TAIL_KEEP: usize = 24;
 const FULL_USER_HEAD_KEEP: usize = 64;
 const FULL_USER_TAIL_KEEP: usize = 512;
 const FULL_ASSISTANT_TAIL_KEEP: usize = 256;
-const CORPUS_USER_CHARS: usize = 600;
+const CORPUS_USER_CHARS: usize = 1200;
 const CORPUS_ASSISTANT_CHARS: usize = 420;
 const CORPUS_FULL_USER_CHARS: usize = 4000;
 const CORPUS_FULL_ASSISTANT_CHARS: usize = 1600;
@@ -1026,7 +1039,8 @@ struct SearchCorpusAcc {
     assistant_tail_cap: usize,
     user_char_cap: usize,
     assistant_char_cap: usize,
-    evicted: bool,
+    user_evicted: bool,
+    assistant_evicted: bool,
 }
 
 impl SearchCorpusAcc {
@@ -1045,19 +1059,17 @@ impl SearchCorpusAcc {
             assistant_tail_cap: at,
             user_char_cap: uc,
             assistant_char_cap: ac,
-            evicted: false,
+            user_evicted: false,
+            assistant_evicted: false,
         }
     }
 
     fn push(&mut self, is_user: bool, raw: &str) {
         let max_chars = if is_user { self.user_char_cap } else { self.assistant_char_cap };
-        let composed = compose_hangul(raw);
-        if composed.chars().count() > max_chars {
-            self.evicted = true;
-        }
-        let snippet = clean_snippet(&composed, max_chars);
+        let (snippet, clipped) = clean_snippet_with_clip(&compose_hangul(raw), max_chars);
         if snippet.is_empty() { return; }
         if is_user {
+            self.user_evicted |= clipped;
             if self.user_tail.back().is_some_and(|p| p == &snippet)
                 || (self.user_tail.is_empty() && self.user_head.last().is_some_and(|p| p == &snippet))
             {
@@ -1068,15 +1080,16 @@ impl SearchCorpusAcc {
             } else {
                 if self.user_tail.len() >= self.user_tail_cap {
                     self.user_tail.pop_front();
-                    self.evicted = true;
+                    self.user_evicted = true;
                 }
                 self.user_tail.push_back(snippet);
             }
         } else {
+            self.assistant_evicted |= clipped;
             if self.assistant_tail.back().is_some_and(|p| p == &snippet) { return; }
             if self.assistant_tail.len() >= self.assistant_tail_cap {
                 self.assistant_tail.pop_front();
-                self.evicted = true;
+                self.assistant_evicted = true;
             }
             self.assistant_tail.push_back(snippet);
         }
@@ -1087,7 +1100,8 @@ impl SearchCorpusAcc {
         SearchCorpus {
             user_prompts: self.user_head,
             assistant_chunks: self.assistant_tail.into_iter().collect(),
-            evicted: self.evicted,
+            user_evicted: self.user_evicted,
+            assistant_evicted: self.assistant_evicted,
         }
     }
 }
@@ -1136,10 +1150,9 @@ impl MessageAcc {
                 if let Some(last) = tail { last.text.push_str("\n\n"); last.text.push_str(&text); }
                 if let Some(last_chunk) = self.corpus.assistant_tail.back_mut() {
                     let merged = format!("{last_chunk} {}", compose_hangul(&text));
-                    if merged.chars().count() > self.corpus.assistant_char_cap {
-                        self.corpus.evicted = true;
-                    }
-                    *last_chunk = clean_snippet(&merged, self.corpus.assistant_char_cap);
+                    let (snippet, clipped) = clean_snippet_with_clip(&merged, self.corpus.assistant_char_cap);
+                    self.corpus.assistant_evicted |= clipped;
+                    *last_chunk = snippet;
                 }
                 return;
             }
@@ -1205,11 +1218,13 @@ struct CachedDetail {
     latest_plan: Arc<[chat_protocol::PlanStep]>,
 }
 
+type CachedSummary = (SummaryFacts, Arc<TurnFacts>);
+
 struct CacheEntry {
     version: FileVersion,
     codex_head: OnceLock<(bool, bool)>,
-    summary: OnceLock<Option<(SummaryFacts, TurnFacts)>>,
-    full_search: OnceLock<Option<SearchCorpus>>,
+    summary: OnceLock<Option<CachedSummary>>,
+    full_search: OnceLock<Option<CachedSummary>>,
     detail: OnceLock<Option<CachedDetail>>,
     loading: Mutex<()>,
 }
@@ -1240,7 +1255,7 @@ fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -
         return *rev;
     }
     let rev = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if map.len() >= 2048 && !map.contains_key(&key) {
+    if map.len() >= SESSION_CACHE_CAP && !map.contains_key(&key) {
         map.clear();
     }
     map.insert(key, (fp, rev));
@@ -1254,7 +1269,7 @@ fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
     if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
         *used = now; return Arc::clone(entry);
     }
-    if entries.len() >= 2048 && !entries.contains_key(&file.path)
+    if entries.len() >= SESSION_CACHE_CAP && !entries.contains_key(&file.path)
         && let Some(oldest) = entries.iter().min_by_key(|(_, (u, _))| *u).map(|(p, _)| p.clone())
     { entries.remove(&oldest); }
     let entry = Arc::new(CacheEntry { version: file.version, codex_head: OnceLock::new(), summary: OnceLock::new(), full_search: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
@@ -1279,7 +1294,7 @@ fn path_hints() -> &'static Mutex<HashMap<(ProviderKind, String), PathBuf>> {
 
 fn remember_path_hint(provider: ProviderKind, id: &str, path: &Path) {
     if let Ok(mut g) = path_hints().lock() {
-        if g.len() >= 2048 { g.clear(); }
+        if g.len() >= SESSION_CACHE_CAP { g.clear(); }
         g.insert((provider, id.to_owned()), path.to_owned());
     }
 }
@@ -2111,13 +2126,25 @@ impl TranscriptFile {
         }
     }
 
+    fn cached_summary<'a>(
+        &self, entry: &'a CacheEntry, provider: ProviderKind, id: &str, mode: ParseMessages,
+    ) -> Option<&'a CachedSummary> {
+        let slot = if mode == ParseMessages::SearchFull { &entry.full_search } else { &entry.summary };
+        entry.read(slot, || {
+            // Reuse the parsed tail. A truncated summary can be empty if every prompt
+            // was in the gap, in which case the full pass also supplies the metadata.
+            let turn = entry.summary.get().and_then(Option::as_ref).map(|(_, turn)| Arc::clone(turn));
+            let Some(p) = self.parse(provider, id, mode, turn.is_none())? else { return Ok(None) };
+            let turn = turn.unwrap_or_else(|| Arc::new(TurnFacts::from_tail(
+                provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path,
+            )));
+            Ok(Some((p.facts, turn)))
+        }).ok()?.as_ref()
+    }
+
     fn summary(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>) -> Option<SessionSummary> {
         let entry = cache_entry(self);
-        let (facts, turn) = entry.read(&entry.summary, || {
-            let Some(p) = self.parse(provider, id, ParseMessages::SummaryOnly, true)? else { return Ok(None) };
-            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
-            Ok(Some((p.facts, turn)))
-        }).ok()?.as_ref()?;
+        let (facts, turn) = self.cached_summary(&entry, provider, id, ParseMessages::SummaryOnly)?;
         let s = self.present(facts, turn, indexes, tracker, now).0;
         remember_path_hint(provider, &s.id, &self.path);
         Some(s)
@@ -2129,70 +2156,6 @@ impl TranscriptFile {
             ProviderKind::Codex | ProviderKind::Claude => (256 * 1024 + 3 * 1024 * 1024) as u64,
         };
         self.version.len > cap
-    }
-
-    fn search_match(
-        &self, provider: ProviderKind, id: &str, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>,
-        query: &str, include_background: bool, full_scan_budget: &mut usize,
-    ) -> Option<SessionSearchHit> {
-        let entry = cache_entry(self);
-        let (facts, turn) = entry.read(&entry.summary, || {
-            let Some(p) = self.parse(provider, id, ParseMessages::SummaryOnly, true)? else { return Ok(None) };
-            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
-            Ok(Some((p.facts, turn)))
-        }).ok()?.as_ref()?;
-        let summary = self.present(facts, turn, indexes, tracker, now).0;
-        if !include_background && (summary.is_background_worker || indexes.is_archived(&summary)) {
-            return None;
-        }
-        remember_path_hint(provider, &summary.id, &self.path);
-
-        // Prefer already-loaded full detail or full_search corpus when present; else check summary slice first.
-        let best_corpus = entry.detail.get().and_then(|d| d.as_ref().map(|c| &c.facts.search))
-            .or_else(|| entry.full_search.get().and_then(|c| c.as_ref()))
-            .unwrap_or(&facts.search);
-        let mut matched = match_search_corpus(
-            query,
-            &summary.title,
-            summary.project.as_deref(),
-            summary.cwd.as_deref(),
-            &best_corpus.user_prompts,
-            &best_corpus.assistant_chunks,
-        );
-
-        // If the summary slice skipped bytes OR evicted/clipped prompts, lazily scan the full file once
-        // unless we already have an exact user-prompt hit.
-        let need_full = (self.summary_truncated_for_search(provider) || facts.search.evicted)
-            && entry.detail.get().is_none()
-            && entry.full_search.get().is_none()
-            && matched.as_ref().is_none_or(|m| m.match_role != "user" || m.score < 130);
-        if need_full && *full_scan_budget > 0 {
-            *full_scan_budget -= 1;
-            if let Ok(Some(full_corpus)) = entry.read(&entry.full_search, || {
-                Ok(self.parse(provider, id, ParseMessages::SearchFull, false)?.map(|p| p.facts.search))
-            }) {
-                let deep = match_search_corpus(
-                    query,
-                    &summary.title,
-                    summary.project.as_deref(),
-                    summary.cwd.as_deref(),
-                    &full_corpus.user_prompts,
-                    &full_corpus.assistant_chunks,
-                );
-                if deep.as_ref().is_some_and(|d| matched.as_ref().is_none_or(|m| d.score > m.score)) {
-                    matched = deep;
-                }
-            }
-        }
-
-        let m = matched?;
-        Some(SessionSearchHit {
-            summary,
-            score: m.score,
-            match_role: m.match_role.to_owned(),
-            match_snippet: m.match_snippet,
-            match_count: m.match_count,
-        })
     }
 
     fn detail(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes) -> Option<SessionDetail> {
@@ -2338,24 +2301,28 @@ fn list_foreground_sessions_in(home: &Path, limit: usize, indexes: &SessionIndex
 }
 
 fn normalize_search_text(raw: &str) -> String {
-    let composed = compose_hangul(raw);
-    let mut out = String::with_capacity(composed.len());
+    let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
-    for ch in composed.chars() {
+    let mut has_jamo = false;
+    for ch in raw.chars() {
         if ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
         } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
+            if ch.is_ascii() {
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                has_jamo |= ('\u{1100}'..='\u{11ff}').contains(&ch);
+                out.extend(ch.to_lowercase());
             }
             prev_space = false;
         }
     }
     if out.ends_with(' ') { out.pop(); }
-    out
+    // Cached prompts are already composed. Only decomposed input needs a second pass.
+    if has_jamo { compose_hangul(&out) } else { out }
 }
 
 fn collapse_composed_display(raw: &str) -> String {
@@ -2377,39 +2344,172 @@ fn collapse_composed_display(raw: &str) -> String {
     out
 }
 
-fn extract_search_snippet(raw: &str, phrase: &str, terms: &[&str], max_chars: usize) -> String {
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum PhraseMatch { #[default] None, Compact, Exact }
+
+#[derive(Clone, Copy, Default)]
+struct TextMatch {
+    phrase: PhraseMatch,
+    // One bit per query term, so coverage can be combined across prompts and fields.
+    terms: u16,
+}
+
+impl TextMatch {
+    fn rank(self) -> (PhraseMatch, u32) { (self.phrase, self.terms.count_ones()) }
+}
+
+#[derive(Default)]
+struct MessageMatches<'a> {
+    best: Option<(TextMatch, &'a str)>,
+    covered: u16,
+    hits: u32,
+}
+
+struct SearchQuery<'a> {
+    phrase: &'a str,
+    compact: Option<String>,
+    terms: Vec<&'a str>,
+    all_terms: u16,
+}
+
+impl<'a> SearchQuery<'a> {
+    fn new(normalized: &'a str) -> Option<Self> {
+        if normalized.is_empty() { return None; }
+        let terms: Vec<_> = normalized.split_whitespace().take(12).collect();
+        let compact = normalized.replace(' ', "");
+        let compact = (compact.chars().nth(1).is_some()).then_some(compact);
+        Some(Self { phrase: normalized, compact, all_terms: (1 << terms.len()) - 1, terms })
+    }
+
+    fn match_text(&self, raw: &str) -> TextMatch {
+        if raw.is_empty() { return TextMatch::default(); }
+        let mut norm = normalize_search_text(raw);
+        if norm.contains(self.phrase) {
+            return TextMatch { phrase: PhraseMatch::Exact, terms: self.all_terms };
+        }
+        let mut terms = 0;
+        for (i, &term) in self.terms.iter().enumerate() {
+            if term != self.phrase && norm.contains(term) { terms |= 1 << i; }
+        }
+        // Normalization has already converted all Unicode whitespace to ASCII spaces.
+        if let Some(compact) = &self.compact
+            && norm.len() >= compact.len()
+            && (self.phrase != compact || norm.contains(' '))
+        {
+            norm.retain(|ch| ch != ' ');
+            if norm.contains(compact) {
+                return TextMatch { phrase: PhraseMatch::Compact, terms: self.all_terms };
+            }
+        }
+        TextMatch { phrase: PhraseMatch::None, terms }
+    }
+
+    fn match_messages<'m>(&self, messages: &'m [String]) -> MessageMatches<'m> {
+        let mut result = MessageMatches::default();
+        for message in messages.iter().rev() {
+            let m = self.match_text(message);
+            if m.terms == 0 { continue; }
+            result.covered |= m.terms;
+            result.hits = result.hits.saturating_add(1);
+            if result.best.is_none_or(|(best, _)| m.rank() > best.rank()) {
+                result.best = Some((m, message));
+            }
+        }
+        result
+    }
+
+    fn match_corpus(
+        &self, title: &str, project: Option<&str>, cwd: Option<&str>,
+        user_prompts: &[String], assistant_chunks: &[String],
+    ) -> Option<SearchHitMatch> {
+        let users = self.match_messages(user_prompts);
+        let assistants = self.match_messages(assistant_chunks);
+        let total_hits = users.hits.saturating_add(assistants.hits).max(1);
+        let bonus = total_hits.min(10);
+        let hit = |score, match_role, m: TextMatch, raw: &str| Some(SearchHitMatch {
+            score, match_role, match_count: total_hits,
+            match_snippet: extract_search_snippet(raw, self, m.phrase, 140),
+        });
+
+        if let Some((m, raw)) = users.best && users.covered == self.all_terms {
+            let score = match m.phrase {
+                PhraseMatch::Exact => 130,
+                PhraseMatch::Compact => 122,
+                PhraseMatch::None if m.terms == self.all_terms => 110,
+                PhraseMatch::None => 95,
+            };
+            return hit(score + bonus, "user", m, raw);
+        }
+        let title_match = self.match_text(title);
+        if title_match.terms == self.all_terms {
+            let score = match title_match.phrase {
+                PhraseMatch::Exact => 85, PhraseMatch::Compact => 82, PhraseMatch::None => 78,
+            };
+            return hit(score + bonus, "title", title_match, title);
+        }
+        if let Some((m, raw)) = assistants.best && m.terms == self.all_terms {
+            let score = match m.phrase {
+                PhraseMatch::Exact => 70, PhraseMatch::Compact => 66, PhraseMatch::None => 62,
+            };
+            return hit(score + bonus, "assistant", m, raw);
+        }
+
+        let project = project.or_else(|| cwd.and_then(|c| Path::new(c).file_name()?.to_str())).unwrap_or("");
+        let cwd = cwd.unwrap_or("");
+        let project_match = self.match_text(project);
+        let cwd_match = self.match_text(cwd);
+        let covered_all = users.covered | assistants.covered | title_match.terms | project_match.terms | cwd_match.terms;
+        if covered_all != self.all_terms { return None; }
+        if let Some((m, raw)) = users.best { return hit(58 + bonus, "user", m, raw); }
+        if let Some((m, raw)) = assistants.best { return hit(50 + bonus, "assistant", m, raw); }
+        let (m, raw) = if cwd_match.rank() > project_match.rank() { (cwd_match, cwd) } else { (project_match, project) };
+        let score = match m.phrase {
+            PhraseMatch::Exact => 44, PhraseMatch::Compact => 42, PhraseMatch::None => 38,
+        };
+        hit(score, "project", m, raw)
+    }
+
+    fn match_session(&self, summary: SessionSummary, corpus: &SearchCorpus) -> Option<SessionSearchHit> {
+        let m = self.match_corpus(&summary.title, summary.project.as_deref(), summary.cwd.as_deref(),
+            &corpus.user_prompts, &corpus.assistant_chunks)?;
+        Some(SessionSearchHit {
+            summary, score: m.score, match_role: m.match_role.into(),
+            match_snippet: m.match_snippet, match_count: m.match_count,
+        })
+    }
+}
+
+fn extract_search_snippet(raw: &str, query: &SearchQuery<'_>, phrase: PhraseMatch, max_chars: usize) -> String {
     let display = collapse_composed_display(raw);
-    if display.is_empty() { return String::new(); }
     let chars: Vec<char> = display.chars().collect();
     if chars.len() <= max_chars { return display; }
-    // Map each byte in the lowercased string back to its original char index in `chars`
-    // so multi-char lowercase expansions (e.g. Turkish İ -> i + combining dot) never drift offsets.
+    // Build only the representation that won the match. A partial term earlier in the
+    // prompt must not steal the snippet from a compact phrase further down.
+    let compact = phrase == PhraseMatch::Compact;
     let mut lower = String::with_capacity(display.len());
-    let mut byte_to_char: Vec<usize> = Vec::with_capacity(display.len());
+    let mut byte_to_char = Vec::with_capacity(display.len());
     for (ci, &ch) in chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let s = lc.encode_utf8(&mut buf);
-            lower.push_str(s);
-            byte_to_char.resize(lower.len(), ci);
-        }
+        if compact && ch.is_whitespace() { continue; }
+        lower.extend(ch.to_lowercase());
+        // All bytes of an expanded lowercase character (e.g. İ) map to the same display index.
+        byte_to_char.resize(lower.len(), ci);
     }
-    let hit_byte = lower.find(phrase)
-        .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min());
-    let hit_char = hit_byte.and_then(|b| byte_to_char.get(b).copied()).unwrap_or(0).min(chars.len());
-    let lead = max_chars / 4;
-    let start = hit_char.saturating_sub(lead);
-    let end = (start + max_chars).min(chars.len());
-    let start = if end == chars.len() { chars.len().saturating_sub(max_chars) } else { start };
+    let needle = if compact { query.compact.as_deref().unwrap_or(query.phrase) } else { query.phrase };
+    let (offset, len) = lower.find(needle).map(|pos| (pos, needle.len()))
+        .or_else(|| query.terms.iter().filter_map(|t| lower.find(t).map(|pos| (pos, t.len()))).min())
+        .unwrap_or((0, 1));
+    let first = byte_to_char[offset];
+    let span = byte_to_char[offset + len - 1] - first + 1;
+    let start = first.saturating_sub(max_chars.saturating_sub(span) / 2).min(chars.len() - max_chars);
+    let end = start + max_chars;
     let mut out = String::with_capacity(max_chars + 4);
     if start > 0 { out.push('…'); }
-    for &ch in &chars[start..end] { out.push(ch); }
+    out.extend(&chars[start..end]);
     if end < chars.len() { out.push('…'); }
     out
 }
 
 /// Scores a session's user prompts, title, assistant replies, and project/cwd against a search query.
-/// Prioritizes user prompt matches so users can find chats by what they actually prompted.
 pub fn match_search_corpus(
     query: &str,
     title: &str,
@@ -2418,215 +2518,167 @@ pub fn match_search_corpus(
     user_prompts: &[String],
     assistant_chunks: &[String],
 ) -> Option<SearchHitMatch> {
-    let norm_q = normalize_search_text(query);
-    if norm_q.is_empty() { return None; }
-    let terms: Vec<&str> = norm_q.split_whitespace().take(12).collect();
-    if terms.is_empty() { return None; }
-    let term_count = terms.len();
-
-    let count_terms = |hay: &str| terms.iter().filter(|&&t| hay.contains(t)).count();
-    let mut covered_user = vec![false; term_count];
-    let mut covered_all = vec![false; term_count];
-
-    let mut best_user: Option<(usize, bool, &str)> = None; // (matched_terms, exact_phrase, raw)
-    let mut user_hits = 0u32;
-    for prompt in user_prompts.iter().rev() {
-        let norm = normalize_search_text(prompt);
-        let exact = norm.contains(&norm_q);
-        let mut hit_n = 0usize;
-        for (i, &t) in terms.iter().enumerate() {
-            if norm.contains(t) {
-                hit_n += 1;
-                covered_user[i] = true;
-                covered_all[i] = true;
-            }
-        }
-        if hit_n > 0 {
-            user_hits = user_hits.saturating_add(1);
-            if best_user.is_none_or(|(bn, be, _)| (exact && !be) || (exact == be && hit_n > bn)) {
-                best_user = Some((hit_n, exact, prompt.as_str()));
-            }
-        }
-    }
-
-    let norm_title = normalize_search_text(title);
-    let title_exact = norm_title.contains(&norm_q);
-    let title_terms = count_terms(&norm_title);
-    for (i, &t) in terms.iter().enumerate() {
-        if norm_title.contains(t) { covered_all[i] = true; }
-    }
-
-    let mut best_assistant: Option<(usize, bool, &str)> = None;
-    let mut assistant_hits = 0u32;
-    for chunk in assistant_chunks.iter().rev() {
-        let norm = normalize_search_text(chunk);
-        let exact = norm.contains(&norm_q);
-        let mut hit_n = 0usize;
-        for (i, &t) in terms.iter().enumerate() {
-            if norm.contains(t) {
-                hit_n += 1;
-                covered_all[i] = true;
-            }
-        }
-        if hit_n > 0 {
-            assistant_hits = assistant_hits.saturating_add(1);
-            if best_assistant.is_none_or(|(bn, be, _)| (exact && !be) || (exact == be && hit_n > bn)) {
-                best_assistant = Some((hit_n, exact, chunk.as_str()));
-            }
-        }
-    }
-
-    let proj_display = project.or_else(|| cwd.and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))).unwrap_or("");
-    let norm_proj = normalize_search_text(proj_display);
-    let norm_cwd = cwd.map(normalize_search_text).unwrap_or_default();
-    let proj_exact = (!norm_proj.is_empty() && norm_proj.contains(&norm_q)) || (!norm_cwd.is_empty() && norm_cwd.contains(&norm_q));
-    let mut proj_terms = 0usize;
-    for (i, &t) in terms.iter().enumerate() {
-        if norm_proj.contains(t) || norm_cwd.contains(t) {
-            proj_terms += 1;
-            covered_all[i] = true;
-        }
-    }
-
-    if !covered_all.iter().all(|&c| c) {
-        return None;
-    }
-
-    let total_hits = user_hits.saturating_add(assistant_hits).max(1);
-    let bonus = total_hits.min(10);
-
-    // 1. Exact phrase or all terms inside a single user prompt (highest priority!)
-    if let Some((hit_n, exact, raw)) = best_user {
-        if exact {
-            return Some(SearchHitMatch {
-                score: 130 + bonus,
-                match_role: "user",
-                match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-                match_count: total_hits,
-            });
-        }
-        if hit_n == term_count {
-            return Some(SearchHitMatch {
-                score: 110 + bonus,
-                match_role: "user",
-                match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-                match_count: total_hits,
-            });
-        }
-    }
-    // 2. All terms covered across multiple user prompts in the conversation
-    if covered_user.iter().all(|&c| c) && let Some((_, _, raw)) = best_user {
-        return Some(SearchHitMatch {
-            score: 95 + bonus,
-            match_role: "user",
-            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    // 3. Title match (keep match_role = "title" so partial prompt hits never mislabel or block deep prompt scans)
-    if title_exact || title_terms == term_count {
-        return Some(SearchHitMatch {
-            score: if title_exact { 85 } else { 78 } + bonus,
-            match_role: "title",
-            match_snippet: extract_search_snippet(title, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    // 4. Assistant response match
-    if let Some((hit_n, exact, raw)) = best_assistant && (exact || hit_n == term_count) {
-        return Some(SearchHitMatch {
-            score: if exact { 70 } else { 62 } + bonus,
-            match_role: "assistant",
-            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    // 5. Combined cross-field match (user + assistant + title + project)
-    if let Some((_, _, raw)) = best_user {
-        return Some(SearchHitMatch {
-            score: 58 + bonus,
-            match_role: "user",
-            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    if let Some((_, _, raw)) = best_assistant {
-        return Some(SearchHitMatch {
-            score: 50 + bonus,
-            match_role: "assistant",
-            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    // 6. Project / cwd match
-    if proj_exact || proj_terms > 0 {
-        return Some(SearchHitMatch {
-            score: if proj_exact { 44 } else { 38 },
-            match_role: "project",
-            match_snippet: extract_search_snippet(if !proj_display.is_empty() { proj_display } else { title }, &norm_q, &terms, 140),
-            match_count: total_hits,
-        });
-    }
-    None
+    SearchQuery::new(&normalize_search_text(query))?.match_corpus(title, project, cwd, user_prompts, assistant_chunks)
 }
 
-const MAX_FULL_SCANS_PER_PROVIDER: usize = 16;
+const ANTIGRAVITY_SEARCH_DIRS: usize = 600;
+const CLAUDE_SEARCH_FILES: usize = 800;
+const CODEX_SEARCH_FILES: usize = 1000;
+const MAX_FULL_SCANS_PER_PROVIDER: usize = 64;
+// A full search must not evict the first provider's cached parses while scanning the last.
+const SESSION_CACHE_CAP: usize = ANTIGRAVITY_SEARCH_DIRS + CLAUDE_SEARCH_FILES + CODEX_SEARCH_FILES + 256;
 
-pub fn search_unified_sessions(
-    query: &str,
-    provider: Option<ProviderKind>,
-    limit: usize,
-    include_background: bool,
-) -> Vec<SessionSearchHit> {
-    if query.trim().is_empty() || limit == 0 { return Vec::new(); }
+fn sort_search_hits(hits: &mut [SessionSearchHit]) {
+    hits.sort_by(|a, b| {
+        b.score.cmp(&a.score)
+            .then_with(|| b.summary.updated_at.cmp(&a.summary.updated_at))
+            .then_with(|| b.match_count.cmp(&a.match_count))
+            .then_with(|| a.summary.id.cmp(&b.summary.id))
+    });
+}
+
+pub(crate) struct SessionSearchOptions<'a> {
+    pub provider: Option<ProviderKind>,
+    pub limit: usize,
+    pub include_background: bool,
+    pub visible: &'a (dyn Fn(&SessionSummary) -> bool + Sync),
+}
+
+struct SessionSearch<'a> {
+    query: SearchQuery<'a>,
+    indexes: &'a SessionIndexes,
+    tracker: TrackerSnapshot,
+    now: DateTime<Utc>,
+    options: SessionSearchOptions<'a>,
+}
+
+impl SessionSearch<'_> {
+    fn visible_summary(&self, file: &TranscriptFile, facts: &SummaryFacts, turn: &TurnFacts) -> Option<SessionSummary> {
+        let summary = file.present(facts, turn, self.indexes, &self.tracker, self.now).0;
+        if !self.options.include_background && (summary.is_background_worker || self.indexes.is_archived(&summary)) {
+            return None;
+        }
+        if !(self.options.visible)(&summary) { return None; }
+        remember_path_hint(summary.provider, &summary.id, &file.path);
+        Some(summary)
+    }
+
+    fn provider(
+        &self, provider: ProviderKind, files: impl IntoIterator<Item = (String, TranscriptFile)>,
+    ) -> Vec<SessionSearchHit> {
+        let mut hits = Vec::new();
+        let mut user_scans = Vec::new();
+        let mut assistant_scans = Vec::new();
+
+        // Pass 1. Match every visible candidate before spending any full-file reads.
+        for (id, file) in files {
+            let entry = cache_entry(&file);
+            let summary = file.cached_summary(&entry, provider, &id, ParseMessages::SummaryOnly);
+            let truncated = file.summary_truncated_for_search(provider);
+            let detail_slot = entry.detail.get();
+            let full_slot = entry.full_search.get();
+            let can_scan = detail_slot.is_none() && full_slot.is_none();
+            let loaded = detail_slot.and_then(Option::as_ref).map(|d| (&d.facts, &d.turn))
+                .or_else(|| full_slot.and_then(Option::as_ref).map(|(f, t)| (f, t.as_ref())));
+            let best = loaded.or_else(|| summary.map(|(f, t)| (f, t.as_ref())));
+            let Some((facts, turn)) = best else {
+                // A skipped middle can contain the only user message in the file.
+                if can_scan && truncated && entry.summary.get().is_some() {
+                    user_scans.push((id, file, entry, None));
+                }
+                continue;
+            };
+            let Some(visible) = self.visible_summary(&file, facts, turn) else { continue };
+            let mut hit = self.query.match_session(visible.clone(), &facts.search);
+            // Cache enrichment must be monotonic: opening detail/full_search must never lose a prompt
+            // that was present in the sampled summary corpus.
+            if loaded.is_some()
+                && let Some((sum_facts, _)) = summary
+                && let Some(sum_hit) = self.query.match_session(visible, &sum_facts.search)
+                && hit.as_ref().is_none_or(|cur| sum_hit.score > cur.score)
+            {
+                hit = Some(sum_hit);
+            }
+            let strong_user_hit = hit.as_ref().is_some_and(|m| m.match_role == "user" && m.score >= 120);
+            if can_scan && !strong_user_hit && (truncated || facts.search.user_evicted) {
+                user_scans.push((id, file, entry, hit));
+            } else if can_scan && !strong_user_hit && facts.search.assistant_evicted {
+                assistant_scans.push((id, file, entry, hit));
+            } else {
+                hits.extend(hit);
+            }
+        }
+
+        // Pass 2. Preserve recency within each tier and retain summary hits past the budget.
+        for (i, (id, file, entry, mut hit)) in user_scans.into_iter().chain(assistant_scans).enumerate() {
+            if i < MAX_FULL_SCANS_PER_PROVIDER
+                && let Some((facts, turn)) = file.cached_summary(&entry, provider, &id, ParseMessages::SearchFull)
+            {
+                let Some(summary) = self.visible_summary(&file, facts, turn) else { continue };
+                if let Some(deep) = self.query.match_session(summary, &facts.search)
+                    && hit.as_ref().is_none_or(|old| deep.score > old.score)
+                {
+                    hit = Some(deep);
+                }
+            }
+            hits.extend(hit);
+        }
+        sort_search_hits(&mut hits);
+        hits.truncate(self.options.limit);
+        hits
+    }
+}
+
+/// Returns up to `limit` candidates per provider for the final live/disk merge.
+pub(crate) fn search_unified_sessions(query: &str, options: SessionSearchOptions<'_>) -> Vec<SessionSearchHit> {
+    if query.trim().is_empty() || options.limit == 0 { return Vec::new(); }
     let Some(home) = dirs::home_dir() else { return Vec::new() };
-    search_sessions_in(&home, query, provider, limit, include_background, &SessionIndexes::load(), Utc::now())
+    search_sessions_in(&home, query, options, &SessionIndexes::load(), Utc::now())
+}
+
+#[cfg(test)]
+pub(crate) fn search_fixture_sessions(home: &Path, query: &str, options: SessionSearchOptions<'_>) -> Vec<SessionSearchHit> {
+    search_sessions_in(home, query, options, &SessionIndexes::default(), Utc::now())
 }
 
 fn search_sessions_in(
     home: &Path,
     query: &str,
-    provider: Option<ProviderKind>,
-    limit: usize,
-    include_background: bool,
+    options: SessionSearchOptions<'_>,
     indexes: &SessionIndexes,
     now: DateTime<Utc>,
 ) -> Vec<SessionSearchHit> {
-    let tracker = TrackerSnapshot::capture();
+    if options.limit == 0 { return Vec::new(); }
+    let provider = options.provider;
+    let include_background = options.include_background;
+    let normalized = normalize_search_text(query);
+    let Some(query) = SearchQuery::new(&normalized) else { return Vec::new() };
+    let search = SessionSearch { query, indexes, tracker: TrackerSnapshot::capture(), now, options };
     let (ag, claude, codex) = run_parallel_3(
         || {
             if provider.is_some_and(|p| p != ProviderKind::Antigravity) { return Vec::new(); }
-            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
-            collect_antigravity_files(home, ANTIGRAVITY_SCAN_DIRS).into_iter()
-                .filter(|(id, _)| include_background || !indexes.antigravity.get(id).is_some_and(|m| m.is_background))
-                .filter_map(|(id, f)| f.search_match(ProviderKind::Antigravity, &id, indexes, &tracker, now, query, include_background, &mut budget))
-                .collect::<Vec<_>>()
+            let files = collect_antigravity_files(home, ANTIGRAVITY_SEARCH_DIRS).into_iter()
+                .filter(|(id, _)| include_background || !indexes.antigravity.get(id).is_some_and(|m| m.is_background));
+            search.provider(ProviderKind::Antigravity, files)
         },
         || {
             if provider.is_some_and(|p| p != ProviderKind::Claude) { return Vec::new(); }
-            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
-            collect_claude_files(home, CLAUDE_SCAN_FILES).into_iter()
+            let files = collect_claude_files(home, CLAUDE_SEARCH_FILES).into_iter()
                 .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).is_some_and(|st| indexes.claude_desktop.get(st).is_some_and(|m| m.is_archived)))
-                .filter_map(|f| f.search_match(ProviderKind::Claude, "", indexes, &tracker, now, query, include_background, &mut budget))
-                .collect::<Vec<_>>()
+                .map(|f| (String::new(), f));
+            search.provider(ProviderKind::Claude, files)
         },
         || {
             if provider.is_some_and(|p| p != ProviderKind::Codex) { return Vec::new(); }
-            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
-            sorted_codex_files(home).into_iter().take(CODEX_SCAN_FILES)
+            let files = sorted_codex_files(home).into_iter().take(CODEX_SEARCH_FILES)
                 .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).and_then(extract_codex_thread_uuid).is_some_and(|u| indexes.codex.threads.get(&u).is_some_and(|m| m.archived)))
                 .filter(|f| include_background || !cached_codex_head_flags(f).1)
-                .filter_map(|f| f.search_match(ProviderKind::Codex, "", indexes, &tracker, now, query, include_background, &mut budget))
-                .collect::<Vec<_>>()
+                .map(|f| (String::new(), f));
+            search.provider(ProviderKind::Codex, files)
         },
     );
-    let mut hits = [ag, claude, codex].concat();
-    hits.sort_by(|a, b| {
-        b.score.cmp(&a.score)
-            .then_with(|| b.summary.updated_at.cmp(&a.summary.updated_at))
-            .then_with(|| b.match_count.cmp(&a.match_count))
-    });
-    hits.truncate(limit);
+    let mut hits: Vec<_> = ag.into_iter().chain(claude).chain(codex).collect();
+    sort_search_hits(&mut hits);
     hits
 }
 
@@ -3020,6 +3072,10 @@ mod tests {
             Self { root, now: DateTime::from_timestamp(1_800_000_000, 0).unwrap() }
         }
         fn time(&self, age_secs: i64) -> DateTime<Utc> { self.now - chrono::Duration::seconds(age_secs) }
+        fn search(&self, query: &str, provider: Option<ProviderKind>, limit: usize) -> Vec<SessionSearchHit> {
+            let options = SessionSearchOptions { provider, limit, include_background: false, visible: &|_| true };
+            search_sessions_in(&self.root, query, options, &SessionIndexes::default(), self.now)
+        }
         fn write(&self, rel: &str, rows: &[Value], age: i64) -> PathBuf {
             use std::io::Write;
             let p = self.root.join(rel);
@@ -4341,6 +4397,220 @@ mod tests {
     }
 
     #[test]
+    fn search_compact_phrases_handle_spacing_in_both_directions_and_single_chars() {
+        for (query, prompt) in [
+            ("세로바", "가로로 바가 아니라 세로 바를"),
+            ("세로 바", "세로바"),
+            ("무선디버깅", "무선 디버깅"),
+            ("토큰확인", KOREAN_DIR),
+            ("토큰 확인", "토큰확인"),
+            ("DebugMode", "debug\u{2003}\tMODE"),
+            ("a b", "AB"),
+        ] {
+            let m = match_search_corpus(query, "", None, None, &[prompt.into()], &[])
+                .unwrap_or_else(|| panic!("missed {query} in {prompt}"));
+            assert_eq!((m.match_role, m.score, m.match_count), ("user", 123, 1));
+        }
+        for query in ["봇", "바", "a"] {
+            let m = match_search_corpus(query, "", None, None, &["봇 세로 바 A".into()], &[]).unwrap();
+            assert_eq!((m.match_role, m.score), ("user", 131));
+        }
+        assert!(match_search_corpus(" \t ", "test", None, None, &[], &[]).is_none());
+        assert!(match_search_corpus("x", "", None, None, &["a b".into()], &[]).is_none());
+    }
+
+    #[test]
+    fn search_compact_snippets_follow_the_phrase_after_lowercase_expansion() {
+        let prefix = format!("바 {}", "İ 🔥".repeat(100));
+        for (query, target) in [("세로바", "세로 바"), ("세로 바", "세로바"), ("İ🔥", "İ 🔥")] {
+            let prefix = if query == "İ🔥" { "İ💡 ".repeat(100) } else { prefix.clone() };
+            let prompt = format!("{prefix}{target}{}", "끝".repeat(250));
+            let m = match_search_corpus(query, "", None, None, &[prompt], &[]).unwrap();
+            let snippet = m.match_snippet;
+            assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+            assert_eq!(snippet.chars().count(), 142);
+            let before = snippet.split_once(target).unwrap().0.chars().count();
+            assert!((65..=72).contains(&before), "match at {before}");
+        }
+    }
+
+    #[test]
+    fn search_compact_scoring_keeps_phrase_and_term_precedence() {
+        let user = |prompts: &[&str]| {
+            let prompts = prompts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            match_search_corpus("세로 바", "", None, None, &prompts, &[]).unwrap()
+        };
+        assert_eq!(user(&["세로 바", "세로바"]).score, 132);
+        assert_eq!(user(&["세로바", "바 또는 세로"]).score, 124);
+        assert_eq!(user(&["바 또는 세로"]).score, 111);
+        assert_eq!(user(&["세로", "바"]).score, 97);
+        let title = match_search_corpus("세로바", "세로 바", None, None, &[], &[]).unwrap();
+        assert_eq!((title.match_role, title.score), ("title", 83));
+        let assistant = match_search_corpus("세로바", "", None, None, &[], &["세로 바".into()]).unwrap();
+        assert_eq!((assistant.match_role, assistant.score), ("assistant", 67));
+        for (project, cwd) in [(Some("세로 바"), None), (Some("other"), Some("/세로 바/app"))] {
+            let m = match_search_corpus("세로바", "", project, cwd, &[], &[]).unwrap();
+            assert_eq!((m.match_role, m.score), ("project", 42));
+            assert!(m.match_snippet.contains("세로 바"));
+        }
+        let mixed = match_search_corpus("alpha beta", "beta", None, None, &["alpha".into()], &[]).unwrap();
+        assert_eq!((mixed.match_role, mixed.score), ("user", 59));
+        assert!(match_search_corpus("alpha beta", "", None, None, &["alpha".into()], &[]).is_none());
+    }
+
+    #[test]
+    fn search_evictions_track_actual_clipping_and_drops_by_role() {
+        let mut acc = SearchCorpusAcc::new(false);
+        acc.push(true, &"한".repeat(1200));
+        acc.push(true, &format!("a{}b", " ".repeat(1300)));
+        acc.push(false, &"a".repeat(500));
+        let corpus = acc.finish();
+        assert!(!corpus.user_evicted && corpus.assistant_evicted);
+        assert_eq!(corpus.user_prompts[0].chars().count(), 1200);
+        assert_eq!(corpus.user_prompts[1], "a b");
+
+        let mut merged = MessageAcc::new(ParseMessages::SummaryOnly);
+        for _ in 0..2 { merged.push(false, "a".repeat(250), None, None, true); }
+        let corpus = merged.corpus.finish();
+        assert!(!corpus.user_evicted && corpus.assistant_evicted);
+
+        let mut acc = SearchCorpusAcc::new(false);
+        for i in 0..88 { acc.push(true, &format!("prompt {i}")); }
+        assert!(!acc.user_evicted);
+        acc.push(true, "prompt 88");
+        let corpus = acc.finish();
+        assert!(corpus.user_evicted && !corpus.assistant_evicted);
+        assert_eq!(corpus.user_prompts.len(), 88);
+        assert_eq!(corpus.user_prompts[23], "prompt 23");
+        assert_eq!(corpus.user_prompts[24], "prompt 25");
+
+        let mut acc = SearchCorpusAcc::new(false);
+        for i in 0..=SUMMARY_ASSISTANT_TAIL_KEEP { acc.push(false, &format!("reply {i}")); }
+        assert!(acc.assistant_evicted && !acc.user_evicted);
+        acc.push(true, &"x".repeat(1201));
+        assert!(acc.user_evicted);
+    }
+
+    #[test]
+    fn search_skips_deep_reads_for_strong_hits_and_reuses_only_the_current_file_version() {
+        let f = Fixture::new();
+        let provider = Some(ProviderKind::Claude);
+        let path = ".claude/projects/demo/cache-search.jsonl";
+        let write = |target: &str| f.file(f.write(path, &[
+            json!({"type":"user","message":{"content":"무선 디버깅"}}),
+            json!({"type":"assistant","message":{"content":format!("{} {target}", "a".repeat(500))}}),
+        ], 100));
+        let file = write("deep target");
+        for q in ["무선 디버깅", "무선디버깅"] {
+            assert_eq!(f.search(q, provider, 10)[0].match_role, "user");
+            assert!(cache_entry(&file).full_search.get().is_none());
+        }
+        assert_eq!(f.search("deeptarget", provider, 10)[0].match_role, "assistant");
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(f.search("deep target", provider, 10).len(), 1);
+        assert_eq!(TRANSCRIPT_OPENS.get(), before);
+        let replacement = write("a new keyword");
+        assert!(f.search("deep target", provider, 10).is_empty());
+        assert_eq!(f.search("newkeyword", provider, 10).len(), 1);
+        assert!(cache_entry(&replacement).full_search.get().is_some());
+        let detailed = write("detail already loaded");
+        detailed.detail(ProviderKind::Claude, "cache-search", &SessionIndexes::default()).unwrap();
+        assert_eq!(f.search("alreadyloaded", provider, 10)[0].match_role, "assistant");
+        assert!(cache_entry(&detailed).full_search.get().is_none());
+    }
+
+    #[test]
+    fn search_prioritizes_missing_user_prompts_over_newer_clipped_replies() {
+        let f = Fixture::new();
+        let cx = ProviderKind::Codex;
+        let user = |s: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":s}});
+        let reply = |s: &str| json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":s}});
+        let noise = [user("Regular question"), reply(&format!("{} 세로 바", "a".repeat(550)))];
+        for i in 0..70 {
+            f.write(&format!(".codex/sessions/noise-{i}.jsonl"), &noise, 2 * i);
+        }
+        // 25 newer sessions precede this file. The target lies outside both summary slices.
+        let large = f.file(f.write(".codex/sessions/large.jsonl", &[
+            user("Opening question"), json!({"padding":"x".repeat(270_000)}),
+            user("세로 바"), json!({"padding":"y".repeat(3 * 1024 * 1024)}), user("Last question"),
+        ], 49));
+        assert!(large.summary_truncated_for_search(cx));
+        let clipped = f.file(f.write(".codex/sessions/clipped.jsonl", &[
+            user(&format!("{} 세로 바", "x".repeat(1300))),
+        ], 150));
+        let search = || f.search("세로바", Some(cx), 100);
+        let hits = search();
+        assert_eq!(hits.iter().filter(|h| h.match_role == "user").map(|h| h.summary.id.as_str()).collect::<Vec<_>>(),
+            ["large", "clipped"]);
+        assert_eq!(hits.len(), 64);
+        assert_eq!(hits.iter().filter(|h| h.match_role == "assistant").count(), 62);
+        for file in [&large, &clipped] {
+            assert!(cache_entry(file).full_search.get().is_some());
+        }
+        // Only the remaining assistant-only candidates need to be opened on the next search.
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(search().len(), 72);
+        assert_eq!(TRANSCRIPT_OPENS.get() - before, 8);
+        assert_eq!(search().len(), 72);
+        assert_eq!(TRANSCRIPT_OPENS.get() - before, 8);
+    }
+
+    #[test]
+    fn search_finds_a_truncated_transcript_with_its_only_prompt_in_the_middle() {
+        let f = Fixture::new();
+        f.write(".claude/projects/demo/middle.jsonl", &[
+            json!({"padding":"x".repeat(270_000)}),
+            json!({"type":"user","message":{"content":"봇 설정"}}),
+            json!({"padding":"y".repeat(3 * 1024 * 1024)}),
+        ], 100);
+        let search = || f.search("봇", Some(ProviderKind::Claude), 5);
+        let hits = search();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].summary.id.as_str(), hits[0].match_role.as_str()), ("middle", "user"));
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(search().len(), 1);
+        assert_eq!(TRANSCRIPT_OPENS.get(), before);
+    }
+
+    #[test]
+    fn search_reaches_older_sessions_beyond_all_three_listing_limits() {
+        let f = Fixture::new();
+        for i in 0..CODEX_SCAN_FILES {
+            f.codex(&format!("worker-{i}"), json!({"source":"exec"}), "noise", i as i64);
+        }
+        for i in 0..CLAUDE_SCAN_FILES {
+            f.claude(&format!("recent-{i}"), "cli", "/fixture", "noise", i as i64);
+        }
+        for i in 0..ANTIGRAVITY_SCAN_DIRS {
+            f.ag(&format!("recent-{i}"), "noise", i as i64);
+        }
+        f.codex("older-cx", json!({"id":"cx"}), "토큰 확인", 1001);
+        f.claude("older-cl", "cli", "/fixture", "토큰확인", 1002);
+        f.ag("older-ag", KOREAN_DIR, 1003);
+        let search = || f.search("토큰확인", None, 10).into_iter().map(|h| h.summary.id).collect::<Vec<_>>();
+        assert_eq!(search(), ["older-cl", "older-cx", "older-ag"]);
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(search(), ["older-cl", "older-cx", "older-ag"]);
+        assert_eq!(TRANSCRIPT_OPENS.get(), before);
+    }
+
+    #[test]
+    fn search_keeps_ranked_candidates_per_provider_before_the_live_merge() {
+        let f = Fixture::new();
+        for i in 0..181 {
+            f.claude(&format!("claude-{i}"), "cli", "/fixture", "봇", i);
+        }
+        f.ag("ag-older", "봇", 200);
+        f.codex("cx-older", json!({"id":"cx-older"}), "봇", 201);
+        let hits = f.search("봇", None, 180);
+        assert_eq!(hits.len(), 182);
+        assert_eq!(hits[0].summary.id, "claude-0");
+        assert_eq!(hits[179].summary.id, "claude-179");
+        assert_eq!(hits[180].summary.id, "ag-older");
+        assert_eq!(hits[181].summary.id, "cx-older");
+    }
+
+    #[test]
     fn search_sessions_in_finds_follow_up_user_prompts_not_in_title_or_last_message() {
         let f = Fixture::new();
         f.write(".codex/sessions/2026/12/12/search-cx.jsonl", &[
@@ -4353,25 +4623,25 @@ mod tests {
             json!({"type":"event_msg","timestamp":f.time(5),"payload":{"type":"agent_message","phase":"final_answer","message":"언제든지요!"}}),
         ], 5);
 
-        let hits = search_sessions_in(&f.root, "텔레그램 페어링", None, 10, false, &SessionIndexes::default(), f.now);
+        let hits = f.search("텔레그램 페어링", None, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].summary.id, "search-cx");
         assert_eq!(hits[0].match_role, "user");
         assert!(hits[0].match_snippet.contains("텔레그램 봇 페어링"));
 
         // Assistant content is also searchable
-        let asst = search_sessions_in(&f.root, "telegram webhook", None, 10, false, &SessionIndexes::default(), f.now);
+        let asst = f.search("telegram webhook", None, 10);
         assert_eq!(asst.len(), 1);
         assert_eq!(asst[0].match_role, "assistant");
 
-        // Regression: 70-prompt conversation where prompt #17 is evicted from SummaryOnly still matches via SearchFull fallback!
+        // Prompt #25 falls just beyond the summary head and out of its rolling tail.
         let mut many_rows = vec![json!({"type":"session_meta","payload":{"id":"cx-many-1","cwd":"/repo/app"}})];
-        for i in 1..=70 {
-            let msg = if i == 17 { "열일곱번째 비밀키워드 프롬프트".to_owned() } else { format!("prompt turn number {i}") };
+        for i in 1..=100 {
+            let msg = if i == 25 { "스물다섯번째 비밀키워드 프롬프트".to_owned() } else { format!("prompt turn number {i}") };
             many_rows.push(json!({"type":"event_msg","timestamp":f.time((100 - i) as i64),"payload":{"type":"user_message","message":msg}}));
         }
         f.write(".codex/sessions/2026/12/12/many-cx.jsonl", &many_rows, 2);
-        let evicted_hit = search_sessions_in(&f.root, "열일곱번째 비밀키워드", None, 10, false, &SessionIndexes::default(), f.now);
+        let evicted_hit = f.search("스물다섯번째 비밀키워드", None, 10);
         assert_eq!(evicted_hit.len(), 1);
         assert_eq!(evicted_hit[0].summary.id, "many-cx");
         assert_eq!(evicted_hit[0].match_role, "user");
@@ -4380,7 +4650,7 @@ mod tests {
         f.write(".gemini/antigravity/brain/가나다라마/.system_generated/logs/transcript.jsonl", &[
             json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":f.time(5),"content":"한글폴더 검색테스트"}),
         ], 5);
-        let ag_hit = search_sessions_in(&f.root, "한글폴더", Some(ProviderKind::Antigravity), 10, false, &SessionIndexes::default(), f.now);
+        let ag_hit = f.search("한글폴더", Some(ProviderKind::Antigravity), 10);
         assert_eq!(ag_hit.len(), 1);
         assert_eq!(ag_hit[0].match_role, "user");
     }

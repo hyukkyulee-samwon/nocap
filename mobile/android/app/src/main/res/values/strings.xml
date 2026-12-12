@@ -203,6 +203,10 @@
     <string name="search_match_title">Title</string>
     <string name="search_match_project">Project</string>
     <string name="search_searching_mac">Searching Mac conversations…</string>
+    <string name="search_no_results_title">No chats matching “%1$s”</string>
+    <string name="search_no_results_body">Try a different keyword or clear the search to see all chats.</string>
+    <string name="search_clear">Clear search</string>
+    <string name="search_retry">Retry</string>
     <string name="close_chat">Close chat</string>
     <string name="desktop_only_badge">Desktop app</string>
     <string name="desktop_only_banner">This Antigravity desktop chat is read-only on your phone.</string>

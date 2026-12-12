@@ -176,6 +176,16 @@ pub async fn search_unified_live_and_recent(
     remote_only: bool,
     include_background: bool,
 ) -> RemoteSessionSearchReply {
+    search_with_disk(harness, q, remote_only, include_background, crate::sessions::search_unified_sessions).await
+}
+
+async fn search_with_disk(
+    harness: &harness::HarnessManager,
+    q: RemoteSessionSearchQuery,
+    remote_only: bool,
+    include_background: bool,
+    search_disk: impl FnOnce(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
+) -> RemoteSessionSearchReply {
     let query: String = crate::sessions::compose_hangul(q.q.trim()).chars().take(200).collect();
     if query.is_empty() {
         return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
@@ -183,6 +193,8 @@ pub async fn search_unified_live_and_recent(
     let limit = q.limit.unwrap_or(30).clamp(1, 50);
     let provider_filter = q.provider;
     let allow_bg = !remote_only && include_background;
+    // may_resume and snapshot visibility depend on the manager's scope.
+    let harness = if remote_only { harness.remote_only() } else { harness.clone() };
 
     // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway)
     let threads: Vec<HarnessThreadSummary> = harness.list_threads().into_iter()
@@ -190,11 +202,11 @@ pub async fn search_unified_live_and_recent(
         .filter(|t| provider_filter.is_none_or(|p| t.provider == p))
         .collect();
 
-    let mut live_by_twin: HashMap<(Provider, String), HarnessThreadSummary> = HashMap::new();
+    let mut live_by_twin = HashMap::new();
     for t in &threads {
-        live_by_twin.insert((t.provider, t.thread_id.clone()), t.clone());
-        if let Some(ref rid) = t.native_resume_id {
-            live_by_twin.insert((t.provider, rid.clone()), t.clone());
+        live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
+        if let Some(rid) = t.native_resume_id.as_deref() {
+            live_by_twin.entry((t.provider, rid)).or_insert(t);
         }
     }
 
@@ -238,12 +250,19 @@ pub async fn search_unified_live_and_recent(
         }
     }
 
-    // 2. Historical Mac transcript files across Codex, Claude, Antigravity
+    // 2. Apply visibility before the per-provider cutoff. Recheck it at merge time
+    // because the sharing state can change while the disk scan is in flight.
     let q_disk = query.clone();
     let p_disk = provider_filter.map(provider_kind);
     let disk_limit = (limit * 3).clamp(60, 180);
+    let disk_harness = harness.clone();
     let disk_hits = tokio::task::spawn_blocking(move || {
-        crate::sessions::search_unified_sessions(&q_disk, p_disk, disk_limit, allow_bg)
+        search_disk(&q_disk, crate::sessions::SessionSearchOptions {
+            provider: p_disk, limit: disk_limit, include_background: allow_bg,
+            visible: &|s| s.resume_id.as_deref().is_some_and(|id| {
+                harness::valid_resume_id(id) && (!remote_only || disk_harness.may_resume(map_provider(s.provider), id))
+            }),
+        })
     }).await.unwrap_or_default();
 
     let mut session_hits: Vec<(u32, RemoteSessionSearchHit)> = Vec::new();
@@ -254,14 +273,16 @@ pub async fn search_unified_live_and_recent(
             continue;
         }
         // Check if this disk session is already open as a live thread
-        let twin = live_by_twin.get(&(projected.provider, projected.resume_id.clone()))
-            .or_else(|| live_by_twin.get(&(projected.provider, projected.id.clone())));
+        let twin = live_by_twin.get(&(projected.provider, projected.resume_id.as_str()))
+            .or_else(|| live_by_twin.get(&(projected.provider, projected.id.as_str())));
         if let Some(live) = twin {
             let entry = thread_hits.get_mut(&live.thread_id);
             match entry {
                 Some((score, existing)) if hit.score <= *score => {
-                    // Preserve canonical disk session_id even when live score wins
+                    // Preserve canonical disk session_id and fallback session payload even when live score wins,
+                    // so a thread closing mid-search never leaves an invisible hit on mobile/web.
                     existing.session_id = Some(projected.id.clone());
+                    existing.session = Some(projected);
                 }
                 _ => {
                     thread_hits.insert(live.thread_id.clone(), (hit.score, RemoteSessionSearchHit {
@@ -276,7 +297,7 @@ pub async fn search_unified_live_and_recent(
                         match_role: hit.match_role,
                         match_snippet: hit.match_snippet,
                         match_count: hit.match_count,
-                        session: None,
+                        session: Some(projected),
                     }));
                 }
             }
@@ -1315,6 +1336,102 @@ mod tests {
     fn project_recent_sessions(sessions: Vec<SessionSummary>, may_resume: impl Fn(Provider, &str) -> bool) -> Vec<RemoteRecentSession> {
         let candidates: Vec<_> = sessions.into_iter().filter_map(project_recent_session).collect();
         balanced_recent_sessions(&candidates, may_resume)
+    }
+
+    fn search_thread(id: &str, shared: bool, prompt: &str) -> ThreadSnapshot {
+        let provider = Provider::Claude;
+        let thread = HarnessThreadSummary {
+            thread_id: format!("live-{id}"), native_resume_id: Some(id.into()), provider,
+            title: "Fixture thread".into(), cwd: None, status: ThreadRunStatus::Idle, active_turn_id: None,
+            settings: ProviderSettings::default_for(provider), pending_approval_count: 0, epoch: "fixture".into(),
+            last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
+            model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
+        };
+        let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
+        ThreadSnapshot {
+            epoch: thread.epoch.clone(), thread, items: project_transcript(transcript, |_, _| true).unwrap().items,
+            pending_approvals: vec![], seq: 0, token_usage: None, rate_limit: None, latest_plan: vec![], latest_diff: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_search_checks_visibility_before_cutoff_and_merges_single_hangul_hits() {
+        use serde_json::json;
+        let root = temp_dir();
+        let dir = root.join(".claude/projects/demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |id: &str, prompt: &str, sidechain: bool| {
+            let row = json!({"type":"user", "message":{"content":prompt}, "isSidechain":sidechain});
+            std::fs::write(dir.join(format!("{id}.jsonl")), row.to_string()).unwrap();
+        };
+        write("older", "봇 세로 바", false);
+        write("shared", "봇 세로 바", false);
+        write("worker", "봇 세로 바", true);
+        let mut threads = vec![search_thread("shared", true, "봇 세로바"), search_thread("only-live", true, "봇 바")];
+        // Enough newer private twins to crowd out every visible disk hit at the 60-hit cutoff.
+        for i in 0..60 {
+            let id = format!("hidden-{i}");
+            write(&id, "봇 세로 바", false);
+            threads.push(search_thread(&id, false, "봇 세로 바"));
+        }
+        let path = root.join("threads.json");
+        std::fs::write(&path, json!({"version":1, "threads":threads}).to_string()).unwrap();
+        let manager = harness::HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(path);
+        assert_eq!(manager.list_threads().len(), 62);
+        assert_eq!(manager.remote_only().list_threads().len(), 2);
+        for q in [" 봇 ", "바", "세로바", "세로 바"] {
+            let query = RemoteSessionSearchQuery { q: q.into(), provider: None, limit: Some(10) };
+            let home = root.clone();
+            let reply = search_with_disk(&manager, query, true, true, move |q, opts| {
+                crate::sessions::search_fixture_sessions(&home, q, opts)
+            }).await;
+            assert_eq!(reply.query, q.trim());
+            assert!(!reply.truncated);
+            let mut ids: Vec<_> = reply.hits.iter().map(|h| h.session_id.as_deref().unwrap()).collect();
+            ids.sort();
+            let expected = if q.starts_with("세로") { vec!["older", "shared"] } else { vec!["older", "only-live", "shared"] };
+            assert_eq!(ids, expected);
+            assert!(reply.hits.iter().all(|h| h.match_role == "user"));
+            let shared = reply.hits.iter().find(|h| h.session_id.as_deref() == Some("shared")).unwrap();
+            assert_eq!(shared.thread_id.as_deref(), Some("live-shared"));
+            assert_eq!(shared.match_snippet, if q == "세로 바" { "봇 세로 바" } else { "봇 세로바" });
+            assert!(reply.hits.iter().any(|h| h.kind == "session" && h.match_snippet == "봇 세로 바"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_search_preserves_global_relevance_provider_filter_and_final_limit() {
+        let manager = harness::HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let root = temp_dir();
+        let claude = root.join(".claude/projects/demo");
+        let codex = root.join(".codex/sessions");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(claude.join("assistant.jsonl"), concat!(
+            r#"{"type":"user","message":{"content":"question"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":"DebugMode"}}"#,
+        )).unwrap();
+        std::fs::write(codex.join("prompt.jsonl"), concat!(
+            r#"{"type":"session_meta","payload":{"id":"native-prompt"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"debug\u2003mode"}}"#,
+        )).unwrap();
+        for provider in [None, Some(Provider::Claude)] {
+            let home = root.clone();
+            let query = RemoteSessionSearchQuery { q: "DebugMode".into(), provider, limit: Some(1) };
+            let reply = search_with_disk(&manager, query, false, false, move |q, opts| {
+                crate::sessions::search_fixture_sessions(&home, q, opts)
+            }).await;
+            assert_eq!(reply.hits.len(), 1);
+            assert_eq!(reply.truncated, provider.is_none());
+            let hit = &reply.hits[0];
+            if provider.is_none() {
+                assert_eq!((hit.provider, hit.match_role.as_str(), hit.match_snippet.as_str()), (Provider::Codex, "user", "debug mode"));
+            } else {
+                assert_eq!((hit.provider, hit.match_role.as_str()), (Provider::Claude, "assistant"));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

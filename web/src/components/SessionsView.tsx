@@ -481,24 +481,27 @@ export default function SessionsView({
   const didInitialSelectRef = useRef(false);
   const [pinnedSearchSessions, setPinnedSearchSessions] = useState<Record<string, SessionSummary>>({});
   const [sidebarFilter, setSidebarFilter] = useStoredState<'all' | ProviderKind>('nocap-sessions-workspace-filter', r => (r === 'antigravity' || r === 'claude' || r === 'codex' ? r : 'all'), String);
+  const [searchNonce, setSearchNonce] = useState(0);
   const normalizedQuery = deferredQuery.normalize('NFC').trim();
-  const deepScopeKey = `${normalizedQuery}\0${showAgents ? '1' : '0'}\0${sidebarFilter}`;
-  const [deepSearch, setDeepSearch] = useState<{ scopeKey: string; hits: Awaited<ReturnType<typeof api.searchSessions>>['hits'] }>({ scopeKey: '', hits: [] });
+  const isDeepQuery = normalizedQuery.length >= 2 || (normalizedQuery.length === 1 && /[\uAC00-\uD7A3\u4E00-\u9FFF\u3040-\u30FF]/.test(normalizedQuery));
+  const deepScopeKey = `${normalizedQuery}\0${showAgents ? '1' : '0'}\0${sidebarFilter}\0${searchNonce}`;
+  const [deepSearch, setDeepSearch] = useState<{ scopeKey: string; hits: Awaited<ReturnType<typeof api.searchSessions>>['hits']; error: string | null }>({ scopeKey: '', hits: [], error: null });
   useEffect(() => {
-    if (presentationMode || privacy || normalizedQuery.length < 2) {
-      setDeepSearch(prev => (prev.scopeKey || prev.hits.length ? { scopeKey: '', hits: [] } : prev));
+    if (presentationMode || privacy || !isDeepQuery) {
+      setDeepSearch(prev => (prev.scopeKey || prev.hits.length || prev.error ? { scopeKey: '', hits: [], error: null } : prev));
       return;
     }
-    setDeepSearch({ scopeKey: deepScopeKey, hits: [] });
+    setDeepSearch(prev => ({ scopeKey: deepScopeKey, hits: prev.scopeKey === deepScopeKey ? prev.hits : [], error: null }));
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void api.searchSessions(normalizedQuery, showAgents, 40, sidebarFilter)
-        .then(res => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: res.hits }); })
-        .catch(() => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: [] }); });
+        .then(res => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: res.hits, error: null }); })
+        .catch(() => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: [], error: 'search_failed' }); });
     }, 220);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [normalizedQuery, deepScopeKey, presentationMode, privacy, showAgents, sidebarFilter]);
+  }, [normalizedQuery, isDeepQuery, deepScopeKey, presentationMode, privacy, showAgents, sidebarFilter]);
   const activeDeepHits = useMemo(() => (deepSearch.scopeKey === deepScopeKey && !privacy && !presentationMode ? deepSearch.hits : []), [deepSearch, deepScopeKey, privacy, presentationMode]);
+  const deepSearchFailed = deepSearch.scopeKey === deepScopeKey && !!deepSearch.error && !privacy && !presentationMode;
   const extraSearchSessions = useMemo<SessionSummary[]>(() => {
     if (!activeDeepHits.length) return [];
     const seen = new Set(sessions.map(sessionKey));
@@ -646,13 +649,13 @@ export default function SessionsView({
   const linkedThreads = useMemo(() => {
     const byNat = new Map<string, HarnessThreadSummary>(), map = new Map<string, HarnessThreadSummary>();
     for (const t of stream.threads) { byNat.set(`${t.provider}:${t.thread_id}`, t); if (t.native_resume_id) byNat.set(`${t.provider}:${t.native_resume_id}`, t); }
-    for (const s of sessions) {
+    for (const s of knownSessions) {
       const k = sessionKey(s), lid = archiveLinks[k]?.threadId;
       const t = (lid && threadById.get(lid)) ?? (s.resume_id ? byNat.get(`${s.provider}:${s.resume_id}`) : undefined) ?? byNat.get(`${s.provider}:${s.id}`);
       if (t && t.provider === s.provider) map.set(k, t);
     }
     return map;
-  }, [sessions, archiveLinks, stream.threads, threadById]);
+  }, [knownSessions, archiveLinks, stream.threads, threadById]);
   const observedModels = useMemo(() => Array.from(new Set(sessions.flatMap(s => { const m = s.provider === 'antigravity' && defaultSettingsFor('antigravity', s.model).model; return m ? [m] : []; }))), [sessions]);
   const tA = liveA ? stream.snapshotsById[liveA]?.thread : undefined, tB = liveB ? stream.snapshotsById[liveB]?.thread : undefined;
   useEffect(() => {
@@ -686,13 +689,23 @@ export default function SessionsView({
     });
     return m;
   }, [activeDeepHits]);
+  const compactNeedle = useMemo(() => needle.replace(/\s+/g, ''), [needle]);
+  const matchesLocal = useCallback((fields: (string | null | undefined)[]) => {
+    if (!needle) return true;
+    const folded = fields.filter((x): x is string => !!x).map(fold);
+    if (folded.some(f => f.includes(needle))) return true;
+    const terms = needle.split(/\s+/).filter(Boolean);
+    if (terms.length > 1 && terms.every(t => folded.some(f => f.includes(t)))) return true;
+    if (compactNeedle.length >= 2 && folded.some(f => f.replace(/\s+/g, '').includes(compactNeedle))) return true;
+    return false;
+  }, [needle, compactNeedle]);
   const mergedSessions = useMemo(() => (extraSearchSessions.length ? [...sessions, ...extraSearchSessions] : sessions), [sessions, extraSearchSessions]);
-  const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || (privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]).some(t => !!t && fold(t).includes(needle)))), [mergedSessions, needle, privacy, deepBySession]);
+  const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || matchesLocal(privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]))), [mergedSessions, needle, privacy, deepBySession, matchesLocal]);
   const sideThreadIds = useMemo(() => new Set(Object.values(sideSessions).flatMap(s => (s.threadId ? [s.threadId] : []))), [sideSessions]);
   const sidebarThreads = useMemo(() => {
     const merged = new Set(filtered.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
-    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || deepByThread.has(t.thread_id) || (privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider]).some(x => !!x && fold(x).includes(needle))));
-  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy, deepByThread]);
+    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || deepByThread.has(t.thread_id) || matchesLocal(privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider])));
+  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy, deepByThread, matchesLocal]);
   const rows = useMemo(() => {
     const base = toRows(filtered, linkedThreads, sidebarThreads);
     if (!activeDeepHits.length) return base;
@@ -965,7 +978,7 @@ export default function SessionsView({
           {top && (canSwitchTop ? <button type="button" onClick={() => activate[topAccount.provider](topAccount)} title={cookHint + L(ko, ' — click to switch', ' — 눌러서 전환')} className={cookPill + ' cursor-pointer transition-colors hover:border-[var(--signal)] hover:bg-[var(--surface-hover)]'}>{cookBody}</button> : <span title={cookHint} className={cookPill}>{cookBody}</span>)}
           <div className="ml-auto flex shrink-0 items-center">
             <ToolBtn label={L(ko, 'Show background agents', '에이전트 작업 표시')} pressed={showAgents} onClick={() => setShowAgents(v => !v)} className={barTool + ' aria-pressed:bg-[var(--surface-hover)] aria-pressed:text-[var(--ink)]'}><Bot size={14}/></ToolBtn>
-            <ToolBtn label={L(ko, 'Refresh', '새로고침')} disabled={refreshing} onClick={() => { void loadSessions(true); void stream.refresh(); }} className={barTool}><RefreshCw size={13} className={refreshing ? 'animate-spin' : ''}/></ToolBtn>
+            <ToolBtn label={L(ko, 'Refresh', '새로고침')} disabled={refreshing} onClick={() => { void loadSessions(true); void stream.refresh(); if (isDeepQuery) setSearchNonce(n => n + 1); }} className={barTool}><RefreshCw size={13} className={refreshing ? 'animate-spin' : ''}/></ToolBtn>
             <ToolBtn label={L(ko, 'Mobile Pair', '모바일 페어링')} onClick={onOpenPairing} className={barTool}><Smartphone size={13}/></ToolBtn>
           </div>
         </div>
@@ -974,7 +987,9 @@ export default function SessionsView({
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
             <input ref={searchInputRef} type="text" disabled={presentationMode} value={presentationMode ? '' : query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); if (query) setQuery(''); else e.currentTarget.blur(); } }}
               aria-label={L(ko, 'Search chats and prompts', '대화 및 프롬프트 검색')} placeholder={L(ko, 'Search prompts & titles (⌘K)', '제목 · 프롬프트 검색 (⌘K)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
-            {searching && <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, `${rows.length} found`, `${rows.length}건`)}</span>}
+            {searching && (deepSearchFailed
+              ? <button type="button" onClick={() => setSearchNonce(n => n + 1)} className="shrink-0 cursor-pointer font-mono-num text-[10.5px] font-semibold text-[var(--signal)] underline">{L(ko, 'Retry', '재시도')}</button>
+              : <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, `${rows.length} found`, `${rows.length}건`)}</span>)}
             {query && <ToolBtn label={L(ko, 'Clear search', '검색 지우기')} onClick={() => { setQuery(''); searchInputRef.current?.focus(); }} className="-mr-1 shrink-0 cursor-pointer rounded-[4px] p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={13}/></ToolBtn>}
           </div>
           <button type="button" disabled={presentationMode} onClick={() => openNewChat()} title={L(ko, 'New agent (⌘N)', '새 에이전트 (⌘N)')} className="te-key-signal inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] pl-2 pr-2.5 text-[11.5px] font-semibold"><Plus size={13} strokeWidth={2.5} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>

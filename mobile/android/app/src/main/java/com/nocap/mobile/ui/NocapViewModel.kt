@@ -24,6 +24,7 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -137,19 +138,60 @@ internal fun List<HarnessThreadSummary>.liveThreadFor(provider: Provider, sessio
     if (sessionId.isBlank()) null
     else firstOrNull { it.provider == provider && (it.nativeResumeId == sessionId || it.threadId == sessionId) }
 
-internal val RemoteRecentSession.rowKey get() = "$provider:$id"
+internal val RemoteRecentSession.rowKey get() = "${providerKind?.wireName ?: provider.lowercase()}:$id"
 
 data class SessionSearchUiState(
     val query: String = "",
-    val provider: Provider? = null,
     val loading: Boolean = false,
-    val hits: List<RemoteSessionSearchHit> = emptyList(),
+    val allHits: List<RemoteSessionSearchHit> = emptyList(),
     val truncated: Boolean = false,
     val error: String? = null,
+    val scopedProvider: Provider? = null,
+    val scopedHits: List<RemoteSessionSearchHit> = emptyList(),
+    val scopedLoading: Boolean = false,
+    val scopedError: String? = null,
 ) {
+    // A legacy provider-only result must never become an unfiltered result.
+    constructor(
+        query: String = "", provider: Provider? = null, loading: Boolean = false,
+        hits: List<RemoteSessionSearchHit>, truncated: Boolean = false, error: String? = null,
+    ) : this(
+        query = query, truncated = truncated,
+        allHits = if (provider == null) hits else emptyList(),
+        loading = provider == null && loading, error = error.takeIf { provider == null },
+        scopedProvider = provider, scopedHits = if (provider != null) hits else emptyList(),
+        scopedLoading = provider != null && loading, scopedError = error.takeIf { provider != null },
+    )
+
+    val provider get() = scopedProvider
+    val hits get() = hitsForQuery(query, scopedProvider)
+
+    private fun matches(rawQuery: String) =
+        SearchQueryRules.isDeepSearchable(rawQuery) && SearchQueryRules.normalized(rawQuery) == query
+
+    /** Counts may include additional sessions beyond the first page of the unfiltered result. */
+    fun allHitsForQuery(rawQuery: String): List<RemoteSessionSearchHit> {
+        if (!matches(rawQuery)) return emptyList()
+        if (scopedHits.isEmpty()) return allHits
+        fun key(hit: RemoteSessionSearchHit) = hit.threadId?.let { "thread:${hit.provider.wireName}:$it" }
+            ?: hit.sessionKey ?: hit.session?.rowKey
+        val seen = allHits.mapNotNullTo(HashSet(), ::key)
+        return allHits + scopedHits.filter { key(it)?.let(seen::add) == true }
+    }
+
     fun hitsForQuery(rawQuery: String, providerFilter: Provider? = null): List<RemoteSessionSearchHit> {
-        val trimmed = GroupingText.nfc(rawQuery).trim()
-        return if (trimmed.length >= 2 && trimmed == query && providerFilter == provider) hits else emptyList()
+        if (!matches(rawQuery)) return emptyList()
+        if (providerFilter == null) return allHits
+        if (providerFilter == scopedProvider && !scopedLoading && scopedError == null) return scopedHits
+        return allHits.filter { it.provider == providerFilter }
+    }
+
+    fun isLoadingFor(rawQuery: String, providerFilter: Provider? = null): Boolean =
+        matches(rawQuery) && (loading || (providerFilter != null && providerFilter == scopedProvider && scopedLoading))
+
+    fun errorFor(rawQuery: String, providerFilter: Provider? = null): String? {
+        if (!matches(rawQuery)) return null
+        return scopedError?.takeIf { providerFilter != null && providerFilter == scopedProvider } ?: error
     }
 }
 
@@ -239,8 +281,23 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // Keep operation labels only. The native state exposes a transcript for the selected thread alone.
     private val tapes = mutableStateMapOf<String, List<TapeStep>>()
     private val sessionTapes = mutableStateMapOf<String, List<TapeStep>>()
+    // Retains historical search sessions opened/resumed outside the initial 90 bootstrap rows so live Mac sync stays wired.
+    private val rememberedSearchSessions = mutableStateMapOf<String, RemoteRecentSession>()
     internal fun tapeFor(thread: HarnessThreadSummary) = tapes[thread.threadId].orEmpty()
     internal fun tapeFor(session: RemoteRecentSession) = sessionTapes[session.rowKey].orEmpty()
+
+    private fun rememberSearchSession(recent: RemoteRecentSession) {
+        if (rememberedSearchSessions.size >= 32 && recent.rowKey !in rememberedSearchSessions) {
+            rememberedSearchSessions.keys.firstOrNull()?.let { rememberedSearchSessions.remove(it) }
+        }
+        rememberedSearchSessions[recent.rowKey] = recent
+    }
+
+    internal fun rememberedSessionFor(thread: HarnessThreadSummary): RemoteRecentSession? =
+        rememberedSearchSessions.values.firstOrNull { listOf(thread).liveThreadFor(it) != null }
+
+    internal fun rememberedSessionById(provider: Provider, sessionId: String): RemoteRecentSession? =
+        rememberedSearchSessions.values.firstOrNull { it.providerKind == provider && it.id == sessionId }
 
     private fun recordSessionTape(transcript: RemoteSessionTranscript) {
         val key = "${transcript.provider.wireName}:${transcript.id}"
@@ -283,15 +340,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private var quotasFetchJob: Job? = null
     private var quotasAutoRefreshJob: Job? = null
 
-    private val sessionSearchState = MutableStateFlow(SessionSearchUiState())
-    val sessionSearchUi = sessionSearchState.asStateFlow()
-    private var sessionSearchJob: Job? = null
-    private var searchGeneration = 0L
+    private val sessionSearch = SessionSearch()
+    val sessionSearchUi = sessionSearch.ui
+    private val switcherSearch = SessionSearch()
+    val switcherSearchUi = switcherSearch.ui
 
-    private val switcherSearchState = MutableStateFlow(SessionSearchUiState())
-    val switcherSearchUi = switcherSearchState.asStateFlow()
-    private var switcherSearchJob: Job? = null
-    private var switcherSearchGeneration = 0L
     private var lastQuotasFetchedAtMs: Long = 0L
     private var confirmedQuotasRange = quotasState.value.range
     private var quotaGeneration: Long = 0L
@@ -631,6 +684,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun retireHandle() {
         tapes.clear()
         sessionTapes.clear()
+        rememberedSearchSessions.clear()
         lastSyncedAt = null
         resetQuotasState()
         resetSessionSearchState()
@@ -668,135 +722,118 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun resetSessionSearchState() {
-        searchGeneration++
-        sessionSearchJob?.cancel()
-        sessionSearchJob = null
-        sessionSearchState.value = SessionSearchUiState()
-        switcherSearchGeneration++
-        switcherSearchJob?.cancel()
-        switcherSearchJob = null
-        switcherSearchState.value = SessionSearchUiState()
+        sessionSearch.reset()
+        switcherSearch.reset()
     }
 
-    fun updateSessionSearch(rawQuery: String, providerFilter: Provider? = null) {
-        val trimmed = GroupingText.nfc(rawQuery).trim()
-        val cur = sessionSearchState.value
-        if (trimmed.length < 2) {
-            if (cur.query.isNotEmpty() || cur.loading || cur.hits.isNotEmpty() || cur.provider != null) {
-                searchGeneration++
-                sessionSearchJob?.cancel()
-                sessionSearchJob = null
-                sessionSearchState.value = SessionSearchUiState()
-            }
-            return
+    fun updateSessionSearch(
+        rawQuery: String,
+        providerFilter: Provider? = null,
+        immediate: Boolean = false,
+        epoch: String? = state.value.epoch,
+    ) = sessionSearch.update(rawQuery, providerFilter, immediate, epoch)
+
+    fun retrySessionSearch(rawQuery: String, providerFilter: Provider? = null) =
+        updateSessionSearch(rawQuery, providerFilter, immediate = true)
+
+    fun updateSwitcherSearch(rawQuery: String, immediate: Boolean = false, epoch: String? = state.value.epoch) =
+        switcherSearch.update(rawQuery, null, immediate, epoch)
+
+    fun retrySwitcherSearch(rawQuery: String) = updateSwitcherSearch(rawQuery, immediate = true)
+
+    /** Each surface owns its requests. Changing a pill cancels only the provider request. */
+    private inner class SessionSearch {
+        private val state = MutableStateFlow(SessionSearchUiState())
+        val ui = state.asStateFlow()
+        private var queryJob: Job? = null
+        private var scopedJob: Job? = null
+        private var fetchedEpoch: String? = null
+        private var fetchedAtMs: Long = 0L
+
+        fun reset() {
+            queryJob?.cancel()
+            scopedJob?.cancel()
+            queryJob = null
+            scopedJob = null
+            fetchedEpoch = null
+            fetchedAtMs = 0L
+            state.value = SessionSearchUiState()
         }
-        val paired = device
-        if (paired == null) {
-            if (cur.loading || cur.hits.isNotEmpty()) {
-                searchGeneration++
-                sessionSearchJob?.cancel()
-                sessionSearchJob = null
-                sessionSearchState.value = SessionSearchUiState()
+
+        fun update(rawQuery: String, providerFilter: Provider?, immediate: Boolean, epoch: String?) {
+            val paired = device
+            if (!SearchQueryRules.isDeepSearchable(rawQuery) || paired == null) {
+                reset()
+                return
             }
-            return
+            val query = SearchQueryRules.normalized(rawQuery)
+            val current = state.value
+            val sameQuery = query == current.query
+            val sameScope = providerFilter == current.scopedProvider
+            val now = System.currentTimeMillis()
+            val stale = sameQuery && !current.loading && !current.scopedLoading &&
+                (fetchedEpoch != epoch || now - fetchedAtMs >= SEARCH_CACHE_TTL_MS)
+            if (sameQuery && sameScope && !immediate && !stale) return
+
+            scopedJob?.cancel()
+            scopedJob = null
+            if (sameQuery && !immediate && !stale) {
+                state.value = current.copy(
+                    scopedProvider = providerFilter, scopedHits = emptyList(),
+                    scopedLoading = providerFilter != null, scopedError = null,
+                )
+                if (providerFilter != null) {
+                    scopedJob = viewModelScope.launch { fetch(paired, query, providerFilter, epoch) }
+                }
+                return
+            }
+
+            queryJob?.cancel()
+            state.value = SessionSearchUiState(
+                query = query, loading = true,
+                allHits = if (sameQuery) current.allHits else emptyList(),
+                truncated = sameQuery && current.truncated,
+                scopedProvider = providerFilter, scopedLoading = providerFilter != null,
+                scopedHits = if (sameQuery && sameScope) current.scopedHits else emptyList(),
+            )
+            queryJob = viewModelScope.launch {
+                if (!immediate && !stale) delay(220)
+                // A tap during the debounce may already have started a different scoped request.
+                if (providerFilter != null && state.value.scopedProvider == providerFilter && scopedJob == null) {
+                    scopedJob = launch { fetch(paired, query, providerFilter, epoch) }
+                }
+                fetch(paired, query, null, epoch)
+            }
         }
-        if (trimmed == cur.query && providerFilter == cur.provider && (cur.loading || cur.hits.isNotEmpty()) && cur.error == null) return
-        val gen = ++searchGeneration
-        sessionSearchJob?.cancel()
-        // Fresh state with empty hits so stale results from a previous query/provider can never display under the new scope.
-        sessionSearchState.value = SessionSearchUiState(query = trimmed, provider = providerFilter, loading = true)
-        val providerWire = providerFilter?.wireName.orEmpty()
-        sessionSearchJob = viewModelScope.launch {
-            delay(220)
+
+        private suspend fun CoroutineScope.fetch(paired: PairingRecord, query: String, provider: Provider?, epoch: String?) {
             val reply = try {
                 withContext(Dispatchers.IO) {
                     WireJson.decodeFromString<SessionSearchEnvelope>(
-                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, trimmed, providerWire, "40")
+                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, query, provider?.wireName.orEmpty(), "50")
                     )
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: UnsatisfiedLinkError) {
-                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+                SessionSearchEnvelope()
             } catch (_: Exception) {
-                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+                SessionSearchEnvelope()
             }
-            if (!isActive || gen != searchGeneration) return@launch
-            val search = reply.search
-            if (reply.ok && search != null) {
-                sessionSearchState.value = SessionSearchUiState(
-                    query = trimmed,
-                    provider = providerFilter,
-                    loading = false,
-                    hits = search.hits,
-                    truncated = search.truncated,
-                )
-            } else {
-                sessionSearchState.value = SessionSearchUiState(
-                    query = trimmed,
-                    provider = providerFilter,
-                    loading = false,
-                    error = reply.error?.takeIf(String::isNotBlank),
-                )
+            if (!isActive) return
+            val search = reply.search?.takeIf { reply.ok }
+            val error = if (search != null) null else reply.error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable)
+            if (search != null && provider == null) {
+                fetchedEpoch = epoch
+                fetchedAtMs = System.currentTimeMillis()
             }
-        }
-    }
-
-    fun updateSwitcherSearch(rawQuery: String) {
-        val trimmed = GroupingText.nfc(rawQuery).trim()
-        val cur = switcherSearchState.value
-        if (trimmed.length < 2) {
-            if (cur.query.isNotEmpty() || cur.loading || cur.hits.isNotEmpty()) {
-                switcherSearchGeneration++
-                switcherSearchJob?.cancel()
-                switcherSearchJob = null
-                switcherSearchState.value = SessionSearchUiState()
-            }
-            return
-        }
-        val paired = device
-        if (paired == null) {
-            if (cur.loading || cur.hits.isNotEmpty()) {
-                switcherSearchGeneration++
-                switcherSearchJob?.cancel()
-                switcherSearchJob = null
-                switcherSearchState.value = SessionSearchUiState()
-            }
-            return
-        }
-        if (trimmed == cur.query && (cur.loading || cur.hits.isNotEmpty()) && cur.error == null) return
-        val gen = ++switcherSearchGeneration
-        switcherSearchJob?.cancel()
-        switcherSearchState.value = SessionSearchUiState(query = trimmed, loading = true)
-        switcherSearchJob = viewModelScope.launch {
-            delay(220)
-            val reply = try {
-                withContext(Dispatchers.IO) {
-                    WireJson.decodeFromString<SessionSearchEnvelope>(
-                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, trimmed, "", "40")
-                    )
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: UnsatisfiedLinkError) {
-                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
-            } catch (_: Exception) {
-                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
-            }
-            if (!isActive || gen != switcherSearchGeneration) return@launch
-            val search = reply.search
-            if (reply.ok && search != null) {
-                switcherSearchState.value = SessionSearchUiState(
-                    query = trimmed,
-                    loading = false,
-                    hits = search.hits,
-                    truncated = search.truncated,
-                )
-            } else {
-                switcherSearchState.value = SessionSearchUiState(
-                    query = trimmed,
-                    loading = false,
-                    error = reply.error?.takeIf(String::isNotBlank),
+            // Parent and child can finish in either order. Update only this request's fields.
+            state.update { current ->
+                if (provider == null) current.copy(
+                    loading = false, allHits = search?.hits ?: current.allHits,
+                    truncated = search?.truncated ?: current.truncated, error = error,
+                ) else current.copy(
+                    scopedLoading = false, scopedHits = search?.hits ?: current.scopedHits, scopedError = error,
                 )
             }
         }
@@ -1062,6 +1099,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** Explicitly resumes a CLI-resumable Mac session into a remote-controlled HarnessThread. */
     fun resumeInCli(recent: RemoteRecentSession): Boolean {
         val provider = recent.providerKind ?: return false
+        rememberSearchSession(recent)
         state.value.threads.liveThreadFor(recent)?.let {
             selectThread(it.threadId)
             return true
@@ -1136,6 +1174,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 val ui = sessionState.value
                 val row = state.value.recentSessions.firstOrNull { it.providerKind == target.provider && it.id == target.sessionId }
+                    ?: rememberedSessionById(target.provider, target.sessionId)
                 val active = resolveMacLiveness(row ?: ui.previewSource, if (preview) ui.previewTranscript else ui.syncedMacTranscript)
                 delay(if (liveWs) 10_000L else if (active) 2_500L else if (preview) 6_000L else 8_000L)
             }
@@ -1148,6 +1187,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      */
     fun openSessionPreview(recent: RemoteRecentSession) {
         if (recent.providerKind == null) return
+        rememberSearchSession(recent)
         cancelNavigation()
         sessionState.update {
             it.copy(previewSource = recent, previewTranscript = null, previewError = null, homeVisible = false)
@@ -1602,6 +1642,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
         const val KEY_HOME = "home"
+        const val SEARCH_CACHE_TTL_MS = 15_000L
     }
 }
 
