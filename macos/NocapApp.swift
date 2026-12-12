@@ -37,8 +37,23 @@ struct TRRemoteStatus: Decodable {
     let cloudflared_installed: Bool?; let devices: [TRRemoteDevice]?
 }
 struct TRThreadActivity: Decodable {
-    let thread_id: String; let status, active_turn_id: String?; let pending_approval_count: Int?
+    let thread_id: String; let provider, title, status, active_turn_id: String?; let pending_approval_count: Int?
     var isActive: Bool { !(active_turn_id ?? "").isEmpty || status == "running" || status == "stopping" || status == "needs_approval" }
+    var approvalCount: Int { pending_approval_count ?? (status == "needs_approval" ? 1 : 0) }
+}
+
+struct PendingApprovalThread: Identifiable, Equatable {
+    let id, provider, title: String
+    let count: Int
+
+    init?(_ thread: TRThreadActivity) {
+        guard thread.approvalCount > 0, !thread.thread_id.isEmpty else { return nil }
+        id = thread.thread_id
+        provider = thread.provider?.lowercased() ?? ""
+        let name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        title = name.isEmpty ? "Untitled thread" : name
+        count = thread.approvalCount
+    }
 }
 
 struct TRWindow: Decodable {
@@ -64,6 +79,36 @@ struct TRAccount: Decodable, Identifiable {
         return provider == "codex" && aggregateWeeklyWindow != nil
     }
     var sessionWindow: TRWindow? { isWeeklyOnly ? nil : (windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)) }
+
+    var canSwitch: Bool {
+        guard let channel = MixerChannel(rawValue: provider), has_credentials == true, is_active_local != true else { return false }
+        // Claude and Antigravity also require an enabled target. Codex permits manual CLI switches.
+        return enabled || channel == .codex
+    }
+}
+
+private struct ActivationResponse: Decodable {
+    let ok: Bool?
+    let error, activated_label, daemon_note: String?
+    let daemon_restarted: Bool?
+    let dashboard: TRDashboard?
+}
+
+enum AccountSwitch {
+    case switching(String)
+    case succeeded(String, note: String?)
+    case failed(String, message: String)
+
+    var inProgress: Bool {
+        if case .switching = self { return true }
+        return false
+    }
+
+    var accountID: String {
+        switch self {
+        case .switching(let id), .succeeded(let id, _), .failed(let id, _): id
+        }
+    }
 }
 
 private struct NocapHealth: Decodable {
@@ -132,22 +177,64 @@ func formatShortDurationHours(_ hrs: Double, omitZeroHours: Bool = true) -> Stri
     return (omitZeroHours && h == 0) ? "\(max(1, m))m" : "\(h)h\(m)m"
 }
 
-func sessionWindowBadge(_ acc: TRAccount) -> (pct: Int, resetText: String?)? {
-    guard let win = acc.sessionWindow, let rem = win.remaining_percent else { return nil }
-    let hrs = parseISO8601Date(win.resets_at).map { $0.timeIntervalSinceNow / 3600.0 }
-    return (Int(rem.rounded().clamped(to: 0...100)), hrs.flatMap { $0 > 0 ? formatShortDurationHours($0) : nil })
-}
-
-func weeklyResetBadge(_ acc: TRAccount) -> String? {
-    guard let dt = parseISO8601Date(acc.aggregateWeeklyWindow?.resets_at) else { return nil }
-    let hrs = dt.timeIntervalSinceNow / 3600.0
-    return hrs > 0 ? formatShortDurationHours(hrs) : nil
-}
-
 func primaryWindowPercent(_ acc: TRAccount) -> Double? {
     if let weekly = acc.aggregateWeeklyWindow { return weekly.remaining_percent }
     guard !acc.isWeeklyOnly else { return nil }
     return (acc.sessionWindow ?? acc.windows.first { !$0.isScopedSecondaryWindow })?.remaining_percent
+}
+
+// Declaration order is the physical channel order in both the status item and the mixer.
+private enum MixerChannel: String, CaseIterable {
+    case codex, claude, antigravity
+
+    var number: String {
+        switch self { case .codex: "01"; case .claude: "02"; case .antigravity: "03" }
+    }
+    var code: String {
+        switch self { case .codex: "CDX"; case .claude: "CLD"; case .antigravity: "AGY" }
+    }
+    var activationRoute: String {
+        switch self {
+        case .codex: "activate-codex"
+        case .claude: "activate-claude"
+        case .antigravity: "activate-antigravity"
+        }
+    }
+
+    func accounts(in dash: TRDashboard) -> [TRAccount] {
+        dash.accounts.filter { $0.provider == rawValue }
+    }
+
+    func remaining(in dash: TRDashboard) -> Double? {
+        meanPercent(accounts(in: dash).filter(\.enabled).compactMap(primaryWindowPercent))
+    }
+}
+
+private func meanPercent(_ values: [Double]) -> Double? {
+    values.isEmpty ? nil : (values.reduce(0, +) / Double(values.count)).clamped(to: 0...100)
+}
+
+private func litSegments(_ percent: Double?, count: Int) -> Int {
+    guard let percent, percent > 0 else { return 0 }
+    return max(1, Int((percent.clamped(to: 0...100) * Double(count) / 100).rounded()))
+}
+
+private struct Recovery {
+    let hours: Double
+    let weekly: Bool
+    var label: String { "\(weekly ? "7D" : "5H") \(formatShortDurationHours(hours))" }
+
+    static func upcoming(_ accounts: [TRAccount], now: Date) -> [Recovery] {
+        var events: [Recovery] = []
+        for account in accounts where account.enabled {
+            for (window, weekly) in [(account.sessionWindow, false), (account.aggregateWeeklyWindow, true)] {
+                guard let date = parseISO8601Date(window?.resets_at) else { continue }
+                let hours = date.timeIntervalSince(now) / 3600
+                if hours > 0 && hours <= 6 { events.append(Recovery(hours: hours, weekly: weekly)) }
+            }
+        }
+        return events.sorted { $0.hours < $1.hours }
+    }
 }
 
 func computeOverallRemainingPercent(_ dash: TRDashboard) -> Int? {
@@ -165,13 +252,13 @@ func computeOverallRemainingPercent(_ dash: TRDashboard) -> Int? {
 func formatMenuBarTitle(_ dash: TRDashboard) -> String {
     let prefix = (dash.service_status ?? []).contains { $0.indicator != "none" && $0.indicator != "unknown" } ? "⚠ " : ""
     switch dash.menu_bar_mode ?? "overall" {
+    case "icon": return ""
     case "providers":
-        let parts: [String] = [("codex", "C"), ("claude", "L"), ("antigravity", "A")].compactMap { prov, short in
-            let pcts = dash.accounts.filter { $0.enabled && $0.provider == prov }.compactMap(primaryWindowPercent)
-            return pcts.isEmpty ? nil : "\(short)\(Int((pcts.reduce(0, +) / Double(pcts.count)).rounded().clamped(to: 0...100)))"
+        let parts: [String] = MixerChannel.allCases.compactMap { channel in
+            channel.remaining(in: dash).map { "\(providerShortCode(channel.rawValue))\(Int($0.rounded()))" }
         }
         if !parts.isEmpty { return prefix + parts.joined(separator: " ") }
-    case "cook_first":
+    case "top", "cook_first":
         if let top = dash.recommendations.first,
            let pct = top.weekly_remaining ?? dash.accounts.first(where: { $0.id == top.account_id }).flatMap(primaryWindowPercent) {
             return "\(prefix)#1 \(Int(pct.rounded()))%"
@@ -290,7 +377,7 @@ func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLo
     return isUIVisible ? .active : .background
 }
 
-// MARK: - Store
+// MARK: - RadarStore
 
 final class RadarStore: ObservableObject {
     enum PollCadence: Equatable {
@@ -299,6 +386,10 @@ final class RadarStore: ObservableObject {
     }
 
     @Published var dashboard: TRDashboard?
+    // The native gauge can stand alone even on servers that only accept text modes.
+    private static let iconOnlyKey = "nocap.menuBarIconOnly"
+    @Published private var iconOnly = UserDefaults.standard.bool(forKey: RadarStore.iconOnlyKey)
+    var menuBarMode: String { iconOnly ? "icon" : dashboard?.menu_bar_mode ?? "overall" }
     @Published var loading = false
     @Published var errorText: String?
     @Published var launchAtLogin = false
@@ -308,17 +399,21 @@ final class RadarStore: ObservableObject {
     @Published var remote: TRRemoteStatus?
     @Published var remoteBusy = false
     @Published var remoteError: String?
-    @Published var pendingApprovalCount = 0
-    @Published var pendingApprovalThreadID: String?
+    @Published private(set) var pendingApprovalThreads: [PendingApprovalThread] = []
+    @Published private(set) var runningAgentCount = 0
+    @Published private(set) var activityUnavailable = false
+    @Published private(set) var accountSwitch: AccountSwitch?
+    var pendingApprovalCount: Int { pendingApprovalThreads.reduce(0) { $0 + $1.count } }
 
-    var onStatusChange: ((String) -> Void)?
+    var onStatusChange: (() -> Void)?
     var onConnectionLost, onRemoteNeedsPairing: (() -> Void)?
     var onKeepAwakeChange: ((Bool) -> Void)?
     var onUpdatingChange: ((Bool) -> Void)?
 
     private let cache = ConditionalFetchCache(), failureLimit = 4
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
-    private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence(), activitySeq = PollSequence()
+    private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence()
+    private var fetchingActivity = false
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
     private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
     private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?
@@ -390,28 +485,39 @@ final class RadarStore: ObservableObject {
     }
 
     func fetchThreadActivity() {
-        let reqID = activitySeq.next()
+        // Share one conditional request when opening the popover coincides with a poll.
+        guard !fetchingActivity else { return }
+        fetchingActivity = true
         cachedGet("harness/threads", key: "threads") { [weak self] (out: ConditionalFetchCache.Outcome<[TRThreadActivity]>) in
-            guard let self, reqID == self.activitySeq.current else { return }
+            guard let self else { return }
+            self.fetchingActivity = false
             switch out {
             case .unchanged: self.activityFailures = 0
             case .updated(let threads):
-                self.activityFailures = 0; self.hasActiveTurn = threads.contains(where: \.isActive)
-                let waiting = threads.filter { ($0.pending_approval_count ?? 0) > 0 }
-                let count = waiting.reduce(0) { $0 + ($1.pending_approval_count ?? 0) }, tid = waiting.first?.thread_id
-                if self.pendingApprovalCount != count { self.pendingApprovalCount = count }
-                if self.pendingApprovalThreadID != tid { self.pendingApprovalThreadID = tid }
-                self.publishKeepAwake()
+                self.activityFailures = 0
+                if self.activityUnavailable { self.activityUnavailable = false }
+                self.applyThreadActivity(threads)
             case .failed:
                 self.activityFailures += 1
                 if self.activityFailures >= self.failureLimit {
-                    self.cache.invalidate("threads"); self.hasActiveTurn = false
-                    if self.pendingApprovalCount != 0 { self.pendingApprovalCount = 0 }
-                    if self.pendingApprovalThreadID != nil { self.pendingApprovalThreadID = nil }
-                    self.publishKeepAwake()
+                    self.cache.invalidate("threads")
+                    if !self.activityUnavailable { self.activityUnavailable = true }
+                    self.applyThreadActivity([])
                 }
             }
         }
+    }
+
+    fileprivate func applyThreadActivity(_ threads: [TRThreadActivity]) {
+        let waiting = threads.compactMap(PendingApprovalThread.init)
+        let running = threads.lazy.filter { $0.isActive && $0.approvalCount == 0 }.count
+        hasActiveTurn = threads.contains(where: \.isActive) || !waiting.isEmpty
+        if runningAgentCount != running { runningAgentCount = running }
+        if pendingApprovalThreads != waiting {
+            pendingApprovalThreads = waiting
+            onStatusChange?()
+        }
+        publishKeepAwake()
     }
 
     func setRemoteEnabled(_ enabled: Bool) {
@@ -472,11 +578,67 @@ final class RadarStore: ObservableObject {
         }
     }
 
-    func activateCodexAccount(id: String) {
-        if let enc = NocapEndpoint.pathSegment(id) { sendJSON("accounts/\(enc)/activate-codex") { [weak self] _, _, _ in self?.refresh(forceBackend: false) } }
+    func activateAccount(provider: String, accountId: String) {
+        guard accountSwitch?.inProgress != true else { return }
+        guard let channel = MixerChannel(rawValue: provider), !accountId.isEmpty,
+              let encoded = NocapEndpoint.pathSegment(accountId),
+              dashboard?.accounts.contains(where: { $0.id == accountId && $0.provider == provider && $0.canSwitch }) == true else {
+            accountSwitch = .failed(accountId, message: "This account is no longer available for switching.")
+            return
+        }
+        accountSwitch = .switching(accountId)
+        let path = "accounts/\(encoded)/\(channel.activationRoute)"
+        sendJSON(path, timeout: 60) { [weak self] data, http, error in
+            self?.finishActivation(accountId: accountId, requested: NocapEndpoint.api(path), data: data, http: http, error: error)
+        }
+    }
+
+    fileprivate func finishActivation(accountId: String, requested: URL, data: Data?, http: HTTPURLResponse?, error: Error?) {
+        guard error == nil, let http, NocapEndpoint.matches(http.url, requested: requested) else {
+            accountSwitch = .failed(accountId, message: error?.localizedDescription ?? "Could not verify the switch response.")
+            return
+        }
+        let response = data.flatMap { try? JSONDecoder().decode(ActivationResponse.self, from: $0) }
+        guard (200...299).contains(http.statusCode), let response, response.ok == true else {
+            let message = response?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallback = "Unexpected switch response (HTTP \(http.statusCode))."
+            accountSwitch = .failed(accountId, message: message.isEmpty ? fallback : message)
+            return
+        }
+
+        if let snapshot = response.dashboard {
+            // An older poll must not overwrite the active account returned by the POST.
+            latestRequestID &+= 1
+            cache.invalidate("dashboard")
+            loading = false
+            applyDashboard(snapshot)
+        } else {
+            refresh(forceBackend: false)
+        }
+        accountSwitch = .succeeded(accountId, note: response.daemon_note)
+        let delay: TimeInterval = response.daemon_note == nil ? 2.5 : 6
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            if case .succeeded(let id, _) = self?.accountSwitch, id == accountId { self?.accountSwitch = nil }
+        }
+    }
+
+    private func applyDashboard(_ decoded: TRDashboard) {
+        dashboard = decoded
+        dashboardFailures = 0
+        if errorText != nil { errorText = nil }
+        keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
+        hasArmedBankedRedeem = (decoded.auto_redeem_status?.armed_count ?? 0) > 0
+        publishKeepAwake()
+        onStatusChange?()
     }
 
     func setMenuBarMode(_ mode: String) {
+        if iconOnly != (mode == "icon") {
+            iconOnly = mode == "icon"
+            UserDefaults.standard.set(iconOnly, forKey: Self.iconOnlyKey)
+            onStatusChange?()
+        }
+        guard mode != "icon", dashboard?.menu_bar_mode != mode else { return }
         sendJSON("prefs", method: "PATCH", body: ["menu_bar_mode": mode]) { [weak self] _, _, _ in self?.refresh(forceBackend: false) }
     }
 
@@ -509,15 +671,11 @@ final class RadarStore: ObservableObject {
                     switch out {
                     case .unchanged:
                         self.dashboardFailures = 0
-                        if self.errorText != nil { self.errorText = nil }
-                        if let dash = self.dashboard, dash.menu_bar_mode == "urgent_reset" { self.onStatusChange?(formatMenuBarTitle(dash)) }
+                        let recovered = self.errorText != nil
+                        if recovered { self.errorText = nil }
+                        if recovered || self.dashboard?.menu_bar_mode == "urgent_reset" { self.onStatusChange?() }
                     case .updated(let decoded):
-                        self.dashboard = decoded; self.dashboardFailures = 0
-                        if self.errorText != nil { self.errorText = nil }
-                        self.keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
-                        self.hasArmedBankedRedeem = (decoded.auto_redeem_status?.armed_count ?? 0) > 0
-                        self.publishKeepAwake()
-                        self.onStatusChange?(formatMenuBarTitle(decoded))
+                        self.applyDashboard(decoded)
                     case .failed(let error):
                         self.dashboardFailures += 1
                         if self.dashboardFailures >= self.failureLimit {
@@ -525,9 +683,12 @@ final class RadarStore: ObservableObject {
                         }
                         if let nsErr = err as NSError? {
                             self.errorText = error?.localizedDescription ?? nsErr.localizedDescription
-                            if !forceBackend || nsErr.code != NSURLErrorTimedOut { self.onStatusChange?("--%"); self.onConnectionLost?() }
+                            if !forceBackend || nsErr.code != NSURLErrorTimedOut { self.onConnectionLost?() }
                         } else { self.errorText = "Parse error" }
+                        self.onStatusChange?()
                     }
+                } else {
+                    self.cache.invalidate("dashboard")
                 }
                 if followUp { self.refresh(forceBackend: false) }
             }
@@ -535,7 +696,46 @@ final class RadarStore: ObservableObject {
     }
 }
 
-// MARK: - Popover SwiftUI View
+// MARK: - Menu bar template image
+
+private struct MenuBarGauge: Equatable {
+    let percentages: [Double?]
+    let hasApprovals: Bool
+    var levels: [Int] { percentages.map { litSegments($0, count: 5) } }
+
+    init(dashboard: TRDashboard?, hasApprovals: Bool) {
+        self.hasApprovals = hasApprovals
+        percentages = MixerChannel.allCases.map { channel in dashboard.flatMap(channel.remaining) }
+    }
+
+    var summary: String {
+        zip(MixerChannel.allCases, percentages).map { channel, percent in
+            "\(channel.code) \(percent.map { "\(Int($0.rounded()))%" } ?? "—")"
+        }.joined(separator: "  ")
+    }
+
+    func image() -> NSImage {
+        // Whole-point rectangles stay aligned at both 1× and 2×. Leave a separate gutter for the dot.
+        let image = NSImage(size: NSSize(width: 18, height: 16), flipped: false) { _ in
+            for (index, level) in levels.enumerated() {
+                let x = hasApprovals ? index * 5 : 1 + index * 6
+                for step in 0..<5 {
+                    NSColor.black.withAlphaComponent(step < level ? 1 : 0.28).setFill()
+                    NSRect(x: x, y: 1 + step * 3, width: 4, height: 2).fill()
+                }
+            }
+            if hasApprovals {
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 15, y: 12, width: 3, height: 3)).fill()
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
+// MARK: - MenuBarPopoverView
 
 private struct NocapLogoBadge: View {
     var size: CGFloat = 18
@@ -549,221 +749,483 @@ private struct NocapLogoBadge: View {
     }
 }
 
+private let mixerOrange = Color(red: 1, green: 0.39, blue: 0.08)
+
+private struct SegmentedMeter: View {
+    let label: String
+    let percent: Double?
+    var reset: Date?
+    var now: Date?
+
+    var body: some View {
+        let pct = percent.map { Int($0.clamped(to: 0...100).rounded()) }
+        let value = pct.map { "\($0)%" } ?? "—"
+        let lit = litSegments(percent, count: 16)
+        HStack(spacing: 6) {
+            Text(label).foregroundStyle(.secondary).frame(width: 16, alignment: .leading)
+            HStack(spacing: 2) {
+                ForEach(0..<16, id: \.self) { step in
+                    Rectangle().fill(step < lit ? quotaBarColor(percent) : Color.primary.opacity(0.11))
+                }
+            }.frame(height: 7)
+            Text(value).frame(width: 34, alignment: .trailing)
+            if let now {
+                let hours = reset.map { $0.timeIntervalSince(now) / 3600 } ?? 0
+                Text(hours > 0 ? formatShortDurationHours(hours) : "—")
+                    .foregroundStyle(.secondary).frame(width: 49, alignment: .trailing)
+            }
+        }
+        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        .monospacedDigit()
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct AccountPopoverRow: View {
     let acc: TRAccount
-    let onSwitchCodex, onTap: () -> Void
+    let recommended: Bool
+    let now: Date
+    let activation: AccountSwitch?
+    let onSwitch, onTap: () -> Void
+
+    private var feedback: AccountSwitch? { activation?.accountID == acc.id ? activation : nil }
+
+    @ViewBuilder private var action: some View {
+        if case .switching = feedback {
+            ProgressView().controlSize(.small).accessibilityLabel("Switching")
+        } else if case .succeeded = feedback {
+            Label("Switched", systemImage: "checkmark").foregroundStyle(NocapPalette.green)
+        } else if acc.is_active_local == true {
+            Text("ACTIVE").foregroundStyle(NocapPalette.green)
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(NocapPalette.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+        } else if acc.canSwitch {
+            Button("Switch", action: onSwitch).buttonStyle(.bordered).controlSize(.small)
+                .disabled(activation?.inProgress == true)
+                .help("Use this account locally for \(acc.provider.capitalized)")
+        }
+    }
+
     var body: some View {
-        let pct = primaryWindowPercent(acc), sess = sessionWindowBadge(acc), wkReset = weeklyResetBadge(acc)
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Circle().fill(providerColor(acc.provider)).frame(width: 6, height: 6)
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button(action: onTap) {
                     HStack(spacing: 5) {
-                        Text(nativeDisplayText(acc.label)).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                        if acc.provider == "claude" && acc.isWeeklyOnly {
-                            Text("No 5h").font(.system(size: 9, weight: .medium)).foregroundColor(.secondary)
-                                .padding(.horizontal, 4).background(Color.secondary.opacity(0.12), in: Capsule())
-                                .fixedSize().help("No 5h limit · Weekly cap only")
+                        if recommended {
+                            Image(systemName: "play.fill").font(.system(size: 8)).foregroundStyle(mixerOrange)
+                                .accessibilityLabel("Recommended")
                         }
-                        if acc.provider == "codex" && acc.is_active_local == true {
-                            Text("ACTIVE").font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(NocapPalette.green.opacity(0.16)).foregroundColor(NocapPalette.green).cornerRadius(3)
-                        }
+                        Text(nativeDisplayText(acc.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Text(acc.enabled ? acc.token_estimate.tier_label : "Off").foregroundStyle(.secondary).lineLimit(1)
+                        if !acc.banked_resets.isEmpty { Text("+\(acc.banked_resets.count) BR").fixedSize() }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Open Studio")
+                action.fixedSize()
+            }
+            SegmentedMeter(label: "5H", percent: acc.sessionWindow?.remaining_percent,
+                           reset: parseISO8601Date(acc.sessionWindow?.resets_at), now: now)
+                .help(acc.isWeeklyOnly ? "Weekly limit only" : "Session remaining")
+            SegmentedMeter(label: "7D", percent: acc.aggregateWeeklyWindow?.remaining_percent,
+                           reset: parseISO8601Date(acc.aggregateWeeklyWindow?.resets_at), now: now)
+                .help("Weekly remaining")
+            if case .failed(_, let message) = feedback {
+                Text(nativeDisplayText(message)).foregroundStyle(NocapPalette.red).fixedSize(horizontal: false, vertical: true)
+            } else if case .succeeded(_, let note?) = feedback, !note.isEmpty {
+                Text(nativeDisplayText(note)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(Color.primary.opacity(0.035))
+    }
+}
+
+private struct ChannelHeader: View {
+    let channel: MixerChannel
+    let accounts: [TRAccount]
+    let isNext, expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        let enabled = accounts.filter(\.enabled)
+        Button(action: toggle) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(channel.number).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
+                        Text(channel.code).font(.system(size: 15, weight: .bold, design: .monospaced))
                     }
-                    HStack(spacing: 6) {
-                        Text(acc.token_estimate.tier_label).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
-                        if let s = sess {
-                            Text("5h \(s.pct)%\(s.resetText.map { " · \($0)" } ?? "")")
-                                .font(.system(size: 9.5, weight: s.pct <= 20 ? .bold : .medium, design: .monospaced))
-                                .foregroundColor(s.pct <= 15 ? NocapPalette.red : s.pct <= 35 ? NocapPalette.amber : .secondary).lineLimit(1)
-                        } else if let wk = wkReset {
-                            Text("Wk \(wk)").font(.system(size: 9.5, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
-                        }
+                    if isNext {
+                        Text("▶ NEXT").font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            .foregroundStyle(.black).padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(mixerOrange, in: RoundedRectangle(cornerRadius: 2))
+                    } else {
+                        Text(accounts.isEmpty ? "EMPTY" : "\(accounts.count) ACCT\(accounts.count == 1 ? "" : "S")")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
                     }
+                }.frame(width: 62, alignment: .leading)
+                VStack(spacing: 6) {
+                    SegmentedMeter(label: "5H", percent: meanPercent(enabled.compactMap { $0.sessionWindow?.remaining_percent }))
+                    SegmentedMeter(label: "7D", percent: meanPercent(enabled.compactMap { $0.aggregateWeeklyWindow?.remaining_percent }))
+                }
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).frame(width: 10)
+            }.frame(height: 55).padding(.horizontal, 14).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .help("\(channel.rawValue.capitalized) · Average remaining across enabled accounts")
+    }
+}
+
+private struct RecoveryStrip: View {
+    let dashboard: TRDashboard
+    let now: Date
+
+    private func track(_ events: [Recovery]) -> some View {
+        Canvas { context, size in
+            let width = size.width - 8
+            let mid = size.height / 2
+            for tick in 0...6 {
+                let x = (4 + CGFloat(tick) * width / 6).rounded()
+                let rect = CGRect(x: x, y: mid - 4, width: 1, height: 8)
+                context.fill(Path(rect), with: .color(.primary.opacity(0.25)))
+            }
+            context.fill(Path(CGRect(x: 4, y: mid, width: width, height: 1)), with: .color(.primary.opacity(0.16)))
+            for event in events {
+                let x = (4 + width * event.hours / 6).rounded()
+                let rect = CGRect(x: x - 3, y: event.weekly ? mid : mid - 6, width: 6, height: 6)
+                context.fill(event.weekly ? Path(rect) : Path(ellipseIn: rect),
+                             with: .color(event.weekly ? NocapPalette.blue : mixerOrange))
+            }
+        }.frame(height: 14)
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 5) {
+                Text("NEXT 6H RECOVERY").fontWeight(.bold)
+                Spacer()
+                Circle().fill(mixerOrange).frame(width: 6, height: 6)
+                Text("5H")
+                Rectangle().fill(NocapPalette.blue).frame(width: 6, height: 6).padding(.leading, 5)
+                Text("7D")
+            }.padding(.bottom, 3)
+            ForEach(MixerChannel.allCases, id: \.self) { channel in
+                let events = Recovery.upcoming(channel.accounts(in: dashboard), now: now)
+                let detail = events.isEmpty ? "No resets in the next 6 hours" : events.map(\.label).joined(separator: " · ")
+                HStack(spacing: 8) {
+                    Text(channel.code).foregroundStyle(.secondary)
+                    track(events)
+                    Text(events.first?.label ?? "—").frame(width: 62, alignment: .trailing)
+                }
+                .help(detail)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(channel.code) · \(detail)")
+            }
+        }
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(Color.primary.opacity(0.04))
+    }
+}
+
+private struct RunningPill: View {
+    let count: Int
+    let waiting: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 2) {
+                ForEach(0..<2, id: \.self) { _ in
+                    VStack(spacing: 2) {
+                        Circle().frame(width: 3, height: 3)
+                        Circle().frame(width: 3, height: 3)
+                    }
+                }
+            }.foregroundStyle(.white.opacity(0.35)).accessibilityHidden(true)
+            Circle().fill(count > 0 ? Color.mint : .gray).frame(width: 6, height: 6)
+            Text("\(count) running")
+            if waiting { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel("Approvals waiting") }
+        }
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        .foregroundStyle(.white).padding(.horizontal, 8).frame(height: 21)
+        .background(Color(white: 0.16), in: Capsule())
+        .overlay(Capsule().stroke(Color.secondary.opacity(0.28)))
+    }
+}
+
+private struct ApprovalQueue: View {
+    let threads: [PendingApprovalThread]
+    let count: Int
+    let onOpenThread: (String) -> Void
+    @AppStorage("nocap-privacy") private var maskEmails = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text("◆").foregroundStyle(mixerOrange)
+                Text(count == 1 ? "1 approval waiting" : "\(count) approvals waiting")
+            }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(threads) { thread in
+                        Button { onOpenThread(thread.id) } label: {
+                            HStack(spacing: 8) {
+                                Text(MixerChannel(rawValue: thread.provider)?.code ?? "AI")
+                                    .padding(.vertical, 2).frame(width: 32)
+                                    .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
+                                Text(nativeDisplayText(thread.title, maskEmails: maskEmails))
+                                    .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 0)
+                                Text("\(thread.count)").fixedSize()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .frame(height: 26).padding(.horizontal, 14).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }.frame(height: CGFloat(min(threads.count, 3)) * 26)
+        }.padding(.vertical, 7).background(mixerOrange.opacity(0.12))
+    }
+}
+
+private struct MixerSettings: View {
+    @ObservedObject var store: RadarStore
+    let onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates: () -> Void
+    private var remoteIsOn: Bool { store.remote?.enabled == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Menu bar")
+                Spacer()
+                Picker("Menu bar", selection: Binding(get: {
+                    let mode = store.menuBarMode
+                    return mode == "top" ? "cook_first" : mode
+                }, set: store.setMenuBarMode)) {
+                    Text("Overall %").tag("overall")
+                    Text("Providers").tag("providers")
+                    Text("Top account").tag("cook_first")
+                    Text("Reset timer").tag("urgent_reset")
+                    Text("Icon only").tag("icon")
+                }.labelsHidden().frame(width: 134)
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mobile Remote")
+                    Text(store.remoteBusy ? "Working…" : remoteStatusSummary(store.remote))
+                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                if acc.provider == "codex" && acc.is_active_local != true && acc.has_credentials == true {
-                    Button("CLI Switch", action: onSwitchCodex).font(.system(size: 9.5, weight: .semibold)).buttonStyle(.bordered).controlSize(.mini)
-                        .help("Switch ~/.codex/auth.json for Codex CLI (restart Codex App to reload; separate from ChatGPT.app login)")
-                }
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(pct.map { "\(Int($0.rounded()))%" } ?? "—").font(.system(size: 12, weight: .bold, design: .monospaced))
-                    if !acc.banked_resets.isEmpty { Text("+\(acc.banked_resets.count) BR").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary) }
-                }
+                Button("Pair…", action: onOpenPairing)
+                Toggle("Mobile Remote", isOn: Binding(get: { remoteIsOn }, set: store.setRemoteEnabled))
+                    .labelsHidden().disabled(store.remoteBusy || store.remote == nil)
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.08))
-                    RoundedRectangle(cornerRadius: 2).fill(quotaBarColor(pct)).frame(width: geo.size.width * CGFloat((pct ?? 0).clamped(to: 0...100) / 100.0))
+            if remoteIsOn {
+                Text("Remote keeps your Mac awake. Closing the lid on battery still puts it to sleep.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Text("Launch at Login")
+                Spacer()
+                Toggle("Launch at Login", isOn: Binding(get: { store.launchAtLogin }, set: { _ in store.toggleLaunchAtLogin() }))
+                    .labelsHidden()
+            }
+            HStack {
+                if store.isUpdating {
+                    ProgressView().controlSize(.small)
+                    Text("Updating…")
+                } else if store.updateAvailable {
+                    Button("Update\(store.latestVersion.map { " to v\($0)" } ?? "")") { store.applyUpdate() }
+                } else {
+                    Button("Check for Updates…", action: onCheckUpdates)
                 }
-            }.frame(height: 4)
-        }.padding(.horizontal, 14).padding(.vertical, 8).contentShape(Rectangle()).onTapGesture(perform: onTap)
+                Spacer()
+                Button("Browser", action: onOpenBrowser)
+                Button("Settings…", action: onOpenSettings).help("Studio settings (⌘,)")
+            }
+        }
+        .toggleStyle(.switch).controlSize(.small).font(.system(size: 11, weight: .medium))
+        .padding(.horizontal, 14).padding(.vertical, 11)
     }
 }
 
 struct MenuBarPopoverView: View {
     @ObservedObject var store: RadarStore
-    let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onQuit: () -> Void
+    let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates, onQuit: () -> Void
     let onOpenThread: (String) -> Void
-    private static let modes = [("overall", "All %"), ("providers", "C·L·A"), ("cook_first", "#1"), ("urgent_reset", "Timer")]
-    private var remoteIsOn: Bool { store.remote?.enabled ?? false }
-    private var remoteDot: Color { guard let r = store.remote, r.enabled else { return Color.primary.opacity(0.25) }; return r.listening ? NocapPalette.green : NocapPalette.amber }
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var expanded: MixerChannel?
+    @State private var showSettings = false
+    @State private var mixerHeight: CGFloat = 260
 
-    private func banner(icon: String, iconColor: Color, bg: Color, text: String, lineLimit: Int? = 2,
-                        button: (String, () -> Void)? = nil) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 11)).foregroundColor(iconColor)
-            Text(text).font(.system(size: 11, weight: button != nil ? .semibold : .medium)).lineLimit(lineLimit)
-            Spacer()
-            if let (title, action) = button {
-                Button(title, action: action).font(.system(size: 10, weight: .semibold)).buttonStyle(.borderedProminent).controlSize(.mini)
-            }
-        }.padding(.horizontal, 14).padding(.vertical, 7).background(bg)
+    private var surface: Color {
+        colorScheme == .dark ? Color(red: 0.125, green: 0.122, blue: 0.115) : Color(red: 0.965, green: 0.958, blue: 0.936)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                NocapLogoBadge(size: 18)
-                Text("nocap").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                if let dash = store.dashboard, let pct = computeOverallRemainingPercent(dash) {
-                    Text("\(pct)% left").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundColor(.secondary)
-                }
-                let unreadNotifs = store.dashboard?.unread_notifications_count ?? 0
-                Button(action: onOpenNotifications) {
-                    Image(systemName: unreadNotifs > 0 ? "bell.badge.fill" : "bell").font(.system(size: 11, weight: .medium)).foregroundColor(unreadNotifs > 0 ? .red : .primary)
-                }.buttonStyle(.plain)
-                    .help(unreadNotifs > 0 ? "Notification History (\(unreadNotifs) unread)" : "Notification History")
-                    .accessibilityLabel(unreadNotifs > 0 ? "Notification History, \(unreadNotifs) unread" : "Notification History")
-                Button(action: onOpenSettings) { Image(systemName: "gearshape").font(.system(size: 11, weight: .medium)) }.buttonStyle(.plain).help("Settings & Updates (⌘,)")
-                Button(action: { store.refresh(forceBackend: true) }) { Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium)) }
-                    .buttonStyle(.plain).disabled(store.loading).help("Refresh all")
-            }.padding(.horizontal, 14).padding(.vertical, 10)
-            Divider()
-
-            if store.updateAvailable {
-                banner(icon: "arrow.up.circle.fill", iconColor: NocapPalette.green, bg: NocapPalette.green.opacity(0.10),
-                       text: store.isUpdating ? "Updating nocap..." : "Update available\(store.latestVersion.map { " (v\($0))" } ?? "")",
-                       button: store.isUpdating ? nil : ("Update", { store.applyUpdate() }))
-                Divider()
+    private var header: some View {
+        let unread = store.dashboard?.unread_notifications_count ?? 0
+        return HStack(spacing: 8) {
+            NocapLogoBadge()
+            Text("nocap").font(.system(size: 14, weight: .bold))
+            if let percent = store.dashboard.flatMap(computeOverallRemainingPercent) {
+                Text("\(percent)%").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
             }
+            Spacer(minLength: 0)
+            RunningPill(count: store.runningAgentCount, waiting: store.pendingApprovalCount > 0)
+            Button(action: onOpenNotifications) {
+                Image(systemName: unread > 0 ? "bell.badge.fill" : "bell")
+                    .foregroundStyle(unread > 0 ? NocapPalette.red : Color.primary).frame(width: 20, height: 24)
+            }
+            .help("Notification history (\(unread) unread)")
+            .accessibilityLabel("Notification history, \(unread) unread")
+            Button {
+                store.refresh(forceBackend: true)
+                store.refreshKeepAwakeSignals()
+            } label: {
+                Group {
+                    if store.loading { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.clockwise") }
+                }.frame(width: 20, height: 24)
+            }.disabled(store.loading).help("Refresh all").accessibilityLabel("Refresh all")
+        }
+        .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 14).frame(height: 45)
+    }
 
-            if let dash = store.dashboard {
-                let incidents = (dash.service_status ?? []).filter { $0.indicator != "none" && $0.indicator != "unknown" }
-                if !incidents.isEmpty {
-                    banner(icon: "exclamationmark.triangle.fill", iconColor: .orange, bg: Color.orange.opacity(0.12),
-                           text: incidents.map { "\($0.name): \($0.description)" }.joined(separator: " · "))
-                        .contentShape(Rectangle())
-                        .onTapGesture { if let u = incidents.first.flatMap({ URL(string: $0.url) }), u.scheme == "https" || u.scheme == "http" { NSWorkspace.shared.open(u) } }
-                    Divider()
-                }
-                if let ar = autoRedeemPopoverCopy(dash) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: ar.keepAwake ? "bolt.circle.fill" : "bolt.circle").font(.system(size: 11)).foregroundColor(NocapPalette.amber).padding(.top, 1)
+    private func warning(_ message: String, color: Color = NocapPalette.red) -> some View {
+        let text = nativeDisplayText(message)
+        return HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(color)
+            Text(text).font(.system(size: 11, weight: .medium)).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 7).background(color.opacity(0.11)).help(text)
+    }
+
+    @ViewBuilder private var warnings: some View {
+        if let message = store.errorText { warning(message) }
+        if store.activityUnavailable { warning("Agent activity unavailable. Refresh to check approvals.") }
+        if case .failed(let id, let message) = store.accountSwitch,
+           let account = store.dashboard?.accounts.first(where: { $0.id == id }), account.provider != expanded?.rawValue {
+            warning("\(account.provider.capitalized) switch failed · \(message)")
+        }
+        if let message = store.remoteError ?? (store.remote?.enabled == true ? store.remote?.last_error : nil), !message.isEmpty {
+            warning("Mobile Remote · \(message)")
+        }
+        if let dash = store.dashboard {
+            let incidents = (dash.service_status ?? []).filter { $0.indicator != "none" && $0.indicator != "unknown" }
+            if let first = incidents.first {
+                Button {
+                    if let url = URL(string: first.url), url.scheme == "https" || url.scheme == "http" { NSWorkspace.shared.open(url) }
+                } label: {
+                    warning(incidents.map { "\($0.name) · \($0.description)" }.joined(separator: " · "), color: NocapPalette.amber)
+                }.buttonStyle(.plain)
+            }
+            if let redeem = autoRedeemPopoverCopy(dash) {
+                Button(action: onOpenWindow) {
+                    HStack(spacing: 8) {
+                        Image(systemName: redeem.keepAwake ? "bolt.circle.fill" : "bolt.circle").foregroundStyle(NocapPalette.amber)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(ar.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                            Text(ar.detail).font(.system(size: 9.5)).foregroundColor(.secondary).lineLimit(2)
+                            Text(redeem.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                            Text(nativeDisplayText(redeem.detail)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
                         }
                         Spacer(minLength: 0)
                     }.padding(.horizontal, 14).padding(.vertical, 7).background(NocapPalette.amber.opacity(0.10))
-                        .contentShape(Rectangle()).onTapGesture(perform: onOpenWindow)
-                    Divider()
+                }.buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func mixer(_ dash: TRDashboard, now: Date) -> some View {
+        let best = dash.recommendations.first
+        return VStack(spacing: 0) {
+            ForEach(MixerChannel.allCases, id: \.self) { channel in
+                let accounts = channel.accounts(in: dash)
+                let isNext = best?.provider == channel.rawValue
+                ChannelHeader(channel: channel, accounts: accounts, isNext: isNext, expanded: expanded == channel) {
+                    expanded = expanded == channel ? nil : channel
                 }
-                if let top = dash.recommendations.first {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text("01").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundColor(.secondary)
-                            Circle().fill(providerColor(top.provider)).frame(width: 6, height: 6)
-                            Text(nativeDisplayText(top.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                            Spacer()
-                            Text(top.tier_label).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(.secondary)
-                        }
-                        Text(top.headline).font(.system(size: 11)).foregroundColor(.secondary).lineLimit(2)
-                    }.padding(.horizontal, 14).padding(.vertical, 10).background(Color.primary.opacity(0.03))
-                    Divider()
-                }
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(dash.accounts) { acc in
-                            AccountPopoverRow(acc: acc, onSwitchCodex: { store.activateCodexAccount(id: acc.id) }, onTap: onOpenWindow)
-                            Divider().padding(.leading, 14)
+                if expanded == channel {
+                    if accounts.isEmpty {
+                        Button("Connect \(channel.rawValue.capitalized) in Studio", action: onOpenWindow)
+                            .buttonStyle(.link).controlSize(.small).padding(.bottom, 10)
+                    } else {
+                        ForEach(accounts) { account in
+                            Divider()
+                            AccountPopoverRow(acc: account, recommended: isNext && best?.id == account.id, now: now,
+                                              activation: store.accountSwitch, onSwitch: {
+                                store.activateAccount(provider: channel.rawValue, accountId: account.id)
+                            }, onTap: onOpenWindow)
                         }
                     }
-                }.frame(maxHeight: 230)
-            } else {
-                VStack(spacing: 6) {
-                    ProgressView().scaleEffect(0.7)
-                    Text(store.errorText ?? "Connecting...").font(.system(size: 11)).foregroundColor(.secondary)
-                }.frame(maxWidth: .infinity).padding(24)
-            }
-            Divider()
-
-            HStack(spacing: 4) {
-                let currentMode = store.dashboard?.menu_bar_mode ?? "overall"
-                ForEach(Self.modes, id: \.0) { id, title in
-                    Button(action: { store.setMenuBarMode(id) }) {
-                        Text(title).font(.system(size: 10, weight: currentMode == id ? .bold : .medium, design: .monospaced))
-                            .frame(maxWidth: .infinity).padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(currentMode == id ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04)))
-                            .foregroundColor(currentMode == id ? .primary : .secondary)
-                    }.buttonStyle(.plain)
                 }
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-            Divider()
-
-            if store.pendingApprovalCount > 0, let tid = store.pendingApprovalThreadID {
-                banner(icon: "lock.shield.fill", iconColor: .orange, bg: Color.orange.opacity(0.12),
-                       text: store.pendingApprovalCount == 1 ? "1 approval waiting" : "\(store.pendingApprovalCount) approvals waiting",
-                       button: ("Review", { onOpenThread(tid) }))
                 Divider()
             }
+            RecoveryStrip(dashboard: dash, now: now)
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Image(systemName: "iphone").font(.system(size: 11)).foregroundColor(.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Mobile Remote").font(.system(size: 11)).foregroundColor(.secondary)
-                        HStack(spacing: 4) {
-                            Circle().fill(remoteDot).frame(width: 5, height: 5)
-                            Text(store.remoteBusy ? "Working…" : remoteStatusSummary(store.remote))
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
-                        }
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Button { showSettings.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gearshape")
+                    Text("Settings")
+                    Image(systemName: showSettings ? "chevron.down" : "chevron.up").font(.system(size: 9, weight: .bold))
+                }.frame(height: 28).contentShape(Rectangle())
+            }.accessibilityValue(showSettings ? "Expanded" : "Collapsed")
+            Spacer()
+            Button("Quit", action: onQuit).foregroundStyle(.secondary)
+            Button(action: onOpenWindow) {
+                HStack(spacing: 7) {
+                    Text("Open Studio")
+                    Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .bold))
+                }.foregroundStyle(.black).padding(.horizontal, 13).frame(height: 29)
+                    .background(mixerOrange, in: RoundedRectangle(cornerRadius: 5))
+            }
+        }.buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if !store.pendingApprovalThreads.isEmpty {
+                ApprovalQueue(threads: store.pendingApprovalThreads, count: store.pendingApprovalCount, onOpenThread: onOpenThread)
+                Divider()
+            }
+            ScrollView {
+                VStack(spacing: 0) {
+                    warnings
+                    if let dash = store.dashboard {
+                        TimelineView(.everyMinute) { context in mixer(dash, now: context.date) }
+                    } else if store.errorText == nil {
+                        Text("Connecting…").foregroundStyle(.secondary).padding(24)
                     }
-                    Spacer()
-                    Button("Pair…", action: onOpenPairing).font(.system(size: 9.5, weight: .semibold)).buttonStyle(.bordered).controlSize(.mini).help("Open mobile pairing (QR) in the dashboard")
-                    Toggle("", isOn: Binding(get: { remoteIsOn }, set: { store.setRemoteEnabled($0) }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(store.remoteBusy || store.remote == nil)
-                        .help(remoteIsOn ? "Turn off remote mobile access" : "Turn on remote mobile access")
                 }
-                if let problem = store.remoteError ?? (remoteIsOn ? store.remote?.last_error : nil), !problem.isEmpty {
-                    Text(problem).font(.system(size: 9.5)).foregroundColor(NocapPalette.red).lineLimit(2)
-                } else if remoteIsOn {
-                    Text("Mac stays awake while remote is on (a closed lid on battery still sleeps).").font(.system(size: 9.5)).foregroundColor(.secondary).lineLimit(2)
-                }
-            }.padding(.horizontal, 14).padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { mixerHeight = $0 }
+            }
+            .frame(height: min(mixerHeight, showSettings ? 280 : 440))
             Divider()
-
-            HStack {
-                Image(systemName: "power").font(.system(size: 11)).foregroundColor(.secondary)
-                Text("Launch at Login").font(.system(size: 11)).foregroundColor(.secondary)
-                Spacer()
-                Toggle("", isOn: Binding(get: { store.launchAtLogin }, set: { _ in store.toggleLaunchAtLogin() })).labelsHidden().toggleStyle(.switch).controlSize(.mini)
-            }.padding(.horizontal, 14).padding(.vertical, 6)
-            Divider()
-
-            HStack(spacing: 8) {
-                Button("Open Dashboard", action: onOpenWindow).font(.system(size: 11, weight: .semibold)).buttonStyle(.borderedProminent).controlSize(.small)
-                Button("Browser", action: onOpenBrowser).font(.system(size: 11)).buttonStyle(.bordered).controlSize(.small)
-                Spacer()
-                Button("Quit", action: onQuit).font(.system(size: 11)).buttonStyle(.plain).foregroundColor(.secondary)
-            }.padding(.horizontal, 12).padding(.vertical, 9)
-        }.frame(width: 340)
+            if showSettings {
+                MixerSettings(store: store, onOpenSettings: onOpenSettings, onOpenBrowser: onOpenBrowser,
+                              onOpenPairing: onOpenPairing, onCheckUpdates: onCheckUpdates)
+                Divider()
+            }
+            footer
+        }
+        .frame(width: 340).fixedSize(horizontal: false, vertical: true)
+        .background(surface)
     }
 }
 
-// MARK: - Unified Billing & API Credit Sync Controller
+// MARK: - BillingSyncController
 
 final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     enum Kind { case google, claude(expectedOrgUuid: String?), apiCredit(provider: String) }
@@ -1110,7 +1572,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
     }
 }
 
-// MARK: - Voice Bridge (Lazy Speech & AVFoundation)
+// MARK: - NocapVoiceBridge
 
 @MainActor
 private final class LazyVoiceMessageProxy: NSObject, WKScriptMessageHandler {
@@ -1390,7 +1852,7 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler, AVSpeechSynthesi
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { speechEvent("tts_error", s) }
 }
 
-// MARK: - Web Navigation, Exports & Downloads
+// MARK: - WebNavigationDelegate
 
 private struct ExportDestination {
     let finalURL, tempURL: URL
@@ -1613,7 +2075,7 @@ private struct WebActionQueue {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private struct SilentSyncJob { let kind: BillingSyncController.Kind; let accountId: String; let email: String? }
 
-    private var statusItem: NSStatusItem!, popover: NSPopover!, lastStatusTitle = "--%"
+    private var statusItem: NSStatusItem!, popover: NSPopover!, lastGauge: MenuBarGauge?
     private var mainWindow: NSWindow?, webView: WKWebView?
     private let webDelegate = WebNavigationDelegate(), store = RadarStore()
     private let backendQueue = DispatchQueue(label: "local.nocap.backend"), backendStateLock = NSLock()
@@ -1635,7 +2097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func applicationDidFinishLaunching(_ notification: Notification) {
         let background = CommandLine.arguments.contains("--background"), hadDuplicates = terminateDuplicateInstances()
         setupMainMenu(); setupNativeNotifications(); setupStatusBar(); observeWorkspaceLifecycle()
-        store.onStatusChange = { [weak self] t in guard let self, self.lastStatusTitle != t else { return }; self.lastStatusTitle = t; self.statusItem.button?.title = t }
+        store.onStatusChange = { [weak self] in self?.updateStatusBar() }
         store.onConnectionLost = { [weak self] in
             guard let self else { return }
             self.backendQueue.async { if Date().timeIntervalSince(self.lastBackendRestart) > 5.0 { self.lastBackendRestart = Date(); self.ensureBackendRunningLocked() } }
@@ -2070,26 +2532,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = nil; statusItem.button?.title = "--%"
         statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         statusItem.button?.action = #selector(togglePopover); statusItem.button?.target = self
-        let pop = NSPopover(); pop.behavior = .transient; pop.contentSize = NSSize(width: 340, height: 360); pop.delegate = self; popover = pop
+        updateStatusBar()
+        let pop = NSPopover(); pop.behavior = .transient; pop.delegate = self; popover = pop
+    }
+
+    private func updateStatusBar() {
+        guard let button = statusItem.button else { return }
+        let dashboard = store.errorText == nil ? store.dashboard : nil
+        let title = store.menuBarMode == "icon" ? "" : dashboard.map(formatMenuBarTitle) ?? "--%"
+        let approvals = store.pendingApprovalCount
+        let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0)
+        if gauge != lastGauge {
+            button.image = gauge.image()
+            lastGauge = gauge
+        }
+        if button.title != title { button.title = title }
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        let channels = dashboard == nil ? "Waiting for dashboard" : gauge.summary
+        let summary = "nocap · \(channels)" + (approvals > 0 ? " · \(approvals) awaiting approval" : "")
+        button.toolTip = summary
+        button.setAccessibilityLabel(summary)
     }
 
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
         if popover.isShown { popover.performClose(nil); return }
         if popover.contentViewController == nil {
-            popover.contentViewController = NSHostingController(rootView: MenuBarPopoverView(
+            let controller = NSHostingController(rootView: MenuBarPopoverView(
                 store: store,
                 onOpenWindow: { [weak self] in self?.popover.performClose(nil); self?.openDashboardWindow() },
                 onOpenNotifications: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.notifications) },
                 onOpenSettings: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.settings("general", checkUpdate: false)) },
                 onOpenBrowser: { [weak self] in self?.popover.performClose(nil); NSWorkspace.shared.open(NocapEndpoint.base) },
                 onOpenPairing: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) },
+                onCheckUpdates: { [weak self] in self?.popover.performClose(nil); self?.checkForUpdatesFromMenu() },
                 onQuit: { NSApp.terminate(nil) },
                 onOpenThread: { [weak self] id in self?.popover.performClose(nil); self?.enqueueWebAction(.openThread(id)) }
             ))
+            controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+            popover.contentViewController = controller
+            popover.contentSize = controller.view.fittingSize
         }
         store.refresh(forceBackend: false); store.fetchSetupStatus(); store.fetchUpdateStatus(); store.refreshKeepAwakeSignals()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -2097,7 +2581,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func popoverDidShow(_ n: Notification) { refreshAdaptivePolling() }
-    func popoverDidClose(_ n: Notification) { refreshAdaptivePolling() }
+    func popoverDidClose(_ n: Notification) {
+        popover.contentViewController = nil
+        refreshAdaptivePolling()
+    }
 
     private func openDashboardWindow() {
         suppressReopenUntil = .distantPast; pendingReopenWorkItem?.cancel(); pendingReopenWorkItem = nil
@@ -2252,7 +2739,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 }
 
 #if NOCAP_SHELL_TESTS
+private func testMixer() throws {
+    let decoder = JSONDecoder()
+    let store = RadarStore()
+    var updates = 0
+    store.onStatusChange = { updates += 1 }
+    let threads = try decoder.decode([TRThreadActivity].self, from: Data(#"""
+    [
+        {"thread_id":"first","provider":"codex","title":"Plan","pending_approval_count":2},
+        {"thread_id":"working","active_turn_id":"turn","status":"running"},
+        {"thread_id":"second","provider":"claude","title":"Check user@example.org","status":"needs_approval","pending_approval_count":1}
+    ]
+    """#.utf8))
+    store.applyThreadActivity(threads)
+    precondition(store.pendingApprovalCount == 3 && store.runningAgentCount == 1 && store.isKeepAwakeNeeded)
+    precondition(store.pendingApprovalThreads.map(\.id) == ["first", "second"])
+    let second = store.pendingApprovalThreads[1]
+    precondition(second.provider == "claude" && second.count == 1)
+    precondition(nativeDisplayText(second.title, maskEmails: true) == "Check u***@example.org")
+    precondition(PendingWebAction.openThread(second.id).script.contains(#"__nocapOpenThread("second")"#))
+    store.applyThreadActivity([])
+    precondition(store.pendingApprovalCount == 0 && !store.isKeepAwakeNeeded && updates == 2)
+
+    let fixture = #"""
+    {"recommendations":[],"accounts":[
+        {"id":"g","provider":"antigravity","label":"G","enabled":true,"has_credentials":true,
+         "token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":100},"banked_resets":[],
+         "windows":[{"label":"5H","remaining_percent":20,"resets_at":"2026-01-01T06:00:00Z"}]},
+        {"id":"x","provider":"codex","label":"X","enabled":true,"has_credentials":true,
+         "token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":100},"banked_resets":[],
+         "windows":[{"label":"7D","remaining_percent":100,"resets_at":"2026-01-01T00:30:00Z"}]},
+        {"id":"l","provider":"claude","label":"L","enabled":true,"has_credentials":true,
+         "token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":100},"banked_resets":[],
+         "windows":[{"label":"5H","remaining_percent":60,"resets_at":"2026-01-01T06:00:01Z"}]}
+    ]}
+    """#
+    let dash = try decoder.decode(TRDashboard.self, from: Data(fixture.utf8))
+    precondition(dash.accounts.allSatisfy(\.canSwitch))
+    let active = fixture.replacingOccurrences(of: #""has_credentials":true"#, with: #""has_credentials":true,"is_active_local":true"#)
+    let activeDash = try decoder.decode(TRDashboard.self, from: Data(active.utf8))
+    precondition(!activeDash.accounts.contains(where: \.canSwitch))
+    let disabled = fixture.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#)
+    let disabledDash = try decoder.decode(TRDashboard.self, from: Data(disabled.utf8))
+    precondition(disabledDash.accounts.filter(\.canSwitch).map(\.provider) == ["codex"])
+    let recommended = #"[{"provider":"claude","account_id":"l","label":"L","tier_label":"Pro","headline":"Next"}]"#
+    for (mode, title) in [("icon", ""), ("top", "#1 60%"), ("cook_first", "#1 60%"), ("providers", "C100 L60 A20"), ("overall", "60%")] {
+        let json = fixture.replacingOccurrences(of: #""recommendations":[]"#, with: #""menu_bar_mode":"\#(mode)","recommendations":\#(recommended)"#)
+        let model = try decoder.decode(TRDashboard.self, from: Data(json.utf8))
+        precondition(formatMenuBarTitle(model) == title)
+    }
+    let gauge = MenuBarGauge(dashboard: dash, hasApprovals: true)
+    precondition(gauge.levels == [5, 3, 1] && gauge.image().isTemplate && gauge.image().size == NSSize(width: 18, height: 16))
+    let now = parseISO8601Date("2026-01-01T00:00:00Z")!
+    precondition(Recovery.upcoming(disabledDash.accounts, now: now).isEmpty)
+    precondition(Recovery.upcoming(dash.accounts, now: now).map(\.label) == ["7D 30m", "5H 6h0m"])
+    for channel in MixerChannel.allCases {
+        let target = channel.accounts(in: dash)[0]
+        let url = NocapEndpoint.api("accounts/\(target.id)/\(channel.activationRoute)")
+        precondition(url.path == "/api/accounts/\(target.id)/activate-\(channel.rawValue)")
+        func reply(_ status: Int, _ body: String) {
+            let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+            store.finishActivation(accountId: target.id, requested: url, data: Data(body.utf8), http: http, error: nil)
+        }
+        reply(400, #"{"error":"Unavailable"}"#)
+        guard case .failed(_, "Unavailable") = store.accountSwitch else { preconditionFailure() }
+        reply(500, #"{"ok":true}"#)
+        guard case .failed = store.accountSwitch else { preconditionFailure() }
+        reply(200, #"{"ok":false,"error":"Rejected"}"#)
+        guard case .failed(_, "Rejected") = store.accountSwitch else { preconditionFailure() }
+        reply(200, "invalid")
+        guard case .failed = store.accountSwitch else { preconditionFailure() }
+        reply(200, #"{"ok":true,"daemon_note":"Restart","dashboard":\#(fixture)}"#)
+        guard case .succeeded(let id, "Restart") = store.accountSwitch else { preconditionFailure() }
+        precondition(id == target.id && store.dashboard?.accounts.count == 3)
+    }
+}
+
 private func testNativeShell() throws {
+    try testMixer()
     let valid = #"{"app":"nocap","ok":true,"pid":42}"#
     precondition(NocapHealth.verified(Data(valid.utf8))?.pid == 42)
     for bad in ["<html></html>", "[]", #"{"ok":true}"#, valid.replacingOccurrences(of: "nocap", with: "other"),
