@@ -24,6 +24,8 @@ object NativeCore {
     @JvmStatic external fun nativeDismissError(handle: Long)
     // Fetches a read-only transcript preview for an archived Mac session.
     @JvmStatic external fun nativeFetchSessionTranscript(endpoint: String, bearer: String, provider: String, sessionId: String): String
+    // Searches live threads and Mac session transcripts by user prompt, title, or conversation text.
+    @JvmStatic external fun nativeSearchSessions(endpoint: String, bearer: String, query: String, provider: String, limit: String): String
     @JvmStatic external fun nativeFetchQuotas(endpoint: String, bearer: String, lang: String, range: String): String
     @JvmStatic external fun nativeRefreshQuotas(endpoint: String, bearer: String, accountId: String, lang: String, range: String): String
     @JvmStatic external fun nativeStart5h(endpoint: String, bearer: String, accountId: String, windowId: String, lang: String, range: String): String

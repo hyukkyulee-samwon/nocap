@@ -93,6 +93,23 @@ pub struct SessionDetail {
     pub last_run_error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHitMatch {
+    pub score: u32,
+    pub match_role: &'static str,
+    pub match_snippet: String,
+    pub match_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSearchHit {
+    pub summary: SessionSummary,
+    pub score: u32,
+    pub match_role: String,
+    pub match_snippet: String,
+    pub match_count: u32,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SendSessionPromptReq {
     pub provider: ProviderKind,
@@ -968,7 +985,13 @@ impl FileVersion {
 }
 
 struct TranscriptFile { path: PathBuf, version: FileVersion }
-struct SummaryFacts { base: SessionSummary, sdk_worker: bool }
+#[derive(Debug, Clone, Default)]
+struct SearchCorpus {
+    user_prompts: Vec<String>,
+    assistant_chunks: Vec<String>,
+    evicted: bool,
+}
+struct SummaryFacts { base: SessionSummary, sdk_worker: bool, search: SearchCorpus }
 struct ParsedTranscript {
     facts: SummaryFacts,
     messages: Vec<SessionMessage>,
@@ -978,13 +1001,100 @@ struct ParsedTranscript {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ParseMessages { SummaryOnly, DetailCapped, #[cfg(test)] All }
+enum ParseMessages { SummaryOnly, SearchFull, DetailCapped, #[cfg(test)] All }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastRole { None, User, Assistant }
 enum MessageStore { None, Capped(VecDeque<SessionMessage>, usize), #[cfg(test)] All(Vec<SessionMessage>) }
 
+const SUMMARY_USER_HEAD_KEEP: usize = 16;
+const SUMMARY_USER_TAIL_KEEP: usize = 48;
+const SUMMARY_ASSISTANT_TAIL_KEEP: usize = 24;
+const FULL_USER_HEAD_KEEP: usize = 64;
+const FULL_USER_TAIL_KEEP: usize = 512;
+const FULL_ASSISTANT_TAIL_KEEP: usize = 256;
+const CORPUS_USER_CHARS: usize = 600;
+const CORPUS_ASSISTANT_CHARS: usize = 420;
+const CORPUS_FULL_USER_CHARS: usize = 4000;
+const CORPUS_FULL_ASSISTANT_CHARS: usize = 1600;
+
+struct SearchCorpusAcc {
+    user_head: Vec<String>,
+    user_tail: VecDeque<String>,
+    assistant_tail: VecDeque<String>,
+    user_head_cap: usize,
+    user_tail_cap: usize,
+    assistant_tail_cap: usize,
+    user_char_cap: usize,
+    assistant_char_cap: usize,
+    evicted: bool,
+}
+
+impl SearchCorpusAcc {
+    fn new(full: bool) -> Self {
+        let (uh, ut, at, uc, ac) = if full {
+            (FULL_USER_HEAD_KEEP, FULL_USER_TAIL_KEEP, FULL_ASSISTANT_TAIL_KEEP, CORPUS_FULL_USER_CHARS, CORPUS_FULL_ASSISTANT_CHARS)
+        } else {
+            (SUMMARY_USER_HEAD_KEEP, SUMMARY_USER_TAIL_KEEP, SUMMARY_ASSISTANT_TAIL_KEEP, CORPUS_USER_CHARS, CORPUS_ASSISTANT_CHARS)
+        };
+        Self {
+            user_head: Vec::new(),
+            user_tail: VecDeque::new(),
+            assistant_tail: VecDeque::new(),
+            user_head_cap: uh,
+            user_tail_cap: ut,
+            assistant_tail_cap: at,
+            user_char_cap: uc,
+            assistant_char_cap: ac,
+            evicted: false,
+        }
+    }
+
+    fn push(&mut self, is_user: bool, raw: &str) {
+        let max_chars = if is_user { self.user_char_cap } else { self.assistant_char_cap };
+        let composed = compose_hangul(raw);
+        if composed.chars().count() > max_chars {
+            self.evicted = true;
+        }
+        let snippet = clean_snippet(&composed, max_chars);
+        if snippet.is_empty() { return; }
+        if is_user {
+            if self.user_tail.back().is_some_and(|p| p == &snippet)
+                || (self.user_tail.is_empty() && self.user_head.last().is_some_and(|p| p == &snippet))
+            {
+                return;
+            }
+            if self.user_head.len() < self.user_head_cap {
+                self.user_head.push(snippet);
+            } else {
+                if self.user_tail.len() >= self.user_tail_cap {
+                    self.user_tail.pop_front();
+                    self.evicted = true;
+                }
+                self.user_tail.push_back(snippet);
+            }
+        } else {
+            if self.assistant_tail.back().is_some_and(|p| p == &snippet) { return; }
+            if self.assistant_tail.len() >= self.assistant_tail_cap {
+                self.assistant_tail.pop_front();
+                self.evicted = true;
+            }
+            self.assistant_tail.push_back(snippet);
+        }
+    }
+
+    fn finish(mut self) -> SearchCorpus {
+        self.user_head.extend(self.user_tail);
+        SearchCorpus {
+            user_prompts: self.user_head,
+            assistant_chunks: self.assistant_tail.into_iter().collect(),
+            evicted: self.evicted,
+        }
+    }
+}
+
 struct MessageAcc {
     store: MessageStore,
+    corpus: SearchCorpusAcc,
     first_user_title: Option<String>,
     last_user: Option<String>,
     last_assistant: Option<String>,
@@ -997,11 +1107,21 @@ struct MessageAcc {
 impl MessageAcc {
     fn new(mode: ParseMessages) -> Self {
         let store = match mode {
-            ParseMessages::SummaryOnly => MessageStore::None,
+            ParseMessages::SummaryOnly | ParseMessages::SearchFull => MessageStore::None,
             ParseMessages::DetailCapped => MessageStore::Capped(VecDeque::with_capacity(80), 80),
             #[cfg(test)] ParseMessages::All => MessageStore::All(Vec::new()),
         };
-        Self { store, first_user_title: None, last_user: None, last_assistant: None, last_assistant_ts: None, last_ts: None, last_role: LastRole::None, count: 0 }
+        Self {
+            store,
+            corpus: SearchCorpusAcc::new(matches!(mode, ParseMessages::SearchFull | ParseMessages::DetailCapped)),
+            first_user_title: None,
+            last_user: None,
+            last_assistant: None,
+            last_assistant_ts: None,
+            last_ts: None,
+            last_role: LastRole::None,
+            count: 0,
+        }
     }
 
     fn push(&mut self, is_user: bool, text: String, ts: Option<String>, model: Option<String>, dedup_or_merge: bool) {
@@ -1014,11 +1134,19 @@ impl MessageAcc {
                 if let Some(p) = self.last_assistant.as_mut() { p.push_str("\n\n"); p.push_str(&text); }
                 let tail = match &mut self.store { MessageStore::None => None, MessageStore::Capped(q, _) => q.back_mut(), #[cfg(test)] MessageStore::All(v) => v.last_mut() };
                 if let Some(last) = tail { last.text.push_str("\n\n"); last.text.push_str(&text); }
+                if let Some(last_chunk) = self.corpus.assistant_tail.back_mut() {
+                    let merged = format!("{last_chunk} {}", compose_hangul(&text));
+                    if merged.chars().count() > self.corpus.assistant_char_cap {
+                        self.corpus.evicted = true;
+                    }
+                    *last_chunk = clean_snippet(&merged, self.corpus.assistant_char_cap);
+                }
                 return;
             }
             self.last_role = LastRole::Assistant;
             self.last_assistant_ts = Some(ts.clone());
         }
+        self.corpus.push(is_user, &text);
         if let Some(dt) = ts.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) { self.last_ts = Some(dt.with_timezone(&Utc)); }
         self.count += 1;
         let slot = if is_user { &mut self.last_user } else { &mut self.last_assistant };
@@ -1047,9 +1175,11 @@ impl MessageAcc {
         let title = self.first_user_title.or_else(|| project.clone()).unwrap_or(fallback_title);
         let messages = match self.store { MessageStore::None => Vec::new(), MessageStore::Capped(q, _) => q.into_iter().collect(), #[cfg(test)] MessageStore::All(v) => v };
         let (items, latest_plan) = rich.unwrap_or_default();
+        let search = self.corpus.finish();
         Some(ParsedTranscript {
             facts: SummaryFacts {
                 sdk_worker,
+                search,
                 base: SessionSummary {
                     id, resume_id, provider, provider_name: provider_name.into(), title, project, cwd,
                     last_user_message: Some(clean_snippet(&last_user, 140)),
@@ -1079,6 +1209,7 @@ struct CacheEntry {
     version: FileVersion,
     codex_head: OnceLock<(bool, bool)>,
     summary: OnceLock<Option<(SummaryFacts, TurnFacts)>>,
+    full_search: OnceLock<Option<SearchCorpus>>,
     detail: OnceLock<Option<CachedDetail>>,
     loading: Mutex<()>,
 }
@@ -1126,7 +1257,7 @@ fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
     if entries.len() >= 2048 && !entries.contains_key(&file.path)
         && let Some(oldest) = entries.iter().min_by_key(|(_, (u, _))| *u).map(|(p, _)| p.clone())
     { entries.remove(&oldest); }
-    let entry = Arc::new(CacheEntry { version: file.version, codex_head: OnceLock::new(), summary: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
+    let entry = Arc::new(CacheEntry { version: file.version, codex_head: OnceLock::new(), summary: OnceLock::new(), full_search: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
     entries.insert(file.path.clone(), (now, Arc::clone(&entry)));
     entry
 }
@@ -1931,7 +2062,7 @@ fn parse_antigravity_file(id: &str, path: &Path, mtime: SystemTime, mode: ParseM
             }
         },
     )?;
-    let fallback = format!("Antigravity {}", &id[..id.len().min(8)]);
+    let fallback = format!("Antigravity {}", id.chars().take(8).collect::<String>());
     Ok(acc.build(mtime, ProviderKind::Antigravity, id.to_owned(), Some(id.to_owned()), fallback, None, None, model, "Antigravity", false, antigravity_cli_resumable(path, id), false, turn_tail, rich.map(crate::session_rich::RichItemAcc::finish)))
 }
 
@@ -1990,6 +2121,78 @@ impl TranscriptFile {
         let s = self.present(facts, turn, indexes, tracker, now).0;
         remember_path_hint(provider, &s.id, &self.path);
         Some(s)
+    }
+
+    fn summary_truncated_for_search(&self, provider: ProviderKind) -> bool {
+        let cap = match provider {
+            ProviderKind::Antigravity => (256 * 1024 + 2 * 1024 * 1024) as u64,
+            ProviderKind::Codex | ProviderKind::Claude => (256 * 1024 + 3 * 1024 * 1024) as u64,
+        };
+        self.version.len > cap
+    }
+
+    fn search_match(
+        &self, provider: ProviderKind, id: &str, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>,
+        query: &str, include_background: bool, full_scan_budget: &mut usize,
+    ) -> Option<SessionSearchHit> {
+        let entry = cache_entry(self);
+        let (facts, turn) = entry.read(&entry.summary, || {
+            let Some(p) = self.parse(provider, id, ParseMessages::SummaryOnly, true)? else { return Ok(None) };
+            let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
+            Ok(Some((p.facts, turn)))
+        }).ok()?.as_ref()?;
+        let summary = self.present(facts, turn, indexes, tracker, now).0;
+        if !include_background && (summary.is_background_worker || indexes.is_archived(&summary)) {
+            return None;
+        }
+        remember_path_hint(provider, &summary.id, &self.path);
+
+        // Prefer already-loaded full detail or full_search corpus when present; else check summary slice first.
+        let best_corpus = entry.detail.get().and_then(|d| d.as_ref().map(|c| &c.facts.search))
+            .or_else(|| entry.full_search.get().and_then(|c| c.as_ref()))
+            .unwrap_or(&facts.search);
+        let mut matched = match_search_corpus(
+            query,
+            &summary.title,
+            summary.project.as_deref(),
+            summary.cwd.as_deref(),
+            &best_corpus.user_prompts,
+            &best_corpus.assistant_chunks,
+        );
+
+        // If the summary slice skipped bytes OR evicted/clipped prompts, lazily scan the full file once
+        // unless we already have an exact user-prompt hit.
+        let need_full = (self.summary_truncated_for_search(provider) || facts.search.evicted)
+            && entry.detail.get().is_none()
+            && entry.full_search.get().is_none()
+            && matched.as_ref().is_none_or(|m| m.match_role != "user" || m.score < 130);
+        if need_full && *full_scan_budget > 0 {
+            *full_scan_budget -= 1;
+            if let Ok(Some(full_corpus)) = entry.read(&entry.full_search, || {
+                Ok(self.parse(provider, id, ParseMessages::SearchFull, false)?.map(|p| p.facts.search))
+            }) {
+                let deep = match_search_corpus(
+                    query,
+                    &summary.title,
+                    summary.project.as_deref(),
+                    summary.cwd.as_deref(),
+                    &full_corpus.user_prompts,
+                    &full_corpus.assistant_chunks,
+                );
+                if deep.as_ref().is_some_and(|d| matched.as_ref().is_none_or(|m| d.score > m.score)) {
+                    matched = deep;
+                }
+            }
+        }
+
+        let m = matched?;
+        Some(SessionSearchHit {
+            summary,
+            score: m.score,
+            match_role: m.match_role.to_owned(),
+            match_snippet: m.match_snippet,
+            match_count: m.match_count,
+        })
     }
 
     fn detail(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes) -> Option<SessionDetail> {
@@ -2132,6 +2335,299 @@ fn list_foreground_sessions_in(home: &Path, limit: usize, indexes: &SessionIndex
     selected.append(&mut leftovers);
     sort_live_then_recent(&mut selected);
     selected
+}
+
+fn normalize_search_text(raw: &str) -> String {
+    let composed = compose_hangul(raw);
+    let mut out = String::with_capacity(composed.len());
+    let mut prev_space = true;
+    for ch in composed.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') { out.pop(); }
+    out
+}
+
+fn collapse_composed_display(raw: &str) -> String {
+    let composed = compose_hangul(raw);
+    let mut out = String::with_capacity(composed.len());
+    let mut prev_space = true;
+    for ch in composed.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') { out.pop(); }
+    out
+}
+
+fn extract_search_snippet(raw: &str, phrase: &str, terms: &[&str], max_chars: usize) -> String {
+    let display = collapse_composed_display(raw);
+    if display.is_empty() { return String::new(); }
+    let chars: Vec<char> = display.chars().collect();
+    if chars.len() <= max_chars { return display; }
+    // Map each byte in the lowercased string back to its original char index in `chars`
+    // so multi-char lowercase expansions (e.g. Turkish İ -> i + combining dot) never drift offsets.
+    let mut lower = String::with_capacity(display.len());
+    let mut byte_to_char: Vec<usize> = Vec::with_capacity(display.len());
+    for (ci, &ch) in chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let s = lc.encode_utf8(&mut buf);
+            lower.push_str(s);
+            byte_to_char.resize(lower.len(), ci);
+        }
+    }
+    let hit_byte = lower.find(phrase)
+        .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min());
+    let hit_char = hit_byte.and_then(|b| byte_to_char.get(b).copied()).unwrap_or(0).min(chars.len());
+    let lead = max_chars / 4;
+    let start = hit_char.saturating_sub(lead);
+    let end = (start + max_chars).min(chars.len());
+    let start = if end == chars.len() { chars.len().saturating_sub(max_chars) } else { start };
+    let mut out = String::with_capacity(max_chars + 4);
+    if start > 0 { out.push('…'); }
+    for &ch in &chars[start..end] { out.push(ch); }
+    if end < chars.len() { out.push('…'); }
+    out
+}
+
+/// Scores a session's user prompts, title, assistant replies, and project/cwd against a search query.
+/// Prioritizes user prompt matches so users can find chats by what they actually prompted.
+pub fn match_search_corpus(
+    query: &str,
+    title: &str,
+    project: Option<&str>,
+    cwd: Option<&str>,
+    user_prompts: &[String],
+    assistant_chunks: &[String],
+) -> Option<SearchHitMatch> {
+    let norm_q = normalize_search_text(query);
+    if norm_q.is_empty() { return None; }
+    let terms: Vec<&str> = norm_q.split_whitespace().take(12).collect();
+    if terms.is_empty() { return None; }
+    let term_count = terms.len();
+
+    let count_terms = |hay: &str| terms.iter().filter(|&&t| hay.contains(t)).count();
+    let mut covered_user = vec![false; term_count];
+    let mut covered_all = vec![false; term_count];
+
+    let mut best_user: Option<(usize, bool, &str)> = None; // (matched_terms, exact_phrase, raw)
+    let mut user_hits = 0u32;
+    for prompt in user_prompts.iter().rev() {
+        let norm = normalize_search_text(prompt);
+        let exact = norm.contains(&norm_q);
+        let mut hit_n = 0usize;
+        for (i, &t) in terms.iter().enumerate() {
+            if norm.contains(t) {
+                hit_n += 1;
+                covered_user[i] = true;
+                covered_all[i] = true;
+            }
+        }
+        if hit_n > 0 {
+            user_hits = user_hits.saturating_add(1);
+            if best_user.is_none_or(|(bn, be, _)| (exact && !be) || (exact == be && hit_n > bn)) {
+                best_user = Some((hit_n, exact, prompt.as_str()));
+            }
+        }
+    }
+
+    let norm_title = normalize_search_text(title);
+    let title_exact = norm_title.contains(&norm_q);
+    let title_terms = count_terms(&norm_title);
+    for (i, &t) in terms.iter().enumerate() {
+        if norm_title.contains(t) { covered_all[i] = true; }
+    }
+
+    let mut best_assistant: Option<(usize, bool, &str)> = None;
+    let mut assistant_hits = 0u32;
+    for chunk in assistant_chunks.iter().rev() {
+        let norm = normalize_search_text(chunk);
+        let exact = norm.contains(&norm_q);
+        let mut hit_n = 0usize;
+        for (i, &t) in terms.iter().enumerate() {
+            if norm.contains(t) {
+                hit_n += 1;
+                covered_all[i] = true;
+            }
+        }
+        if hit_n > 0 {
+            assistant_hits = assistant_hits.saturating_add(1);
+            if best_assistant.is_none_or(|(bn, be, _)| (exact && !be) || (exact == be && hit_n > bn)) {
+                best_assistant = Some((hit_n, exact, chunk.as_str()));
+            }
+        }
+    }
+
+    let proj_display = project.or_else(|| cwd.and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))).unwrap_or("");
+    let norm_proj = normalize_search_text(proj_display);
+    let norm_cwd = cwd.map(normalize_search_text).unwrap_or_default();
+    let proj_exact = (!norm_proj.is_empty() && norm_proj.contains(&norm_q)) || (!norm_cwd.is_empty() && norm_cwd.contains(&norm_q));
+    let mut proj_terms = 0usize;
+    for (i, &t) in terms.iter().enumerate() {
+        if norm_proj.contains(t) || norm_cwd.contains(t) {
+            proj_terms += 1;
+            covered_all[i] = true;
+        }
+    }
+
+    if !covered_all.iter().all(|&c| c) {
+        return None;
+    }
+
+    let total_hits = user_hits.saturating_add(assistant_hits).max(1);
+    let bonus = total_hits.min(10);
+
+    // 1. Exact phrase or all terms inside a single user prompt (highest priority!)
+    if let Some((hit_n, exact, raw)) = best_user {
+        if exact {
+            return Some(SearchHitMatch {
+                score: 130 + bonus,
+                match_role: "user",
+                match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+                match_count: total_hits,
+            });
+        }
+        if hit_n == term_count {
+            return Some(SearchHitMatch {
+                score: 110 + bonus,
+                match_role: "user",
+                match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+                match_count: total_hits,
+            });
+        }
+    }
+    // 2. All terms covered across multiple user prompts in the conversation
+    if covered_user.iter().all(|&c| c) && let Some((_, _, raw)) = best_user {
+        return Some(SearchHitMatch {
+            score: 95 + bonus,
+            match_role: "user",
+            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    // 3. Title match (keep match_role = "title" so partial prompt hits never mislabel or block deep prompt scans)
+    if title_exact || title_terms == term_count {
+        return Some(SearchHitMatch {
+            score: if title_exact { 85 } else { 78 } + bonus,
+            match_role: "title",
+            match_snippet: extract_search_snippet(title, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    // 4. Assistant response match
+    if let Some((hit_n, exact, raw)) = best_assistant && (exact || hit_n == term_count) {
+        return Some(SearchHitMatch {
+            score: if exact { 70 } else { 62 } + bonus,
+            match_role: "assistant",
+            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    // 5. Combined cross-field match (user + assistant + title + project)
+    if let Some((_, _, raw)) = best_user {
+        return Some(SearchHitMatch {
+            score: 58 + bonus,
+            match_role: "user",
+            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    if let Some((_, _, raw)) = best_assistant {
+        return Some(SearchHitMatch {
+            score: 50 + bonus,
+            match_role: "assistant",
+            match_snippet: extract_search_snippet(raw, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    // 6. Project / cwd match
+    if proj_exact || proj_terms > 0 {
+        return Some(SearchHitMatch {
+            score: if proj_exact { 44 } else { 38 },
+            match_role: "project",
+            match_snippet: extract_search_snippet(if !proj_display.is_empty() { proj_display } else { title }, &norm_q, &terms, 140),
+            match_count: total_hits,
+        });
+    }
+    None
+}
+
+const MAX_FULL_SCANS_PER_PROVIDER: usize = 16;
+
+pub fn search_unified_sessions(
+    query: &str,
+    provider: Option<ProviderKind>,
+    limit: usize,
+    include_background: bool,
+) -> Vec<SessionSearchHit> {
+    if query.trim().is_empty() || limit == 0 { return Vec::new(); }
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    search_sessions_in(&home, query, provider, limit, include_background, &SessionIndexes::load(), Utc::now())
+}
+
+fn search_sessions_in(
+    home: &Path,
+    query: &str,
+    provider: Option<ProviderKind>,
+    limit: usize,
+    include_background: bool,
+    indexes: &SessionIndexes,
+    now: DateTime<Utc>,
+) -> Vec<SessionSearchHit> {
+    let tracker = TrackerSnapshot::capture();
+    let (ag, claude, codex) = run_parallel_3(
+        || {
+            if provider.is_some_and(|p| p != ProviderKind::Antigravity) { return Vec::new(); }
+            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
+            collect_antigravity_files(home, ANTIGRAVITY_SCAN_DIRS).into_iter()
+                .filter(|(id, _)| include_background || !indexes.antigravity.get(id).is_some_and(|m| m.is_background))
+                .filter_map(|(id, f)| f.search_match(ProviderKind::Antigravity, &id, indexes, &tracker, now, query, include_background, &mut budget))
+                .collect::<Vec<_>>()
+        },
+        || {
+            if provider.is_some_and(|p| p != ProviderKind::Claude) { return Vec::new(); }
+            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
+            collect_claude_files(home, CLAUDE_SCAN_FILES).into_iter()
+                .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).is_some_and(|st| indexes.claude_desktop.get(st).is_some_and(|m| m.is_archived)))
+                .filter_map(|f| f.search_match(ProviderKind::Claude, "", indexes, &tracker, now, query, include_background, &mut budget))
+                .collect::<Vec<_>>()
+        },
+        || {
+            if provider.is_some_and(|p| p != ProviderKind::Codex) { return Vec::new(); }
+            let mut budget = MAX_FULL_SCANS_PER_PROVIDER;
+            sorted_codex_files(home).into_iter().take(CODEX_SCAN_FILES)
+                .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).and_then(extract_codex_thread_uuid).is_some_and(|u| indexes.codex.threads.get(&u).is_some_and(|m| m.archived)))
+                .filter(|f| include_background || !cached_codex_head_flags(f).1)
+                .filter_map(|f| f.search_match(ProviderKind::Codex, "", indexes, &tracker, now, query, include_background, &mut budget))
+                .collect::<Vec<_>>()
+        },
+    );
+    let mut hits = [ag, claude, codex].concat();
+    hits.sort_by(|a, b| {
+        b.score.cmp(&a.score)
+            .then_with(|| b.summary.updated_at.cmp(&a.summary.updated_at))
+            .then_with(|| b.match_count.cmp(&a.match_count))
+    });
+    hits.truncate(limit);
+    hits
 }
 
 fn is_valid_session_id(s: &str) -> bool {
@@ -3797,5 +4293,95 @@ mod tests {
         assert!(xdet.items.iter().any(|i| i.kind == chat_protocol::ChatItemKind::Reasoning && i.text == "Planning patch"));
         assert!(xdet.items.iter().any(|i| i.kind == chat_protocol::ChatItemKind::FileChange && i.diff.as_deref().is_some_and(|d| d.contains("+++ src/app.rs") && d.contains("+after"))));
         assert!(xdet.items.iter().any(|i| i.kind == chat_protocol::ChatItemKind::Message && i.text == "Patched src/app.rs."));
+    }
+
+    #[test]
+    fn search_corpus_ranks_user_prompts_first_handles_hangul_and_snippets() {
+        // NFD Hangul "프롬프트" vs NFC "프롬프트" + multi-term across turns + UTF-8 snippet safety
+        let nfd_prompt = "이거 무선 디버깅 열어놓았는데 그건 안돼 해봐";
+        let m = match_search_corpus(
+            "무선 디버깅",
+            "Unrelated Title",
+            Some("nocap"),
+            Some("/repo/nocap"),
+            &[nfd_prompt.to_owned()],
+            &["assistant text".to_owned()],
+        ).expect("should match NFD Hangul user prompt");
+        assert_eq!(m.match_role, "user");
+        assert!(m.score >= 130);
+        assert!(m.match_snippet.contains("무선 디버깅"));
+
+        // User prompt outranks assistant-only match on the same query
+        let user_hit = match_search_corpus(
+            "세로 바",
+            "Chat A",
+            None,
+            None,
+            &["쿼터를 세로 바로 바꿔줘".to_owned()],
+            &["완료했습니다.".to_owned()],
+        ).unwrap();
+        let asst_hit = match_search_corpus(
+            "세로 바",
+            "Chat B",
+            None,
+            None,
+            &["디자인 고쳐줘".to_owned()],
+            &["세로 바 레이아웃으로 바꿨습니다.".to_owned()],
+        ).unwrap();
+        assert_eq!(user_hit.match_role, "user");
+        assert_eq!(asst_hit.match_role, "assistant");
+        assert!(user_hit.score > asst_hit.score);
+
+        // Long Korean + emoji snippet never panics on char boundaries
+        let long = format!("{} 핵심키워드 {}", "가나다라마바사🔥".repeat(20), "아자차카타파하".repeat(20));
+        let clipped = match_search_corpus("핵심키워드", "Long", None, None, &[long], &[]).unwrap();
+        assert!(clipped.match_snippet.contains("핵심키워드"));
+        assert!(clipped.match_snippet.starts_with('…'));
+        assert!(clipped.match_snippet.ends_with('…'));
+    }
+
+    #[test]
+    fn search_sessions_in_finds_follow_up_user_prompts_not_in_title_or_last_message() {
+        let f = Fixture::new();
+        f.write(".codex/sessions/2026/12/12/search-cx.jsonl", &[
+            json!({"type":"session_meta","payload":{"id":"cx-search-1","cwd":"/repo/app"}}),
+            json!({"type":"event_msg","timestamp":f.time(30),"payload":{"type":"user_message","message":"First title prompt about build"}}),
+            json!({"type":"event_msg","timestamp":f.time(25),"payload":{"type":"agent_message","phase":"final_answer","message":"Build fixed."}}),
+            json!({"type":"event_msg","timestamp":f.time(20),"payload":{"type":"user_message","message":"중간에 물어본 텔레그램 봇 페어링 오류 고쳐줘"}}),
+            json!({"type":"event_msg","timestamp":f.time(15),"payload":{"type":"agent_message","phase":"final_answer","message":"Fixed telegram webhook."}}),
+            json!({"type":"event_msg","timestamp":f.time(10),"payload":{"type":"user_message","message":"고마워 끝"}}),
+            json!({"type":"event_msg","timestamp":f.time(5),"payload":{"type":"agent_message","phase":"final_answer","message":"언제든지요!"}}),
+        ], 5);
+
+        let hits = search_sessions_in(&f.root, "텔레그램 페어링", None, 10, false, &SessionIndexes::default(), f.now);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].summary.id, "search-cx");
+        assert_eq!(hits[0].match_role, "user");
+        assert!(hits[0].match_snippet.contains("텔레그램 봇 페어링"));
+
+        // Assistant content is also searchable
+        let asst = search_sessions_in(&f.root, "telegram webhook", None, 10, false, &SessionIndexes::default(), f.now);
+        assert_eq!(asst.len(), 1);
+        assert_eq!(asst[0].match_role, "assistant");
+
+        // Regression: 70-prompt conversation where prompt #17 is evicted from SummaryOnly still matches via SearchFull fallback!
+        let mut many_rows = vec![json!({"type":"session_meta","payload":{"id":"cx-many-1","cwd":"/repo/app"}})];
+        for i in 1..=70 {
+            let msg = if i == 17 { "열일곱번째 비밀키워드 프롬프트".to_owned() } else { format!("prompt turn number {i}") };
+            many_rows.push(json!({"type":"event_msg","timestamp":f.time((100 - i) as i64),"payload":{"type":"user_message","message":msg}}));
+        }
+        f.write(".codex/sessions/2026/12/12/many-cx.jsonl", &many_rows, 2);
+        let evicted_hit = search_sessions_in(&f.root, "열일곱번째 비밀키워드", None, 10, false, &SessionIndexes::default(), f.now);
+        assert_eq!(evicted_hit.len(), 1);
+        assert_eq!(evicted_hit[0].summary.id, "many-cx");
+        assert_eq!(evicted_hit[0].match_role, "user");
+
+        // Regression: non-ASCII Antigravity folder ID never panics on UTF-8 byte boundary
+        f.write(".gemini/antigravity/brain/가나다라마/.system_generated/logs/transcript.jsonl", &[
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":f.time(5),"content":"한글폴더 검색테스트"}),
+        ], 5);
+        let ag_hit = search_sessions_in(&f.root, "한글폴더", Some(ProviderKind::Antigravity), 10, false, &SessionIndexes::default(), f.now);
+        assert_eq!(ag_hit.len(), 1);
+        assert_eq!(ag_hit[0].match_role, "user");
     }
 }

@@ -197,7 +197,12 @@
     <string name="connection_repair_required">Mac address changed</string>
     <string name="repair_banner_title">Your Mac tunnel address may have changed.</string>
     <string name="repair_banner_action">Scan QR again</string>
-    <string name="search_chats">Search chats or projects…</string>
+    <string name="search_chats">Search titles, prompts &amp; messages…</string>
+    <string name="search_match_prompt">Prompt</string>
+    <string name="search_match_reply">Reply</string>
+    <string name="search_match_title">Title</string>
+    <string name="search_match_project">Project</string>
+    <string name="search_searching_mac">Searching Mac conversations…</string>
     <string name="close_chat">Close chat</string>
     <string name="desktop_only_badge">Desktop app</string>
     <string name="desktop_only_banner">This Antigravity desktop chat is read-only on your phone.</string>

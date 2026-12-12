@@ -31,6 +31,9 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
     fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> { ready!(Vec::new()) }
+    fn search_sessions(&self, q: RemoteSessionSearchQuery) -> BridgeFuture<'_, RemoteSessionSearchReply> {
+        ready!(RemoteSessionSearchReply { query: q.q, hits: Vec::new(), truncated: false })
+    }
     fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> { ready!(Vec::new()) }
     fn session_transcript<'a>(&'a self, _provider: Provider, _id: &'a str) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> { ready!(Err("not_found".into())) }
     fn close_thread<'a>(&'a self, _device: AuthenticatedDevice, _thread_id: &'a str) -> BridgeFuture<'a, Result<(), String>> { ready!(Err("thread_not_found".into())) }
@@ -95,6 +98,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/quotas", get(quotas))
         .route("/api/remote/bootstrap", get(bootstrap))
         .route("/api/remote/sessions", get(recent_sessions))
+        .route("/api/remote/sessions/search", get(search_sessions))
         .route("/api/remote/sessions/{provider}/{id}", get(session_transcript))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
@@ -280,6 +284,28 @@ quota_actions! {
 }
 
 async fn recent_sessions(State(s): S) -> Response { json(s.bridge.recent_sessions().await) }
+
+#[derive(Deserialize, Default)]
+struct SearchSessionsParams {
+    #[serde(default)] q: String,
+    #[serde(default)] provider: Option<String>,
+    #[serde(default)] limit: Option<usize>,
+}
+
+async fn search_sessions(State(s): S, Query(p): Query<SearchSessionsParams>) -> Response {
+    let q: String = crate::sessions::compose_hangul(p.q.trim()).chars().take(200).collect();
+    if q.is_empty() {
+        return json(RemoteSessionSearchReply { query: String::new(), hits: Vec::new(), truncated: false });
+    }
+    let provider = p.provider.as_deref().map(str::trim).filter(|v| !v.is_empty()).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "codex" => Some(Provider::Codex),
+        "claude" => Some(Provider::Claude),
+        "antigravity" | "agy" => Some(Provider::Antigravity),
+        _ => None,
+    });
+    let limit = Some(p.limit.unwrap_or(30).clamp(1, 50));
+    json(s.bridge.search_sessions(RemoteSessionSearchQuery { q, provider, limit }).await)
+}
 
 async fn session_transcript(State(s): S, Path((provider, id)): Path<(String, String)>) -> Response {
     if let Ok(p) = serde_json::from_value::<Provider>(Value::String(provider))

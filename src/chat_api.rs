@@ -120,9 +120,13 @@ impl AppRemoteBridge {
 }
 
 fn project_recent_session(s: crate::sessions::SessionSummary) -> Option<RemoteRecentSession> {
+    project_recent_session_with_opts(s, false)
+}
+
+fn project_recent_session_with_opts(s: crate::sessions::SessionSummary, allow_background: bool) -> Option<RemoteRecentSession> {
     let provider = map_provider(s.provider);
     let resume_id = s.resume_id?;
-    if s.is_background_worker || !harness::valid_resume_id(&resume_id) { return None; }
+    if (!allow_background && s.is_background_worker) || !harness::valid_resume_id(&resume_id) { return None; }
     let preview = s.last_assistant_message.as_deref().or(s.last_user_message.as_deref())
         .and_then(|t| clip_collapsed(t, PREVIEW_CHARS));
     Some(RemoteRecentSession {
@@ -162,6 +166,148 @@ fn project_recent_cwds(sessions: &[RemoteRecentSession]) -> Vec<RecentWorkspace>
         if out.len() == RECENT_WORKSPACES { break; }
     }
     out
+}
+
+/// Searches both live harness threads (in memory) and historical Mac transcripts (Codex/Claude/Antigravity),
+/// prioritizing user prompt matches and deduplicating live threads against their archived disk twins.
+pub async fn search_unified_live_and_recent(
+    harness: &harness::HarnessManager,
+    q: RemoteSessionSearchQuery,
+    remote_only: bool,
+    include_background: bool,
+) -> RemoteSessionSearchReply {
+    let query: String = crate::sessions::compose_hangul(q.q.trim()).chars().take(200).collect();
+    if query.is_empty() {
+        return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
+    }
+    let limit = q.limit.unwrap_or(30).clamp(1, 50);
+    let provider_filter = q.provider;
+    let allow_bg = !remote_only && include_background;
+
+    // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway)
+    let threads: Vec<HarnessThreadSummary> = harness.list_threads().into_iter()
+        .filter(|t| !remote_only || t.remote_shared)
+        .filter(|t| provider_filter.is_none_or(|p| t.provider == p))
+        .collect();
+
+    let mut live_by_twin: HashMap<(Provider, String), HarnessThreadSummary> = HashMap::new();
+    for t in &threads {
+        live_by_twin.insert((t.provider, t.thread_id.clone()), t.clone());
+        if let Some(ref rid) = t.native_resume_id {
+            live_by_twin.insert((t.provider, rid.clone()), t.clone());
+        }
+    }
+
+    let mut thread_hits: HashMap<String, (u32, RemoteSessionSearchHit)> = HashMap::new();
+    for t in &threads {
+        let mut user_prompts = Vec::new();
+        let mut assistant_chunks = Vec::new();
+        if let Some(snap) = harness.get_snapshot(&t.thread_id) {
+            for item in snap.items {
+                if item.text.trim().is_empty() { continue; }
+                if item.role == ChatRole::User {
+                    user_prompts.push(item.text);
+                } else if item.role == ChatRole::Assistant && !matches!(item.kind, ChatItemKind::ToolCall | ChatItemKind::Command | ChatItemKind::Diff | ChatItemKind::FileChange) {
+                    assistant_chunks.push(item.text);
+                }
+            }
+        }
+        let proj = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name().and_then(|n| n.to_str())).map(crate::sessions::compose_hangul);
+        if let Some(m) = crate::sessions::match_search_corpus(
+            &query,
+            &t.title,
+            proj.as_deref(),
+            t.cwd.as_deref(),
+            &user_prompts,
+            &assistant_chunks,
+        ) {
+            thread_hits.insert(t.thread_id.clone(), (m.score, RemoteSessionSearchHit {
+                kind: "thread".into(),
+                provider: t.provider,
+                thread_id: Some(t.thread_id.clone()),
+                session_id: t.native_resume_id.clone(),
+                title: t.title.clone(),
+                cwd: t.cwd.clone(),
+                project: proj,
+                updated_at: Some(t.updated_at.clone()),
+                match_role: m.match_role.to_owned(),
+                match_snippet: m.match_snippet,
+                match_count: m.match_count,
+                session: None,
+            }));
+        }
+    }
+
+    // 2. Historical Mac transcript files across Codex, Claude, Antigravity
+    let q_disk = query.clone();
+    let p_disk = provider_filter.map(provider_kind);
+    let disk_limit = (limit * 3).clamp(60, 180);
+    let disk_hits = tokio::task::spawn_blocking(move || {
+        crate::sessions::search_unified_sessions(&q_disk, p_disk, disk_limit, allow_bg)
+    }).await.unwrap_or_default();
+
+    let mut session_hits: Vec<(u32, RemoteSessionSearchHit)> = Vec::new();
+    let mut seen_sessions: HashSet<(Provider, String)> = HashSet::new();
+    for hit in disk_hits {
+        let Some(projected) = project_recent_session_with_opts(hit.summary, allow_bg) else { continue };
+        if remote_only && !harness.may_resume(projected.provider, &projected.resume_id) {
+            continue;
+        }
+        // Check if this disk session is already open as a live thread
+        let twin = live_by_twin.get(&(projected.provider, projected.resume_id.clone()))
+            .or_else(|| live_by_twin.get(&(projected.provider, projected.id.clone())));
+        if let Some(live) = twin {
+            let entry = thread_hits.get_mut(&live.thread_id);
+            match entry {
+                Some((score, existing)) if hit.score <= *score => {
+                    // Preserve canonical disk session_id even when live score wins
+                    existing.session_id = Some(projected.id.clone());
+                }
+                _ => {
+                    thread_hits.insert(live.thread_id.clone(), (hit.score, RemoteSessionSearchHit {
+                        kind: "thread".into(),
+                        provider: live.provider,
+                        thread_id: Some(live.thread_id.clone()),
+                        session_id: Some(projected.id.clone()),
+                        title: live.title.clone(),
+                        cwd: live.cwd.clone().or_else(|| projected.cwd.clone()),
+                        project: projected.project.clone(),
+                        updated_at: Some(live.updated_at.clone()),
+                        match_role: hit.match_role,
+                        match_snippet: hit.match_snippet,
+                        match_count: hit.match_count,
+                        session: None,
+                    }));
+                }
+            }
+            continue;
+        }
+        if !seen_sessions.insert((projected.provider, projected.id.clone())) { continue; }
+        session_hits.push((hit.score, RemoteSessionSearchHit {
+            kind: "session".into(),
+            provider: projected.provider,
+            thread_id: None,
+            session_id: Some(projected.id.clone()),
+            title: projected.title.clone(),
+            cwd: projected.cwd.clone(),
+            project: projected.project.clone(),
+            updated_at: projected.updated_at.clone(),
+            match_role: hit.match_role,
+            match_snippet: hit.match_snippet,
+            match_count: hit.match_count,
+            session: Some(projected),
+        }));
+    }
+
+    let mut combined: Vec<(u32, RemoteSessionSearchHit)> = thread_hits.into_values().chain(session_hits).collect();
+    combined.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+            .then_with(|| b.1.match_count.cmp(&a.1.match_count))
+    });
+    let truncated = combined.len() > limit;
+    let hits = combined.into_iter().take(limit).map(|(_, h)| h).collect();
+    RemoteSessionSearchReply { query, hits, truncated }
 }
 
 pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_resume: impl Fn(Provider, &str) -> bool) -> Result<RemoteSessionTranscript, String> {
@@ -504,6 +650,9 @@ impl RemoteBridge for AppRemoteBridge {
     fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async move { self.harness.list_threads() }) }
     fn get_snapshot(&self, id: String) -> Bf<'_, Option<ThreadSnapshot>> { Box::pin(async move { self.harness.get_snapshot(&id) }) }
     fn recent_sessions(&self) -> Bf<'_, Vec<RemoteRecentSession>> { Box::pin(self.visible_recent_sessions()) }
+    fn search_sessions(&self, q: RemoteSessionSearchQuery) -> Bf<'_, RemoteSessionSearchReply> {
+        Box::pin(async move { search_unified_live_and_recent(&self.harness, q, true, false).await })
+    }
     fn recent_cwds(&self) -> Bf<'_, Vec<RecentWorkspace>> {
         Box::pin(async move {
             let s = self.visible_recent_sessions().await;

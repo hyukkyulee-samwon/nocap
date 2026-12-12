@@ -50,12 +50,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -611,14 +614,66 @@ private fun ChatActions(
     }
 }
 
-private class SessionGroups(state: MobileUiState, unread: Set<String>, query: String) {
+private data class SearchHitIndex(
+    val byThread: Map<String, RemoteSessionSearchHit>,
+    val bySession: Map<String, RemoteSessionSearchHit>,
+    val threadRank: Map<String, Int>,
+    val allRank: Map<String, Int>,
+)
+
+private class SessionGroups(
+    state: MobileUiState,
+    unread: Set<String>,
+    query: String,
+    searchHits: List<RemoteSessionSearchHit> = emptyList(),
+) {
     private val threads = state.threads.distinctBy { it.threadId }
-    val twins = InboxRules.macActiveThreads(threads, state.recentSessions)
-    val live = InboxRules.partition(threads, unread, query, macActiveThreadIds = twins.keys)
+    val hitsByThread: Map<String, RemoteSessionSearchHit>
+    val hitsBySession: Map<String, RemoteSessionSearchHit>
+    val rankByThread: Map<String, Int>
+    init {
+        val byThread = LinkedHashMap<String, RemoteSessionSearchHit>()
+        val bySession = LinkedHashMap<String, RemoteSessionSearchHit>()
+        val ranks = LinkedHashMap<String, Int>()
+        searchHits.forEachIndexed { idx, h ->
+            h.threadId?.let { tid ->
+                byThread.putIfAbsent(tid, h)
+                ranks.putIfAbsent(tid, idx)
+            }
+            h.sessionKey?.let { bySession.putIfAbsent(it, h) }
+            // Transfer disk hit to live thread if the user already resumed that session
+            h.session?.let { s ->
+                threads.liveThreadFor(s)?.let { live ->
+                    byThread.putIfAbsent(live.threadId, h)
+                    ranks.putIfAbsent(live.threadId, idx)
+                }
+            }
+        }
+        hitsByThread = byThread
+        hitsBySession = bySession
+        rankByThread = ranks
+    }
+    private val mergedRecents = buildList {
+        val seen = HashSet<String>()
+        for (r in state.recentSessions) if (seen.add(r.rowKey)) add(r)
+        if (GroupingText.nfc(query).trim().length >= 2) {
+            for (h in searchHits) {
+                val s = h.session ?: continue
+                if (seen.add(s.rowKey)) add(s)
+            }
+        }
+    }
+    val twins = InboxRules.macActiveThreads(threads, mergedRecents)
+    val live = InboxRules.partition(
+        threads, unread, query,
+        macActiveThreadIds = twins.keys,
+        extraMatchedThreadIds = hitsByThread.keys,
+        searchRankByThreadId = rankByThread,
+    )
     private val needle = GroupingText.fold(query)
-    private val archived = state.recentSessions.distinctBy { it.rowKey }.filter {
+    private val archived = mergedRecents.filter {
         it.providerKind != null && threads.liveThreadFor(it) == null &&
-            GroupingText.matches(needle, it.title, it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity)
+            (it.rowKey in hitsBySession || GroupingText.matches(needle, it.title, it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity))
     }
     val active = archived.filter { it.isActive }
     val recent = archived.filterNot { it.isActive }
@@ -664,8 +719,14 @@ private fun SessionSwitcher(
     state: MobileUiState, session: SessionUi, studio: NocapViewModel, skin: ProviderChatSkin, onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds, query) {
-        SessionGroups(state, session.unreadDoneIds, query)
+    val searchUi by studio.switcherSearchUi.collectAsStateWithLifecycle()
+    val online = state.connection.status == "connected"
+    LaunchedEffect(query, online) {
+        studio.updateSwitcherSearch(if (online) query else "")
+    }
+    val activeHits = remember(searchUi, query) { searchUi.hitsForQuery(query) }
+    val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds, query, activeHits) {
+        SessionGroups(state, session.unreadDoneIds, query, activeHits)
     }
     val live = groups.live
     val allowWrite = session.effectiveAllowWrite(state)
@@ -674,7 +735,7 @@ private fun SessionSwitcher(
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             Text(stringResource(R.string.sessions), style = MaterialTheme.typography.titleLarge, fontFamily = skin.titleFont)
             Spacer(Modifier.height(10.dp))
-            SearchField(query) { query = it }
+            SearchField(query, searching = searchUi.loading && searchUi.query == GroupingText.nfc(query).trim()) { query = it }
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
                 if (live.isEmpty && groups.active.isEmpty() && groups.recent.isEmpty()) {
                     item { Text(stringResource(R.string.session_no_results), Modifier.padding(16.dp)) }
@@ -694,6 +755,7 @@ private fun SessionSwitcher(
                     items(rows, key = { "thread:" + it.threadId }) { row ->
                         ChatRow(row.provider, row.title, projectName(row.cwd), row.updatedAt, status = status,
                             macTwin = groups.twins[row.threadId], tape = studio.tapeFor(row), openIdle = true,
+                            searchHit = groups.hitsByThread[row.threadId], searchQuery = query,
                             trailing = if (state.selectedThreadId == row.threadId && session.previewSource == null) ({
                                 Pill(stringResource(R.string.selected), skin.accentInk)
                             }) else null) {
@@ -702,7 +764,10 @@ private fun SessionSwitcher(
                         }
                     }
                     items(archived, key = { "session:" + it.rowKey }) { row ->
-                        RecentChatRow(row, studio, studio.createAck?.takeUnless { it.ok }, allowWrite) {
+                        RecentChatRow(
+                            row, studio, studio.createAck?.takeUnless { it.ok }, allowWrite,
+                            searchHit = groups.hitsBySession[row.rowKey], searchQuery = query,
+                        ) {
                             onDismiss()
                             if (allowWrite && state.connection.status == "connected") studio.resumeSession(row)
                             else studio.openSessionPreview(row)
@@ -726,6 +791,7 @@ private fun HomeScreen(
     onNewChat: (String?) -> Unit, onApprove: (String) -> Unit,
 ) {
     val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    val searchUi by studio.sessionSearchUi.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val colors = MaterialTheme.colorScheme
@@ -734,25 +800,93 @@ private fun HomeScreen(
     val unread = session.unreadDoneIds
     val filter = home.provider
     var confirmClose by rememberSaveable { mutableStateOf<String?>(null) }
+
     // Rows are keyed by id, and a repeated key crashes a lazy list.
     // The Mac should never repeat one, but the lists must not depend on that.
     val threads = remember(state.threads) { state.threads.distinctBy { it.threadId } }
+
+    LaunchedEffect(home.query, filter, online, home.tab) {
+        if (home.tab != 2) {
+            studio.updateSessionSearch(if (online) home.query else "", filter)
+        }
+    }
+    val activeSearchHits = remember(searchUi, home.query, filter) { searchUi.hitsForQuery(home.query, filter) }
+    val (searchHitsByThread, searchHitsBySession, searchRankByThread, searchHitRank) = remember(activeSearchHits, threads) {
+        val byThread = LinkedHashMap<String, RemoteSessionSearchHit>()
+        val bySession = LinkedHashMap<String, RemoteSessionSearchHit>()
+        val threadRank = LinkedHashMap<String, Int>()
+        val allRank = HashMap<String, Int>(activeSearchHits.size * 2)
+        activeSearchHits.forEachIndexed { idx, h ->
+            h.threadId?.let { tid ->
+                byThread.putIfAbsent(tid, h)
+                threadRank.putIfAbsent(tid, idx)
+                allRank.putIfAbsent("live:$tid", idx)
+            }
+            h.sessionKey?.let { sk ->
+                bySession.putIfAbsent(sk, h)
+                allRank.putIfAbsent("recent:$sk", idx)
+            }
+            // If a matched disk session was just resumed into a live thread, keep its match on the live row!
+            h.session?.let { s ->
+                threads.liveThreadFor(s)?.let { live ->
+                    byThread.putIfAbsent(live.threadId, h)
+                    threadRank.putIfAbsent(live.threadId, idx)
+                    allRank.putIfAbsent("live:${live.threadId}", idx)
+                }
+            }
+        }
+        listOf(byThread, bySession, threadRank, allRank)
+    }.let {
+        @Suppress("UNCHECKED_CAST")
+        SearchHitIndex(
+            it[0] as Map<String, RemoteSessionSearchHit>,
+            it[1] as Map<String, RemoteSessionSearchHit>,
+            it[2] as Map<String, Int>,
+            it[3] as Map<String, Int>,
+        )
+    }
+    val searchLoading = searchUi.loading && searchUi.query == GroupingText.nfc(home.query).trim() && searchUi.provider == filter
+
     // A session that is already live is listed once, as the live chat.
-    val dedupedRecents = remember(state.recentSessions) { state.recentSessions.distinctBy { it.provider to it.id } }
-    val macActiveAll = remember(threads, state.recentSessions) { InboxRules.macActiveThreads(threads, state.recentSessions) }
+    val dedupedRecents = remember(state.recentSessions, activeSearchHits, home.query) {
+        val base = state.recentSessions.distinctBy { it.rowKey }
+        if (GroupingText.nfc(home.query).trim().length < 2 || activeSearchHits.isEmpty()) base
+        else {
+            val seen = base.mapTo(HashSet()) { it.rowKey }
+            val extra = activeSearchHits.mapNotNull { it.session }.filter { seen.add(it.rowKey) }
+            if (extra.isEmpty()) base else base + extra
+        }
+    }
+    val macActiveAll = remember(threads, dedupedRecents) { InboxRules.macActiveThreads(threads, dedupedRecents) }
     val archived = remember(dedupedRecents, threads) { dedupedRecents.filter { threads.liveThreadFor(it) == null } }
     val activeMacRecentsAll = remember(archived) { archived.filter { it.isActive } }
     val needle = remember(home.query) { GroupingText.fold(home.query) }
-    val matchedLive = remember(threads, unread, home.query, macActiveAll) {
-        InboxRules.partition(threads, unread, home.query, macActiveThreadIds = macActiveAll.keys)
+    val matchedLive = remember(threads, unread, home.query, macActiveAll, searchHitsByThread, searchRankByThread) {
+        InboxRules.partition(
+            threads, unread, home.query,
+            macActiveThreadIds = macActiveAll.keys,
+            extraMatchedThreadIds = searchHitsByThread.keys,
+            searchRankByThreadId = searchRankByThread,
+        )
     }
-    val matchedRecent = remember(archived, needle) {
-        archived.filter { row ->
-            GroupingText.matches(needle, row.title, DrawerRules.projectLabel(row), row.preview, row.liveActivity)
+    val matchedRecent = remember(archived, needle, searchHitsBySession, searchHitRank) {
+        val list = archived.filter { row ->
+            row.rowKey in searchHitsBySession ||
+                GroupingText.matches(needle, row.title, DrawerRules.projectLabel(row), row.preview, row.liveActivity)
         }
+        if (needle.isEmpty() || searchHitRank.isEmpty()) list
+        else list.sortedWith(
+            compareBy<RemoteRecentSession> { searchHitRank["recent:${it.rowKey}"] ?: Int.MAX_VALUE }
+                .thenByDescending { GroupingText.millis(it.updatedAt) }
+        )
     }
-    val sections = remember(matchedLive, threads, unread, home.query, filter, macActiveAll) {
-        if (filter == null) matchedLive else InboxRules.partition(threads, unread, home.query, filter, macActiveThreadIds = macActiveAll.keys)
+    val sections = remember(matchedLive, threads, unread, home.query, filter, macActiveAll, searchHitsByThread, searchRankByThread) {
+        if (filter == null) matchedLive else InboxRules.partition(
+            threads, unread, home.query, filter,
+            macActiveThreadIds = macActiveAll.keys,
+            extraMatchedThreadIds = searchHitsByThread.keys,
+            searchRankByThreadId = searchRankByThread,
+        )
     }
     val recents = remember(matchedRecent, filter) { matchedRecent.filter { filter == null || it.providerKind == filter } }
     val activeRecents = remember(recents) { recents.filter { it.isActive } }
@@ -761,12 +895,16 @@ private fun HomeScreen(
     val attention = remember(threads, unread, macActiveAll) {
         InboxRules.partition(threads, unread, macActiveThreadIds = macActiveAll.keys)
     }
-    val allGroups = remember(threads, dedupedRecents, state.recentCwds, unread) {
-        ProjectGroupRules.build(threads, dedupedRecents, state.recentCwds, unread)
+    val allGroups = remember(threads, state.recentSessions, state.recentCwds, unread) {
+        ProjectGroupRules.build(threads, state.recentSessions.distinctBy { it.rowKey }, state.recentCwds, unread)
     }
-    val groups = remember(threads, dedupedRecents, state.recentCwds, unread, home.query, filter) {
+    val groups = remember(threads, dedupedRecents, state.recentCwds, unread, home.query, filter, searchHitsByThread, searchHitsBySession) {
         if (needle.isEmpty() && filter == null) allGroups
-        else ProjectGroupRules.build(threads, dedupedRecents, state.recentCwds, unread, home.query, filter)
+        else ProjectGroupRules.build(
+            threads, dedupedRecents, state.recentCwds, unread, home.query, filter,
+            extraMatchedThreadIds = searchHitsByThread.keys,
+            extraMatchedSessionKeys = searchHitsBySession.keys,
+        )
     }
     val activeProjectsCount = allGroups.count { it.status == AgentInboxStatus.NeedsYou || it.status == AgentInboxStatus.Working }
     val refused = studio.createAck?.takeUnless { it.ok }
@@ -784,6 +922,7 @@ private fun HomeScreen(
             worktree = InboxRules.worktreeBadge(row.cwd), openIdle = true,
             status = if (group == null) AgentInboxStatus.Idle else InboxRules.statusOf(row, unread, group.macActiveByThreadId.keys),
             macTwin = macTwin, tape = studio.tapeFor(row), macLive = row.status == "idle" && macTwin != null,
+            searchHit = searchHitsByThread[row.threadId], searchQuery = home.query,
             trailing = if (allowWrite) ({ CloseAction(studio.closingThread == row.threadId, canWrite) { closeLive(row) } }) else null,
             onOpen = { studio.selectThread(row.threadId) })
     }
@@ -810,7 +949,7 @@ private fun HomeScreen(
                 urgent = attention.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
                 hasWorking = allGroups.any { it.workingCount > 0 }, dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
             if (home.tab != 2) {
-                SearchField(home.query) { home.query = it }
+                SearchField(home.query, searching = searchLoading) { home.query = it }
             } else {
                 Spacer(Modifier.height(2.dp))
             }
@@ -847,13 +986,20 @@ private fun HomeScreen(
                         if (count == 0) continue
                         item(key = "header:$status") { SectionHeader(title, count, status, dark) }
                         items(rows, key = { "live:" + it.threadId }) { row ->
-                            AgentCard(row, status, dark, studio.tapeFor(row), Modifier.padding(bottom = 8.dp).animateItem(), macTwin = macActiveAll[row.threadId],
-                                onOpen = { studio.selectThread(row.threadId) }, onApprove = { onApprove(row.threadId) })
+                            AgentCard(
+                                row, status, dark, studio.tapeFor(row), Modifier.padding(bottom = 8.dp).animateItem(),
+                                macTwin = macActiveAll[row.threadId],
+                                searchHit = searchHitsByThread[row.threadId], searchQuery = home.query,
+                                onOpen = { studio.selectThread(row.threadId) }, onApprove = { onApprove(row.threadId) },
+                            )
                         }
                         if (status == AgentInboxStatus.Working) {
                             items(activeRecents, key = { "recent:" + it.rowKey }) { row ->
-                                MacWorkingSessionCard(row, studio.tapeFor(row), enabled = !allowWrite || !studio.commandPending,
-                                    modifier = Modifier.padding(bottom = 8.dp).animateItem()) { openRecent(row) }
+                                MacWorkingSessionCard(
+                                    row, studio.tapeFor(row), enabled = !allowWrite || !studio.commandPending,
+                                    modifier = Modifier.padding(bottom = 8.dp).animateItem(),
+                                    searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
+                                ) { openRecent(row) }
                             }
                         }
                     }
@@ -864,7 +1010,10 @@ private fun HomeScreen(
                         liveChatRow(row, null, Modifier.animateItem())
                     }
                     items(idleRecents, key = { "recent:" + it.rowKey }) { row ->
-                        RecentChatRow(row, studio, refused, allowWrite, Modifier.animateItem()) { openRecent(row) }
+                        RecentChatRow(
+                            row, studio, refused, allowWrite, Modifier.animateItem(),
+                            searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
+                        ) { openRecent(row) }
                     }
                 }
                 1 -> LazyColumn(Modifier.fillMaxSize(), projectList, listPadding) {
@@ -882,7 +1031,10 @@ private fun HomeScreen(
                             liveChatRow(row, group, Modifier.padding(start = 12.dp).animateItem())
                         }
                         items(group.recentSessions, key = { "recent:" + it.rowKey }) { row ->
-                            RecentChatRow(row, studio, refused, allowWrite, Modifier.padding(start = 12.dp).animateItem(), showProject = false) { openRecent(row) }
+                            RecentChatRow(
+                                row, studio, refused, allowWrite, Modifier.padding(start = 12.dp).animateItem(),
+                                showProject = false, searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
+                            ) { openRecent(row) }
                         }
                     }
                 }
@@ -1019,11 +1171,11 @@ private fun SegmentedTabs(
 }
 
 @Composable
-private fun SearchField(query: String, onChange: (String) -> Unit) {
+private fun SearchField(query: String, searching: Boolean = false, onChange: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), color = Color.Transparent,
         border = BorderStroke(1.dp, colors.outlineVariant)) {
-        Row(Modifier.height(40.dp).padding(start = 12.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.height(40.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Default.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
@@ -1032,9 +1184,85 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
                 BasicTextField(query, onChange, Modifier.fillMaxWidth(), singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.onSurface))
             }
+            if (searching) {
+                CircularProgressIndicator(
+                    Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
+                    color = LocalInstrumentTokens.current.signalOrange,
+                )
+            }
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }, Modifier.size(36.dp)) {
                 Icon(Icons.Default.Close, stringResource(R.string.dismiss), Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
+        }
+    }
+}
+
+/** Highlighted prompt/message match context shown under matched Inbox & Projects rows. */
+@Composable
+private fun SearchMatchExcerpt(hit: RemoteSessionSearchHit, query: String) {
+    val snippet = hit.matchSnippet.trim()
+    if (snippet.isEmpty()) return
+    val tokens = LocalInstrumentTokens.current
+    val isUser = hit.matchRole == "user"
+    val roleLabel = when (hit.matchRole) {
+        "user" -> stringResource(R.string.search_match_prompt)
+        "assistant" -> stringResource(R.string.search_match_reply)
+        "title" -> stringResource(R.string.search_match_title)
+        else -> stringResource(R.string.search_match_project)
+    }
+    val highlightColor = if (tokens.dark) Color(0xFFFF8A4C) else Color(0xFFC2410C)
+    val badgeBg = if (isUser) tokens.signalOrange.copy(alpha = if (tokens.dark) 0.22f else 0.14f)
+        else tokens.well
+    val badgeInk = if (isUser) highlightColor else tokens.mutedInk
+    val normalized = remember(snippet) { GroupingText.nfc(snippet) }
+    val ranges = remember(normalized, query) { SearchHighlightRules.ranges(normalized, query) }
+    val annotated = remember(normalized, ranges, highlightColor) {
+        buildAnnotatedString {
+            var cursor = 0
+            for (r in ranges) {
+                val s = r.first.coerceIn(cursor, normalized.length)
+                val e = (r.last + 1).coerceIn(s, normalized.length)
+                if (s > cursor) append(normalized.substring(cursor, s))
+                if (e > s) {
+                    withStyle(SpanStyle(color = highlightColor, fontWeight = FontWeight.Bold)) {
+                        append(normalized.substring(s, e))
+                    }
+                }
+                cursor = e
+            }
+            if (cursor < normalized.length) append(normalized.substring(cursor))
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+        shape = RoundedCornerShape(6.dp),
+        color = tokens.well.copy(alpha = if (tokens.dark) 0.65f else 0.72f),
+        border = BorderStroke(1.dp, if (isUser) tokens.signalOrange.copy(alpha = 0.28f) else tokens.border),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(4.dp), color = badgeBg) {
+                Text(
+                    if (hit.matchCount > 1) "$roleLabel · ${hit.matchCount}" else roleLabel,
+                    Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.labelSmall.telemetry(),
+                    fontWeight = FontWeight.Bold,
+                    color = badgeInk,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                annotated,
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.ink.copy(alpha = 0.9f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1072,7 +1300,8 @@ private fun SectionHeader(@StringRes title: Int, count: Int, status: AgentInboxS
 @Composable
 private fun AgentCard(
     thread: HarnessThreadSummary, status: AgentInboxStatus, dark: Boolean, tape: List<TapeStep>, modifier: Modifier = Modifier,
-    macTwin: RemoteRecentSession?, onOpen: () -> Unit, onApprove: () -> Unit,
+    macTwin: RemoteRecentSession?, searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "",
+    onOpen: () -> Unit, onApprove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val tone = StatusColors.of(status)
@@ -1106,6 +1335,7 @@ private fun AgentCard(
                 }
                 PunchedTape(tape, urgent, macTwin?.liveActivity)
                 InboxRules.worktreeBadge(thread.cwd)?.let { WorktreeBadge(it) }
+                if (searchHit != null) SearchMatchExcerpt(searchHit, searchQuery)
             }
             // One tap opens the chat with its approval sheet already up.
             if (urgent) Button(onClick = onApprove, shape = RoundedCornerShape(10.dp), modifier = Modifier.heightIn(min = 36.dp),
@@ -1130,9 +1360,13 @@ private fun WorktreeBadge(slug: String) {
 internal val ColorScheme.recentChatPreviewColor get() = onSurfaceVariant
 
 @Composable
-private fun MacWorkingSessionCard(row: RemoteRecentSession, tape: List<TapeStep>, enabled: Boolean, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+private fun MacWorkingSessionCard(
+    row: RemoteRecentSession, tape: List<TapeStep>, enabled: Boolean, modifier: Modifier = Modifier,
+    searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "", onOpen: () -> Unit,
+) {
     ChatRow(row.providerKind, row.title, DrawerRules.projectLabel(row), row.updatedAt, modifier,
         status = AgentInboxStatus.Working, macLive = true, liveStep = row.liveActivity, tape = tape,
+        searchHit = searchHit, searchQuery = searchQuery,
         enabled = row.providerKind != null && enabled, onOpen = onOpen)
 }
 
@@ -1143,7 +1377,8 @@ private fun ChatRow(
     desktopOnly: Boolean = false, worktree: String? = null, status: AgentInboxStatus = AgentInboxStatus.Idle,
     macTwin: RemoteRecentSession? = null, macLive: Boolean = false, liveStep: String? = macTwin?.liveActivity,
     tape: List<TapeStep> = emptyList(), openIdle: Boolean = false, archivedIdle: Boolean = false, enabled: Boolean = true,
-    opening: Boolean = false, problem: String? = null, trailing: (@Composable () -> Unit)? = null, onOpen: () -> Unit,
+    opening: Boolean = false, problem: String? = null, searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "",
+    trailing: (@Composable () -> Unit)? = null, onOpen: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
@@ -1193,6 +1428,7 @@ private fun ChatRow(
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 2.dp))
                     }
                     problem != null -> Text(errorText(problem), style = MaterialTheme.typography.labelSmall, color = colors.error)
+                    searchHit != null && searchHit.matchSnippet.isNotBlank() -> SearchMatchExcerpt(searchHit, searchQuery)
                     snippet != null -> Text(snippet, style = MaterialTheme.typography.bodySmall, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, color = colors.recentChatPreviewColor)
                 }
@@ -1206,7 +1442,7 @@ private fun ChatRow(
 @Composable
 private fun RecentChatRow(
     row: RemoteRecentSession, studio: NocapViewModel, refused: CommandAckState?, allowWrite: Boolean, modifier: Modifier = Modifier,
-    showProject: Boolean = true, onOpen: () -> Unit,
+    showProject: Boolean = true, searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "", onOpen: () -> Unit,
 ) {
     val target = studio.resumeTarget == row.rowKey
     // A transcript opens without a command, so only a resume waits for the one in flight.
@@ -1216,7 +1452,8 @@ private fun RecentChatRow(
         status = if (row.isActive) AgentInboxStatus.Working else AgentInboxStatus.Idle,
         macLive = row.isActive, liveStep = row.liveActivity, tape = studio.tapeFor(row), archivedIdle = !row.isActive,
         enabled = row.providerKind != null && (!allowWrite || !row.cliResumable || !studio.commandPending), opening = target && studio.opening,
-        problem = refused?.takeIf { target }?.let { it.error ?: stringResource(R.string.command_declined) }, onOpen = onOpen)
+        problem = refused?.takeIf { target }?.let { it.error ?: stringResource(R.string.command_declined) },
+        searchHit = searchHit, searchQuery = searchQuery, onOpen = onOpen)
 }
 
 /** Closing ends the live thread only; the session stays in the Mac's history. */

@@ -2,14 +2,21 @@
 
 package com.nocap.mobile.ui.quotas
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -18,10 +25,19 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
 import java.time.Duration
@@ -29,6 +45,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 internal fun RemoteQuotaWindow.remaining() =
     (remainingPercent ?: usedPercent?.let { 100 - it })?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
@@ -131,20 +149,6 @@ internal fun providerMeterColor(provider: Provider, dark: Boolean): Color {
 
 private fun Double?.fraction(): Float =
     this?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)?.div(100)?.toFloat() ?: 0f
-
-private fun DrawScope.hatch(left: Float, right: Float, height: Float, color: Color, reverse: Boolean) {
-    if (right <= left) return
-    clipRect(left, 0f, right, height) {
-        var x = left - height
-        while (x < right) {
-            drawLine(
-                color, Offset(x, if (reverse) 0f else height), Offset(x + height, if (reverse) height else 0f),
-                strokeWidth = 1.4.dp.toPx(),
-            )
-            x += 5.dp.toPx()
-        }
-    }
-}
 
 private fun DrawScope.hatchBox(left: Float, top: Float, right: Float, bottom: Float, color: Color, reverse: Boolean) {
     if (right <= left || bottom <= top) return
@@ -299,6 +303,50 @@ internal object VerticalQuotaFormatting {
             else -> "${minutes}m"
         }
     }
+
+    /** Short column tag for any quota window (7D, 5H, Spark 7D, Opus, Sonnet, Gem Pro, Claude, Review...). */
+    fun compactWindowLabel(
+        window: RemoteQuotaWindow,
+        isWeeklyPrimary: Boolean = false,
+        isSessionPrimary: Boolean = false,
+    ): String {
+        if (isWeeklyPrimary) return "7D"
+        if (isSessionPrimary) return "5H"
+        val raw = window.label.trim()
+        val low = raw.lowercase(Locale.ROOT)
+        val has5h = "5h" in low || "5 hour" in low || "session" in low
+        val has7d = "7d" in low || "7 day" in low || "weekly" in low
+        return when {
+            "spark" in low -> when {
+                has5h -> "Spark 5H"
+                has7d -> "Spark 7D"
+                else -> "Spark"
+            }
+            "review" in low -> "Review"
+            "opus" in low -> "Opus"
+            "sonnet" in low -> "Sonnet"
+            "haiku" in low -> "Haiku"
+            "fable" in low -> "Fable"
+            "flash" in low -> "Flash"
+            "gemini" in low && ("pro" in low || "high" in low) -> "Gem Pro"
+            "gemini" in low -> "Gemini"
+            "claude" in low || "gpt-oss" in low || "3p" in low -> "Claude"
+            has7d -> "7D"
+            has5h -> "5H"
+            else -> raw
+                .replace(Regex("(?i)\\b(weekly|quota|limit|window|models?)\\b"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .ifBlank { window.id }
+                .take(9)
+        }
+    }
+
+    /** Continuous monotonic ceiling for vertical ROI bars so the 100% break-even line always has clean headroom. */
+    fun roiAxisCeiling(maxPct: Double): Double {
+        if (!maxPct.isFinite() || maxPct <= 100.0) return 125.0
+        return (ceil(maxPct * 1.1 / 50.0) * 50.0).coerceAtLeast(150.0)
+    }
 }
 
 /**
@@ -415,7 +463,7 @@ internal fun VerticalLedMeter(
             }
 
             drawRect(
-                color = if (fillTop < segBottom) activeFill else tokens.border,
+                color = if (fillTop < segBottom) activeFill else tokens.mutedInk.copy(alpha = 0.28f),
                 topLeft = Offset(left + stroke / 2f, segTop + stroke / 2f),
                 size = Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
                 style = Stroke(stroke),
@@ -520,75 +568,599 @@ internal fun VerticalMeterPair(
     }
 }
 
-/** The first protectedPct points are the floor. Keep both the amount left and the floor visible. */
+/**
+ * Bottom-up segmented vertical ROI meter scaled from 0% to [ceilingPct] (at least 100%).
+ * Draws a crisp horizontal 100% break-even threshold across the bar and highlights overflow above 100%.
+ * Null [utilizationPct] renders a dashed empty well ("measuring").
+ */
 @Composable
-internal fun LedMeter(
-    remaining: Double?,
+internal fun VerticalRoiMeter(
+    utilizationPct: Double?,
     color: Color,
+    ceilingPct: Double = 125.0,
     modifier: Modifier = Modifier,
-    pin: Int? = null,
-    protectedPct: Double = 0.0,
-    compact: Boolean = false,
+    barWidth: Dp = 20.dp,
+    barHeight: Dp = 96.dp,
+    segments: Int = 12,
+    showBreakEvenLine: Boolean = true,
 ) {
     val tokens = LocalInstrumentTokens.current
-    val fill = remaining.fraction()
-    val reserve = protectedPct.fraction()
-    val target = pin?.coerceIn(0, 100)?.div(100f)
-    val deficitHatchColor = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
-    val description = listOfNotNull(
-        pct(remaining),
-        pin?.let { tr("남은 시간 $it%", "Time left $it%") },
-        if (reserve > 0) tr("보호 ${pct(protectedPct)}", "Protected ${pct(protectedPct)}") else null,
-    ).joinToString(", ")
-    val barHeight = if (compact) 9.dp else 11.dp
-    val foot = if (target != null || reserve > 0f) 7.dp else 0.dp
-    Canvas(modifier.fillMaxWidth().height(barHeight + foot).semantics { contentDescription = description }) {
-        if (size.width <= 0f) return@Canvas
-        val count = if (compact || size.width < 200.dp.toPx()) 12 else 20
-        val gap = minOf(2.dp.toPx(), size.width / count / 4)
-        val segment = (size.width - (count - 1) * gap) / count
-        val stroke = minOf(1.dp.toPx(), segment / 3)
-        val h = barHeight.toPx()
-        val end = fill * size.width
-        val floor = reserve * size.width
-        val pinX = target?.times(size.width)
+    val ceil = ceilingPct.takeIf { it.isFinite() && it >= 100.0 } ?: 125.0
+    val overflowAccent = StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark)
+    val breakEvenColor = if (tokens.dark) StatusColors.ink(AgentInboxStatus.NeedsYou, true) else tokens.ink
+    val emptyOutline = tokens.mutedInk.copy(alpha = 0.28f)
+    val fillFrac = utilizationPct?.takeIf { it.isFinite() }?.let { (it / ceil).coerceIn(0.0, 1.0).toFloat() }
+    val breakEvenFrac = (100.0 / ceil).coerceIn(0.05, 0.95).toFloat()
+    val description = utilizationPct?.let { tr("본전 달성률 ${pct(it)}", "Value ROI ${pct(it)}") } ?: tr("측정 중", "Measuring")
 
-        repeat(count) { i ->
-            val left = (segment + gap) * i
-            val right = left + segment
-            drawRect(tokens.well, Offset(left, 0f), Size(segment, h))
-            if (end > left) drawRect(color, Offset(left, 0f), Size(minOf(end, right) - left, h))
-            if (pinX != null && remaining != null && end < pinX) {
-                hatch(maxOf(left, end), minOf(right, pinX), h, deficitHatchColor, reverse = false)
-            }
-            hatch(left, minOf(right, floor, end), h, tokens.surface.copy(alpha = .86f), reverse = true)
-            hatch(maxOf(left, end), minOf(right, floor), h, tokens.mutedInk, reverse = true)
+    Canvas(modifier.width(barWidth).height(barHeight).semantics { contentDescription = description }) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val w = size.width
+        val h = size.height
+        val stroke = 1.dp.toPx()
+
+        if (fillFrac == null) {
+            drawRect(tokens.well.copy(alpha = 0.55f), Offset.Zero, Size(w, h))
             drawRect(
-                if (left < end) color else tokens.border,
-                Offset(left + stroke / 2, stroke / 2), Size(segment - stroke, h - stroke), style = Stroke(stroke),
+                color = tokens.mutedInk.copy(alpha = 0.72f),
+                topLeft = Offset(stroke / 2f, stroke / 2f),
+                size = Size(w - stroke, h - stroke),
+                style = Stroke(
+                    width = stroke,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                ),
+            )
+            if (showBreakEvenLine) {
+                val by = h * (1f - breakEvenFrac)
+                drawLine(
+                    breakEvenColor.copy(alpha = 0.65f),
+                    Offset(0f, by),
+                    Offset(w, by),
+                    1.2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
+                )
+            }
+            return@Canvas
+        }
+
+        val count = segments.coerceIn(6, 18)
+        val gap = minOf(1.8.dp.toPx(), h / count / 4f)
+        val segH = (h - (count - 1) * gap) / count
+        val fillTop = h * (1f - fillFrac)
+        val breakEvenY = h * (1f - breakEvenFrac)
+
+        repeat(count) { idx ->
+            val segBottom = h - idx * (segH + gap)
+            val segTop = (segBottom - segH).coerceAtLeast(0f)
+            val actualH = segBottom - segTop
+            val segCenter = (segTop + segBottom) * 0.5f
+            drawRect(tokens.well, Offset(0f, segTop), Size(w, actualH))
+
+            if (fillTop < segBottom) {
+                val litTop = maxOf(segTop, fillTop)
+                val aboveBreakEven = segCenter < breakEvenY && (utilizationPct ?: 0.0) > 100.0
+                val segColor = if (aboveBreakEven) overflowAccent else color
+                drawRect(segColor, Offset(0f, litTop), Size(w, segBottom - litTop))
+                drawRect(
+                    segColor,
+                    Offset(stroke / 2f, segTop + stroke / 2f),
+                    Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
+                    style = Stroke(stroke),
+                )
+            } else {
+                drawRect(
+                    emptyOutline,
+                    Offset(stroke / 2f, segTop + stroke / 2f),
+                    Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
+                    style = Stroke(stroke),
+                )
+            }
+        }
+
+        if (showBreakEvenLine) {
+            val by = breakEvenY.coerceIn(2.dp.toPx(), h - 2.dp.toPx())
+            drawLine(tokens.surface, Offset(0f, by), Offset(w, by), 2.8.dp.toPx())
+            drawLine(
+                breakEvenColor,
+                Offset(0f, by),
+                Offset(w, by),
+                1.4.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 2.5.dp.toPx())),
             )
         }
-        if (floor > 0f) {
-            val y = h + 5.dp.toPx()
-            val edge = minOf(floor / 2, 1.dp.toPx())
-            val bracket = Path().apply {
-                moveTo(edge, h + edge)
-                lineTo(edge, y)
-                lineTo(floor - edge, y)
-                lineTo(floor - edge, h + edge)
-            }
-            drawPath(bracket, tokens.mutedInk, style = Stroke(1.3.dp.toPx()))
+    }
+}
+
+internal data class AccountWindowSlot(
+    val key: String,
+    val window: RemoteQuotaWindow,
+    val shortLabel: String,
+    val fullLabel: String,
+    val remaining: Double?,
+    val pin: Int?,
+    val protectedPct: Double,
+    val idle: Boolean,
+    val exhausted: Boolean,
+    val isPrimarySession: Boolean = false,
+)
+
+/**
+ * Expanded account vertical LED rack: displays 7D, 5H, and every extra model/pool window
+ * as aligned bottom-up vertical LED bars with a tappable full-detail readout underneath.
+ */
+@Composable
+internal fun VerticalAccountWindowRack(
+    acc: RemoteAccountCard,
+    weekly: RemoteQuotaWindow?,
+    session: RemoteQuotaWindow?,
+    extra: List<RemoteQuotaWindow>,
+    weeklyOnly: Boolean,
+    protectedPct: Double,
+    brand: Color,
+    canStart5h: Boolean,
+    now: Instant,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val haptics = LocalHapticFeedback.current
+    val fontScale = LocalDensity.current.fontScale
+    val dangerInk = MaterialTheme.colorScheme.error
+
+    val slots = remember(acc.id, weekly, session, extra, weeklyOnly, protectedPct, now) {
+        val seenKeys = HashSet<String>()
+        fun uniqueKey(rawId: String, fallback: String): String {
+            val base = rawId.ifBlank { fallback }
+            if (seenKeys.add(base)) return base
+            var n = 2
+            while (!seenKeys.add("$base#$n")) n++
+            return "$base#$n"
         }
-        if (pinX != null) {
-            val r = minOf(4.dp.toPx(), size.width / 2)
-            val x = pinX.coerceIn(r, size.width - r)
-            val triangle = Path().apply {
-                moveTo(x, h)
-                lineTo(x - r, size.height)
-                lineTo(x + r, size.height)
-                close()
+        buildList {
+            weekly?.let { w ->
+                val rem = w.remaining()
+                add(
+                    AccountWindowSlot(
+                        key = uniqueKey(w.id, "weekly"),
+                        window = w,
+                        shortLabel = VerticalQuotaFormatting.compactWindowLabel(w, isWeeklyPrimary = true),
+                        fullLabel = tr("7일 주간 한도", "7d weekly quota"),
+                        remaining = rem,
+                        pin = w.pin(now),
+                        protectedPct = protectedPct,
+                        idle = false,
+                        exhausted = rem != null && rem <= 0.5,
+                    )
+                )
             }
-            drawPath(triangle, tokens.ink)
+            if (!weeklyOnly && session != null) {
+                val rem = session.remaining()
+                val idle = session.isIdle5h(now)
+                add(
+                    AccountWindowSlot(
+                        key = uniqueKey(session.id, "session"),
+                        window = session,
+                        shortLabel = VerticalQuotaFormatting.compactWindowLabel(session, isSessionPrimary = true),
+                        fullLabel = if (idle) tr("5시간 타이머 대기", "5h timer idle") else tr("5시간 세션 한도", "5h session quota"),
+                        remaining = rem,
+                        pin = if (idle) null else session.pin(now),
+                        protectedPct = 0.0,
+                        idle = idle,
+                        exhausted = !idle && rem != null && rem <= 0.5,
+                        isPrimarySession = true,
+                    )
+                )
+            }
+            extra.forEachIndexed { idx, w ->
+                val rem = w.remaining()
+                val idle = isPrimary5hWindow(w) && w.isIdle5h(now)
+                add(
+                    AccountWindowSlot(
+                        key = uniqueKey(w.id, "extra_$idx"),
+                        window = w,
+                        shortLabel = VerticalQuotaFormatting.compactWindowLabel(w),
+                        fullLabel = w.label.ifBlank { w.id },
+                        remaining = rem,
+                        pin = if (idle) null else w.pin(now),
+                        protectedPct = 0.0,
+                        idle = idle,
+                        exhausted = !idle && rem != null && rem <= 0.5,
+                    )
+                )
+            }
+        }
+    }
+
+    if (slots.isEmpty()) {
+        Text(
+            tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."),
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.mutedInk,
+        )
+        return
+    }
+
+    var selectedKey by rememberSaveable(acc.id) { mutableStateOf<String?>(null) }
+    val activeSlot = slots.firstOrNull { it.key == selectedKey }
+        ?: slots.firstOrNull { it.exhausted }
+        ?: slots.first()
+
+    val colsPerRow = if (slots.size == 5) 3 else VerticalQuotaFormatting.consoleColumnsPerRow(slots.size, fontScale).coerceAtMost(4)
+    val rows = remember(slots, colsPerRow) { slots.chunked(colsPerRow) }
+    val multiRow = rows.size > 1
+    val barHeight = if (multiRow) 72.dp else 92.dp
+    val barWidth = when {
+        colsPerRow >= 4 -> 18.dp
+        colsPerRow == 3 -> 22.dp
+        else -> 26.dp
+    }
+
+    InstrumentWell(padding = PaddingValues(10.dp), spacing = 8.dp) {
+        rows.forEach { rowSlots ->
+            val centeredNarrow = rows.size == 1 && rowSlots.size <= 2
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = if (centeredNarrow) Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
+                else Arrangement.spacedBy(6.dp),
+            ) {
+                rowSlots.forEach { slot ->
+                    val isSelected = slot.key == activeSlot.key
+                    val slotShape = RoundedCornerShape(7.dp)
+                    val colModifier = if (centeredNarrow) Modifier.widthIn(min = 108.dp, max = 148.dp).weight(1f, fill = false).fillMaxHeight()
+                    else Modifier.weight(1f).fillMaxHeight()
+                    val topValue = when {
+                        slot.idle -> tr("대기", "RDY")
+                        slot.remaining == null -> "—"
+                        else -> pct(slot.remaining)
+                    }
+                    val cd = if (slot.idle) tr("대기", "idle") else VerticalQuotaFormatting.compactCountdown(slot.window.resetsAt, now)
+                    Surface(
+                        modifier = colModifier
+                            .clip(slotShape)
+                            .semantics(mergeDescendants = true) {
+                                this.selected = isSelected
+                                contentDescription = "${slot.fullLabel}, $topValue"
+                            }
+                            .clickable(role = Role.Tab) {
+                                if (!isSelected) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedKey = slot.key
+                                }
+                            },
+                        shape = slotShape,
+                        color = if (isSelected) tokens.surface else tokens.surface.copy(alpha = if (tokens.dark) 0.35f else 0.55f),
+                        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) tokens.ink else tokens.border),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                topValue,
+                                fontSize = 13.sp,
+                                lineHeight = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = when {
+                                    slot.exhausted -> dangerInk
+                                    slot.remaining == null || acc.syncFailed -> tokens.mutedInk
+                                    else -> tokens.ink
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.telemetry(),
+                            )
+                            VerticalLedMeter(
+                                remaining = slot.remaining,
+                                color = brand,
+                                barWidth = barWidth,
+                                barHeight = barHeight,
+                                pin = slot.pin,
+                                protectedPct = slot.protectedPct,
+                                idle = slot.idle,
+                                stale = acc.syncFailed,
+                                segments = if (multiRow) 10 else 12,
+                                showPinGutter = true,
+                            )
+                            Text(
+                                slot.shortLabel,
+                                fontSize = 11.sp,
+                                lineHeight = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                cd.ifBlank { "\u00A0" },
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                color = if (slot.exhausted) dangerInk else tokens.mutedInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall.telemetry(),
+                            )
+                        }
+                    }
+                }
+                if (!centeredNarrow && rowSlots.size < colsPerRow) {
+                    repeat(colsPerRow - rowSlots.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+
+        // Fixed inline detail readout for the selected vertical window bar
+        val behindPace = activeSlot.pin != null && activeSlot.remaining != null && activeSlot.remaining.roundToInt() < activeSlot.pin - 4
+        val resetDetail = when {
+            activeSlot.idle -> if (canStart5h && activeSlot.isPrimarySession) {
+                tr("5시간 타이머 미시작 · 아래 5h 시작으로 개시", "5h clock idle · Tap Start 5h below")
+            } else {
+                tr("5시간 타이머 미시작", "5h clock not started")
+            }
+            activeSlot.window.resetsAt != null -> tr("리셋 ", "Resets ") +
+                VerticalQuotaFormatting.compactCountdown(activeSlot.window.resetsAt, now) +
+                " · " + humanTime(activeSlot.window.resetsAt, now)
+            else -> tr("리셋 시각 정보 없음", "No reset time reported")
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(6.dp),
+            color = tokens.surface,
+            border = BorderStroke(1.dp, tokens.border),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 9.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        activeSlot.fullLabel,
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (behindPace) {
+                        Text(
+                            tr("기준 ${activeSlot.pin}%", "pace ${activeSlot.pin}%"),
+                            style = MaterialTheme.typography.labelSmall.telemetry(),
+                            color = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        if (activeSlot.idle) tr("100% 대기", "100% RDY") else tr("${pct(activeSlot.remaining)} 남음", "${pct(activeSlot.remaining)} left"),
+                        style = MaterialTheme.typography.labelMedium.telemetry(),
+                        fontWeight = FontWeight.Bold,
+                        color = if (activeSlot.exhausted) dangerInk else tokens.ink,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    resetDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.mutedInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+internal data class RoiConsoleColumn(
+    val key: String,
+    val provider: Provider,
+    val shortLabel: String,
+    val fullTitle: String,
+    val utilizationPct: Double?,
+    val utilizedText: String,
+    val detailLeft: String,
+    val detailRight: String,
+    val isActiveMac: Boolean = false,
+)
+
+/**
+ * Side-by-side vertical ROI comparison console for Value -> Accounts / Services,
+ * showing every bar rising from 0% against a shared 100% break-even dashed line.
+ */
+@Composable
+internal fun VerticalRoiConsole(
+    consoleId: String,
+    columns: List<RoiConsoleColumn>,
+    modifier: Modifier = Modifier,
+) {
+    if (columns.isEmpty()) return
+    val tokens = LocalInstrumentTokens.current
+    val haptics = LocalHapticFeedback.current
+    val fontScale = LocalDensity.current.fontScale
+    val doneInk = StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark)
+    val breakEvenInk = if (tokens.dark) StatusColors.ink(AgentInboxStatus.NeedsYou, true) else tokens.ink
+
+    var selectedKey by rememberSaveable(consoleId) { mutableStateOf<String?>(null) }
+    val active = columns.firstOrNull { it.key == selectedKey } ?: columns.first()
+    val maxPct = remember(columns) { columns.mapNotNull { it.utilizationPct }.maxOrNull() ?: 100.0 }
+    val ceiling = remember(maxPct) { VerticalQuotaFormatting.roiAxisCeiling(maxPct) }
+    val colsPerRow = if (columns.size == 5 && fontScale >= 1.1f) 3 else VerticalQuotaFormatting.consoleColumnsPerRow(columns.size, fontScale)
+    val rows = remember(columns, colsPerRow) { columns.chunked(colsPerRow) }
+    val multiRow = rows.size > 1
+    val barHeight = when {
+        multiRow -> 76.dp
+        columns.size <= 3 -> 112.dp
+        else -> 98.dp
+    }
+    val dense = colsPerRow >= 5
+
+    InstrumentModule(modifier = modifier, padding = PaddingValues(10.dp), spacing = 8.dp) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            InstrumentLabel(tr("본전 비교", "Value ROI"))
+            Text(
+                tr("┄ 100% 본전 · 최대 ${ceiling.roundToInt()}%", "┄ 100% · max ${ceiling.roundToInt()}%"),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+                color = breakEvenInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+            )
+        }
+
+        rows.forEach { rowCols ->
+            val centeredNarrow = rows.size == 1 && rowCols.size <= 2
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = if (centeredNarrow) Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
+                else Arrangement.spacedBy(5.dp),
+            ) {
+                rowCols.forEach { col ->
+                    val isSelected = col.key == active.key
+                    val colShape = RoundedCornerShape(8.dp)
+                    val meterColor = providerMeterColor(col.provider, tokens.dark)
+                    val brokeEven = (col.utilizationPct ?: -1.0) >= 100.0
+                    val colModifier = if (centeredNarrow) Modifier.widthIn(min = 112.dp, max = 148.dp).weight(1f, fill = false).fillMaxHeight()
+                    else Modifier.weight(1f).fillMaxHeight()
+                    Surface(
+                        modifier = colModifier
+                            .clip(colShape)
+                            .semantics(mergeDescendants = true) {
+                                this.selected = isSelected
+                                contentDescription = "${col.fullTitle}, ${col.utilizationPct?.let(::pct) ?: tr("측정 중", "Measuring")}"
+                            }
+                            .clickable(role = Role.Tab) {
+                                if (!isSelected) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedKey = col.key
+                                }
+                            },
+                        shape = colShape,
+                        color = if (isSelected) tokens.surface else tokens.well.copy(alpha = if (tokens.dark) 0.55f else 0.48f),
+                        border = BorderStroke(
+                            if (isSelected) 2.dp else 1.dp,
+                            if (isSelected) tokens.ink else if (brokeEven) doneInk.copy(alpha = 0.42f) else tokens.border,
+                        ),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = if (dense) 3.dp else 6.dp, vertical = if (multiRow) 6.dp else 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(Modifier.heightIn(min = 17.dp), contentAlignment = Alignment.Center) {
+                                if (brokeEven && col.utilizationPct != null) {
+                                    val mult = String.format(Locale.US, "%.1f×", col.utilizationPct / 100.0)
+                                    Surface(
+                                        shape = RoundedCornerShape(3.dp),
+                                        color = if (tokens.dark) doneInk.copy(alpha = 0.18f) else tokens.surface,
+                                        border = BorderStroke(1.dp, doneInk.copy(alpha = 0.45f)),
+                                    ) {
+                                        Text(
+                                            mult,
+                                            Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = doneInk,
+                                            style = MaterialTheme.typography.labelSmall.telemetry(),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                } else {
+                                    Text(" ", fontSize = 9.5.sp, lineHeight = 11.sp)
+                                }
+                            }
+                            Text(
+                                col.utilizationPct?.let(::pct) ?: tr("측정", "meas."),
+                                fontSize = if (dense) 12.sp else 14.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = when {
+                                    col.utilizationPct == null -> tokens.mutedInk
+                                    brokeEven -> doneInk
+                                    else -> tokens.ink
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.telemetry(),
+                            )
+                            VerticalRoiMeter(
+                                utilizationPct = col.utilizationPct,
+                                color = meterColor,
+                                ceilingPct = ceiling,
+                                barWidth = if (dense) 18.dp else 24.dp,
+                                barHeight = barHeight,
+                                segments = if (multiRow) 10 else 12,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                            ) {
+                                QuotaEmblem(col.provider, size = 12.dp)
+                                if (col.isActiveMac) HardwareLed(StatusColors.Done, size = 6.dp)
+                            }
+                            Text(
+                                col.shortLabel,
+                                fontSize = if (dense) 10.5.sp else 11.5.sp,
+                                lineHeight = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                col.utilizedText,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                color = tokens.mutedInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall.telemetry(),
+                            )
+                        }
+                    }
+                }
+                if (!centeredNarrow && rowCols.size < colsPerRow) {
+                    repeat(colsPerRow - rowCols.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+
+        // Compact inline ROI inspector for selected column
+        InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 7.dp), spacing = 3.dp) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                QuotaEmblem(active.provider, size = 14.dp)
+                Text(
+                    active.fullTitle,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    active.utilizationPct?.let(::pct) ?: tr("측정 중", "Measuring"),
+                    style = MaterialTheme.typography.labelLarge.telemetry(),
+                    fontWeight = FontWeight.Bold,
+                    color = if ((active.utilizationPct ?: -1.0) >= 100.0) doneInk else tokens.ink,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                active.detailLeft,
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+                color = tokens.ink.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                active.detailRight,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.mutedInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

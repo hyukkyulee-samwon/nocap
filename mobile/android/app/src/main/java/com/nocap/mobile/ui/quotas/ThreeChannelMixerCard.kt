@@ -73,6 +73,7 @@ internal fun buildStableQuotaChannels(
     byId: Map<String, RemoteAccountCard>,
     legacyActive: Set<String>,
     now: Instant,
+    sharedSlotLetters: Map<String, String> = emptyMap(),
 ): List<QuotaChannel> {
     val recById = order.associateBy { it.accountId }
     val nextId = order.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }?.accountId
@@ -85,7 +86,7 @@ internal fun buildStableQuotaChannels(
     val stablePairs = providerDisplayOrder.flatMap { provider ->
         basePairs.filter { it.second == provider }.sortedBy { it.first }
     }
-    val slots = VerticalQuotaFormatting.slotLetters(stablePairs)
+    val slots = if (sharedSlotLetters.isNotEmpty()) sharedSlotLetters else VerticalQuotaFormatting.slotLetters(stablePairs)
     val shortLabelsById = HashMap<String, String>(stablePairs.size)
     for (provider in providerDisplayOrder) {
         val entries = stablePairs.filter { it.second == provider }.map { (id, _) ->

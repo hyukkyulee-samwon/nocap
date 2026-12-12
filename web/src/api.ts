@@ -167,6 +167,26 @@ export const api = {
     ),
 
   getSessions: (limit = 120, includeAgents = false) => request<SessionSummary[]>(`/api/sessions?limit=${limit}&include_agents=${includeAgents}`),
+  searchSessions: (q: string, includeAgents = false, limit = 40, provider?: ProviderKind | 'all') =>
+    request<{ query: string; truncated: boolean; hits: Array<{
+      kind: 'thread' | 'session';
+      provider: ProviderKind;
+      thread_id?: string | null;
+      session_id?: string | null;
+      title: string;
+      cwd?: string | null;
+      project?: string | null;
+      updated_at?: string | null;
+      match_role: string;
+      match_snippet: string;
+      match_count: number;
+      session?: {
+        id: string; provider: ProviderKind; title: string; cwd?: string | null; project?: string | null;
+        model?: string | null; updated_at?: string | null; resume_id: string; cli_resumable?: boolean;
+        message_count?: number; preview?: string | null; status?: string; turn_completed?: boolean;
+        live_activity?: string | null; revision?: number;
+      } | null;
+    }> }>(`/api/sessions/search?q=${enc(q)}&limit=${limit}&include_agents=${includeAgents}${provider && provider !== 'all' ? `&provider=${enc(provider)}` : ''}`),
   getSessionDetail: (provider: ProviderKind, id: string) => request<SessionDetail>(`/api/sessions/${enc(provider)}/${enc(id)}`),
   openNativeApp: (payload: { provider: ProviderKind; prompt?: string; app_override?: string; resume_id?: string | null; cwd?: string | null; auto_paste?: boolean; auto_send?: boolean }) => request<OpenNativeAppResp>('/api/sessions/open', post(payload), SLOW),
   stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) => request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', post(payload)),

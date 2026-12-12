@@ -174,6 +174,7 @@ macro_rules! jni_json_strs {
 }
 jni_json_strs!(
     Java_com_nocap_mobile_core_NativeCore_nativeFetchSessionTranscript(ep, b, p, s) [r#"{"ok":false,"error":"invalid_command"}"#] => MobileCoreEngine::fetch_session_transcript,
+    Java_com_nocap_mobile_core_NativeCore_nativeSearchSessions(ep, b, q, p, l) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::search_remote_sessions,
     Java_com_nocap_mobile_core_NativeCore_nativeFetchQuotas(ep, b, l, r) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::fetch_remote_quotas,
     Java_com_nocap_mobile_core_NativeCore_nativeRefreshQuotas(ep, b, a, l, r) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::refresh_remote_quotas,
     Java_com_nocap_mobile_core_NativeCore_nativeStart5h(ep, b, a, w, l, r) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::start_remote_5h,

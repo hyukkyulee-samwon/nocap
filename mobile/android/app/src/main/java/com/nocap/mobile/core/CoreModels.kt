@@ -384,6 +384,38 @@ data class TranscriptReply(
 )
 
 @Serializable
+data class RemoteSessionSearchHit(
+    val kind: String, // "thread" | "session"
+    val provider: Provider,
+    @SerialName("thread_id") val threadId: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    val title: String,
+    val cwd: String? = null,
+    val project: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("match_role") val matchRole: String = "user",
+    @SerialName("match_snippet") val matchSnippet: String = "",
+    @SerialName("match_count") val matchCount: Int = 1,
+    val session: RemoteRecentSession? = null,
+) {
+    val sessionKey: String? get() = sessionId?.let { "${provider.name.lowercase()}:$it" }
+}
+
+@Serializable
+data class RemoteSessionSearchReply(
+    val query: String = "",
+    val hits: List<RemoteSessionSearchHit> = emptyList(),
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class SessionSearchEnvelope(
+    val ok: Boolean = false,
+    val error: String? = null,
+    val search: RemoteSessionSearchReply? = null,
+)
+
+@Serializable
 data class CommandAckState(
     @SerialName("command_id") val commandId: String,
     val ok: Boolean,

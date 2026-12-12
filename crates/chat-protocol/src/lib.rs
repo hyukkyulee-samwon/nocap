@@ -311,6 +311,33 @@ wire! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub latest_plan: Vec<PlanStep>,
         #[serde(default)] pub items: Vec<ChatItem>,
     }
+    #[derive(Eq)]
+    pub struct RemoteSessionSearchQuery {
+        pub q: String,
+        #[serde(default)] pub provider: Option<HarnessProvider>,
+        #[serde(default)] pub limit: Option<usize>,
+    }
+    #[derive(Eq)]
+    pub struct RemoteSessionSearchHit {
+        pub kind: String, // "thread" | "session"
+        pub provider: HarnessProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub session_id: Option<String>,
+        pub title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub updated_at: Option<String>,
+        pub match_role: String, // "user" | "assistant" | "title" | "project"
+        pub match_snippet: String,
+        #[serde(default)] pub match_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<RemoteRecentSession>,
+    }
+    #[derive(Eq)]
+    pub struct RemoteSessionSearchReply {
+        pub query: String,
+        #[serde(default)] pub hits: Vec<RemoteSessionSearchHit>,
+        #[serde(default)] pub truncated: bool,
+    }
     pub struct RemotePairingInvite {
         pub invite_id: String, pub endpoint: String, pub code: String, pub pair_uri: String, pub expires_at: String,
     }

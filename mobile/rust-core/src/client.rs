@@ -930,7 +930,11 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
     }))
 }
 
-enum RemoteRequest<'a> { Quotas { lang: &'a str, range: &'a str }, Action { route: &'static str, body: Value } }
+enum RemoteRequest<'a> {
+    Quotas { lang: &'a str, range: &'a str },
+    SearchSessions { query: &'a str, provider: &'a str, limit: &'a str },
+    Action { route: &'static str, body: Value },
+}
 
 impl RemoteRequest<'_> {
     fn execute(&self, ep: &str, bearer: &str, timeout_secs: u64) -> String {
@@ -941,6 +945,16 @@ impl RemoteRequest<'_> {
                 Self::Quotas { lang, range } => {
                     let q = url::form_urlencoded::Serializer::new(String::new()).append_pair("lang", lang).append_pair("range", range).finish();
                     http.get(&format!("{base}/api/remote/quotas?{q}"), &auth).await
+                }
+                Self::SearchSessions { query, provider, limit } => {
+                    let q = {
+                        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                        ser.append_pair("q", query);
+                        if !provider.is_empty() { ser.append_pair("provider", provider); }
+                        if !limit.is_empty() { ser.append_pair("limit", limit); }
+                        ser.finish()
+                    };
+                    http.get(&format!("{base}/api/remote/sessions/search?{q}"), &auth).await
                 }
                 Self::Action { route, body } => http.post_json(&format!("{base}/api/remote/{route}"), &auth, body).await,
             }.map_err(|e| http_transport_err(&e))?;
@@ -956,6 +970,7 @@ impl RemoteRequest<'_> {
         }
         match self {
             Self::Quotas { .. } if body["generated_at"].is_string() => Ok(json!({"ok": true, "quotas": body})),
+            Self::SearchSessions { .. } if body["hits"].is_array() => Ok(json!({"ok": true, "search": body})),
             Self::Action { .. } if body["ok"] == true => Ok(body),
             _ => Err("invalid_response".into()),
         }
@@ -964,6 +979,9 @@ impl RemoteRequest<'_> {
 
 fn nonempty(v: &str) -> Option<String> { (!v.is_empty()).then(|| v.to_owned()) }
 
+pub fn search_remote_sessions(ep: &str, b: &str, query: &str, provider: &str, limit: &str) -> String {
+    RemoteRequest::SearchSessions { query, provider, limit }.execute(ep, b, 15)
+}
 pub fn fetch_remote_quotas(ep: &str, b: &str, lang: &str, range: &str) -> String {
     RemoteRequest::Quotas { lang, range }.execute(ep, b, 25)
 }
