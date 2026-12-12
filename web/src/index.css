@@ -23,7 +23,9 @@
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --bg: #e7e6df;            --surface: #f3f2ec;         --surface-subtle: #e3e2da;   --surface-hover: #dad9d0;
   --border: #c8c7be;        --border-strong: #a7a69c;
-  --ink: #151513;           --ink-secondary: #4a4943;   --ink-muted: #6f6e66;
+  --ink: #151513;           --ink-secondary: #4a4943;   --ink-muted: #606057;
+  --ink-on-well: #41413b;   --tone-info-ink: #17489e;
+  --btn-danger-bg: #ad2222; --btn-danger-ink: #fff;
   --signal: #ff4d00;        --signal-hover: #e04300;    --signal-ink: #120904;
   --btn-primary-bg: #151513; --btn-primary-ink: #f3f2ec; --btn-primary-hover: #2c2c28;
   --danger-ink: #c12020;    --warn-ink: #a65200;        --ok-ink: #137243;
@@ -32,6 +34,9 @@
   --provider-codex: #181816;
   --provider-claude: #d96638;
   --provider-antigravity: #2362db;
+  --provider-codex-mark: #181816;
+  --provider-claude-mark: #973a16;
+  --provider-antigravity-mark: #194bb3;
 
   /* Hardware Depth */
   --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 2px rgba(21, 21, 19, 0.06);
@@ -50,6 +55,8 @@
   --bg: #121211;            --surface: #1a1a18;         --surface-subtle: #111110;   --surface-hover: #242420;
   --border: #2e2e2a;        --border-strong: #464640;
   --ink: #f1f0ea;           --ink-secondary: #b0afa6;   --ink-muted: #908f86;
+  --ink-on-well: #c6c5bb;   --tone-info-ink: #91b8ff;
+  --btn-danger-bg: #ff7979; --btn-danger-ink: #220808;
   --signal: #ff5500;        --signal-hover: #ff6a1f;    --signal-ink: #120904;
   --btn-primary-bg: #f1f0ea; --btn-primary-ink: #121211; --btn-primary-hover: #dfded7;
   --danger-ink: #ff6b6b;    --warn-ink: #f7b74a;        --ok-ink: #34dc8b;
@@ -57,6 +64,9 @@
   --provider-codex: #eae9e1;
   --provider-claude: #e67c52;
   --provider-antigravity: #5c94ff;
+  --provider-codex-mark: #eae9e1;
+  --provider-claude-mark: #ff996c;
+  --provider-antigravity-mark: #82adff;
 
   --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 2px 6px rgba(0, 0, 0, 0.42);
   --te-well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.6);
@@ -71,6 +81,12 @@
 
 /* ── 2. DERIVED SEMANTIC, GRAPH & WORKSPACE TOKENS (Single Source of Truth) ── */
 :root, .dark {
+  --te-modal-radius: 10px;
+  --te-well-radius: 7px;
+  --te-modal-bg: var(--surface);
+  --te-modal-border: var(--border-strong);
+  --te-modal-shadow: var(--card-shadow), 0 18px 56px rgba(0, 0, 0, 0.24);
+  --te-hatch: repeating-linear-gradient(-45deg, currentColor 0 1px, transparent 1px 4px);
   --signal-border: color-mix(in srgb, var(--signal) 35%, transparent);
   --danger-bg: color-mix(in srgb, var(--danger-ink) 11%, transparent);
   --danger-border: color-mix(in srgb, var(--danger-ink) 30%, transparent);
@@ -91,7 +107,6 @@
   --graph-cap-active: var(--signal);
   --graph-fill: var(--graph-bar);
   --graph-hover: color-mix(in srgb, var(--signal) 10%, transparent);
-  --graph-glow: color-mix(in srgb, var(--graph-fill) 34%, transparent);
   --graph-groove-v: repeating-linear-gradient(to top, var(--graph-groove) 0 1px, transparent 1px 5px);
   --graph-groove-h: repeating-linear-gradient(90deg, transparent 0 7px, var(--graph-groove) 7px 8px);
 
@@ -111,23 +126,34 @@
 }
 
 /* ── 3. DECLARATIVE TAG BINDINGS (Providers, Graphs, Tones, Chat Skins) ── */
-[data-provider="codex"], [data-graph-provider="codex"], [data-provider-skin="codex"]             { --p-color: var(--provider-codex); }
-[data-provider="claude"], [data-graph-provider="claude"], [data-provider-skin="claude"]          { --p-color: var(--provider-claude); }
-[data-provider="antigravity"], [data-graph-provider="antigravity"], [data-provider-skin="antigravity"] { --p-color: var(--provider-antigravity); }
+[data-provider="codex"], [data-graph-provider="codex"], [data-provider-skin="codex"] {
+  --p-color: var(--provider-codex); --p-mark: var(--provider-codex-mark);
+}
+[data-provider="claude"], [data-graph-provider="claude"], [data-provider-skin="claude"] {
+  --p-color: var(--provider-claude); --p-mark: var(--provider-claude-mark);
+}
+[data-provider="antigravity"], [data-graph-provider="antigravity"], [data-provider-skin="antigravity"] {
+  --p-color: var(--provider-antigravity); --p-mark: var(--provider-antigravity-mark);
+}
 
-[data-graph]                      { --graph-fill: var(--graph-bar); }
+[data-graph] {
+  --graph-fill: var(--graph-bar);
+  --graph-glow: color-mix(in srgb, var(--graph-fill) 34%, transparent);
+}
 [data-graph][data-graph-provider] { --graph-fill: var(--p-color); }
 .te-bar-v { background-image: var(--graph-groove-v); }
 .te-bar-h { background-image: var(--graph-groove-h); }
-.te-spec-bar { border-top-color: var(--graph-cap); background-color: var(--graph-bar); }
-.te-spec-bar[data-state="peak"] { border-top-color: var(--graph-cap-active); background-color: color-mix(in srgb, var(--graph-bar-active) 38%, var(--graph-bar-peak)); }
-.te-spec-bar[data-state="active"] { border-top-color: var(--graph-cap-active); background-color: color-mix(in srgb, var(--graph-bar-active) 86%, var(--surface)); box-shadow: 0 0 8px color-mix(in srgb, var(--graph-bar-active) 30%, transparent); }
+.te-spec-bar { background-color: var(--graph-fill); box-shadow: inset 0 1px var(--graph-fill); }
+.te-spec-bar[data-state="peak"] { background-color: var(--graph-bar-peak); box-shadow: inset 0 2px var(--signal); }
+.te-spec-bar[data-state="active"] { background-color: var(--signal); box-shadow: inset 0 1px var(--signal), 0 0 6px var(--signal-border); }
+.te-vu-tick { position: absolute; inset-block: 0; width: 1px; background: var(--ink-on-well); box-shadow: 1px 0 var(--surface); z-index: 2; }
 
 [data-tone="ok"]     { --t-bg: var(--ok-bg);          --t-bd: var(--ok-border);     --t-ink: var(--ok-ink); }
 [data-tone="warn"]   { --t-bg: var(--warn-bg);        --t-bd: var(--warn-border);   --t-ink: var(--warn-ink); }
 [data-tone="danger"] { --t-bg: var(--danger-bg);      --t-bd: var(--danger-border); --t-ink: var(--danger-ink); }
 [data-tone="signal"] { --t-bg: var(--signal);         --t-bd: var(--signal);        --t-ink: var(--signal-ink); }
-[data-tone="muted"]  { --t-bg: var(--surface-subtle); --t-bd: var(--border);        --t-ink: var(--ink-muted); }
+[data-tone="muted"]  { --t-bg: var(--surface-subtle); --t-bd: var(--border);        --t-ink: var(--ink-on-well); }
+[data-tone="info"]   { --t-bg: color-mix(in srgb, var(--tone-info-ink) 9%, transparent); --t-bd: color-mix(in srgb, var(--tone-info-ink) 30%, transparent); --t-ink: var(--tone-info-ink); }
 .te-chip[data-tone]  { background-color: var(--t-bg); border-color: var(--t-bd); color: var(--t-ink); }
 .te-key[data-tone]   { --te-key-bg: var(--t-bg); --te-key-border: var(--t-bd); --te-key-ink: var(--t-ink); }
 .te-provider-chip    { border-color: color-mix(in srgb, var(--p-color, var(--border)) 36%, var(--border)); background-color: color-mix(in srgb, var(--p-color, transparent) 10%, var(--surface)); }
@@ -152,7 +178,7 @@
   --chat-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
   --skin-ink: #ffffff;
   --chat-accent: var(--p-color, var(--ink));
-  --chat-accent-ink: color-mix(in srgb, var(--chat-accent) 86%, var(--ink));
+  --chat-accent-ink: var(--p-mark, var(--ink));
   --chat-accent-soft: color-mix(in srgb, var(--chat-accent) 11%, transparent);
   --chat-composer-focus: var(--chat-accent);
   --chat-send-bg: var(--chat-accent);
@@ -218,13 +244,25 @@
   .te-chassis-bg { background-color: var(--bg); background-image: radial-gradient(var(--te-dot-color) 1px, transparent 1px); background-size: 14px 14px; }
   .bento-card, .bento-hero, .te-module { background-color: var(--surface); border: 1px solid var(--border); box-shadow: var(--card-shadow); border-radius: 10px; }
   .bento-hero { border-color: var(--border-strong); }
-  .te-well { background-color: var(--surface-subtle); border: 1px solid var(--border); box-shadow: var(--te-well-shadow); border-radius: 7px; }
-  .te-label { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-muted); }
+  .te-modal-shell { background: var(--te-modal-bg); color: var(--ink); border: 1px solid var(--te-modal-border); border-radius: var(--te-modal-radius); box-shadow: var(--te-modal-shadow); }
+  .te-well, .te-modal-well { background-color: var(--surface-subtle); border: 1px solid var(--border); box-shadow: var(--te-well-shadow); border-radius: var(--te-well-radius); }
+  .te-modal-well { color: var(--ink-on-well); }
+  .te-label { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-on-well); }
+  .te-readout { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 24px; font-weight: 700; line-height: 1; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+  .te-tape-block { border-radius: 2px; background-color: var(--graph-fill); }
+  .te-mixer-channel { min-width: 0; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--te-well-radius); box-shadow: var(--card-shadow); }
   .te-dashed { border-style: dashed; border-color: var(--border); }
 
   .pace-pin { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background-color: var(--ink); box-shadow: 0 0 0 1px var(--surface); z-index: 3; pointer-events: none; }
   .pace-pin::before { content: ""; position: absolute; top: -4.5px; left: 50%; transform: translateX(-50%); border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 4.5px solid var(--ink); }
   :is(button, a, input, select, textarea, summary):focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+}
+
+/* Keep selection independent of each tape block's inset highlights. */
+.te-timeline-item[data-selected="true"] {
+  outline: 2px solid var(--signal);
+  outline-offset: 1px;
+  z-index: 15;
 }
 
 @layer components {
@@ -281,4 +319,63 @@
   .ws-split-grid.is-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .ws-split-grid.is-split > .ws-pane-unfocused { display: grid; }
   .ws-split-grid.is-split > .ws-pane-b { border-left: 1px solid var(--border); }
+}
+
+/* Fixed channel bank. Size to the panel, which can sit beside the news feed. */
+.te-mixer { container: mixer / inline-size; width: 100%; }
+.te-mixer-bank { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container mixer (min-width: 640px) and (max-width: 719px) {
+  .te-run-label { position: absolute; clip-path: inset(100%); }
+}
+@container mixer (max-width: 639px) {
+  .te-mixer-bank { grid-template-columns: minmax(0, 1fr); }
+  .te-mixer-channel > .te-well { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .te-mixer-channel > .te-well > * { margin: 0; }
+}
+@container mixer (max-width: 364px) {
+  .te-mixer-channel > .te-well { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+}
+.te-mixer-channel { position: relative; isolation: isolate; }
+.te-mixer-channel > button::after { content: ""; position: absolute; inset: 0; z-index: 4; }
+.te-mixer-channel > button:focus-visible { outline: none; }
+.te-mixer-channel:has(> button:focus-visible) { outline: 2px solid var(--signal); outline-offset: 1px; }
+.te-mixer-channel [role="group"] { position: relative; z-index: 5; }
+.te-mixer-channel[data-expanded="true"] { border-color: var(--ink-secondary); }
+.te-mixer-channel[data-next="true"] { box-shadow: inset 0 3px var(--signal), var(--card-shadow); }
+.te-mixer-channel > button:hover { background: color-mix(in srgb, var(--p-color) 5%, transparent); }
+.te-provider-mark {
+  display: inline-block; width: 12px; height: 12px; background: var(--p-mark); border-radius: 2px;
+}
+[data-provider="claude"] .te-provider-mark {
+  border-radius: 50%;
+  background: radial-gradient(currentColor 0 22%, transparent 24%), repeating-conic-gradient(currentColor 0 15deg, transparent 15deg 30deg);
+  color: var(--p-mark);
+}
+[data-provider="antigravity"] .te-provider-mark { clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
+.te-protected-zone {
+  position: absolute; pointer-events: none; top: 5px; bottom: -1px; left: 0; z-index: 2;
+  color: var(--ink-on-well); border-inline: 1px solid; border-radius: 2px;
+  background: var(--te-hatch), color-mix(in srgb, var(--surface) 60%, transparent);
+}
+.te-hatch-key { width: 10px; height: 10px; background: var(--te-hatch); border: 1px solid; border-radius: 2px; }
+
+.te-sequencer:focus-visible { outline: 2px solid var(--signal); outline-offset: 4px; }
+.te-step {
+  display: flex; position: relative; align-items: end; border-radius: 3px;
+  background: var(--surface); box-shadow: var(--te-well-shadow);
+}
+.te-step .te-tape-block { width: 100%; color: var(--p-mark); }
+.te-step[data-state="estimated"] .te-tape-block {
+  background: var(--te-hatch), color-mix(in srgb, var(--graph-fill) 14%, transparent);
+  opacity: 0.68;
+}
+.te-step[data-state="scheduled"] { box-shadow: inset 0 0 0 2px var(--p-mark); }
+.te-step[data-state="scheduled"] .te-tape-block { background: color-mix(in srgb, var(--graph-fill) 20%, transparent); }
+.te-playhead {
+  position: absolute; z-index: 16; pointer-events: none; top: 19px; bottom: -4px;
+  width: 2px; margin-left: -1px; background: var(--signal); box-shadow: 0 0 0 1px var(--surface);
+}
+.te-playhead::before {
+  content: ""; position: absolute; left: -4px; top: -3px; width: 10px; height: 10px;
+  background: var(--signal); clip-path: polygon(0 0, 100% 0, 100% 50%, 50% 100%, 0 50%);
 }
