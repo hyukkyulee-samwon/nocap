@@ -4,8 +4,7 @@ import { api } from '../api';
 import type { AccountEfficiencyRow, AnalyticsRange, ProviderKind, ProviderSpendRow, UsageAnalytics } from '../types';
 import { tr, type Lang } from '../i18n';
 import { formatCalendarDate, formatTokens, maskIdentity, providerMeta } from '../utils';
-import { CollapsedSpectrumStrip, HardwareLed, HorizontalVuBar, LedMeter, SpectrumBarChart, type SpectrumBucket } from './InstrumentPrimitives';
-import { Segmented } from './modalShared';
+import { CollapsedSpectrumStrip, HardwareLed, HorizontalVuBar, LedMeter, SpectrumBarChart, ToneChip, SegmentedControl, type SpectrumBucket } from './InstrumentPrimitives';
 
 interface Props {
   analytics: UsageAnalytics | null;
@@ -25,10 +24,13 @@ const RANGE_OPTIONS: { id: AnalyticsRange; ko: string; en: string }[] = [
   { id: '30d', ko: '30일', en: '30d' }, { id: '90d', ko: '90일', en: '90d' },
   { id: '365d', ko: '1년', en: '1y' }, { id: 'all', ko: '전체', en: 'All' },
 ];
-const usd = (n: number) => `$${Math.round(n).toLocaleString()}`;
-const approxUsd = (n: number) => `~$${n >= 10 ? Math.round(n).toLocaleString() : n.toFixed(1)}`;
+const usd = (n: number) => {
+  if (n === 0) return '$0';
+  if (n > 0 && n < 0.01) return '<$0.01';
+  return `$${Math.abs(n) < 10 ? n.toFixed(2) : Math.round(n).toLocaleString('en-US')}`;
+};
+const approxUsd = (n: number) => `~${usd(n)}`;
 const cardCls = 'min-w-0 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 text-xs';
-const badgeCls = 'te-chip inline-flex items-center rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10.5px] font-semibold';
 type ToneId = 'ok' | 'warn' | 'danger' | 'muted';
 
 const bestUsed = (r: Pick<ProviderSpendRow, 'utilization_pct' | 'status'>) => (r.status === 'measuring' ? -1 : r.utilization_pct ?? -1);
@@ -69,7 +71,7 @@ function MetricBarRow({ provider, title, badge, amount, pct, detail, monoTitle }
       </div>
       <div className="mt-2 flex items-center gap-2.5">
         <div className="flex-1"><HorizontalVuBar pct={pct} provider={provider} height="sm" /></div>
-        <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{detail}</span>
+        <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">{detail}</span>
       </div>
     </div>
   );
@@ -85,8 +87,8 @@ function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boole
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span title={acc.provider_name} className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: dot }} />
           <strong className="break-all">{maskIdentity(acc.label, privacy)}</strong>
-          <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)]">{tierChip}</span>
-          <span data-tone={tone} className={badgeCls}>{label}</span>
+          <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)]">{tierChip}</span>
+          <ToneChip tone={tone}>{label}</ToneChip>
         </div>
         {util != null && acc.idle_usd >= 5 ? (
           <strong className={acc.status === 'under_used' ? 'text-[var(--danger-ink)]' : 'text-[var(--warn-ink)]'}>
@@ -96,7 +98,7 @@ function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boole
           <strong className="text-[var(--ok-ink)]">{ko ? '본전 100% 회수' : '100% recovered'}</strong>
         ) : null}
       </div>
-      <LedMeter pct={barPct ?? 0} provider={acc.provider} segments={18} height="sm" className="mt-1.5" />
+      <LedMeter pct={barPct} provider={acc.provider} segments={18} height="sm" className="mt-1.5" />
       <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
         <span>
           {ko ? `구독 ${usd(acc.period_subscription_usd)}` : `${usd(acc.period_subscription_usd)} subscription`}
@@ -117,7 +119,7 @@ function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boole
 }
 
 function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
-  const { util, label, tone } = efficiency(row, ko);
+  const { util, barPct, label, tone } = efficiency(row, ko);
   const dot = providerMeta(row.provider).dotColor;
   const localTokens = row.local_tokens ?? Math.max(0, row.tokens - row.remote_tokens);
   return (
@@ -125,9 +127,9 @@ function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="h-2 w-2 rounded-full" style={{ backgroundColor: dot }} />
         <strong>{row.provider_name}</strong>
-        <span data-tone={tone} className={badgeCls}>{label}</span>
+        <ToneChip tone={tone}>{label}</ToneChip>
       </div>
-      <LedMeter pct={util ?? 0} provider={row.provider} segments={18} height="sm" className="mt-1.5" />
+      <LedMeter pct={barPct} provider={row.provider} segments={18} height="sm" className="mt-1.5" />
       <p className="mt-2 font-medium">
         {ko ? '구독 ' : 'Subscription '}{usd(row.period_subscription_usd ?? row.monthly_subscription_usd)}
         {util != null && row.utilized_usd != null && (ko ? ` 중 ${usd(row.utilized_usd)} 활용` : ` · ${usd(row.utilized_usd)} used`)}
@@ -139,7 +141,7 @@ function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
         {row.active_days != null && <span>· {ko ? `활성 ${row.active_days}일` : `${row.active_days} active days`}</span>}
         {row.fast_tokens != null && <span>· Fast/Ultra {formatTokens(row.fast_tokens)} tok</span>}
       </div>
-      <p className="mt-1 text-[10.5px] text-[var(--ink-muted)]">{apiRef(row.api_usd, row.roi_multiplier, ko)}</p>
+      <p className="mt-1 text-[11px] text-[var(--ink-muted)]">{apiRef(row.api_usd, row.roi_multiplier, ko)}</p>
     </article>
   );
 }
@@ -162,10 +164,10 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
     const avg = activeVals.length > 0 ? activeVals.reduce((s, v) => s + v, 0) / activeVals.length : 0;
     return {
       chartBuckets: buckets,
-      maxBucketUsd: Math.max(...buckets.map(b => b.api_usd), 0.1),
+      maxBucketUsd: Math.max(...buckets.map(b => b.api_usd), 0),
       avgBucketUsd: avg,
-      maxProjUsd: Math.max(...(analytics?.top_projects ?? []).map(p => p.api_usd), 0.1),
-      maxModelUsd: Math.max(...(analytics?.top_models ?? []).map(m => m.api_usd), 0.1),
+      maxProjUsd: Math.max(...(analytics?.top_projects ?? []).map(p => p.api_usd), 0),
+      maxModelUsd: Math.max(...(analytics?.top_models ?? []).map(m => m.api_usd), 0),
     };
   }, [analytics]);
 
@@ -209,7 +211,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
   const sort = tab === 'accounts' ? accountSort : serviceSort;
   const rangeLabel = RANGE_OPTIONS.find(r => r.id === range)?.[ko ? 'ko' : 'en'];
   const overall = analytics.overall_utilization_pct;
-  const measuringSubUsd = Math.max(0, Math.round(periodSubUsd - (analytics.total_utilized_usd ?? 0) - (analytics.total_idle_usd ?? 0)));
+  const measuringSubUsd = Math.max(0, periodSubUsd - (analytics.total_utilized_usd ?? 0) - (analytics.total_idle_usd ?? 0));
   const overallTone: ToneId = overall == null ? 'muted' : overall >= 80 ? 'ok' : overall >= 50 ? 'warn' : 'danger';
   const months = billedMonths.toLocaleString(undefined, { maximumFractionDigits: 1 });
   const periodLabel = billedMonths === 1 ? t('월', 'Monthly') : t(`${months}개월 누적`, `${months} mo total`);
@@ -233,7 +235,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                 <BarChart3 className="h-3.5 w-3.5 opacity-75" />
                 {t(`${rangeLabel} 구독 본전 & 사용 리포트`, `${rangeLabel} Subscription Value & Usage`)}
               </h2>
-              <Segmented ariaLabel={t('리포트 기간', 'Report period')} value={range} onChange={onChangeRange}
+              <SegmentedControl ariaLabel={t('리포트 기간', 'Report period')} value={range} onChange={onChangeRange}
                 options={RANGE_OPTIONS.map(o => ({ id: o.id, label: ko ? o.ko : o.en }))} />
               {onOpenRecap && (
                 <button
@@ -248,9 +250,9 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
             </div>
 
             <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
-              <span data-tone={overallTone} className="te-chip rounded-[4px] px-2 py-0.5 font-mono-num text-xs font-bold">
+              <ToneChip tone={overallTone}>
                 {overall == null ? t('구독 활용률 측정 중', 'Measuring subscription utilization') : `${t('구독 활용률', 'Subscription utilization')} ${Math.round(overall)}%`}
-              </span>
+              </ToneChip>
               <span className="text-xs font-semibold text-[var(--ink)]">
                 {periodLabel} {usd(periodSubUsd)}
                 {overall != null && analytics.total_utilized_usd != null && t(` 중 ${usd(analytics.total_utilized_usd)} 알뜰 사용`, ` · ${usd(analytics.total_utilized_usd)} used`)}
@@ -258,7 +260,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                 {overall != null && measuringSubUsd > 0 && t(` · ${usd(measuringSubUsd)} 측정 중`, ` · ${usd(measuringSubUsd)} measuring`)}
               </span>
             </div>
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-[var(--ink-muted)]">
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--ink-muted)]">
               <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-num">
                 {t('참고', 'Reference')} · {apiRef(analytics.api_equivalent_usd_30d, analytics.roi_multiplier, ko)}
               </span>
@@ -288,19 +290,19 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                 buckets={spectrumBuckets}
                 maxLabel={usd(maxBucketUsd)}
                 midLabel={usd(maxBucketUsd / 2)}
-                peakLabel={maxBucketUsd >= 1 ? usd(maxBucketUsd) : undefined}
-                avgLabel={avgBucketUsd >= 1 ? `${usd(avgBucketUsd)}/${range === '30d' ? (ko ? '일' : 'd') : range === '90d' ? (ko ? '주' : 'w') : (ko ? '월' : 'm')}` : undefined}
+                peakLabel={maxBucketUsd > 0 ? usd(maxBucketUsd) : undefined}
+                avgLabel={avgBucketUsd > 0 ? `${usd(avgBucketUsd)}/${range === '30d' ? (ko ? '일' : 'd') : range === '90d' ? (ko ? '주' : 'w') : (ko ? '월' : 'm')}` : undefined}
               />
             )}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Segmented<Tab> ariaLabel={t('분석 기준', 'Breakdown')} value={tab} onChange={setTab} options={[
+              <SegmentedControl<Tab> ariaLabel={t('분석 기준', 'Breakdown')} value={tab} onChange={setTab} options={[
                 { id: 'accounts', label: t('계정별 본전', 'By Account') },
                 { id: 'providers', label: t('서비스별 요약', 'By Service') },
                 { id: 'models', label: t('모델별 (Fast 반영)', 'By Model') },
                 { id: 'projects', label: t('프로젝트별', 'By Project') },
               ]} />
               {(tab === 'accounts' || tab === 'providers') && (
-                <Segmented<Sort> ariaLabel={t('정렬', 'Sort by')} value={sort}
+                <SegmentedControl<Sort> ariaLabel={t('정렬', 'Sort by')} value={sort}
                   onChange={tab === 'accounts' ? setAccountSort : setServiceSort} options={[
                     { id: 'utilization', label: t('잘 쓴 순', 'Best Used') },
                     { id: 'idle', label: t('남긴 돈 큰 순', 'Most Idle $') },
@@ -330,10 +332,10 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                 return (
                   <MetricBarRow key={`${m.provider}-${m.model}-${m.speed_tier ?? 'std'}`} monoTitle
                     provider={m.provider} title={m.model}
-                    amount={approxUsd(m.api_usd)} pct={Math.max(4, Math.round((m.api_usd / maxModelUsd) * 100))}
+                    amount={approxUsd(m.api_usd)} pct={maxModelUsd > 0 ? (m.api_usd / maxModelUsd) * 100 : 0}
                     detail={`${formatTokens(m.tokens)} tok${perM !== null && Number.isFinite(perM) ? ` · $${perM.toFixed(2)}/M` : ''}`}
                     badge={m.speed_tier && (
-                      <span data-tone={isUltra ? 'danger' : isFast ? 'warn' : 'muted'} className="te-chip inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 font-mono-num text-[9.5px] font-bold">
+                      <span data-tone={isUltra ? 'danger' : isFast ? 'warn' : 'muted'} className="te-chip inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 font-mono-num text-[11px] font-bold">
                         {isUltra ? <Flame className="h-2.5 w-2.5" /> : isFast ? <Zap className="h-2.5 w-2.5" /> : null}{m.speed_tier}
                       </span>
                     )} />
@@ -342,13 +344,13 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
               {tab === 'projects' && analytics.top_projects.map((p, idx) => (
                 <MetricBarRow key={`${p.provider}-${p.project}`}
                   provider={p.provider} title={privacy ? `project-${idx + 1}` : p.project}
-                  amount={approxUsd(p.api_usd)} pct={Math.max(4, Math.round((p.api_usd / maxProjUsd) * 100))}
+                  amount={approxUsd(p.api_usd)} pct={maxProjUsd > 0 ? (p.api_usd / maxProjUsd) * 100 : 0}
                   detail={`${formatTokens(p.tokens)} · ${p.sessions}${t('회', ' tasks')}`}
-                  badge={<span className="shrink-0 rounded bg-[var(--surface)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--ink-muted)]">{providerMeta(p.provider).name}</span>} />
+                  badge={<span className="shrink-0 rounded bg-[var(--surface)] px-1 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]">{providerMeta(p.provider).name}</span>} />
               ))}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[var(--border)] pt-2.5 text-[10.5px] text-[var(--ink-muted)]">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[var(--border)] pt-2.5 text-[11px] text-[var(--ink-muted)]">
               <span className="inline-flex items-center gap-1.5">
                 <Database className="h-3 w-3 opacity-75" />
                 {analytics.archive_since
