@@ -33,7 +33,6 @@ import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
 import java.text.NumberFormat
-import java.time.Duration
 import java.time.Instant
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -709,13 +708,12 @@ internal fun AutoRedeemStatusCard(
 ) {
     val skip = status.nextSkipReason?.takeIf { it.isNotBlank() }
     val trigger = QuotasFormatting.instant(status.nextTriggerAt)
-    val minutes = trigger?.let { Duration.between(now, it).seconds.coerceAtLeast(0) }
-        ?.let { (it + 59) / 60 }
+    val shortWait = status.nextTriggerAt?.let { VerticalQuotaFormatting.compactCountdown(it, now) }?.takeIf { it.isNotBlank() }
     val attempt = when {
         skip != null -> if (privacy) tr("건너뜀", "Skipped") else skip.replace('_', ' ')
-        minutes == null -> null
-        minutes == 0L -> tr("곧 시도", "Due")
-        else -> tr("${minutes}분 후", "in ${minutes}m")
+        trigger == null || shortWait == null -> null
+        !trigger.isAfter(now) -> tr("곧 시도", "Due")
+        else -> tr("${shortWait} 후", "in $shortWait")
     }
     InstrumentModule(
         modifier = modifier,
