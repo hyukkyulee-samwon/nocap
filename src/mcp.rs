@@ -1217,6 +1217,7 @@ mod tests {
             remaining_weekly_tokens: None, total_available_tokens: None, remaining_weekly_value_usd: None,
             total_available_value_usd: None, banked_count: 1, earliest_banked_expiry_hours: None, renewal_days_left: Some(days),
             auto_renew: false, subscription_cutoff_risk: cutoff, surviving_banked_count: usize::from(!cutoff),
+            protected_pct: 0.0, eligible_remaining_pct: None, policy_note: None,
         };
         DashboardResponse {
             generated_at: timestamp(1),
@@ -1239,7 +1240,7 @@ mod tests {
             keep_awake_for_banked_redeem: false, auto_failover_codex: false, menu_bar_mode: String::new(), sync_interval_mins: 5,
             service_status: vec![], default_country: None, resolved_default_country: "OTHER".into(),
             active_api_accounts: std::collections::HashMap::new(), api_credit_summaries: vec![],
-            unread_notifications_count: 0,
+            unread_notifications_count: 0, protected_capacity: vec![],
         }
     }
 

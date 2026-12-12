@@ -1094,6 +1094,7 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
                 banked_count: banked.len(), earliest_banked_expiry_hours: earliest_banked_hours,
                 renewal_days_left, auto_renew: acc.billing.auto_renew,
                 subscription_cutoff_risk: ending_within_14d && !subscription_ended, surviving_banked_count,
+                protected_pct: 0.0, eligible_remaining_pct: None, policy_note: None,
             });
         }
 
@@ -1157,6 +1158,7 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
         resolved_default_country: crate::perks::resolve_default_country(store.default_country.as_deref(), host_tz).to_owned(),
         active_api_accounts: store.active_api_accounts.clone(), api_credit_summaries,
         unread_notifications_count: 0,
+        protected_capacity: store.protected_capacity.clone(),
     }
 }
 
