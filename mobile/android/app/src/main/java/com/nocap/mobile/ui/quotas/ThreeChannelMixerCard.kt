@@ -2,149 +2,246 @@
 
 package com.nocap.mobile.ui.quotas
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
+import java.text.NumberFormat
 import java.time.Duration
 import java.time.Instant
+import java.util.Locale
+import kotlin.math.roundToInt
 
-private val mixerProviders = listOf(Provider.Codex, Provider.Claude, Provider.Antigravity)
+private val providerDisplayOrder = listOf(Provider.Codex, Provider.Claude, Provider.Antigravity)
 
-@Composable
-internal fun ThreeChannelMixerCard(
+internal data class QuotaChannel(
+    val id: String,
+    val provider: Provider,
+    val account: RemoteAccountCard?,
+    val recommendation: RemoteBurnRecommendation?,
+    val rank: Int?,
+    val slotLetter: String,
+    val shortLabel: String,
+    val isNext: Boolean,
+    val isActiveMac: Boolean,
+    val syncFailed: Boolean,
+    val weekly: RemoteQuotaWindow?,
+    val session: RemoteQuotaWindow?,
+    val weeklyLeft: Double?,
+    val sessionLeft: Double?,
+    val weeklyOnly: Boolean,
+    val sessionIdle: Boolean,
+    val protectedPct: Double,
+    val urgent: Boolean,
+    val nearestCountdown: String,
+)
+
+/**
+ * Builds deterministic spatial channels grouped by provider (Codex -> Claude -> Antigravity)
+ * and sorted by stable account ID within each provider so columns and privacy slot letters
+ * NEVER swap when burn scores change on live refresh.
+ */
+internal fun buildStableQuotaChannels(
     ui: QuotasUiState,
     order: List<RemoteBurnRecommendation>,
     roster: List<Pair<String, Provider>>,
     byId: Map<String, RemoteAccountCard>,
     legacyActive: Set<String>,
-    maskMap: Map<String, String>,
     now: Instant,
-    write: Boolean,
-    onActivate: (Provider, String) -> Unit,
-    onStart5h: (String, String) -> Unit,
-    onOpenAccount: (String) -> Unit,
-) {
-    val recommendations = remember(order) { order.associateBy { it.accountId } }
-    val tokens = LocalInstrumentTokens.current
-    val next = order.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        mixerProviders.forEachIndexed { index, provider ->
-            val ids = roster.filter { it.second == provider }.map { it.first }
-            val activeId = ids.firstOrNull { byId[it]?.isActiveLocal ?: (it in legacyActive) }
-            // Each strip reads the highest-ranked account for that provider, never an average of unlike plans.
-            val rec = order.firstOrNull { it.provider == provider }
-            val id = rec?.accountId ?: activeId ?: ids.firstOrNull()
-            val account = byId[id]
-            val brand = provider.brand
-            val reserve = ui.quotas.reserveFor(provider)
-            val protected = protectedPercent(reserve, rec)
-            val weekly = account?.windows?.firstOrNull(::isAggregateWeeklyWindow)
-            val weeklyLeft = weekly?.remaining() ?: rec?.weeklyRemaining
-            val session = account?.windows?.firstOrNull(::isPrimary5hWindow)
-            val sessionLeft = session?.remaining() ?: rec?.sessionRemaining
-            val weeklyOnly = account?.isWeeklyOnly() ?: (rec?.isWeeklyOnly() == true)
-            var expanded by rememberSaveable(provider) { mutableStateOf(false) }
-            val canExpand = ids.isNotEmpty() || reserve != null
-            val toggle: (() -> Unit)? = if (canExpand) { { expanded = !expanded } } else null
+): List<QuotaChannel> {
+    val recById = order.associateBy { it.accountId }
+    val nextId = order.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }?.accountId
 
-            InstrumentModule(
-                active = activeId != null, accent = brand, onClick = toggle,
-                padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp), spacing = 6.dp,
+    val basePairs: List<Pair<String, Provider>> = if (ui.quotas?.accounts?.isNotEmpty() == true) {
+        ui.quotas.accounts.filter { it.enabled }.map { it.id to it.provider }
+    } else {
+        roster
+    }
+    val stablePairs = providerDisplayOrder.flatMap { provider ->
+        basePairs.filter { it.second == provider }.sortedBy { it.first }
+    }
+    val slots = VerticalQuotaFormatting.slotLetters(stablePairs)
+    val shortLabelsById = HashMap<String, String>(stablePairs.size)
+    for (provider in providerDisplayOrder) {
+        val entries = stablePairs.filter { it.second == provider }.map { (id, _) ->
+            val acc = byId[id]
+            val rec = recById[id]
+            Triple(id, acc?.label ?: rec?.label.orEmpty(), QuotasFormatting.tierLabel(acc, rec))
+        }
+        shortLabelsById.putAll(VerticalQuotaFormatting.assignProviderShortLabels(entries, slots, ui.privacy))
+    }
+
+    return stablePairs.map { (id, provider) ->
+        val acc = byId[id]
+        val rec = recById[id]
+        val weekly = primaryWeeklyWindow(acc, rec)
+        val session = primarySessionWindow(acc, rec)
+        val weeklyOnly = acc?.isWeeklyOnly() ?: (rec?.isWeeklyOnly() == true)
+        val weeklyLeft = weekly?.remaining() ?: rec?.weeklyRemaining
+        val sessionLeft = if (weeklyOnly) null else (session?.remaining() ?: rec?.sessionRemaining)
+        val sessionIdle = !weeklyOnly && (session?.isIdle5h(now) == true)
+        val reserve = ui.quotas.reserveFor(provider)
+        val prot = protectedPercent(reserve, rec)
+        val activeMac = acc?.isActiveLocal ?: (id in legacyActive)
+        val syncFailed = acc?.syncFailed == true
+        val tierLabel = QuotasFormatting.tierLabel(acc, rec)
+        val slot = slots[id] ?: "A"
+        val earliestBankedHours = rec?.earliestBankedExpiryHours
+        val urgent = syncFailed ||
+            (rec?.subscriptionCutoffRisk == true) ||
+            (acc?.bankedResets?.any { it.cutoffBySubscription } == true) ||
+            (earliestBankedHours != null && earliestBankedHours <= 72.0)
+
+        val nearestIso = nearestResetIso(weekly, session, weeklyOnly, sessionIdle, sessionLeft)
+        val bankedBadge = if (earliestBankedHours != null && earliestBankedHours <= 72.0 && (acc?.bankedResets?.isNotEmpty() == true)) {
+            val day = earliestBankedDayBadge(acc, now)
+            if (day != null) "+${acc.bankedResets.size} $day" else "+${acc.bankedResets.size}"
+        } else null
+        val footerText = when {
+            syncFailed -> tr("동기화 오류", "Sync err")
+            bankedBadge != null -> bankedBadge
+            ui.privacy && tierLabel.isNotBlank() -> VerticalQuotaFormatting.compactTier(tierLabel)
+            else -> VerticalQuotaFormatting.compactCountdown(nearestIso, now)
+        }
+
+        QuotaChannel(
+            id = id,
+            provider = provider,
+            account = acc,
+            recommendation = rec,
+            rank = rec?.rank,
+            slotLetter = slot,
+            shortLabel = shortLabelsById[id] ?: slot,
+            isNext = id == nextId,
+            isActiveMac = activeMac,
+            syncFailed = syncFailed,
+            weekly = weekly,
+            session = session,
+            weeklyLeft = weeklyLeft,
+            sessionLeft = sessionLeft,
+            weeklyOnly = weeklyOnly,
+            sessionIdle = sessionIdle,
+            protectedPct = prot,
+            urgent = urgent,
+            nearestCountdown = footerText,
+        )
+    }
+}
+
+@Composable
+internal fun VerticalQuotaConsole(
+    channels: List<QuotaChannel>,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+    ui: QuotasUiState,
+    now: Instant,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val haptics = LocalHapticFeedback.current
+    val fontScale = LocalDensity.current.fontScale
+
+    if (channels.isEmpty()) {
+        InstrumentModule(padding = PaddingValues(16.dp), spacing = 4.dp) {
+            Text(
+                if (ui.loading) tr("쿼터를 불러오는 중…", "Loading quotas…")
+                else tr("연결된 계정이 없습니다.", "No accounts connected."),
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.mutedInk,
+            )
+        }
+        return
+    }
+
+    val colsPerRow = VerticalQuotaFormatting.consoleColumnsPerRow(channels.size, fontScale)
+    val rows = remember(channels, colsPerRow) { channels.chunked(colsPerRow) }
+    val multiRow = rows.size > 1
+    val meterHeight = when {
+        rows.size >= 2 -> 78.dp
+        channels.size <= 3 -> 120.dp
+        else -> 108.dp
+    }
+    val dense = colsPerRow >= 5
+
+    InstrumentModule(padding = PaddingValues(horizontal = 10.dp, vertical = 10.dp), spacing = 8.dp) {
+        rows.forEach { rowChannels ->
+            val centeredNarrow = rows.size == 1 && rowChannels.size <= 2
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = if (centeredNarrow) Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
+                else Arrangement.spacedBy(5.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    InstrumentLabel("0${index + 1}", color = tokens.mutedInk)
-                    HardwareLed(brand, lit = id != null)
-                    InstrumentLabel(provider.name, Modifier.weight(1f))
-                    if (ids.size > 1) InstrumentLabel("×${ids.size}", color = tokens.mutedInk)
-                    if (next?.provider == provider) NextPointer()
-                    if (canExpand) {
-                        Icon(
-                            if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            if (expanded) tr("접기", "Collapse") else tr("계정 펼치기", "Expand accounts"),
-                            Modifier.size(18.dp),
-                        )
-                    }
-                }
-                if (id != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        AccountDisplayName(account?.label ?: rec?.label.orEmpty(), ui.privacy, maskMap, Modifier.weight(1f), 13)
-                        if (activeId != null) {
-                            HardwareLed(StatusColors.Done)
-                            InstrumentLabel(if (id == activeId) "Mac active" else tr("다른 계정 활성", "Other active"))
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Column(Modifier.weight(1.45f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            MeterReadout("7D", pct(weeklyLeft))
-                            LedMeter(weeklyLeft, brand, pin = weekly?.pin(now), protectedPct = protected, compact = true)
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            MeterReadout("5H", if (weeklyOnly) tr("제한 없음", "No cap") else pct(sessionLeft))
-                            if (!weeklyOnly) HorizontalVuBar(sessionLeft, brand)
-                        }
-                    }
-                } else {
-                    Text(
-                        if (ui.loading) tr("불러오는 중…", "Loading…") else tr("연결된 계정 없음", "No account connected"),
-                        style = MaterialTheme.typography.bodySmall, color = tokens.mutedInk,
+                rowChannels.forEach { channel ->
+                    val slotModifier = if (centeredNarrow) Modifier.widthIn(min = 112.dp, max = 148.dp).weight(1f, fill = false).fillMaxHeight()
+                    else Modifier.weight(1f).fillMaxHeight()
+                    VerticalChannelColumn(
+                        channel = channel,
+                        selected = channel.id == selectedId,
+                        dense = dense,
+                        multiRow = multiRow,
+                        meterHeight = meterHeight,
+                        privacy = ui.privacy,
+                        now = now,
+                        modifier = slotModifier,
+                        onClick = {
+                            if (channel.id != selectedId) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(channel.id)
+                            }
+                        },
                     )
                 }
-                if (protected > 0) ProtectedBadge(protected, rec?.eligibleRemainingPct)
-                AnimatedVisibility(visible = expanded && canExpand) {
-                    InstrumentWell(spacing = 8.dp) {
-                        if (protected > 0) {
-                            reserve?.protectedUntil?.let {
-                                Text(tr("보호 종료 ", "Protected until ") + humanTime(it, now), style = MaterialTheme.typography.bodySmall)
-                            }
-                            if (!ui.privacy) reserve?.note?.takeIf { it.isNotBlank() }?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        ids.forEachIndexed { i, accountId ->
-                            if (i > 0) HorizontalDivider(color = tokens.border)
-                            val row = byId[accountId]
-                            val suggestion = recommendations[accountId]
-                            val active = row?.isActiveLocal ?: (accountId in legacyActive)
-                            Column(
-                                Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpenAccount(accountId) }
-                                    .heightIn(min = 48.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (active) HardwareLed(StatusColors.Done)
-                                    AccountDisplayName(row?.label ?: suggestion?.label.orEmpty(), ui.privacy, maskMap, Modifier.weight(1f), 13)
-                                    if (active) InstrumentLabel("Mac")
-                                    if (accountId == next?.accountId) NextPointer()
-                                    Text("›")
-                                }
-                                val week = row?.windows?.firstOrNull(::isAggregateWeeklyWindow)?.remaining() ?: suggestion?.weeklyRemaining
-                                val five = row?.windows?.firstOrNull(::isPrimary5hWindow)?.remaining() ?: suggestion?.sessionRemaining
-                                val only = row?.isWeeklyOnly() ?: (suggestion?.isWeeklyOnly() == true)
-                                InstrumentLabel(listOfNotNull(
-                                    QuotasFormatting.tierLabel(row, suggestion).ifBlank { null },
-                                    "7D ${pct(week)}", if (only) null else "5H ${pct(five)}",
-                                ).joinToString(" · "), color = tokens.mutedInk)
-                                if (!ui.privacy) suggestion?.policyNote?.takeIf { it.isNotBlank() && it != reserve?.note }?.let {
-                                    Text(it, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                            if (row != null) AccountActions(row, ui, write, onActivate, onStart5h)
-                        }
+                if (!centeredNarrow && rowChannels.size < colsPerRow) {
+                    repeat(colsPerRow - rowChannels.size) {
+                        Spacer(Modifier.weight(1f))
                     }
+                }
+            }
+        }
+
+        // Single shared micro-legend below the entire console (zero per-column repetition)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                tr("좌 7D · 우 5H 남은 한도", "Left 7D · Right 5H left"),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.mutedInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr("▸ 시간기준", "▸ Pace"), style = MaterialTheme.typography.labelSmall, color = tokens.mutedInk)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    HardwareLed(StatusColors.Done, size = 6.dp)
+                    Text("Mac", style = MaterialTheme.typography.labelSmall, color = tokens.mutedInk)
                 }
             }
         }
@@ -152,15 +249,433 @@ internal fun ThreeChannelMixerCard(
 }
 
 @Composable
-private fun MeterReadout(window: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        InstrumentLabel(window, color = LocalInstrumentTokens.current.mutedInk)
-        Text(value, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+private fun VerticalChannelColumn(
+    channel: QuotaChannel,
+    selected: Boolean,
+    dense: Boolean,
+    multiRow: Boolean,
+    meterHeight: Dp,
+    privacy: Boolean,
+    now: Instant,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val meterColor = providerMeterColor(channel.provider, tokens.dark)
+    val dangerInk = MaterialTheme.colorScheme.error
+    val sessionExhausted = !channel.weeklyOnly && channel.sessionLeft != null && channel.sessionLeft <= 0.5 && !channel.sessionIdle
+    val weeklyExhausted = channel.weeklyLeft != null && channel.weeklyLeft <= 0.5
+    val rawName = channel.account?.label ?: channel.recommendation?.label.orEmpty()
+    val spokenName = if (privacy) {
+        "${quotaServiceName(channel.provider)} ${channel.slotLetter}"
+    } else {
+        rawName.ifBlank { quotaServiceName(channel.provider) }
+    }
+    val a11y = listOfNotNull(
+        spokenName,
+        if (channel.isNext) tr("1순위 추천", "Recommended next") else channel.rank?.let { "#$it" },
+        if (channel.isActiveMac) tr("Mac 활성", "Active on Mac") else null,
+        if (channel.syncFailed) tr("동기화 실패, 이전 캐시 값", "Sync failed, showing cached values") else null,
+        "7D ${pct(channel.weeklyLeft)}",
+        when {
+            channel.weeklyOnly -> tr("5시간 제한 없음", "No 5h cap")
+            channel.sessionIdle -> tr("5시간 대기", "5h ready")
+            else -> "5H ${pct(channel.sessionLeft)}"
+        },
+        if (channel.protectedPct > 0.0) tr("보호 ${pct(channel.protectedPct)}", "Protected ${pct(channel.protectedPct)}") else null,
+    ).joinToString(", ")
+
+    val shape = RoundedCornerShape(8.dp)
+    val bg = when {
+        selected -> tokens.surface
+        else -> tokens.well.copy(alpha = if (tokens.dark) 0.55f else 0.48f)
+    }
+    val border = when {
+        selected -> BorderStroke(2.dp, tokens.ink)
+        channel.isNext -> BorderStroke(1.5.dp, tokens.signalOrange.copy(alpha = 0.72f))
+        else -> BorderStroke(1.dp, tokens.border)
+    }
+    // Use NEXT when top eligible account is not rank 1 so two columns can never both display "#1".
+    val nextBadgeText = if (channel.rank == 1 || channel.rank == null) "#1" else "NEXT"
+
+    Surface(
+        modifier = modifier
+            .clip(shape)
+            .semantics(mergeDescendants = true) {
+                contentDescription = a11y
+                this.selected = selected
+            }
+            .clickable(role = Role.Tab, onClick = onClick),
+        shape = shape,
+        color = bg,
+        border = border,
+        shadowElevation = if (selected) 2.dp else 0.dp,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = if (dense) 3.dp else 6.dp, vertical = if (multiRow) 6.dp else 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(if (multiRow) 4.dp else 5.dp),
+        ) {
+            // 1. Reserved signifier lane (font-aware min height so all meter baselines stay aligned)
+            Box(Modifier.heightIn(min = 18.dp), contentAlignment = Alignment.Center) {
+                when {
+                    channel.isNext -> Surface(
+                        color = tokens.signalOrange,
+                        contentColor = instrumentTokens(false).ink,
+                        shape = RoundedCornerShape(3.dp),
+                    ) {
+                        Text(
+                            nextBadgeText,
+                            Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            style = MaterialTheme.typography.labelSmall.telemetry(),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    channel.urgent -> Surface(
+                        color = StatusColors.NeedsYou.copy(alpha = 0.2f),
+                        contentColor = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark),
+                        shape = RoundedCornerShape(3.dp),
+                    ) {
+                        Text(
+                            "!",
+                            Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                    channel.rank != null -> Text(
+                        "#${channel.rank}",
+                        fontSize = 10.5.sp,
+                        lineHeight = 12.sp,
+                        color = tokens.mutedInk,
+                        style = MaterialTheme.typography.labelSmall.telemetry(),
+                        maxLines = 1,
+                    )
+                    else -> Text(" ", fontSize = 10.sp, lineHeight = 12.sp)
+                }
+            }
+
+            // 2. Primary 7D percentage readout
+            Text(
+                pct(channel.weeklyLeft),
+                fontSize = if (dense) 13.sp else 15.sp,
+                lineHeight = if (dense) 15.sp else 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = when {
+                    weeklyExhausted -> dangerInk
+                    channel.weeklyLeft == null || channel.syncFailed -> tokens.mutedInk
+                    else -> tokens.ink
+                },
+                maxLines = 1,
+                softWrap = false,
+                style = MaterialTheme.typography.labelLarge.telemetry(),
+            )
+
+            // 3. Asymmetric vertical segmented LED bars (7D primary + 5H slim VU)
+            VerticalMeterPair(
+                weeklyRemaining = channel.weeklyLeft,
+                sessionRemaining = channel.sessionLeft,
+                color = meterColor,
+                height = meterHeight,
+                primaryWidth = if (dense) 15.dp else 19.dp,
+                secondaryWidth = if (dense) 7.dp else 9.dp,
+                weeklyPin = channel.weekly?.pin(now),
+                sessionPin = if (channel.sessionIdle) null else channel.session?.pin(now),
+                protectedPct = channel.protectedPct,
+                weeklyOnly = channel.weeklyOnly,
+                sessionIdle = channel.sessionIdle,
+                stale = channel.syncFailed,
+                showPinGutter = true,
+            )
+
+            // 4. Always-visible 5H readout (explicit red when exhausted so full 7D never misleads!)
+            val sessionLabel = when {
+                channel.weeklyOnly -> "5h ∞"
+                sessionExhausted -> "5h 0%"
+                channel.sessionIdle -> if (dense) tr("대기", "RDY") else tr("5h 대기", "5h RDY")
+                channel.sessionLeft == null -> "5h —"
+                else -> "5h ${channel.sessionLeft.roundToInt()}%"
+            }
+            Text(
+                sessionLabel,
+                fontSize = 10.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = if (sessionExhausted) FontWeight.Bold else FontWeight.Medium,
+                color = if (sessionExhausted) dangerInk else tokens.mutedInk,
+                maxLines = 1,
+                softWrap = false,
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+            )
+
+            // 5. Provider emblem + Mac active LED + short readable identity + always-reserved timer line
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            ) {
+                QuotaEmblem(channel.provider, size = 13.dp)
+                if (channel.isActiveMac) {
+                    HardwareLed(StatusColors.Done, size = 7.dp)
+                }
+            }
+            Text(
+                channel.shortLabel,
+                fontSize = if (dense) 11.sp else 11.5.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                channel.nearestCountdown.ifBlank { "\u00A0" },
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                color = if (channel.urgent) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.mutedInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+            )
+        }
     }
 }
 
 @Composable
-private fun NextPointer() {
+internal fun SelectedChannelInspector(
+    channels: List<QuotaChannel>,
+    selectedIndex: Int,
+    onSelect: (String) -> Unit,
+    ui: QuotasUiState,
+    maskMap: Map<String, String>,
+    now: Instant,
+    write: Boolean,
+    onActivate: (Provider, String) -> Unit,
+    onStart5h: (String, String) -> Unit,
+    onOpenAccount: (String) -> Unit,
+) {
+    val channel = channels.getOrNull(selectedIndex) ?: return
+    val tokens = LocalInstrumentTokens.current
+    val haptics = LocalHapticFeedback.current
+    val dangerInk = MaterialTheme.colorScheme.error
+
+    InstrumentModule(
+        active = false,
+        accent = providerMeterColor(channel.provider, tokens.dark),
+        padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        spacing = 7.dp,
+    ) {
+        // Header row: provider emblem + full account name + NEXT/Mac + ‹ › step buttons
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuotaEmblem(channel.provider, size = 18.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (channel.isNext) NextPointer()
+                    else channel.rank?.let {
+                        Text("#$it", style = MaterialTheme.typography.labelSmall.telemetry(), color = tokens.mutedInk, fontWeight = FontWeight.Bold)
+                    }
+                    Text(
+                        listOfNotNull(
+                            quotaServiceName(channel.provider),
+                            QuotasFormatting.tierLabel(channel.account, channel.recommendation).ifBlank { null },
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.mutedInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (channel.isActiveMac) {
+                        HardwareLed(StatusColors.Done, size = 7.dp)
+                        Text("Mac", style = MaterialTheme.typography.labelSmall, color = StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark), fontWeight = FontWeight.SemiBold)
+                    }
+                    if (channel.syncFailed) {
+                        Text(tr("동기화 실패", "Stale"), style = MaterialTheme.typography.labelSmall, color = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                val rawLabel = channel.account?.label ?: channel.recommendation?.label.orEmpty()
+                if (ui.privacy) {
+                    val masked = maskMap[rawLabel.trim()] ?: QuotasFormatting.maskLabel(rawLabel, true)
+                    Text(
+                        listOfNotNull("${quotaServiceName(channel.provider)} ${channel.slotLetter}", masked.ifBlank { null }).joinToString(" · "),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    AccountDisplayName(
+                        rawLabel = rawLabel,
+                        privacy = false,
+                        maskMap = maskMap,
+                        fontSizeSp = 14,
+                    )
+                }
+            }
+            if (channels.size > 1) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(
+                        onClick = {
+                            val prev = (selectedIndex - 1 + channels.size) % channels.size
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(channels[prev].id)
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, tr("이전 계정", "Previous account"), Modifier.size(18.dp))
+                    }
+                    IconButton(
+                        onClick = {
+                            val nextIdx = (selectedIndex + 1) % channels.size
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(channels[nextIdx].id)
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, tr("다음 계정", "Next account"), Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        // Key Crossfade strictly on channel.id so live countdown ticks never re-fade the card!
+        Crossfade(targetState = channel.id, animationSpec = tween(120), label = "inspector") { targetId ->
+            val ch = channels.firstOrNull { it.id == targetId } ?: channel
+            InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 4.dp) {
+                val weeklyPin = ch.weekly?.pin(now)
+                val behindPace = weeklyPin != null && ch.weeklyLeft != null && ch.weeklyLeft.roundToInt() < weeklyPin - 4
+                InspectorMetricRow(
+                    tag = "7D",
+                    value = pct(ch.weeklyLeft),
+                    valueColor = if (ch.weeklyLeft != null && ch.weeklyLeft <= 0.5) dangerInk else tokens.ink,
+                    detail = listOfNotNull(
+                        if (ch.syncFailed) tr("이전 캐시", "Cached") else null,
+                        ch.weekly?.resetsAt?.let { humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")" },
+                        if (behindPace) tr("기준 $weeklyPin%", "pace $weeklyPin%") else null,
+                    ).joinToString(" · ").ifBlank { tr("주간 리셋 정보 없음", "No weekly reset info") },
+                    detailColor = if (behindPace || ch.syncFailed) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.mutedInk,
+                )
+
+                val sessionExhausted = !ch.weeklyOnly && ch.sessionLeft != null && ch.sessionLeft <= 0.5 && !ch.sessionIdle
+                val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true) && !ch.weeklyOnly
+                val sessionVal = when {
+                    ch.weeklyOnly -> tr("제한 없음", "No cap")
+                    ch.sessionIdle -> tr("100% 대기", "100% RDY")
+                    sessionExhausted -> tr("0% 소진", "0% Exhausted")
+                    else -> pct(ch.sessionLeft)
+                }
+                val sessionDetail = when {
+                    ch.weeklyOnly -> tr("5시간 제한 없는 요금제", "Weekly-only plan")
+                    ch.sessionIdle -> if (canStart5h) tr("아직 미시작 · 5h 시작으로 타이머 개시", "Idle · Tap Start 5h to begin clock")
+                    else tr("5시간 타이머 미시작", "5h clock not started")
+                    else -> ch.session?.resetsAt?.let {
+                        humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")"
+                    } ?: tr("5시간 세션 한도", "5h rolling window")
+                }
+                InspectorMetricRow(
+                    tag = "5H",
+                    value = sessionVal,
+                    valueColor = if (sessionExhausted) dangerInk else tokens.ink,
+                    detail = sessionDetail,
+                    detailColor = if (sessionExhausted) dangerInk else tokens.mutedInk,
+                )
+
+                // Always reserve this 3rd line so switching between channels never jumps height!
+                val est = ch.account?.tokenEstimate
+                val valueUsd = est?.totalAvailableValueUsd ?: ch.recommendation?.totalAvailableValueUsd
+                val valueTok = est?.totalAvailableTokens ?: ch.recommendation?.totalAvailableTokens
+                val usdText = valueUsd?.takeIf { it.isFinite() && it > 0.0 }?.let {
+                    "$" + NumberFormat.getNumberInstance(Locale.US).apply {
+                        maximumFractionDigits = if (it >= 100.0) 0 else 1
+                        minimumFractionDigits = 0
+                    }.format(it)
+                }
+                val tokText = valueTok?.takeIf { it > 0uL }?.let { "${QuotasFormatting.tokens(it)} tok" }
+                val bankedCount = ch.account?.bankedResets?.size ?: ch.recommendation?.bankedCount ?: 0
+                val bankedBadge = if (bankedCount > 0) {
+                    val d = earliestBankedDayBadge(ch.account, now)?.let { " $it" }.orEmpty()
+                    tr("리셋권 ${bankedCount}장$d", "$bankedCount resets$d")
+                } else null
+                val protBadge = if (ch.protectedPct > 0.0) {
+                    val elig = ch.recommendation?.eligibleRemainingPct?.let { " · " + tr("가용 ${pct(it)}", "elig ${pct(it)}") }.orEmpty()
+                    tr("보호 ${pct(ch.protectedPct)}$elig", "Protected ${pct(ch.protectedPct)}$elig")
+                } else null
+                val contextLine = listOfNotNull(usdText, tokText, bankedBadge, protBadge)
+                    .joinToString(" · ")
+                    .ifBlank { "\u00A0" }
+                Text(
+                    contextLine,
+                    style = MaterialTheme.typography.labelSmall.telemetry(),
+                    color = tokens.mutedInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Actions live OUTSIDE Crossfade so controls always bind immediately to the current channel!
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 40.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.weight(1f)) {
+                if (channel.account != null) {
+                    AccountActions(channel.account, ui, write, onActivate, onStart5h)
+                }
+            }
+            InstrumentKey(
+                onClick = { onOpenAccount(channel.id) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(tr("상세 ›", "Details ›"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorMetricRow(
+    tag: String,
+    value: String,
+    valueColor: Color,
+    detail: String,
+    detailColor: Color,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        InstrumentLabel(tag, Modifier.widthIn(min = 24.dp), color = LocalInstrumentTokens.current.mutedInk)
+        Text(
+            value,
+            style = MaterialTheme.typography.labelLarge.telemetry(),
+            fontWeight = FontWeight.Bold,
+            color = valueColor,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Text(
+            detail,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = detailColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+        )
+    }
+}
+
+@Composable
+internal fun NextPointer() {
     Surface(
         color = LocalInstrumentTokens.current.signalOrange, contentColor = instrumentTokens(false).ink,
         shape = RoundedCornerShape(3.dp),
@@ -185,30 +700,42 @@ internal fun ProtectedBadge(protected: Double, eligible: Double?) {
 }
 
 @Composable
-internal fun AutoRedeemStatusCard(status: RemoteAutoRedeemStatus, now: Instant, privacy: Boolean) {
+internal fun AutoRedeemStatusCard(
+    status: RemoteAutoRedeemStatus,
+    now: Instant,
+    privacy: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
     val skip = status.nextSkipReason?.takeIf { it.isNotBlank() }
     val trigger = QuotasFormatting.instant(status.nextTriggerAt)
     val minutes = trigger?.let { Duration.between(now, it).seconds.coerceAtLeast(0) }
         ?.let { (it + 59) / 60 }
     val attempt = when {
-        skip != null -> if (privacy) tr("다음 시도 건너뜀", "Skipping next attempt") else skip.replace('_', ' ')
+        skip != null -> if (privacy) tr("건너뜀", "Skipped") else skip.replace('_', ' ')
         minutes == null -> null
-        minutes == 0L -> tr("시도 예정", "Attempt due")
-        else -> tr("${minutes}분 후 시도", "Next attempt in ${minutes}m")
+        minutes == 0L -> tr("곧 시도", "Due")
+        else -> tr("${minutes}분 후", "in ${minutes}m")
     }
-    InstrumentModule(padding = PaddingValues(12.dp), spacing = 5.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            HardwareLed(if (skip != null) StatusColors.NeedsYou else StatusColors.Done, lit = status.armedCount > 0)
+    InstrumentModule(
+        modifier = modifier,
+        padding = PaddingValues(if (compact) 10.dp else 12.dp),
+        spacing = if (compact) 3.dp else 5.dp,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            HardwareLed(if (skip != null) StatusColors.NeedsYou else StatusColors.Done, lit = status.armedCount > 0, size = 7.dp)
             InstrumentLabel("AutoRedeem")
-            status.nextProvider?.let { InstrumentLabel(it.name, color = LocalInstrumentTokens.current.mutedInk) }
+            if (!compact) status.nextProvider?.let { InstrumentLabel(it.name, color = LocalInstrumentTokens.current.mutedInk) }
         }
         Text(
             listOfNotNull(
                 tr("대기 ×${status.armedCount}", "Armed ×${status.armedCount}"), attempt,
-                status.lastAttemptOutcome?.takeIf { it.isNotBlank() }?.let { if (privacy) null else it.replace('_', ' ') },
-                if (status.keepAwakeActive) tr("Mac 깨어 있음", "Mac awake") else null,
+                if (!compact) status.lastAttemptOutcome?.takeIf { it.isNotBlank() }?.let { if (privacy) null else it.replace('_', ' ') } else null,
+                if (status.keepAwakeActive) tr("Mac 깨어있음", "Awake") else null,
             ).joinToString(" · "),
-            style = MaterialTheme.typography.bodyMedium,
+            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            maxLines = if (compact) 1 else 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -730,11 +730,10 @@ fun QuotasScreen(
                     write = write,
                     filter = focusedAccountFilter,
                     onFilterChange = { focusedAccountFilter = it },
-                    expandedAccountId = expandedAccountId ?: roster.firstOrNull()?.first,
+                    expandedAccountId = expandedAccountId,
                     jumpRequestSeq = jumpRequestSeq,
                     onToggleExpand = { id ->
-                        val cur = expandedAccountId ?: roster.firstOrNull()?.first
-                        expandedAccountId = if (cur == id) "" else id
+                        expandedAccountId = if (expandedAccountId == id) null else id
                     },
                     onShowPaceLegend = { showPaceLegend = true },
                     onRefreshAccount = onRefreshAccount,
@@ -773,16 +772,49 @@ fun QuotasScreen(
         )
     }
     if (showPaceLegend) {
+        val tokens = LocalInstrumentTokens.current
         AlertDialog(
             onDismissRequest = { showPaceLegend = false },
-            title = { Text(tr("남은 시간 기준선 안내", "Remaining-time pace guide"), fontWeight = FontWeight.Bold) },
+            title = { Text(tr("세로 한도 막대 안내", "Vertical quota bar guide"), fontWeight = FontWeight.Bold) },
             text = {
-                Text(
-                    tr(
-                        "막대 아래의 삼각형(▲)은 리셋까지 남은 시간의 비율입니다.\n\n• 잔여 한도가 삼각형보다 왼쪽에 있으면 남은 기간보다 빠르게 소진 중이며, 빗금 구간이 그 차이를 보여줍니다.\n• 잔여 한도가 삼각형보다 오른쪽이면 여유 있게 사용 중입니다.\n\n아래 괄호와 반대 방향 빗금은 Mac에서 보호한 한도입니다.",
-                        "The triangle below the meter marks the share of time left until reset.\n\n• If remaining quota is left of the triangle, you are burning faster than an even pace (shown by diagonal amber stripes).\n• Right of the triangle means you are ahead of pace.\n\nThe bracket and reverse stripes show the capacity protected on your Mac.",
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            VerticalLedMeter(
+                                remaining = 78.0,
+                                color = providerMeterColor(Provider.Antigravity, tokens.dark),
+                                barWidth = 22.dp,
+                                barHeight = 84.dp,
+                                pin = 55,
+                                showPinGutter = true,
+                            )
+                            Text(tr("여유 있음", "Ahead of pace"), style = type.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            VerticalLedMeter(
+                                remaining = 42.0,
+                                color = providerMeterColor(Provider.Claude, tokens.dark),
+                                barWidth = 22.dp,
+                                barHeight = 84.dp,
+                                pin = 70,
+                                protectedPct = 20.0,
+                                showPinGutter = true,
+                            )
+                            Text(tr("빠른 소진 · 보호", "Fast · Protected"), style = type.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Text(
+                        tr(
+                            "막대는 아래(0%)에서 위(100%)로 채워지며, 높을수록 남은 한도가 많습니다.\n\n• 굵은 왼쪽 막대는 7일 주간 한도(7D), 얇은 오른쪽 막대는 5시간 한도(5H)입니다.\n• 삼각형(▸)은 리셋까지 남은 시간 비율입니다. 막대가 삼각형 아래에 있으면 남은 기간보다 빠르게 소진 중(주황 빗금)입니다.\n• 하단 반대 빗금 구간은 Mac에서 보호한 용량이며, 5H 0%는 빨간 바닥선, 대기 중은 빈 테두리, 무제한은 ∞로 표시됩니다.",
+                            "Bars fill bottom-up (0% empty to 100% full) — taller means more quota left.\n\n• Wide left bar = 7d weekly quota (7D); slim right bar = 5h session (5H).\n• The triangle (▸) marks the share of time remaining until reset. Fill below the triangle means burning faster than an even pace (amber stripes).\n• Reverse stripes at the bottom mark capacity protected on Mac. Red base = 0% exhausted, hollow outline = idle 5h ready, ∞ = no 5h cap.",
+                        ),
+                        style = type.bodySmall,
                     )
-                )
+                }
             },
             confirmButton = { TextButton({ showPaceLegend = false }) { Text(tr("확인", "Got it")) } },
         )
@@ -833,71 +865,140 @@ private fun OverviewPage(
         }
         issue?.let { account to it }
     }
+    val channels = remember(ui, order, roster, byId, legacyActive, now) {
+        buildStableQuotaChannels(ui, order, roster, byId, legacyActive, now)
+    }
+    var selectedChannelId by rememberSaveable { mutableStateOf<String?>(null) }
+    val defaultChannelId = remember(channels) {
+        channels.firstOrNull { it.isNext }?.id
+            ?: channels.firstOrNull { it.isActiveMac }?.id
+            ?: channels.firstOrNull()?.id
+    }
+    val activeSelectedId = selectedChannelId?.takeIf { id -> channels.any { it.id == id } } ?: defaultChannelId
+    val selectedIndex = channels.indexOfFirst { it.id == activeSelectedId }.coerceAtLeast(0)
+    val autoRedeem = quotas?.autoRedeemStatus?.takeIf { it.armedCount > 0 || it.keepAwakeActive }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         state = listState,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item(key = "mixer") {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                InstrumentLabel(tr("3채널 믹서", "3-channel mixer"), Modifier.semantics { heading() })
-                HardwareLed(StatusColors.Done, lit = online)
+        item(key = "vertical_console") {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                InstrumentLabel(tr("남은 한도", "Remaining quota"), Modifier.semantics { heading() })
+                HardwareLed(StatusColors.Done, lit = online, size = 7.dp)
                 Text(
                     if (online) relativeSync(lastSynced, now) else tr("오프라인", "Offline"),
                     Modifier.weight(1f), style = type.bodySmall, color = if (online) colors.onSurfaceVariant else colors.error,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                IconButton(onClick = onShowPaceLegend) {
-                    Icon(Icons.AutoMirrored.Filled.HelpOutline, tr("기준선 안내", "Pace guide"), Modifier.size(18.dp))
+                IconButton(onClick = onShowPaceLegend, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.HelpOutline, tr("세로 막대 안내", "Bar guide"), Modifier.size(18.dp))
                 }
             }
-            ThreeChannelMixerCard(
-                ui, order, roster, byId, legacyActive, maskMap, now, write,
-                onActivateAccount, onStart5h, onJumpToAccount,
+            VerticalQuotaConsole(
+                channels = channels,
+                selectedId = activeSelectedId,
+                onSelect = { selectedChannelId = it },
+                ui = ui,
+                now = now,
             )
         }
-        if (quotas != null) {
-            item(key = "next_deadline") {
-                InstrumentModule(onClick = onJumpToDeadlines, padding = PaddingValues(12.dp), spacing = 5.dp) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        InstrumentLabel(tr("다음 일정", "Next deadline"), Modifier.weight(1f))
-                        next?.let { TnumText(humanTime(it.event.at, now), style = type.labelMedium) }
-                        Text("›")
-                    }
-                    if (next == null) {
-                        Caption(tr("30일 내 일정이 없습니다.", "No deadlines in the next 30 days."))
-                    } else {
-                        val event = next.event
-                        val label = byId[event.accountId]?.label ?: event.accountLabel
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            HardwareLed(markerColor(event.kind))
-                            Text(eventLabel(event.kind), style = type.bodyMedium)
-                            if (label.isNotBlank()) AccountDisplayName(label, ui.privacy, maskMap, Modifier.weight(1f), 13)
-                        }
-                    }
-                }
+        if (channels.isNotEmpty()) {
+            item(key = "selected_inspector") {
+                SelectedChannelInspector(
+                    channels = channels,
+                    selectedIndex = selectedIndex,
+                    onSelect = { selectedChannelId = it },
+                    ui = ui,
+                    maskMap = maskMap,
+                    now = now,
+                    write = write,
+                    onActivate = onActivateAccount,
+                    onStart5h = onStart5h,
+                    onOpenAccount = onJumpToAccount,
+                )
             }
-            quotas.autoRedeemStatus?.takeIf { it.armedCount > 0 || it.keepAwakeActive }?.let { status ->
-                item(key = "auto_redeem") { AutoRedeemStatusCard(status, now, ui.privacy) }
+        }
+        if (quotas != null) {
+            item(key = "telemetry_strip") {
+                if (autoRedeem != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NextDeadlineCard(next, byId, ui.privacy, maskMap, now, onJumpToDeadlines, Modifier.weight(1.15f), compact = true)
+                        AutoRedeemStatusCard(autoRedeem, now, ui.privacy, Modifier.weight(0.85f), compact = true)
+                    }
+                } else {
+                    NextDeadlineCard(next, byId, ui.privacy, maskMap, now, onJumpToDeadlines, Modifier.fillMaxWidth(), compact = false)
+                }
             }
         }
         if (exceptions.isNotEmpty()) {
             item(key = "exceptions") {
-                InstrumentModule(spacing = 4.dp) {
+                InstrumentModule(padding = PaddingValues(12.dp), spacing = 4.dp) {
                     InstrumentLabel(tr("확인 필요", "Needs attention"), color = amber())
                     exceptions.forEach { (account, issue) ->
                         Row(
-                            Modifier.fillMaxWidth().clickable { onJumpToAccount(account.id) }.heightIn(min = 48.dp),
+                            Modifier.fillMaxWidth().clickable { onJumpToAccount(account.id) }.heightIn(min = 44.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             HardwareLed(StatusColors.NeedsYou)
                             Column(Modifier.weight(1f)) {
                                 AccountDisplayName(account.label, ui.privacy, maskMap, fontSizeSp = 13)
-                                Caption(issue)
+                                Caption(issue, maxLines = 1)
                             }
                             Text("›")
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NextDeadlineCard(
+    next: Deadline?,
+    byId: Map<String, RemoteAccountCard>,
+    privacy: Boolean,
+    maskMap: Map<String, String>,
+    now: Instant,
+    onJumpToDeadlines: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    InstrumentModule(
+        modifier = modifier,
+        onClick = onJumpToDeadlines,
+        padding = PaddingValues(if (compact) 10.dp else 12.dp),
+        spacing = if (compact) 3.dp else 5.dp,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            InstrumentLabel(tr("다음 일정", "Next deadline"), Modifier.weight(1f))
+            if (!compact) next?.let { TnumText(humanTime(it.event.at, now), style = type.labelMedium) }
+            Text("›")
+        }
+        if (next == null) {
+            Caption(tr("30일 내 일정 없음", "No deadlines in 30d"), maxLines = 1)
+        } else {
+            val event = next.event
+            val label = byId[event.accountId]?.label ?: event.accountLabel
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HardwareLed(markerColor(event.kind), size = 7.dp)
+                if (compact) {
+                    Text(
+                        "${eventLabel(event.kind)} · ${VerticalQuotaFormatting.compactCountdown(event.at, now)}",
+                        style = type.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(eventLabel(event.kind), style = type.bodyMedium, maxLines = 1)
+                    if (label.isNotBlank()) AccountDisplayName(label, privacy, maskMap, Modifier.weight(1f), 13)
                 }
             }
         }
@@ -1138,54 +1239,154 @@ private fun AccountAccordionCard(
     var showExtraWindows by rememberSaveable(acc.id) { mutableStateOf(false) }
     var showBankedList by rememberSaveable(acc.id) { mutableStateOf(false) }
 
-    val brand = acc.provider.brand
+    val tokens = LocalInstrumentTokens.current
+    val brand = providerMeterColor(acc.provider, tokens.dark)
+    val recommendation = ui.quotas?.recommendations?.firstOrNull { it.accountId == acc.id }
+    val nextAccountId = ui.quotas?.recommendations
+        ?.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }
+        ?.minByOrNull { it.rank }
+        ?.accountId
     val weeklyOnly = acc.isWeeklyOnly()
-    val session = acc.windows.firstOrNull(::isPrimary5hWindow)
-    val weekly = acc.windows.firstOrNull(::isAggregateWeeklyWindow)
+    val session = primarySessionWindow(acc, recommendation)
+    val weekly = primaryWeeklyWindow(acc, recommendation)
     val extra = acc.windows.filter { it !== session && it !== weekly }
     val estimate = acc.tokenEstimate
     val pace = estimate.burnPace
 
-    val recommendation = ui.quotas?.recommendations?.firstOrNull { it.accountId == acc.id }
-    val protected = protectedPercent(ui.quotas.reserveFor(acc.provider), recommendation)
-    InstrumentModule(active = acc.isActiveLocal, accent = brand, onClick = onToggleExpand) {
-        AccountCardHeader(
-            provider = acc.provider,
-            rank = rank,
-            rawLabel = acc.label,
-            tierLabel = acc.tierLabel,
-            privacy = ui.privacy,
-            maskMap = maskMap,
-            active = acc.isActiveLocal,
-            expanded = expanded,
-        )
+    val reserve = ui.quotas.reserveFor(acc.provider)
+    val protected = protectedPercent(reserve, recommendation)
+    val weeklyLeft = weekly?.remaining() ?: recommendation?.weeklyRemaining
+    val sessionLeft = if (weeklyOnly) null else (session?.remaining() ?: recommendation?.sessionRemaining)
+    val sessionIdle = !weeklyOnly && (session?.isIdle5h(now) == true)
+    val sessionExhausted = !weeklyOnly && sessionLeft != null && sessionLeft <= 0.5 && !sessionIdle
+    val isTopNext = acc.id == nextAccountId
 
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (weeklyOnly && acc.provider == Provider.Claude) No5hCapBadge()
-            val renewText = (if (acc.autoRenew) tr("자동 갱신", "Auto-renews") else tr("구독 종료", "Ends")) +
-                acc.renewalDaysLeft?.let { " ${QuotasFormatting.dayBadge(it)}" }.orEmpty()
-            StatusTag(renewText, if (acc.autoRenew) AgentInboxStatus.Idle else AgentInboxStatus.NeedsYou)
+    InstrumentModule(
+        active = isTopNext && !expanded,
+        accent = brand,
+        onClick = onToggleExpand,
+        padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        spacing = 8.dp,
+    ) {
+        if (!expanded) {
+            // Compact ~80dp row with miniature vertical twin meter on the left so 6-8 accounts fit at once!
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VerticalMeterPair(
+                    weeklyRemaining = weeklyLeft,
+                    sessionRemaining = sessionLeft,
+                    color = brand,
+                    height = 54.dp,
+                    primaryWidth = 12.dp,
+                    secondaryWidth = 6.dp,
+                    weeklyPin = weekly?.pin(now),
+                    protectedPct = protected,
+                    weeklyOnly = weeklyOnly,
+                    sessionIdle = sessionIdle,
+                    stale = acc.syncFailed,
+                    compact = true,
+                    showPinGutter = false,
+                    modifier = Modifier.width(28.dp),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isTopNext) NextPointer()
+                        else rank?.let {
+                            TnumText("#$it", style = type.labelSmall, color = quotaBrandInk(acc.provider, tokens.dark), fontWeight = FontWeight.Bold)
+                        }
+                        AccountDisplayName(acc.label, ui.privacy, maskMap, Modifier.weight(1f), fontSizeSp = 14)
+                        if (acc.isActiveLocal) HardwareLed(StatusColors.Done, size = 7.dp)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        QuotaEmblem(acc.provider, size = 12.dp)
+                        Text(
+                            listOfNotNull(
+                                quotaServiceName(acc.provider),
+                                acc.tierLabel.ifBlank { null },
+                            ).joinToString(" · "),
+                            style = type.bodySmall,
+                            color = tokens.mutedInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (acc.bankedResets.isNotEmpty()) {
+                            StatusTag(tr("리셋권 ${acc.bankedResets.size}", "+${acc.bankedResets.size}"))
+                        }
+                        if (!acc.autoRenew && (acc.renewalDaysLeft ?: Long.MAX_VALUE) <= 14) {
+                            StatusTag(tr("종료 ", "Ends ") + QuotasFormatting.dayBadge(acc.renewalDaysLeft ?: 0), AgentInboxStatus.NeedsYou)
+                        }
+                        if (acc.syncFailed) StatusTag(tr("동기화 오류", "Stale"), AgentInboxStatus.NeedsYou)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TnumText("7D ${pct(weeklyLeft)}", style = type.labelMedium)
+                        Text(
+                            when {
+                                weeklyOnly -> "5H ∞"
+                                sessionExhausted -> tr("5H 소진", "5H 0%")
+                                sessionIdle -> tr("5H 대기", "5H RDY")
+                                else -> "5H ${pct(sessionLeft)}"
+                            },
+                            style = type.labelMedium.telemetry(),
+                            fontWeight = if (sessionExhausted) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sessionExhausted) colors.error else tokens.mutedInk,
+                            maxLines = 1,
+                        )
+                        val nearestIso = nearestResetIso(weekly, session, weeklyOnly, sessionIdle, sessionLeft)
+                        val cd = VerticalQuotaFormatting.compactCountdown(nearestIso, now)
+                        if (cd.isNotBlank()) {
+                            Text(cd, style = type.labelSmall.telemetry(), color = tokens.mutedInk, maxLines = 1)
+                        }
+                    }
+                }
+                Icon(Icons.Default.ExpandMore, tr("펼치기", "Expand"), tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            }
+        } else {
+            AccountCardHeader(
+                provider = acc.provider,
+                rank = rank,
+                rawLabel = acc.label,
+                tierLabel = acc.tierLabel,
+                privacy = ui.privacy,
+                maskMap = maskMap,
+                active = acc.isActiveLocal,
+                expanded = true,
+            )
 
-            acc.extraCreditsBalance?.takeIf { it > 0 }?.let { bal ->
-                val credit = if (acc.provider == Provider.Claude) usd(bal) else number(bal, 0)
-                StatusTag((if (acc.extraCreditsIsPrepaid) tr("선불 ", "Prepaid ") else tr("크레딧 ", "Credits ")) + credit)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (weeklyOnly && acc.provider == Provider.Claude) No5hCapBadge()
+                val renewText = (if (acc.autoRenew) tr("자동 갱신", "Auto-renews") else tr("구독 종료", "Ends")) +
+                    acc.renewalDaysLeft?.let { " ${QuotasFormatting.dayBadge(it)}" }.orEmpty()
+                StatusTag(renewText, if (acc.autoRenew) AgentInboxStatus.Idle else AgentInboxStatus.NeedsYou)
+
+                acc.extraCreditsBalance?.takeIf { it > 0 }?.let { bal ->
+                    val credit = if (acc.provider == Provider.Claude) usd(bal) else number(bal, 0)
+                    StatusTag((if (acc.extraCreditsIsPrepaid) tr("선불 ", "Prepaid ") else tr("크레딧 ", "Credits ")) + credit)
+                }
+                acc.manualPromoCreditsUsd?.takeIf { it > 0 }?.let {
+                    StatusTag(tr("프로모션 ${usd(it)}", "Promo ${usd(it)}"))
+                }
+                acc.perks?.takeIf { it.isNotEmpty() }?.let { PerksBadge(it, acc.tierLabel) }
+                if (acc.syncFailed) StatusTag(tr("동기화 실패", "Sync failed"), AgentInboxStatus.NeedsYou)
             }
-            acc.manualPromoCreditsUsd?.takeIf { it > 0 }?.let {
-                StatusTag(tr("프로모션 ${usd(it)}", "Promo ${usd(it)}"))
+
+            if (!weeklyOnly && session != null) {
+                WindowRail(session, sessionSummaryText(session, now), now, brand)
             }
-            acc.perks?.takeIf { it.isNotEmpty() }?.let { PerksBadge(it, acc.tierLabel) }
-            if (acc.bankedResets.isNotEmpty() && !expanded) {
-                StatusTag(tr("리셋권 ${acc.bankedResets.size}장", "${acc.bankedResets.size} resets"))
+            weekly?.let { WindowRail(it, tr("7일 주간 한도", "7d weekly quota"), now, brand, protected) }
+            if (protected > 0.0) {
+                ProtectedBadge(protected, recommendation?.eligibleRemainingPct)
+                reserve?.protectedUntil?.let { Caption(tr("보호 종료 ", "Protected until ") + humanTime(it, now), maxLines = 1) }
+                if (!ui.privacy) {
+                    reserve?.note?.takeIf { it.isNotBlank() }?.let { Caption(it, maxLines = 2) }
+                    recommendation?.policyNote?.takeIf { it.isNotBlank() && it != reserve?.note }?.let { Caption(it, maxLines = 2) }
+                }
             }
-            if (acc.syncFailed) StatusTag(tr("동기화 실패", "Sync failed"), AgentInboxStatus.NeedsYou)
+            if (acc.windows.isEmpty()) Caption(tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."))
         }
-
-        if (!weeklyOnly && session != null) {
-            WindowRail(session, sessionSummaryText(session, now), now, brand)
-        }
-        weekly?.let { WindowRail(it, tr("7일 주간 한도", "7d weekly quota"), now, brand, protected) }
-        if (protected > 0.0) ProtectedBadge(protected, recommendation?.eligibleRemainingPct)
-        if (acc.windows.isEmpty()) Caption(tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."))
 
         AnimatedVisibility(visible = expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {

@@ -2,6 +2,10 @@ package com.nocap.mobile
 
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.QuotasFormatting
+import com.nocap.mobile.ui.quotas.VerticalQuotaFormatting
+import com.nocap.mobile.ui.quotas.nearestResetIso
+import com.nocap.mobile.ui.quotas.primarySessionWindow
+import com.nocap.mobile.ui.quotas.primaryWeeklyWindow
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -223,5 +227,85 @@ class QuotasFormattingTest {
                 "resets_monthly":true,"requires_claim":true,"claimed":true,"estimated_monthly_usd":10.0}],"""
         ).perks!!.single()
         assertEquals(RemotePerk("google_api_credits", "Credits", "Monthly", "caveat", true, true, true, 10.0), full)
+    }
+
+    @Test fun verticalConsoleColumnMathAdaptsToAccountCountAndFontScale() {
+        assertEquals(1, VerticalQuotaFormatting.consoleColumnsPerRow(1))
+        assertEquals(3, VerticalQuotaFormatting.consoleColumnsPerRow(3))
+        assertEquals(5, VerticalQuotaFormatting.consoleColumnsPerRow(5))
+        assertEquals(3, VerticalQuotaFormatting.consoleColumnsPerRow(5, fontScale = 1.15f))
+        assertEquals(3, VerticalQuotaFormatting.consoleColumnsPerRow(6))
+        assertEquals(4, VerticalQuotaFormatting.consoleColumnsPerRow(7))
+        assertEquals(4, VerticalQuotaFormatting.consoleColumnsPerRow(8))
+        assertEquals(3, VerticalQuotaFormatting.consoleColumnsPerRow(7, fontScale = 1.4f))
+    }
+
+    @Test fun verticalChannelLabelsDisambiguateSiblingsAndMaskInPrivacyMode() {
+        // Stable by account ID even when input order changes on refresh!
+        val slotsOrder1 = VerticalQuotaFormatting.slotLetters(
+            listOf("c2" to Provider.Codex, "c1" to Provider.Codex, "cl1" to Provider.Claude)
+        )
+        val slotsOrder2 = VerticalQuotaFormatting.slotLetters(
+            listOf("c1" to Provider.Codex, "cl1" to Provider.Claude, "c2" to Provider.Codex)
+        )
+        assertEquals(slotsOrder1, slotsOrder2)
+        assertEquals("A", slotsOrder1["c1"])
+        assertEquals("B", slotsOrder1["c2"])
+        assertEquals("A", slotsOrder1["cl1"])
+
+        // Single account in provider shows clean tier; privacy always returns slot letter (zero PII!)
+        assertEquals("Max 20x", VerticalQuotaFormatting.channelShortLabel("alex@example.com", "Claude Max 20x $200", "A", 1, privacy = false))
+        assertEquals("A", VerticalQuotaFormatting.channelShortLabel("alex@example.com", "Claude Max 20x $200", "A", 1, privacy = true))
+
+        // Duplicate email local parts across domains disambiguate cleanly
+        val siblings = listOf("alex@gmail.com", "alex@acme.co.kr")
+        val a = VerticalQuotaFormatting.channelShortLabel("alex@gmail.com", "Pro Max", "A", 2, privacy = false, siblingRawLabels = siblings)
+        val b = VerticalQuotaFormatting.channelShortLabel("alex@acme.co.kr", "Pro", "B", 2, privacy = false, siblingRawLabels = siblings)
+        assertEquals("gmail", a)
+        assertEquals("acme", b)
+
+        // Post-shortening collisions ("abcdefgh1" vs "abcdefgh2", "Work Personal" vs "Work Business") get slot suffixes
+        val longEmails = VerticalQuotaFormatting.assignProviderShortLabels(
+            listOf(Triple("e1", "abcdefgh1@gmail.com", "Pro"), Triple("e2", "abcdefgh2@gmail.com", "Pro")),
+            mapOf("e1" to "A", "e2" to "B"),
+            privacy = false,
+        )
+        assertEquals(2, longEmails.values.distinct().size)
+
+        val workNames = VerticalQuotaFormatting.assignProviderShortLabels(
+            listOf(Triple("w1", "Work Personal", "Pro"), Triple("w2", "Work Business", "Pro")),
+            mapOf("w1" to "A", "w2" to "B"),
+            privacy = false,
+        )
+        assertEquals(2, workNames.values.distinct().size)
+    }
+
+    @Test fun dualPoolAntigravitySelectsUsableRecommendedWindowAndNearestReset() {
+        val exhaustedGemini5h = RemoteQuotaWindow("gemini_5h", "Gemini 5h", remainingPercent = 0.0, windowSeconds = 18000uL, resetsAt = "2026-12-12T13:00:00Z")
+        val exhaustedGemini7d = RemoteQuotaWindow("gemini_7d", "Gemini Weekly", remainingPercent = 0.0, windowSeconds = 604800uL, resetsAt = "2026-12-12T10:30:00Z")
+        val usableClaude5h = RemoteQuotaWindow("claude_5h", "Claude 5h", remainingPercent = 100.0, windowSeconds = 18000uL, resetsAt = "2026-12-12T15:00:00Z")
+        val usableClaude7d = RemoteQuotaWindow("claude_7d", "Claude Weekly", remainingPercent = 75.0, windowSeconds = 604800uL, resetsAt = "2026-12-12T10:30:00Z")
+        val card = RemoteAccountCard(
+            id = "ag1", provider = Provider.Antigravity, providerName = "Antigravity",
+            label = "ag@example.com", tierLabel = "Ultra",
+            windows = listOf(exhaustedGemini5h, exhaustedGemini7d, usableClaude5h, usableClaude7d),
+        )
+        val rec = RemoteBurnRecommendation(
+            rank = 1, accountId = "ag1", provider = Provider.Antigravity, providerName = "Antigravity",
+            label = "ag@example.com", tierLabel = "Ultra", weeklyRemaining = 75.0, sessionRemaining = 100.0,
+        )
+        assertEquals("claude_7d", primaryWeeklyWindow(card, rec)?.id)
+        assertEquals("claude_5h", primarySessionWindow(card, rec)?.id)
+        assertEquals(
+            "2026-12-12T10:30:00Z",
+            nearestResetIso(usableClaude7d, usableClaude5h, weeklyOnly = false, sessionIdle = false, sessionLeft = 100.0),
+        )
+    }
+
+    @Test fun compactCountdownProducesShortNonWrappingDurations() {
+        val now = Instant.parse("2026-12-12T10:00:00Z")
+        assertEquals("45m", VerticalQuotaFormatting.compactCountdown("2026-12-12T10:45:00Z", now))
+        assertEquals("2h05", VerticalQuotaFormatting.compactCountdown("2026-12-12T12:05:00Z", now))
+        assertEquals("3d6h", VerticalQuotaFormatting.compactCountdown("2026-12-15T16:00:00Z", now))
     }
 }
