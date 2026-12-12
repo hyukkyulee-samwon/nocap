@@ -272,10 +272,17 @@ mod quota_projection {
             monthly_utilization_pct: baseline.overall_utilization_pct, monthly_utilized_usd: Some(baseline.total_utilized_usd),
             summary: dash.summary.into(), recommendations: map_vec(dash.recommendations), accounts,
             timeline: dash.timeline.into_iter().filter(|e| matches!(e.kind.as_str(),
-                "weekly_reset" | "banked_expiry" | "subscription_end" | "renewal"
+                "weekly_reset" | "final_cycle" | "banked_expiry" | "subscription_end" | "renewal"
                 | "credit_expiry" | "perk_credit_expiry" | "global_reset" | "promo_expiry"
             )).map(Into::into).collect(),
             analytics: Some(usage.into()),
+            auto_redeem_status: None,
+            protected_capacity: dash.protected_capacity.into_iter().map(|p| RemoteProtectedCapacity {
+                provider: map_provider(p.provider),
+                protected_pct: p.protected_pct,
+                protected_until: iso(p.protected_until),
+                note: p.note.map(|n| public_text(&n)),
+            }).collect(),
         }
     }
 
@@ -305,9 +312,11 @@ mod quota_projection {
     proj_from!(models::BurnRecommendation => RemoteBurnRecommendation, |r| {
         copy: [rank, account_id, provider_name, tier_label, score, urgency, session_remaining, weekly_remaining,
             remaining_weekly_tokens, total_available_tokens, remaining_weekly_value_usd, total_available_value_usd,
-            banked_count, earliest_banked_expiry_hours, renewal_days_left, auto_renew, subscription_cutoff_risk, surviving_banked_count],
+            banked_count, earliest_banked_expiry_hours, renewal_days_left, auto_renew, subscription_cutoff_risk, surviving_banked_count,
+            protected_pct, eligible_remaining_pct],
         provider: map_provider(r.provider), label: public_text(&r.label), headline: public_text(&r.headline),
         action_tip: public_text(&r.action_tip), reasons: pub_vec(&r.reasons), session_5h_mode: r.session_5h_mode.map(|m| m.as_str().to_owned()),
+        policy_note: r.policy_note.map(|n| public_text(&n)),
     });
     proj_from!(models::SubscriptionPerk => RemotePerk, |r| {
         copy: [id, availability, resets_monthly, requires_claim, claimed, estimated_monthly_usd],

@@ -1,6 +1,6 @@
 mod advisor; mod analytics; mod api_credits; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
-mod oauth; mod perks; mod providers; mod recap; mod remote; mod session_rich; mod sessions;
+mod oauth; mod perks; mod providers; mod recap; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
 mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
 
 use axum::{

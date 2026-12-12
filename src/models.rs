@@ -454,6 +454,17 @@ pub struct BurnRecommendation {
     pub total_available_value_usd: Option<f64>, pub banked_count: usize,
     pub earliest_banked_expiry_hours: Option<f64>, pub renewal_days_left: Option<i64>,
     pub auto_renew: bool, pub subscription_cutoff_risk: bool, pub surviving_banked_count: usize,
+    #[serde(default)] pub protected_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub eligible_remaining_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProtectedCapacityPolicy {
+    pub provider: ProviderKind,
+    #[serde(default)] pub protected_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub protected_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -488,6 +499,7 @@ pub struct DashboardResponse {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub active_api_accounts: HashMap<ProviderKind, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub api_credit_summaries: Vec<ApiCreditAccountSummary>,
     #[serde(default)] pub unread_notifications_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub protected_capacity: Vec<ProtectedCapacityPolicy>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -527,6 +539,7 @@ pub struct PersistedStore {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub default_country: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub api_credit_vaults: HashMap<String, ApiCreditVaultMeta>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub active_api_accounts: HashMap<ProviderKind, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub protected_capacity: Vec<ProtectedCapacityPolicy>,
 }
 
 impl PersistedStore {

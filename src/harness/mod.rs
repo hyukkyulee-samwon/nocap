@@ -2041,7 +2041,7 @@ impl HarnessManager {
             thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
             active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
             last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
-            api_credit_route: None,
+            api_credit_route: None, parent_thread_id: None,
         }
     }
 

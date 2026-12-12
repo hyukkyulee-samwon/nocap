@@ -195,6 +195,55 @@ export interface BurnRecommendation {
   total_available_tokens: number | null; remaining_weekly_value_usd: number | null; total_available_value_usd: number | null;
   banked_count: number; earliest_banked_expiry_hours: number | null; renewal_days_left: number | null;
   auto_renew?: boolean; subscription_cutoff_risk?: boolean; surviving_banked_count?: number;
+  protected_pct?: number; eligible_remaining_pct?: number | null; policy_note?: string | null;
+}
+export interface ProtectedCapacityPolicy {
+  provider: ProviderKind;
+  protected_pct: number;
+  protected_until?: string | null;
+  note?: string | null;
+}
+export interface RelaySection {
+  id: string;
+  title: string;
+  kind: 'objective' | 'plan' | 'diff' | 'checks' | 'excerpts' | string;
+  content: string;
+  included: boolean;
+  redacted_count?: number;
+}
+export interface RelayPreview {
+  source_provider: ProviderKind;
+  source_label: string;
+  source_thread_id?: string | null;
+  source_session_id?: string | null;
+  cwd?: string | null;
+  git_branch?: string | null;
+  git_revision?: string | null;
+  changed_files: string[];
+  recommended_target: ProviderKind;
+  target_candidates: ProviderKind[];
+  reason: string;
+  sections: RelaySection[];
+  suggested_prompt: string;
+  total_redactions: number;
+  preserve_remote_shared: boolean;
+}
+export interface RelayExecuteRequest {
+  source_thread_id?: string | null;
+  source_provider?: ProviderKind | null;
+  source_session_id?: string | null;
+  target_provider: ProviderKind;
+  cwd?: string | null;
+  included_section_ids: string[];
+  custom_prompt?: string | null;
+  create_worktree?: boolean;
+  preserve_remote_shared?: boolean | null;
+}
+export interface RelayExecuteReply {
+  ok: boolean;
+  thread_id?: string | null;
+  target_provider: ProviderKind;
+  message?: string | null;
 }
 export interface DashboardSummary {
   total_accounts: number; total_banked_resets: number; expiring_banked_resets_72h: number; expiring_banked_resets_7d: number;
@@ -239,6 +288,7 @@ export interface DashboardResponse {
   default_country?: CountryCode | string | null; resolved_default_country?: CountryCode | string;
   active_api_accounts?: Partial<Record<ProviderKind, string>>; api_credit_summaries?: ApiCreditAccountSummary[];
   unread_notifications_count?: number;
+  protected_capacity?: ProtectedCapacityPolicy[];
 }
 export interface OAuthSessionView {
   id: string; provider: ProviderKind; workflow: 'browser_callback' | 'manual_code'; auth_url: string;
@@ -305,6 +355,7 @@ export interface HarnessThreadSummary {
   thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; status: ThreadRunStatus;
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
   last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
+  parent_thread_id?: string | null;
 }
 export interface PlanStep { step: string; status: string; }
 export interface ChatItem {

@@ -44,6 +44,7 @@ fn thread(id: &str, shared: bool) -> HarnessThreadSummary {
         last_error: None,
         remote_shared: shared,
         api_credit_route: None,
+        parent_thread_id: None,
     }
 }
 
@@ -178,6 +179,8 @@ fn quotas(range: String) -> RemoteQuotas {
         accounts: vec![],
         timeline: vec![],
         analytics: None,
+        auto_redeem_status: None,
+        protected_capacity: vec![],
     }
 }
 

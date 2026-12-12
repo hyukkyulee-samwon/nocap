@@ -171,6 +171,7 @@ wire! {
         pub epoch: String, pub last_seq: u64, pub last_completed_seq: Option<u64>, pub updated_at: String,
         pub model: Option<String>, pub last_error: Option<String>, #[serde(default)] pub remote_shared: bool,
         pub api_credit_route: Option<ApiCreditRouteInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_thread_id: Option<String>,
     }
     #[derive(Eq)] pub struct PlanStep { pub step: String, pub status: String, }
     pub struct ChatItem {
@@ -412,6 +413,9 @@ wire! {
         pub banked_count: usize, pub earliest_banked_expiry_hours: Option<f64>,
         pub renewal_days_left: Option<i64>, pub auto_renew: bool,
         pub subscription_cutoff_risk: bool, pub surviving_banked_count: usize,
+        #[serde(default)] pub protected_pct: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub eligible_remaining_pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub policy_note: Option<String>,
     }
     pub struct RemoteQuotaWindow {
         pub id: String, pub label: String, pub remaining_percent: Option<f64>,
@@ -493,6 +497,48 @@ wire! {
         #[serde(default)] pub top_models: Vec<RemoteModelSpend>,
         #[serde(default)] pub top_projects: Vec<RemoteProjectSpend>,
     }
+    pub struct RemoteAutoRedeemStatus {
+        pub armed_count: usize, pub keep_awake_active: bool,
+        pub next_credit_label: Option<String>, pub next_account_label: Option<String>, pub next_provider: Option<Provider>,
+        pub next_expires_at: Option<String>, pub next_trigger_at: Option<String>,
+        pub next_usable_now: bool, pub next_has_usage: bool, pub next_skip_reason: Option<String>,
+        pub last_attempt_at: Option<String>, pub last_attempt_outcome: Option<String>, pub last_attempt_error: Option<String>,
+    }
+    pub struct RemoteProtectedCapacity {
+        pub provider: Provider, pub protected_pct: f64,
+        pub protected_until: Option<String>, pub note: Option<String>,
+    }
+    pub struct RemoteRelaySection {
+        pub id: String, pub title: String, pub kind: String, pub content: String,
+        pub included: bool, #[serde(default)] pub redacted_count: usize,
+    }
+    #[derive(Eq)]
+    pub struct RemoteRelayPreviewReq {
+        pub source_thread_id: Option<String>, pub source_provider: Option<Provider>,
+        pub source_session_id: Option<String>, pub target_provider: Option<Provider>,
+    }
+    pub struct RemoteRelayPreview {
+        pub source_provider: Provider, pub source_label: String,
+        pub source_thread_id: Option<String>, pub source_session_id: Option<String>,
+        pub cwd: Option<String>, pub git_branch: Option<String>, pub git_revision: Option<String>,
+        #[serde(default)] pub changed_files: Vec<String>,
+        pub recommended_target: Provider, #[serde(default)] pub target_candidates: Vec<Provider>,
+        pub reason: String, #[serde(default)] pub sections: Vec<RemoteRelaySection>,
+        pub suggested_prompt: String, #[serde(default)] pub total_redactions: usize,
+        #[serde(default)] pub preserve_remote_shared: bool,
+    }
+    #[derive(Eq)]
+    pub struct RemoteRelayExecuteReq {
+        pub source_thread_id: Option<String>, pub source_provider: Option<Provider>,
+        pub source_session_id: Option<String>, pub target_provider: Provider,
+        pub cwd: Option<String>, #[serde(default)] pub included_section_ids: Vec<String>,
+        pub custom_prompt: Option<String>, #[serde(default)] pub create_worktree: bool,
+        pub preserve_remote_shared: Option<bool>,
+    }
+    #[derive(Eq)]
+    pub struct RemoteRelayExecuteReply {
+        pub ok: bool, pub thread_id: Option<String>, pub target_provider: Provider, pub message: Option<String>,
+    }
     pub struct RemoteQuotas {
         pub generated_at: String, pub range: String, pub notifications_enabled: bool, pub auto_start_5h_enabled: bool,
         pub monthly_utilization_pct: Option<f64>, pub monthly_utilized_usd: Option<f64>,
@@ -501,6 +547,8 @@ wire! {
         #[serde(default)] pub accounts: Vec<RemoteAccountCard>,
         #[serde(default)] pub timeline: Vec<RemoteTimelineEvent>,
         pub analytics: Option<RemoteUsageAnalytics>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_redeem_status: Option<RemoteAutoRedeemStatus>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub protected_capacity: Vec<RemoteProtectedCapacity>,
     }
 }
 
@@ -741,7 +789,7 @@ mod tests {
                 active_turn_id: None, settings: ProviderSettings::default_for(Provider::Codex),
                 pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None,
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
-                remote_shared: false, api_credit_route: None,
+                remote_shared: false, api_credit_route: None, parent_thread_id: None,
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
             latest_plan: Vec::new(), token_usage: None, rate_limit: None,

@@ -76,6 +76,7 @@ fn thread(id: &str) -> HarnessThreadSummary {
         last_error: None,
         remote_shared: id == "shared",
         api_credit_route: None,
+        parent_thread_id: None,
     }
 }
 
