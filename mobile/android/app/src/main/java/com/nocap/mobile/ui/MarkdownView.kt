@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -257,12 +259,58 @@ private fun MarkdownTable(table: MdBlock.Table, style: TextStyle, styles: Inline
     }
 }
 
-/** Monospace text that scrolls sideways instead of wrapping. */
 @Composable
-internal fun CodeBlock(text: String, modifier: Modifier = Modifier) {
+internal fun WrapToggle(wrap: Boolean, onToggle: () -> Unit) {
+    FilterChip(selected = wrap, onClick = onToggle, label = {
+        Text(stringResource(if (wrap) R.string.wrap else R.string.no_wrap))
+    })
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OutputBlock(output: String, muted: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    val preview = remember(output) { outputPreview(output) }
+    var open by remember { mutableStateOf(false) }
+    CodeBlock(preview.head, wrap = true)
+    if (preview.omitted > 0) {
+        Text(stringResource(R.string.output_omitted, preview.omitted), color = muted,
+            style = MaterialTheme.typography.labelMedium)
+        CodeBlock(preview.tail, wrap = true)
+    }
+    TextButton(onClick = { open = true }, colors = ButtonDefaults.textButtonColors(contentColor = muted),
+        contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.full_output)) }
+    if (open) {
+        val lines = remember(output) { output.lines() }
+        var wrap by remember { mutableStateOf(true) }
+        ModalBottomSheet(onDismissRequest = { open = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).navigationBarsPadding().padding(horizontal = 16.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(stringResource(R.string.output), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    WrapToggle(wrap) { wrap = !wrap }
+                    CopyButton(output)
+                }
+                HorizontalDivider()
+                SelectionContainer(Modifier.weight(1f)) {
+                    LazyColumn(Modifier.fillMaxSize().then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())),
+                        contentPadding = PaddingValues(vertical = 12.dp)) {
+                        items(lines) { line ->
+                            Text(line, fontFamily = FontFamily.Monospace, softWrap = wrap, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Monospace content with a selectable, optionally wrapped viewport. */
+@Composable
+internal fun CodeBlock(text: String, modifier: Modifier = Modifier, wrap: Boolean = false) {
     SelectionContainer(modifier) {
-        Text(text, Modifier.horizontalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace,
-            softWrap = false, style = MaterialTheme.typography.bodySmall)
+        Text(text, if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace,
+            softWrap = wrap, style = MaterialTheme.typography.bodySmall)
     }
 }
 

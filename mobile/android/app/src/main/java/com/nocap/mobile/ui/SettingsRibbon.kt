@@ -46,9 +46,9 @@ private class Section(
 )
 
 @Composable
-private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabled: Boolean, skin: ProviderChatSkin?, onClick: () -> Unit) {
+private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabled: Boolean, skin: ProviderChatSkin?, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(onClick = onClick, enabled = enabled, shape = skin?.chipShape ?: CircleShape,
+    Surface(onClick = onClick, modifier = modifier, enabled = enabled, shape = skin?.chipShape ?: CircleShape,
         color = if (danger) colors.errorContainer else skin?.chip ?: colors.surfaceContainerHigh,
         contentColor = (if (danger) colors.onErrorContainer else skin?.ink ?: colors.onSurface).copy(alpha = if (enabled) 1f else .5f),
         border = BorderStroke(1.dp, if (danger) colors.error.copy(alpha = .6f) else skin?.chipBorder ?: colors.outlineVariant)) {
@@ -56,7 +56,7 @@ private fun SettingChip(label: String, icon: ImageVector, danger: Boolean, enabl
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(if (danger) Icons.Default.Warning else icon, null, Modifier.size(14.dp))
             Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 190.dp))
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).widthIn(max = 190.dp))
             Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(14.dp))
         }
     }
@@ -125,7 +125,8 @@ private fun OptionSheet(
 internal fun SettingsRibbon(
     settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean, allowApprovals: Boolean,
     rateLimit: LiveRateLimit? = null, appliesNextTurn: Boolean = false, modifier: Modifier = Modifier,
-    skin: ProviderChatSkin? = null, runningModel: String? = null, onChange: (ProviderSettings) -> Unit,
+    skin: ProviderChatSkin? = null, runningModel: String? = null, compact: Boolean = false, expanded: Boolean = true,
+    onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
     // An inherited thread can be running a different model from the catalog default.
@@ -238,10 +239,14 @@ internal fun SettingsRibbon(
     val standard = stringResource(R.string.speed_standard)
     val currentTier = (settings as? ProviderSettings.Codex)?.serviceTier
 
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false, enabled, skin) { sheet = "model" }
-        if (accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger, enabled, skin) { sheet = "access" }
+    val primary: @Composable RowScope.() -> Unit = {
+        val chip = if (compact) Modifier.weight(1f) else Modifier
+        SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false,
+            enabled, skin, chip) { sheet = "model" }
+        if (accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger,
+            enabled, skin, chip) { sheet = "access" }
+    }
+    val secondary: @Composable RowScope.() -> Unit = {
         if (tiers.isNotEmpty()) {
             val label = tiers.find { it.id == currentTier }?.let { tierLabel(it) } ?: standard
             SettingChip(label, Icons.Outlined.Bolt, false, enabled, skin) { sheet = "speed" }
@@ -262,6 +267,20 @@ internal fun SettingsRibbon(
                     R.string.rate_limit_warning -> amber()
                     else -> skin?.accentInk ?: Provider.Claude.accent()
                 })
+        }
+    }
+
+    if (compact) {
+        Column(modifier) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), content = primary)
+            if (expanded) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically, content = secondary)
+        }
+    } else {
+        Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            primary()
+            secondary()
         }
     }
 

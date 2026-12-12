@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -156,7 +157,7 @@ internal fun Composer(
         val text = VoiceText.mergeTranscript(value.text, spoken)
         value = TextFieldValue(text, TextRange(text.length))
         // Keep partial text or a draft whose turn changed for review, rather than sending it automatically.
-        if (isFinal && voice.autoSpeak && canDictate && !studio.commandPending && startedTurn == turn &&
+        if (isFinal && studio.voiceAutoSend && canDictate && !studio.commandPending && startedTurn == turn &&
             ComposerRules.dispatch(text, provider) == ChatCommand.Send) submit(text)
     }
     DisposableEffect(voice) { onDispose { voice.cancelListening() } }
@@ -253,6 +254,10 @@ internal fun Composer(
         Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink, shadowElevation = skin.composerElevation,
             border = BorderStroke(1.dp, if (focused) skin.composerFocusedBorder else skin.composerBorder)) {
             Column {
+                if (dictating) Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
+                    Pill(stringResource(if (studio.voiceAutoSend) R.string.voice_auto_badge else R.string.voice_review_badge),
+                        if (studio.voiceAutoSend) amber() else skin.accentInk)
+                }
                 if (voice.isListening) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     VoiceWaveform(rmsDb = voice.rmsDb, color = skin.accent)
@@ -264,9 +269,7 @@ internal fun Composer(
                         Text(stringResource(R.string.cancel))
                     }
                     TextButton(onClick = {
-                        val spoken = voice.commitNow()
-                        val text = VoiceText.mergeTranscript(value.text, spoken)
-                        value = TextFieldValue(text, TextRange(text.length))
+                        if (studio.voiceAutoSend) voice.stopListening() else voice.commitNow()
                     }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -345,37 +348,47 @@ internal fun Composer(
                     }
                 }
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
-                    // On narrow phones, give the ribbon and palettes their own line rather than squeezing them
-                    // between three fixed touch targets. Mic, Stop and Steer always stay together.
-                    val stackActions = canSteer && maxWidth < 360.dp
+                    val narrow = maxWidth < 480.dp
+                    var controls by rememberSaveable(thread.threadId) { mutableStateOf(false) }
+                    val ribbon: @Composable () -> Unit = {
+                        if (!idle && (!narrow || controls)) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
+                            style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
+                        SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle,
+                            skin = skin, runningModel = thread.model, compact = narrow, expanded = controls, onChange = onSettings)
+                    }
                     Column {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                            val paletteLabel = stringResource(R.string.slash_palette)
-                            IconButton(onClick = { togglePalette("/") }, enabled = !dictating,
-                                modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
-                                Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
-                            }
-                            // Only Codex invokes skills with '$'.
-                            if (provider == Provider.Codex) {
-                                val skillsLabel = stringResource(R.string.skill_palette)
-                                IconButton(onClick = { togglePalette("$") }, enabled = !dictating,
-                                    modifier = Modifier.size(40.dp).semantics { contentDescription = skillsLabel }) {
-                                    Text(stringResource(R.string.skill_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                        if (narrow) ribbon()
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (narrow) {
+                                val label = stringResource(R.string.composer_controls)
+                                Surface(selected = controls, onClick = { controls = !controls }, shape = skin.chipShape,
+                                    color = skin.chip, contentColor = if (controls) skin.accentInk else skin.inkMuted,
+                                    border = BorderStroke(1.dp, if (controls) skin.accent else skin.chipBorder)) {
+                                    Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Icon(Icons.Default.Tune, if (controls) label else null, Modifier.size(18.dp))
+                                        if (!controls) Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                    }
                                 }
                             }
-                            Column(Modifier.weight(1f)) {
-                                // Settings stay editable during a turn; they just take effect on the next one.
-                                if (!idle) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
-                                    style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
-                                SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle, skin = skin,
-                                    runningModel = thread.model, onChange = onSettings)
+                            if (!narrow || controls) {
+                                val paletteLabel = stringResource(R.string.slash_palette)
+                                IconButton(onClick = { togglePalette("/") }, enabled = !dictating,
+                                    modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
+                                    Text(stringResource(R.string.slash_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                                }
+                                // Only Codex invokes skills with '$'.
+                                if (provider == Provider.Codex) {
+                                    val skillsLabel = stringResource(R.string.skill_palette)
+                                    IconButton(onClick = { togglePalette("$") }, enabled = !dictating,
+                                        modifier = Modifier.size(40.dp).semantics { contentDescription = skillsLabel }) {
+                                        Text(stringResource(R.string.skill_symbol), color = skin.accentInk, fontFamily = FontFamily.Monospace)
+                                    }
+                                }
                             }
-                            if (!stackActions) {
-                                Spacer(Modifier.width(6.dp))
-                                actions()
-                            }
+                            if (narrow) Spacer(Modifier.weight(1f)) else Column(Modifier.weight(1f)) { ribbon() }
+                            actions()
                         }
-                        if (stackActions) Box(Modifier.align(Alignment.End)) { actions() }
                     }
                 }
             }

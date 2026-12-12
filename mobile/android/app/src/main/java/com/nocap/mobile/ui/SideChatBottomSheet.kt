@@ -20,7 +20,7 @@ import com.nocap.mobile.core.WsClientMsg
 @Composable
 internal fun SideChatBottomSheet(
     side: SideChatSession, state: MobileUiState, studio: NocapViewModel, skin: ProviderChatSkin,
-    canWrite: Boolean, onInsert: (String) -> Unit,
+    canWrite: Boolean, lastSyncedAt: Long?, now: Long, live: Boolean, onInsert: (String) -> Unit,
 ) {
     val id = side.threadId
     val snapshot = state.activeSnapshot?.takeIf { id != null && it.thread.threadId == id && state.selectedThreadId == id }
@@ -56,9 +56,10 @@ internal fun SideChatBottomSheet(
                     Text(stringResource(R.string.side_full_screen))
                 }
             }
-            if (thread != null) ThreadStatusLine(thread, skin, snapshot?.tokenUsage)
+            if (thread != null) ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, thread.cwd, thread.updatedAt,
+                thread = thread, items = items, pendingApproval = !snapshot?.pendingApprovals.isNullOrEmpty(), usage = snapshot?.tokenUsage)
             HorizontalDivider(color = skin.divider)
-            if (id != null) ChatCanvas(snapshot?.copy(items = items), skin, Modifier.weight(1f)) else {
+            if (id != null) ChatCanvas(snapshot?.copy(items = items), skin, Modifier.weight(1f), showWorkingFooter = false, live = live) else {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     if (command != null && ack == null) CircularProgressIndicator(color = skin.accentInk)
                     else Text(stringResource(R.string.side_context), color = skin.inkMuted)
