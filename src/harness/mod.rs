@@ -1083,6 +1083,19 @@ fn mask_event_account_label(event: &mut HarnessEvent) {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct CreateThreadReq {
+    pub provider: Provider,
+    pub cwd: Option<String>,
+    pub resume_id: Option<String>,
+    pub continue_from: Option<ContinueFrom>,
+    pub settings: Option<ProviderSettings>,
+    pub initial_prompt: Option<String>,
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub create_worktree: bool,
+}
+
 struct NewThread {
     cwd: Option<String>,
     resume: Option<String>,
@@ -1090,6 +1103,8 @@ struct NewThread {
     continue_from: Option<ContinueFrom>,
     settings: ProviderSettings,
     prompt: Option<String>,
+    parent_thread_id: Option<String>,
+    remote_shared: bool,
 }
 
 struct PendingApproval {
@@ -1465,8 +1480,14 @@ impl HarnessManager {
         if provider == Provider::Claude { self.inner.claude.live_commands() } else { Vec::new() }
     }
 
-    fn require_write(&self) -> Result<()> {
+    pub(crate) fn require_write(&self) -> Result<()> {
         if matches!(self.remote_scope, Some(RemoteScope { write: false, .. })) { Err("permission_denied".into()) } else { Ok(()) }
+    }
+
+    #[cfg_attr(test, allow(dead_code))] // Standalone harness tests omit the relay module.
+    pub(crate) fn relay_workspace(&self, cwd: &str) -> Option<String> {
+        if cwd.trim().is_empty() { return None; }
+        locate_cwd(Some(cwd.to_owned()), self.is_remote(), false, self.inner.workspace_home.as_deref()).ok()?.0
     }
     fn require_approvals(&self) -> Result<()> {
         if matches!(self.remote_scope, Some(RemoteScope { approvals: false, .. })) { Err("permission_denied".into()) } else { Ok(()) }
@@ -1542,7 +1563,7 @@ impl HarnessManager {
         })
     }
 
-    fn ensure_visible(&self, id: &str) -> Result<()> {
+    pub(crate) fn ensure_visible(&self, id: &str) -> Result<()> {
         if self.threads().get(id).is_some_and(|t| self.visible(t)) { Ok(()) } else { Err("thread_not_found".into()) }
     }
 
@@ -1589,7 +1610,7 @@ impl HarnessManager {
     pub fn get_snapshot(&self, id: &str) -> Option<ThreadSnapshot> {
         self.threads().get(id).filter(|t| self.visible(t)).map(|t| {
             let mut snap = t.state.snapshot.clone();
-            if self.is_remote() { mask_account_label(&mut snap.thread); }
+            snap.thread = self.project_summary(snap.thread);
             snap
         })
     }
@@ -1925,7 +1946,32 @@ impl HarnessManager {
         &self, provider: Provider, cwd: Option<String>, resume_id: Option<String>, continue_from: Option<ContinueFrom>,
         settings: Option<ProviderSettings>, initial_prompt: Option<String>, create_worktree: bool, command_id: &str,
     ) -> Result<HarnessThreadSummary> {
+        self.create_with_metadata(CreateThreadReq {
+            provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree,
+            command_id: Some(command_id.to_owned()),
+        }, None, true).await
+    }
+
+    /// A relay starts with only the reviewed prompt. Resuming or seeding history
+    /// here would silently include content excluded from the handoff.
+    #[cfg_attr(test, allow(dead_code))]
+    pub async fn create_relay_thread(
+        &self, req: CreateThreadReq, parent_thread_id: Option<String>, remote_shared: bool,
+    ) -> Result<HarnessThreadSummary> {
+        if req.resume_id.is_some() || req.continue_from.is_some() { return Err("invalid_relay_source".into()); }
+        if self.is_remote() {
+            if !remote_shared { return Err("permission_denied".into()); }
+            if let Some(id) = parent_thread_id.as_deref() { self.ensure_visible(id)?; }
+        }
+        self.create_with_metadata(req, parent_thread_id, remote_shared).await
+    }
+
+    async fn create_with_metadata(
+        &self, req: CreateThreadReq, parent_thread_id: Option<String>, remote_shared: bool,
+    ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
+        let CreateThreadReq { provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree, command_id } = req;
+        let command_id = command_id.unwrap_or_else(uid);
         let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         self.pin_remote_defaults(&mut settings);
         if settings.provider() != provider { return Err("settings_provider_mismatch".into()); }
@@ -1960,11 +2006,13 @@ impl HarnessManager {
         };
         let isolate = create_worktree && resume_id.is_none();
         let scope = self.remote_scope.map(|s| (s.write, s.approvals));
-        let args = json!([scope, provider, cwd, native, continue_from, settings, initial_prompt, isolate]).to_string();
-        let (rx, tx) = lock(&self.inner.global_commands).reserve(command_id, args)?;
+        let args = json!([scope, provider, cwd, native, continue_from, settings, initial_prompt, isolate, parent_thread_id, remote_shared]).to_string();
+        let (rx, tx) = lock(&self.inner.global_commands).reserve(&command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
-            let mut new = NewThread { cwd, resume: resume_id, moved, continue_from, settings, prompt: initial_prompt };
+            let mut new = NewThread {
+                cwd, resume: resume_id, moved, continue_from, settings, prompt: initial_prompt, parent_thread_id, remote_shared,
+            };
             tokio::spawn(async move {
                 let mut made = None;
                 let res = async {
@@ -2047,7 +2095,7 @@ impl HarnessManager {
 
     async fn create(&self, new: NewThread) -> Result<HarnessThreadSummary> {
         if self.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
-        let NewThread { mut cwd, resume, mut moved, continue_from, mut settings, prompt } = new;
+        let NewThread { mut cwd, resume, mut moved, continue_from, mut settings, prompt, parent_thread_id, remote_shared } = new;
         let mut prompt = prompt.filter(|p| !p.trim().is_empty());
         let provider = settings.provider();
         let recover_cwd = cwd.is_none() && resume.is_some();
@@ -2084,7 +2132,9 @@ impl HarnessManager {
         let title = titled(prior.as_ref())
             .or_else(|| prompt.as_deref().map(|s| s.chars().take(80).collect()))
             .unwrap_or_else(|| provider.display_name().into());
-        let thread = Self::new_summary(id.clone(), native, provider, title, cwd.clone(), settings.clone(), model, true);
+        let mut thread = Self::new_summary(id.clone(), native, provider, title, cwd.clone(), settings.clone(), model, remote_shared);
+        thread.parent_thread_id = parent_thread_id;
+        let remote_parent = thread.parent_thread_id.clone().filter(|_| self.is_remote());
         let epoch = thread.epoch.clone();
         self.insert(thread.clone(), generation)?;
         drop(create_guard);
@@ -2108,6 +2158,8 @@ impl HarnessManager {
                 launched
             }
         };
+        // The source may have been unshared during the provider handshake.
+        let launched = launched.and_then(|()| remote_parent.as_deref().map_or(Ok(()), |id| self.ensure_visible(id)));
         if let Err(e) = launched {
             let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
             return Err(e);
