@@ -877,7 +877,7 @@ private fun OverviewPage(
                     }
                 }
             }
-            quotas.autoRedeemStatus?.let { status ->
+            quotas.autoRedeemStatus?.takeIf { it.armedCount > 0 || it.keepAwakeActive }?.let { status ->
                 item(key = "auto_redeem") { AutoRedeemStatusCard(status, now, ui.privacy) }
             }
         }
@@ -1403,7 +1403,7 @@ private fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent>
 @Composable
 private fun markerColor(kind: String): Color = when (kind) {
     "global_reset", "subscription_end" -> colors.error
-    "banked_expiry", "credit_expiry", "promo_expiry" -> amber()
+    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> amber()
     "renewal" -> StatusColors.ink(AgentInboxStatus.Working, LocalInstrumentTokens.current.dark)
     "weekly_reset", "final_cycle" -> colors.onSurface
     else -> colors.onSurfaceVariant
@@ -1411,7 +1411,7 @@ private fun markerColor(kind: String): Color = when (kind) {
 
 private fun eventGlyph(kind: String): String = when (kind) {
     "global_reset", "subscription_end" -> "■"
-    "banked_expiry", "credit_expiry", "promo_expiry" -> "◆"
+    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> "◆"
     "renewal" -> "●"
     "final_cycle" -> "▲"
     else -> "○"
@@ -1421,7 +1421,7 @@ private fun markerPriority(kind: String): Int = when (kind) {
     "weekly_reset" -> 0
     "final_cycle" -> 4
     "renewal" -> 1
-    "banked_expiry", "credit_expiry", "promo_expiry" -> 2
+    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> 2
     "subscription_end", "global_reset" -> 3
     else -> 1
 }

@@ -410,7 +410,7 @@ async fn watch_session(
         };
         misses = 0;
         last_stamp = stamp;
-        last_was_active = transcript.status == "active" || !transcript.turn_completed;
+        last_was_active = transcript.status == "active";
         let fp = (transcript.revision, transcript.status.clone(), transcript.turn_completed, transcript.live_activity.clone(), transcript.items.len());
         if changed || last_fp.as_ref() != Some(&fp) {
             last_fp = Some(fp);

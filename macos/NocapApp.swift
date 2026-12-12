@@ -339,12 +339,17 @@ private final class ConditionalFetchCache {
         let digest = SHA256.hash(data: data), newEtag = http.value(forHTTPHeaderField: "ETag")
         lock.lock()
         let same = (hashes[key] == digest)
-        if let newEtag { etags[key] = newEtag }
         lock.unlock()
-        if same { return .unchanged }
+        if same {
+            if let newEtag { lock.lock(); etags[key] = newEtag; lock.unlock() }
+            return .unchanged
+        }
         do {
             let decoded = try JSONDecoder().decode(T.self, from: data)
-            lock.lock(); hashes[key] = digest; lock.unlock()
+            lock.lock()
+            hashes[key] = digest
+            if let newEtag { etags[key] = newEtag }
+            lock.unlock()
             return .updated(decoded)
         } catch { return .failed(error) }
     }
@@ -631,6 +636,7 @@ final class RadarStore: ObservableObject {
         dashboard = decoded
         dashboardFailures = 0
         if errorText != nil { errorText = nil }
+        if case .failed = accountSwitch { accountSwitch = nil }
         keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
         hasArmedBankedRedeem = (decoded.auto_redeem_status?.armed_count ?? 0) > 0
         publishKeepAwake()
@@ -792,6 +798,7 @@ private struct AccountPopoverRow: View {
     let now: Date
     let activation: AccountSwitch?
     let onSwitch, onTap: () -> Void
+    @AppStorage("nocap-privacy") private var privacyMode = false
 
     private var feedback: AccountSwitch? { activation?.accountID == acc.id ? activation : nil }
 
@@ -820,7 +827,7 @@ private struct AccountPopoverRow: View {
                             Image(systemName: "play.fill").font(.system(size: 8)).foregroundStyle(mixerOrange)
                                 .accessibilityLabel("Recommended")
                         }
-                        Text(nativeDisplayText(acc.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Text(privacyMode ? "\(providerShortCode(acc.provider)) Account" : nativeDisplayText(acc.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                         Text(acc.enabled ? acc.token_estimate.tier_label : "Off").foregroundStyle(.secondary).lineLimit(1)
                         if !acc.banked_resets.isEmpty { Text("+\(acc.banked_resets.count) BR").fixedSize() }
                         Spacer(minLength: 0)
@@ -965,7 +972,7 @@ private struct ApprovalQueue: View {
     let threads: [PendingApprovalThread]
     let count: Int
     let onOpenThread: (String) -> Void
-    @AppStorage("nocap-privacy") private var maskEmails = true
+    @AppStorage("nocap-privacy") private var privacyMode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -981,7 +988,7 @@ private struct ApprovalQueue: View {
                                 Text(MixerChannel(rawValue: thread.provider)?.code ?? "AI")
                                     .padding(.vertical, 2).frame(width: 32)
                                     .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
-                                Text(nativeDisplayText(thread.title, maskEmails: maskEmails))
+                                Text(privacyMode ? "\(MixerChannel(rawValue: thread.provider)?.code ?? "AI") Approval" : nativeDisplayText(thread.title, maskEmails: true))
                                     .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 0)
                                 Text("\(thread.count)").fixedSize()
@@ -1906,6 +1913,9 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             guard let id = body?["accountId"] as? String, !id.isEmpty else { return }
             let org = body?["expectedOrgUuid"] as? String
             DispatchQueue.main.async { [weak self] in self?.onBillingRequested?(.claude(expectedOrgUuid: org), id, email, interactive) }
+        } else if message.name == "nocapSync", body?["action"] as? String == "setPrivacy" {
+            let enabled = body?["enabled"] as? Bool ?? false
+            DispatchQueue.main.async { UserDefaults.standard.set(enabled, forKey: "nocap-privacy") }
         } else if message.name == "nocapSync" {
             DispatchQueue.main.async { [weak self] in self?.onSyncRequested?() }
         } else if message.name == "nocapGoogleBilling" {

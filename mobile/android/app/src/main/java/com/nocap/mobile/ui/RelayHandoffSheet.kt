@@ -7,6 +7,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -68,12 +69,19 @@ internal fun RelayHandoffSheet(
             val candidates = remember(preview) {
                 preview.targetCandidates.ifEmpty { Provider.entries }.filter { it != preview.sourceProvider }
             }
-            var target by remember(preview) {
-                mutableStateOf(preview.recommendedTarget.takeIf { it in candidates } ?: candidates.firstOrNull())
+            val saveKey = preview.previewId ?: "${preview.sourceProvider.name}:${preview.sourceLabel}"
+            var targetName by rememberSaveable(saveKey) {
+                mutableStateOf((preview.recommendedTarget.takeIf { it in candidates } ?: candidates.firstOrNull())?.name)
             }
-            var included by remember(preview) { mutableStateOf(preview.sections.filter { it.included }.map { it.id }.toSet()) }
+            val target = Provider.entries.firstOrNull { it.name == targetName && it in candidates }
+                ?: preview.recommendedTarget.takeIf { it in candidates }
+                ?: candidates.firstOrNull()
+            var includedList by rememberSaveable(saveKey) {
+                mutableStateOf(ArrayList(preview.sections.filter { it.included }.map { it.id }))
+            }
+            val included = remember(includedList) { includedList.toSet() }
             // Keep the original suggestion intact so rechecking an excerpt restores its text.
-            var editedPrompt by remember(preview) { mutableStateOf<String?>(null) }
+            var editedPrompt by rememberSaveable(saveKey) { mutableStateOf<String?>(null) }
             val prompt = editedPrompt ?: remember(preview, included) {
                 preview.sections.fold(preview.suggestedPrompt) { text, section ->
                     if (section.id in included || section.content.isBlank()) text else text.replace(section.content, "")
@@ -99,7 +107,7 @@ internal fun RelayHandoffSheet(
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Provider.entries.forEach { provider ->
                         FilterChip(selected = chosen == provider, enabled = provider in candidates && !state.executing,
-                            onClick = { target = provider }, label = { Text(provider.relayName) })
+                            onClick = { targetName = provider.name }, label = { Text(provider.relayName) })
                     }
                 }
                 if (chosen == preview.recommendedTarget && preview.reason.isNotBlank()) {
@@ -112,7 +120,8 @@ internal fun RelayHandoffSheet(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox,
                             enabled = !state.executing) { include ->
-                            included = if (include) included + section.id else included - section.id
+                            val nextSet = if (include) included + section.id else included - section.id
+                            includedList = ArrayList(nextSet)
                             if (!include && section.content.isNotBlank()) editedPrompt = editedPrompt?.replace(section.content, "")
                         }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Checkbox(checked, null, enabled = !state.executing)
@@ -131,8 +140,15 @@ internal fun RelayHandoffSheet(
                     enabled = !state.executing, label = { Text(stringResource(R.string.relay_prompt)) })
             }
             HorizontalDivider()
-            state.error?.let { Text(errorText(it), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis) }
+            state.error?.let { errMsg ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(errorText(errMsg), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = onRetry, enabled = canWrite && !state.executing) {
+                        Text(stringResource(R.string.relay_retry))
+                    }
+                }
+            }
             Button(onClick = {
                 if (chosen != null) onContinue(RemoteRelayExecuteReq(
                     sourceThreadId = state.source.sourceThreadId, sourceProvider = preview.sourceProvider,
@@ -141,7 +157,7 @@ internal fun RelayHandoffSheet(
                     customPrompt = prompt.trim().ifEmpty { null }, preserveRemoteShared = preview.preserveRemoteShared,
                     previewId = preview.previewId,
                 ))
-            }, enabled = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || (preview.sections.isEmpty() && prompt.isNotBlank())),
+            }, enabled = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || prompt.isNotBlank()),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = skin.buttonShape) {
                 if (state.executing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 else Text(if (chosen == null) stringResource(R.string.relay_no_target)

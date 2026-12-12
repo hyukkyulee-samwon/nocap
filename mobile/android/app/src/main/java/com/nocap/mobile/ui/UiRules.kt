@@ -103,8 +103,8 @@ internal object RuntimeRules {
     ): RuntimeStatus = when {
         connection.status in setOf("connecting", "reconnecting") -> RuntimeStatus.Reconnecting
         connection.status != "connected" -> RuntimeStatus.Offline
-        lastSyncedAt != null && now - lastSyncedAt >= STALE_AFTER_MS -> RuntimeStatus.Stale
         needsApproval -> RuntimeStatus.NeedsApproval
+        lastSyncedAt != null && now - lastSyncedAt >= STALE_AFTER_MS -> RuntimeStatus.Stale
         working -> RuntimeStatus.Working
         else -> RuntimeStatus.Idle
     }
@@ -321,6 +321,9 @@ internal object ErrorRules {
         "not_a_git_repo" to R.string.error_not_a_git_repo,
         "git_repo_has_no_commits" to R.string.error_git_repo_has_no_commits,
         "worktree_create_failed" to R.string.error_worktree_create_failed,
+        "preview_expired" to R.string.error_relay_preview_expired,
+        "same_provider" to R.string.error_relay_same_provider,
+        "relay_dispatch_failed" to R.string.error_relay_dispatch_failed,
         "repair_required" to R.string.connection_repair_required,
         "endpoint_gone" to R.string.connection_repair_required,
         "device_offline" to R.string.connection_disconnected,

@@ -39,6 +39,22 @@ fn preview_cache() -> &'static StdMutex<HashMap<String, CachedPreview>> {
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+fn launched_cache() -> &'static StdMutex<HashMap<String, (String, Instant)>> {
+    static LAUNCHED: OnceLock<StdMutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    LAUNCHED.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn launch_key(pid: &str, req: &RemoteRelayExecuteReq, prompt: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pid.hash(&mut h);
+    req.target_provider.as_str().hash(&mut h);
+    req.cwd.hash(&mut h);
+    req.create_worktree.hash(&mut h);
+    prompt.hash(&mut h);
+    format!("{pid}:{:016x}", h.finish())
+}
+
 fn cache_preview(mut preview: RemoteRelayPreview, remote_scoped: bool) -> RemoteRelayPreview {
     let id = uuid::Uuid::new_v4().simple().to_string();
     preview.preview_id = Some(id.clone());
@@ -593,7 +609,20 @@ pub async fn execute_relay_handoff(
         req.preserve_remote_shared.unwrap_or(preview.preserve_remote_shared)
     };
     let prompt = assemble_relay_prompt(&preview, &req.included_section_ids, req.custom_prompt.as_deref());
-    let command_id = req.preview_id.as_deref().filter(|s| !s.trim().is_empty()).map(|id| format!("relay-{id}"));
+    let dedupe_key = req.preview_id.as_deref().filter(|s| !s.trim().is_empty()).map(|pid| launch_key(pid, req, &prompt));
+    if let Some(ref key) = dedupe_key {
+        let now = Instant::now();
+        let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, at)| now.duration_since(*at) < PREVIEW_TTL);
+        if let Some((existing_id, _)) = guard.get(key) {
+            return Ok(RemoteRelayExecuteReply {
+                ok: true,
+                thread_id: Some(existing_id.clone()),
+                target_provider: req.target_provider,
+                message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
+            });
+        }
+    }
     let thread = harness
         .create_relay_thread(
             CreateThreadReq {
@@ -603,7 +632,7 @@ pub async fn execute_relay_handoff(
                 continue_from: None,
                 settings: None,
                 initial_prompt: Some(prompt),
-                command_id,
+                command_id: None,
                 create_worktree: req.create_worktree,
             },
             preview.source_thread_id,
@@ -628,6 +657,14 @@ pub async fn execute_relay_handoff(
                 err
             }
         })?;
+    if let Some(key) = dedupe_key {
+        let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= PREVIEW_CACHE_CAP {
+            let Some(oldest) = guard.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else { break };
+            guard.remove(&oldest);
+        }
+        guard.insert(key, (thread.thread_id.clone(), Instant::now()));
+    }
     Ok(RemoteRelayExecuteReply {
         ok: true,
         thread_id: Some(thread.thread_id),
