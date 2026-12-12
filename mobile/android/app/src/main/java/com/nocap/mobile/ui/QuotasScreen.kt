@@ -5,6 +5,8 @@
 
 package com.nocap.mobile.ui
 
+import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -13,7 +15,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -23,7 +24,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,7 +35,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -43,30 +42,27 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.quotas.*
 import java.text.NumberFormat
 import java.time.DateTimeException
 import java.time.Duration
@@ -78,16 +74,13 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
-import kotlin.math.sin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -109,18 +102,17 @@ data class QuotasUiState(
     val togglingNotifications: Boolean = false,
 )
 
-/** Unmistakable brand colours exclusively for Quota & Analytics surfaces (leaves Chat skins untouched). */
-internal fun quotaBrandColor(provider: Provider): Color = when (provider) {
-    Provider.Codex -> Color(0xFF10A37F)       // OpenAI Emerald
-    Provider.Claude -> Color(0xFFD97757)      // Claude Terracotta
-    Provider.Antigravity -> Color(0xFF4285F4) // Google / Antigravity Blue
+/** Legacy callers can ask for a swatch outside composition. Local JVM tests have no Android resources. */
+internal fun quotaBrandColor(provider: Provider): Color {
+    val dark = try {
+        Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    } catch (_: RuntimeException) {
+        false
+    }
+    return providerAccent(provider, dark).accent
 }
 
-internal fun quotaBrandInk(provider: Provider, dark: Boolean): Color = when (provider) {
-    Provider.Codex -> if (dark) Color(0xFF34D3A6) else Color(0xFF0B7A5F)
-    Provider.Claude -> if (dark) Color(0xFFE5896B) else Color(0xFFA8502F)
-    Provider.Antigravity -> if (dark) Color(0xFF7BAAF7) else Color(0xFF1A5FD0)
-}
+internal fun quotaBrandInk(provider: Provider, dark: Boolean): Color = providerAccent(provider, dark).accentInk
 
 /** Consistent, instantly recognizable service names across every screen (no cryptic "AGY"!). */
 internal fun quotaServiceName(provider: Provider): String = when (provider) {
@@ -262,7 +254,7 @@ object QuotasFormatting {
     }
 }
 
-private fun tr(ko: String, en: String) = if (Locale.getDefault().language == "ko") ko else en
+internal fun tr(ko: String, en: String) = if (Locale.getDefault().language == "ko") ko else en
 
 @Composable
 private fun quotasErrorText(raw: String): String = when (raw.substringBefore(": ").trim().lowercase(Locale.ROOT)) {
@@ -316,7 +308,7 @@ private fun valueSummary(dollars: Double?, tokens: ULong?) = listOfNotNull(
 ).joinToString(" · ").ifEmpty { "—" }
 
 /** Human-friendly Korean/English deadline formatting — zero raw GMT+09:00 strings! */
-private fun humanTime(iso: String?, now: Instant = Instant.now()): String {
+internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
     val zone = ZoneId.systemDefault()
     val instant = QuotasFormatting.instant(iso, zone) ?: return "—"
     if (iso?.length == 10) {
@@ -371,7 +363,6 @@ private fun relativeSync(at: Instant?, now: Instant): String {
     }
 }
 
-private val cardShape = RoundedCornerShape(14.dp)
 private val colors @Composable get() = MaterialTheme.colorScheme
 private val type @Composable get() = MaterialTheme.typography
 
@@ -389,7 +380,7 @@ private fun TnumText(
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        style = style.copy(fontFeatureSettings = "tnum, lnum", fontWeight = fontWeight),
+        style = style.telemetry().copy(fontWeight = fontWeight),
     )
 }
 
@@ -399,77 +390,8 @@ private fun Caption(text: String, color: Color = colors.onSurfaceVariant, maxLin
 }
 
 @Composable
-private fun SectionTitle(text: String, trailing: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(text, Modifier.semantics { heading() }, style = type.titleSmall, fontWeight = FontWeight.Bold)
-        trailing?.invoke()
-    }
-}
-
-/** Quota-specific provider emblem (usable from MainStudioScreen CookChip too). */
-@Composable
 internal fun QuotaEmblem(provider: Provider, size: Dp = 20.dp) {
-    val brand = quotaBrandColor(provider)
-    Canvas(Modifier.size(size)) {
-        when (provider) {
-            Provider.Codex -> drawOpenAiBadge(brand)
-            Provider.Claude -> drawClaudeSparkBadge(brand)
-            Provider.Antigravity -> drawAntigravityBadge(brand)
-        }
-    }
-}
-
-private fun DrawScope.drawOpenAiBadge(emerald: Color) {
-    val r = size.minDimension / 2f
-    drawCircle(emerald, r)
-    val apothem = r * 0.33f
-    for (turn in 0 until 6) rotate(turn * 60f) {
-        drawLine(
-            Color.White,
-            Offset(center.x - r * 0.19f, center.y - apothem),
-            Offset(center.x + r * 0.56f, center.y - apothem),
-            strokeWidth = r * 0.135f,
-            cap = StrokeCap.Round,
-        )
-    }
-}
-
-private fun DrawScope.drawClaudeSparkBadge(terracotta: Color) {
-    val r = size.minDimension / 2f
-    val lengths = floatArrayOf(1f, 0.84f, 0.96f, 0.82f, 1f, 0.86f, 0.94f, 0.82f)
-    for (ray in 0 until 8) rotate(ray * 45f) {
-        val tip = r * lengths[ray] * 0.94f
-        val p = Path().apply {
-            moveTo(center.x - r * 0.06f, center.y)
-            lineTo(center.x - r * 0.12f, center.y - tip + r * 0.05f)
-            lineTo(center.x, center.y - tip)
-            lineTo(center.x + r * 0.10f, center.y - tip + r * 0.04f)
-            lineTo(center.x + r * 0.06f, center.y)
-            close()
-        }
-        drawPath(p, terracotta)
-    }
-    drawCircle(terracotta, r * 0.15f)
-}
-
-private fun DrawScope.drawAntigravityBadge(blue: Color) {
-    val r = size.minDimension / 2f * 0.95f
-    val pinch = r * 0.24f
-    val p = Path().apply {
-        moveTo(center.x, center.y - r)
-        for (corner in 1..4) {
-            val angle = corner * PI / 2 - PI / 2
-            val middle = angle - PI / 4
-            quadraticTo(
-                center.x + (pinch * cos(middle)).toFloat(),
-                center.y + (pinch * sin(middle)).toFloat(),
-                center.x + (r * cos(angle)).toFloat(),
-                center.y + (r * sin(angle)).toFloat(),
-            )
-        }
-        close()
-    }
-    drawPath(p, blue)
+    ProviderEmblem(provider, size = size, dark = LocalInstrumentTokens.current.dark)
 }
 
 @Composable
@@ -477,37 +399,29 @@ private fun EmblemWithActiveDot(provider: Provider, active: Boolean, compact: Bo
     Box {
         Surface(
             shape = RoundedCornerShape(if (compact) 9.dp else 10.dp),
-            color = quotaBrandColor(provider).copy(alpha = if (compact) 0.12f else 0.13f),
+            color = provider.brand.copy(alpha = if (compact) 0.12f else 0.13f),
         ) {
             Box(Modifier.size(if (compact) 32.dp else 38.dp), contentAlignment = Alignment.Center) {
                 QuotaEmblem(provider, size = if (compact) 18.dp else 22.dp)
             }
         }
-        if (active) {
-            Surface(
-                Modifier.align(Alignment.BottomEnd).size(if (compact) 9.dp else 10.dp),
-                shape = CircleShape,
-                color = StatusColors.Done,
-                border = BorderStroke(1.5.dp, colors.surface),
-            ) {}
-        }
+        if (active) HardwareLed(StatusColors.Done, Modifier.align(Alignment.BottomEnd), size = if (compact) 9.dp else 10.dp)
     }
 }
 
 /** Consistent service badge (`[OpenAI]`, `[Claude]`, `[Antigravity]`). */
 @Composable
 private fun ProviderTag(provider: Provider, fullCodexName: Boolean = false) {
-    val dark = isSystemInDarkTheme()
-    val brand = quotaBrandColor(provider)
-    val ink = quotaBrandInk(provider, dark)
+    val brand = provider.brand
+    val ink = provider.accent()
     val text = if (fullCodexName && provider == Provider.Codex) "OpenAI Codex" else quotaServiceName(provider)
     Surface(
         shape = RoundedCornerShape(6.dp),
-        color = brand.copy(alpha = if (dark) 0.16f else 0.11f),
+        color = colors.surface,
         border = BorderStroke(1.dp, brand.copy(alpha = 0.40f)),
     ) {
         Row(
-            Modifier.height(20.dp).padding(horizontal = 6.dp),
+            Modifier.heightIn(min = 20.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -526,19 +440,20 @@ private fun ProviderTag(provider: Provider, fullCodexName: Boolean = false) {
 }
 
 @Composable
-private fun StatusTag(text: String, tone: Color, dot: Boolean = false) {
+private fun StatusTag(text: String, status: AgentInboxStatus = AgentInboxStatus.Idle, dot: Boolean = false) {
+    val tokens = LocalInstrumentTokens.current
+    val ink = StatusColors.ink(status, tokens.dark)
     Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = tone.copy(alpha = 0.11f),
-        border = BorderStroke(1.dp, tone.copy(alpha = 0.34f)),
+        shape = RoundedCornerShape(5.dp), color = tokens.surface,
+        border = BorderStroke(1.dp, if (status == AgentInboxStatus.Idle) tokens.border else ink.copy(alpha = .45f)),
     ) {
         Row(
             Modifier.heightIn(min = 20.dp).padding(horizontal = 7.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (dot) Surface(Modifier.size(5.dp), shape = CircleShape, color = tone) {}
-            Text(text, color = tone, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            if (dot) HardwareLed(StatusColors.of(status), size = 6.dp)
+            InstrumentLabel(text, color = ink)
         }
     }
 }
@@ -549,7 +464,7 @@ private fun StatusTag(text: String, tone: Color, dot: Boolean = false) {
  * - Only the local part shrinks with end-ellipsis if space is tight; `@acme.example` / `@gmail.com` stays 100% readable!
  */
 @Composable
-private fun AccountDisplayName(
+internal fun AccountDisplayName(
     rawLabel: String,
     privacy: Boolean,
     maskMap: Map<String, String>,
@@ -602,116 +517,14 @@ private fun AccountDisplayName(
     }
 }
 
-/**
- * Bento container drawing its 4dp left brand stripe via `drawBehind` (NEVER `IntrinsicSize.Min`!),
- * so `AnimatedVisibility`, `FlowRow`, and action buttons always measure at full height and clip cleanly to rounded corners.
- */
-@Composable
-private fun BentoCard(
-    stripeColor: Color? = null,
-    onClick: (() -> Unit)? = null,
-    padding: PaddingValues = PaddingValues(14.dp),
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val baseMod = Modifier.fillMaxWidth().clip(cardShape)
-    val clickableMod = if (onClick != null) baseMod.clickable(onClick = onClick) else baseMod
-    Surface(clickableMod, shape = cardShape, color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .drawBehind {
-                    if (stripeColor != null) {
-                        drawRect(stripeColor, Offset.Zero, Size(4.dp.toPx(), size.height))
-                    }
-                }
-                .padding(start = if (stripeColor != null) 4.dp else 0.dp)
-                .padding(padding),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            content = content,
-        )
-    }
-}
-
 @Composable
 private fun PillSelect(text: String, selected: Boolean, accent: Color? = null, onClick: () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val bg = when {
-        selected && accent != null -> accent.copy(alpha = if (dark) 0.22f else 0.14f)
-        selected -> if (dark) Color(0xFF282E3D) else colors.secondaryContainer
-        else -> Color.Transparent
-    }
-    val border = when {
-        selected && accent != null -> accent.copy(alpha = 0.55f)
-        selected -> colors.outline
-        else -> colors.outlineVariant.copy(alpha = 0.7f)
-    }
-    val fg = when {
-        selected && accent != null -> accent
-        selected -> colors.onSurface
-        else -> colors.onSurfaceVariant
-    }
-    Surface(onClick = onClick, shape = CircleShape, color = bg, border = BorderStroke(1.dp, border)) {
-        Row(
-            Modifier.height(30.dp).padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text,
-                color = fg,
-                style = type.labelMedium.copy(fontFeatureSettings = "tnum"),
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CompactButton(
-    label: String,
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-    busy: Boolean = false,
-    icon: ImageVector? = null,
-    tonal: Boolean = false,
-    brandColor: Color? = null,
-) {
-    val dark = isSystemInDarkTheme()
-    val content: @Composable RowScope.() -> Unit = {
-        if (busy) {
-            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
-            Spacer(Modifier.width(6.dp))
-        } else if (icon != null) {
-            Icon(icon, null, Modifier.size(15.dp))
+    InstrumentKey(onClick, selected = selected, contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)) {
+        if (selected && accent != null) {
+            HardwareLed(accent, size = 6.dp)
             Spacer(Modifier.width(5.dp))
         }
-        Text(label, style = type.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    }
-    val pad = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-    val btnShape = RoundedCornerShape(10.dp)
-    if (tonal) {
-        val container = brandColor?.copy(alpha = if (dark) 0.22f else 0.14f) ?: colors.secondaryContainer
-        val fg = if (brandColor != null) (if (dark) Color.White else colors.onSurface) else colors.onSecondaryContainer
-        FilledTonalButton(
-            onClick = onClick,
-            enabled = enabled && !busy,
-            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-            shape = btnShape,
-            contentPadding = pad,
-            colors = ButtonDefaults.filledTonalButtonColors(containerColor = container, contentColor = fg),
-            content = content,
-        )
-    } else {
-        OutlinedButton(
-            onClick = onClick,
-            enabled = enabled && !busy,
-            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-            shape = btnShape,
-            contentPadding = pad,
-            border = BorderStroke(1.dp, colors.outlineVariant),
-            content = content,
-        )
+        InstrumentLabel(text)
     }
 }
 
@@ -741,6 +554,7 @@ fun QuotasScreen(
     }
     val accounts = quotas?.accounts.orEmpty()
     val byId = remember(accounts) { accounts.associateBy { it.id } }
+    val timeline = remember(quotas?.timeline, accounts) { quotas?.let(::timelineWithWindows).orEmpty() }
     val order = remember(quotas?.recommendations, ui.fallbackCookOrder) {
         quotas?.recommendations.orEmpty().ifEmpty {
             ui.fallbackCookOrder.map {
@@ -811,7 +625,7 @@ fun QuotasScreen(
             Row(Modifier.weight(1f)) {
                 subTabs.forEachIndexed { idx, title ->
                     val selected = pagerState.currentPage == idx
-                    val indicator = colors.primary
+                    val indicator = LocalInstrumentTokens.current.signalOrange
                     Box(
                         Modifier
                             .weight(1f)
@@ -887,10 +701,10 @@ fun QuotasScreen(
             when (page) {
                 0 -> OverviewPage(
                     ui = ui,
+                    timeline = timeline,
                     order = order,
                     byId = byId,
                     roster = roster,
-                    ranks = ranks,
                     legacyActive = legacyActive,
                     maskMap = maskMap,
                     lastSynced = lastSynced,
@@ -902,7 +716,7 @@ fun QuotasScreen(
                     onActivateAccount = onActivateAccount,
                     onJumpToAccount = jumpToAccount,
                     onJumpToDeadlines = { scope.launch { pagerState.animateScrollToPage(2) } },
-                    onJumpToAnalytics = { scope.launch { pagerState.animateScrollToPage(3) } },
+                    onStart5h = onStart5h,
                 )
                 1 -> AccountsPage(
                     ui = ui,
@@ -929,6 +743,7 @@ fun QuotasScreen(
                 )
                 2 -> DeadlinesPage(
                     quotas = quotas,
+                    timeline = timeline,
                     maskMap = maskMap,
                     now = now,
                     privacy = ui.privacy,
@@ -964,8 +779,8 @@ fun QuotasScreen(
             text = {
                 Text(
                     tr(
-                        "막대 위의 세로 눈금(│)은 리셋까지 남은 시간의 비율입니다.\n\n• 잔여 한도가 눈금보다 왼쪽에 있으면 남은 기간보다 빠르게 소진 중이며, 빗금 구간이 그 차이를 보여줍니다.\n• 잔여 한도가 눈금보다 오른쪽이면 여유 있게 사용 중입니다.",
-                        "The vertical tick marks the share of time left until reset.\n\n• If remaining quota is left of the tick, you are burning faster than an even pace (shown by diagonal amber stripes).\n• Right of the tick means you are ahead of pace.",
+                        "막대 아래의 삼각형(▲)은 리셋까지 남은 시간의 비율입니다.\n\n• 잔여 한도가 삼각형보다 왼쪽에 있으면 남은 기간보다 빠르게 소진 중이며, 빗금 구간이 그 차이를 보여줍니다.\n• 잔여 한도가 삼각형보다 오른쪽이면 여유 있게 사용 중입니다.\n\n아래 괄호와 반대 방향 빗금은 Mac에서 보호한 한도입니다.",
+                        "The triangle below the meter marks the share of time left until reset.\n\n• If remaining quota is left of the triangle, you are burning faster than an even pace (shown by diagonal amber stripes).\n• Right of the triangle means you are ahead of pace.\n\nThe bracket and reverse stripes show the capacity protected on your Mac.",
                     )
                 )
             },
@@ -981,10 +796,10 @@ fun QuotasScreen(
 @Composable
 private fun OverviewPage(
     ui: QuotasUiState,
+    timeline: List<RemoteTimelineEvent>,
     order: List<RemoteBurnRecommendation>,
     byId: Map<String, RemoteAccountCard>,
     roster: List<Pair<String, Provider>>,
-    ranks: Map<String, Int>,
     legacyActive: Set<String>,
     maskMap: Map<String, String>,
     lastSynced: Instant?,
@@ -996,484 +811,92 @@ private fun OverviewPage(
     onActivateAccount: (Provider, String) -> Unit,
     onJumpToAccount: (String) -> Unit,
     onJumpToDeadlines: () -> Unit,
-    onJumpToAnalytics: () -> Unit,
+    onStart5h: (String, String) -> Unit,
 ) {
     val quotas = ui.quotas
+    val next = remember(timeline, byId, now) {
+        deadlines(timeline, now, Horizon.Month)
+            .firstOrNull { byId[it.event.accountId]?.enabled != false }
+    }
+    val recommendations = remember(order) { order.associateBy { it.accountId } }
+    val exceptions = byId.values.filter { it.enabled }.mapNotNull { account ->
+        val rec = recommendations[account.id]
+        val issue = when {
+            account.syncFailed -> tr("동기화 실패 · 계정 확인", "Sync failed · Review account")
+            rec?.subscriptionCutoffRisk == true || account.bankedResets.any { it.cutoffBySubscription } ->
+                tr("구독 종료 전 리셋권 확인", "Review resets before subscription ends")
+            !account.autoRenew && (account.renewalDaysLeft ?: Long.MAX_VALUE) <= 14 ->
+                tr("구독 종료일 확인", "Check subscription end date")
+            (rec?.earliestBankedExpiryHours ?: Double.MAX_VALUE) <= 72 ->
+                tr("만료 임박 리셋권 확인", "Review expiring resets")
+            else -> null
+        }
+        issue?.let { account to it }
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         state = listState,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = "overview_hero") {
-            SpotlightHeroCard(order, byId, legacyActive, maskMap, lastSynced, online, ui, write, now, onShowPaceLegend, onActivateAccount)
-        }
-
-        if (roster.isNotEmpty()) {
-            item(key = "overview_roster") {
-                BentoCard(padding = PaddingValues(vertical = 12.dp, horizontal = 0.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            tr("연결된 전체 계정 (${roster.size})", "All Connected Accounts (${roster.size})"),
-                            style = type.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Caption(tr("탭하여 상세 제어", "Tap to manage"))
-                    }
-                    roster.forEachIndexed { idx, (id, provider) ->
-                        if (idx > 0) HorizontalDivider(Modifier.padding(start = 14.dp), color = colors.outlineVariant.copy(alpha = 0.55f))
-                        val acc = byId[id]
-                        val rec = order.firstOrNull { it.accountId == id }
-                        CompactAccountRow(
-                            provider = provider,
-                            rank = ranks[id],
-                            rawLabel = acc?.label ?: rec?.label.orEmpty(),
-                            tierLabel = QuotasFormatting.tierLabel(acc, rec),
-                            isActiveLocal = acc?.isActiveLocal ?: (id in legacyActive),
-                            autoRenew = acc?.autoRenew ?: rec?.autoRenew ?: true,
-                            renewalDaysLeft = acc?.renewalDaysLeft ?: rec?.renewalDaysLeft,
-                            weeklyOnly = acc?.isWeeklyOnly() ?: (rec?.isWeeklyOnly() == true),
-                            sessionWindow = acc?.windows?.firstOrNull(::isPrimary5hWindow),
-                            weeklyWindow = acc?.windows?.firstOrNull(::isAggregateWeeklyWindow),
-                            fallbackSessionPct = rec?.sessionRemaining,
-                            fallbackWeeklyPct = rec?.weeklyRemaining,
-                            privacy = ui.privacy,
-                            maskMap = maskMap,
-                            now = now,
-                            onClick = { onJumpToAccount(id) },
-                        )
-                    }
-                }
-            }
-        }
-
-        if (quotas != null) {
-            item(key = "overview_pulse") {
-                PortfolioPulseGrid(quotas, onJumpToAnalytics)
-            }
-            item(key = "overview_deadlines_preview") {
-                UpcomingDeadlinesPreviewCard(quotas, maskMap, now, ui.privacy, onJumpToDeadlines)
-            }
-            quotas.analytics?.let { analytics ->
-                item(key = "overview_graph_preview") {
-                    MiniAnalyticsPreviewCard(analytics, onJumpToAnalytics)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SpotlightHeroCard(
-    order: List<RemoteBurnRecommendation>,
-    byId: Map<String, RemoteAccountCard>,
-    legacyActive: Set<String>,
-    maskMap: Map<String, String>,
-    lastSynced: Instant?,
-    online: Boolean,
-    ui: QuotasUiState,
-    write: Boolean,
-    now: Instant,
-    onShowPaceLegend: () -> Unit,
-    activate: (Provider, String) -> Unit,
-) {
-    val first = order.firstOrNull()
-    if (first == null) {
-        BentoCard {
-            SectionTitle(tr("🔥 지금 1순위 추천", "🔥 Cook First"))
-            Caption(if (ui.loading) tr("계정 상태를 분석하는 중…", "Analyzing accounts…") else tr("연결된 계정이 없습니다.", "No accounts connected."))
-        }
-        return
-    }
-    val acc = byId[first.accountId]
-    val provider = first.provider
-    val brand = quotaBrandColor(provider)
-    val dark = isSystemInDarkTheme()
-    val weekly = acc?.windows?.firstOrNull(::isAggregateWeeklyWindow)
-    val session = acc?.windows?.firstOrNull(::isPrimary5hWindow)
-    val weeklyOnly = acc?.isWeeklyOnly() ?: first.isWeeklyOnly()
-    val remaining = weekly?.remaining() ?: first.weeklyRemaining
-    val sessionRem = first.sessionRemaining ?: session?.remaining()
-    val pin = weekly?.pin(now)
-    val isActive = acc?.isActiveLocal ?: (first.accountId in legacyActive)
-    val tierText = QuotasFormatting.tierLabel(acc, first)
-
-    Surface(
-        Modifier.fillMaxWidth(),
-        shape = cardShape,
-        color = colors.surface,
-        border = BorderStroke(1.2.dp, lerp(colors.outlineVariant, brand, 0.55f)),
-    ) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth().background(brand.copy(alpha = if (dark) 0.14f else 0.09f)).padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(tr("🔥 지금 1순위로 쓸 계정", "🔥 #1 Account to Use Now"), style = type.labelLarge, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
-                Caption(
-                    if (!online) tr("오프라인", "Offline") else relativeSync(lastSynced, now),
-                    color = if (!online) colors.error else colors.onSurfaceVariant,
-                    maxLines = 1,
+        item(key = "mixer") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                InstrumentLabel(tr("3채널 믹서", "3-channel mixer"), Modifier.semantics { heading() })
+                HardwareLed(StatusColors.Done, lit = online)
+                Text(
+                    if (online) relativeSync(lastSynced, now) else tr("오프라인", "Offline"),
+                    Modifier.weight(1f), style = type.bodySmall, color = if (online) colors.onSurfaceVariant else colors.error,
                 )
-            }
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EmblemWithActiveDot(provider, isActive)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AccountDisplayName(acc?.label ?: first.label, ui.privacy, maskMap, Modifier.weight(1f, fill = false), fontSizeSp = 15)
-                            if (isActive) StatusTag(tr("Mac 활성", "Mac active"), StatusColors.Done, dot = true)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ProviderTag(provider, fullCodexName = true)
-                            if (tierText.isNotBlank()) Caption(tierText, maxLines = 1)
-                        }
-                    }
-                    if (write && acc != null && !acc.isActiveLocal && acc.hasCredentials) {
-                        CompactButton(
-                            label = tr("Mac 전환", "Switch"),
-                            onClick = { activate(provider, acc.id) },
-                            enabled = ui.activatingAccountId == null,
-                            busy = ui.activatingAccountId == acc.id,
-                            tonal = true,
-                            brandColor = brand,
-                        )
-                    }
-                }
-
-                // Weekly Hero Metric + clickable Pace Status badge
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TnumText(pct(remaining), Modifier.alignByBaseline(), style = type.headlineMedium, fontWeight = FontWeight.Bold)
-                            Text(tr("주간 잔여", "weekly left"), Modifier.alignByBaseline(), color = colors.onSurfaceVariant, style = type.bodySmall)
-                        }
-                        Box(Modifier.clickable(onClick = onShowPaceLegend)) {
-                            PaceStatusBadge(remaining, pin)
-                        }
-                    }
-                    QuotaRail(remaining, pin, brand, 9.dp)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        weekly?.resetsAt?.let {
-                            Caption(tr("리셋 ", "Resets in ") + countdown(it, now) + " · " + humanTime(it, now), maxLines = 1)
-                        } ?: Spacer(Modifier.width(1.dp))
-                        if (weeklyOnly && provider == Provider.Claude) {
-                            No5hCapBadge()
-                        } else if (!weeklyOnly && (session != null || sessionRem != null)) {
-                            Caption(sessionSummaryText(session, sessionRem, now), maxLines = 1)
-                        }
-                    }
-                }
-
-                // Concise reason tags
-                val ending = !first.autoRenew || acc?.autoRenew == false
-                val days = acc?.renewalDaysLeft ?: first.renewalDaysLeft
-                val bankedCount = maxOf(first.bankedCount, acc?.bankedResets.orEmpty().size)
-                if ((days != null && days <= 14) || bankedCount > 0) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (days != null && days <= (if (ending) 14 else 10)) {
-                            val badge = QuotasFormatting.dayBadge(days.coerceAtLeast(0))
-                            StatusTag(
-                                if (ending) tr("구독 종료 $badge", "Ends $badge") else tr("$badge 재결제", "Renews $badge"),
-                                if (ending) Color(0xFFFB7185) else colors.onSurfaceVariant,
-                            )
-                        }
-                        if (bankedCount > 0) {
-                            val forfeit = acc?.bankedResets.orEmpty().count { it.cutoffBySubscription }
-                            val urgent = (first.earliestBankedExpiryHours ?: Double.MAX_VALUE) <= 120
-                            val text = when {
-                                forfeit > 0 -> tr("리셋권 ${forfeit}장 종료 시 소멸", "$forfeit resets forfeited at end")
-                                urgent -> tr("리셋권 ${bankedCount}장 만료 임박", "$bankedCount resets expiring soon")
-                                else -> tr("리셋권 ${bankedCount}장 보유", "$bankedCount banked resets")
-                            }
-                            StatusTag(text, if (forfeit > 0 || urgent) Color(0xFFFBBF24) else colors.onSurfaceVariant)
-                        }
-                    }
+                IconButton(onClick = onShowPaceLegend) {
+                    Icon(Icons.AutoMirrored.Filled.HelpOutline, tr("기준선 안내", "Pace guide"), Modifier.size(18.dp))
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun CompactAccountRow(
-    provider: Provider,
-    rank: Int?,
-    rawLabel: String,
-    tierLabel: String,
-    isActiveLocal: Boolean,
-    autoRenew: Boolean,
-    renewalDaysLeft: Long?,
-    weeklyOnly: Boolean,
-    sessionWindow: RemoteQuotaWindow?,
-    weeklyWindow: RemoteQuotaWindow?,
-    fallbackSessionPct: Double?,
-    fallbackWeeklyPct: Double?,
-    privacy: Boolean,
-    maskMap: Map<String, String>,
-    now: Instant,
-    onClick: () -> Unit,
-) {
-    val brand = quotaBrandColor(provider)
-    val dark = isSystemInDarkTheme()
-    val weeklyPct = weeklyWindow?.remaining() ?: fallbackWeeklyPct
-    val sessionPct = sessionWindow?.remaining() ?: fallbackSessionPct
-    val hasSession = !weeklyOnly && (sessionWindow != null || sessionPct != null)
-    val sessionIdle = sessionWindow != null && (sessionPct ?: 0.0) >= 99.0 &&
-        QuotasFormatting.instant(sessionWindow.resetsAt)?.isAfter(now) != true
-
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .drawBehind { drawRect(brand, Offset.Zero, Size(4.dp.toPx(), size.height)) }
-            .padding(start = 14.dp, end = 12.dp, top = 9.dp, bottom = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        EmblemWithActiveDot(provider, isActiveLocal, compact = true)
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                rank?.let {
-                    TnumText("#$it", style = type.labelSmall, color = quotaBrandInk(provider, dark), fontWeight = FontWeight.Bold)
-                }
-                AccountDisplayName(rawLabel, privacy, maskMap, Modifier.weight(1f), fontSizeSp = 14)
-            }
-            if (weeklyOnly && provider == Provider.Claude) No5hCapBadge()
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ProviderTag(provider)
-                if (tierLabel.isNotBlank()) {
-                    Caption(tierLabel, maxLines = 1)
-                }
-                if (!autoRenew && renewalDaysLeft != null && renewalDaysLeft <= 14) {
-                    StatusTag(tr("종료 ${QuotasFormatting.dayBadge(renewalDaysLeft)}", "Ends ${QuotasFormatting.dayBadge(renewalDaysLeft)}"), Color(0xFFFB7185))
-                }
-            }
-        }
-        Spacer(Modifier.width(8.dp))
-        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            TnumText(pct(weeklyPct), style = type.titleSmall, fontWeight = FontWeight.Bold)
-            MiniDualRails(
-                weeklyPct = weeklyPct,
-                hasSession = hasSession,
-                sessionPct = if (sessionIdle) null else sessionPct,
-                sessionIdle = sessionIdle,
-                brand = brand,
+            ThreeChannelMixerCard(
+                ui, order, roster, byId, legacyActive, maskMap, now, write,
+                onActivateAccount, onStart5h, onJumpToAccount,
             )
         }
-        Spacer(Modifier.width(4.dp))
-        Icon(Icons.Default.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun MiniDualRails(weeklyPct: Double?, hasSession: Boolean, sessionPct: Double?, sessionIdle: Boolean, brand: Color) {
-    val track = colors.surfaceContainerHighest
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp), horizontalAlignment = Alignment.End) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("7d", fontSize = 9.sp, lineHeight = 10.sp, color = colors.onSurfaceVariant)
-            Canvas(Modifier.size(48.dp, 4.dp)) {
-                val r = CornerRadius(size.height / 2)
-                drawRoundRect(track, Offset.Zero, size, r)
-                val w = ((weeklyPct ?: 0.0) / 100.0).coerceIn(0.0, 1.0).toFloat() * size.width
-                if (w > 0f) drawRoundRect(brand, Offset.Zero, Size(w, size.height), r)
-            }
-        }
-        if (hasSession) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("5h", fontSize = 9.sp, lineHeight = 10.sp, color = colors.onSurfaceVariant)
-                if (sessionIdle) {
-                    Text(tr("대기", "idle"), fontSize = 9.sp, lineHeight = 10.sp, color = colors.onSurfaceVariant)
-                } else {
-                    Canvas(Modifier.size(48.dp, 3.dp)) {
-                        val r = CornerRadius(size.height / 2)
-                        drawRoundRect(track, Offset.Zero, size, r)
-                        val w = ((sessionPct ?: 0.0) / 100.0).coerceIn(0.0, 1.0).toFloat() * size.width
-                        if (w > 0f) drawRoundRect(brand.copy(alpha = 0.75f), Offset.Zero, Size(w, size.height), r)
+        if (quotas != null) {
+            item(key = "next_deadline") {
+                InstrumentModule(onClick = onJumpToDeadlines, padding = PaddingValues(12.dp), spacing = 5.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InstrumentLabel(tr("다음 일정", "Next deadline"), Modifier.weight(1f))
+                        next?.let { TnumText(humanTime(it.event.at, now), style = type.labelMedium) }
+                        Text("›")
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PortfolioPulseGrid(quotas: RemoteQuotas, onOpenAnalytics: () -> Unit) {
-    val s = quotas.summary
-    val monthlyCost = listOfNotNull(
-        s.monthlyCostKrw.takeIf { it > 0 }?.let { "₩${number(it, 0)}" },
-        s.monthlyCostUsd.takeIf { it > 0 }?.let(::usd),
-    ).joinToString(" + ").ifEmpty { "—" }
-    val utilization = quotas.monthlyUtilizationPct
-    val expiry = when {
-        s.expiringBankedResets72h > 0 -> tr("72시간 내 ${s.expiringBankedResets72h}장 만료", "${s.expiringBankedResets72h} within 72h")
-        s.expiringBankedResets7d > 0 -> tr("7일 내 ${s.expiringBankedResets7d}장 만료", "${s.expiringBankedResets7d} within 7d")
-        else -> tr("임박 만료 없음", "None expiring soon")
-    }
-    val soon = s.endingSubscriptions7d > 0
-    val ends = if (soon) s.endingSubscriptions7d else s.endingSubscriptions14d
-    val days = if (soon) 7 else 14
-
-    Surface(shape = cardShape, color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
-        Column {
-            Row(Modifier.height(IntrinsicSize.Min)) {
-                val monthLabel = if (utilization != null) tr("본전 달성률 (30일)", "30d Value ROI") else tr("월 구독료", "Monthly cost")
-                val measuredBaseCost = remember(utilization, quotas.monthlyUtilizedUsd, monthlyCost) {
-                    val u = utilization
-                    val used = quotas.monthlyUtilizedUsd
-                    if (u != null && u > 0.5 && used != null && used > 0.0) usd(used / (u / 100.0)) else monthlyCost
-                }
-                PulseCell(
-                    label = monthLabel,
-                    value = if (utilization != null) pct(utilization) else monthlyCost,
-                    detail = quotas.monthlyUtilizedUsd?.let { tr("${measuredBaseCost} 중 ${usd(it)} 활용", "${usd(it)} of $measuredBaseCost") }
-                        ?: tr("플랜 ${s.totalAccounts}개", "${s.totalAccounts} plans"),
-                    trailingArrow = true,
-                    modifier = Modifier.weight(1f).fillMaxHeight().clickable(onClick = onOpenAnalytics),
-                )
-                VerticalDivider(color = colors.outlineVariant)
-                PulseCell(
-                    label = tr("리셋 전 남은 가치", "Available value"),
-                    value = usd(s.totalAvailableValueUsd),
-                    detail = tr("추정 잔여 ${QuotasFormatting.tokens(s.totalAvailableTokens)}", "${QuotasFormatting.tokens(s.totalAvailableTokens)} est."),
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                )
-            }
-            HorizontalDivider(color = colors.outlineVariant)
-            Row(Modifier.height(IntrinsicSize.Min)) {
-                PulseCell(
-                    label = tr("보유 리셋권", "Banked resets"),
-                    value = tr("${s.totalBankedResets}장", "${s.totalBankedResets}"),
-                    detail = expiry,
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    urgent = s.expiringBankedResets72h > 0 || s.expiringBankedResets7d > 0,
-                )
-                VerticalDivider(color = colors.outlineVariant)
-                Column(Modifier.weight(1f).fillMaxHeight().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Box(Modifier.height(18.dp), contentAlignment = Alignment.CenterStart) {
-                        Caption(tr("구독 종료 · 재결제", "Ending · Renewals"), maxLines = 1)
-                    }
-                    TnumText("$ends / ${s.upcomingRenewals7d}", style = type.titleLarge, fontWeight = FontWeight.Bold)
-                    val endDetail = buildAnnotatedString {
-                        withStyle(SpanStyle(color = if (ends > 0) Color(0xFFFB7185) else colors.onSurfaceVariant)) {
-                            append(tr("${days}일 내 종료 $ends", "$ends end in ${days}d"))
-                        }
-                        withStyle(SpanStyle(color = colors.onSurfaceVariant)) {
-                            append(tr(" · 7일 내 갱신 ${s.upcomingRenewals7d}", " · ${s.upcomingRenewals7d} renew"))
+                    if (next == null) {
+                        Caption(tr("30일 내 일정이 없습니다.", "No deadlines in the next 30 days."))
+                    } else {
+                        val event = next.event
+                        val label = byId[event.accountId]?.label ?: event.accountLabel
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            HardwareLed(markerColor(event.kind))
+                            Text(eventLabel(event.kind), style = type.bodyMedium)
+                            if (label.isNotBlank()) AccountDisplayName(label, ui.privacy, maskMap, Modifier.weight(1f), 13)
                         }
                     }
-                    Text(endDetail, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun PulseCell(
-    label: String,
-    value: String,
-    detail: String,
-    modifier: Modifier,
-    urgent: Boolean = false,
-    trailingArrow: Boolean = false,
-) {
-    Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Row(Modifier.fillMaxWidth().height(18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Caption(label, maxLines = 1)
-            if (trailingArrow) Icon(Icons.Default.ChevronRight, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-        }
-        TnumText(value, style = type.titleLarge, fontWeight = FontWeight.Bold)
-        Caption(detail, if (urgent) Color(0xFFFB7185) else colors.onSurfaceVariant, maxLines = 1)
-    }
-}
-
-@Composable
-private fun UpcomingDeadlinesPreviewCard(
-    quotas: RemoteQuotas,
-    maskMap: Map<String, String>,
-    now: Instant,
-    privacy: Boolean,
-    onOpenDeadlines: () -> Unit,
-) {
-    val accounts = remember(quotas.accounts) { quotas.accounts.associateBy { it.id } }
-    val upcoming = remember(quotas.timeline, accounts, now) {
-        deadlines(quotas.timeline, now, 14)
-            .filter { accounts[it.event.accountId]?.enabled != false }
-            .take(3)
-    }
-    BentoCard(onClick = onOpenDeadlines) {
-        SectionTitle(tr("다가오는 주요 일정", "Upcoming Deadlines")) {
-            Text(tr("전체 일정 ›", "All ›"), style = type.labelMedium, color = colors.primary, fontWeight = FontWeight.SemiBold)
-        }
-        if (upcoming.isEmpty()) {
-            Caption(tr("14일 이내 예정된 주요 마감 일정이 없습니다.", "No deadlines within the next 14 days."))
-        } else {
-            upcoming.forEach { d ->
-                val acc = accounts[d.event.accountId]
-                val prov = acc?.provider ?: d.event.provider
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(eventGlyph(d.event.kind), color = markerColor(d.event.kind), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text(eventLabel(d.event.kind), style = type.labelMedium, fontWeight = FontWeight.SemiBold)
-                    if (prov != null) ProviderTag(prov)
-                    AccountDisplayName(
-                        acc?.label ?: d.event.accountLabel,
-                        privacy,
-                        maskMap,
-                        Modifier.weight(1f),
-                        fontSizeSp = 13,
-                    )
-                    StatusTag(QuotasFormatting.dayBadge(d.day), markerColor(d.event.kind))
-                }
+            quotas.autoRedeemStatus?.let { status ->
+                item(key = "auto_redeem") { AutoRedeemStatusCard(status, now, ui.privacy) }
             }
         }
-    }
-}
-
-@Composable
-private fun MiniAnalyticsPreviewCard(analytics: RemoteUsageAnalytics, onOpenAnalytics: () -> Unit) {
-    val buckets = analytics.chartBuckets
-    BentoCard(onClick = onOpenAnalytics) {
-        SectionTitle(tr("본전 달성률 & 사용량 추이", "Value ROI & Usage")) {
-            Text(tr("상세 그래프 ›", "Graph ›"), style = type.labelMedium, color = colors.primary, fontWeight = FontWeight.SemiBold)
-        }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TnumText(
-                    analytics.overallUtilizationPct?.let { tr("본전 달성률 ${pct(it)}", "${pct(it)} ROI") } ?: tr("측정 중", "Measuring"),
-                    style = type.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Caption(
-                    tr("API 환산 ${usd(analytics.apiEquivalentUsd30d)} · ${tok(analytics.totalTokens30d)}", "API eq. ${usd(analytics.apiEquivalentUsd30d)} · ${tok(analytics.totalTokens30d)}"),
-                    maxLines = 1,
-                )
-            }
-            if (buckets.isNotEmpty()) {
-                val peak = buckets.maxOf { it.apiUsd }.coerceAtLeast(0.01)
-                val barColor = Color(0xFF10A37F)
-                val track = colors.surfaceContainerHighest
-                Canvas(Modifier.size(120.dp, 34.dp)) {
-                    val tail = buckets.takeLast(14)
-                    val step = size.width / tail.size
-                    tail.forEachIndexed { i, b ->
-                        val h = ((b.apiUsd / peak).coerceIn(0.0, 1.0) * size.height).toFloat().coerceAtLeast(2.dp.toPx())
-                        drawRoundRect(
-                            if (b.apiUsd <= 0.0) track else barColor.copy(alpha = if (i == tail.lastIndex) 1f else 0.55f),
-                            Offset(i * step + step * 0.12f, size.height - h),
-                            Size(step * 0.72f, h),
-                            CornerRadius(2.dp.toPx()),
-                        )
+        if (exceptions.isNotEmpty()) {
+            item(key = "exceptions") {
+                InstrumentModule(spacing = 4.dp) {
+                    InstrumentLabel(tr("확인 필요", "Needs attention"), color = amber())
+                    exceptions.forEach { (account, issue) ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onJumpToAccount(account.id) }.heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            HardwareLed(StatusColors.NeedsYou)
+                            Column(Modifier.weight(1f)) {
+                                AccountDisplayName(account.label, ui.privacy, maskMap, fontSizeSp = 13)
+                                Caption(issue)
+                            }
+                            Text("›")
+                        }
                     }
                 }
             }
@@ -1507,7 +930,6 @@ private fun AccountsPage(
     onActivateAccount: (Provider, String) -> Unit,
 ) {
     var byService by rememberSaveable { mutableStateOf(false) }
-    val dark = isSystemInDarkTheme()
     val visible = remember(roster, filter, byService) {
         val filtered = roster.filter { filter == null || it.second == filter }
         if (byService) filtered.sortedBy { it.second.ordinal } else filtered
@@ -1537,7 +959,7 @@ private fun AccountsPage(
                     PillSelect(tr("전체", "All") + " ${roster.size}", filter == null) { onFilterChange(null) }
                     Provider.entries.forEach { p ->
                         val cnt = roster.count { it.second == p }
-                        PillSelect("${quotaServiceName(p)} $cnt", filter == p, quotaBrandInk(p, dark)) {
+                        PillSelect("${quotaServiceName(p)} $cnt", filter == p, p.brand) {
                             onFilterChange(if (filter == p) null else p)
                         }
                     }
@@ -1561,7 +983,7 @@ private fun AccountsPage(
             val expanded = expandedAccountId == id
             if (acc == null) {
                 order.firstOrNull { it.accountId == id }?.let { rec ->
-                    BentoCard(stripeColor = quotaBrandColor(rec.provider)) {
+                    InstrumentModule(accent = rec.provider.brand, active = id in legacyActive) {
                         AccountCardHeader(rec.provider, rec.rank, rec.label, rec.tierLabel, ui.privacy, maskMap, id in legacyActive, expanded = false)
                         if (rec.provider == Provider.Claude && rec.isWeeklyOnly()) No5hCapBadge()
                         TnumText(formatRecommendationFallbackQuota(rec, stringResource(R.string.quota_weekly_only)))
@@ -1588,17 +1010,17 @@ private fun AccountsPage(
 
 @Composable
 private fun No5hCapBadge() {
-    StatusTag(stringResource(R.string.quota_no_5h_cap), quotaBrandInk(Provider.Claude, isSystemInDarkTheme()))
+    StatusTag(stringResource(R.string.quota_no_5h_cap), AgentInboxStatus.Idle)
 }
 
 @Composable
 private fun PerksBadge(perks: List<RemotePerk>, tierLabel: String) {
     var open by rememberSaveable { mutableStateOf(false) }
-    val tone = Color(0xFF34D399)
+    val tone = StatusColors.ink(AgentInboxStatus.DoneUnread, LocalInstrumentTokens.current.dark)
     val description = stringResource(R.string.quota_perks_open)
     Surface(
         shape = RoundedCornerShape(6.dp),
-        color = tone.copy(alpha = 0.11f),
+        color = colors.surface,
         border = BorderStroke(1.dp, tone.copy(alpha = 0.34f)),
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
@@ -1650,14 +1072,14 @@ private fun PerkRow(perk: RemotePerk) {
         if (perk.summary.isNotBlank()) Text(perk.summary, style = type.bodySmall, color = colors.onSurfaceVariant)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             when {
-                perk.requiresClaim && perk.claimed -> StatusTag(stringResource(R.string.quota_perk_claimed), Color(0xFF34D399))
-                perk.requiresClaim -> StatusTag(stringResource(R.string.quota_perk_claim_needed), Color(0xFFFBBF24), dot = true)
-                else -> StatusTag(stringResource(R.string.quota_perk_auto), colors.onSurfaceVariant)
+                perk.requiresClaim && perk.claimed -> StatusTag(stringResource(R.string.quota_perk_claimed), AgentInboxStatus.DoneUnread)
+                perk.requiresClaim -> StatusTag(stringResource(R.string.quota_perk_claim_needed), AgentInboxStatus.NeedsYou, dot = true)
+                else -> StatusTag(stringResource(R.string.quota_perk_auto))
             }
-            if (perk.resetsMonthly) StatusTag(stringResource(R.string.quota_perk_resets_monthly), colors.onSurfaceVariant)
-            if (perk.availability == "caveat") StatusTag(stringResource(R.string.quota_perk_caveat), colors.onSurfaceVariant)
+            if (perk.resetsMonthly) StatusTag(stringResource(R.string.quota_perk_resets_monthly))
+            if (perk.availability == "caveat") StatusTag(stringResource(R.string.quota_perk_caveat))
             perk.estimatedMonthlyUsd?.takeIf { it > 0 }?.let {
-                StatusTag(stringResource(R.string.quota_perk_est_monthly, usd(it)), colors.onSurfaceVariant)
+                StatusTag(stringResource(R.string.quota_perk_est_monthly, usd(it)))
             }
         }
     }
@@ -1674,7 +1096,7 @@ private fun AccountCardHeader(
     active: Boolean,
     expanded: Boolean,
 ) {
-    val dark = isSystemInDarkTheme()
+    val dark = LocalInstrumentTokens.current.dark
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         EmblemWithActiveDot(provider, active)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1684,10 +1106,10 @@ private fun AccountCardHeader(
                 }
                 AccountDisplayName(rawLabel, privacy, maskMap, Modifier.weight(1f), fontSizeSp = 15)
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 ProviderTag(provider, fullCodexName = true)
                 if (tierLabel.isNotBlank()) Caption(tierLabel, maxLines = 1)
-                if (active) StatusTag(tr("Mac 활성", "Mac active"), StatusColors.Done)
+                if (active) InstrumentLabel("Mac active", color = StatusColors.ink(AgentInboxStatus.DoneUnread, dark))
             }
         }
         Icon(
@@ -1716,7 +1138,7 @@ private fun AccountAccordionCard(
     var showExtraWindows by rememberSaveable(acc.id) { mutableStateOf(false) }
     var showBankedList by rememberSaveable(acc.id) { mutableStateOf(false) }
 
-    val brand = quotaBrandColor(acc.provider)
+    val brand = acc.provider.brand
     val weeklyOnly = acc.isWeeklyOnly()
     val session = acc.windows.firstOrNull(::isPrimary5hWindow)
     val weekly = acc.windows.firstOrNull(::isAggregateWeeklyWindow)
@@ -1724,7 +1146,9 @@ private fun AccountAccordionCard(
     val estimate = acc.tokenEstimate
     val pace = estimate.burnPace
 
-    BentoCard(stripeColor = brand, onClick = onToggleExpand) {
+    val recommendation = ui.quotas?.recommendations?.firstOrNull { it.accountId == acc.id }
+    val protected = protectedPercent(ui.quotas.reserveFor(acc.provider), recommendation)
+    InstrumentModule(active = acc.isActiveLocal, accent = brand, onClick = onToggleExpand) {
         AccountCardHeader(
             provider = acc.provider,
             rank = rank,
@@ -1740,26 +1164,27 @@ private fun AccountAccordionCard(
             if (weeklyOnly && acc.provider == Provider.Claude) No5hCapBadge()
             val renewText = (if (acc.autoRenew) tr("자동 갱신", "Auto-renews") else tr("구독 종료", "Ends")) +
                 acc.renewalDaysLeft?.let { " ${QuotasFormatting.dayBadge(it)}" }.orEmpty()
-            StatusTag(renewText, if (acc.autoRenew) colors.onSurfaceVariant else Color(0xFFFB7185))
+            StatusTag(renewText, if (acc.autoRenew) AgentInboxStatus.Idle else AgentInboxStatus.NeedsYou)
 
             acc.extraCreditsBalance?.takeIf { it > 0 }?.let { bal ->
                 val credit = if (acc.provider == Provider.Claude) usd(bal) else number(bal, 0)
-                StatusTag((if (acc.extraCreditsIsPrepaid) tr("선불 ", "Prepaid ") else tr("크레딧 ", "Credits ")) + credit, colors.onSurfaceVariant)
+                StatusTag((if (acc.extraCreditsIsPrepaid) tr("선불 ", "Prepaid ") else tr("크레딧 ", "Credits ")) + credit)
             }
             acc.manualPromoCreditsUsd?.takeIf { it > 0 }?.let {
-                StatusTag(tr("프로모션 ${usd(it)}", "Promo ${usd(it)}"), colors.onSurfaceVariant)
+                StatusTag(tr("프로모션 ${usd(it)}", "Promo ${usd(it)}"))
             }
             acc.perks?.takeIf { it.isNotEmpty() }?.let { PerksBadge(it, acc.tierLabel) }
             if (acc.bankedResets.isNotEmpty() && !expanded) {
-                StatusTag(tr("리셋권 ${acc.bankedResets.size}장", "${acc.bankedResets.size} resets"), colors.onSurfaceVariant)
+                StatusTag(tr("리셋권 ${acc.bankedResets.size}장", "${acc.bankedResets.size} resets"))
             }
-            if (acc.syncFailed) StatusTag(tr("동기화 실패", "Sync failed"), colors.error)
+            if (acc.syncFailed) StatusTag(tr("동기화 실패", "Sync failed"), AgentInboxStatus.NeedsYou)
         }
 
         if (!weeklyOnly && session != null) {
-            WindowRail(session, sessionSummaryText(session, session.remaining(), now, includePct = false), now, brand, 6.dp)
+            WindowRail(session, sessionSummaryText(session, now), now, brand)
         }
-        weekly?.let { WindowRail(it, tr("7일 주간 한도", "7d weekly quota"), now, brand, 8.dp) }
+        weekly?.let { WindowRail(it, tr("7일 주간 한도", "7d weekly quota"), now, brand, protected) }
+        if (protected > 0.0) ProtectedBadge(protected, recommendation?.eligibleRemainingPct)
         if (acc.windows.isEmpty()) Caption(tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."))
 
         AnimatedVisibility(visible = expanded) {
@@ -1808,7 +1233,7 @@ private fun AccountAccordionCard(
                         )
                     }
                     if (showExtraWindows) {
-                        extra.forEach { WindowRail(it, it.label, now, brand, 5.dp) }
+                        extra.forEach { WindowRail(it, it.label, now, brand) }
                     }
                 }
 
@@ -1844,7 +1269,7 @@ private fun AccountAccordionCard(
                             sortedResets.forEach { reset ->
                                 Surface(shape = RoundedCornerShape(8.dp), color = colors.surfaceContainerLow, border = BorderStroke(1.dp, colors.outlineVariant)) {
                                     Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(reset.label, style = type.labelLarge, fontWeight = FontWeight.SemiBold)
+                                        Text(QuotasFormatting.maskLabel(reset.label, ui.privacy), style = type.labelLarge, fontWeight = FontWeight.SemiBold)
                                         Caption(tr("유효 만료: ", "Expires: ") + humanTime(reset.effectiveExpiresAt ?: reset.expiresAt, now))
                                         policyText(if (reset.cutoffBySubscription) "forfeit_on_cancel" else reset.survivalPolicy)?.let { Caption(it) }
                                     }
@@ -1854,128 +1279,32 @@ private fun AccountAccordionCard(
                     }
                 }
 
-                // Full-height Crisp Action Row
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (!acc.isActiveLocal && acc.hasCredentials) {
-                        CompactButton(
-                            label = tr("Mac에서 전환", "Switch on Mac"),
-                            onClick = { onActivate(acc.provider, acc.id) },
-                            enabled = write && ui.activatingAccountId == null,
-                            busy = ui.activatingAccountId == acc.id,
-                            tonal = true,
-                            brandColor = brand,
-                        )
-                    }
-                    val winId = acc.startableWindowIds.firstOrNull()
-                    if (!weeklyOnly && winId != null) {
-                        CompactButton(
-                            label = tr("5h 타이머 시동", "Start 5h"),
-                            onClick = { onStart5h(acc.id, winId) },
-                            enabled = write && ui.starting5hKey == null,
-                            busy = ui.starting5hKey == "${acc.id}:$winId",
-                            tonal = true,
-                        )
-                    }
-                    CompactButton(
-                        label = tr("새로고침", "Refresh"),
-                        onClick = { onRefresh(acc.id) },
-                        enabled = write && !ui.refreshingAll,
-                        busy = acc.id in ui.refreshingAccountIds,
-                        icon = Icons.Default.Refresh,
-                    )
-                }
+                AccountActions(acc, ui, write, onActivate, onStart5h, onRefresh)
             }
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Quota Rails & Sparkline
-// ─────────────────────────────────────────────────────────────────────────────
-
 @Composable
-private fun PaceStatusBadge(remaining: Double?, pin: Int?) {
-    if (remaining == null || pin == null) return
-    val diff = remaining.roundToInt() - pin
-    if (diff < -2) {
-        StatusTag(tr("기준보다 ${-diff}%p 빠름 ⓘ", "${-diff}%p faster ⓘ"), Color(0xFFF59E0B))
-    } else {
-        StatusTag(tr("페이스 여유 ⓘ", "On pace ⓘ"), Color(0xFF10B981))
-    }
-}
-
-@Composable
-private fun QuotaRail(remaining: Double?, pin: Int?, color: Color, thickness: Dp) {
-    val track = colors.surfaceContainerHighest
-    val ink = colors.onSurface
-    val pinDesc = pin?.let { tr("남은 시간 기준선 $it%", "Time remaining pin $it%") }
-    Canvas(
-        Modifier.fillMaxWidth().height(thickness + if (pin != null) 6.dp else 0.dp).clipToBounds()
-            .semantics { if (pinDesc != null) contentDescription = pinDesc }
-    ) {
-        val h = thickness.toPx()
-        val y = (size.height - h) / 2f
-        val radius = CornerRadius(h / 2f)
-        val fill = ((remaining ?: 0.0) / 100.0).coerceIn(0.0, 1.0).toFloat() * size.width
-
-        drawRoundRect(track, Offset(0f, y), Size(size.width, h), radius)
-
-        if (pin != null && remaining != null) {
-            val pinX = pin / 100f * size.width
-            if (pinX > fill + 1f) {
-                val amber = Color(0xFFF59E0B)
-                drawRect(amber.copy(alpha = 0.16f), Offset(fill, y), Size(pinX - fill, h))
-                clipRect(left = fill, top = y, right = pinX, bottom = y + h) {
-                    val step = 6.dp.toPx()
-                    var sx = fill - h
-                    while (sx < pinX + h) {
-                        drawLine(
-                            amber.copy(alpha = 0.42f),
-                            Offset(sx, y + h),
-                            Offset(sx + h, y),
-                            strokeWidth = 1.5.dp.toPx(),
-                        )
-                        sx += step
-                    }
-                }
-            }
-        }
-
-        if (fill > 0f) {
-            drawRoundRect(color, Offset(0f, y), Size(fill, h), radius)
-        }
-
-        if (pin != null) {
-            val pad = 2.dp.toPx()
-            val lo = pad.coerceAtMost(size.width * 0.5f)
-            val hi = (size.width - pad).coerceAtLeast(lo)
-            val x = (pin / 100f * size.width).coerceIn(lo, hi)
-            drawLine(ink.copy(alpha = 0.85f), Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawCircle(ink, radius = 2.2.dp.toPx(), center = Offset(x, 2.2.dp.toPx()))
-        }
-    }
-}
-
-@Composable
-private fun WindowRail(window: RemoteQuotaWindow, label: String, now: Instant, brand: Color, thickness: Dp) {
+private fun WindowRail(window: RemoteQuotaWindow, label: String, now: Instant, brand: Color, protectedPct: Double = 0.0) {
     val remaining = window.remaining()
     val pin = window.pin(now)
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = type.labelMedium, fontWeight = FontWeight.Medium)
+            Text(label, Modifier.weight(1f), style = type.labelMedium, fontWeight = FontWeight.Medium)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (pin != null && remaining != null && remaining.roundToInt() < pin - 4) {
                     Text(
                         tr("기준 $pin%", "pin $pin%"),
                         fontSize = 10.sp,
-                        color = Color(0xFFF59E0B),
+                        color = amber(),
                         fontWeight = FontWeight.Medium,
                     )
                 }
                 TnumText(tr("${pct(remaining)} 남음", "${pct(remaining)} left"), style = type.labelMedium)
             }
         }
-        QuotaRail(remaining, pin, brand, thickness)
+        LedMeter(remaining, brand, pin = pin, protectedPct = protectedPct)
         window.resetsAt?.let {
             Caption(tr("리셋 ", "Resets in ") + countdown(it, now) + " · " + humanTime(it, now), maxLines = 1)
         }
@@ -2017,28 +1346,66 @@ private fun BurnSparkline(history: List<RemoteDailyTokenBucket>, through: LocalD
 // Page 2: 일정 (Deadlines & Reset Timeline — Full-Width Domains + Non-Overlapping Markers)
 // ─────────────────────────────────────────────────────────────────────────────
 
+private enum class Horizon(val label: String, val hours: Int) {
+    SixHours("6H", 6), Day("24H", 24), Week("7D", 7 * 24), Fortnight("14D", 14 * 24), Month("30D", 30 * 24);
+
+    val short get() = hours <= 24
+    fun end(now: Instant, zone: ZoneId): Instant = if (short) now.plusSeconds(hours * 3600L)
+        else now.atZone(zone).plusDays(hours / 24L).toInstant()
+}
+
+private val sessionResetKinds = setOf("session_reset", "five_hour_reset")
+private val resetKinds = sessionResetKinds + setOf("weekly_reset", "global_reset", "final_cycle")
+
 private data class Deadline(val event: RemoteTimelineEvent, val time: Instant, val day: Long, val position: Float) {
     val guide get() = event.accountId == null || event.kind == "global_reset" || event.kind == "promo_expiry"
 }
 
-private fun deadlines(events: List<RemoteTimelineEvent>, now: Instant, horizon: Int): List<Deadline> {
+private fun deadlines(events: List<RemoteTimelineEvent>, now: Instant, horizon: Horizon): List<Deadline> {
     val zone = ZoneId.systemDefault()
-    val end = now.atZone(zone).plusDays(horizon.toLong()).toInstant()
-    val span = Duration.between(now, end).seconds.toFloat().coerceAtLeast(1f)
+    val end = horizon.end(now, zone)
+    val span = Duration.between(now, end).toMillis().toFloat()
     return events.mapNotNull { event ->
         val at = QuotasFormatting.instant(event.at, zone) ?: return@mapNotNull null
         val day = QuotasFormatting.calendarDays(now, at, zone)
         if (at > end || (at < now && !(day == 0L && event.at.length == 10))) return@mapNotNull null
-        Deadline(event, at, day, (Duration.between(now, at).seconds / span).coerceIn(0f, 1f))
+        Deadline(event, at, day, (Duration.between(now, at).toMillis() / span).coerceIn(0f, 1f))
     }.sortedBy { it.time }
+}
+
+// Older timelines omit session resets. Use only reset times actually reported by the Mac.
+private fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent> {
+    val seen = quotas.timeline.filter { it.kind in resetKinds }
+        .map { Triple(it.accountId, it.kind in sessionResetKinds, QuotasFormatting.instant(it.at)?.epochSecond) }
+        .toMutableSet()
+    return buildList {
+        addAll(quotas.timeline)
+        for (account in quotas.accounts) {
+            if (!account.enabled) continue
+            for (window in account.windows) {
+                val session = isPrimary5hWindow(window)
+                if (session && account.isWeeklyOnly()) continue
+                if (!session && !isAggregateWeeklyWindow(window)) continue
+                val at = window.resetsAt ?: continue
+                val time = QuotasFormatting.instant(at) ?: continue
+                if (at.length == 10 || !seen.add(Triple(account.id, session, time.epochSecond))) continue
+                val kind = if (session) "session_reset" else "weekly_reset"
+                add(RemoteTimelineEvent(
+                    id = "window:${account.id}:${window.id}:$at", kind = kind, at = at, title = window.label,
+                    provider = account.provider, accountId = account.id, accountLabel = account.label,
+                    remainingPercent = window.remaining(),
+                ))
+            }
+        }
+    }
 }
 
 @Composable
 private fun markerColor(kind: String): Color = when (kind) {
-    "global_reset", "subscription_end" -> Color(0xFFFB7185)
-    "banked_expiry", "credit_expiry", "promo_expiry" -> Color(0xFFFBBF24)
-    "renewal" -> Color(0xFFA78BFA)
-    "weekly_reset", "final_cycle" -> colors.onSurface.copy(alpha = 0.88f)
+    "global_reset", "subscription_end" -> colors.error
+    "banked_expiry", "credit_expiry", "promo_expiry" -> amber()
+    "renewal" -> StatusColors.ink(AgentInboxStatus.Working, LocalInstrumentTokens.current.dark)
+    "weekly_reset", "final_cycle" -> colors.onSurface
     else -> colors.onSurfaceVariant
 }
 
@@ -2046,28 +1413,33 @@ private fun eventGlyph(kind: String): String = when (kind) {
     "global_reset", "subscription_end" -> "■"
     "banked_expiry", "credit_expiry", "promo_expiry" -> "◆"
     "renewal" -> "●"
+    "final_cycle" -> "▲"
     else -> "○"
 }
 
 private fun markerPriority(kind: String): Int = when (kind) {
-    "weekly_reset", "final_cycle" -> 0
+    "weekly_reset" -> 0
+    "final_cycle" -> 4
     "renewal" -> 1
     "banked_expiry", "credit_expiry", "promo_expiry" -> 2
-    "subscription_end", "global_reset" -> 3 // Always drawn on top!
+    "subscription_end", "global_reset" -> 3
     else -> 1
 }
 
 @Composable
 private fun DeadlinesPage(
     quotas: RemoteQuotas?,
+    timeline: List<RemoteTimelineEvent>,
     maskMap: Map<String, String>,
     now: Instant,
     privacy: Boolean,
     onJumpToAccount: (String) -> Unit,
 ) {
-    var horizon by rememberSaveable { mutableIntStateOf(14) }
+    var horizon by rememberSaveable { mutableStateOf(Horizon.Fortnight) }
+    var playhead by rememberSaveable(horizon) { mutableFloatStateOf(0f) }
+    var selectedId by rememberSaveable(horizon) { mutableStateOf<String?>(null) }
     var byDate by rememberSaveable { mutableStateOf(false) }
-    var selectedLaneKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedLaneKey by rememberSaveable(horizon) { mutableStateOf<String?>(null) }
     var showFullAgenda by rememberSaveable { mutableStateOf(false) }
 
     if (quotas == null) {
@@ -2078,8 +1450,25 @@ private fun DeadlinesPage(
     }
 
     val accounts = remember(quotas.accounts) { quotas.accounts.associateBy { it.id } }
-    val events = remember(quotas.timeline, accounts, now, horizon) {
-        deadlines(quotas.timeline, now, horizon).filter { accounts[it.event.accountId]?.enabled != false }
+    val events = remember(timeline, accounts, now, horizon) {
+        deadlines(timeline, now, horizon)
+            .filter { accounts[it.event.accountId]?.enabled != false }
+    }
+    val resets = remember(events) { events.filter { it.event.kind in resetKinds && it.event.at.length > 10 } }
+    val haptics = LocalHapticFeedback.current
+    fun scrub(position: Float) {
+        val previous = playhead
+        val next = position.coerceIn(0f, 1f)
+        if (resets.any { (previous < it.position) != (next < it.position) }) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        playhead = next
+        selectedId = resets.lastOrNull { it.position <= next }?.event?.id
+    }
+    fun select(item: Deadline) {
+        if (horizon.short) scrub(item.position)
+        selectedId = item.event.id
+        selectedLaneKey = if (item.guide) "guides" else "acc_${item.event.accountId}"
     }
     val guides = events.filter { it.guide }
     val lanes = events.filterNot { it.guide }.groupBy { it.event.accountId }
@@ -2100,19 +1489,24 @@ private fun DeadlinesPage(
     ) {
         item(key = "deadlines_controls") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(7, 14, 30).forEach { d ->
-                            PillSelect(tr("${d}일", "${d}d"), horizon == d) { horizon = d }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PillSelect(tr("소진 우선", "Burn priority"), !byDate) { byDate = false }
-                        PillSelect(tr("마감일 순", "By date"), byDate) { byDate = true }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Horizon.entries.forEach { choice ->
+                        InstrumentKey(
+                            onClick = { horizon = choice }, modifier = Modifier.weight(1f),
+                            selected = horizon == choice, contentPadding = PaddingValues(2.dp),
+                        ) { InstrumentLabel(choice.label) }
                     }
                 }
+                if (horizon.short) {
+                    ResetSequencer(now, horizon, resets, playhead, ::scrub)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PillSelect(tr("소진 우선", "Burn priority"), !byDate) { byDate = false }
+                    PillSelect(tr("마감일 순", "By date"), byDate) { byDate = true }
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    LegendItem("○", tr("주간 리셋", "Weekly reset"), markerColor("weekly_reset"))
+                    LegendItem("▲", eventLabel("final_cycle"), markerColor("final_cycle"))
+                    LegendItem("○", tr("5시간·주간 리셋", "5h / weekly reset"), markerColor("weekly_reset"))
                     LegendItem("◆", tr("리셋권·크레딧 만료", "Expiry"), markerColor("banked_expiry"))
                     LegendItem("■", tr("구독 종료", "Ends"), markerColor("subscription_end"))
                     LegendItem("●", tr("재결제", "Renewal"), markerColor("renewal"))
@@ -2124,12 +1518,12 @@ private fun DeadlinesPage(
 
         if (events.isEmpty()) {
             item(key = "deadlines_empty") {
-                BentoCard { Caption(tr("선택한 ${horizon}일 내에 예정된 일정이 없습니다.", "No deadlines within ${horizon} days.")) }
+                InstrumentModule { Caption(tr("선택한 기간에 일정이 없습니다.", "No deadlines in this range.")) }
             }
         } else {
             if (guides.isNotEmpty()) {
                 item(key = "lane_guides") {
-                    BentoCard(onClick = { selectedLaneKey = if (selectedLaneKey == "guides") null else "guides" }) {
+                    InstrumentModule(active = selectedLaneKey == "guides", onClick = { selectedLaneKey = if (selectedLaneKey == "guides") null else "guides" }) {
                         DeadlineLaneTrack(
                             provider = null,
                             rawLabel = tr("공통 글로벌 일정", "Global schedule"),
@@ -2139,9 +1533,10 @@ private fun DeadlinesPage(
                             entries = guides,
                             guides = emptyList(),
                             expanded = selectedLaneKey == "guides",
+                            selectedId = selectedId, onSelect = ::select, short = horizon.short,
                         )
                         if (selectedLaneKey == "guides") {
-                            guides.forEach { EventDetailCard(it, null, privacy, maskMap) }
+                            guides.forEach { EventDetailCard(it, null, privacy, maskMap, selectedId == it.event.id) }
                         }
                     }
                 }
@@ -2153,8 +1548,8 @@ private fun DeadlinesPage(
                 val provider = account?.provider ?: first.provider
                 val key = "acc_$id"
                 val isExpanded = selectedLaneKey == key
-                BentoCard(
-                    stripeColor = provider?.let(::quotaBrandColor),
+                InstrumentModule(
+                    accent = provider?.brand, active = isExpanded,
                     onClick = { selectedLaneKey = if (isExpanded) null else key },
                 ) {
                     DeadlineLaneTrack(
@@ -2166,9 +1561,10 @@ private fun DeadlinesPage(
                         entries = entries,
                         guides = guides,
                         expanded = isExpanded,
+                        selectedId = selectedId, onSelect = ::select, short = horizon.short,
                     )
                     if (isExpanded) {
-                        entries.forEach { EventDetailCard(it, account, privacy, maskMap) }
+                        entries.forEach { EventDetailCard(it, account, privacy, maskMap, selectedId == it.event.id) }
                         if (id != null && id in accounts) {
                             TextButton(onClick = { onJumpToAccount(id) }, contentPadding = PaddingValues(0.dp)) {
                                 Text(tr("이 계정 상세 열기 ›", "Open account card ›"), style = type.labelMedium)
@@ -2189,7 +1585,7 @@ private fun DeadlinesPage(
                     }
                     if (showFullAgenda) {
                         events.forEach { d ->
-                            EventDetailCard(d, accounts[d.event.accountId], privacy, maskMap)
+                            EventDetailCard(d, accounts[d.event.accountId], privacy, maskMap, selectedId == d.event.id)
                         }
                     }
                 }
@@ -2207,11 +1603,85 @@ private fun LegendItem(glyph: String, label: String, color: Color) {
 }
 
 @Composable
-private fun TimelineAxisHeader(horizon: Int) {
+private fun TimelineAxisHeader(horizon: Horizon) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Caption(tr("오늘", "Today"))
-        Caption("D-${horizon / 2}")
-        Caption("D-$horizon")
+        InstrumentLabel(tr("지금", "Now"))
+        InstrumentLabel(if (horizon.short) "+${horizon.hours / 2}H" else "+${number(horizon.hours / 48.0)}D")
+        InstrumentLabel("+${horizon.label}")
+    }
+}
+
+private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+private fun clockTime(instant: Instant) = instant.atZone(ZoneId.systemDefault()).format(clockFormatter)
+
+@Composable
+private fun ResetSequencer(
+    now: Instant,
+    horizon: Horizon,
+    resets: List<Deadline>,
+    playhead: Float,
+    onScrub: (Float) -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val scrub by rememberUpdatedState(onScrub)
+    val recovered = resets.count { it.position <= playhead }
+    val next = resets.getOrNull(recovered)
+    val cursor = now.plusSeconds((horizon.hours * 3600L * playhead).roundToLong())
+    val readout = tr("리셋 $recovered/${resets.size}", "Resets $recovered/${resets.size}")
+    val detail = when {
+        next != null -> listOfNotNull(
+            tr("다음 회복", "Next recovery"), next.event.provider?.name, eventLabel(next.event.kind), humanTime(next.event.at, now),
+        ).joinToString(" · ")
+        resets.isEmpty() -> tr("예정된 리셋 없음", "No scheduled resets")
+        else -> tr("마지막 리셋 ", "Last reset ") + humanTime(resets.last().event.at, now)
+    }
+    InstrumentWell(spacing = 2.dp) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            InstrumentLabel(tr("리셋 예상 시각", "Reset sequencer"))
+            TnumText(clockTime(cursor) + " · " + readout)
+        }
+        Canvas(
+            Modifier.fillMaxWidth().height(48.dp)
+                .semantics {
+                    contentDescription = "${clockTime(cursor)}, $readout, $detail"
+                    progressBarRangeInfo = ProgressBarRangeInfo(playhead, 0f..1f)
+                    setProgress { value ->
+                        if (!value.isFinite() || value.coerceIn(0f, 1f) == playhead) false
+                        else {
+                            scrub(value)
+                            true
+                        }
+                    }
+                }
+                .pointerInput(horizon) {
+                    detectTapGestures { if (size.width > 0) scrub(it.x / size.width) }
+                }
+                .pointerInput(horizon) {
+                    detectHorizontalDragGestures(onDragStart = { if (size.width > 0) scrub(it.x / size.width) }) { change, _ ->
+                        change.consume()
+                        if (size.width > 0) scrub(change.position.x / size.width)
+                    }
+                }
+        ) {
+            val y = center.y
+            val x = playhead * size.width
+            drawLine(tokens.border, Offset(0f, y), Offset(size.width, y), 4.dp.toPx())
+            drawLine(tokens.ink, Offset(0f, y), Offset(x, y), 4.dp.toPx())
+            for (step in 0..24) {
+                val tick = size.width * step / 24f
+                val height = if (step % 4 == 0) 8.dp.toPx() else 4.dp.toPx()
+                drawLine(tokens.mutedInk, Offset(tick, y + 4.dp.toPx()), Offset(tick, y + height + 4.dp.toPx()), 1.dp.toPx())
+            }
+            resets.forEach {
+                val at = it.position * size.width
+                drawLine(if (it.position <= playhead) tokens.signalOrange else tokens.ink,
+                    Offset(at, y - 13.dp.toPx()), Offset(at, y + 2.dp.toPx()), 2.dp.toPx())
+            }
+            drawLine(tokens.signalOrange, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+            drawCircle(tokens.ink, 5.dp.toPx(), Offset(x, y))
+            drawCircle(tokens.signalOrange, 3.dp.toPx(), Offset(x, y))
+        }
+        Caption(detail)
     }
 }
 
@@ -2225,16 +1695,19 @@ private fun DeadlineLaneTrack(
     entries: List<Deadline>,
     guides: List<Deadline>,
     expanded: Boolean,
+    selectedId: String?,
+    onSelect: (Deadline) -> Unit,
+    short: Boolean,
 ) {
-    val brand = provider?.let(::quotaBrandColor) ?: colors.primary
+    val brand = provider?.brand ?: colors.primary
     val track = colors.surfaceContainerHighest
     val surfaceBg = colors.surface
-    val distinctEntries = remember(entries) {
-        entries.distinctBy { it.event.kind to it.day }.sortedBy { markerPriority(it.event.kind) }
+    val signal = LocalInstrumentTokens.current.signalOrange
+    val marks = entries.sortedBy { if (it.event.id == selectedId) Int.MAX_VALUE else markerPriority(it.event.kind) }.map {
+        Triple(it.position, it.event.kind, if (it.event.id == selectedId) signal else markerColor(it.event.kind))
     }
-    val marks = distinctEntries.map { Triple(it.position, it.event.kind, markerColor(it.event.kind)) }
     val guideMarks = guides.map { it.position to markerColor(it.event.kind) }
-    val weeklyStop = entries.firstOrNull { it.event.kind == "weekly_reset" } ?: entries.first()
+    val weeklyStop = entries.firstOrNull { it.event.kind == "weekly_reset" || it.event.kind == "final_cycle" } ?: entries.first()
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         // Line 1: Full-width account name (`alice@acme.example` NEVER loses its domain!) + Chevron
@@ -2257,7 +1730,7 @@ private fun DeadlineLaneTrack(
 
         // Track with collision-offset shape markers so same-day events (e.g. D-5 ■ + D-5 ◆) are BOTH clearly visible!
         Canvas(Modifier.fillMaxWidth().height(24.dp)) {
-            val inset = 8.dp.toPx()
+            val inset = minOf(8.dp.toPx(), size.width / 2f)
             fun x(f: Float) = inset + f * (size.width - 2 * inset)
             val h = 6.dp.toPx()
             val top = center.y - h / 2f
@@ -2270,7 +1743,7 @@ private fun DeadlineLaneTrack(
                 drawLine(c.copy(alpha = 0.55f), Offset(x(f), 0f), Offset(x(f), size.height), 1.dp.toPx())
             }
 
-            // Compute subtle horizontal spread when two distinct event types land on the exact same day/pixel
+            // Offset colliding event markers without moving the selected event off the track.
             val placedXs = ArrayList<Float>(marks.size)
             marks.forEach { (f, kind, c) ->
                 var cx = x(f)
@@ -2300,6 +1773,15 @@ private fun DeadlineLaneTrack(
                         drawCircle(surfaceBg, r * 1.25f, Offset(cx, cy))
                         drawPath(diamond, c)
                     }
+                    "final_cycle" -> {
+                        drawCircle(surfaceBg, r * 1.4f, Offset(cx, cy))
+                        drawPath(Path().apply {
+                            moveTo(cx, cy - r * 1.2f)
+                            lineTo(cx - r, cy + r)
+                            lineTo(cx + r, cy + r)
+                            close()
+                        }, c)
+                    }
                     "renewal" -> {
                         drawCircle(surfaceBg, r * 1.15f, Offset(cx, cy))
                         drawCircle(c, r * 0.85f, Offset(cx, cy))
@@ -2318,9 +1800,15 @@ private fun DeadlineLaneTrack(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            entries.distinctBy { it.event.kind to it.day }.forEach { d ->
-                val tone = markerColor(d.event.kind)
-                Surface(shape = RoundedCornerShape(6.dp), color = colors.surfaceContainerLow, border = BorderStroke(1.dp, colors.outlineVariant)) {
+            entries.forEach { d ->
+                val selected = selectedId == d.event.id
+                val tone = if (selected) instrumentTokens(false).ink else markerColor(d.event.kind)
+                Surface(
+                    modifier = Modifier.clip(RoundedCornerShape(5.dp)).clickable(role = Role.Button) { onSelect(d) },
+                    shape = RoundedCornerShape(5.dp), color = if (selected) signal else colors.surface,
+                    contentColor = if (selected) tone else colors.onSurface,
+                    border = BorderStroke(1.dp, if (selected) signal else colors.outlineVariant),
+                ) {
                     Row(
                         Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2328,7 +1816,10 @@ private fun DeadlineLaneTrack(
                     ) {
                         Text(eventGlyph(d.event.kind), color = tone, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         Text(eventLabel(d.event.kind), style = type.labelSmall)
-                        TnumText(QuotasFormatting.dayBadge(d.day), style = type.labelSmall, color = tone)
+                        TnumText(
+                            if (short && d.event.at.length > 10) clockTime(d.time) else QuotasFormatting.dayBadge(d.day),
+                            style = type.labelSmall, color = tone,
+                        )
                     }
                 }
             }
@@ -2337,23 +1828,27 @@ private fun DeadlineLaneTrack(
 }
 
 @Composable
-private fun EventDetailCard(item: Deadline, account: RemoteAccountCard?, privacy: Boolean, maskMap: Map<String, String>) {
+private fun EventDetailCard(
+    item: Deadline, account: RemoteAccountCard?, privacy: Boolean, maskMap: Map<String, String>, selected: Boolean,
+) {
     val event = item.event
     val provider = account?.provider ?: event.provider
     val weekly = account?.tokenEstimate?.takeIf { event.kind == "weekly_reset" }
+    val signal = LocalInstrumentTokens.current.signalOrange
     val amount = valueSummary(event.valueUsd ?: weekly?.remainingWeeklyValueUsd, event.tokens ?: weekly?.remainingWeeklyTokens)
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = colors.surfaceContainerLow,
-        border = BorderStroke(1.dp, colors.outlineVariant),
+        border = if (selected) BorderStroke(2.dp, signal) else BorderStroke(1.dp, colors.outlineVariant),
     ) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(eventGlyph(event.kind), color = markerColor(event.kind), fontWeight = FontWeight.Bold)
+                Text(eventGlyph(event.kind), color = if (selected) signal else markerColor(event.kind), fontWeight = FontWeight.Bold)
                 Text(eventLabel(event.kind), style = type.labelLarge, fontWeight = FontWeight.Bold)
                 if (provider != null) ProviderTag(provider)
             }
-            AccountDisplayName(account?.label ?: event.accountLabel, privacy, maskMap, fontSizeSp = 13)
+            val label = account?.label ?: event.accountLabel
+            if (label.isNotBlank()) AccountDisplayName(label, privacy, maskMap, fontSizeSp = 13)
             TnumText(humanTime(event.at) + "  ·  " + QuotasFormatting.dayBadge(item.day), style = type.labelMedium)
             if (amount != "—") {
                 Caption(tr("기한 내 사용 가능 가치: ", "Value before deadline: ") + amount)
@@ -2400,7 +1895,7 @@ private fun AnalyticsPage(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "analytics_header_and_chart") {
-            BentoCard {
+            InstrumentModule {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
                         tr("본전 달성률 & 사용량", "Value ROI & Usage"), Modifier.weight(1f),
@@ -2526,7 +2021,7 @@ private fun AnalyticsPage(
                     if (sorted.isEmpty()) item { Caption(tr("이 기간에 모델 기록이 없습니다.", "No model data for this period.")) }
                     items(sorted, key = { "eff_mdl_${it.provider.name}_${it.model}_${it.speedTier.orEmpty()}" }) { row ->
                         SpendBreakdownCard(row.provider, row.model, row.apiUsd, row.tokens, TextOverflow.Ellipsis) {
-                            row.speedTier?.takeIf(String::isNotBlank)?.let { StatusTag(it, quotaBrandColor(row.provider)) }
+                            row.speedTier?.takeIf(String::isNotBlank)?.let { StatusTag(it) }
                         }
                     }
                 }
@@ -2556,7 +2051,7 @@ private fun SpendBreakdownCard(
     titleOverflow: TextOverflow,
     badge: @Composable () -> Unit,
 ) {
-    BentoCard(stripeColor = quotaBrandColor(provider), padding = PaddingValues(12.dp)) {
+    InstrumentModule(accent = provider.brand, padding = PaddingValues(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2605,11 +2100,10 @@ private fun InteractiveUsageBarChart(
         niceAxisCeiling(maxOf(buckets.maxOf { it.apiUsd }, breakEvenPerBucket * 1.15))
     }
 
-    val barFill = Color(0xFF10A37F)
-    val selectedFill = Color(0xFF34D3A6)
+    val barFill = LocalInstrumentTokens.current.ink
+    val selectedFill = LocalInstrumentTokens.current.signalOrange
     val gridColor = colors.outlineVariant.copy(alpha = 0.55f)
-    val ink = colors.onSurface
-    val breakEvenColor = Color(0xFFFBBF24)
+    val breakEvenColor = amber()
     val unitLabel = when {
         bucketDays >= 28.0 -> tr("/월", "/mo")
         bucketDays >= 7.0 -> tr("/주", "/wk")
@@ -2632,7 +2126,7 @@ private fun InteractiveUsageBarChart(
             TnumText(
                 "${tok(bucket.tokens)}  ·  " + tr("API 환산 ", "API eq. ") + usd(bucket.apiUsd),
                 style = type.labelMedium,
-                color = quotaBrandInk(Provider.Codex, isSystemInDarkTheme()),
+                color = barFill,
             )
         }
     }
@@ -2679,7 +2173,7 @@ private fun InteractiveUsageBarChart(
                 val baseline = size.height - 4.dp.toPx()
                 val chartH = baseline - topPad
                 val step = size.width / buckets.size
-                val barW = minOf(step * 0.70f, 18.dp.toPx()).coerceAtLeast(3.dp.toPx())
+                val barW = minOf(step * 0.70f, 18.dp.toPx()).coerceAtLeast(1f)
 
                 for (g in 0..2) {
                     val y = baseline - chartH * (g / 2f)
@@ -2691,7 +2185,7 @@ private fun InteractiveUsageBarChart(
                     val h = ((b.apiUsd / peak).coerceIn(0.0, 1.0) * chartH).toFloat()
                     if (i == index) {
                         drawRoundRect(
-                            ink.copy(alpha = 0.06f),
+                            selectedFill.copy(alpha = 0.14f),
                             Offset(i * step, topPad),
                             Size(step, chartH),
                             CornerRadius(4.dp.toPx()),
@@ -2707,9 +2201,6 @@ private fun InteractiveUsageBarChart(
                             barSize,
                             r,
                         )
-                        if (i == index) {
-                            drawRoundRect(ink.copy(alpha = 0.85f), topLeft, barSize, r, style = Stroke(1.3.dp.toPx()))
-                        }
                     }
                 }
 
@@ -2741,9 +2232,9 @@ private fun EfficiencyAccountCard(
     privacy: Boolean,
     maskMap: Map<String, String>,
 ) {
-    val brand = quotaBrandColor(row.provider)
-    val dark = isSystemInDarkTheme()
-    BentoCard(stripeColor = brand, padding = PaddingValues(12.dp)) {
+    val brand = row.provider.brand
+    val dark = LocalInstrumentTokens.current.dark
+    InstrumentModule(accent = brand, padding = PaddingValues(12.dp)) {
         RoiProgressBody(
             brand, row.status, row.utilizationPct, row.utilizedUsd, row.idleUsd,
             footer = tr("구독 ${usd(row.periodSubscriptionUsd)} · 활동 ${row.activeDays}일", "Sub ${usd(row.periodSubscriptionUsd)} · ${row.activeDays}d"),
@@ -2760,7 +2251,7 @@ private fun EfficiencyAccountCard(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProviderTag(row.provider, fullCodexName = true)
                     if (row.tierLabel.isNotBlank()) Caption(row.tierLabel, maxLines = 1)
-                    if (isActiveLocal) StatusTag(tr("Mac 활성", "Mac active"), StatusColors.Done, dot = true)
+                    if (isActiveLocal) StatusTag(tr("Mac 활성", "Mac active"), AgentInboxStatus.DoneUnread, dot = true)
                 }
             }
         }
@@ -2769,8 +2260,8 @@ private fun EfficiencyAccountCard(
 
 @Composable
 private fun EfficiencyServiceCard(row: RemoteProviderSpend) {
-    val brand = quotaBrandColor(row.provider)
-    BentoCard(stripeColor = brand, padding = PaddingValues(12.dp)) {
+    val brand = row.provider.brand
+    InstrumentModule(accent = brand, padding = PaddingValues(12.dp)) {
         RoiProgressBody(
             brand, row.status, row.utilizationPct, row.utilizedUsd, row.idleUsd,
             footer = tr("API 환산 ${usd(row.apiUsd)} · ${tok(row.tokens)}", "API ${usd(row.apiUsd)} · ${tok(row.tokens)}"),
@@ -2807,7 +2298,7 @@ private fun RoiProgressBody(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (utilization >= 100.0) {
                     val multiple = String.format(Locale.US, "%.1f×", utilization / 100.0)
-                    StatusTag(tr("$multiple 본전", "$multiple ROI"), Color(0xFF10B981))
+                    StatusTag(tr("$multiple 본전", "$multiple ROI"), AgentInboxStatus.DoneUnread)
                 }
                 TnumText(pct(utilization), style = type.titleMedium, fontWeight = FontWeight.Bold)
             }
@@ -2840,27 +2331,13 @@ private fun OverflowQuotaBar(utilizationPct: Double, brand: Color) {
 // Helpers & Alert Settings Dialog
 // ─────────────────────────────────────────────────────────────────────────────
 
-private fun RemoteQuotaWindow.remaining() = (remainingPercent ?: usedPercent?.let { 100 - it })?.coerceIn(0.0, 100.0)
-
-private fun RemoteQuotaWindow.pin(now: Instant): Int? {
-    val end = QuotasFormatting.instant(resetsAt) ?: return null
-    val seconds = windowSeconds?.toDouble() ?: when {
-        isAggregateWeeklyWindow(this) -> 604800.0
-        isPrimary5hWindow(this) -> 18000.0
-        else -> return null
-    }
-    return QuotasFormatting.pacePin(Duration.between(now, end).seconds.toDouble(), seconds)
-}
-
-private fun sessionSummaryText(window: RemoteQuotaWindow?, remaining: Double?, now: Instant, includePct: Boolean = true): String {
-    val idle = window != null && (remaining ?: 0.0) >= 99 &&
-        QuotasFormatting.instant(window.resetsAt)?.isAfter(now) != true
-    if (idle) return tr("5h 타이머 대기", "5h timer idle")
-    val base = tr("5h 세션", "5h session")
-    return if (includePct) "$base ${pct(remaining)}" else base
+private fun sessionSummaryText(window: RemoteQuotaWindow, now: Instant): String {
+    val idle = (window.remaining() ?: 0.0) >= 99 && QuotasFormatting.instant(window.resetsAt)?.isAfter(now) != true
+    return if (idle) tr("5h 타이머 대기", "5h timer idle") else tr("5h 세션", "5h session")
 }
 
 private fun eventLabel(kind: String): String = when (kind) {
+    "session_reset", "five_hour_reset" -> tr("5시간 리셋", "5h reset")
     "weekly_reset" -> tr("주간 리셋", "Weekly reset")
     "banked_expiry" -> tr("리셋권 만료", "Reset expiry")
     "subscription_end" -> tr("구독 종료", "Sub ends")
@@ -2899,7 +2376,7 @@ private fun AlertSettingsDialog(
                     Surface(shape = RoundedCornerShape(10.dp), color = colors.errorContainer) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(tr("휴대폰 알림 권한이 꺼져 있습니다.", "Android notifications are disabled."), style = type.labelLarge)
-                            CompactButton(tr("알림 권한 허용하기", "Allow notifications"), permission, tonal = true)
+                            InstrumentKey(permission, primary = true) { Text(tr("알림 권한 허용하기", "Allow notifications")) }
                         }
                     }
                 }
