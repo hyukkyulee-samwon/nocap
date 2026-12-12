@@ -18,7 +18,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
@@ -124,12 +123,13 @@ internal data class ProviderChatSkin(
 /** The skin of the chat on screen, or null on neutral screens. Leaf composables read it to tint code, quotes and links. */
 internal val LocalChatSkin = staticCompositionLocalOf<ProviderChatSkin?> { null }
 
-private val Terracotta = Color(0xFFD97757)
-private val TerracottaDark = Color(0xFFE5896B)
-private val GeminiBlue = Color(0xFF2563EB)
-private val GeminiBlueDark = Color(0xFF60A5FA)
-private val MonoInk = Color(0xFF111318)
-private val MonoPaper = Color(0xFFF4F5F7)
+private val Terracotta = Color(0xFFD96638)
+private val TerracottaDark = Color(0xFFE87A4F)
+private val GeminiBlue = Color(0xFF2362DB)
+private val BlueInk = Color(0xFF1C4FB9)
+private val GeminiBlueDark = Color(0xFF5B8FFF)
+private val MonoInk = instrumentTokens(false).ink
+private val MonoPaper = instrumentTokens(true).ink
 
 /**
  * The four Herdr inbox states, the same on both themes and on the Mac. Use for
@@ -139,7 +139,7 @@ internal object StatusColors {
     val NeedsYou = Color(0xFFF59E0B)
     val Working = Color(0xFF3B82F6)
     val Done = Color(0xFF10B981)
-    val Idle = Color(0xFF71717A)
+    val Idle = instrumentTokens(false).mutedInk
 
     fun of(status: AgentInboxStatus): Color = when (status) {
         AgentInboxStatus.NeedsYou -> NeedsYou
@@ -151,58 +151,56 @@ internal object StatusColors {
     /** The state colour deepened or lifted until it clears WCAG AA as small text on the workspace canvas. */
     fun ink(status: AgentInboxStatus, dark: Boolean): Color = when (status) {
         AgentInboxStatus.NeedsYou -> if (dark) Color(0xFFFBBF24) else Color(0xFF92400E)
-        AgentInboxStatus.Working -> if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
-        AgentInboxStatus.DoneUnread -> if (dark) Color(0xFF34D399) else Color(0xFF047857)
-        AgentInboxStatus.Idle -> if (dark) Color(0xFF939AA8) else Color(0xFF646B7A)
+        AgentInboxStatus.Working -> if (dark) GeminiBlueDark else BlueInk
+        AgentInboxStatus.DoneUnread -> if (dark) Color(0xFF34D399) else Color(0xFF046A4E)
+        AgentInboxStatus.Idle -> instrumentTokens(dark).mutedInk
     }
 }
 
 /** The micro-accents that are all a provider changes on the shared workspace. */
-private class ProviderAccent(
+internal class ProviderAccent(
     val accent: Color, val accentInk: Color, val link: Color,
     val send: Color, val onSend: Color, val action: Color, val onAction: Color,
     val stepStyle: StepStyle,
 )
 
-private fun providerAccent(provider: Provider, dark: Boolean): ProviderAccent = when (provider) {
+internal fun providerAccent(provider: Provider, dark: Boolean): ProviderAccent = when (provider) {
     // Codex: monochrome. Links take a quiet blue, since ink-coloured links read as plain text.
     Provider.Codex -> {
         val mono = if (dark) MonoPaper else MonoInk
         val onMono = if (dark) MonoInk else Color.White
-        ProviderAccent(mono, mono, if (dark) GeminiBlueDark else GeminiBlue, mono, onMono, mono, onMono, StepStyle.Inline)
+        ProviderAccent(mono, mono, if (dark) GeminiBlueDark else BlueInk, mono, onMono, mono, onMono, StepStyle.Inline)
     }
     // Claude: terracotta. White on terracotta is too faint for small text, so light deepens the ink and the labelled fill.
     Provider.Claude -> {
         val accent = if (dark) TerracottaDark else Terracotta
-        val ink = if (dark) TerracottaDark else Color(0xFFA8502F)
+        val ink = if (dark) TerracottaDark else Color(0xFF974024)
         ProviderAccent(accent, ink, ink, accent, if (dark) MonoInk else Color.White,
-            if (dark) TerracottaDark else Color(0xFFB85632), if (dark) MonoInk else Color.White, StepStyle.Tree)
+            ink, if (dark) MonoInk else Color.White, StepStyle.Tree)
     }
     // Antigravity: Gemini blue.
     Provider.Antigravity -> {
         val accent = if (dark) GeminiBlueDark else GeminiBlue
-        val on = if (dark) Color(0xFF0C0D10) else Color.White
-        ProviderAccent(accent, accent, accent, accent, on, accent, on, StepStyle.Card)
+        val on = if (dark) MonoInk else Color.White
+        val ink = if (dark) accent else BlueInk
+        ProviderAccent(accent, ink, ink, accent, on, accent, on, StepStyle.Card)
     }
 }
 
-/**
- * One workspace for every provider: OLED Pro in the dark, Clean Pro in the
- * light. Canvas, cards, bubble, composer, shapes and type are identical across
- * providers; only the [ProviderAccent] differs.
- */
+/** Shared stone and gunmetal surfaces with provider-specific controls. */
 internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSkin {
     val tint = providerAccent(provider, dark)
-    val canvas = if (dark) Color(0xFF0C0D10) else Color.White
-    val card = if (dark) Color(0xFF14171F) else Color(0xFFF7F8FA)
-    val bubble = if (dark) Color(0xFF1C202B) else Color(0xFFF1F3F7)
-    val border = if (dark) Color(0xFF232734) else Color(0xFFE5E7EB)
-    val ink = if (dark) Color(0xFFF2F4F8) else Color(0xFF111318)
-    val inkMuted = if (dark) Color(0xFF939AA8) else Color(0xFF646B7A)
+    val tokens = instrumentTokens(dark)
+    val canvas = tokens.background
+    val card = tokens.surface
+    val bubble = tokens.well
+    val border = tokens.border
+    val ink = tokens.ink
+    val inkMuted = tokens.mutedInk
     return ProviderChatSkin(
         provider = provider, dark = dark,
         canvas = canvas,
-        topBar = if (dark) Color(0xFF111318) else Color.White,
+        topBar = card,
         divider = border,
         ink = ink, inkMuted = inkMuted,
         accent = tint.accent, accentInk = tint.accentInk, link = tint.link,
@@ -213,15 +211,15 @@ internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSk
         card = card, cardBorder = border,
         cardShape = RoundedCornerShape(12.dp),
         pulse = tint.accent,
-        success = if (dark) Color(0xFF34D399) else Color(0xFF047857),
-        code = if (dark) Color(0xFF0F1115) else card,
-        codeHeader = if (dark) Color(0xFF171A22) else bubble,
+        success = StatusColors.ink(AgentInboxStatus.DoneUnread, dark),
+        code = bubble,
+        codeHeader = card,
         codeInk = ink, codeMuted = inkMuted, codeBorder = border,
         inlineCode = bubble, inlineCodeInk = ink,
-        quoteBar = if (dark) Color(0xFF2F3545) else Color(0xFFD5D9E0),
-        composer = if (dark) card else Color.White,
+        quoteBar = border,
+        composer = card,
         composerBorder = border,
-        composerFocusedBorder = if (dark) Color(0xFF3A4052) else Color(0xFFC5CAD3),
+        composerFocusedBorder = inkMuted,
         composerShape = RoundedCornerShape(20.dp),
         composerElevation = 0.dp,
         send = tint.send, onSend = tint.onSend,
@@ -229,7 +227,7 @@ internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSk
         action = tint.action, onAction = tint.onAction,
         chip = bubble, chipBorder = border,
         chipShape = RoundedCornerShape(8.dp), buttonShape = RoundedCornerShape(10.dp),
-        sheet = if (dark) card else Color.White,
+        sheet = card,
         titleFont = FontFamily.SansSerif, latinFont = null,
         prose = TextStyle(fontSize = 15.sp, lineHeight = 23.sp),
     )
@@ -276,18 +274,18 @@ internal fun contrastRatio(a: Color, b: Color): Double {
 
 /**
  * The provider's mark, drawn rather than shipped as an asset: a monochrome knot
- * in a disc for Codex, a terracotta 8-ray spark for Claude, a blue-to-violet
+ * in a disc for Codex, a terracotta 8-ray spark for Claude, a blue
  * four-point spark for Antigravity.
  */
 @Composable
 internal fun ProviderEmblem(provider: Provider, modifier: Modifier = Modifier, size: Dp = 20.dp, dark: Boolean = isSystemInDarkTheme()) {
-    val disc = if (dark) MonoPaper else MonoInk
+    val disc = providerAccent(provider, dark).accent
     val knot = if (dark) MonoInk else Color.White
     Canvas(modifier.size(size)) {
         when (provider) {
             Provider.Codex -> codexKnot(disc, knot)
-            Provider.Claude -> claudeSpark(if (dark) TerracottaDark else Terracotta)
-            Provider.Antigravity -> antigravitySpark()
+            Provider.Claude -> claudeSpark(disc)
+            Provider.Antigravity -> antigravitySpark(disc)
         }
     }
 }
@@ -325,7 +323,7 @@ private fun DrawScope.claudeSpark(color: Color) {
 }
 
 // A four-point spark with concave sides, filled blue to violet.
-private fun DrawScope.antigravitySpark() {
+private fun DrawScope.antigravitySpark(color: Color) {
     val radius = size.minDimension / 2
     val pinch = radius * .2f
     val path = Path().apply {
@@ -340,7 +338,7 @@ private fun DrawScope.antigravitySpark() {
         }
         close()
     }
-    drawPath(path, Brush.linearGradient(listOf(Color(0xFF4285F4), Color(0xFF7B61FF)), Offset.Zero, Offset(size.width, size.height)))
+    drawPath(path, color)
 }
 
 /** A status dot. While [active] a ring swells out of it and fades. */

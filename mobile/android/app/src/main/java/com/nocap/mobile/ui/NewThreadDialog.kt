@@ -10,7 +10,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,52 +108,65 @@ internal fun NewThreadDialog(
     LaunchedEffect(offered, form.editable) { if (!cwdChosen && form.editable) cwd = offered.firstOrNull()?.path.orEmpty() }
     val capability = capabilities.find { it.provider == provider }
     val first = cookOrder.minByOrNull { it.rank }?.provider
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.new_chat)) }, text = {
+    val tokens = LocalInstrumentTokens.current
+    val korean = LocalConfiguration.current.locales[0].language == "ko"
+    AlertDialog(onDismissRequest = onDismiss, containerColor = tokens.background, title = {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HardwareLed(tokens.signalOrange)
+            Text(stringResource(R.string.new_chat), style = MaterialTheme.typography.titleLarge, color = tokens.ink)
+        }
+    }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            // Equal-height segments, whichever one carries the cook-order tag.
-            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (option in Provider.entries) {
-                    val chosen = option == provider
-                    Surface(onClick = { provider = option }, enabled = form.editable, modifier = Modifier.weight(1f).fillMaxHeight(), shape = MaterialTheme.shapes.medium,
-                        color = if (chosen) option.brand.copy(alpha = .16f) else MaterialTheme.colorScheme.surface,
-                        contentColor = if (chosen) option.accent() else MaterialTheme.colorScheme.onSurfaceVariant,
-                        border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) option.brand else MaterialTheme.colorScheme.outlineVariant)) {
-                        Column(Modifier.padding(horizontal = 6.dp, vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
-                            BrandDot(option, Modifier.alpha(if (available(option)) 1f else .35f))
-                            Text(option.shortLabel(), style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium)
-                            if (option == first) Text(stringResource(R.string.cook_first), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            InstrumentModule(padding = PaddingValues(8.dp), spacing = 6.dp) {
+                InstrumentLabel(if (korean) "서비스" else "Provider", color = tokens.mutedInk)
+                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (option in Provider.entries) {
+                        val chosen = option == provider
+                        InstrumentKey(
+                            onClick = { provider = option }, enabled = form.editable, selected = chosen,
+                            modifier = Modifier.weight(1f).fillMaxHeight(), contentPadding = PaddingValues(3.dp),
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
+                                ProviderEmblem(option, size = 16.dp, dark = if (chosen && form.editable) !tokens.dark else tokens.dark)
+                                InstrumentLabel(option.shortLabel())
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    HardwareLed(tokens.signalOrange, lit = available(option), size = 6.dp)
+                                    if (option == first) InstrumentLabel(if (korean) "추천" else "Next")
+                                }
+                            }
                         }
                     }
                 }
             }
             UnavailableBanner(capability)
-            OutlinedTextField(cwd, { cwd = it; cwdChosen = true }, Modifier.fillMaxWidth(),
-                enabled = form.editable, label = { Text(stringResource(R.string.workspace_path)) }, singleLine = true)
-            if (offered.isNotEmpty()) {
-                val searchable = offered.size > VISIBLE_WORKSPACES
-                if (searchable) {
-                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = form.editable,
-                        textStyle = MaterialTheme.typography.bodyMedium,
-                        placeholder = { Text(stringResource(R.string.search_chats), style = MaterialTheme.typography.bodyMedium) })
-                }
-                val current = WorkspaceRules.pathKey(cwd)
-                val shown = remember(offered, query, searchable) {
-                    if (searchable && query.isNotBlank()) offered.filter { WorkspaceRules.matches(it, query) } else offered.take(VISIBLE_WORKSPACES)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (workspace in shown) {
-                        val chosen = current == WorkspaceRules.pathKey(workspace.path)
-                        Surface(onClick = { cwd = if (chosen) "" else workspace.path; cwdChosen = true }, enabled = form.editable,
-                            modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
-                            color = if (chosen) provider.brand.copy(alpha = .14f) else MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) provider.brand else MaterialTheme.colorScheme.outlineVariant)) {
-                            Column(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.Center) {
-                                Text(workspace.project, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium)
-                                Text(WorkspaceRules.display(workspace.path), style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                                    overflow = TextOverflow.StartEllipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            InstrumentWell(padding = PaddingValues(8.dp), spacing = 8.dp) {
+                OutlinedTextField(cwd, { cwd = it; cwdChosen = true }, Modifier.fillMaxWidth(),
+                    enabled = form.editable, label = { Text(stringResource(R.string.workspace_path)) }, singleLine = true)
+                if (offered.isNotEmpty()) {
+                    val searchable = offered.size > VISIBLE_WORKSPACES
+                    if (searchable) {
+                        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = form.editable,
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            placeholder = { Text(if (korean) "폴더 검색…" else "Search folders…", style = MaterialTheme.typography.bodyMedium) })
+                    }
+                    val current = WorkspaceRules.pathKey(cwd)
+                    val shown = remember(offered, query, searchable) {
+                        if (searchable && query.isNotBlank()) offered.filter { WorkspaceRules.matches(it, query) } else offered.take(VISIBLE_WORKSPACES)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (workspace in shown) {
+                            val chosen = current == WorkspaceRules.pathKey(workspace.path)
+                            Surface(onClick = { cwd = if (chosen) "" else workspace.path; cwdChosen = true }, enabled = form.editable,
+                                modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
+                                color = tokens.surface,
+                                border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) tokens.signalOrange else tokens.border)) {
+                                Column(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp), verticalArrangement = Arrangement.Center) {
+                                    Text(workspace.project, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium)
+                                    Text(WorkspaceRules.display(workspace.path), style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                                        overflow = TextOverflow.StartEllipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
@@ -166,9 +179,9 @@ internal fun NewThreadDialog(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                     Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HardwareLed(tokens.signalOrange, lit = worktree)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("🌿 " + stringResource(R.string.worktree_toggle), style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold)
+                            InstrumentLabel(stringResource(R.string.worktree_toggle))
                             Text(stringResource(R.string.worktree_hint), style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -199,7 +212,7 @@ internal fun NewThreadDialog(
             }
         }
     }, confirmButton = {
-        Button(enabled = enabled && form.editable && capability?.available == true, onClick = {
+        InstrumentKey(primary = true, enabled = enabled && form.editable && capability?.available == true, onClick = {
             val folder = cwd.takeIf { it.isNotBlank() }
             onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null)?.let { attemptId = it }
         }) { Text(stringResource(R.string.create_chat)) }
