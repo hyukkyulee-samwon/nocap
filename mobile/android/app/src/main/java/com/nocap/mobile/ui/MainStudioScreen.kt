@@ -327,19 +327,16 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             Box(Modifier.fillMaxSize())
         } else MaterialTheme(colorScheme = chatColors) {
             val voice = key(thread?.threadId, preview?.rowKey) { rememberVoiceController() }
-            val replies = remember(voice, thread?.epoch) { VoiceReplyTracker() }
             val lastSyncedAt = studio.lastSyncedAt
             val now = runtimeClock(state.connection, lastSyncedAt)
             val live = RuntimeRules.status(state.connection, lastSyncedAt, now, false, false) == RuntimeStatus.Idle
             val voicePaused = sideSheetVisible || approvalSheetVisible || switcher || relay != null || showDiff
-            if (thread != null) ThreadVoiceReplies(thread, snapshot, voice, replies, voicePaused)
             LaunchedEffect(voice, voicePaused) {
                 if (voicePaused) {
-                    voice.stopAutoSpeaking()
                     voice.commitNow()
                 }
             }
-            CompositionLocalProvider(LocalChatSkin provides skin, LocalReplyVoice provides voice) {
+            CompositionLocalProvider(LocalChatSkin provides skin) {
                 // The activity pads this screen inside the system bars. Painting past the bounds
                 // carries the workspace canvas under the status and navigation bars as well.
                 Scaffold(Modifier.fillMaxSize().drawBehind {
@@ -479,7 +476,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     settings = settings, turnSettings = if (!liveSettings && settingsEdited) settings else null,
                                     rateLimit = snapshot?.rateLimit, onSendTurn = ::sendTurn, onSettings = { editSettings(it) },
                                     studio = studio, skin = skin, draftState = draft, voice = voice, voiceInputPaused = voicePaused,
-                                    onSteerQueued = { replies.noteSteer(it, snapshot?.items.orEmpty()) }, onLocalCommand = { action ->
+                                    onSteerQueued = {}, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
                                             is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings, ::sendTurn)
@@ -587,33 +584,26 @@ internal fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): 
     return this
 }
 
-private val VoiceController.voiceSpeakReplies get() = autoSpeak
-
 @Composable
 private fun ChatActions(
     thread: HarnessThreadSummary?, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     voice: VoiceController, studio: NocapViewModel, onRelay: () -> Unit,
 ) {
-    if (thread == null && !allowWrite) return
+    if (!allowWrite) return
     var expanded by remember(thread?.threadId) { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(Icons.Default.MoreVert, stringResource(R.string.chat_actions))
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            if (allowWrite) {
-                DropdownMenuItem(text = { Text(stringResource(R.string.relay_title)) }, enabled = canWrite,
-                    onClick = { expanded = false; onRelay() })
-                if (thread != null) DropdownMenuItem(text = { Text(sideChatTitle(thread.provider)) },
+            DropdownMenuItem(text = { Text(stringResource(R.string.relay_title)) }, enabled = canWrite,
+                onClick = { expanded = false; onRelay() })
+            if (thread != null) {
+                DropdownMenuItem(text = { Text(sideChatTitle(thread.provider)) },
                     enabled = canWrite && capability?.available == true,
                     onClick = { expanded = false; studio.openSideChat(thread) })
-            }
-            if (thread != null) {
-                if (allowWrite) HorizontalDivider()
-                DropdownMenuItem(text = { Text(stringResource(R.string.voice_read_aloud)) },
-                    trailingIcon = { Switch(voice.voiceSpeakReplies, onCheckedChange = null) },
-                    onClick = { voice.changeVoiceMode(!voice.voiceSpeakReplies) })
-                if (allowWrite) DropdownMenuItem(text = { Text(stringResource(R.string.voice_auto_send)) },
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text(stringResource(R.string.voice_auto_send)) },
                     trailingIcon = { Switch(studio.voiceAutoSend, onCheckedChange = null, enabled = !voice.inputActive) },
                     enabled = !voice.inputActive, onClick = { studio.changeVoiceAutoSend(!studio.voiceAutoSend) })
             }
@@ -721,19 +711,6 @@ private fun SessionSwitcher(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ThreadVoiceReplies(
-    thread: HarnessThreadSummary, snapshot: ThreadSnapshot?, voice: VoiceController, tracker: VoiceReplyTracker, paused: Boolean,
-) {
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val enabled = voice.voiceSpeakReplies && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
-    val defer = paused || voice.inputActive
-    LaunchedEffect(tracker, thread.status, thread.activeTurnId, snapshot?.items, enabled, defer) {
-        val reply = tracker.update(thread.status, thread.activeTurnId, snapshot?.items, enabled, paused = defer)
-        if (reply != null) voice.speak(reply.id, reply.text, automatic = true)
     }
 }
 

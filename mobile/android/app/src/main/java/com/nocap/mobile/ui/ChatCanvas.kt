@@ -21,8 +21,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -96,7 +94,6 @@ internal fun PunchedTape(steps: List<TapeStep>, waiting: Boolean, activity: Stri
 @Composable
 internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
-    speakingItemId: String? = null, onSpeakItem: ((ChatItem) -> Unit)? = null,
     externalWorking: Boolean = false, externalActivity: String? = null,
     showWorkingFooter: Boolean = true, live: Boolean = true,
 ) {
@@ -123,15 +120,11 @@ internal fun ChatCanvas(
             group.any { it.kind == "plan" && it.planSteps.isNotEmpty() && it.turnId == planTurnId }
         } }.orEmpty()
     }
-    // Previews and side chats share the open screen's player, so only one reply can play at a time.
-    val voice = LocalReplyVoice.current
-    val playing = if (onSpeakItem != null) speakingItemId else voice?.speakingItemId
-    val speak = onSpeakItem ?: voice?.let { controller -> { item: ChatItem -> controller.speak(item.id, item.text) } }
     val replyActions: @Composable (ChatItem) -> Unit = { item ->
         val streaming = isWorking && item.status.isNullOrBlank() && item.turnId == activeTurnId &&
             (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping"))
         if (!streaming && VoiceText.isCompletedReply(item)) {
-            ReplyActions(item, skin, speaking = playing == item.id, onSpeak = speak)
+            ReplyActions(item, skin)
         }
     }
     val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking, showWorkingFooter) {
@@ -325,7 +318,7 @@ private fun LiveWorkingFooterCard(
 }
 
 @Composable
-private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin, speaking: Boolean, onSpeak: ((ChatItem) -> Unit)?) {
+private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var copyAttempt by remember(item.id, item.text) { mutableIntStateOf(0) }
     val copied = copyAttempt != 0
@@ -336,15 +329,6 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin, speaking: Boole
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (onSpeak != null) {
-            val label = stringResource(if (speaking) R.string.voice_stop_reading else R.string.voice_read_reply)
-            VoiceTooltip(label) {
-                IconButton(onClick = { onSpeak(item) }) {
-                    Icon(if (speaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                        label, Modifier.size(18.dp), tint = if (speaking) skin.accentInk else skin.inkMuted)
-                }
-            }
-        }
         val label = stringResource(if (copied) R.string.copied else R.string.copy)
         VoiceTooltip(label) {
             IconButton(onClick = {

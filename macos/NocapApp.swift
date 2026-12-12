@@ -1597,15 +1597,13 @@ private final class LazyVoiceMessageProxy: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
-final class NocapVoiceBridge: NSObject, WKScriptMessageHandler, AVSpeechSynthesizerDelegate {
-    private final class ReplySynthesizer: AVSpeechSynthesizer { let playbackToken = UUID() }
+final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     private weak var webView: WKWebView?
-    private var engine: AVAudioEngine?, configObserver: NSObjectProtocol?, synthesizer: ReplySynthesizer?
-    private var currentSpeechId, requestId: String?, sessionId = 0, latestTranscript = ""
+    private var engine: AVAudioEngine?, configObserver: NSObjectProtocol?
+    private var requestId: String?, sessionId = 0, latestTranscript = ""
     private var hasActiveTranscriber = false, hasTap = false, isStopping = false, extendedStopOnce = false, finishAutoSend = false
     private var recognizer: SFSpeechRecognizer?, request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?
     private var analyzerCleanup: ((Bool) -> Void)?, silenceTimer, stopDeadline: DispatchWorkItem?
-    private lazy var cachedVoices: [AVSpeechSynthesisVoice] = AVSpeechSynthesisVoice.speechVoices()
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, NocapEndpoint.isLocalOrigin(message.frameInfo.securityOrigin),
@@ -1613,12 +1611,10 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler, AVSpeechSynthesi
         webView = message.webView
         let id = body["requestId"] as? String ?? "", lang = body["lang"] as? String ?? "ko-KR"
         switch action {
-        case "start": stopSpeaking(); clearRecognition(); requestId = id; finishAutoSend = body["autoSendOnSilence"] as? Bool ?? false; authorizeAndStart(lang, sessionId)
+        case "start": clearRecognition(); requestId = id; finishAutoSend = body["autoSendOnSilence"] as? Bool ?? false; authorizeAndStart(lang, sessionId)
         case "stop" where id == requestId: stopAndCommit(autoSend: body["autoSend"] as? Bool ?? false)
         case "setAutoSendOnSilence" where id == requestId && !isStopping: finishAutoSend = body["autoSendOnSilence"] as? Bool ?? false; resetSilenceTimer()
         case "cancel" where id == requestId: finish(["type": "cancelled"])
-        case "speak": if let sid = body["id"] as? String, let text = body["text"] as? String { speak(sid, text: text, lang: lang) }
-        case "stopSpeak": stopSpeaking()
         default: break
         }
     }
@@ -1836,32 +1832,7 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler, AVSpeechSynthesi
         stopInput(gracefulAnalyzer: false); analyzerCleanup = nil; hasActiveTranscriber = false
         task?.cancel(); task = nil; request = nil; recognizer = nil; latestTranscript = ""; isStopping = false; extendedStopOnce = false
     }
-    func stopAll() { if requestId != nil { finish(["type": "cancelled"]) }; stopSpeaking() }
-
-    private func speak(_ id: String, text: String, lang: String) {
-        stopAll()
-        let prefix = lang.split(separator: "-").first?.lowercased()
-        let voice = cachedVoices.filter { $0.language.split(separator: "-").first?.lowercased() == prefix }
-            .max { ($0.quality.rawValue, $0.language == lang ? 1 : 0) < ($1.quality.rawValue, $1.language == lang ? 1 : 0) } ?? AVSpeechSynthesisVoice(language: lang)
-        guard let voice else { emit(["type": "tts_error", "id": id]); return }
-        let line = AVSpeechUtterance(string: text); line.voice = voice; line.rate = AVSpeechUtteranceDefaultSpeechRate
-        currentSpeechId = id
-        let speaker = ReplySynthesizer(); speaker.delegate = self; synthesizer = speaker; speaker.speak(line)
-    }
-    private func stopSpeaking() {
-        guard let id = currentSpeechId else { return }
-        emit(["type": "tts_end", "id": id]); currentSpeechId = nil; synthesizer?.delegate = nil; synthesizer?.stopSpeaking(at: .immediate); synthesizer = nil
-    }
-    private nonisolated func speechEvent(_ type: String, _ sender: AVSpeechSynthesizer) {
-        guard let token = (sender as? ReplySynthesizer)?.playbackToken else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.synthesizer?.playbackToken == token, let id = self.currentSpeechId else { return }
-            self.emit(["type": type, "id": id]); if type != "tts_start" { self.currentSpeechId = nil; self.synthesizer = nil }
-        }
-    }
-    nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didStart u: AVSpeechUtterance) { speechEvent("tts_start", s) }
-    nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { speechEvent("tts_end", s) }
-    nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { speechEvent("tts_error", s) }
+    func stopAll() { if requestId != nil { finish(["type": "cancelled"]) } }
 }
 
 // MARK: - WebNavigationDelegate
