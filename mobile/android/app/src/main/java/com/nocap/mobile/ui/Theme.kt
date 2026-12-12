@@ -5,70 +5,90 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.Provider
 
-// The unified workspace palette, shared with the Mac app and with every chat skin.
-private val Ink = Color(0xFF111318)
-private val Paper = Color(0xFFF4F5F7)
-
-// Every role is set explicitly. Any role left to the Material baseline shows
-// up as lavender in drawers, sheets, dialogs and selected rows.
-// OLED Pro.
-private val Night = darkColorScheme(
-    primary = Paper, onPrimary = Ink,
-    primaryContainer = Color(0xFF2A2F3D), onPrimaryContainer = Color(0xFFF2F4F8),
-    inversePrimary = Ink,
-    secondary = Color(0xFF939AA8), onSecondary = Ink,
-    secondaryContainer = Color(0xFF1C202B), onSecondaryContainer = Color(0xFFF2F4F8),
-    tertiary = Color(0xFFC5CAD3), onTertiary = Ink,
-    tertiaryContainer = Color(0xFF1C202B), onTertiaryContainer = Color(0xFFF2F4F8),
-    background = Color(0xFF0C0D10), onBackground = Color(0xFFF2F4F8),
-    surface = Color(0xFF14171F), onSurface = Color(0xFFF2F4F8),
-    surfaceVariant = Color(0xFF1C202B), onSurfaceVariant = Color(0xFF939AA8),
-    surfaceTint = Paper,
-    inverseSurface = Paper, inverseOnSurface = Ink,
-    error = Color(0xFFFDA4AF), onError = Color(0xFF4C0519),
-    errorContainer = Color(0xFF4C0519), onErrorContainer = Color(0xFFFECDD3),
-    outline = Color(0xFF646B7A), outlineVariant = Color(0xFF232734),
-    scrim = Color.Black,
-    surfaceBright = Color(0xFF1C202B), surfaceDim = Color(0xFF0C0D10),
-    surfaceContainerLowest = Color(0xFF0C0D10), surfaceContainerLow = Color(0xFF111318),
-    surfaceContainer = Color(0xFF14171F), surfaceContainerHigh = Color(0xFF1C202B),
-    surfaceContainerHighest = Color(0xFF232734),
+@Immutable
+data class InstrumentTokens(
+    val background: Color,
+    val surface: Color,
+    val well: Color,
+    val border: Color,
+    val ink: Color,
+    val mutedInk: Color,
+    val signalOrange: Color,
+    val dark: Boolean,
 )
 
-// Clean Pro.
-internal val Day = lightColorScheme(
-    primary = Ink, onPrimary = Color.White,
-    primaryContainer = Color(0xFFE5E7EB), onPrimaryContainer = Ink,
-    inversePrimary = Paper,
-    secondary = Color(0xFF646B7A), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFF1F3F7), onSecondaryContainer = Ink,
-    tertiary = Color(0xFF3A4052), onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFF1F3F7), onTertiaryContainer = Ink,
-    background = Color.White, onBackground = Ink,
-    surface = Color.White, onSurface = Ink,
-    surfaceVariant = Color(0xFFF1F3F7), onSurfaceVariant = Color(0xFF646B7A),
-    surfaceTint = Ink,
-    inverseSurface = Ink, inverseOnSurface = Paper,
-    error = Color(0xFFB42340), onError = Color.White,
-    errorContainer = Color(0xFFFFE4E6), onErrorContainer = Color(0xFF881337),
-    outline = Color(0xFF8A919E), outlineVariant = Color(0xFFE5E7EB),
-    scrim = Color.Black,
-    surfaceBright = Color.White, surfaceDim = Color(0xFFE5E7EB),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFF7F8FA),
-    surfaceContainer = Color(0xFFF7F8FA), surfaceContainerHigh = Color(0xFFF1F3F7),
-    surfaceContainerHighest = Color(0xFFE5E7EB),
+private val Stone = InstrumentTokens(
+    background = Color(0xFFE7E6DF), surface = Color(0xFFF3F2EC),
+    well = Color(0xFFDCDAD1), border = Color(0xFFC8C7BE),
+    ink = Color(0xFF181816), mutedInk = Color(0xFF55554F),
+    signalOrange = Color(0xFFFF4D00), dark = false,
 )
+private val Gunmetal = InstrumentTokens(
+    background = Color(0xFF121211), surface = Color(0xFF1A1A18),
+    well = Color(0xFF0E0E0D), border = Color(0xFF2E2E2A),
+    ink = Color(0xFFF3F2EC), mutedInk = Color(0xFFA8A79E),
+    signalOrange = Color(0xFFFF5500), dark = true,
+)
+
+internal fun instrumentTokens(dark: Boolean) = if (dark) Gunmetal else Stone
+val LocalInstrumentTokens = staticCompositionLocalOf { Stone }
+
+// Keep system fonts (including Hangul fallback) on titles and prose.
+internal fun TextStyle.telemetry() = copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum")
+
+val NocapTypography = Typography().let { base ->
+    base.copy(
+        labelSmall = base.labelSmall.telemetry().copy(
+            fontSize = 10.5.sp, lineHeight = 14.sp, letterSpacing = 0.06.em, fontWeight = FontWeight.SemiBold,
+        ),
+        labelMedium = base.labelMedium.telemetry(),
+        labelLarge = base.labelLarge.telemetry(),
+    )
+}
+
+private fun InstrumentTokens.scheme(): ColorScheme {
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    return base.copy(
+        primary = ink, onPrimary = surface, primaryContainer = well, onPrimaryContainer = ink,
+        inversePrimary = surface,
+        secondary = mutedInk, onSecondary = surface, secondaryContainer = well, onSecondaryContainer = ink,
+        tertiary = ink, onTertiary = surface, tertiaryContainer = well, onTertiaryContainer = ink,
+        background = background, onBackground = ink, surface = surface, onSurface = ink,
+        surfaceVariant = well, onSurfaceVariant = mutedInk, surfaceTint = ink,
+        inverseSurface = ink, inverseOnSurface = surface, outline = mutedInk, outlineVariant = border,
+        error = if (dark) Color(0xFFFDA4AF) else Color(0xFFB42340),
+        onError = if (dark) Color(0xFF4C0519) else Color.White,
+        errorContainer = if (dark) Color(0xFF4C0519) else Color(0xFFFFE4E6),
+        onErrorContainer = if (dark) Color(0xFFFECDD3) else Color(0xFF881337),
+        scrim = Color.Black, surfaceBright = surface, surfaceDim = background,
+        surfaceContainerLowest = well, surfaceContainerLow = surface,
+        surfaceContainer = surface, surfaceContainerHigh = well, surfaceContainerHighest = border,
+    )
+}
+
+private val Night = Gunmetal.scheme()
+internal val Day = Stone.scheme()
 
 @Composable
 fun NocapTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (isSystemInDarkTheme()) Night else Day, content = content)
+    val tokens = instrumentTokens(isSystemInDarkTheme())
+    CompositionLocalProvider(LocalInstrumentTokens provides tokens) {
+        MaterialTheme(colorScheme = if (tokens.dark) Night else Day, typography = NocapTypography, content = content)
+    }
 }
 
 /**
@@ -77,14 +97,14 @@ fun NocapTheme(content: @Composable () -> Unit) {
  * borders, not for small text.
  */
 internal val Provider.brand: Color
-    @Composable get() = providerChatSkin(this, isSystemInDarkTheme()).accent
+    @Composable get() = providerAccent(this, LocalInstrumentTokens.current.dark).accent
 
 /** The micro-accent adjusted to stay readable as text on the current theme. */
 @Composable
-internal fun Provider.accent(): Color = providerChatSkin(this, isSystemInDarkTheme()).accentInk
+internal fun Provider.accent(): Color = providerAccent(this, LocalInstrumentTokens.current.dark).accentInk
 
 @Composable
-internal fun amber() = StatusColors.ink(AgentInboxStatus.NeedsYou, isSystemInDarkTheme())
+internal fun amber() = StatusColors.ink(AgentInboxStatus.NeedsYou, LocalInstrumentTokens.current.dark)
 
 @Composable
 internal fun Pill(text: String, color: Color, dot: Boolean = false, modifier: Modifier = Modifier) {
