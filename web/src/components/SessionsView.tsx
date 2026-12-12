@@ -479,8 +479,66 @@ export default function SessionsView({
   const sideVisible = !presentationMode && !!sideKey && sideKey === focusKey, sideSession = sideVisible ? sideSessions[sideKey] : undefined, sideChatThreadId = sideSession?.threadId;
   const extraThreads = useMemo(() => [...new Set([liveB, sideChatThreadId].filter((id): id is string => !!id && id !== liveA))], [liveA, liveB, sideChatThreadId]);
   const didInitialSelectRef = useRef(false);
-  const sessionByKey = useMemo(() => new Map(sessions.map(s => [sessionKey(s), s])), [sessions]);
-  const sessionByNative = useMemo(() => { const m = new Map<string, SessionSummary>(); for (const s of sessions) { if (s.resume_id) m.set(`${s.provider}:${s.resume_id}`, s); m.set(`${s.provider}:${s.id}`, s); } return m; }, [sessions]);
+  const [pinnedSearchSessions, setPinnedSearchSessions] = useState<Record<string, SessionSummary>>({});
+  const [sidebarFilter, setSidebarFilter] = useStoredState<'all' | ProviderKind>('nocap-sessions-workspace-filter', r => (r === 'antigravity' || r === 'claude' || r === 'codex' ? r : 'all'), String);
+  const normalizedQuery = deferredQuery.normalize('NFC').trim();
+  const deepScopeKey = `${normalizedQuery}\0${showAgents ? '1' : '0'}\0${sidebarFilter}`;
+  const [deepSearch, setDeepSearch] = useState<{ scopeKey: string; hits: Awaited<ReturnType<typeof api.searchSessions>>['hits'] }>({ scopeKey: '', hits: [] });
+  useEffect(() => {
+    if (presentationMode || privacy || normalizedQuery.length < 2) {
+      setDeepSearch(prev => (prev.scopeKey || prev.hits.length ? { scopeKey: '', hits: [] } : prev));
+      return;
+    }
+    setDeepSearch({ scopeKey: deepScopeKey, hits: [] });
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api.searchSessions(normalizedQuery, showAgents, 40, sidebarFilter)
+        .then(res => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: res.hits }); })
+        .catch(() => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: [] }); });
+    }, 220);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [normalizedQuery, deepScopeKey, presentationMode, privacy, showAgents, sidebarFilter]);
+  const activeDeepHits = useMemo(() => (deepSearch.scopeKey === deepScopeKey && !privacy && !presentationMode ? deepSearch.hits : []), [deepSearch, deepScopeKey, privacy, presentationMode]);
+  const extraSearchSessions = useMemo<SessionSummary[]>(() => {
+    if (!activeDeepHits.length) return [];
+    const seen = new Set(sessions.map(sessionKey));
+    const out: SessionSummary[] = [];
+    for (const h of activeDeepHits) {
+      const s = h.session;
+      if (!s) continue;
+      const k = `${s.provider}:${s.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({
+        id: s.id, resume_id: s.resume_id, provider: s.provider,
+        provider_name: s.provider === 'codex' ? 'OpenAI Codex' : s.provider === 'claude' ? 'Claude' : 'Antigravity',
+        title: s.title, project: s.project ?? null, cwd: s.cwd ?? null,
+        last_user_message: null, last_assistant_message: s.preview ?? null,
+        updated_at: s.updated_at ?? new Date(0).toISOString(),
+        status: s.status === 'active' || s.status === 'recent' ? s.status : 'idle',
+        message_count: s.message_count ?? 0, revision: s.revision ?? 0, model: s.model ?? null,
+        native_app: s.provider === 'codex' ? 'Codex' : s.provider === 'claude' ? 'Claude' : 'Antigravity',
+        is_background_worker: false, turn_completed: Boolean(s.turn_completed),
+        cli_resumable: s.cli_resumable !== false, live_activity: s.live_activity ?? null,
+      });
+    }
+    return out;
+  }, [sessions, activeDeepHits]);
+  const knownSessions = useMemo(() => {
+    const pinnedList = Object.values(pinnedSearchSessions);
+    if (!pinnedList.length && !extraSearchSessions.length) return sessions;
+    const seen = new Set(sessions.map(sessionKey));
+    const extras: SessionSummary[] = [];
+    for (const s of [...extraSearchSessions, ...pinnedList]) {
+      const k = sessionKey(s);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      extras.push(s);
+    }
+    return extras.length ? [...sessions, ...extras] : sessions;
+  }, [sessions, extraSearchSessions, pinnedSearchSessions]);
+  const sessionByKey = useMemo(() => new Map(knownSessions.map(s => [sessionKey(s), s])), [knownSessions]);
+  const sessionByNative = useMemo(() => { const m = new Map<string, SessionSummary>(); for (const s of knownSessions) { if (s.resume_id) m.set(`${s.provider}:${s.resume_id}`, s); m.set(`${s.provider}:${s.id}`, s); } return m; }, [knownSessions]);
   const clearMissingThread = useCallback((id: string) => {
     setSideSessions(prev => { const stale = Object.keys(prev).filter(k => prev[k].threadId === id); if (!stale.length) return prev; const n = { ...prev }; for (const k of stale) n[k] = { ...prev[k], threadId: undefined }; return n; });
     const archive = readThreadArchives()[id], fallback = archive && (!didInitialSelectRef.current || sessionByKey.has(archive)) ? archive : null;
@@ -524,7 +582,7 @@ export default function SessionsView({
   const topMode: string | undefined = top?.session_5h_mode ?? topAccount?.session_5h_mode;
   const showWeekly = topMode === 'weekly_only' || topMode === 'unlimited' || top?.session_remaining == null, rem = showWeekly ? top?.weekly_remaining : top?.session_remaining, pct = rem == null ? '—' : Math.round(rem) + '%';
   const topRemaining = showWeekly ? L(ko, `${pct} weekly`, `주간 ${pct}`) : `5h ${pct}`, quotaHint = topMode === 'unlimited' ? topRemaining + L(ko, ' (no 5h limit)', ' (5h 제한 없음)') : topRemaining;
-  const needle = presentationMode ? '' : fold(deferredQuery.trim()), searching = needle.length > 0;
+  const needle = presentationMode ? '' : fold(normalizedQuery), searching = needle.length > 0;
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({}), [privateDrafts, setPrivateDrafts] = useState<Record<string, boolean>>({});
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({}), [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
   const setDraftFor = useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => { const cur = p[k] ?? '', next = typeof u === 'function' ? u(cur) : u; return next === cur ? p : { ...p, [k]: next }; }), []);
@@ -618,13 +676,36 @@ export default function SessionsView({
     const a = liveIdOf(primaryKey) || linkedThreads.get(primaryKey)?.thread_id, b = liveIdOf(secondaryKey) || linkedThreads.get(secondaryKey)?.thread_id;
     if (a && a === b) place(focus, 'live:' + a);
   }, [primaryKey, secondaryKey, linkedThreads, place, focus, setSecondaryKey]);
-  const filtered = useMemo(() => (!needle ? sessions : sessions.filter(s => (privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]).some(t => !!t && fold(t).includes(needle)))), [sessions, needle, privacy]);
+  const deepByThread = useMemo(() => new Map(activeDeepHits.filter(h => h.thread_id).map(h => [h.thread_id!, h])), [activeDeepHits]);
+  const deepBySession = useMemo(() => new Map(activeDeepHits.filter(h => h.session_id).map(h => [`${h.provider}:${h.session_id}`, h])), [activeDeepHits]);
+  const deepRank = useMemo(() => {
+    const m = new Map<string, number>();
+    activeDeepHits.forEach((h, idx) => {
+      if (h.thread_id && !m.has('live:' + h.thread_id)) m.set('live:' + h.thread_id, idx);
+      if (h.session_id && !m.has(`${h.provider}:${h.session_id}`)) m.set(`${h.provider}:${h.session_id}`, idx);
+    });
+    return m;
+  }, [activeDeepHits]);
+  const mergedSessions = useMemo(() => (extraSearchSessions.length ? [...sessions, ...extraSearchSessions] : sessions), [sessions, extraSearchSessions]);
+  const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || (privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]).some(t => !!t && fold(t).includes(needle)))), [mergedSessions, needle, privacy, deepBySession]);
   const sideThreadIds = useMemo(() => new Set(Object.values(sideSessions).flatMap(s => (s.threadId ? [s.threadId] : []))), [sideSessions]);
   const sidebarThreads = useMemo(() => {
     const merged = new Set(filtered.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
-    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || (privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider]).some(x => !!x && fold(x).includes(needle))));
-  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy]);
-  const rows = useMemo(() => toRows(filtered, linkedThreads, sidebarThreads), [filtered, linkedThreads, sidebarThreads]);
+    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || deepByThread.has(t.thread_id) || (privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider]).some(x => !!x && fold(x).includes(needle))));
+  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy, deepByThread]);
+  const rows = useMemo(() => {
+    const base = toRows(filtered, linkedThreads, sidebarThreads);
+    if (!activeDeepHits.length) return base;
+    const enriched = base.map(r => {
+      const hit = (r.thread ? deepByThread.get(r.thread.thread_id) : undefined) ?? (r.session ? deepBySession.get(sessionKey(r.session)) : undefined);
+      return hit?.match_snippet ? { ...r, matchRole: hit.match_role, matchSnippet: hit.match_snippet } : r;
+    });
+    return enriched.sort((a, b) => {
+      const ra = (a.thread ? deepRank.get('live:' + a.thread.thread_id) : undefined) ?? (a.session ? deepRank.get(sessionKey(a.session)) : undefined) ?? Number.MAX_SAFE_INTEGER;
+      const rb = (b.thread ? deepRank.get('live:' + b.thread.thread_id) : undefined) ?? (b.session ? deepRank.get(sessionKey(b.session)) : undefined) ?? Number.MAX_SAFE_INTEGER;
+      return ra !== rb ? ra - rb : b.time - a.time;
+    });
+  }, [filtered, linkedThreads, sidebarThreads, activeDeepHits, deepByThread, deepBySession, deepRank]);
   const activeRows = useMemo(() => rows.filter(row => row.state === 'streaming' || row.state === 'approval' || row.state === 'running'), [rows]);
   const aliases = useRef(new Map<string, string>());
   const agentLabels = useMemo(() => {
@@ -646,6 +727,13 @@ export default function SessionsView({
   const counts = useMemo(() => countChats(sessions, linkedThreads, stream.threads.filter(t => !sideThreadIds.has(t.thread_id))), [sessions, linkedThreads, sideThreadIds, stream.threads]);
   const recentCwds = useMemo(() => { const s = new Set<string>(), d: string[] = []; for (const x of sessions) if (x.cwd && !x.cwd.includes('/scratch-workspaces/') && !s.has(x.cwd)) { s.add(x.cwd); d.push(x.cwd); } return d; }, [sessions]);
   function openRow(row: ChatRow, pane: PaneId) {
+    if (row.session) {
+      const k = sessionKey(row.session);
+      if (!sessions.some(s => sessionKey(s) === k)) {
+        const snap = row.session;
+        setPinnedSearchSessions(p => (p[k] === snap ? p : { ...p, [k]: snap }));
+      }
+    }
     if (row.session && row.thread) {
       const k = sessionKey(row.session), tid = row.thread.thread_id;
       setArchiveLinks(p => (p[k]?.threadId === tid ? p : { ...p, [k]: { threadId: tid } })); rememberThreadArchive(tid, k); place(pane, 'live:' + tid, k);
@@ -885,7 +973,7 @@ export default function SessionsView({
           <div className="te-well flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
             <input ref={searchInputRef} type="text" disabled={presentationMode} value={presentationMode ? '' : query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); if (query) setQuery(''); else e.currentTarget.blur(); } }}
-              aria-label={L(ko, 'Search chats', '대화 검색')} placeholder={L(ko, 'Search (⌘K)', '검색 (⌘K)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
+              aria-label={L(ko, 'Search chats and prompts', '대화 및 프롬프트 검색')} placeholder={L(ko, 'Search prompts & titles (⌘K)', '제목 · 프롬프트 검색 (⌘K)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
             {searching && <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, `${rows.length} found`, `${rows.length}건`)}</span>}
             {query && <ToolBtn label={L(ko, 'Clear search', '검색 지우기')} onClick={() => { setQuery(''); searchInputRef.current?.focus(); }} className="-mr-1 shrink-0 cursor-pointer rounded-[4px] p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={13}/></ToolBtn>}
           </div>
@@ -897,7 +985,7 @@ export default function SessionsView({
             {activeRows.map(sessionCard)}
           </section>}
           {loading ? <p className="py-10 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p> : presentationMode ? rows.map(sessionCard) : (
-            <OrcaHerdrSidebar rows={rows} unreadDoneIds={unreadDone} searching={searching} ko={ko} privacy={privacy} isSelected={isSelectedRow} isSplit={isSplitRow}
+            <OrcaHerdrSidebar rows={rows} unreadDoneIds={unreadDone} searching={searching} filter={sidebarFilter} onFilterChange={setSidebarFilter} ko={ko} privacy={privacy} isSelected={isSelectedRow} isSplit={isSplitRow}
               onOpen={r => openRow(r, focus)} onOpenSplit={r => openRow(r, 'b')} onOpenNative={s => void openNativeWithToast({ provider: s.provider, resumeId: s.resume_id, cwd: s.cwd, ko, privacyRef, onToast }).catch(toastErr)}
               onNewChat={openNewChat} newChatProvider={cookProvider} onRemoveWorktree={root => {
                 if (stream.threads.some(t => isActiveThread(t) && !!t.cwd && (t.cwd === root || t.cwd.startsWith(root + '/')))) { onToast(L(ko, 'Cannot remove a worktree while an agent is running in it.', '실행 중인 에이전트가 있어 Worktree를 삭제할 수 없습니다.')); return; }

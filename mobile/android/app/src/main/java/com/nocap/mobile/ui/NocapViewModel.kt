@@ -139,6 +139,20 @@ internal fun List<HarnessThreadSummary>.liveThreadFor(provider: Provider, sessio
 
 internal val RemoteRecentSession.rowKey get() = "$provider:$id"
 
+data class SessionSearchUiState(
+    val query: String = "",
+    val provider: Provider? = null,
+    val loading: Boolean = false,
+    val hits: List<RemoteSessionSearchHit> = emptyList(),
+    val truncated: Boolean = false,
+    val error: String? = null,
+) {
+    fun hitsForQuery(rawQuery: String, providerFilter: Provider? = null): List<RemoteSessionSearchHit> {
+        val trimmed = GroupingText.nfc(rawQuery).trim()
+        return if (trimmed.length >= 2 && trimmed == query && providerFilter == provider) hits else emptyList()
+    }
+}
+
 internal data class ThreadLink(val threadId: String, val approvalId: String? = null) {
     /** A cached snapshot can predate both the thread index and the notification. */
     fun readySnapshot(state: MobileUiState): ThreadSnapshot? {
@@ -268,6 +282,16 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     val quotasUi = quotasState.asStateFlow()
     private var quotasFetchJob: Job? = null
     private var quotasAutoRefreshJob: Job? = null
+
+    private val sessionSearchState = MutableStateFlow(SessionSearchUiState())
+    val sessionSearchUi = sessionSearchState.asStateFlow()
+    private var sessionSearchJob: Job? = null
+    private var searchGeneration = 0L
+
+    private val switcherSearchState = MutableStateFlow(SessionSearchUiState())
+    val switcherSearchUi = switcherSearchState.asStateFlow()
+    private var switcherSearchJob: Job? = null
+    private var switcherSearchGeneration = 0L
     private var lastQuotasFetchedAtMs: Long = 0L
     private var confirmedQuotasRange = quotasState.value.range
     private var quotaGeneration: Long = 0L
@@ -609,6 +633,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionTapes.clear()
         lastSyncedAt = null
         resetQuotasState()
+        resetSessionSearchState()
         clearSessionWatches()
         runtime.retireHandle()
         ackTimeout?.cancel()
@@ -639,6 +664,141 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 fallbackCookOrder = emptyList(),
                 error = null,
             )
+        }
+    }
+
+    private fun resetSessionSearchState() {
+        searchGeneration++
+        sessionSearchJob?.cancel()
+        sessionSearchJob = null
+        sessionSearchState.value = SessionSearchUiState()
+        switcherSearchGeneration++
+        switcherSearchJob?.cancel()
+        switcherSearchJob = null
+        switcherSearchState.value = SessionSearchUiState()
+    }
+
+    fun updateSessionSearch(rawQuery: String, providerFilter: Provider? = null) {
+        val trimmed = GroupingText.nfc(rawQuery).trim()
+        val cur = sessionSearchState.value
+        if (trimmed.length < 2) {
+            if (cur.query.isNotEmpty() || cur.loading || cur.hits.isNotEmpty() || cur.provider != null) {
+                searchGeneration++
+                sessionSearchJob?.cancel()
+                sessionSearchJob = null
+                sessionSearchState.value = SessionSearchUiState()
+            }
+            return
+        }
+        val paired = device
+        if (paired == null) {
+            if (cur.loading || cur.hits.isNotEmpty()) {
+                searchGeneration++
+                sessionSearchJob?.cancel()
+                sessionSearchJob = null
+                sessionSearchState.value = SessionSearchUiState()
+            }
+            return
+        }
+        if (trimmed == cur.query && providerFilter == cur.provider && (cur.loading || cur.hits.isNotEmpty()) && cur.error == null) return
+        val gen = ++searchGeneration
+        sessionSearchJob?.cancel()
+        // Fresh state with empty hits so stale results from a previous query/provider can never display under the new scope.
+        sessionSearchState.value = SessionSearchUiState(query = trimmed, provider = providerFilter, loading = true)
+        val providerWire = providerFilter?.wireName.orEmpty()
+        sessionSearchJob = viewModelScope.launch {
+            delay(220)
+            val reply = try {
+                withContext(Dispatchers.IO) {
+                    WireJson.decodeFromString<SessionSearchEnvelope>(
+                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, trimmed, providerWire, "40")
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: UnsatisfiedLinkError) {
+                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+            } catch (_: Exception) {
+                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+            }
+            if (!isActive || gen != searchGeneration) return@launch
+            val search = reply.search
+            if (reply.ok && search != null) {
+                sessionSearchState.value = SessionSearchUiState(
+                    query = trimmed,
+                    provider = providerFilter,
+                    loading = false,
+                    hits = search.hits,
+                    truncated = search.truncated,
+                )
+            } else {
+                sessionSearchState.value = SessionSearchUiState(
+                    query = trimmed,
+                    provider = providerFilter,
+                    loading = false,
+                    error = reply.error?.takeIf(String::isNotBlank),
+                )
+            }
+        }
+    }
+
+    fun updateSwitcherSearch(rawQuery: String) {
+        val trimmed = GroupingText.nfc(rawQuery).trim()
+        val cur = switcherSearchState.value
+        if (trimmed.length < 2) {
+            if (cur.query.isNotEmpty() || cur.loading || cur.hits.isNotEmpty()) {
+                switcherSearchGeneration++
+                switcherSearchJob?.cancel()
+                switcherSearchJob = null
+                switcherSearchState.value = SessionSearchUiState()
+            }
+            return
+        }
+        val paired = device
+        if (paired == null) {
+            if (cur.loading || cur.hits.isNotEmpty()) {
+                switcherSearchGeneration++
+                switcherSearchJob?.cancel()
+                switcherSearchJob = null
+                switcherSearchState.value = SessionSearchUiState()
+            }
+            return
+        }
+        if (trimmed == cur.query && (cur.loading || cur.hits.isNotEmpty()) && cur.error == null) return
+        val gen = ++switcherSearchGeneration
+        switcherSearchJob?.cancel()
+        switcherSearchState.value = SessionSearchUiState(query = trimmed, loading = true)
+        switcherSearchJob = viewModelScope.launch {
+            delay(220)
+            val reply = try {
+                withContext(Dispatchers.IO) {
+                    WireJson.decodeFromString<SessionSearchEnvelope>(
+                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, trimmed, "", "40")
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: UnsatisfiedLinkError) {
+                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+            } catch (_: Exception) {
+                SessionSearchEnvelope(error = text(R.string.vm_state_unreadable))
+            }
+            if (!isActive || gen != switcherSearchGeneration) return@launch
+            val search = reply.search
+            if (reply.ok && search != null) {
+                switcherSearchState.value = SessionSearchUiState(
+                    query = trimmed,
+                    loading = false,
+                    hits = search.hits,
+                    truncated = search.truncated,
+                )
+            } else {
+                switcherSearchState.value = SessionSearchUiState(
+                    query = trimmed,
+                    loading = false,
+                    error = reply.error?.takeIf(String::isNotBlank),
+                )
+            }
         }
     }
 

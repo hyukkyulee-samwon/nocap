@@ -308,4 +308,57 @@ class QuotasFormattingTest {
         assertEquals("2h05", VerticalQuotaFormatting.compactCountdown("2026-12-12T12:05:00Z", now))
         assertEquals("3d6h", VerticalQuotaFormatting.compactCountdown("2026-12-15T16:00:00Z", now))
     }
+
+    @Test fun compactWindowLabelsAndRoiCeilingScaleCleanly() {
+        assertEquals("7D", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("w", "7d Weekly"), isWeeklyPrimary = true))
+        assertEquals("5H", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("s", "5h Session"), isSessionPrimary = true))
+        assertEquals("Spark 7D", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("sp7", "GPT-5.3-Codex-Spark 7d")))
+        assertEquals("Spark 5H", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("sp5", "Codex Spark 5h")))
+        assertEquals("Review", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("cr", "Code Review")))
+        assertEquals("Opus", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("op", "Claude Opus 7d")))
+        assertEquals("Sonnet", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("sn", "Claude Sonnet 7d")))
+        assertEquals("Gem Pro", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("gp", "Gemini 3.1 Pro (High)")))
+        assertEquals("Claude", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("cl", "Claude / GPT-OSS")))
+
+        assertEquals(125.0, VerticalQuotaFormatting.roiAxisCeiling(64.0), 0.001)
+        assertEquals(125.0, VerticalQuotaFormatting.roiAxisCeiling(100.0), 0.001)
+        assertEquals(150.0, VerticalQuotaFormatting.roiAxisCeiling(130.0), 0.001)
+        assertEquals(200.0, VerticalQuotaFormatting.roiAxisCeiling(180.0), 0.001)
+        assertEquals(250.0, VerticalQuotaFormatting.roiAxisCeiling(195.0), 0.001)
+        assertEquals(250.0, VerticalQuotaFormatting.roiAxisCeiling(196.0), 0.001)
+        assertEquals(250.0, VerticalQuotaFormatting.roiAxisCeiling(200.0), 0.001)
+        assertEquals(300.0, VerticalQuotaFormatting.roiAxisCeiling(235.0), 0.001)
+    }
+
+    @Test fun searchHighlightRangesMatchKoreanNfcNfdAndMultiTerms() {
+        val ranges = com.nocap.mobile.ui.SearchHighlightRules.ranges("…무선 디버깅 열어놓았는데 그건 안돼…", "무선 디버깅")
+        assertEquals(2, ranges.size)
+        assertEquals("무선", "…무선 디버깅 열어놓았는데 그건 안돼…".substring(ranges[0]))
+        assertEquals("디버깅", "…무선 디버깅 열어놓았는데 그건 안돼…".substring(ranges[1]))
+
+        // Regression: Turkish dotted İ lowercase expansion before an emoji surrogate pair must keep exact UTF-16 range!
+        val turkishEmoji = "İ😀Z"
+        val emojiRanges = com.nocap.mobile.ui.SearchHighlightRules.ranges(turkishEmoji, "😀")
+        assertEquals(1, emojiRanges.size)
+        assertEquals("😀", turkishEmoji.substring(emojiRanges[0]))
+
+        // Regression: SessionSearchUiState never returns hits from a previous query or different provider filter
+        val state = com.nocap.mobile.ui.SessionSearchUiState(
+            query = "alpha",
+            provider = Provider.Codex,
+            hits = listOf(RemoteSessionSearchHit(kind = "session", provider = Provider.Codex, sessionId = "s1", title = "A")),
+        )
+        assertEquals(1, state.hitsForQuery("alpha", Provider.Codex).size)
+        assertTrue(state.hitsForQuery("beta", Provider.Codex).isEmpty())
+        assertTrue(state.hitsForQuery("alpha", Provider.Claude).isEmpty())
+        assertTrue(state.hitsForQuery("alpha", null).isEmpty())
+
+        val envelope = WireJson.decodeFromString<SessionSearchEnvelope>(
+            """{"ok":true,"search":{"query":"세로 바","truncated":false,"hits":[{"kind":"session","provider":"codex","session_id":"s1","title":"Demo","match_role":"user","match_snippet":"세로 바로 바꿔줘","match_count":2}]}}"""
+        )
+        assertTrue(envelope.ok)
+        assertEquals(1, envelope.search?.hits?.size)
+        assertEquals("codex:s1", envelope.search?.hits?.first()?.sessionKey)
+        assertEquals("user", envelope.search?.hits?.first()?.matchRole)
+    }
 }

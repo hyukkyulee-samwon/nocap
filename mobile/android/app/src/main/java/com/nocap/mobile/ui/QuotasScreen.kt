@@ -339,19 +339,6 @@ private fun humanBucketDate(key: String, granularity: String): String {
     }
 }
 
-private fun countdown(iso: String?, now: Instant): String {
-    val end = QuotasFormatting.instant(iso) ?: return "—"
-    val minutes = Duration.between(now, end).toMinutes()
-    val hours = minutes / 60
-    return when {
-        end <= now -> tr("곧 리셋", "Reset due")
-        minutes < 1 -> tr("1분 미만", "<1m")
-        hours >= 24 -> tr("${hours / 24}일 ${hours % 24}시간", "${hours / 24}d ${hours % 24}h")
-        hours >= 1 -> tr("${hours}시간 ${minutes % 60}분", "${hours}h ${minutes % 60}m")
-        else -> tr("${minutes}분", "${minutes}m")
-    }
-}
-
 private fun relativeSync(at: Instant?, now: Instant): String {
     if (at == null) return tr("동기화 대기", "Pending sync")
     val mins = Duration.between(at, now).toMinutes()
@@ -590,6 +577,14 @@ fun QuotasScreen(
         else accounts.sortedWith(compareBy<RemoteAccountCard> { ranks[it.id] ?: Int.MAX_VALUE }.thenByDescending { it.burnScore })
             .map { it.id to it.provider }
     }
+    // Single canonical slot-letter map across Overview + Value so "Codex A" always refers to the exact same account!
+    val sharedSlotLetters = remember(accounts, order, quotas?.analytics?.byAccount) {
+        val allPairs = LinkedHashMap<String, Provider>()
+        accounts.forEach { allPairs.putIfAbsent(it.id, it.provider) }
+        order.forEach { allPairs.putIfAbsent(it.accountId, it.provider) }
+        quotas?.analytics?.byAccount.orEmpty().forEach { allPairs.putIfAbsent(it.accountId, it.provider) }
+        VerticalQuotaFormatting.slotLetters(allPairs.entries.map { it.key to it.value })
+    }
 
     val write = canWrite && online
     var showAlertSheet by rememberSaveable { mutableStateOf(false) }
@@ -706,6 +701,7 @@ fun QuotasScreen(
                     order = order,
                     byId = byId,
                     roster = roster,
+                    sharedSlotLetters = sharedSlotLetters,
                     legacyActive = legacyActive,
                     maskMap = maskMap,
                     lastSynced = lastSynced,
@@ -753,6 +749,7 @@ fun QuotasScreen(
                     quotas = quotas,
                     ranks = ranks,
                     byId = byId,
+                    sharedSlotLetters = sharedSlotLetters,
                     range = ui.range,
                     privacy = ui.privacy,
                     maskMap = maskMap,
@@ -833,6 +830,7 @@ private fun OverviewPage(
     order: List<RemoteBurnRecommendation>,
     byId: Map<String, RemoteAccountCard>,
     roster: List<Pair<String, Provider>>,
+    sharedSlotLetters: Map<String, String>,
     legacyActive: Set<String>,
     maskMap: Map<String, String>,
     lastSynced: Instant?,
@@ -866,8 +864,8 @@ private fun OverviewPage(
         }
         issue?.let { account to it }
     }
-    val channels = remember(ui, order, roster, byId, legacyActive, now) {
-        buildStableQuotaChannels(ui, order, roster, byId, legacyActive, now)
+    val channels = remember(ui, order, roster, byId, legacyActive, sharedSlotLetters, now) {
+        buildStableQuotaChannels(ui, order, roster, byId, legacyActive, now, sharedSlotLetters)
     }
     var selectedChannelId by rememberSaveable { mutableStateOf<String?>(null) }
     val defaultChannelId = remember(channels) {
@@ -1237,7 +1235,6 @@ private fun AccountAccordionCard(
     onStart5h: (String, String) -> Unit,
     onActivate: (Provider, String) -> Unit,
 ) {
-    var showExtraWindows by rememberSaveable(acc.id) { mutableStateOf(false) }
     var showBankedList by rememberSaveable(acc.id) { mutableStateOf(false) }
 
     val tokens = LocalInstrumentTokens.current
@@ -1341,6 +1338,15 @@ private fun AccountAccordionCard(
                         if (cd.isNotBlank()) {
                             Text(cd, style = type.labelSmall.telemetry(), color = tokens.mutedInk, maxLines = 1)
                         }
+                        if (extra.isNotEmpty()) {
+                            Text(
+                                tr("+${extra.size}창", "+${extra.size}"),
+                                style = type.labelSmall.telemetry(),
+                                color = quotaBrandInk(acc.provider, tokens.dark),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
                 Icon(Icons.Default.ExpandMore, tr("펼치기", "Expand"), tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
@@ -1374,10 +1380,22 @@ private fun AccountAccordionCard(
                 if (acc.syncFailed) StatusTag(tr("동기화 실패", "Sync failed"), AgentInboxStatus.NeedsYou)
             }
 
-            if (!weeklyOnly && session != null) {
-                WindowRail(session, sessionSummaryText(session, now), now, brand)
+            val canStart5h = write && acc.startableWindowIds.isNotEmpty() && !weeklyOnly
+            if (acc.windows.isNotEmpty()) {
+                VerticalAccountWindowRack(
+                    acc = acc,
+                    weekly = weekly,
+                    session = session,
+                    extra = extra,
+                    weeklyOnly = weeklyOnly,
+                    protectedPct = protected,
+                    brand = brand,
+                    canStart5h = canStart5h,
+                    now = now,
+                )
+            } else {
+                Caption(tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."))
             }
-            weekly?.let { WindowRail(it, tr("7일 주간 한도", "7d weekly quota"), now, brand, protected) }
             if (protected > 0.0) {
                 ProtectedBadge(protected, recommendation?.eligibleRemainingPct)
                 reserve?.protectedUntil?.let { Caption(tr("보호 종료 ", "Protected until ") + humanTime(it, now), maxLines = 1) }
@@ -1386,7 +1404,6 @@ private fun AccountAccordionCard(
                     recommendation?.policyNote?.takeIf { it.isNotBlank() && it != reserve?.note }?.let { Caption(it, maxLines = 2) }
                 }
             }
-            if (acc.windows.isEmpty()) Caption(tr("아직 한도 창 데이터가 없습니다.", "No quota windows reported yet."))
         }
 
         AnimatedVisibility(visible = expanded) {
@@ -1423,19 +1440,6 @@ private fun AccountAccordionCard(
                     if (pace != null && pace.dailyHistory.isNotEmpty()) {
                         val reportDate = (QuotasFormatting.instant(ui.quotas?.generatedAt) ?: now).atZone(ZoneOffset.UTC).toLocalDate()
                         BurnSparkline(pace.dailyHistory, reportDate, brand)
-                    }
-                }
-
-                if (extra.isNotEmpty()) {
-                    TextButton(onClick = { showExtraWindows = !showExtraWindows }, contentPadding = PaddingValues(0.dp)) {
-                        Text(
-                            if (showExtraWindows) tr("추가 한도 접기", "Hide extra windows")
-                            else tr("추가 한도 ${extra.size}개 보기", "Show ${extra.size} extra windows"),
-                            style = type.labelMedium,
-                        )
-                    }
-                    if (showExtraWindows) {
-                        extra.forEach { WindowRail(it, it.label, now, brand) }
                     }
                 }
 
@@ -1483,32 +1487,6 @@ private fun AccountAccordionCard(
 
                 AccountActions(acc, ui, write, onActivate, onStart5h, onRefresh)
             }
-        }
-    }
-}
-
-@Composable
-private fun WindowRail(window: RemoteQuotaWindow, label: String, now: Instant, brand: Color, protectedPct: Double = 0.0) {
-    val remaining = window.remaining()
-    val pin = window.pin(now)
-    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, Modifier.weight(1f), style = type.labelMedium, fontWeight = FontWeight.Medium)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (pin != null && remaining != null && remaining.roundToInt() < pin - 4) {
-                    Text(
-                        tr("기준 $pin%", "pin $pin%"),
-                        fontSize = 10.sp,
-                        color = amber(),
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                TnumText(tr("${pct(remaining)} 남음", "${pct(remaining)} left"), style = type.labelMedium)
-            }
-        }
-        LedMeter(remaining, brand, pin = pin, protectedPct = protectedPct)
-        window.resetsAt?.let {
-            Caption(tr("리셋 ", "Resets in ") + countdown(it, now) + " · " + humanTime(it, now), maxLines = 1)
         }
     }
 }
@@ -2082,6 +2060,7 @@ private fun AnalyticsPage(
     quotas: RemoteQuotas?,
     ranks: Map<String, Int>,
     byId: Map<String, RemoteAccountCard>,
+    sharedSlotLetters: Map<String, String>,
     range: String,
     privacy: Boolean,
     maskMap: Map<String, String>,
@@ -2194,11 +2173,46 @@ private fun AnalyticsPage(
                             ReportSort.Spend -> it.monthlySubscriptionUsd
                         }
                     }
-                    if (sorted.isEmpty()) item { Caption(tr("이 기간에 계정 기록이 없습니다.", "No account data for this period.")) }
+                    val ceiling = VerticalQuotaFormatting.roiAxisCeiling(
+                        sorted.mapNotNull { it.utilizationPct?.takeUnless { _ -> it.status == "measuring" } }.maxOrNull() ?: 100.0
+                    )
+                    if (sorted.isEmpty()) {
+                        item { Caption(tr("이 기간에 계정 기록이 없습니다.", "No account data for this period.")) }
+                    } else {
+                        val shortById = HashMap<String, String>(sorted.size)
+                        for (p in Provider.entries) {
+                            val entries = sorted.filter { it.provider == p }.map { Triple(it.accountId, it.label, it.tierLabel) }
+                            shortById.putAll(VerticalQuotaFormatting.assignProviderShortLabels(entries, sharedSlotLetters, privacy))
+                        }
+                        val roiCols = sorted.map { row ->
+                            val util = row.utilizationPct?.takeUnless { row.status == "measuring" }
+                            val slot = sharedSlotLetters[row.accountId] ?: "A"
+                            val shownName = if (privacy) {
+                                val alias = maskMap[row.label.trim()] ?: QuotasFormatting.maskLabel(row.label, true)
+                                listOfNotNull("${quotaServiceName(row.provider)} $slot", alias.ifBlank { null }).joinToString(" · ")
+                            } else row.label
+                            RoiConsoleColumn(
+                                key = "roi_acc_${row.accountId}",
+                                provider = row.provider,
+                                shortLabel = shortById[row.accountId] ?: slot,
+                                fullTitle = shownName.ifBlank { quotaServiceName(row.provider) },
+                                utilizationPct = util,
+                                utilizedText = usd(row.utilizedUsd),
+                                detailLeft = tr("${usd(row.utilizedUsd)} 활용 · ${usd(row.idleUsd)} 미사용", "${usd(row.utilizedUsd)} used · ${usd(row.idleUsd)} idle"),
+                                detailRight = tr("구독 ${usd(row.periodSubscriptionUsd)} · 활동 ${row.activeDays}일", "Sub ${usd(row.periodSubscriptionUsd)} · ${row.activeDays}d"),
+                                isActiveMac = byId[row.accountId]?.isActiveLocal == true,
+                            )
+                        }
+                        item(key = "roi_console_accounts") {
+                            VerticalRoiConsole(consoleId = "roi_accounts", columns = roiCols)
+                        }
+                    }
                     items(sorted, key = { "eff_acc_${it.accountId}" }) { row ->
                         EfficiencyAccountCard(
                             row = row,
                             rank = ranks[row.accountId],
+                            slotLetter = sharedSlotLetters[row.accountId],
+                            ceilingPct = ceiling,
                             isActiveLocal = byId[row.accountId]?.isActiveLocal == true,
                             privacy = privacy,
                             maskMap = maskMap,
@@ -2213,27 +2227,51 @@ private fun AnalyticsPage(
                             ReportSort.Spend -> it.apiUsd
                         }
                     }
-                    if (sorted.isEmpty()) item { Caption(tr("이 기간에 서비스 기록이 없습니다.", "No service data for this period.")) }
+                    val ceiling = VerticalQuotaFormatting.roiAxisCeiling(
+                        sorted.mapNotNull { it.utilizationPct?.takeUnless { _ -> it.status == "measuring" } }.maxOrNull() ?: 100.0
+                    )
+                    if (sorted.isEmpty()) {
+                        item { Caption(tr("이 기간에 서비스 기록이 없습니다.", "No service data for this period.")) }
+                    } else {
+                        val roiCols = sorted.map { row ->
+                            val util = row.utilizationPct?.takeUnless { row.status == "measuring" }
+                            RoiConsoleColumn(
+                                key = "roi_srv_${row.provider.name}",
+                                provider = row.provider,
+                                shortLabel = quotaServiceName(row.provider),
+                                fullTitle = if (row.provider == Provider.Codex) "OpenAI Codex" else quotaServiceName(row.provider),
+                                utilizationPct = util,
+                                utilizedText = usd(row.utilizedUsd),
+                                detailLeft = tr("${usd(row.utilizedUsd)} 활용 · ${usd(row.idleUsd)} 미사용", "${usd(row.utilizedUsd)} used · ${usd(row.idleUsd)} idle"),
+                                detailRight = tr("API ${usd(row.apiUsd)} · 세션 ${row.sessions}개", "API ${usd(row.apiUsd)} · ${row.sessions} sessions"),
+                            )
+                        }
+                        item(key = "roi_console_services") {
+                            VerticalRoiConsole(consoleId = "roi_services", columns = roiCols)
+                        }
+                    }
                     items(sorted, key = { "eff_srv_${it.provider.name}" }) { row ->
-                        EfficiencyServiceCard(row)
+                        EfficiencyServiceCard(row, ceiling)
                     }
                 }
                 Breakdown.Model -> {
                     val sorted = analytics.topModels.sortedByDescending { it.apiUsd }
+                    val maxUsd = sorted.maxOfOrNull { it.apiUsd }?.coerceAtLeast(0.01) ?: 1.0
                     if (sorted.isEmpty()) item { Caption(tr("이 기간에 모델 기록이 없습니다.", "No model data for this period.")) }
                     items(sorted, key = { "eff_mdl_${it.provider.name}_${it.model}_${it.speedTier.orEmpty()}" }) { row ->
-                        SpendBreakdownCard(row.provider, row.model, row.apiUsd, row.tokens, TextOverflow.Ellipsis) {
+                        SpendBreakdownCard(row.provider, row.model, row.apiUsd, row.tokens, (row.apiUsd / maxUsd * 100.0).coerceIn(4.0, 100.0), TextOverflow.Ellipsis) {
                             row.speedTier?.takeIf(String::isNotBlank)?.let { StatusTag(it) }
                         }
                     }
                 }
                 Breakdown.Project -> {
                     val sorted = analytics.topProjects.sortedByDescending { it.apiUsd }
+                    val maxUsd = sorted.maxOfOrNull { it.apiUsd }?.coerceAtLeast(0.01) ?: 1.0
                     if (sorted.isEmpty()) item { Caption(tr("이 기간에 프로젝트 기록이 없습니다.", "No project data for this period.")) }
                     items(sorted, key = { "eff_prj_${it.provider.name}_${it.project}" }) { row ->
                         SpendBreakdownCard(
                             row.provider, QuotasFormatting.maskLabel(row.project, privacy), row.apiUsd, row.tokens,
-                            TextOverflow.MiddleEllipsis,
+                            (row.apiUsd / maxUsd * 100.0).coerceIn(4.0, 100.0), TextOverflow.MiddleEllipsis,
                         ) {
                             Caption(tr("세션 ${row.sessions}개", "${row.sessions} sessions"), maxLines = 1)
                         }
@@ -2250,11 +2288,22 @@ private fun SpendBreakdownCard(
     title: String,
     apiUsd: Double,
     tokens: ULong,
+    sharePct: Double,
     titleOverflow: TextOverflow,
     badge: @Composable () -> Unit,
 ) {
-    InstrumentModule(accent = provider.brand, padding = PaddingValues(12.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    val tokensTheme = LocalInstrumentTokens.current
+    val brand = providerMeterColor(provider, tokensTheme.dark)
+    InstrumentModule(accent = brand, padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            VerticalLedMeter(
+                remaining = sharePct,
+                color = brand,
+                barWidth = 10.dp,
+                barHeight = 40.dp,
+                segments = 8,
+                showPinGutter = false,
+            )
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProviderTag(provider)
@@ -2430,30 +2479,45 @@ private fun InteractiveUsageBarChart(
 private fun EfficiencyAccountCard(
     row: RemoteAccountEfficiency,
     rank: Int?,
+    slotLetter: String?,
+    ceilingPct: Double,
     isActiveLocal: Boolean,
     privacy: Boolean,
     maskMap: Map<String, String>,
 ) {
-    val brand = row.provider.brand
     val dark = LocalInstrumentTokens.current.dark
-    InstrumentModule(accent = brand, padding = PaddingValues(12.dp)) {
+    val brand = providerMeterColor(row.provider, dark)
+    InstrumentModule(accent = brand, padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
         RoiProgressBody(
-            brand, row.status, row.utilizationPct, row.utilizedUsd, row.idleUsd,
+            brand = brand,
+            status = row.status,
+            utilizationPct = row.utilizationPct,
+            ceilingPct = ceilingPct,
+            utilizedUsd = row.utilizedUsd,
+            idleUsd = row.idleUsd,
             footer = tr("구독 ${usd(row.periodSubscriptionUsd)} · 활동 ${row.activeDays}일", "Sub ${usd(row.periodSubscriptionUsd)} · ${row.activeDays}d"),
             showMeasuringSpinner = true,
         ) {
-            EmblemWithActiveDot(row.provider, isActiveLocal, compact = true)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     rank?.let {
                         TnumText("#$it", style = type.labelSmall, color = quotaBrandInk(row.provider, dark), fontWeight = FontWeight.Bold)
                     }
+                    if (privacy && slotLetter != null) {
+                        TnumText(slotLetter, style = type.labelSmall, color = colors.onSurfaceVariant, fontWeight = FontWeight.Bold)
+                    }
                     AccountDisplayName(row.label, privacy, maskMap, Modifier.weight(1f), fontSizeSp = 14)
+                    if (isActiveLocal) HardwareLed(StatusColors.Done, size = 7.dp)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ProviderTag(row.provider, fullCodexName = true)
-                    if (row.tierLabel.isNotBlank()) Caption(row.tierLabel, maxLines = 1)
-                    if (isActiveLocal) StatusTag(tr("Mac 활성", "Mac active"), AgentInboxStatus.DoneUnread, dot = true)
+                    QuotaEmblem(row.provider, size = 12.dp)
+                    Text(
+                        listOfNotNull(quotaServiceName(row.provider), row.tierLabel.ifBlank { null }).joinToString(" · "),
+                        style = type.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -2461,11 +2525,16 @@ private fun EfficiencyAccountCard(
 }
 
 @Composable
-private fun EfficiencyServiceCard(row: RemoteProviderSpend) {
-    val brand = row.provider.brand
-    InstrumentModule(accent = brand, padding = PaddingValues(12.dp)) {
+private fun EfficiencyServiceCard(row: RemoteProviderSpend, ceilingPct: Double) {
+    val brand = providerMeterColor(row.provider, LocalInstrumentTokens.current.dark)
+    InstrumentModule(accent = brand, padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
         RoiProgressBody(
-            brand, row.status, row.utilizationPct, row.utilizedUsd, row.idleUsd,
+            brand = brand,
+            status = row.status,
+            utilizationPct = row.utilizationPct,
+            ceilingPct = ceilingPct,
+            utilizedUsd = row.utilizedUsd,
+            idleUsd = row.idleUsd,
             footer = tr("API 환산 ${usd(row.apiUsd)} · ${tok(row.tokens)}", "API ${usd(row.apiUsd)} · ${tok(row.tokens)}"),
             showMeasuringSpinner = false,
         ) {
@@ -2482,6 +2551,7 @@ private fun RoiProgressBody(
     brand: Color,
     status: String,
     utilizationPct: Double?,
+    ceilingPct: Double,
     utilizedUsd: Double,
     idleUsd: Double,
     footer: String,
@@ -2489,42 +2559,45 @@ private fun RoiProgressBody(
     header: @Composable RowScope.() -> Unit,
 ) {
     val utilization = utilizationPct?.takeUnless { status == "measuring" }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        header()
-        if (utilization == null) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (showMeasuringSpinner) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.6.dp, color = colors.onSurfaceVariant)
-                Caption(tr("측정 중", "Measuring"), maxLines = 1)
-            }
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (utilization >= 100.0) {
-                    val multiple = String.format(Locale.US, "%.1f×", utilization / 100.0)
-                    StatusTag(tr("$multiple 본전", "$multiple ROI"), AgentInboxStatus.DoneUnread)
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        VerticalRoiMeter(
+            utilizationPct = utilization,
+            color = brand,
+            ceilingPct = ceilingPct,
+            barWidth = 14.dp,
+            barHeight = 52.dp,
+            segments = 8,
+            showBreakEvenLine = true,
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                header()
+                if (utilization == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (showMeasuringSpinner) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.6.dp, color = colors.onSurfaceVariant)
+                        Caption(tr("측정 중", "Measuring"), maxLines = 1)
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (utilization >= 100.0) {
+                            val multiple = String.format(Locale.US, "%.1f×", utilization / 100.0)
+                            StatusTag(tr("$multiple 본전", "$multiple ROI"), AgentInboxStatus.DoneUnread)
+                        }
+                        TnumText(pct(utilization), style = type.titleMedium, fontWeight = FontWeight.Bold)
+                    }
                 }
-                TnumText(pct(utilization), style = type.titleMedium, fontWeight = FontWeight.Bold)
             }
-        }
-    }
-    if (utilization != null) OverflowQuotaBar(utilization, brand)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TnumText(tr("${usd(utilizedUsd)} 활용 · ${usd(idleUsd)} 미사용", "${usd(utilizedUsd)} used · ${usd(idleUsd)} idle"), style = type.labelMedium)
-        Caption(footer, maxLines = 1)
-    }
-}
-
-@Composable
-private fun OverflowQuotaBar(utilizationPct: Double, brand: Color) {
-    val track = colors.surfaceContainerHighest
-    val ink = colors.onSurface
-    Canvas(Modifier.fillMaxWidth().height(5.dp)) {
-        val r = CornerRadius(size.height / 2f)
-        drawRoundRect(track, Offset.Zero, size, r)
-        val clamped = (utilizationPct / 100.0).coerceIn(0.0, 1.0).toFloat() * size.width
-        if (clamped > 0f) drawRoundRect(brand, Offset.Zero, Size(clamped, size.height), r)
-        if (utilizationPct > 100.0) {
-            val markX = (100.0 / utilizationPct).toFloat().coerceIn(0.1f, 0.96f) * size.width
-            drawLine(ink, Offset(markX, 0f), Offset(markX, size.height), strokeWidth = 2.dp.toPx())
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                TnumText(
+                    tr("${usd(utilizedUsd)} 활용 · ${usd(idleUsd)} 미사용", "${usd(utilizedUsd)} used · ${usd(idleUsd)} idle"),
+                    style = type.labelSmall,
+                )
+                Caption(footer, maxLines = 1)
+            }
         }
     }
 }
@@ -2532,11 +2605,6 @@ private fun OverflowQuotaBar(utilizationPct: Double, brand: Color) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers & Alert Settings Dialog
 // ─────────────────────────────────────────────────────────────────────────────
-
-private fun sessionSummaryText(window: RemoteQuotaWindow, now: Instant): String {
-    val idle = (window.remaining() ?: 0.0) >= 99 && QuotasFormatting.instant(window.resetsAt)?.isAfter(now) != true
-    return if (idle) tr("5h 타이머 대기", "5h timer idle") else tr("5h 세션", "5h session")
-}
 
 private fun eventLabel(kind: String): String = when (kind) {
     "session_reset", "five_hour_reset" -> tr("5시간 리셋", "5h reset")

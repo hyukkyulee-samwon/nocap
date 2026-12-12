@@ -871,6 +871,7 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/oauth/sessions/{id}/open", post(post_oauth_open_browser))
         .route("/oauth/google/callback", get(get_google_callback))
         .route("/sessions", get(get_sessions))
+        .route("/sessions/search", get(get_sessions_search))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/send", post(post_send_session_prompt))
@@ -2108,6 +2109,12 @@ async fn get_google_callback(State(state): State<Arc<AppState>>, Query(params): 
 // ---- Sessions, Setup, Update, Prefs, Status & Analytics ----
 
 #[derive(Deserialize, Default)] struct SessionsQuery { limit: Option<usize>, include_agents: Option<bool> }
+#[derive(Deserialize, Default)] struct SessionsSearchQuery {
+    #[serde(default)] q: String,
+    #[serde(default)] provider: Option<String>,
+    #[serde(default)] limit: Option<usize>,
+    #[serde(default)] include_agents: Option<bool>,
+}
 #[derive(Deserialize, Default)] struct UpdateCheckQuery { force: Option<String> }
 #[derive(Deserialize)] struct PrefsPatchReq { menu_bar_mode: Option<String>, sync_interval_mins: Option<u32>, auto_failover_codex: Option<bool>, auto_failover: Option<AutoFailoverSettings> }
 #[derive(Deserialize, Default)] struct AnalyticsQuery { range: Option<String>, format: Option<String> }
@@ -2115,6 +2122,20 @@ async fn get_google_callback(State(state): State<Arc<AppState>>, Query(params): 
 async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
     let (limit, inc) = (q.limit.unwrap_or(120).clamp(1, 200), q.include_agents.unwrap_or(false));
     Json(tokio::task::spawn_blocking(move || sessions::list_unified_sessions_with_options(limit, inc)).await.unwrap_or_default())
+}
+async fn get_sessions_search(State(state): State<Arc<AppState>>, Query(q): Query<SessionsSearchQuery>) -> impl IntoResponse {
+    let provider = q.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| match s.to_ascii_lowercase().as_str() {
+        "codex" => Some(chat_protocol::Provider::Codex),
+        "claude" => Some(chat_protocol::Provider::Claude),
+        "antigravity" | "agy" => Some(chat_protocol::Provider::Antigravity),
+        _ => None,
+    });
+    let req = chat_protocol::RemoteSessionSearchQuery {
+        q: q.q,
+        provider,
+        limit: Some(q.limit.unwrap_or(40).clamp(1, 50)),
+    };
+    Json(chat_api::search_unified_live_and_recent(&state.harness, req, false, q.include_agents.unwrap_or(false)).await)
 }
 async fn get_session_detail(Path((provider_str, id)): Path<(String, String)>) -> Resp {
     let provider = match provider_str.to_ascii_lowercase().as_str() {

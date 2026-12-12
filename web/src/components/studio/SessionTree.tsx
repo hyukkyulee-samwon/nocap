@@ -8,7 +8,7 @@ export const providerOrder: ProviderKind[] = ['antigravity', 'claude', 'codex'];
 export type RowState = 'approval' | 'streaming' | 'running' | 'live' | 'idle';
 export type AgentStatus = 'needs_you' | 'working' | 'done' | 'idle';
 export type ProviderFilter = 'all' | ProviderKind;
-export interface ChatRow { key: string; provider: ProviderKind; title: string; project: string; cwd: string | null; updatedAt: string; time: number; state: RowState; approvals: number; session?: SessionSummary; thread?: HarnessThreadSummary; }
+export interface ChatRow { key: string; provider: ProviderKind; title: string; project: string; cwd: string | null; updatedAt: string; time: number; state: RowState; approvals: number; session?: SessionSummary; thread?: HarnessThreadSummary; matchRole?: string; matchSnippet?: string; }
 export interface OrcaHerdrSidebarProps {
   rows: ChatRow[]; unreadDoneIds?: Set<string>; searching?: boolean; filter?: ProviderFilter; onFilterChange?: (f: ProviderFilter) => void;
   ko: boolean; privacy: boolean; isSelected: (row: ChatRow) => boolean; isSplit?: (row: ChatRow) => boolean;
@@ -95,7 +95,17 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
     <button type="button" aria-current={selected ? 'true' : undefined} data-split={split || undefined} onClick={onClick} title={privacy ? undefined : title} className={rowBtn}>
       <span className="flex w-2 shrink-0 justify-center"><StatusDot status={status} ko={ko}/></span>
       <ProviderMark provider={row.provider} size={13} className="text-[var(--ink)]"/>
-      <span className="min-w-0 flex-1 truncate">{title}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{title}</span>
+        {!privacy && row.matchSnippet && (
+          <span className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] font-normal text-[var(--ink-muted)]">
+            <span className={row.matchRole === 'user' ? 'shrink-0 rounded-[3px] bg-[var(--signal)]/15 px-1 text-[9px] font-semibold text-[var(--signal)]' : 'shrink-0 rounded-[3px] bg-[var(--well)] px-1 text-[9px] text-[var(--ink-muted)]'}>
+              {row.matchRole === 'user' ? (ko ? '프롬프트' : 'Prompt') : row.matchRole === 'assistant' ? (ko ? '응답' : 'Reply') : (ko ? '일치' : 'Match')}
+            </span>
+            <span className="truncate">{row.matchSnippet}</span>
+          </span>
+        )}
+      </span>
       {projectLabel && <span className={pill + ' max-w-[34%]'}>{projectLabel}</span>}
       {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? 'worktree' : wt.slug}</span></span>}
       {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}>{ko ? 'Mac 앱' : 'Mac app'}</span>}
@@ -113,7 +123,8 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
 }, (a, b) => a.status === b.status && a.timeLabel === b.timeLabel && a.selected === b.selected && a.split === b.split && a.hasSplit === b.hasSplit && a.cleanupRoot === b.cleanupRoot &&
   a.projectLabel === b.projectLabel && a.inbox === b.inbox && a.ko === b.ko && a.privacy === b.privacy && a.row.key === b.row.key && a.row.title === b.row.title && a.row.provider === b.row.provider &&
   a.row.state === b.row.state && a.row.approvals === b.row.approvals && a.row.cwd === b.row.cwd && Boolean(a.row.session) === Boolean(b.row.session) && Boolean(a.row.thread) === Boolean(b.row.thread) &&
-  a.row.session?.cli_resumable === b.row.session?.cli_resumable && a.row.session?.profile_label === b.row.session?.profile_label);
+  a.row.session?.cli_resumable === b.row.session?.cli_resumable && a.row.session?.profile_label === b.row.session?.profile_label &&
+  a.row.matchSnippet === b.row.matchSnippet && a.row.matchRole === b.row.matchRole);
 
 interface Group { key: string; name: string; pathHint?: string; cwd: string | null; root: string | null; status: AgentStatus; needsYouCount: number; latest: number; rows: ChatRow[]; recent: ChatRow[]; archived: ChatRow[]; }
 

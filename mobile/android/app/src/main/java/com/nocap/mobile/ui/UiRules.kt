@@ -835,12 +835,24 @@ internal object InboxRules {
         query: String = "",
         providerFilter: Provider? = null,
         macActiveThreadIds: Set<String> = emptySet(),
+        extraMatchedThreadIds: Set<String> = emptySet(),
+        searchRankByThreadId: Map<String, Int> = emptyMap(),
     ): InboxSections {
         val needle = GroupingText.fold(query)
         val byStatus = threads.asSequence()
             .filter { providerFilter == null || it.provider == providerFilter }
-            .filter { GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label) }
-            .sortedByDescending { GroupingText.millis(it.updatedAt) }
+            .filter {
+                it.threadId in extraMatchedThreadIds ||
+                    GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label)
+            }
+            .sortedWith(
+                if (needle.isNotEmpty() && searchRankByThreadId.isNotEmpty()) {
+                    compareBy<HarnessThreadSummary> { searchRankByThreadId[it.threadId] ?: Int.MAX_VALUE }
+                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                } else {
+                    compareByDescending { GroupingText.millis(it.updatedAt) }
+                }
+            )
             .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds) }
         return InboxSections(
             needsYou = byStatus[AgentInboxStatus.NeedsYou].orEmpty(),
@@ -914,6 +926,8 @@ internal object ProjectGroupRules {
         unreadDoneIds: Set<String>,
         query: String = "",
         providerFilter: Provider? = null,
+        extraMatchedThreadIds: Set<String> = emptySet(),
+        extraMatchedSessionKeys: Set<String> = emptySet(),
     ): List<ProjectGroup> {
         // The Mac's own name for each folder. A workspace entry wins over a session's.
         val named = HashMap<String, String>()
@@ -977,7 +991,7 @@ internal object ProjectGroupRules {
             val whole = GroupingText.matches(needle, group.name)
             val liveThreads = group.threads
                 .filter {
-                    whole || GroupingText.matches(
+                    whole || it.threadId in extraMatchedThreadIds || GroupingText.matches(
                         needle,
                         it.title,
                         InboxRules.worktreeBadge(it.cwd),
@@ -989,7 +1003,10 @@ internal object ProjectGroupRules {
                         .thenByDescending { GroupingText.millis(it.updatedAt) }
                 )
             val sessions = group.recents
-                .filter { whole || GroupingText.matches(needle, it.title, it.preview, it.liveActivity) }
+                .filter {
+                    whole || "${it.provider}:${it.id}" in extraMatchedSessionKeys ||
+                        GroupingText.matches(needle, it.title, it.preview, it.liveActivity)
+                }
                 .sortedWith(
                     compareByDescending<RemoteRecentSession> { it.isActive }
                         .thenByDescending { GroupingText.millis(it.updatedAt) }
@@ -1040,5 +1057,58 @@ internal object ProjectGroupRules {
                 }
                 .thenBy { it.name.lowercase() }
         )
+    }
+}
+
+internal object SearchHighlightRules {
+    /**
+     * Finds non-overlapping UTF-16 index ranges in NFC-composed [snippet] matching any query token.
+     * Maps lowercase code units back to original codepoint boundaries so expansions like Turkish İ
+     * never drift into the middle of a surrogate pair (e.g. emoji).
+     */
+    fun ranges(snippet: String, query: String): List<IntRange> {
+        val text = GroupingText.nfc(snippet)
+        val terms = GroupingText.fold(query).split(Regex("\\s+")).filter { it.isNotEmpty() }.distinct().take(12)
+        if (text.isEmpty() || terms.isEmpty()) return emptyList()
+        val lower = StringBuilder(text.length)
+        val startMap = ArrayList<Int>(text.length)
+        val endMap = ArrayList<Int>(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val cpLen = Character.charCount(cp)
+            val piece = text.substring(i, i + cpLen).lowercase()
+            for (k in 0 until piece.length) {
+                lower.append(piece[k])
+                startMap.add(i)
+                endMap.add(i + cpLen - 1)
+            }
+            i += cpLen
+        }
+        val lowerStr = lower.toString()
+        val raw = ArrayList<IntRange>()
+        for (term in terms) {
+            var pos = lowerStr.indexOf(term)
+            while (pos >= 0 && pos + term.length <= lowerStr.length) {
+                val origStart = startMap[pos]
+                val origEnd = endMap[pos + term.length - 1]
+                if (origStart <= origEnd && origEnd < text.length) {
+                    raw.add(origStart..origEnd)
+                }
+                pos = lowerStr.indexOf(term, pos + term.length)
+            }
+        }
+        if (raw.isEmpty()) return emptyList()
+        raw.sortWith(compareBy<IntRange> { it.first }.thenByDescending { it.last })
+        val merged = ArrayList<IntRange>(raw.size)
+        for (r in raw) {
+            val prev = merged.lastOrNull()
+            if (prev == null || r.first > prev.last) {
+                merged.add(r)
+            } else if (r.last > prev.last) {
+                merged[merged.lastIndex] = prev.first..r.last
+            }
+        }
+        return merged
     }
 }
