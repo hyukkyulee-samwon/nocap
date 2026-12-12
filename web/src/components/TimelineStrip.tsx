@@ -1,25 +1,32 @@
-import { memo, useCallback, useId, useMemo, useState, type ButtonHTMLAttributes } from 'react';
-import { ArrowLeftRight, CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List, LoaderCircle, Zap } from 'lucide-react';
+import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useState, type ButtonHTMLAttributes, type PointerEvent } from 'react';
+import { ArrowLeftRight, CalendarDays, ChartGantt, ChevronDown, Clock, CreditCard, Gift, List, LoaderCircle, Pause, Play, Zap } from 'lucide-react';
 import type { AutoRedeemStatusSummary, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 import { TEXT, pick, tr, type Lang } from '../i18n';
 import {
   computeHeatLevel, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney, formatShortDate,
   formatTokens, getLocalTimeZoneShort, maskIdentity, providerMeta, RelativeTime, TIMELINE_HEAT_STEPS, useNow,
 } from '../utils';
+import { SegmentedControl, ToneChip } from './InstrumentPrimitives';
+import { accountQuota, CHANNELS, channelAliases, offsetLabel, percent, projectQuota, setPlayhead, usePlayhead } from './ThreeChannelMixer';
 
 interface Props {
+  previewOffsetMins?: number | null;
+  onPreviewOffsetChange?: (mins: number | null) => void;
+  presentationMode?: boolean;
   events: TimelineEvent[]; accounts: PublicAccount[]; lang: Lang; privacy: boolean; autoRedeem?: AutoRedeemStatusSummary | null;
   onSelectAccount: (id: string) => void; onToggleAutoRenew?: (acc: PublicAccount) => void;
   activatingId?: string | null; onActivateAccount?: (acc: PublicAccount) => void;
 }
 
-const horizons = [7, 14, 30] as const;
+// Store all horizons as days to retain existing 7/14/30 preferences.
+const horizons = [0.25, 1, 7, 14, 30] as const;
+const SelectedEvent = createContext<string | undefined>(undefined);
 type Horizon = (typeof horizons)[number];
 type SortMode = 'heat' | 'deadline';
 const STORAGE_KEY = 'nocap-timeline-horizon', SORT_KEY = 'nocap-timeline-sort', DAY_MS = 86_400_000;
 const LABEL_COL = 'w-[228px] sm:w-[272px] shrink-0', TRACK_OFFSET = 'left-[228px] sm:left-[272px]';
-const PILL = 'inline-flex items-center gap-1.5 rounded-[4px] border border-(--border) bg-(--surface) px-2 py-0.5 font-mono-num text-[10px] font-semibold leading-4';
-const DANGER = 'var(--danger-ink)', WARN = 'var(--warn-ink)', MUTED = 'var(--ink-muted)', BLUE = 'light-dark(#1d4ed8, #93c5fd)';
+const PILL = 'inline-flex items-center gap-1.5 rounded-[4px] border border-(--border) bg-(--surface) px-2 py-0.5 font-mono-num text-[11px] font-semibold leading-4';
+const DANGER = 'var(--danger-ink)', WARN = 'var(--warn-ink)', MUTED = 'var(--ink-muted)', BLUE = 'var(--tone-info-ink)';
 const SWITCH_TARGET: Record<ProviderKind, string> = { codex: 'Codex CLI', claude: 'Claude CLI', antigravity: 'Antigravity' };
 
 type Item = TimelineEvent & { time: number; day: string; value: string; quota: string };
@@ -87,13 +94,24 @@ function colorFor(item: Item) {
   return MUTED;
 }
 
-function textMasker(events: TimelineEvent[], accounts: PublicAccount[], privacy: boolean) {
-  if (!privacy) return (s: string) => s;
+function textMasker(events: TimelineEvent[], accounts: PublicAccount[], privacy: boolean, aliases?: Map<string, string>) {
+  if (!privacy && !aliases) return (s: string) => s;
   const labels = new Set([...accounts.flatMap(a => [a.label, a.email]), ...events.map(e => e.account_label)]);
   const names = [...labels].filter((s): s is string => !!s?.trim()).sort((a, b) => b.length - a.length)
     .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   const pattern = new RegExp([String.raw`[\w.+%-]+@[\w.-]+\.[\w-]+`, ...names].join('|'), 'gi');
-  return (s: string) => s.replace(pattern, m => maskIdentity(m, true));
+  const replacements = new Map<string, string>();
+  if (aliases) {
+    for (const account of accounts) {
+      for (const label of [account.label, account.email]) {
+        if (label) replacements.set(label.toLowerCase(), aliases.get(account.id)!);
+      }
+    }
+    for (const event of events) {
+      if (event.account_id && event.account_label) replacements.set(event.account_label.toLowerCase(), aliases.get(event.account_id) ?? 'CH');
+    }
+  }
+  return (s: string) => s.replace(pattern, m => aliases ? replacements.get(m.toLowerCase()) ?? 'CH' : maskIdentity(m, true));
 }
 
 function formatBurnBreakdown(burn: BurnSummary, lang: Lang, includeScore = false): string {
@@ -116,10 +134,11 @@ function formatBurnBreakdown(burn: BurnSummary, lang: Lang, includeScore = false
 
 function buildTimeline(
   events: TimelineEvent[], accounts: PublicAccount[] | undefined, now: number,
-  horizon: Horizon, sortMode: SortMode, lang: Lang, privacy: boolean,
+  horizon: Horizon, sortMode: SortMode, lang: Lang, privacy: boolean, presentationMode: boolean,
 ) {
   const roster = new Map(accounts?.map(a => [a.id, a]));
-  const safeText = textMasker(events, accounts ?? [], privacy);
+  const aliases = presentationMode ? channelAliases(accounts ?? []) : undefined;
+  const safeText = textMasker(events, accounts ?? [], privacy, aliases);
   const candidates = events.filter(e => !e.account_id || !accounts || roster.get(e.account_id)?.enabled);
   const ends = new Map<string, TimelineEvent>();
   const renewals = new Map<string, TimelineEvent>();
@@ -168,7 +187,8 @@ function buildTimeline(
       ...ev, at, nominal_at, time, day: 'D-' + (calendarDay(time) - nowDay),
       urgent: ev.urgent || (ev.kind === 'banked_expiry' && time - now <= 5 * DAY_MS),
       title: safeText(ev.title), detail: safeText(ev.detail), policy_note: safeText(policyNote(ev, lang)),
-      provider: acc?.provider ?? ev.provider, account_label: maskIdentity(acc?.label ?? ev.account_label, privacy),
+      provider: acc?.provider ?? ev.provider, account_label: aliases
+        ? (ev.account_id ? aliases.get(ev.account_id) ?? 'CH' : '') : maskIdentity(acc?.label ?? ev.account_label, privacy),
       quota: quota || (weekly ? safeText(ev.detail) : ''), value,
     };
     items.push(item);
@@ -261,7 +281,7 @@ function ProviderBadge({ provider }: { provider: ProviderKind | null }) {
   if (!provider) return null;
   const meta = providerMeta(provider);
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-(--border) bg-(--surface-subtle) px-1.5 py-px font-mono-num text-[9.5px] font-bold tracking-wide text-(--ink)" title={meta.name}>
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-(--border) bg-(--surface-subtle) px-1.5 py-px font-mono-num text-[11px] font-bold tracking-wide text-(--ink)" title={meta.name}>
       <span className="size-1.5 rounded-full" style={{ background: meta.dotColor }} />{meta.short}
     </span>
   );
@@ -273,11 +293,10 @@ const canSwitch = (acc: PublicAccount | undefined, onActivate: Props['onActivate
 function ActivePill({ acc, lang }: { acc: PublicAccount; lang: Lang }) {
   const target = SWITCH_TARGET[acc.provider];
   return (
-    <span title={pick(lang, `현재 활성 ${target} 계정`, `Currently active in ${target}`)}
-      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[4px] border border-(--ok-border) bg-(--ok-bg) px-1.5 py-px font-mono-num text-[9.5px] leading-4 font-semibold text-(--ok-ink)">
+    <ToneChip tone="ok" title={pick(lang, `현재 활성 ${target} 계정`, `Currently active in ${target}`)}>
       <span aria-hidden="true" className="size-1.5 rounded-full bg-(--ok-ink)" />
       {pick(lang, '활성', 'ACTIVE')}<span className="sr-only"> · {target}</span>
-    </span>
+    </ToneChip>
   );
 }
 
@@ -295,7 +314,7 @@ function SwitchButton({ acc, name, lang, activatingId, onActivateAccount, verbos
     <button type="button" disabled={Boolean(activatingId)} onClick={() => onActivateAccount?.(acc)}
       title={title} aria-label={busy ? t(`${name} 계정으로 ${target} 전환 중`, `Switching ${target} to ${name}`) : title}
       aria-busy={busy || undefined}
-      className="te-key inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-px text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45">
+      className="te-key inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-px text-[11px] font-semibold disabled:cursor-not-allowed disabled:opacity-45">
       {busy ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin" /> : <ArrowLeftRight aria-hidden="true" className="size-3" />}
       {verbose ? (busy ? t('전환 중', 'Switching') : t(`${target} 전환`, `Switch ${target}`)) : <span className="hidden sm:inline">{t('전환', 'Switch')}</span>}
     </button>
@@ -348,9 +367,10 @@ function EventButton({ item, inspect, lang, className, ...props }: ButtonHTMLAtt
   const original = item.nominal_at && pick(lang, '원래 만료 ', 'Original expiry ') + when(item.nominal_at, lang);
   const desc = [item.provider && providerMeta(item.provider).name, item.account_label, item.title,
     when(item.at, lang), item.day, item.value || item.detail, original, item.policy_note].filter(Boolean).join(' · ');
+  const selected = useContext(SelectedEvent) === item.id;
   const select = () => inspect(item.id);
-  return <button {...props} type="button" title={desc} aria-label={desc} onPointerEnter={select} onFocus={select} onClick={select}
-    className={'absolute cursor-pointer hover:brightness-95 focus-visible:z-30 ' + (className ?? '')} />;
+  return <button {...props} type="button" data-selected={selected} aria-pressed={selected} title={desc} aria-label={desc} onPointerEnter={select} onFocus={select} onClick={select}
+    className={'te-timeline-item absolute cursor-pointer hover:brightness-95 focus-visible:z-30 ' + (className ?? '')} />;
 }
 
 function stack<T>(values: T[], bounds: (value: T) => [number, number]) {
@@ -374,11 +394,11 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
   const flags = stack(guides, item => { const x = position(item.time); return x > 50 ? [x - 31, x] : [x, x + 31]; });
   return (
     <div className="relative z-10 flex border-b border-(--border-strong) bg-(--surface-subtle)">
-      <div className={LABEL_COL + ' sticky left-0 z-20 flex items-center justify-between border-r border-(--border) bg-(--surface-subtle) px-4 py-2 font-mono-num text-[10px] font-bold tracking-wider uppercase text-(--ink-muted)'}>
+      <div className={LABEL_COL + ' sticky left-0 z-20 flex items-center justify-between border-r border-(--border) bg-(--surface-subtle) px-4 py-2 font-mono-num text-[11px] font-bold tracking-wider uppercase text-(--ink-muted)'}>
         <span>{t('채널 / 계정', 'CHANNEL / ACCOUNT')}</span>
         <span>TAPE</span>
       </div>
-      <div className="relative mr-4 min-w-0 flex-1 font-mono-num text-[10px] tabular-nums text-(--ink-muted)" style={{ height: 36 + flags.rows * 23 }}>
+      <div className="relative mr-4 min-w-0 flex-1 font-mono-num text-[11px] tabular-nums text-(--ink-muted)" style={{ height: 36 + flags.rows * 23 }}>
         {/* Precision tape ruler micro-ticks along bottom edge */}
         <div
           aria-hidden="true"
@@ -386,7 +406,7 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
           style={{ backgroundImage: 'repeating-linear-gradient(to right, var(--border-strong) 0px 1px, transparent 1px 10px)' }}
         />
         <span
-          className="absolute top-1.5 left-0 inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-bold leading-none"
+          className="absolute top-1.5 left-0 inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[11px] font-bold leading-none"
           style={{ backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }}
         >
           {t('오늘', 'NOW')} · D-0
@@ -405,7 +425,7 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
           return (
             <div key={item.id} className="pointer-events-none absolute bottom-0 border-l border-dashed" style={{ left: x + '%', top: 32 + row * 23, color: colorFor(item) }}>
               <EventButton item={item} inspect={inspect} lang={lang}
-                className={'pointer-events-auto top-0 rounded-[4px] border bg-(--surface) px-2 py-px font-mono-num text-[10px] font-bold whitespace-nowrap ' + (x > 50 ? '-translate-x-full' : '')}>
+                className={'pointer-events-auto top-0 rounded-[4px] border bg-(--surface) px-2 py-px font-mono-num text-[11px] font-bold whitespace-nowrap ' + (x > 50 ? '-translate-x-full' : '')}>
                 {item.kind === 'global_reset' ? t('글로벌 리셋', 'Global reset') : t('프로모션 종료', 'Promo ends')} {item.day}
               </EventButton>
             </div>
@@ -416,8 +436,8 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
   );
 });
 
-const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selectedId, onSelectAccount, onToggleAutoRenew, horizon, activatingId, onActivateAccount }: {
-  lane: Lane; position: Position; lang: Lang; inspect: Inspect; selectedId?: string; horizon: Horizon;
+const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, onSelectAccount, onToggleAutoRenew, horizon, activatingId, onActivateAccount }: {
+  lane: Lane; position: Position; lang: Lang; inspect: Inspect; horizon: Horizon;
 } & Pick<Props, 'onSelectAccount' | 'onToggleAutoRenew'> & SwitchProps) {
   const t = tr(lang);
   const acc = lane.account;
@@ -451,7 +471,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
     : mustBurnTokens > 0 ? `~${formatTokens(mustBurnTokens)}` : '';
   const poolBadge = poolAmount ? `${deadlineDay ? t(`${deadlineDay}까지 `, `By ${deadlineDay} · `) : ''}${poolAmount}${reason ? ` (${reason})` : ''}` : '';
   const hasFinalCycle = finalCycles.length > 0;
-  const statusCls = 'shrink-0 rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold '
+  const statusCls = 'shrink-0 rounded-[4px] border px-1.5 py-px font-mono-num text-[11px] font-semibold '
     + (ending ? 'border-(--danger-border) bg-(--danger-bg) text-(--danger-ink)' : 'border-(--border) bg-(--surface-subtle) text-(--ink-secondary)');
   const statusText = `${ending ? t('해지 예정', 'Ends') : t('재결제', 'Renews')} ${statusDay}`;
 
@@ -473,7 +493,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
           {acc?.is_active_local ? <ActivePill acc={acc} lang={lang} />
             : canSwitch(acc, onActivateAccount) && <SwitchButton acc={acc} name={lane.name} lang={lang} activatingId={activatingId} onActivateAccount={onActivateAccount} />}
         </div>
-        <span className="flex w-full flex-wrap items-center gap-1 text-[10px]">
+        <span className="flex w-full flex-wrap items-center gap-1 text-[11px]">
           {statusDay && (acc && onToggleAutoRenew ? (
             <button type="button" onClick={() => onToggleAutoRenew(acc)} className={statusCls + ' cursor-pointer transition-colors hover:bg-(--surface-hover)'}
               title={ending ? t('클릭해서 자동 갱신으로 전환', 'Click to switch back to auto-renew') : t('클릭해서 해지 예정(미갱신)으로 전환', 'Click to mark as non-renewing')}>
@@ -482,7 +502,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
           ) : <span className={statusCls}>{statusText}</span>)}
           {poolBadge ? (
             <span title={formatBurnBreakdown(lane.burn, lang, true)}
-              className="max-w-full truncate rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold text-(--ink-secondary)"
+              className="max-w-full truncate rounded-[4px] border px-1.5 py-px font-mono-num text-[11px] font-semibold text-(--ink-secondary)"
               style={{
                 borderColor: `color-mix(in srgb, ${accent} ${Math.max(18, Math.round(fillMix * 0.36))}%, var(--border))`,
                 background: `color-mix(in srgb, ${accent} ${Math.max(9, Math.round(fillMix * 0.18))}%, var(--surface-subtle))`,
@@ -500,7 +520,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
               style={{ left: wall + '%', backgroundImage: 'repeating-linear-gradient(-45deg, var(--danger-bg) 0px 3px, transparent 3px 8px)' }} />
             <EventButton item={end} lang={lang} inspect={inspect} className="z-[2] inset-y-0 w-2 -translate-x-1/2" style={{ left: wall + '%' }}>
               <i className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-(--danger-ink)" />
-              <span className={'absolute top-0.5 left-1/2 rounded-[3px] bg-(--danger-ink) px-1.5 font-mono-num text-[9.5px] font-bold whitespace-nowrap text-(--surface) ' + (wall > 50 ? '-translate-x-full' : '')}>
+              <span className={'absolute top-0.5 left-1/2 rounded-[3px] bg-(--danger-ink) px-1.5 font-mono-num text-[11px] font-bold whitespace-nowrap text-(--surface) ' + (wall > 50 ? '-translate-x-full' : '')}>
                 {t('종료', 'End')} {end.day}
               </span>
             </EventButton>
@@ -514,7 +534,6 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
           const barLabel = mustBurnUsd >= 1
             ? [pctStr, `$${usdRounded}${(!hasFinalCycle || x >= 24) && perDayRounded >= 1 ? ` ($${perDayRounded}/${t('일', 'd')})` : ''}`].filter(Boolean).join(' · ')
             : item.quota;
-          const isSelected = selectedId === item.id;
           const showInside = !(hasFinalCycle && x < 16) && x >= 24;
           const barColor = 'var(--graph-fill)';
           return (
@@ -526,17 +545,16 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
                 className={
                   'te-bar-h z-10 left-0 overflow-visible border transition-shadow '
                   + (hasFinalCycle ? 'rounded-l-[4px] rounded-r-[2px] ' : 'rounded-[4px] ')
-                  + (isSelected ? 'ring-2 ring-(--signal) ring-offset-1 ring-offset-(--surface)' : '')
                 }
                 style={{
-                  width: Math.max(0.8, x) + '%', height: barHeight, top: y,
+                  width: `max(1px, ${x}%)`, height: barHeight, top: y,
                   backgroundColor: `color-mix(in srgb, ${barColor} ${Math.max(22, Math.round(fillMix * 0.78))}%, var(--surface))`,
                   borderColor: `color-mix(in srgb, ${barColor} ${borderMix}%, var(--border-strong))`,
                   boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.24)',
                 }}>
                 <span className={
                   'absolute top-1/2 -translate-y-1/2 rounded-[3px] px-1.5 py-[1px] font-mono-num font-bold whitespace-nowrap tabular-nums '
-                  + (barHeight >= 24 ? 'text-[10.5px] leading-4 ' : 'text-[9.5px] leading-3.5 ')
+                  + (barHeight >= 24 ? 'text-[11px] leading-4 ' : 'text-[11px] leading-3.5 ')
                   + (showInside
                     ? 'left-2 border border-(--border) bg-(--surface)/92 text-(--ink) shadow-xs'
                     : 'left-full ml-2 border border-(--border) bg-(--surface) text-(--ink)')
@@ -556,7 +574,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
         {finalCycles.map(fc => {
           const startMs = fc.nominal_at ? Date.parse(fc.nominal_at) : fc.time;
           const startX = Math.max(0, Math.min(100, position(startMs)));
-          const endX = Math.max(startX + 1.2, Math.min(100, position(fc.time)));
+          const endX = Math.max(startX, Math.min(100, position(fc.time)));
           const segW = endX - startX;
           const hrs = Math.max(1, (fc.time - startMs) / 3_600_000);
           const span = hrs >= 48 ? `${(hrs / 24).toFixed(1)}${t('일', 'd')}` : `${Math.round(hrs)}h`;
@@ -568,11 +586,11 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
               data-graph-provider={lane.provider ?? undefined}
               className="z-[9] rounded-r-[4px] border border-dashed transition-colors"
               style={{
-                left: startX + '%', width: segW + '%', height: barHeight, top,
+                left: startX + '%', width: `max(1px, ${segW}%)`, height: barHeight, top,
                 backgroundImage: 'repeating-linear-gradient(-45deg, color-mix(in srgb, var(--graph-fill) 34%, var(--surface)) 0px 4px, color-mix(in srgb, var(--graph-fill) 10%, var(--surface)) 4px 8px)',
                 borderColor: 'color-mix(in srgb, var(--graph-fill) 82%, var(--surface))',
               }}>
-              <span className={'absolute top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums '
+              <span className={'absolute top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[11px] font-semibold whitespace-nowrap tabular-nums '
                 + (fits ? 'left-2 bg-(--surface)/90 text-(--ink)' : (endX <= 74 ? 'left-full ml-1.5' : 'right-full mr-2') + ' border border-(--border-strong) bg-(--surface) text-(--ink) shadow-xs')}>
                 {t(`마지막 충전 ${fcUsd} · ${span}`, `Final refill ${fcUsd} · ${span}`)}
               </span>
@@ -594,7 +612,7 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
                     style={{ top: y, left: x + '%', width: ghost - x + '%' }} />
                   <EventButton item={item} lang={lang} inspect={inspect} className="z-10 grid size-4 -translate-x-1/2 -translate-y-1/2 place-items-center" style={{ top: y, left: ghost + '%' }}>
                     <i className="size-2 rotate-45 border border-(--danger-ink) bg-(--danger-bg) opacity-65" />
-                    {nominal > 100 && <span className="absolute left-3 text-[10px]">→</span>}
+                    {nominal > 100 && <span className="absolute left-3 text-[11px]">→</span>}
                   </EventButton>
                 </>
               )}
@@ -602,8 +620,8 @@ const LaneTrack = memo(function LaneTrack({ lane, position, lang, inspect, selec
                 {item.kind === 'credit_expiry' ? <CreditCard className={'size-4 rounded border bg-(--surface) p-px ' + (item.policy_tag === 'prepaid_at_risk' ? 'bg-(--danger-bg)' : '')} />
                   : item.kind === 'perk_credit_expiry' ? <Gift className="size-4 bg-(--surface)" />
                   : item.kind === 'renewal' ? <><i className="absolute inset-y-0 border-l border-(--border-strong)" /><CalendarDays className="relative size-3.5 bg-(--surface)" /></>
-                  : <i className={'size-2.5 rotate-45 border-2 ' + (kept ? 'border-[#0d9488] bg-(--surface)' : 'border-current bg-current') + (forced && item.urgent ? ' ring-2 ring-(--danger-border) ring-offset-1 ring-offset-(--surface)' : '')} />}
-                {kept && <span className={'absolute whitespace-nowrap rounded-full bg-(--ok-bg) px-1.5 py-px text-[9px] font-bold text-(--ok-ink) ' + (x > 50 ? 'right-full mr-1' : 'left-full ml-1')}>{t('유지', 'Kept')}</span>}
+                  : <i className={'size-2.5 rotate-45 border-2 ' + (kept ? 'border-(--ok-ink) bg-(--surface)' : 'border-current bg-current') + (forced && item.urgent ? ' ring-2 ring-(--danger-border) ring-offset-1 ring-offset-(--surface)' : '')} />}
+                {kept && <span className={'absolute whitespace-nowrap rounded-full bg-(--ok-bg) px-1.5 py-px text-[11px] font-bold text-(--ok-ink) ' + (x > 50 ? 'right-full mr-1' : 'left-full ml-1')}>{t('유지', 'Kept')}</span>}
               </EventButton>
             </div>
           );
@@ -712,23 +730,36 @@ export const AutoRedeemStatusPill = memo(function AutoRedeemStatusPill({ status:
   );
 });
 
-export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, autoRedeem, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount }: Props) {
+export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, autoRedeem, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount,
+  previewOffsetMins, onPreviewOffsetChange, presentationMode = false }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
-  const [horizon, setHorizon] = useState<Horizon>(() => readStored(STORAGE_KEY, v => horizons.find(d => d === Number(v)) ?? 14, 14));
+  const offset = usePlayhead(previewOffsetMins);
+  const [horizon, setHorizon] = useState<Horizon>(() => offset > 0 ? (offset > 360 ? 1 : 0.25)
+    : readStored(STORAGE_KEY, v => horizons.find(d => d === Number(v)) ?? 0.25, 0.25));
+  const short = horizon <= 1;
+  const preview = useCallback((mins: number | null) => {
+    if (previewOffsetMins === undefined) setPlayhead(mins);
+    onPreviewOffsetChange?.(mins);
+  }, [previewOffsetMins, onPreviewOffsetChange]);
+  useEffect(() => () => setPlayhead(null), []);
   const [sortMode, setSortMode] = useState<SortMode>(() => readStored(SORT_KEY, v => (v === 'deadline' ? 'deadline' : 'heat'), 'heat'));
   const now = useNow(60_000);
   const [inspectedId, inspect] = useState<string | null>(null);
   const heading = useId();
 
   const { items, itemById, lanes, laneById, guides, hasFinalCycle } = useMemo(
-    () => buildTimeline(events, accounts, now, horizon, sortMode, lang, privacy),
-    [events, accounts, now, horizon, sortMode, lang, privacy],
+    () => buildTimeline(events, accounts, now, horizon, sortMode, lang, privacy, presentationMode),
+    [events, accounts, now, horizon, sortMode, lang, privacy, presentationMode],
   );
   const inspected = (inspectedId ? itemById.get(inspectedId) : undefined) ?? lanes[0]?.items[0] ?? items[0];
   const inspectedLane = inspected && !isGuide(inspected) && inspected.account_id ? laneById.get(inspected.account_id) : undefined;
   const position = useCallback<Position>(time => ((time - now) / (DAY_MS * horizon)) * 100, [now, horizon]);
-  const choose = (days: Horizon) => { setHorizon(days); try { localStorage.setItem(STORAGE_KEY, String(days)); } catch { /* ignore */ } };
+  const choose = (days: Horizon) => {
+    if (offset > 0) preview(null);
+    setHorizon(days);
+    try { localStorage.setItem(STORAGE_KEY, String(days)); } catch { /* ignore */ }
+  };
   const chooseSort = (mode: SortMode) => { setSortMode(mode); try { localStorage.setItem(SORT_KEY, mode); } catch { /* ignore */ } };
 
   return (
@@ -738,33 +769,28 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
           <div className="flex items-center gap-2">
             <ChartGantt aria-hidden="true" className="size-4 text-(--signal)" />
             <h2 id={heading} className="text-sm font-bold tracking-tight">{txt.timelineTitle}</h2>
-            <span className="rounded-[4px] border border-(--border) bg-(--surface) px-1.5 py-0.5 font-mono-num text-[10.5px] font-bold tabular-nums text-(--ink-secondary)">{items.length}</span>
+            <span className="rounded-[4px] border border-(--border) bg-(--surface) px-1.5 py-0.5 font-mono-num text-[11px] font-bold tabular-nums text-(--ink-secondary)">{items.length}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div role="group" aria-label={t('정렬 기준', 'Sort lanes')} className="te-well flex gap-0.5 p-0.5">
-              {([['heat', t('소진 우선', 'Burn priority')], ['deadline', t('마감일 순', 'Soonest')]] as const).map(([id, label]) => (
-                <button key={id} type="button" aria-pressed={sortMode === id} onClick={() => chooseSort(id)}
-                  className={'cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-semibold ' + (sortMode === id ? 'te-key-primary' : 'text-(--ink-muted) transition-colors hover:bg-(--surface-hover) hover:text-(--ink)')}>
-                  {label}
-                </button>
-              ))}
-            </div>
-            <div role="group" aria-label={t('표시 기간', 'Timeline horizon')} className="te-well flex gap-0.5 p-0.5">
-              {horizons.map(days => (
-                <button key={days} type="button" aria-pressed={horizon === days} onClick={() => choose(days)}
-                  className={'cursor-pointer rounded-[5px] px-2.5 py-1 font-mono-num text-[11px] font-semibold tabular-nums ' + (horizon === days ? 'te-key-primary' : 'text-(--ink-muted) transition-colors hover:bg-(--surface-hover) hover:text-(--ink)')}>
-                  {days}{t('일', 'd')}
-                </button>
-              ))}
-            </div>
+            {!short && (
+              <SegmentedControl<SortMode> ariaLabel={t('정렬 기준', 'Sort lanes')} value={sortMode} onChange={chooseSort}
+                options={[{ id: 'heat', label: t('소진 우선', 'Burn priority') }, { id: 'deadline', label: t('마감일 순', 'Soonest') }]} />
+            )}
+            <SegmentedControl<Horizon> ariaLabel={t('표시 기간', 'Timeline horizon')} value={horizon} onChange={choose} className="font-mono-num"
+              options={horizons.map(id => ({ id, label: id <= 1 ? `${id * 24}H` : `${id}D` }))} />
             <span className={PILL + ' text-(--ink-secondary)'}><Clock className="size-3" />{getLocalTimeZoneShort()}</span>
           </div>
         </div>
-        <Legend lang={lang} hasFinalCycle={hasFinalCycle} />
-        <AutoRedeemStatusPill status={autoRedeem} lang={lang} privacy={privacy} />
+        {!short && <Legend lang={lang} hasFinalCycle={hasFinalCycle} />}
+        <AutoRedeemStatusPill status={presentationMode && autoRedeem ? {
+          ...autoRedeem, next_account_label: '', last_attempt_error: '', next_skip_reason: '',
+        } : autoRedeem} lang={lang} privacy={privacy} />
       </header>
 
-      {items.length === 0 ? (
+      {short ? (
+        <Sequencer key={horizon} accounts={accounts} now={now} lang={lang} horizon={horizon}
+          offset={offset} onPreview={preview} />
+      ) : items.length === 0 ? (
         <div className="flex flex-wrap items-center justify-center gap-2 px-4 py-6 text-xs text-(--ink-muted)">
           {events.length === 0 ? txt.timelineEmpty : t(`향후 ${horizon}일 내 일정이 없습니다.`, `No events in the next ${horizon} days.`)}
           {events.length > 0 && horizons.filter(d => d > horizon).map(d => (
@@ -774,7 +800,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
           ))}
         </div>
       ) : (
-        <>
+        <SelectedEvent.Provider value={inspected?.id}>
           <div role="region" aria-label={t('계정별 타임라인', 'Account timeline')} tabIndex={0} className="overflow-x-auto overscroll-x-contain">
             <div className="min-w-[720px]">
               <Axis now={now} horizon={horizon} guides={guides} position={position} inspect={inspect} lang={lang} />
@@ -794,16 +820,161 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
                 </div>
                 {lanes.map(lane => (
                   <LaneTrack key={lane.id} lane={lane} position={position} lang={lang} horizon={horizon}
-                    inspect={inspect} selectedId={inspected?.id} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew}
+                    inspect={inspect} onSelectAccount={onSelectAccount} onToggleAutoRenew={onToggleAutoRenew}
                     activatingId={activatingId} onActivateAccount={onActivateAccount} />
                 ))}
               </div>
             </div>
           </div>
           <Inspector item={inspected} lane={inspectedLane} lang={lang} activatingId={activatingId} onActivateAccount={onActivateAccount} />
-          <Agenda items={items} lang={lang} onSelectAccount={onSelectAccount} />
-        </>
+        </SelectedEvent.Provider>
       )}
+      {items.length > 0 && <Agenda items={items} lang={lang} onSelectAccount={onSelectAccount} />}
     </section>
   );
 });
+
+const STEPS = 24;
+
+function availabilityTape(accounts: PublicAccount[], now: number, step: number) {
+  return CHANNELS.map(provider => {
+    const quotas = accounts.filter(a => a.enabled && a.provider === provider).map(a => accountQuota(a));
+    const sample = (mins: number) => {
+      const at = now + mins * 60_000;
+      let available: number | null = null;
+      const resets = new Set<string>();
+      for (const quota of quotas) {
+        const projection = projectQuota(quota, now, at);
+        if (projection.available != null) available = Math.max(available ?? 0, projection.available);
+        for (const [meter, label] of [[quota.five, '5H'], [quota.week, '7D']] as const) {
+          const reset = meter.reset;
+          if (reset && reset > now && reset < quota.cutoff && reset > at - step * 60_000 && reset <= at) resets.add(label);
+        }
+      }
+      return { available, resets: [...resets] };
+    };
+    return {
+      provider, short: providerMeta(provider).short, current: sample(0),
+      steps: Array.from({ length: STEPS }, (_, i) => sample((i + 1) * step)),
+    };
+  });
+}
+
+function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
+  accounts: PublicAccount[]; lang: Lang; horizon: Horizon; now: number; offset: number;
+  onPreview: (mins: number | null) => void;
+}) {
+  const t = tr(lang);
+  const [playing, setPlaying] = useState(false);
+  const step = horizon === 0.25 ? 15 : 60;
+  const duration = STEPS * step;
+  const lanes = useMemo(() => availabilityTape(accounts, now, step), [accounts, now, step]);
+  const cursor = Math.min(STEPS, Math.round(offset / step));
+  const time = new Date(now + offset * 60_000).toLocaleTimeString(lang === 'ko' ? 'ko-KR' : 'en-GB',
+    { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const header = offset ? offsetLabel(offset) : 'NOW';
+  const inspector = lanes.map(lane => {
+    const { available, resets } = cursor === 0 ? lane.current : lane.steps[cursor - 1];
+    return [lane.short, percent(available), resets.length && `↻ ${resets.join(' + ')}`].filter(Boolean).join(' ');
+  });
+
+  // A single timeout per detent also stops playback when the mixer returns to NOW.
+  useEffect(() => {
+    if (!playing) return;
+    if (cursor === 0 || cursor === STEPS) { setPlaying(false); return; }
+    const timer = window.setTimeout(() => onPreview((cursor + 1) * step), 900);
+    return () => window.clearTimeout(timer);
+  }, [playing, cursor, step, onPreview]);
+
+  const seek = (index: number) => {
+    setPlaying(false);
+    const mins = Math.max(0, Math.min(STEPS, index)) * step;
+    if (mins !== offset) onPreview(mins || null);
+  };
+  const scrub = (event: PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width > 0) seek(Math.round((event.clientX - rect.left) / rect.width * STEPS));
+  };
+
+  return (
+    <div className="p-3 sm:p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <button type="button" className="te-key-primary inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px]"
+            aria-label={playing ? t('일시 정지', 'Pause preview') : t('미리보기 재생', 'Play preview')}
+            onClick={() => {
+              if (!playing && (cursor === 0 || cursor === STEPS)) onPreview(step);
+              setPlaying(!playing);
+            }}>
+            {playing ? <Pause className="size-3.5 fill-current" /> : <Play className="size-3.5 fill-current" />}
+          </button>
+          <button type="button" className="te-key h-7 cursor-pointer rounded-[5px] px-2 font-mono-num text-[11px] font-semibold"
+            onClick={() => seek(0)}>NOW</button>
+          <span className="te-label">24 × {step === 15 ? '15m' : '1h'}</span>
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-medium text-(--ink-secondary)">
+          <span className="inline-flex items-center gap-1"><i className="size-2.5 rounded-[2px] bg-current" />{t('관측', 'Observed')}</span>
+          <span className="inline-flex items-center gap-1"><i className="size-2.5 rounded-[2px] border-[1.5px]" />{t('리셋 예정', 'Scheduled reset')}</span>
+          <span className="inline-flex items-center gap-1"><i className="te-hatch-key" />{t('예상', 'Estimated')}</span>
+        </div>
+      </div>
+      <div className="te-well flex gap-3 px-3 py-3 font-mono-num text-[11px]">
+        <div className="grid shrink-0 grid-rows-[20px_repeat(3,32px)] gap-1.5">
+          <span className="te-label text-right">NOW</span>
+          {lanes.map(({ provider, short, current }) => (
+            <div key={provider} data-state="observed" data-graph="observed" data-graph-provider={provider} className="flex items-center gap-1.5">
+              <strong className="text-(--p-mark)">{short}</strong>
+              <span className="w-8 text-right font-semibold text-(--ink-on-well)">{percent(current.available)}</span>
+              <div className="flex h-full w-2 items-end rounded-[2px] bg-(--surface)">
+                <span className="te-tape-block w-full" style={{ height: current.available ? `max(1px, ${current.available}%)` : 0 }} />
+              </div>
+            </div>
+          ))}
+        </div>
+        <div role="slider" tabIndex={0} aria-label={t('용량 미리보기 재생 헤드', 'Capacity preview playhead')}
+          aria-valuemin={0} aria-valuemax={duration} aria-valuenow={cursor * step}
+          aria-valuetext={`${header} · ${time} · ${inspector.join(' · ')}`}
+          className="te-sequencer relative grid min-w-0 flex-1 cursor-ew-resize touch-none grid-rows-[20px_repeat(3,32px)] gap-1.5 select-none"
+          onPointerDown={event => {
+            if (!event.isPrimary || event.button !== 0) return;
+            event.currentTarget.focus({ preventScroll: true });
+            event.currentTarget.setPointerCapture(event.pointerId);
+            scrub(event);
+          }}
+          onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) scrub(event); }}
+          onKeyDown={event => {
+            const target = { ArrowLeft: cursor - 1, ArrowRight: cursor + 1, Home: 0, End: STEPS, Escape: 0 }[event.key];
+            if (target == null) return;
+            event.preventDefault();
+            seek(target);
+          }}>
+          <div aria-hidden className="flex justify-between font-semibold text-(--ink-on-well)">
+            {[0, 6, 12, 18, 24].map(tick => <span key={tick}>{tick ? `+${tick * step / 60}h` : '0'}</span>)}
+          </div>
+          {lanes.map(({ provider, steps }) => (
+            <div key={provider} aria-hidden data-graph="availability" data-graph-provider={provider}
+              className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-px sm:gap-[3px]">
+              {steps.map(({ resets, available }, index) => (
+                <div key={index} className="te-timeline-item te-step" data-selected={cursor === index + 1}
+                  data-state={resets.length ? 'scheduled' : 'estimated'}>
+                  {available != null && available > 0 && (
+                    <span className="te-tape-block" style={{ height: `max(1px, ${available}%)` }} />
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+          <div aria-hidden className="te-playhead" style={{ left: `${cursor / STEPS * 100}%` }} />
+        </div>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-(--ink-secondary)">
+        <div role="status" className="flex flex-wrap items-center gap-2 font-mono-num font-semibold">
+          <ToneChip tone={offset ? 'signal' : 'muted'}>{header} · {time}</ToneChip>
+          {inspector.map(label => <strong key={label} className="text-(--ink)">{label}</strong>)}
+        </div>
+        <span>{t('서비스별 최대 잔여량 · 보호분 포함', 'Best remaining per provider, including protected capacity')}</span>
+        <span className="ml-auto font-mono-num">{t('드래그 또는 ← →', 'Drag or ← →')}</span>
+      </div>
+    </div>
+  );
+}

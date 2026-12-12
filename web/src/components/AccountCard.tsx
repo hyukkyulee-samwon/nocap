@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Activity, AlertCircle, AppWindow, ArrowLeftRight, ChevronDown, ChevronUp, CreditCard, ExternalLink, KeyRound,
   Loader2, LoaderCircle, MoreHorizontal, Play, RefreshCw, Settings2, Ticket, Trash2, WifiOff, Zap,
@@ -10,8 +10,8 @@ import {
   formatShortDate, formatTokens, formatUserFriendlyError, hasAccountWeeklyRoom, is5hSessionWindow,
   isAggregateWeeklyWindow, maskIdentity, providerMeta, RelativeTime, resolveSession5hMode,
 } from '../utils';
-import { AccountPerksStrip, fmtUsd, okPillStyle, warnPillStyle } from './AccountPerksStrip';
-import { HardwareLed, LedMeter, MiniSpectrumMeter } from './InstrumentPrimitives';
+import { AccountPerksStrip, fmtUsd } from './AccountPerksStrip';
+import { HardwareLed, LedMeter, MiniSpectrumMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 export interface AccountCardActions {
   onRefresh: (id: string) => void; onEdit: (acc: PublicAccount) => void; onToggleAutoRenew: (acc: PublicAccount) => void;
@@ -20,6 +20,27 @@ export interface AccountCardActions {
   onUseBankedReset: (acc: PublicAccount, creditId: string) => void; onStart5hWindow: (acc: PublicAccount, windowId: string) => void;
   onOpenPerks: (accountId: string) => void; onOpenPerkUrl: (accountId: string, perkId: string) => void;
   onLaunchApiSession: (acc: PublicAccount) => void; onSetupApiKey: (accountId: string) => void;
+}
+
+// The mixer and account cards are siblings. Share only mounted 5h actions, including
+// the app's existing refresh, busy and error handling, without issuing a second request.
+type TimerAction = { start: AccountCardActions['onStart5hWindow']; starting: string };
+const timers = new Map<string, TimerAction>();
+const timerListeners = new Set<() => void>();
+function subscribeTimers(listener: () => void) {
+  timerListeners.add(listener);
+  return () => { timerListeners.delete(listener); };
+}
+
+export function useAccountTimer(id: string) {
+  return useSyncExternalStore(subscribeTimers, () => timers.get(id));
+}
+
+export function canStartTimer(account: PublicAccount, w: PublicAccount['windows'][number], now: number) {
+  return account.enabled && resolveSession5hMode(account) !== 'weekly_only' && w.id !== 'manual-session'
+    && is5hSessionWindow(w) && (!w.resets_at || Date.parse(w.resets_at) <= now)
+    && hasAccountWeeklyRoom(account, w) && (account.has_credentials || account.provider === 'antigravity')
+    && w.remaining_percent !== null && w.remaining_percent >= 99;
 }
 
 interface Props {
@@ -50,7 +71,7 @@ function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly }: {
   const t = tr(lang);
   const primaryAtZero = account.windows.some(w =>
     w.remaining_percent !== null && w.remaining_percent <= 1 && (isAggregateWeeklyWindow(w) || (!isWeeklyOnly && is5hSessionWindow(w))));
-  const baseCls = 'inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--warn-border)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn-ink)]';
+  const baseCls = 'inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--warn-border)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--warn-ink)]';
   const filledCls = `${baseCls} bg-[var(--warn-bg)]`;
   const promo = billing.manual_promo_credits_usd ?? 0;
 
@@ -106,6 +127,17 @@ export const AccountCard = memo(function AccountCard({
   const t = tr(lang);
   const meta = providerMeta(account.provider);
   const startingSet = starting5hIds ? new Set(starting5hIds.split('\0')) : null;
+
+  useEffect(() => {
+    const timer = { start: actions.onStart5hWindow, starting: starting5hIds };
+    timers.set(account.id, timer);
+    timerListeners.forEach(notify => notify());
+    return () => {
+      if (timers.get(account.id) !== timer) return;
+      timers.delete(account.id);
+      timerListeners.forEach(notify => notify());
+    };
+  }, [account.id, actions.onStart5hWindow, starting5hIds]);
 
   const googleBilling = account.provider === 'antigravity' && typeof window !== 'undefined' ? window.webkit?.messageHandlers?.nocapGoogleBilling : undefined;
   const claudeBilling = account.provider === 'claude' && typeof window !== 'undefined' ? window.webkit?.messageHandlers?.nocapClaudeBilling : undefined;
@@ -199,35 +231,33 @@ export const AccountCard = memo(function AccountCard({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {rank !== undefined && (
             <span
-              className="shrink-0 rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10px] font-bold tracking-wider"
+              className="shrink-0 rounded-[4px] px-1.5 py-0.5 font-mono-num text-[11px] font-bold tracking-wider"
               style={rank === 1
                 ? { backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }
                 : { backgroundColor: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--ink-secondary)' }}
             >
-              CH-{String(rank).padStart(2, '0')}
+              #{String(rank).padStart(2, '0')}
             </span>
           )}
           <span
             data-provider={account.provider}
-            className="te-provider-chip inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-[var(--ink)]"
+            className="te-provider-chip inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[11px] font-bold text-[var(--ink)]"
           >
             <HardwareLed tone="custom" color={accent} size="xs" />
             <span>{meta.short}</span>
           </span>
           <span
-            className="max-w-[9.5rem] truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ink-secondary)]"
+            className="max-w-[9.5rem] truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-[var(--ink-secondary)]"
             title={account.token_estimate.tier_label}
           >
             {account.token_estimate.tier_label}
           </span>
           {account.is_active_local && (
-            <span
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--ok-border)] bg-[var(--ok-bg)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ok-ink)]"
-              title={t(`현재 활성 ${switchLabel} 계정`, `Currently active in ${switchLabel}`)}
+            <ToneChip tone="ok" title={t(`현재 활성 ${switchLabel} 계정`, `Currently active in ${switchLabel}`)}
             >
               <HardwareLed tone="ok" size="xs" />
               {t('활성', 'ACTIVE')}
-            </span>
+            </ToneChip>
           )}
         </div>
 
@@ -241,7 +271,7 @@ export const AccountCard = memo(function AccountCard({
                 ? t('~/.codex/auth.json을 이 계정으로 전환하고 로컬 Codex 백그라운드 서버를 재시작합니다', 'Switch ~/.codex/auth.json and restart local Codex background daemon')
                 : t(`이 계정으로 ${switchLabel} 전환`, `Switch ${switchLabel} to this account`))
                 + (activatingAny && !activating ? t(' (다른 계정 전환 중)', ' (another switch in progress)') : '')}
-              className="te-key inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[10.5px] font-semibold disabled:opacity-45"
+              className="te-key inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold disabled:opacity-45"
             >
               {activating ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <ArrowLeftRight className="h-3 w-3" />}
               {activating ? t('전환 중...', 'Switching...') : t(`${switchLabel} 전환`, `Switch ${switchLabel}`)}
@@ -252,7 +282,7 @@ export const AccountCard = memo(function AccountCard({
               type="button"
               onClick={() => actions.onOpenClaudeApp(account)}
               title={t('이 계정 전용 독립 프로필로 Claude 데스크톱 앱 열기 (기존 앱 로그아웃 없음)', 'Open Claude Desktop in a dedicated profile for this account and keep other accounts signed in')}
-              className="te-key inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+              className="te-key inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)]"
             >
               <AppWindow className="h-3 w-3" />{t('앱 열기', 'App')}
             </button>
@@ -304,7 +334,7 @@ export const AccountCard = memo(function AccountCard({
       <div className="p-4">
         <div className="flex items-baseline justify-between gap-2">
           <h3 className="truncate text-[15px] font-bold tracking-tight text-[var(--ink)]">{maskIdentity(account.label, privacy)}</h3>
-          <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{meta.name}</span>
+          <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">{meta.name}</span>
         </div>
 
         {/* Error */}
@@ -327,7 +357,7 @@ export const AccountCard = memo(function AccountCard({
                 type="button"
                 onClick={() => actions.onRefresh(account.id)}
                 disabled={refreshing}
-                className="te-key shrink-0 cursor-pointer rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold disabled:opacity-40"
+                className="te-key shrink-0 cursor-pointer rounded-[5px] px-2 py-0.5 text-[11px] font-semibold disabled:opacity-40"
               >
                 {t('다시 시도', 'Retry')}
               </button>
@@ -342,7 +372,7 @@ export const AccountCard = memo(function AccountCard({
               <div className="flex items-baseline gap-1.5">
                 {valUsd !== null && valUsd > 0 ? (
                   <>
-                    <span className="font-mono-num text-2xl font-bold leading-none tracking-tight text-[var(--ink)]">≈ ${Math.round(valUsd)}</span>
+                    <span className="font-mono-num text-2xl font-bold leading-none tracking-tight text-[var(--ink)]">≈ {fmtUsd(valUsd)}</span>
                     <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">(~{formatTokens(totalTok)} tok)</span>
                   </>
                 ) : (
@@ -366,7 +396,7 @@ export const AccountCard = memo(function AccountCard({
                     {burnPlanReason ? ` (${burnPlanReason})` : ''}
                   </span>
                   {burnPlan.conditional_usd >= 1 && (
-                    <span className="text-[10px] text-[var(--ink-muted)]">
+                    <span className="text-[11px] text-[var(--ink-muted)]">
                       ({t(`확정 $${Math.round(burnPlan.firm_usd)} + 조건부 $${Math.round(burnPlan.conditional_usd)}`, `firm $${Math.round(burnPlan.firm_usd)} + cond. $${Math.round(burnPlan.conditional_usd)}`)})
                     </span>
                   )}
@@ -412,7 +442,7 @@ export const AccountCard = memo(function AccountCard({
         <div className="mt-3 space-y-2.5">
           {isClaude && isWeeklyOnly && (
             <span
-              className="inline-flex rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-[var(--ink-secondary)]"
+              className="inline-flex rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-num text-[11px] font-medium text-[var(--ink-secondary)]"
               title={t('5시간 롤링 한도 없이 주간 한도 내에서 연속으로 사용할 수 있습니다. 5시간 자동 시동에서 제외됩니다.', 'Use your weekly quota continuously without a 5-hour rolling cap. This plan is excluded from 5h auto-start.')}
             >
               {t('5h 제한 없음 · 주간 한도만 적용', 'No 5h limit · Weekly cap only')}
@@ -426,10 +456,7 @@ export const AccountCard = memo(function AccountCard({
           ) : quotaRows.map(w => {
             const pct = w.remaining_percent !== null ? Math.round(w.remaining_percent) : null;
             const is5hWin = is5hSessionWindow(w);
-            const clockStopped = !w.resets_at || Date.parse(w.resets_at) <= nowMs;
-            const canStart5h = account.enabled && !isWeeklyOnly && w.id !== 'manual-session' && is5hWin && clockStopped
-              && hasAccountWeeklyRoom(account, w) && (account.has_credentials || account.provider === 'antigravity')
-              && w.remaining_percent !== null && w.remaining_percent >= 99;
+            const canStart5h = canStartTimer(account, w, nowMs);
             const startingThis = startingSet?.has(w.id) ?? false;
             const pacePin = computeWindowPacePin(w);
             const paceDiff = pacePin !== null && pct !== null ? pct - pacePin : null;
@@ -452,7 +479,7 @@ export const AccountCard = memo(function AccountCard({
                           ? t('자동 시동이 켜져 있어 수 초 내 백그라운드에서 자동 시작됩니다 (클릭 시 즉시 실행)', 'Auto-start is enabled and will start automatically within seconds (click to run immediately)')
                           : t('최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다', 'Send a tiny 1-token ping to start this 5h rolling reset clock right now')}
                         data-tone={autoStart5hEnabled ? 'ok' : undefined}
-                        className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 font-sans text-[10px] font-semibold disabled:opacity-45"
+                        className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 font-sans text-[11px] font-semibold disabled:opacity-45"
                       >
                         {startingThis || autoStart5hEnabled ? <RefreshCw className="h-2.5 w-2.5 animate-spin" /> : <Play className="h-2.5 w-2.5 fill-current" />}
                         {startingThis ? t('시동 중...', 'Starting...') : autoStart5hEnabled ? t('자동 시동 중...', 'Auto-starting...') : t('5h 시동', 'Start 5h')}
@@ -460,21 +487,18 @@ export const AccountCard = memo(function AccountCard({
                     ) : (
                       <>
                         {paceDiff !== null && Math.abs(paceDiff) >= 8 && (
-                          <span
-                            className="rounded-[3px] px-1.5 py-0.2 font-mono-num text-[10px] font-semibold"
-                            style={paceDiff >= 8 ? { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' } : { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-ink)' }}
-                          >
+                          <ToneChip tone={paceDiff >= 8 ? 'ok' : 'warn'}>
                             {paceDiff >= 8 ? t(`+${paceDiff}% 여유`, `+${paceDiff}%`) : t(`${paceDiff}% 선행`, `${paceDiff}%`)}
-                          </span>
+                          </ToneChip>
                         )}
-                        {w.resets_at && <span className="text-[10.5px] text-[var(--ink-muted)]"><Countdown iso={w.resets_at} lang={lang} /></span>}
+                        {w.resets_at && <span className="text-[11px] text-[var(--ink-muted)]"><Countdown iso={w.resets_at} lang={lang} /></span>}
                       </>
                     )}
-                    <span className="w-9 text-right text-xs font-bold text-[var(--ink)]">{pct !== null ? `${pct}%` : '—'}</span>
+                    <span className="w-9 text-right text-xs font-bold text-[var(--ink)]">{w.remaining_percent != null && w.remaining_percent > 0 && w.remaining_percent < 1 ? '<1%' : pct !== null ? `${pct}%` : '—'}</span>
                   </div>
                 </div>
                 <LedMeter
-                  pct={pct}
+                  pct={w.remaining_percent}
                   pacePin={pacePin}
                   provider={account.provider}
                   color={w.remaining_percent === null ? 'var(--ink-muted)' : undefined}
@@ -491,12 +515,12 @@ export const AccountCard = memo(function AccountCard({
         {/* Depleted Codex Probe Strip */}
         {primaryCodexAtZero && account.has_credentials && (
           <div className="te-well mt-3 flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-            <span className="text-[10.5px] text-[var(--ink-secondary)]">{t('CLI 미전환 · 리셋 반영 확인', 'Check reset (CLI untouched)')}</span>
+            <span className="text-[11px] text-[var(--ink-secondary)]">{t('CLI 미전환 · 리셋 반영 확인', 'Check reset (CLI untouched)')}</span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => actions.onOpenUsage(account)}
-                className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]"
+                className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]"
               >
                 <ExternalLink className="h-2.5 w-2.5" />{browserLabel ?? 'Usage'}
               </button>
@@ -504,7 +528,7 @@ export const AccountCard = memo(function AccountCard({
                 type="button"
                 disabled={probingReset}
                 onClick={() => actions.onProbeReset(account)}
-                className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 text-[10px] font-semibold disabled:opacity-45"
+                className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-semibold disabled:opacity-45"
               >
                 <Activity className={`h-2.5 w-2.5 ${probingReset ? 'animate-pulse' : ''}`} />
                 {probingReset ? t('확인 중...', 'Probing...') : t('1토큰 리셋 확인', 'Probe Reset')}
@@ -531,12 +555,10 @@ export const AccountCard = memo(function AccountCard({
                   {t(`리셋권 ${account.banked_resets.length}장`, `${account.banked_resets.length} Banked Reset${account.banked_resets.length === 1 ? '' : 's'}`)}
                 </span>
                 {hasAutoRedeemCredit && autoRedeemLeadMins != null && (
-                  <span
-                    className="rounded-[4px] border border-[var(--ok-border)] bg-[var(--ok-bg)] px-1.5 py-0.5 font-mono-num text-[9.5px] font-semibold text-[var(--ok-ink)]"
-                    title={t(`미사용 리셋권 만료 ${autoRedeemLeadMins}분 전 자동 발동 켜짐 (해당 창 사용량 1% 이상 시)`, `Auto-redeem armed ${autoRedeemLeadMins}m before expiry (when covered usage ≥ 1%)`)}
+                  <ToneChip tone="ok" title={t(`미사용 리셋권 만료 ${autoRedeemLeadMins}분 전 자동 발동 켜짐 (해당 창 사용량 1% 이상 시)`, `Auto-redeem armed ${autoRedeemLeadMins}m before expiry (when covered usage ≥ 1%)`)}
                   >
                     {t(`${autoRedeemLeadMins}분 전 자동`, `Auto -${autoRedeemLeadMins}m`)}
-                  </span>
+                  </ToneChip>
                 )}
               </div>
               <div className="flex items-center gap-1 font-mono-num text-[11px]">
@@ -556,19 +578,15 @@ export const AccountCard = memo(function AccountCard({
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <span className="truncate font-medium" title={br.label}>{br.label}</span>
                         {br.cutoff_by_subscription === true ? (
-                          <span
-                            className="rounded-[4px] bg-[var(--danger-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger-ink)]"
-                            title={`${t('원래 만료일', 'Nominal expiry')} ${formatShortDate(br.expires_at, lang, true)} · ${t('구독 종료일', 'Subscription cutoff')} ${formatShortDate(br.effective_expires_at ?? account.next_renewal_iso, lang, true)}`}
+                          <ToneChip tone="danger" title={`${t('원래 만료일', 'Nominal expiry')} ${formatShortDate(br.expires_at, lang, true)} · ${t('구독 종료일', 'Subscription cutoff')} ${formatShortDate(br.effective_expires_at ?? account.next_renewal_iso, lang, true)}`}
                           >
                             {t('구독 종료 시 소멸', 'Forfeits at end')}
-                          </span>
+                          </ToneChip>
                         ) : !account.billing.auto_renew && br.survival_policy === 'survives_on_resubscribe' && (
-                          <span
-                            className="rounded-[4px] bg-[var(--ok-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ok-ink)]"
-                            title={t('구독이 끝나도 Codex 리셋권은 자체 만료일까지 계정에 남아 재구독 시 사용할 수 있습니다.', 'Codex keeps this reset in your account until its own expiry. Resubscribe before then to use it.')}
+                          <ToneChip tone="ok" title={t('구독이 끝나도 Codex 리셋권은 자체 만료일까지 계정에 남아 재구독 시 사용할 수 있습니다.', 'Codex keeps this reset in your account until its own expiry. Resubscribe before then to use it.')}
                           >
                             {t('재구독 시 유지', 'Survives resubscribe')}
-                          </span>
+                          </ToneChip>
                         )}
                       </div>
                       <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -576,15 +594,13 @@ export const AccountCard = memo(function AccountCard({
                           {br.expiresAt ? <><Countdown iso={br.expiresAt} lang={lang} /> · {formatShortDate(br.expiresAt, lang, true)}</> : '—'}
                         </span>
                         {br.canAutoRedeem && autoRedeemLeadMins != null && (
-                          <span
-                            className="rounded-[4px] bg-[var(--ok-bg)] px-1.5 py-0.5 font-mono-num text-[9.5px] font-semibold text-[var(--ok-ink)]"
-                            title={t(
+                          <ToneChip tone="ok" title={t(
                               `만료 ${autoRedeemLeadMins}분 전(${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''})에도 미사용이고 해당 창 사용량이 1% 이상이면 자동 발동됩니다 (30분 전부터 Mac 유휴 절전 방지)`,
                               `Auto-redeems ${autoRedeemLeadMins}m before expiry (${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''}) if covered usage ≥ 1% (Mac idle sleep prevented 30m prior)`,
                             )}
                           >
                             {t(`자동 -${autoRedeemLeadMins}분`, `Auto -${autoRedeemLeadMins}m`)}
-                          </span>
+                          </ToneChip>
                         )}
                         {redeemable && (
                           <button
@@ -592,7 +608,7 @@ export const AccountCard = memo(function AccountCard({
                             disabled={redeemingCreditId === br.id}
                             onClick={() => actions.onUseBankedReset(account, br.id)}
                             title={t('이 Banked Reset 크레딧 1개를 즉시 사용하여 현재 한도를 초기화합니다', 'Redeem this Banked Reset credit now to reset current quota')}
-                            className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[4px] px-1.5 py-0.5 text-[10px] font-semibold disabled:opacity-45"
+                            className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[4px] px-1.5 py-0.5 text-[11px] font-semibold disabled:opacity-45"
                             style={isClaude ? { backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' } : undefined}
                           >
                             <Zap className="h-2.5 w-2.5" />
@@ -602,7 +618,7 @@ export const AccountCard = memo(function AccountCard({
                         {isClaude && br.source === 'claude_api' && br.usable_now !== true && br.use_requires_limit !== false && (
                           <span
                             title={isWeeklyOnly ? t('주간 한도 소진 시 사용 가능', 'Available when weekly quota is exhausted') : t('5시간 또는 주간 한도가 0%에 도달하면 자동으로 사용 버튼이 활성화됩니다', 'Unlocks automatically when your 5h or weekly quota hits 0%')}
-                            className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ink-muted)]"
+                            className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]"
                           >
                             {t('한도 도달 시 사용', 'At limit')}
                           </span>
@@ -619,13 +635,10 @@ export const AccountCard = memo(function AccountCard({
         {/* API Credit Strip */}
         {apiCredit && (apiCreditExpired || (apiCredit.monthly_allowance_usd <= 0 && !apiCredit.exhausted && apiCredit.has_key)) && (
           <div className="mt-3.5">
-            <span
-              className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink)]"
-              style={apiCreditExpired ? warnPillStyle : undefined}
-            >
+            <ToneChip tone={apiCreditExpired ? 'warn' : 'muted'}>
               {!apiCreditExpired && <KeyRound className="h-3 w-3" aria-hidden />}
               {apiCreditExpired ? t('구독 만료', 'Expired') : t('유료 API 키', 'Paid API key')}
-            </span>
+            </ToneChip>
           </div>
         )}
         {apiCredit && !apiCreditExpired && apiCredit.monthly_allowance_usd > 0 && (
@@ -642,24 +655,18 @@ export const AccountCard = memo(function AccountCard({
                 {apiCreditExhausted ? t('소진됨', 'Exhausted') : `${t('잔여', 'Remaining')} ${fmtUsd(apiCredit.remaining_usd)} / ${fmtUsd(apiCredit.monthly_allowance_usd)}`}
               </span>
               {(apiCredit.balance_source === 'web_console' || apiCredit.balance_source === 'admin_api') && (
-                <span
-                  className="whitespace-nowrap rounded-[4px] border px-1.5 font-mono-num text-[9.5px] font-semibold"
-                  style={okPillStyle}
-                  title={apiCredit.live_synced_at ? `${t('마지막 동기화', 'Last synced')}: ${formatShortDate(apiCredit.live_synced_at, lang, true)}` : undefined}
+                <ToneChip tone="ok" title={apiCredit.live_synced_at ? `${t('마지막 동기화', 'Last synced')}: ${formatShortDate(apiCredit.live_synced_at, lang, true)}` : undefined}
                 >
                   {apiCredit.balance_source === 'web_console' ? t('실제', 'Live') : 'API'}
-                </span>
+                </ToneChip>
               )}
               {(!apiCredit.resets_monthly || apiExpiryDays != null) && (
-                <span
-                  className="whitespace-nowrap rounded-[4px] border px-1.5 font-mono-num text-[10px] font-semibold"
-                  style={apiCredit.resets_monthly && apiExpiryDays != null && apiExpiryDays <= 7 ? warnPillStyle : { borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
-                >
+                <ToneChip tone={apiCredit.resets_monthly && apiExpiryDays != null && apiExpiryDays <= 7 ? 'warn' : 'muted'}>
                   {!apiCredit.resets_monthly ? t('12개월 누적', '12mo rollover') : `D-${apiExpiryDays}`}
-                </span>
+                </ToneChip>
               )}
               {(apiPinned || apiCredit.is_active_api_credit) && (
-                <span className="whitespace-nowrap rounded-[4px] border px-1.5 text-[10px] font-semibold" style={okPillStyle}>{t('API 우선', 'API priority')}</span>
+                <ToneChip tone="ok">{t('API 우선', 'API priority')}</ToneChip>
               )}
             </div>
             {apiCredit.has_key && !apiCreditExhausted ? (
@@ -721,25 +728,22 @@ export const AccountCard = memo(function AccountCard({
             <button type="button" onClick={() => actions.onEdit(account)} className="cursor-pointer hover:text-[var(--ink)] hover:underline">{t('재결제일 설정', 'Set renewal')}</button>
           )}
           {account.next_renewal_iso && (
-            <button
-              type="button"
-              onClick={() => actions.onToggleAutoRenew(account)}
-              disabled={togglingAutoRenew}
-              title={account.billing.auto_renew ? t('클릭해서 해지 예정으로 전환', 'Click to mark as non-renewing') : t('클릭해서 자동 갱신으로 되돌리기', 'Click to restore auto-renew')}
-              className="cursor-pointer whitespace-nowrap rounded-[4px] border px-1.5 py-0.5 font-sans text-[10px] font-semibold transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-wait disabled:opacity-50"
-              style={account.billing.auto_renew
-                ? { backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-secondary)' }
-                : { backgroundColor: 'var(--danger-bg)', borderColor: 'var(--danger-border)', color: 'var(--danger-ink)' }}
-            >
-              {account.billing.auto_renew ? t('자동 갱신', 'Auto-renew') : t('해지 예정', 'No renew')}
-            </button>
+            <SegmentedControl<'renew' | 'end'>
+              ariaLabel={t('구독 갱신 상태', 'Subscription renewal status')}
+              value={account.billing.auto_renew ? 'renew' : 'end'}
+              onChange={() => actions.onToggleAutoRenew(account)}
+              options={[
+                { id: 'renew', label: t('자동 갱신', 'Auto-renew'), disabled: togglingAutoRenew },
+                { id: 'end', label: t('해지 예정', 'No renew'), disabled: togglingAutoRenew },
+              ]}
+            />
           )}
           {(account.billing.monthly_cost !== null || Boolean(account.billing.plan_name) || account.billing.custom_weekly_tokens != null) && (
             <button
               type="button"
               onClick={() => actions.onEdit(account)}
               title={t('플랜/가격 수동 고정 중 (클릭해 자동 감지로 전환 가능)', 'Manual plan/price override active (click to switch back to Auto)')}
-              className="cursor-pointer rounded-[4px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-1.5 py-0.5 font-sans text-[9.5px] font-semibold text-[var(--warn-ink)] transition-colors hover:bg-[var(--surface-hover)]"
+              className="cursor-pointer rounded-[4px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-1.5 py-0.5 font-sans text-[11px] font-semibold text-[var(--warn-ink)] transition-colors hover:bg-[var(--surface-hover)]"
             >
               {t('수동', 'Manual')}
             </button>

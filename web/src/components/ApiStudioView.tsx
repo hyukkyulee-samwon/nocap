@@ -12,8 +12,8 @@ import type {
 } from '../types';
 import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
-import { primaryStyle, Segmented, tr, useLatest } from './modalShared';
-import { HardwareLed, HorizontalVuBar } from './InstrumentPrimitives';
+import { primaryStyle, tr, useLatest } from './modalShared';
+import { HardwareLed, HorizontalVuBar, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 type StudioMode = 'chat' | 'compare' | 'image';
 type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl' | 'gemini';
@@ -50,8 +50,6 @@ const IMAGE_QUALITIES: readonly [ImageQuality, string, string][] = [
 const EMPTY_ACCOUNTS: ApiCreditPoolAccount[] = [];
 const EMPTY_CALLS: RecentApiCall[] = [];
 
-const OK_PILL: CSSProperties = { backgroundColor: 'var(--ok-bg)', borderColor: 'var(--ok-border)', color: 'var(--ok-ink)' };
-const WARN_PILL: CSSProperties = { backgroundColor: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-ink)' };
 const OK_KEY = { '--te-key-bg': 'var(--ok-bg)', '--te-key-border': 'var(--ok-border)', '--te-key-ink': 'var(--ok-ink)' } as CSSProperties;
 const WARN_KEY = { '--te-key-bg': 'var(--warn-bg)', '--te-key-border': 'var(--warn-border)', '--te-key-ink': 'var(--warn-ink)' } as CSSProperties;
 const MUTED_KEY = { '--te-key-ink': 'var(--ink-muted)' } as CSSProperties;
@@ -59,13 +57,12 @@ const SIGNAL_BADGE: CSSProperties = { backgroundColor: 'var(--signal)', color: '
 const SUBTLE_BOX: CSSProperties = { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' };
 const SUBTLE_CTRL: CSSProperties = { backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border-strong)', color: 'var(--ink)' };
 const BORDER_SEC: CSSProperties = { borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' };
-const BORDER_MUTED: CSSProperties = { borderColor: 'var(--border)', color: 'var(--ink-muted)' };
 const MUTED: CSSProperties = { color: 'var(--ink-muted)' };
 const SECONDARY: CSSProperties = { color: 'var(--ink-secondary)' };
 const INK: CSSProperties = { color: 'var(--ink)' };
 const B_COLOR: CSSProperties = { borderColor: 'var(--border)' };
 
-const C_XS_BTN = 'te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium disabled:opacity-50';
+const C_XS_BTN = 'te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium disabled:opacity-50';
 const C_HDR_BTN = 'te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-50';
 const C_SEL = 'rounded-[6px] border px-2.5 py-1.5 text-xs outline-none focus-visible:border-[var(--ink-muted)]';
 
@@ -317,7 +314,7 @@ const AccountCard = memo(function AccountCard({
         {t('발급 열기', 'Open')}
       </button>
       <CopyBtn text={acc.keys_url} ko={ko} label="URL" onError={actions.onCopyError} idleColor="var(--ink-muted)"
-        className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[6px] px-1.5 py-1 text-[10.5px] font-medium"
+        className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[6px] px-1.5 py-1 text-[11px] font-medium"
         title={t('발급 페이지 URL 복사 (특정 브라우저 프로필에 직접 열 때)', 'Copy API keys URL (for pasting into a specific browser profile)')} />
     </div>
   );
@@ -332,50 +329,50 @@ const AccountCard = memo(function AccountCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
               {acc.cook_rank && (
-                <span className="rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10px] font-bold leading-none" style={acc.cook_rank === 1 ? SIGNAL_BADGE : primaryStyle}>
+                <span className="rounded-[4px] px-1.5 py-0.5 font-mono-num text-[11px] font-bold leading-none" style={acc.cook_rank === 1 ? SIGNAL_BADGE : primaryStyle}>
                   #{acc.cook_rank}
                 </span>
               )}
               <HardwareLed tone="custom" color={meta.dotColor} size="sm" />
               <span className="text-xs font-semibold tracking-tight">{acc.provider_name}</span>
-              <span className="font-mono text-[10.5px]" style={MUTED}>{acc.tier_label}</span>
-              {acc.claimed && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-px font-mono text-[9.5px] font-semibold" style={OK_PILL}><Check className="h-2.5 w-2.5" />{t('연동됨', 'Linked')}</span>}
-              {isPinned && <span className="rounded-[4px] border px-1.5 py-px font-mono text-[9.5px] font-semibold" style={OK_PILL}>{t('API 우선', 'API priority')}</span>}
+              <span className="font-mono text-[11px]" style={MUTED}>{acc.tier_label}</span>
+              {acc.claimed && <ToneChip tone="ok"><Check className="h-2.5 w-2.5" />{t('연동됨', 'Linked')}</ToneChip>}
+              {isPinned && <ToneChip tone="ok">{t('API 우선', 'API priority')}</ToneChip>}
             </div>
             <div className="mt-1 truncate text-[11px]" style={SECONDARY}>{maskIdentity(acc.label, privacy)}</div>
           </div>
           <div className="shrink-0 text-right">
-            <div className="font-mono-num text-xs font-bold leading-tight">{fmtUsd(acc.monthly_allowance_usd)}<span className="text-[10px] font-normal" style={MUTED}>/{t('월', 'mo')}</span></div>
+            <div className="te-readout text-xl">{fmtUsd(acc.monthly_allowance_usd)}<span className="text-[11px] font-normal" style={MUTED}>/{t('월', 'mo')}</span></div>
             {expiryDays != null && (acc.resets_monthly || expired) ? (
-              <span className="mt-1 inline-block rounded-[4px] border px-1.5 py-px font-mono-num text-[9.5px] font-semibold" style={expiryDays <= 7 ? WARN_PILL : BORDER_MUTED}>
+              <ToneChip tone={expiryDays <= 7 ? 'warn' : 'muted'} className="mt-1">
                 {expired ? t('구독 만료', 'Expired') : `D-${expiryDays} ${t('소멸', 'exp')}`}
-              </span>
-            ) : <span className="mt-0.5 block font-mono text-[10px]" style={acc.resets_monthly ? MUTED : { color: 'var(--ok-ink)' }}>{acc.resets_monthly ? t('매달 소멸', 'Resets monthly') : t('12개월 누적', '12mo rollover')}</span>}
+              </ToneChip>
+            ) : <span className="mt-0.5 block font-mono text-[11px]" style={acc.resets_monthly ? MUTED : { color: 'var(--ok-ink)' }}>{acc.resets_monthly ? t('매달 소멸', 'Resets monthly') : t('12개월 누적', '12mo rollover')}</span>}
           </div>
         </div>
 
         {/* Spend Gauge & Balance Sync */}
         <div className="space-y-2 px-3.5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
             <span className="inline-flex items-center gap-1" style={MUTED}>
               {spentLabel}: <span className="font-mono-num font-semibold" style={INK}>{fmtUsd(acc.spent_usd, true)}</span>
               {isLiveBalance(acc.balance_source) && (
-                <span className="rounded-[4px] border px-1.5 py-px font-mono text-[9px] font-semibold" style={OK_PILL}
+                <ToneChip tone="ok"
                   title={acc.live_synced_at ? `${t('마지막 동기화', 'Last synced')}: ${formatRelativeTime(acc.live_synced_at, lang)}` : undefined}>
                   {acc.balance_source === 'web_console' ? t('웹 잔액', 'Live web') : 'Admin API'}{acc.live_synced_at ? ` · ${formatRelativeTime(acc.live_synced_at, lang)}` : ''}
-                </span>
+                </ToneChip>
               )}
             </span>
             <span className="font-mono-num font-semibold" style={SECONDARY}>{fmtUsd(acc.remaining_usd, acc.remaining_usd % 1 !== 0)} {t('남음', 'left')}</span>
           </div>
           <HorizontalVuBar
-            pct={Math.max(pct, acc.spent_usd > 0 ? 3 : 0)}
+            pct={pct}
             provider={acc.provider}
             color={acc.exhausted ? 'var(--warn-ink)' : undefined}
             height="sm"
           />
 
-          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px]">
+          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]">
             <SmBtn disabled={syncingBalance} onClick={() => actions.onSyncWebBalance(acc)}
               title={canNativeWebBalanceSync
                 ? t('콘솔에 1회 로그인하면 실제 남은 크레딧 잔액을 바로 읽어오고 이후 30분마다 백그라운드 자동 갱신합니다', 'Sign in once to read actual credit balance; auto-refreshes silently every 30m afterwards')
@@ -407,7 +404,7 @@ const AccountCard = memo(function AccountCard({
 
           {adminOpen && !acc.has_admin_key && (
             <div className="te-well mt-1.5 space-y-1.5 rounded-[7px] p-2.5">
-              <div className="flex items-center justify-between gap-2 text-[10px]">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span style={SECONDARY}>{t('공식 Costs API 자동 동기화 (Keychain 보관 · 일반 키와 별도)', 'Official Costs API auto-sync (Keychain · separate from inference key)')}</span>
                 {acc.admin_keys_url && (
                   <a href={acc.admin_keys_url} target="_blank" rel="noreferrer" className="inline-flex shrink-0 items-center gap-0.5 font-semibold underline hover:opacity-80" style={INK}>
@@ -419,29 +416,29 @@ const AccountCard = memo(function AccountCard({
                 <input type="password" autoComplete="off" spellCheck={false} value={adminDraft} onChange={(e) => setAdminDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') handleSaveAdminKey(); if (e.key === 'Escape') setAdminOpen(false); }}
                   placeholder={acc.provider === 'codex' ? 'sk-admin-...' : 'sk-ant-admin...'}
-                  className="min-w-0 flex-1 rounded-[5px] border px-2 py-1 font-mono text-[10.5px] outline-none"
+                  className="min-w-0 flex-1 rounded-[5px] border px-2 py-1 font-mono text-[11px] outline-none"
                   style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }} />
                 <SmBtn busy={busy === 'adminSave'} disabled={!adminDraft.trim()} onClick={handleSaveAdminKey}
-                  className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-45">
+                  className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-45">
                   {t('연동', 'Link')}
                 </SmBtn>
               </div>
-              {adminError && <p className="rounded-[5px] border px-1.5 py-1 text-[10px]" style={WARN_PILL}>{adminError}</p>}
+              {adminError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{adminError}</ToneChip>}
             </div>
           )}
 
           {acc.live_sync_error && (
-            <p className="rounded-[5px] border px-2 py-1 text-[10px]" style={WARN_PILL}>
+            <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">
               {t('자동 잔액 동기화 오류: ', 'Balance sync error: ')}
               {privacy ? t('프라이버시 모드 해제 시 확인', 'disable privacy mode for details') : acc.live_sync_error}
-            </p>
+            </ToneChip>
           )}
 
           {acc.last_error && (
-            <p className="flex items-start gap-1 rounded-[5px] border px-2 py-1 text-[10.5px]" style={WARN_PILL}>
+            <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">
               <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
               <span className="line-clamp-2">{privacy ? t('최근 호출 오류 (프라이버시 모드 해제 시 상세 확인)', 'Recent call error (disable privacy mode for details)') : acc.last_error}</span>
-            </p>
+            </ToneChip>
           )}
         </div>
       </div>
@@ -450,10 +447,10 @@ const AccountCard = memo(function AccountCard({
       <div className="border-t border-dashed px-3.5 py-2.5" style={{ borderColor: 'var(--border)', backgroundColor: 'color-mix(in srgb, var(--surface-subtle) 45%, var(--surface))' }}>
         {acc.has_key && !editing ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={acc.exhausted || pct >= 80 ? WARN_PILL : OK_PILL}>
+            <ToneChip tone={acc.exhausted || acc.over_allowance || pct >= 80 ? 'warn' : 'ok'}>
               <KeyRound className="h-2.5 w-2.5" />
               {acc.over_allowance ? t('한도 도달 (자동 제외)', 'At allowance') : acc.exhausted ? t('한도 소진', 'Exhausted') : privacy ? 'Keychain ✓' : (acc.key_hint ?? 'Keychain')}
-            </span>
+            </ToneChip>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
               {pinButton}
               {acc.exhausted && !acc.over_allowance && !expired && (
@@ -487,15 +484,15 @@ const AccountCard = memo(function AccountCard({
                 placeholder={editing ? KEY_PREFIX[acc.provider] : t(`${KEY_PREFIX[acc.provider]} 키 붙여넣기`, `Paste ${KEY_PREFIX[acc.provider]} key`)}
                 className={`${editing ? 'w-full px-2.5 py-1.5' : 'min-w-0 flex-1 px-2 py-1'} rounded-[6px] border font-mono text-[11px] outline-none`} style={SUBTLE_CTRL} />
               {editing ? (
-                <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
                   <label className="inline-flex cursor-pointer items-center gap-1" style={SECONDARY}>
                     <input type="checkbox" checked={verifyBeforeSave} onChange={(e) => setVerifyBeforeSave(e.target.checked)} className="accent-[var(--ink)]" />
                     {t('저장 전 연결 검증', 'Verify before saving')}
                   </label>
                   <div className="flex items-center gap-1">
-                    <button type="button" onClick={cancelEdit} className="te-key cursor-pointer rounded-[5px] px-2 py-1 text-[10.5px] font-medium" style={MUTED_KEY}>{t('취소', 'Cancel')}</button>
+                    <button type="button" onClick={cancelEdit} className="te-key cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-medium" style={MUTED_KEY}>{t('취소', 'Cancel')}</button>
                     <button type="button" onClick={() => handleSaveKey(verifyBeforeSave)} disabled={busy === 'save'}
-                      className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-50">
+                      className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50">
                       {busy === 'save' && <Loader2 className="h-3 w-3 animate-spin" />}{t('Keychain 저장', 'Save')}
                     </button>
                   </div>
@@ -507,7 +504,7 @@ const AccountCard = memo(function AccountCard({
                 </button>
               )}
             </div>
-            {keyError && <p className="rounded-[5px] border px-2 py-1 text-[10.5px]" style={WARN_PILL}>{keyError}</p>}
+            {keyError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{keyError}</ToneChip>}
           </div>
         )}
         {isPinned && (!acc.has_key || editing) && <div className="mt-1.5 flex justify-end">{pinButton}</div>}
@@ -535,10 +532,10 @@ const TurnRow = memo(function TurnRow({
               <div className="flex flex-wrap items-center gap-1.5">
                 <HardwareLed tone="custom" color={providerMeta(r.provider).dotColor} size="sm" />
                 <span className="font-semibold">{maskIdentity(r.account_label, privacy)}</span>
-                {r.model && <code className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-secondary)' }}>{r.model}</code>}
-                {r.failovers > 0 && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={WARN_PILL}><Zap className="h-2.5 w-2.5" />{t(`자동 전환 ${r.failovers}회`, `${r.failovers} failover`)}</span>}
+                {r.model && <code className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[11px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-secondary)' }}>{r.model}</code>}
+                {r.failovers > 0 && <ToneChip tone="warn"><Zap className="h-2.5 w-2.5" />{t(`자동 전환 ${r.failovers}회`, `${r.failovers} failover`)}</ToneChip>}
               </div>
-              <div className="flex items-center gap-2 font-mono-num text-[10.5px]" style={MUTED}>
+              <div className="flex items-center gap-2 font-mono-num text-[11px]" style={MUTED}>
                 {!r.error && <><span>{fmtTokens(r.input_tokens + r.output_tokens)} tok</span><span className="font-semibold" style={{ color: 'var(--ok-ink)' }}>{fmtUsd(r.est_cost_usd, true)}</span><span>{(r.latency_ms / 1000).toFixed(1)}s</span></>}
                 {r.text && <CopyBtn text={r.text} ko={ko} iconOnly onError={onCopyError} className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[5px] px-1.5 py-1" />}
               </div>
@@ -567,7 +564,7 @@ const TurnRow = memo(function TurnRow({
                   <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-dashed pt-2" style={B_COLOR}>
                     {r.citations.filter((c) => /^https?:\/\//i.test(c.url)).map((c, ci) => (
                       <a key={ci} href={c.url} target="_blank" rel="noreferrer"
-                        className="inline-flex max-w-[16rem] items-center gap-1 truncate rounded-[4px] border px-2 py-0.5 text-[10.5px] hover:underline" style={BORDER_SEC}>
+                        className="inline-flex max-w-[16rem] items-center gap-1 truncate rounded-[4px] border px-2 py-0.5 text-[11px] hover:underline" style={BORDER_SEC}>
                         <Globe className="h-2.5 w-2.5 shrink-0" /><span className="truncate">{c.title}</span>
                       </a>
                     ))}
@@ -607,7 +604,7 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
               {run.mode === 'image' ? t('이미지 생성 중…', 'Generating image…') : t('응답 생성 중…', 'Generating response…')}
             </span>
-            <span className="font-mono-num text-[10.5px]" style={MUTED}>{(elapsedDeci / 10).toFixed(1)}s</span>
+            <span className="font-mono-num text-[11px]" style={MUTED}>{(elapsedDeci / 10).toFixed(1)}s</span>
           </div>
         ))}
       </div>
@@ -717,12 +714,12 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
           <h2 className="mt-1 flex items-center gap-1.5 text-xs font-semibold"><Terminal className="h-3.5 w-3.5" />{t('로컬 통합 프록시 · 외부 앱/에이전트 연결', 'Local Auto-Rotating Proxy · External Tools')}</h2>
           <p className="mt-0.5 text-[11px]" style={MUTED}>{t('127.0.0.1 로컬 전용 · 실제 API 키 대신 nocap이 만료 임박 순으로 자동 로테이션 및 429 페일오버합니다.', 'Localhost-only · nocap injects Keychain keys in expiry-first order with automatic 429 failover.')}</p>
         </div>
-        <Segmented value={tab} options={tabOptions} onChange={setTab} />
+        <SegmentedControl<ProxySnippetTab> ariaLabel={t('연결 예시', 'Connection examples')} value={tab} options={tabOptions} onChange={setTab} />
       </div>
       <div className="te-well mt-3 overflow-hidden rounded-[8px]">
-        <div className="flex items-center justify-between gap-2 border-b border-dashed px-3 py-1.5 text-[10.5px]" style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
+        <div className="flex items-center justify-between gap-2 border-b border-dashed px-3 py-1.5 text-[11px]" style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
           <span className="truncate font-mono">{cur.title}</span>
-          <CopyBtn key={tab} text={cur.copyCode} ko={ko} onError={onCopyError} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold" />
+          <CopyBtn key={tab} text={cur.copyCode} ko={ko} onError={onCopyError} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-semibold" />
         </div>
         <pre className="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed" style={INK}><code>{cur.code}</code></pre>
       </div>
@@ -747,19 +744,19 @@ const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { 
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <HardwareLed tone="custom" color={providerMeta(call.provider).dotColor} size="xs" />
-                <span className="truncate font-mono text-[10.5px] font-semibold">{call.model || maskIdentity(call.account_label, privacy)}</span>
-                <span className="rounded-[4px] border px-1 py-px font-mono text-[9.5px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
+                <span className="truncate font-mono text-[11px] font-semibold">{call.model || maskIdentity(call.account_label, privacy)}</span>
+                <span className="rounded-[4px] border px-1 py-px font-mono text-[11px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
                   {call.source === 'claude_harness' ? t('Claude 세션', 'Session') : call.source === 'proxy' ? t('프록시', 'Proxy') : t('스튜디오', 'Studio')}
                 </span>
-                {call.failovers > 0 && <span className="inline-flex items-center gap-0.5 rounded-[4px] border px-1 py-px font-mono text-[9.5px] font-semibold" style={WARN_PILL}><Zap className="h-2.5 w-2.5" />{call.failovers}</span>}
+                {call.failovers > 0 && <ToneChip tone="warn"><Zap className="h-2.5 w-2.5" />{call.failovers}</ToneChip>}
               </div>
-              <div className="mt-0.5 truncate font-mono-num text-[10px]" style={MUTED}>{maskIdentity(call.account_label, privacy)} · {fmtTokens(call.input_tokens + call.output_tokens)} tok</div>
+              <div className="mt-0.5 truncate font-mono-num text-[11px]" style={MUTED}>{maskIdentity(call.account_label, privacy)} · {fmtTokens(call.input_tokens + call.output_tokens)} tok</div>
             </div>
             <div className="shrink-0 text-right font-mono-num">
               <div className="text-[11px] font-semibold" style={{ color: call.status >= 400 ? 'var(--warn-ink)' : 'var(--ok-ink)' }}>
                 {call.status >= 400 ? `HTTP ${call.status}` : fmtUsd(call.est_cost_usd, true)}
               </div>
-              <div className="text-[9.5px]" style={MUTED}>{call.latency_ms > 0 ? `${(call.latency_ms / 1000).toFixed(1)}s` : call.status >= 400 ? 'ERR' : 'OK'}</div>
+              <div className="text-[11px]" style={MUTED}>{call.latency_ms > 0 ? `${(call.latency_ms / 1000).toFixed(1)}s` : call.status >= 400 ? 'ERR' : 'OK'}</div>
             </div>
           </div>
         ))}
@@ -1075,7 +1072,7 @@ export default function ApiStudioView({
             <div className="flex flex-wrap items-center gap-2">
               <HardwareLed tone="signal" size="sm" />
               <span className="te-label">03 · API CREDIT ROUTER</span>
-              <span className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={OK_PILL}><ShieldCheck className="h-3 w-3" aria-hidden />macOS Keychain</span>
+              <ToneChip tone="ok"><ShieldCheck className="h-3 w-3" aria-hidden />macOS Keychain</ToneChip>
             </div>
             <h1 className="mt-1.5 flex items-center gap-2 text-[15px] font-semibold tracking-tight">
               <Sparkles className="h-4 w-4 shrink-0" style={INK} aria-hidden />
@@ -1108,23 +1105,23 @@ export default function ApiStudioView({
           ].map((kpi) => (
             <div key={kpi.code} className="te-well rounded-[8px] px-3.5 py-2.5">
               <div className="flex items-center justify-between gap-1.5">
-                <span className="truncate text-[10.5px] font-medium" style={MUTED}>{kpi.label}</span>
+                <span className="truncate text-[11px] font-medium" style={MUTED}>{kpi.label}</span>
                 <span className="te-label shrink-0">{kpi.code}</span>
               </div>
-              <div className="mt-1 font-mono-num text-[20px] font-bold leading-tight tracking-tight" style={kpi.color ? { color: kpi.color } : undefined}>{kpi.value}</div>
-              <div className="mt-0.5 font-mono-num text-[10.5px]" style={MUTED}>{kpi.sub}</div>
+              <div className="te-readout mt-1 text-xl wrap-anywhere" style={kpi.color ? { color: kpi.color } : undefined}>{kpi.value}</div>
+              <div className="mt-0.5 font-mono-num text-[11px]" style={MUTED}>{kpi.sub}</div>
             </div>
           ))}
           <div className="te-well rounded-[8px] px-3.5 py-2.5">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="truncate text-[10.5px] font-medium" style={MUTED}>{t('로컬 통합 프록시', 'Local proxy URL')}</span>
+              <span className="truncate text-[11px] font-medium" style={MUTED}>{t('로컬 통합 프록시', 'Local proxy URL')}</span>
               <span className="te-label shrink-0">127.0.0.1</span>
             </div>
             <div className="mt-1.5 flex items-center justify-between gap-1.5">
               <code className="truncate font-mono text-[11.5px] font-semibold">{openaiProxyUrl.replace(/^https?:\/\//, '')}</code>
-              <CopyBtn text={openaiProxyUrl} ko={ko} onError={handleCopyError} iconCls="h-2.5 w-2.5" className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px] font-semibold" />
+              <CopyBtn text={openaiProxyUrl} ko={ko} onError={handleCopyError} iconCls="h-2.5 w-2.5" className="te-key inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[11px] font-semibold" />
             </div>
-            <div className="mt-1 text-[10.5px]" style={MUTED}>{t('토큰 인증 · 자동 페일오버', 'Token-authenticated · failover')}</div>
+            <div className="mt-1 text-[11px]" style={MUTED}>{t('토큰 인증 · 자동 페일오버', 'Token-authenticated · failover')}</div>
           </div>
         </div>
 
@@ -1137,7 +1134,7 @@ export default function ApiStudioView({
             {loading && <Loader2 role="status" aria-label={t('불러오는 중', 'Loading')} className="h-3.5 w-3.5 animate-spin" style={MUTED} />}
           </div>
           {loadError && !status && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-3.5 py-3 text-xs" style={WARN_PILL}>
+            <div data-tone="warn" className="te-chip flex flex-wrap items-center justify-between gap-2 rounded-[7px] border px-3.5 py-3 text-xs">
               <span>{loadError}</span>
               <button type="button" onClick={() => void loadStatus(false, true)} className="te-key cursor-pointer rounded-[6px] px-2.5 py-1 text-[11px] font-semibold" style={WARN_KEY}>{t('다시 시도', 'Retry')}</button>
             </div>
@@ -1156,20 +1153,11 @@ export default function ApiStudioView({
 
       <section className="bento-card p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-dashed pb-3.5" style={B_COLOR}>
-          <div className="te-well inline-flex items-center gap-1 rounded-[7px] p-1 text-xs">
-            {modeTabs.map(({ id, code, icon: Icon, label, disabled }) => (
-              <button key={id} type="button" disabled={disabled} aria-pressed={mode === id}
-                title={disabled ? t('OpenAI API 키 등록 필요', 'Requires an OpenAI API key') : undefined}
-                onClick={() => setMode(id)}
-                className={mode === id
-                  ? 'te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40'
-                  : 'inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-medium transition-colors hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-40'}
-                style={mode === id ? undefined : MUTED}>
-                <span className="font-mono text-[10px] opacity-70">{code}</span>
-                <Icon className="h-3.5 w-3.5" />{label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl<StudioMode> ariaLabel={t('실행 모드', 'Studio mode')} value={mode} onChange={setMode}
+            options={modeTabs.map(({ id, code, icon: Icon, label, disabled }) => ({
+              id, disabled, title: disabled ? t('OpenAI API 키 등록 필요', 'Requires an OpenAI API key') : undefined,
+              label: <><span className="font-mono-num opacity-75">{code}</span><Icon className="size-3.5" />{label}</>,
+            }))} />
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {mode === 'chat' && (

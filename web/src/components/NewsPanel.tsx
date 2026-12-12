@@ -3,7 +3,7 @@ import { AlertTriangle, ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-rea
 import type { NewsSnapshot, PromoEvent, ProviderKind } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import { Countdown, formatShortDate, formatUserFriendlyError, providerMeta, RelativeTime } from '../utils';
-import { HardwareLed, LedMeter } from './InstrumentPrimitives';
+import { HardwareLed, LedMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 interface Props {
   news: NewsSnapshot;
@@ -83,13 +83,13 @@ export const NewsPanel = memo(function NewsPanel({
               href="https://codex-reset.com"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-0.5 font-mono-num text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)] hover:underline"
+              className="inline-flex items-center gap-0.5 font-mono-num text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] hover:underline"
             >
               codex-reset.com<ExternalLink className="h-2.5 w-2.5" />
             </a>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="font-mono-num text-[10px] text-[var(--ink-muted)]"><RelativeTime iso={news.fetched_at} lang={lang} /></span>
+            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]"><RelativeTime iso={news.fetched_at} lang={lang} /></span>
             <button
               type="button"
               onClick={onRefreshNews}
@@ -120,14 +120,14 @@ export const NewsPanel = memo(function NewsPanel({
                         : t(`${pMeta.name} 공식 글로벌 리셋 예고`, `${pMeta.name} Official Global Reset`)}
                     </span>
                     {localWhen && (
-                      <span className="rounded-[4px] border border-[var(--danger-border)] bg-[var(--surface)] px-2 py-0.5 font-mono-num text-[10px] font-bold text-[var(--danger-ink)]">
+                      <ToneChip tone="danger">
                         {ur.target_at && <>{rolling ? t('진행 중', 'Rolling out') : <Countdown iso={ur.target_at} lang={lang} />} · </>}
                         {localWhen}
-                      </span>
+                      </ToneChip>
                     )}
                   </div>
                   <p className="mt-1 break-words text-[11px] font-medium text-[var(--ink)]">{ur.author}: “{ur.summary}”</p>
-                  <p className="mt-0.5 text-[10px] text-[var(--ink-secondary)]">
+                  <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
                     {rolling
                       ? t('예정 시각이 지났습니다 — 순차 반영 중일 수 있으니 잠시 후 새로고침으로 복구 여부를 확인하세요.', 'Scheduled time has passed — global resets roll out gradually; refresh shortly to check recovery.')
                       : t('우선순위가 자동 상향되었습니다 — 리셋 시각 전에 남은 토큰을 지금 풀소진하세요!', 'Burn Priority boosted automatically — exhaust remaining quota before this free reset!')}
@@ -148,8 +148,8 @@ export const NewsPanel = memo(function NewsPanel({
               {odds.map(o => (
                 <div key={o.label} className="te-well px-3 py-2">
                   <div className="flex items-baseline justify-between">
-                    <span className="font-mono-num text-[10.5px] font-semibold text-[var(--ink-muted)]">{o.label}</span>
-                    <span className="font-mono-num text-base font-bold text-[var(--ink)]">{o.pct !== null ? `${o.pct}%` : '—'}</span>
+                    <span className="font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">{o.label}</span>
+                    <span className="te-readout text-xl">{o.pct !== null ? `${o.pct}%` : '—'}</span>
                   </div>
                   <LedMeter
                     pct={o.pct}
@@ -162,7 +162,7 @@ export const NewsPanel = memo(function NewsPanel({
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-x-2 font-mono-num text-[10px] text-[var(--ink-muted)]">
+            <div className="flex flex-wrap items-center gap-x-2 font-mono-num text-[11px] text-[var(--ink-muted)]">
               {fc.age_days !== null && <span>{t('경과', 'Age')} {fc.age_days.toFixed(1)}d</span>}
               {fc.state && <span>· {fc.state}</span>}
               {fc.time_window_label && <span>· {fc.time_window_label}</span>}
@@ -177,23 +177,13 @@ export const NewsPanel = memo(function NewsPanel({
         )}
       </div>
 
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2">
-        <div className="flex items-center gap-1">
-          {([
-            ['feed', txt.feedTitle],
-            ['watchlist', txt.watchlistTitle],
-            ['promos', promos.length > 0 ? `${txt.promoTitle} (${promos.length})` : txt.promoTitle],
-          ] as const).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`cursor-pointer rounded-[5px] px-2.5 py-1 text-[11px] font-semibold ${tab === id ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2">
+        <SegmentedControl<typeof tab> ariaLabel={t('소식 보기', 'News view')} value={tab} onChange={setTab}
+          options={[
+            { id: 'feed', label: txt.feedTitle },
+            { id: 'watchlist', label: txt.watchlistTitle },
+            { id: 'promos', label: promos.length > 0 ? `${txt.promoTitle} (${promos.length})` : txt.promoTitle },
+          ]} />
         {tab === 'promos' && (
           <button
             type="button"
@@ -223,7 +213,7 @@ export const NewsPanel = memo(function NewsPanel({
                     {pm && <HardwareLed tone="custom" color={pm.dotColor} size="xs" />}
                     <span className="truncate">{item.author}</span>
                   </span>
-                  <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{formatShortDate(item.published_at, lang)}</span>
+                  <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">{formatShortDate(item.published_at, lang)}</span>
                 </div>
                 <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[var(--ink-secondary)]">{item.text}</p>
               </Tag>
@@ -294,7 +284,7 @@ export const NewsPanel = memo(function NewsPanel({
                   <div className="min-w-0">
                     <div className="text-xs font-semibold">{p.title}</div>
                     <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{p.description}</div>
-                    {p.expires_at && <div className="mt-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">{formatShortDate(p.expires_at, lang, true)}</div>}
+                    {p.expires_at && <div className="mt-0.5 font-mono-num text-[11px] text-[var(--ink-muted)]">{formatShortDate(p.expires_at, lang, true)}</div>}
                   </div>
                   <button
                     type="button"
